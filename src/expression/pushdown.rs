@@ -238,7 +238,7 @@ fn convert(tokens: &[Glob], out: &mut Vec<PathToken>) {
     }
 }
 
-/// A port of `globset::glob::Parser` (0.4.21) that records only what the
+/// A port of `globset::glob::Parser` (0.4.22) that records only what the
 /// conversion needs.
 struct Parser<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
@@ -350,6 +350,11 @@ impl Parser<'_> {
             match c {
                 ']' if !first => break,
                 '-' if !first && !in_range => in_range = true,
+                '[' if !in_range && self.peek() == Some(':') => match self.posix_class() {
+                    PosixClass::Known(class_ranges) => ranges.extend(class_ranges),
+                    PosixClass::Unknown => return None,
+                    PosixClass::NotClass => ranges.push(('[', '[')),
+                },
                 c => {
                     if in_range {
                         ranges.last_mut()?.1 = c;
@@ -370,6 +375,65 @@ impl Parser<'_> {
             });
         self.push(Glob::Class(slash))
     }
+
+    /// Match `[:name:]` after `[` has been consumed and `:` peeked, mirroring
+    /// `globset::glob::Parser::try_parse_posix_class` (0.4.22).
+    fn posix_class(&mut self) -> PosixClass {
+        let saved_chars = self.chars.clone();
+        let saved_prev = self.prev;
+        let saved_cur = self.cur;
+
+        let colon = self.bump();
+        debug_assert_eq!(colon, Some(':'));
+
+        let mut name = String::new();
+        loop {
+            match self.bump() {
+                Some(':') if self.peek() == Some(']') => {
+                    self.bump();
+                    return match posix_class_ranges(&name) {
+                        Some(ranges) => PosixClass::Known(ranges),
+                        // `globset` 0.4.22 returns `None` here without
+                        // restoring parser state, whereas older (and fixed)
+                        // releases treat `[` as literal. Bail out of pushdown
+                        // rather than relying on one version's quirk.
+                        None => PosixClass::Unknown,
+                    };
+                }
+                Some(c) if c.is_ascii_lowercase() && name.len() < 8 => name.push(c),
+                _ => {
+                    self.chars = saved_chars;
+                    self.prev = saved_prev;
+                    self.cur = saved_cur;
+                    return PosixClass::NotClass;
+                }
+            }
+        }
+    }
+}
+
+enum PosixClass {
+    Known(&'static [(char, char)]),
+    Unknown,
+    NotClass,
+}
+
+fn posix_class_ranges(name: &str) -> Option<&'static [(char, char)]> {
+    Some(match name {
+        "alnum" => &[('0', '9'), ('A', 'Z'), ('a', 'z')],
+        "alpha" => &[('A', 'Z'), ('a', 'z')],
+        "blank" => &[('\t', '\t'), (' ', ' ')],
+        "cntrl" => &[('\x00', '\x1f'), ('\x7f', '\x7f')],
+        "digit" => &[('0', '9')],
+        "graph" => &[('!', '~')],
+        "lower" => &[('a', 'z')],
+        "print" => &[(' ', '~')],
+        "punct" => &[('!', '/'), (':', '@'), ('[', '`'), ('{', '~')],
+        "space" => &[('\t', '\r'), (' ', ' ')],
+        "upper" => &[('A', 'Z')],
+        "xdigit" => &[('0', '9'), ('A', 'F'), ('a', 'f')],
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -411,6 +475,26 @@ mod tests {
         assert_eq!(tokens("{a,b/c}d"), [vec![R], lit("d")].concat());
         assert_eq!(tokens("x{a,}"), [lit("x"), vec![S]].concat());
         assert_eq!(tokens("a,b"), lit("a,b"));
+        assert_eq!(
+            tokens("logs/[[:digit:]]/a.txt"),
+            [lit("logs/"), vec![S], lit("/a.txt")].concat()
+        );
+        assert_eq!(tokens("[^[:digit:]]c"), [vec![R], lit("c")].concat());
+        assert_eq!(tokens("[a-f[:digit:]]c"), [vec![S], lit("c")].concat());
+        assert_eq!(
+            tokens("[[:alpha:][:digit:]]c"),
+            [vec![S], lit("c")].concat()
+        );
+        assert_eq!(tokens("[[:punct:]]c"), [vec![R], lit("c")].concat());
+        assert_eq!(tokens("[[:blank:]-z]c"), [vec![R], lit("c")].concat());
+        assert_eq!(tokens("[[:DIGIT:]]c"), [vec![S], lit("]c")].concat());
+        assert_eq!(tokens("[[:a-z:]]c"), [vec![S], lit("]c")].concat());
+        assert_eq!(tokens("[[:abcdefghi:]]c"), [vec![S], lit("]c")].concat());
+        assert_eq!(tokens("[0-[:digit:]]c"), [vec![S], lit("]c")].concat());
+        assert_eq!(tokens("[[:]]c"), [vec![S], lit("]c")].concat());
+        assert_eq!(glob_tokens("[[:foo:]]c"), None);
+        assert_eq!(glob_tokens("[[::]]c"), None);
+        assert_eq!(glob_tokens("[[:digit:]"), None);
     }
 
     /// Every path a glob matches also matches its conversion.
@@ -445,6 +529,18 @@ mod tests {
             "-",
             ".",
             "a.b/c.d",
+            "5",
+            "d]",
+            "[",
+            "!",
+            " ",
+            "a]",
+            "/]",
+            ":]",
+            "0]",
+            "b-z]",
+            "logs/5/a.txt",
+            "logs/d]/a.txt",
         ];
         let globs = [
             "*",
@@ -488,6 +584,19 @@ mod tests {
             "?",
             "a/{b,é}/**",
             "[[]x]",
+            "[[:digit:]]",
+            "logs/[[:digit:]]/a.txt",
+            "[^[:digit:]]",
+            "[a-f[:digit:]]",
+            "[[:alpha:][:digit:]]",
+            "[[:punct:]]",
+            "[[:space:]]",
+            "[[:blank:]-z]",
+            "[[:DIGIT:]]",
+            "[[:a-z:]]",
+            "[[:abcdefghi:]]",
+            "[0-[:digit:]]",
+            "[:digit:]",
         ];
         for glob in globs {
             let matcher = globset::GlobBuilder::new(glob)
