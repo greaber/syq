@@ -51,7 +51,7 @@ socket2 = "0.6"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 serde = { version = "1", features = ["derive"] }
-postcard = { version = "1", features = ["alloc", "use-std"] }
+postcard = { version = "1", default-features = false, features = ["alloc", "use-std"] }
 rayon = "1.12"
 ignore = "0.4"
 globset = "0.4"
