@@ -54,7 +54,7 @@ serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["alloc", "use-std"] }
 rayon = "1.12"
 ignore = "0.4"
-globset = "0.4"
+globset = "0.4.22"
 regex = "1"
 time = { version = "0.3", features = ["parsing"] }
 blake3 = "1"
