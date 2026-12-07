@@ -443,13 +443,15 @@ impl Worker {
         // destination, could overfill a reply.
         let (mut start, mut bytes) = (0, 0u64);
         let mut replies = crate::proto::SmallFileReplies::default();
+        let reply_hint = |job: &WorkerJob| crate::proto::failed_small_file_hint(&job.dst());
         for (i, job) in jobs.iter().enumerate() {
             if i > start
                 && (i - start >= COMPARE_GROUP_FILES
                     || bytes.saturating_add(job.entry.size) > group_bytes
                     || !replies.fits(
-                        jobs[start..i].iter().map(|job| job.dst.as_slice()),
-                        &job.dst,
+                        job.paths.dst_len(),
+                        || jobs[start..i].iter().map(reply_hint).sum(),
+                        || reply_hint(job),
                     ))
             {
                 unissued.push_back((start..i).collect::<Vec<_>>());
@@ -457,7 +459,7 @@ impl Worker {
                 replies.start();
             }
             bytes += job.entry.size;
-            replies.add(&job.dst);
+            replies.add(job.paths.dst_len(), || reply_hint(job));
         }
         if start < jobs.len() {
             unissued.push_back((start..jobs.len()).collect());
@@ -504,7 +506,7 @@ impl Worker {
                         .map(|&i| {
                             let job = &jobs[i];
                             ExistingRead {
-                                path: job.dst.clone(),
+                                path: job.dst(),
                                 // A file updated in place without comparing
                                 // its blocks is only looked at.
                                 len: if self.hashes_destination(job) {
@@ -827,7 +829,7 @@ impl Worker {
                         break;
                     }
                     self.src.send(Request::ReadRange {
-                        path: job.src.clone(),
+                        path: job.src(),
                         source: self.source_reference(job),
                         attempt: job.attempt,
                         off,
@@ -851,8 +853,8 @@ impl Worker {
                     )?;
                 }
                 self.src.send(Request::StatMany {
-                    paths: vec![job.src.clone()],
-                    sources: Some(vec![job.source.clone()]),
+                    paths: vec![job.src()],
+                    sources: Some(vec![job.source()]),
                     follow: false,
                 })?;
                 source.push_back((StreamStep::Recheck(reading), std::time::Instant::now()));
@@ -1193,7 +1195,7 @@ impl Worker {
                     // in place without comparing it is sent whole.
                     let compare_only = !self.opts.reuses_blocks() && self.hashes_destination(job);
                     reads.push(DifferingRead {
-                        path: job.src.clone(),
+                        path: job.src(),
                         source: self.source_reference(job),
                         attempt: job.attempt,
                         len: job.entry.size as u32,
@@ -1279,10 +1281,10 @@ impl Worker {
                     if !streamed && data.len() as u64 != sent {
                         continue;
                     }
-                    let mut meta = self.opts.metadata_for(&job.rel_bytes, &job.entry);
+                    let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
                     meta.mode = self.create_mode(job);
                     let patch = SmallPatch {
-                        path: job.dst.clone(),
+                        path: job.dst(),
                         copy_id: self.copy_id(),
                         len: job.entry.size,
                         block,

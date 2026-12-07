@@ -1052,12 +1052,23 @@ fn small_file_groups_end_where_their_failures_could_overfill_a_reply() {
         let mut replies = SmallFileReplies::default();
         let (mut start, mut cuts) = (0, Vec::new());
         for (i, path) in paths.iter().enumerate() {
-            if i > start && !replies.fits(paths[start..i].iter().map(Vec::as_slice), path) {
+            if i > start
+                && !replies.fits(
+                    path.len(),
+                    || {
+                        paths[start..i]
+                            .iter()
+                            .map(|p| failed_small_file_hint(p))
+                            .sum()
+                    },
+                    || failed_small_file_hint(path),
+                )
+            {
                 cuts.push(i);
                 start = i;
                 replies.start();
             }
-            replies.add(path);
+            replies.add(path.len(), || failed_small_file_hint(path));
         }
         cuts
     };

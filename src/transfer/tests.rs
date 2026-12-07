@@ -1594,7 +1594,7 @@ fn a_lost_connection_queues_publications_in_flight_again() {
     assert_eq!(worker.publications.len(), 1);
     assert_eq!(
         request_names(&dst).last().unwrap(),
-        &format!("finalize {}", &job.rel)
+        &format!("finalize {}", job.rel())
     );
     dst.lock().unwrap().dead = true;
     worker.abandon_publications(&anyhow::anyhow!("connection lost"));
@@ -1961,8 +1961,10 @@ fn range_mismatch_aborts_worker_with_both_pipelines_outstanding() {
                 let job = pipeline_job(b"first", 4096);
                 sched.push_file(job.clone());
                 let mut next = job;
-                next.src = b"second".to_vec();
-                next.dst = b"second-dst".to_vec();
+                next.edit_paths(|paths| {
+                    paths.src = b"second".to_vec();
+                    paths.dst = b"second-dst".to_vec();
+                });
                 sched.push_file(next);
                 sched.scan_done();
                 if queued_range {
@@ -2605,10 +2607,7 @@ fn stolen_file_groups_are_excluded_from_results_and_transport_retries() {
                 .collect();
             assert_eq!(
                 paths,
-                owned
-                    .iter()
-                    .map(|&idx| jobs[idx].src.clone())
-                    .collect::<Vec<_>>()
+                owned.iter().map(|&idx| jobs[idx].src()).collect::<Vec<_>>()
             );
             assert!(source.replies.is_empty());
         }
@@ -3550,8 +3549,8 @@ fn large_small_file_batches_bound_long_path_frames_and_preserve_every_file() {
     // All names fit normal component/path limits, but a single request with
     // both spellings exceeds the metadata frame boundary.
     let oversized = Request::StatMany {
-        paths: jobs.iter().map(|job| job.src.clone()).collect(),
-        sources: Some(jobs.iter().map(|job| job.source.clone()).collect()),
+        paths: jobs.iter().map(|job| job.src()).collect(),
+        sources: Some(jobs.iter().map(|job| job.source()).collect()),
         follow: false,
     };
     assert!(FrameWriter::new(Vec::new(), false)
@@ -3559,7 +3558,7 @@ fn large_small_file_batches_bound_long_path_frames_and_preserve_every_file() {
         .is_err());
     let entries = Arc::new(
         jobs.iter()
-            .map(|job| (job.src.clone(), job.entry.clone()))
+            .map(|job| (job.src(), job.entry.clone()))
             .collect(),
     );
     let sched = Arc::new(Sched::new(512, 8192));
@@ -4001,7 +4000,7 @@ fn retiring_small_batch_stops_issuing_and_excludes_its_draining_traffic() {
         for request in &source.requests {
             if let Request::ReadSmallBatch(reads) = request {
                 for read in reads {
-                    let idx = jobs.iter().position(|job| job.src == read.path).unwrap();
+                    let idx = jobs.iter().position(|job| job.src() == read.path).unwrap();
                     assert!(pending.remove(&idx), "read an unowned or duplicate file");
                 }
             }
@@ -5547,8 +5546,10 @@ fn grouped_comparison_holds_one_in_process_read_and_queues_remote_ones() {
             std::fs::write(&source, contents(n)).unwrap();
             std::fs::write(&target, contents(n + 1)).unwrap();
             let mut job = pipeline_job(name.as_bytes(), 0);
-            job.src = source.as_os_str().as_bytes().to_vec();
-            job.dst = target.as_os_str().as_bytes().to_vec();
+            job.edit_paths(|paths| {
+                paths.src = source.as_os_str().as_bytes().to_vec();
+                paths.dst = target.as_os_str().as_bytes().to_vec();
+            });
             let planned = std::fs::metadata(&source).unwrap();
             job.entry.size = planned.len();
             job.entry.mtime = planned.mtime();
@@ -5639,8 +5640,10 @@ fn edited_jobs(
         std::fs::write(&source, &new).unwrap();
         std::fs::write(&target, &old).unwrap();
         let mut job = pipeline_job(name.as_bytes(), 0);
-        job.src = source.as_os_str().as_bytes().to_vec();
-        job.dst = target.as_os_str().as_bytes().to_vec();
+        job.edit_paths(|paths| {
+            paths.src = source.as_os_str().as_bytes().to_vec();
+            paths.dst = target.as_os_str().as_bytes().to_vec();
+        });
         let planned = std::fs::metadata(&source).unwrap();
         job.entry.size = planned.len();
         job.entry.mtime = planned.mtime();
@@ -7296,16 +7299,18 @@ fn copy_through_restricted_receiver_with(
     for &(name, mtime) in files {
         let source = root.join("source").join(name);
         let mut job = pipeline_job(name.as_bytes(), 0);
-        job.src = source.as_os_str().as_bytes().to_vec();
-        job.dst = root
-            .join("target")
-            .join(name)
-            .as_os_str()
-            .as_bytes()
-            .to_vec();
+        job.edit_paths(|paths| {
+            paths.src = source.as_os_str().as_bytes().to_vec();
+            paths.dst = root
+                .join("target")
+                .join(name)
+                .as_os_str()
+                .as_bytes()
+                .to_vec();
+        });
         job.entry.size = std::fs::metadata(&source).unwrap().len();
         job.entry.mtime = mtime;
-        let existing = std::fs::metadata(OsStr::from_bytes(&job.dst)).unwrap();
+        let existing = std::fs::metadata(OsStr::from_bytes(&job.dst())).unwrap();
         job.dst_entry = Some(Entry {
             size: existing.len(),
             mtime: 0,
@@ -7314,7 +7319,7 @@ fn copy_through_restricted_receiver_with(
             nlink: existing.nlink(),
             ..job.entry.clone()
         });
-        entries.insert(job.src.clone(), job.entry.clone());
+        entries.insert(job.src(), job.entry.clone());
         sched.push_file(job);
     }
     sched.scan_done();
@@ -7397,18 +7402,20 @@ fn update_in_place_through(
     for name in names {
         let source = root.join("source").join(name);
         let mut job = pipeline_job(name.as_bytes(), 0);
-        job.src = source.as_os_str().as_bytes().to_vec();
-        job.dst = root
-            .join("target")
-            .join(name)
-            .as_os_str()
-            .as_bytes()
-            .to_vec();
+        job.edit_paths(|paths| {
+            paths.src = source.as_os_str().as_bytes().to_vec();
+            paths.dst = root
+                .join("target")
+                .join(name)
+                .as_os_str()
+                .as_bytes()
+                .to_vec();
+        });
         job.entry.size = std::fs::metadata(&source).unwrap().len();
         job.entry.mtime = 1_700_000_000;
         // The planner found it could update the file in place.
         job.inplace = true;
-        let existing = std::fs::metadata(OsStr::from_bytes(&job.dst)).unwrap();
+        let existing = std::fs::metadata(OsStr::from_bytes(&job.dst())).unwrap();
         job.dst_entry = Some(Entry {
             size: existing.len(),
             mtime: 0,
@@ -7417,7 +7424,7 @@ fn update_in_place_through(
             nlink: existing.nlink(),
             ..job.entry.clone()
         });
-        entries.insert(job.src.clone(), job.entry.clone());
+        entries.insert(job.src(), job.entry.clone());
         sched.push_file(job);
     }
     sched.scan_done();

@@ -513,7 +513,7 @@ impl Worker {
             flow.reading += len;
             flow.started = true;
             self.src.send(Request::ReadComparedRange {
-                path: job.src.clone(),
+                path: job.src(),
                 source: self.source_reference(job),
                 attempt: job.attempt,
                 off,
@@ -555,7 +555,7 @@ impl Worker {
                 validate_range_reply(read.off, read.len, off, len as usize)?;
                 if job.compare_final {
                     self.dst.send(Request::ReuseComparedRange {
-                        path: job.dst.clone(),
+                        path: job.dst(),
                         copy_id: self.copy_id(),
                         attempt: job.attempt,
                         off,
@@ -591,7 +591,7 @@ impl Worker {
                 self.benchmark.range_requests += 1;
                 self.limit(read.len);
                 self.dst.send(Request::WriteRange {
-                    path: job.dst.clone(),
+                    path: job.dst(),
                     inplace: false,
                     copy_id: self.copy_id(),
                     attempt: job.attempt,
@@ -621,7 +621,7 @@ impl Worker {
                 self.benchmark.range_requests += 1;
                 self.limit(read.len);
                 self.dst.send(Request::WriteSparseRange {
-                    path: job.dst.clone(),
+                    path: job.dst(),
                     inplace: false,
                     copy_id: self.copy_id(),
                     attempt: job.attempt,

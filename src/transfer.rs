@@ -19,7 +19,10 @@ use crate::output::debug;
 use crate::progress::{commas, human, Progress};
 use crate::proto::DestinationRoot as RegisteredDestinationRoot;
 use crate::proto::*;
-use crate::sched::{FileJob, FileJobData, Item, RangeHandle, RangeWork, Sched, WorkerJob};
+use crate::sched::{
+    FileJob, FileJobData, Item, JobPathSpellings, JobPaths, JobRoots, RangeHandle, RangeWork,
+    Sched, WorkerJob,
+};
 use crate::tune::{self, Gate};
 use anyhow::{bail, ensure, Context, Result};
 use std::ffi::OsStr;
@@ -71,9 +74,19 @@ const STREAMING_START_FILES: usize = 4 * STARTUP_BATCH_FILES;
 const SOURCE_BATCH_PATH_BYTES: usize = 4 << 20;
 
 fn source_request_bytes(path: &[u8], source: Option<&RegisteredPath>) -> usize {
-    path.len()
-        .saturating_add(source.map_or(0, |source| source.relative().len()))
-        .saturating_add(64)
+    source_request_len(
+        path.len(),
+        source.map_or(0, |source| source.relative().len()),
+    )
+}
+
+/// `source_request_bytes` for a queued job, without building its paths.
+fn job_source_request_bytes(job: &FileJobData) -> usize {
+    source_request_len(job.paths.src_len(), job.paths.source_relative().len())
+}
+
+fn source_request_len(path: usize, source: usize) -> usize {
+    path.saturating_add(source).saturating_add(64)
 }
 const CONNECTION_RECOVERY_ATTEMPTS: u32 = 3;
 
@@ -526,7 +539,7 @@ impl Opts {
         if !self.hardlinks {
             return None;
         }
-        self.hardlink_expected_hashes.get()?.get(&job.rel_bytes)
+        self.hardlink_expected_hashes.get()?.get(job.rel_bytes())
     }
 
     fn expected_hashes_for(
@@ -535,11 +548,11 @@ impl Opts {
     ) -> Option<crate::hashing::ExpectedHashes> {
         self.group_expected(job)
             .cloned()
-            .or_else(|| self.expected_for(&job.rel_bytes).cloned().map(Into::into))
+            .or_else(|| self.expected_for(job.rel_bytes()).cloned().map(Into::into))
     }
 
     fn has_expected_for(&self, job: &crate::sched::FileJobData) -> bool {
-        self.group_expected(job).is_some() || self.expected_for(&job.rel_bytes).is_some()
+        self.group_expected(job).is_some() || self.expected_for(job.rel_bytes()).is_some()
     }
 
     fn copy_policy(&self, bandwidth_limited: bool) -> crate::copy_policy::CopyPolicy {
@@ -5080,6 +5093,7 @@ fn run_transfer(
         },
         active_source: None,
         hardlinks: Default::default(),
+        job_roots: Default::default(),
         early_lookups: Default::default(),
     };
 

@@ -137,6 +137,8 @@ pub(super) struct Planner<'a> {
     pub(super) hardlinks: super::hardlinks::Hardlinks,
     /// Lookups sent for batches the scan showed before their turn.
     pub(super) early_lookups: super::early_lookups::EarlyLookups,
+    /// The path prefixes queued jobs share (`JobPaths`).
+    pub(super) job_roots: JobRoots,
 }
 
 /// What a source entry asserts about its destination path. Two dirs merge;
@@ -4489,6 +4491,17 @@ impl Planner<'_> {
         };
         self.progress.files_total.fetch_add(1, Relaxed);
         self.progress.bytes_total.fetch_add(entry.size, Relaxed);
+        let paths = JobPaths::new(
+            &mut self.job_roots,
+            JobPathSpellings {
+                src,
+                source,
+                dst,
+                rel,
+                rel_bytes,
+                src_rel,
+            },
+        );
         self.sched.push_file(FileJob {
             dst_entry,
             data: FileJobData {
@@ -4498,18 +4511,13 @@ impl Planner<'_> {
                 resume_partial: false,
                 replace,
                 recompared: 0,
-                src,
-                source,
-                dst,
-                rel,
-                rel_bytes,
+                paths,
                 entry,
                 policy_condition,
                 target_condition,
                 attempt: u32::from(retry),
                 inplace,
                 in_place_refusal,
-                src_rel,
                 scanned,
             },
         })

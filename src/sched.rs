@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod paths;
+pub use paths::{JobPathSpellings, JobPaths, JobRoots};
+
 /// The values used by the tuner's remaining-work gate. No paths or file identities.
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub(crate) struct TuningWork {
@@ -67,13 +70,9 @@ pub struct FileJobData {
     /// longer met the patch's target condition, and the file was compared
     /// again.
     pub recompared: u32,
-    pub src: PathBytes,
-    /// Descriptor-session authority corresponding to `src`. Source workers,
-    /// and Linux destination workers using CopyLocal, claim its root during
-    /// authenticated initialization and use it for content opens.
-    pub source: RegisteredPath,
-    pub dst: PathBytes,
-    pub rel: String,
+    /// The file's source and destination paths (`FileJobData::src` and
+    /// the other accessors).
+    pub paths: JobPaths,
     pub entry: Entry,
     /// Placement-root condition enforced by the receiver at publication.
     pub target_condition: crate::proto::TargetCondition,
@@ -89,15 +88,51 @@ pub struct FileJobData {
     /// Under `--in-place=update`, why this existing file is replaced
     /// rather than updated in place, for the copy's summary.
     pub in_place_refusal: Option<crate::proto::ReplaceReason>,
-    /// Destination-root-relative path, used in machine-readable results.
-    pub rel_bytes: PathBytes,
-    /// --mapping: the entry's source path relative to the source base, kept
-    /// so `--results` records round-trip as retry mapping entries.
-    pub src_rel: Option<PathBytes>,
     /// What the plan's scan found at `dst`, which the receiver chooses the
     /// file's mode from without looking. A retry over this copy's own output
     /// keeps it, so the output gets the mode the first attempt gave it.
     pub scanned: crate::proto::ScannedDestination,
+}
+
+impl FileJobData {
+    pub fn src(&self) -> PathBytes {
+        self.paths.src()
+    }
+
+    /// Descriptor-session authority corresponding to `src`. Source workers,
+    /// and Linux destination workers using CopyLocal, claim its root during
+    /// authenticated initialization and use it for content opens.
+    pub fn source(&self) -> RegisteredPath {
+        self.paths.source()
+    }
+
+    pub fn dst(&self) -> PathBytes {
+        self.paths.dst()
+    }
+
+    /// The path as messages show it.
+    pub fn rel(&self) -> &str {
+        self.paths.rel()
+    }
+
+    /// Destination-root-relative path, used in machine-readable results.
+    pub fn rel_bytes(&self) -> &[u8] {
+        self.paths.rel_bytes()
+    }
+
+    /// --mapping: the entry's source path relative to the source base, kept
+    /// so `--results` records round-trip as retry mapping entries.
+    pub fn src_rel(&self) -> Option<&[u8]> {
+        self.paths.src_rel()
+    }
+
+    /// Change some of the job's paths.
+    #[cfg(test)]
+    pub fn edit_paths(&mut self, edit: impl FnOnce(&mut JobPathSpellings)) {
+        let mut spellings = self.paths.spellings();
+        edit(&mut spellings);
+        self.paths = JobPaths::new(&mut JobRoots::default(), spellings);
+    }
 }
 
 /// Bytes of each job of a chunk in place on the destination (transferred
@@ -881,18 +916,26 @@ impl Sched {
     }
 
     pub fn push_file(&self, job: FileJob) -> usize {
+        thread_local! {
+            /// The destination of the file being queued, built in place
+            /// rather than allocated for each file.
+            static DESTINATION: std::cell::RefCell<Vec<u8>> = const {
+                std::cell::RefCell::new(Vec::new())
+            };
+        }
         let size = job.entry.size;
-        let (idx, snapshot) = {
-            let mut jobs = self.jobs.lock().unwrap();
-            jobs.push(job);
-            let idx = jobs.len() - 1;
-            (idx, jobs.current(idx).snapshot())
-        };
-        // Retain the immutable job's chunk while registering its parent. No
-        // path copy or allocation is needed, and neither lock waits on the other.
-        let job: &FileJobData = snapshot.borrow();
-        let mut inner = self.inner.lock().unwrap();
-        inner.files.register(idx, &job.dst);
+        let (idx, mut inner) = DESTINATION.with_borrow_mut(|dst| {
+            job.paths.dst_into(dst);
+            let idx = {
+                let mut jobs = self.jobs.lock().unwrap();
+                jobs.push(job);
+                jobs.len() - 1
+            };
+            // Neither lock waits on the other.
+            let mut inner = self.inner.lock().unwrap();
+            inner.files.register(idx, dst);
+            (idx, inner)
+        });
         inner.files.push((size, Reverse(FileOrder::new(idx))));
         if !std::mem::replace(&mut inner.file_work_anticipated, true) {
             // Also wake the workers waiting to learn whether there is file work.

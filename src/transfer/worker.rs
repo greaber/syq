@@ -159,7 +159,7 @@ impl Worker {
     /// Every content request carries the source capability, including when
     /// the operator allowed a foreign-owned symlink in the typed root path.
     pub(super) fn source_reference(&self, job: &WorkerJob) -> Option<RegisteredPath> {
-        Some(job.source.clone())
+        Some(job.source())
     }
 
     pub(super) fn run(&mut self, setup: Option<crate::progress::Measuring<'_>>) -> Result<()> {
@@ -537,7 +537,7 @@ impl Worker {
                 // Tests make a worker fail unexpectedly while it holds a file.
                 #[cfg(debug_assertions)]
                 if std::env::var_os("SYQ_TEST_WORKER_PANIC")
-                    .is_some_and(|name| name.as_encoded_bytes() == self.job(idx).dst.as_slice())
+                    .is_some_and(|name| name.as_encoded_bytes() == self.job(idx).dst().as_slice())
                 {
                     panic!("injected worker panic");
                 }
@@ -588,7 +588,7 @@ impl Worker {
                         }
                         let hint = self.opts.failure_hint().filter(|_| {
                             fast.iter()
-                                .all(|&i| self.opts.failure_hint_at(&self.job(i).dst).is_some())
+                                .all(|&i| self.opts.failure_hint_at(&self.job(i).dst()).is_some())
                         });
                         let message = copy_error_message(&e, hint);
                         let corrupted = crate::fsops::corrupted_in_transit(&e);
@@ -959,7 +959,7 @@ impl Worker {
                     for job in &jobs[group.clone()] {
                         self.limit(job.entry.size);
                         requests.push(SmallRead {
-                            path: job.src.clone(),
+                            path: job.src(),
                             source: self.source_reference(job),
                             attempt: job.attempt,
                             len: job.entry.size as u32,
@@ -1049,10 +1049,10 @@ impl Worker {
                         results[idx] = Some(Ok(SmallPutResult::SourceChanged(Box::new(source))));
                         continue;
                     }
-                    let mut meta = self.opts.metadata_for(&job.rel_bytes, &job.entry);
+                    let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
                     meta.mode = self.create_mode(job);
                     puts.push(SmallPut {
-                        path: job.dst.clone(),
+                        path: job.dst(),
                         copy_id: self.copy_id(),
                         data,
                         hash,
@@ -1162,8 +1162,9 @@ impl Worker {
         // What the files' failures could add to the reply: each names its
         // destination, so a group of long paths holds fewer files.
         let mut replies = crate::proto::SmallFileReplies::default();
+        let reply_hint = |job: &WorkerJob| crate::proto::failed_small_file_hint(&job.dst());
         for (i, job) in jobs.iter().enumerate() {
-            let source_bytes = source_request_bytes(&job.src, Some(&job.source));
+            let source_bytes = job_source_request_bytes(job);
             let file_bytes = job.entry.size.saturating_add(
                 job.entry
                     .inode_metadata
@@ -1183,8 +1184,9 @@ impl Worker {
                     || path_bytes.saturating_add(source_bytes) > SOURCE_BATCH_PATH_BYTES
                     || i - start >= group_files.min(first_limit.files)
                     || !replies.fits(
-                        jobs[start..i].iter().map(|job| job.dst.as_slice()),
-                        &job.dst,
+                        job.paths.dst_len(),
+                        || jobs[start..i].iter().map(reply_hint).sum(),
+                        || reply_hint(job),
                     ))
             {
                 groups.push(start..i);
@@ -1195,7 +1197,7 @@ impl Worker {
             }
             bytes += file_bytes;
             path_bytes = path_bytes.saturating_add(source_bytes);
-            replies.add(&job.dst);
+            replies.add(job.paths.dst_len(), || reply_hint(job));
         }
         if start < jobs.len() {
             groups.push(start..jobs.len());
@@ -1251,7 +1253,7 @@ impl Worker {
                     self.skip_kept(*idx, j);
                     continue;
                 }
-                let failure = FileFailure::of(&e, self.opts.failure_hint_at(&j.dst));
+                let failure = FileFailure::of(&e, self.opts.failure_hint_at(&j.dst()));
                 // The receiver lists a publication it refused or failed; a
                 // file that could not be read never reached it.
                 let listing = if ChangeFailed::is(&e) {
@@ -1260,10 +1262,10 @@ impl Worker {
                     crate::results::ReceiverListing::Unlisted
                 };
                 self.progress.entry_error_classified(
-                    &format!("syq: {}: {}", j.rel, failure.message),
+                    &format!("syq: {}: {}", j.rel(), failure.message),
                     Some(failure.class),
                     failure.os_kind,
-                    Some((&j.rel_bytes, listing)),
+                    Some((j.rel_bytes(), listing)),
                 );
                 self.emit_file_result_failed(j, &failure, listing);
                 self.sched.fail_file(*idx);
@@ -1291,8 +1293,8 @@ impl Worker {
             if let Some(results) = self.progress.results_writer() {
                 results.emit_operation(&crate::results::OperationRecord {
                     action: "transfer_file",
-                    dst: &j.rel_bytes,
-                    src: j.src_rel.as_deref(),
+                    dst: j.rel_bytes(),
+                    src: j.src_rel(),
                     kind: "file",
                     disposition: "succeeded",
                     bytes: Some(j.entry.size),
@@ -1304,7 +1306,7 @@ impl Worker {
                 });
             }
             if self.opts.verbose > 0 {
-                self.progress.println(&j.rel);
+                self.progress.println(j.rel());
             }
         }
         Ok(())
@@ -1319,7 +1321,7 @@ impl Worker {
             if !self.opts.quiet {
                 self.progress.eprintln(&format!(
                     "syq: {}: changed during transfer, retrying",
-                    j.rel
+                    j.rel()
                 ));
             }
             let mut all = self.sched.jobs.lock().unwrap();
@@ -1336,7 +1338,7 @@ impl Worker {
         } else {
             self.progress.error(&format!(
                 "syq: {}: source changed during transfer (or vanished)",
-                j.rel
+                j.rel()
             ));
             self.emit_file_result_failed(
                 j,
@@ -1372,13 +1374,13 @@ impl Worker {
         }
         if self.sched.fail_file(idx) {
             let job = self.job(idx);
-            let failure = FileFailure::of(&e, self.opts.failure_hint_at(&job.dst));
+            let failure = FileFailure::of(&e, self.opts.failure_hint_at(&job.dst()));
             let listing = self.receiver_listing(idx, &e);
             self.progress.entry_error_classified(
-                &format!("syq: {}: {}", job.rel, failure.message),
+                &format!("syq: {}: {}", job.rel(), failure.message),
                 Some(failure.class),
                 failure.os_kind,
-                Some((&job.rel_bytes, listing)),
+                Some((job.rel_bytes(), listing)),
             );
             self.emit_file_result_failed(&job, &failure, listing);
             if capacity_os_kind(failure.os_kind) {
@@ -1413,7 +1415,7 @@ impl Worker {
         self.progress.files_excluded.fetch_add(1, Relaxed);
         if !self.opts.quiet {
             self.progress
-                .eprintln(&format!("syq: {}: {}", job.rel, self.opts.kept_note()));
+                .eprintln(&format!("syq: {}: {}", job.rel(), self.opts.kept_note()));
         }
     }
 
@@ -1470,8 +1472,8 @@ impl Worker {
             results.emit_operation_listed(
                 &crate::results::OperationRecord {
                     action: "transfer_file",
-                    dst: &job.rel_bytes,
-                    src: job.src_rel.as_deref(),
+                    dst: job.rel_bytes(),
+                    src: job.src_rel(),
                     kind: "file",
                     disposition: "failed",
                     bytes: None,
@@ -1481,7 +1483,7 @@ impl Worker {
                     os_kind: failure.os_kind,
                     message: Some(&failure.message),
                 },
-                self.opts.expected_for(&job.rel_bytes),
+                self.opts.expected_for(job.rel_bytes()),
                 listing,
             );
         }
@@ -1519,13 +1521,13 @@ impl Worker {
                 anyhow::ensure!(
                     self.opts.if_exists != Some(crate::cli::IfExists::Error),
                     "destination already exists: {} (--if-exists=error)",
-                    job.rel
+                    job.rel()
                 );
                 let diff = self.diff_final_and_hold(&job)?;
                 anyhow::ensure!(
                     diff.ranges.is_empty() && diff.held_len == Some(size),
                     "{}",
-                    self.opts.file_difference_message(&job.rel)
+                    self.opts.file_difference_message(job.rel())
                 );
                 // A content-identical file the receiver will not keep is
                 // replaced below, as a changed file is.
@@ -1856,7 +1858,7 @@ impl Worker {
         if !(self.opts.inplace_update && job.inplace && job.dst_entry.is_some()) {
             return None;
         }
-        let mut meta = self.opts.metadata_for(&job.rel_bytes, &job.entry);
+        let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         meta.mode = self.create_mode(job);
         let only = match job.target_condition {
             TargetCondition::Matches { dev, ino } => Some((dev, ino)),
@@ -1892,7 +1894,7 @@ impl Worker {
             // process, so this order lets both hashes run concurrently.
             self.dst.send(Request::HashAndHold {
                 off,
-                path: job.dst.clone(),
+                path: job.dst(),
                 copy_id: self.copy_id(),
                 block,
                 len,
@@ -1905,7 +1907,7 @@ impl Worker {
             })?;
             self.src.send(Request::HashBlocks {
                 off,
-                path: job.src.clone(),
+                path: job.src(),
                 source: self.source_reference(job),
                 which: Which::Final,
                 copy_id: self.copy_id(),
@@ -1988,7 +1990,7 @@ impl Worker {
         self.receiver_holds(idx);
         let compare_final = match change_ok(
             self.dst.call(Request::StageBasis {
-                path: job.dst.clone(),
+                path: job.dst(),
                 copy_id: self.copy_id(),
                 len: job.entry.size,
                 block: self.opts.block,
@@ -2032,9 +2034,9 @@ impl Worker {
         let mut credited = 0;
         let resp = self.dst.copy_local(
             Request::CopyLocal {
-                source: job.source.clone(),
+                source: job.source(),
                 replace_partial: job.attempt > 0,
-                dst: job.dst.clone(),
+                dst: job.dst(),
                 inplace,
                 allow_sequential_nfs_fallback: self.opts.allow_sequential_nfs_fallback,
                 allow_sequential_local_fallback,
@@ -2076,14 +2078,14 @@ impl Worker {
     /// owner-only.
     pub(super) fn publication_group(&self, job: &WorkerJob) -> Option<u32> {
         (self.publication_flags(job) & flags::GROUP != 0)
-            .then(|| self.opts.metadata_for(&job.rel_bytes, &job.entry).gid)
+            .then(|| self.opts.metadata_for(job.rel_bytes(), &job.entry).gid)
     }
 
     /// The mode a file is published with: a mapping's explicit mode, or the
     /// source's, which without -p only proposes the mode the receiver
     /// chooses.
     pub(super) fn create_mode(&self, job: &WorkerJob) -> u32 {
-        file_mode(&self.opts, &job.rel_bytes, &job.entry)
+        file_mode(&self.opts, job.rel_bytes(), &job.entry)
     }
 
     pub(super) fn copy_id(&self) -> CopyId {
@@ -2097,8 +2099,8 @@ impl Worker {
     /// first attempt did.
     pub(super) fn published_entry(&self, job: &WorkerJob) -> Entry {
         let mut entry = job.entry.clone();
-        entry.path = job.dst.clone();
-        let meta = self.opts.metadata_for(&job.rel_bytes, &job.entry);
+        entry.path = job.dst();
+        let meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         entry.mode = (entry.mode & !0o7777) | self.create_mode(job);
         entry.uid = meta.uid;
         entry.gid = meta.gid;
@@ -2193,7 +2195,7 @@ impl Worker {
         // sidecar in its staged mode, the final bits, unless a group change
         // or an ACL keeps either private until finalize.
         let sent = self.dst.call(Request::Prepare {
-            path: job.dst.clone(),
+            path: job.dst(),
             size: job.entry.size,
             inplace: job.inplace,
             copy_id: self.copy_id(),
@@ -2257,7 +2259,7 @@ impl Worker {
         final_ranges: Option<Vec<(u64, u64)>>,
     ) -> Request {
         Request::SeedBasis {
-            path: job.dst.clone(),
+            path: job.dst(),
             copy_id: self.copy_id(),
             len: job.entry.size,
             block: self.opts.block,
@@ -2300,7 +2302,7 @@ impl Worker {
             job,
             Request::HashAndHold {
                 off: 0,
-                path: job.dst.clone(),
+                path: job.dst(),
                 copy_id: self.copy_id(),
                 block: self.opts.block,
                 len: job.entry.size,
@@ -2335,7 +2337,7 @@ impl Worker {
             // consumed before either is interpreted.
             self.dst.send(Request::HashAndHold {
                 off,
-                path: job.dst.clone(),
+                path: job.dst(),
                 copy_id: self.copy_id(),
                 block,
                 len,
@@ -2348,7 +2350,7 @@ impl Worker {
             })?;
             self.src.send(Request::HashBlocks {
                 off,
-                path: job.src.clone(),
+                path: job.src(),
                 source: self.source_reference(job),
                 which: Which::Final,
                 copy_id: self.copy_id(),
@@ -2394,7 +2396,7 @@ impl Worker {
         self.dst.send(destination_request)?;
         self.src.send(Request::HashBlocks {
             off: 0,
-            path: job.src.clone(),
+            path: job.src(),
             source: self.source_reference(job),
             which: Which::Final,
             copy_id: self.copy_id(),
@@ -2560,7 +2562,7 @@ impl Worker {
     ) -> Request {
         Request::HashWindow {
             final_basis: job.compare_final,
-            path: job.dst.clone(),
+            path: job.dst(),
             copy_id: self.copy_id(),
             off: start,
             len: (end - start) as u32,
@@ -2792,7 +2794,7 @@ impl Worker {
                     let started = std::time::Instant::now();
                     self.limit(n);
                     self.src.send(Request::ReadRange {
-                        path: job.src.clone(),
+                        path: job.src(),
                         source: self.source_reference(job),
                         attempt: job.attempt,
                         off,
@@ -2827,7 +2829,7 @@ impl Worker {
                         validate_range_reply(expected_off, expected_len, off, data.len())?;
                         let n = data.len() as u64;
                         if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
-                            path: job.dst.clone(),
+                            path: job.dst(),
                             inplace: job.inplace,
                             copy_id: self.copy_id(),
                             attempt: job.attempt,
@@ -2847,7 +2849,7 @@ impl Worker {
                     } => {
                         validate_sparse_reply(expected_off, expected_len, off, len, &extents)?;
                         self.dst.send(Request::WriteSparseRange {
-                            path: job.dst.clone(),
+                            path: job.dst(),
                             inplace: job.inplace,
                             copy_id: self.copy_id(),
                             attempt: job.attempt,
@@ -2939,7 +2941,7 @@ impl Worker {
         // we notify the source at the next consumer block boundary, then
         // stop/drain after consuming our prefix. Queued frames can still arrive.
         let stream = ReadStreamRequest {
-            path: job.src.clone(),
+            path: job.src(),
             source: self.source_reference(&job),
             attempt: job.attempt,
             off: start,
@@ -3011,7 +3013,7 @@ impl Worker {
                         }
                         self.limit(claimed);
                         if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
-                            path: job.dst.clone(),
+                            path: job.dst(),
                             inplace: job.inplace,
                             copy_id: self.copy_id(),
                             attempt: job.attempt,
@@ -3056,7 +3058,7 @@ impl Worker {
                         }
                         self.limit(claimed);
                         self.dst.send(Request::WriteSparseRange {
-                            path: job.dst.clone(),
+                            path: job.dst(),
                             inplace: job.inplace,
                             copy_id: self.copy_id(),
                             attempt: job.attempt,
@@ -3167,11 +3169,11 @@ impl Worker {
     }
 
     pub(super) fn finalize_request(&self, job: &WorkerJob, earlier_partials: bool) -> Request {
-        let mut meta = self.opts.metadata_for(&job.rel_bytes, &job.entry);
+        let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         meta.mode = self.create_mode(job);
         Request::Finalize {
             expected_hash: self.opts.expected_hashes_for(job),
-            path: job.dst.clone(),
+            path: job.dst(),
             inplace: job.inplace,
             copy_id: self.copy_id(),
             meta,
@@ -3221,7 +3223,7 @@ impl Worker {
                 // still present, preserve the real metadata/publication error.
                 let partial_missing = match ok(
                     self.dst.call(Request::ProbePartial {
-                        path: job.dst.clone(),
+                        path: job.dst(),
                         copy_id: self.copy_id(),
                     })?,
                     "probe partial after finalize",
@@ -3263,11 +3265,11 @@ impl Worker {
         // during `send`, and the destination is always a separate process, so
         // this order lets both hashes run concurrently.
         self.dst.send(Request::FileHash {
-            path: job.dst.clone(),
+            path: job.dst(),
             source: None,
         })?;
         self.src.send(Request::FileHash {
-            path: job.src.clone(),
+            path: job.src(),
             source: self.source_reference(job),
         })?;
         // Drain both replies even when one endpoint reports a per-file error.
@@ -3313,7 +3315,7 @@ impl Worker {
                     if !self.opts.quiet {
                         self.progress.eprintln(&format!(
                             "syq: {}: changed during transfer, retrying",
-                            job.rel
+                            job.rel()
                         ));
                     }
                     let published = destination_completed.then(|| self.published_entry(job));
@@ -3352,8 +3354,8 @@ impl Worker {
                 results.emit_operation_expected(
                     &crate::results::OperationRecord {
                         action: "transfer_file",
-                        dst: &job.rel_bytes,
-                        src: job.src_rel.as_deref(),
+                        dst: job.rel_bytes(),
+                        src: job.src_rel(),
                         kind: "file",
                         disposition: "succeeded",
                         bytes: Some(job.entry.size),
@@ -3363,12 +3365,12 @@ impl Worker {
                         os_kind: None,
                         message: None,
                     },
-                    self.opts.expected_for(&job.rel_bytes),
+                    self.opts.expected_for(job.rel_bytes()),
                 );
             }
         }
         if !matched && self.opts.verbose > 0 {
-            self.progress.println(&job.rel);
+            self.progress.println(job.rel());
         }
         Ok(())
     }
@@ -3396,13 +3398,13 @@ impl Worker {
         if self.opts.checksum
             || !self
                 .opts
-                .metadata_matches(&job.rel_bytes, &job.entry, destination)
+                .metadata_matches(job.rel_bytes(), &job.entry, destination)
         {
             return Ok(false);
         }
         if let Some(expected) = expected {
             match self.dst.call(Request::ValidateDigest {
-                path: job.dst.clone(),
+                path: job.dst(),
                 expected,
             })? {
                 Response::Ok => {}
@@ -3415,18 +3417,18 @@ impl Worker {
         let response = change_ok(
             self.dst.call(Request::Apply {
                 ops: vec![Op::SetFileMetaIfSame {
-                    path: job.dst.clone(),
+                    path: job.dst(),
                     condition: match job.target_condition {
                         TargetCondition::Any => target_identity(destination),
                         condition => condition,
                     },
-                    meta: self.opts.metadata_for(&job.rel_bytes, &job.entry),
+                    meta: self.opts.metadata_for(job.rel_bytes(), &job.entry),
                     // A hard-link representative is to get new names: the
                     // receiver checks its owner (`fsops::vouch`).
                     flags: self
                         .opts
-                        .metadata_fix_flags(&job.rel_bytes, &job.entry, destination)
-                        | self.opts.ownership_flags(&job.rel_bytes)
+                        .metadata_fix_flags(job.rel_bytes(), &job.entry, destination)
+                        | self.opts.ownership_flags(job.rel_bytes())
                         | (self.publication_flags(job) & flags::REPORT_IDENTITY),
                 }],
             })?,
@@ -3453,7 +3455,7 @@ impl Worker {
         if let Some(expected) = self.opts.expected_hashes_for(job) {
             ok(
                 self.dst.call(Request::ValidateDigest {
-                    path: job.dst.clone(),
+                    path: job.dst(),
                     expected,
                 })?,
                 "validate expected digest",
@@ -3469,7 +3471,7 @@ impl Worker {
                 if self.opts.trusts_size_and_time()
                     && self
                         .opts
-                        .metadata_matches(&job.rel_bytes, &job.entry, destination) =>
+                        .metadata_matches(job.rel_bytes(), &job.entry, destination) =>
             {
                 Ok(true)
             }
@@ -3492,7 +3494,7 @@ impl Worker {
         anyhow::ensure!(
             contents_match || !self.opts.protects_existing_contents() || job.dst_entry.is_none(),
             "{}",
-            self.opts.file_difference_message(&job.rel)
+            self.opts.file_difference_message(job.rel())
         );
         if self.opts.hardlinks && job.entry.nlink > 1 {
             self.opts.hardlink_completions.lock().unwrap().insert(
@@ -3518,11 +3520,11 @@ impl Worker {
                 .expect("preview comparison has a destination");
             if self
                 .opts
-                .metadata_fix_flags(&job.rel_bytes, &job.entry, destination)
+                .metadata_fix_flags(job.rel_bytes(), &job.entry, destination)
                 == 0
                 && !self
                     .opts
-                    .inode_metadata_differs(&job.rel_bytes, &job.entry, destination)
+                    .inode_metadata_differs(job.rel_bytes(), &job.entry, destination)
             {
                 return Ok(());
             }
@@ -3531,7 +3533,7 @@ impl Worker {
         } else {
             // A real copy would rewrite the file in its directory.
             self.opts
-                .note_directory_change(&self.progress, &job.dst, true);
+                .note_directory_change(&self.progress, &job.dst(), true);
             self.progress.add_files(1);
             self.note_replaced(&job);
             self.progress.bytes_done.fetch_add(job.entry.size, Relaxed);
@@ -3547,8 +3549,8 @@ impl Worker {
         if let Some(results) = self.progress.results_writer() {
             results.emit_trace(&crate::results::TraceRecord {
                 action: "transfer_file",
-                dst: &job.rel_bytes,
-                src: job.src_rel.as_deref(),
+                dst: job.rel_bytes(),
+                src: job.src_rel(),
                 kind: "file",
                 bytes,
                 reason,
@@ -3558,15 +3560,15 @@ impl Worker {
             self.progress.println(&if matched {
                 format!(
                     "update metadata {} (requested file metadata differs)",
-                    display(&job.dst)
+                    display(&job.dst())
                 )
             } else if contents_match {
                 format!(
                     "replace file {} (requested file metadata differs, and it cannot be changed in place)",
-                    display(&job.dst)
+                    display(&job.dst())
                 )
             } else {
-                format!("update file {} (contents differ)", display(&job.dst))
+                format!("update file {} (contents differ)", display(&job.dst()))
             });
         }
         Ok(())
