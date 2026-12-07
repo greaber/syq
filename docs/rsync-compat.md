@@ -113,8 +113,12 @@ to the destination or found already up to date there, as rsync does. Syq
 removes them once the whole copy has finished, and none if the copy stopped on
 an error. A file that was skipped, failed, or changed after the copy read it
 stays, as does one whose destination is the source file itself, reached
-through another name, `localhost:`, or a shared network mount; a file syq
-can't remove is an error (exit 23). A dry run removes nothing. Rsync also
+through another name, `localhost:`, or another mount of the same storage
+that shows the same inode numbers, as NFS does; each such file, and each one
+syq can't remove, is an error (exit 23). Through a mount that shows other
+inode numbers, as many SMB, SSHFS, and other FUSE mounts do, syq can't tell
+that the destination is the source and removes it, so don't copy onto a
+source's own storage through one. A dry run removes nothing. Rsync also
 removes the symlinks and special files it copied; syq keeps them, and every
 directory.
 

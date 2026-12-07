@@ -4,17 +4,15 @@
 //! as does every directory, symlink and special file. A dry run removes
 //! nothing.
 //!
-//! Each source's directory is pinned once its registration succeeds, as
-//! registration pins it, and each file is found beneath that directory
-//! without following a symlink. A file is removed only if it is still the
-//! file the copy read: the same device, inode, size and modification time.
-//! Otherwise it stays and the copy reports an error, as rsync does for a file
-//! that changed. So does a file whose destination is the source file itself,
-//! reached by another name or through another machine's view of the same
-//! storage.
+//! Each source's directory is the descriptor its registration holds, and
+//! each file is found beneath that directory without following a symlink. A
+//! file is removed only if it is still the file the copy read: the same
+//! device, inode, size and modification time. Otherwise it stays and the copy
+//! reports an error, as rsync does for a file that changed. So does a file
+//! whose destination is the source file itself, reached by another name or
+//! through another view of the same storage (`same_file`).
 
 use super::Opts;
-use crate::cli::{Args, Location};
 use crate::descriptor_broker::RegisteredRootId;
 use crate::proto::{Entry, Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
 use crate::rooted::{RelativePath, Root};
@@ -54,43 +52,23 @@ struct Settled {
 }
 
 impl SourceRemovals {
-    /// Pin each source's directory as registration pinned it, once
-    /// `registered` holds the roots registration returned for `sources`.
+    /// Pin each source's directory: the descriptor registration of
+    /// `registered` holds in the local source endpoint's `session`, so
+    /// files are removed from the directories the copy read.
     pub(crate) fn pin(
         &self,
-        sources: &[Location],
-        args: &Args,
+        session: &crate::descriptor_broker::DescriptorSessionSlot,
         registered: &[RegisteredSourceRoot],
     ) -> Result<()> {
-        let (base, selections, symlink_policy) = super::source_registration(sources, args);
-        let needs_base = selections
-            .iter()
-            .any(|selection| !crate::fsops::resolve(&selection.path).is_absolute());
-        let selector = crate::fsops::SourceSelector::new(
-            "source base",
-            &base,
-            None,
-            symlink_policy,
-            needs_base,
-        )?;
-        let mut roots = Vec::with_capacity(selections.len());
-        for (selection, registered) in selections.iter().zip(registered) {
-            let path = crate::fsops::resolve(&selection.path);
-            let shown = || format!("pin source {} for removal", path.display());
-            let pinned = crate::fsops::PinnedSource::new(
-                selector.resolve(&path, selection.follow_root, shown)?,
-                false,
-            )
-            .with_context(shown)?;
-            if pinned.relative != registered.selection.relative() {
-                bail!(
-                    "source {} changed while the copy started; nothing was removed",
-                    path.display()
-                );
-            }
+        let mut roots = Vec::with_capacity(registered.len());
+        for registered in registered {
+            let directory = session
+                .acquire(&registered.ticket)
+                .context("pin a source directory for removal")?;
             roots.push(PinnedRoot {
                 id: registered.selection.root(),
-                root: Root::from_directory(pinned.directory).with_context(shown)?,
+                root: Root::from_directory(directory)
+                    .context("pin a source directory for removal")?,
             });
         }
         if self.roots.set(roots).is_err() {
@@ -195,16 +173,16 @@ impl Opts {
 
 /// Whether `destination`, as the destination's scan found it, is the
 /// source file itself. On one machine the device and inode say so. Through
-/// another machine, such as `localhost:` or an NFS or Lustre mount of the
-/// same storage, the device differs, but the inode, size and change time
-/// (or, where a scan reports no change time, modification time) match only
-/// for the same file.
+/// another view of the same storage, such as `localhost:`, an NFS or Lustre
+/// mount, or a second mount of one share on this machine, the device
+/// differs, but the inode, size and change time (or, where a scan reports
+/// no change time, modification time) match only for the same file.
 fn same_file(same_host: bool, source: &Entry, destination: &Entry) -> bool {
     if destination.kind != Kind::File {
         return false;
     }
-    if same_host {
-        return (destination.dev, destination.ino) == (source.dev, source.ino);
+    if same_host && (destination.dev, destination.ino) == (source.dev, source.ino) {
+        return true;
     }
     let ctime = |entry: &Entry| (entry.ctime, entry.ctime_nsec);
     let times_match = if ctime(source) == (0, 0) || ctime(destination) == (0, 0) {
@@ -297,14 +275,26 @@ mod tests {
     }
 
     #[test]
-    fn same_file_across_machines_needs_inode_size_and_change_time() {
+    fn same_file_across_devices_needs_inode_size_and_change_time() {
         let source = file(1, 42, 10, (100, 5), (90, 1));
         // One machine: device and inode decide.
         assert!(same_file(true, &source, &file(1, 42, 99, (0, 0), (0, 0))));
         assert!(!same_file(
             true,
             &source,
+            &file(1, 43, 10, (100, 5), (90, 1))
+        ));
+        // A second mount of the same share on this machine has another
+        // device number; the inode, size and change time still match.
+        assert!(same_file(
+            true,
+            &source,
             &file(2, 42, 10, (100, 5), (90, 1))
+        ));
+        assert!(!same_file(
+            true,
+            &source,
+            &file(2, 42, 10, (100, 6), (90, 1))
         ));
         // Another machine's view: its device differs.
         assert!(same_file(

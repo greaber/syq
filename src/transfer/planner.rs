@@ -121,6 +121,9 @@ pub(super) struct Planner<'a> {
     /// final-destination conflict checks. Restricted transfers use the
     /// same slot only for their missing destination root.
     pub(super) create_root: Option<(PathBytes, TargetCondition, bool)>,
+    /// -i: list the destination root as `cd+++++++++ ./` once `create_root`
+    /// creates it.
+    pub(super) itemize_new_root: bool,
     pub(super) destination_anchor: &'a DestinationAnchorSlot,
     pub(super) use_operator_anchor: bool,
     /// --files-from: listed directories are created even without -r (which
@@ -2050,6 +2053,9 @@ impl Planner<'_> {
                         dev: anchor.dev,
                         ino: anchor.ino,
                     };
+                    if self.itemize_new_root {
+                        self.progress.println(&itemize::new_directory(b""));
+                    }
                 }
                 self.destination_anchor
                     .set(anchor)
@@ -2064,6 +2070,9 @@ impl Planner<'_> {
                 let created = mkdir_root(self.dst, (&root, &self.shown_dst_root), condition, mode)
                     .map_err(|error| new_root_refused(error, condition, &self.shown_dst_root))?;
                 self.mutation_root_condition = target_identity(&created);
+                if self.itemize_new_root {
+                    self.progress.println(&itemize::new_directory(b""));
+                }
             }
         }
         // Validated: from here on they are ordinary entries (the one that is
@@ -2450,6 +2459,9 @@ impl Planner<'_> {
                 ));
             }
             self.progress.files_excluded.fetch_add(1, Relaxed);
+            // --remove-source-files keeps the file and reports it, as it
+            // does a file reached through another machine.
+            opts.settled_source_file(&src_path, &source, &e, dst_entry.as_ref());
             if self.track_claims && !contested {
                 // Nothing will be written here; let another source have it.
                 self.dst_seen.insert(dst_path, Claim::Weak);
@@ -5282,6 +5294,7 @@ impl Planner<'_> {
                         if opts.itemize {
                             me.progress.println(&itemize::deleting(
                                 strip_dst_root(p, &me.dst_root).unwrap_or(rel.as_bytes()),
+                                rmdir,
                             ));
                         } else if opts.verbose > 0 {
                             me.progress
@@ -5315,6 +5328,7 @@ impl Planner<'_> {
                             if opts.itemize {
                                 me.progress.println(&itemize::deleting(
                                     strip_dst_root(p, &me.dst_root).unwrap_or(rel.as_bytes()),
+                                    rmdir,
                                 ));
                             } else if opts.verbose > 0 {
                                 me.progress.println(&format!("deleting {rel}"));

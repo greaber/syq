@@ -265,9 +265,10 @@ pub(crate) fn new_directory(name: &[u8]) -> String {
 }
 
 /// The line for a deleted destination entry; `name` is below the
-/// destination root.
-pub(crate) fn deleting(name: &[u8]) -> String {
-    format!("{:<11} {}", "*deleting", escaped(name))
+/// destination root. A directory's name ends with `/`, as rsync shows it.
+pub(crate) fn deleting(name: &[u8], directory: bool) -> String {
+    let slash = if directory { "/" } else { "" };
+    format!("{:<11} {}{slash}", "*deleting", escaped(name))
 }
 
 /// The line for a hard link to an already copied file.
@@ -293,7 +294,8 @@ mod tests {
         // An escape already in the name stays distinguishable.
         assert_eq!(escaped(b"a\\#012b\\c"), "a\\#134#012b\\c");
         assert_eq!(new_directory(b"d\ne"), "cd+++++++++ d\\#012e/");
-        assert_eq!(deleting(b"x\ry"), "*deleting   x\\#015y");
+        assert_eq!(deleting(b"x\ry", false), "*deleting   x\\#015y");
+        assert_eq!(deleting(b"d\ne", true), "*deleting   d\\#012e/");
         assert_eq!(
             hardlink(b"a\nb", b"c\td"),
             "hf+++++++++ a\\#012b => c\\#011d"

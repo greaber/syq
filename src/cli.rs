@@ -1434,7 +1434,8 @@ fn relative_sources(paths: &[String]) -> Result<RelativeSources> {
         if normalized.is_empty() {
             bail!("-R: {source} keeps no path at the destination; to copy a directory's contents, leave out -R");
         }
-        if kept.ends_with(b"/") {
+        // `dir/` and `dir/.` name a directory, as they do for rsync.
+        if kept.ends_with(b"/") || kept.ends_with(b"/.") {
             directories.push(normalized.clone());
         }
         lines.push(normalized);

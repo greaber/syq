@@ -1438,6 +1438,10 @@ fn rsync_relative_sources_become_a_kept_path_list() {
     // `a/b/` must name a directory, not a symlink -R would copy as a link.
     assert_eq!(args.relative_directories, [b"a/b".to_vec()]);
     assert!(args.files_from.is_some() && args.relative);
+    // So must `a/b/.`, although the `.` is dropped from the kept path.
+    let args = parse(&["-R", "a/b/.", "c", "dst/"]).unwrap();
+    assert_eq!(args.files_from_lines, [b"a/b".to_vec(), b"c".to_vec()]);
+    assert_eq!(args.relative_directories, [b"a/b".to_vec()]);
     let args = parse(&["-R", "/usr/./lib/x", "/usr/./share", "dst/"]).unwrap();
     assert_eq!(args.paths, ["/usr/", "dst/"]);
     assert_eq!(

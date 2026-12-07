@@ -697,7 +697,14 @@ fn itemize_lists_each_change_in_rsync_format() {
     set_mtime(&t.path("src/file"), 1_600_000_100);
     fs::set_permissions(t.path("src/sub/nested"), fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(t.path("dst/extra"), b"extra").unwrap();
+    fs::create_dir_all(t.path("dst/gone/empty")).unwrap();
+    let preview = run_ok(&["-a", "-n", "-i", "--delete", &t.s("src/"), &t.s("dst/")]);
     let out = run_ok(&["-a", "-i", "--delete", &t.s("src/"), &t.s("dst/")]);
+    // A deleted directory is shown with a trailing slash, as rsync shows it.
+    for line in ["*deleting   gone/empty/", "*deleting   gone/"] {
+        assert!(out.lines().any(|l| l == line), "{line}: {out}");
+        assert!(preview.lines().any(|l| l == line), "{line}: {preview}");
+    }
     let lines = sorted(stdout_lines(&syq(&[
         "-a",
         "-i",
@@ -791,6 +798,14 @@ fn relative_refuses_copies_into_kept_paths() {
     }
     assert_eq!(files(&t.path("base/a")), ["a/file"]);
     assert_eq!(read(&t.path("base/b/c")), b"file");
+    // A destination that already holds a kept file's hard link is not a
+    // copy into itself: the file is already there.
+    write(&t.path("base/docs/a.txt"), b"doc");
+    fs::create_dir_all(t.path("base/backup/docs")).unwrap();
+    fs::hard_link(t.path("base/docs/a.txt"), t.path("base/backup/docs/a.txt")).unwrap();
+    let out = run_in("base", &["docs/a.txt", "backup/"]);
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path("base/backup/docs/a.txt")), b"doc");
     // On a filesystem that ignores letter case, another spelling of a kept
     // path is the same directory.
     write(&t.path("base/photos/p.jpg"), b"photo");
@@ -829,6 +844,17 @@ fn relative_refuses_a_trailing_slash_on_a_symlink() {
     );
     assert!(fs::symlink_metadata(t.path("base/slash/link")).is_err());
     assert_eq!(read(&t.path("base/slash/target/file")), b"file");
+    // `file/.` names a directory too: a file there is an error, and
+    // --remove-source-files does not remove it.
+    let out = run_in(&["--remove-source-files", "target/file/.", "dot/"]);
+    assert_eq!(out.status.code(), Some(23), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("not a directory"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(read(&t.path("base/target/file")), b"file");
+    assert!(!t.path("base/dot/target/file").exists());
     // Without the slash the link is copied as a link.
     let out = run_in(&["link", "plain/"]);
     assert_output_ok(&out);
@@ -899,6 +925,28 @@ fn remove_source_files_keeps_a_file_pushed_onto_itself() {
     );
     assert_eq!(read(&t.path("src/a")), b"a");
     assert_eq!(read(&t.path("src/sub/b")), b"b");
+}
+
+#[test]
+fn remove_source_files_keeps_a_file_copied_onto_its_hard_link() {
+    let t = Tmp::new();
+    write(&t.path("src/a"), b"a");
+    write(&t.path("src/b"), b"b");
+    fs::create_dir(t.path("dst")).unwrap();
+    fs::hard_link(t.path("src/a"), t.path("dst/a")).unwrap();
+    // On one machine the planner finds the destination is the source file
+    // and skips it; the source stays and is reported, as through SSH.
+    let out = syq(&["-a", "--remove-source-files", &t.s("src/"), &t.s("dst/")]);
+    assert_eq!(out.status.code(), Some(23), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("not removing source")
+            && stderr_of(&out).contains("the destination is the same file"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(files(&t.path("src")), ["a"]);
+    assert_eq!(read(&t.path("dst/a")), b"a");
+    assert_eq!(read(&t.path("dst/b")), b"b");
 }
 
 #[cfg(debug_assertions)]
@@ -983,4 +1031,29 @@ fn itemize_escapes_names_and_names_what_it_copies() {
     write(&t.path("one/file"), b"file");
     let out = stdout_lines(&syq(&["-a", "-i", &t.s("one/file"), &t.s("renamed")]));
     assert_eq!(out, [">f+++++++++ file"]);
+    // With two sources the root is created once their names are checked:
+    // listed once it is, and not at all when they collide.
+    write(&t.path("other/extra"), b"extra");
+    let live = stdout_lines(&syq(&[
+        "-a",
+        "-i",
+        &t.s("one/"),
+        &t.s("other/"),
+        &t.s("both/"),
+    ]));
+    assert_eq!(
+        live.first().map(String::as_str),
+        Some("cd+++++++++ ./"),
+        "{live:?}"
+    );
+    assert_eq!(live.iter().filter(|l| *l == "cd+++++++++ ./").count(), 1);
+    write(&t.path("clash/file"), b"other file");
+    let out = syq(&["-a", "-i", &t.s("one/"), &t.s("clash/"), &t.s("never/")]);
+    assert!(!out.status.success(), "{}", stderr_of(&out));
+    assert!(
+        !stdout_lines(&out).iter().any(|l| l == "cd+++++++++ ./"),
+        "{:?}",
+        stdout_lines(&out)
+    );
+    assert!(!t.path("never").exists());
 }

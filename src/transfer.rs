@@ -3656,9 +3656,11 @@ fn run_transfer(
         .set(registered_sources)
         .expect("source roots set once");
     if let Some(removals) = &opts.source_removals {
+        let Endpoint::Local { descriptor_session } = &src_ep else {
+            bail!("--remove-source-files supports only local sources");
+        };
         removals.pin(
-            srcs,
-            &args,
+            descriptor_session,
             source_roots.get().expect("source roots registered"),
         )?;
     }
@@ -4643,13 +4645,16 @@ fn run_transfer(
         );
     }
     // With -i, a destination directory the copy creates for a source's
-    // contents is listed first, live or previewed, as rsync lists it.
-    if opts.itemize
-        && (create_root || dry_run_creates_root)
+    // contents is listed first, live or previewed, as rsync lists it. One
+    // the planner creates after its conflict checks is listed once it is
+    // created (`Planner::itemize_new_root`).
+    let itemize_new_root = opts.itemize
         && srcs.iter().any(Location::copies_contents)
         && args.files_from.is_none()
-        && args.native_mapping.is_none()
-    {
+        && args.native_mapping.is_none();
+    let root_creation_deferred = defer_operator_directory_creation
+        || (!use_operator_anchor && create_root && defer_destination_mutations);
+    if itemize_new_root && ((create_root && !root_creation_deferred) || dry_run_creates_root) {
         progress.println(&itemize::new_directory(b""));
     }
 
@@ -5139,6 +5144,7 @@ fn run_transfer(
         } else {
             None
         },
+        itemize_new_root: itemize_new_root && root_creation_deferred,
         destination_anchor: &destination_anchor,
         use_operator_anchor,
         keep_dirs: args.files_from.is_some() || args.native_mapping.is_some(),
@@ -5760,24 +5766,29 @@ fn run_transfer(
 /// part of each copy's path and its ancestors are compared with the kept
 /// paths by device and inode, so another spelling of a kept path, through a
 /// symlink or in other letter case on a case-insensitive filesystem, is
-/// still found. Anything it cannot tell counts as inside.
+/// still found. A kept file's own copy may already be that file, or a hard
+/// link of it. Anything it cannot tell counts as inside.
 fn relative_outputs_inside_kept_paths(base: &[u8], destination: &[u8], kept: &[PathBytes]) -> bool {
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     let base = crate::fsops::resolve(base);
-    let mut sources = std::collections::HashSet::new();
+    // Each kept path's identity, and whether it is a directory.
+    let mut sources = std::collections::HashMap::new();
+    let mut identities = Vec::with_capacity(kept.len());
     for kept in kept {
         match std::fs::symlink_metadata(base.join(OsStr::from_bytes(kept))) {
             Ok(metadata) => {
-                sources.insert((metadata.dev(), metadata.ino()));
+                let identity = (metadata.dev(), metadata.ino());
+                sources.insert(identity, metadata.is_dir());
+                identities.push(Some(identity));
             }
             // The copy reports a missing kept path; nothing lands inside it.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => identities.push(None),
             Err(_) => return true,
         }
     }
     let destination = crate::fsops::resolve(destination);
-    kept.iter().any(|kept| {
+    kept.iter().zip(identities).any(|(kept, own)| {
         let output = destination.join(OsStr::from_bytes(kept));
         let mut existing = output.as_path();
         let resolved = loop {
@@ -5798,10 +5809,17 @@ fn relative_outputs_inside_kept_paths(base: &[u8], destination: &[u8], kept: &[P
                 Err(_) => return true,
             }
         };
+        // A kept directory, or another kept path's file. A kept file's copy
+        // onto that file itself or a hard link of it writes nothing.
         resolved
             .ancestors()
             .any(|ancestor| match std::fs::metadata(ancestor) {
-                Ok(metadata) => sources.contains(&(metadata.dev(), metadata.ino())),
+                Ok(metadata) => {
+                    let identity = (metadata.dev(), metadata.ino());
+                    sources
+                        .get(&identity)
+                        .is_some_and(|is_dir| *is_dir || Some(identity) != own)
+                }
                 Err(_) => true,
             })
     })

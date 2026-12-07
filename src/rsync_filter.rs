@@ -456,6 +456,10 @@ fn emit_class(out: &mut Vec<u8>, negated: bool, items: &[ClassItem]) {
             set[usize::from(byte)] = true;
         }
     }
+    // Neither rsync nor the gitignore matcher matches `/` with a class, and
+    // a `/` written into the line (from a range such as `.-0`) would anchor
+    // the pattern to the transfer root.
+    set[usize::from(b'/')] = false;
     let close = std::mem::take(&mut set[usize::from(b']')]);
     let dash = std::mem::take(&mut set[usize::from(b'-')]);
     out.push(b'[');
@@ -988,6 +992,37 @@ mod tests {
                     String::from_utf8_lossy(name)
                 );
             }
+        }
+    }
+
+    /// A range that spans `/` matches below the top level too: the `/` is
+    /// left out of the line, so it does not anchor the pattern.
+    #[test]
+    fn character_ranges_spanning_a_slash_do_not_anchor() {
+        let rules = rules(&[exclude("[.-0]x")]);
+        let lines = rules.gitignore_lines(None);
+        assert!(lines.iter().all(|line| !line.contains('/')), "{lines:?}");
+        let matcher = crate::scan::build_ignore(&lines).unwrap().unwrap();
+        for (path, excluded) in [
+            (b"0x".as_slice(), true),
+            (b".x", true),
+            (b"sub/0x", true),
+            (b"sub/.x", true),
+            (b"sub/ax", false),
+            (b"0/x", false),
+        ] {
+            assert_eq!(
+                crate::scan::path_is_ignored(&matcher, path, false),
+                excluded,
+                "{lines:?}: {:?}",
+                String::from_utf8_lossy(path)
+            );
+            assert_eq!(
+                rsync_excludes(&rules, &components(path), false, 0),
+                excluded,
+                "{:?}",
+                String::from_utf8_lossy(path)
+            );
         }
     }
 
