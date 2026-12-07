@@ -3873,7 +3873,6 @@ impl Engine {
         let (donor, output, size) = (existing.clone(), staged.clone(), before.len());
         tokio::task::spawn_blocking(move || crate::fsops::copy_from_donor(&donor, &output, size))
             .await??;
-        staged.set_len(size)?;
         let after = existing.metadata()?;
         anyhow::ensure!(
             (

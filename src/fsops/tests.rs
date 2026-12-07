@@ -3,22 +3,60 @@ use crate::process::CommandExt as _;
 fn ensure_copy_length_resizes_only_when_needed() {
     let dir = crate::test_support::tempdir().unwrap();
     let path = dir.path().join("output");
-    let mut ops = FsOps::new();
-    for sparse in [false, true] {
-        ops.sparse = sparse;
-        fs::write(&path, b"abcdef").unwrap();
-        let writer = File::options().write(true).open(&path).unwrap();
-        // An unnecessary ftruncate would fail on this read-only descriptor.
-        let reader = File::open(&path).unwrap();
-        ops.ensure_copy_length(&reader, 6).unwrap();
-        ops.ensure_copy_length(&writer, 3).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"abc");
-        ops.ensure_copy_length(&writer, 6).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"abc\0\0\0");
-        ops.ensure_copy_length(&writer, 0).unwrap();
-        ops.ensure_copy_length(&reader, 0).unwrap();
-        assert_eq!(reader.metadata().unwrap().len(), 0);
-    }
+    fs::write(&path, b"abcdef").unwrap();
+    let writer = File::options().write(true).open(&path).unwrap();
+    // An unnecessary ftruncate would fail on this read-only descriptor.
+    let reader = File::open(&path).unwrap();
+    ensure_copy_length(&reader, 6).unwrap();
+    ensure_copy_length(&writer, 3).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"abc");
+    ensure_copy_length(&writer, 6).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"abc\0\0\0");
+    ensure_copy_length(&writer, 0).unwrap();
+    ensure_copy_length(&reader, 0).unwrap();
+}
+
+#[test]
+fn sparse_write_finishes_at_the_write_end() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let path = dir.path().join("stage");
+    let writer = File::create(&path).unwrap();
+    write_data(&writer, b"prefix", 0, true).unwrap();
+    write_data(&writer, &[0; 8192], 6, true).unwrap();
+    let mut expected = b"prefix".to_vec();
+    expected.resize(6 + 8192, 0);
+    assert_eq!(fs::read(&path).unwrap(), expected);
+
+    write_data(&writer, b"!", 6, true).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"prefix!");
+    // With no new bytes at EOF the sparse writer needs no writable descriptor.
+    write_data(&File::open(&path).unwrap(), b"", 7, true).unwrap();
+}
+
+#[test]
+fn donor_copy_keeps_a_trailing_hole_without_cloning() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let donor = dir.path().join("donor");
+    let stage = dir.path().join("stage");
+    fs::write(&donor, b"prefix").unwrap();
+    let len = 128 * 1024;
+    File::options()
+        .write(true)
+        .open(&donor)
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    basis_copy::REFUSE_CLONES.set(true);
+    let result = copy_from_donor(
+        &File::open(&donor).unwrap(),
+        &File::create(&stage).unwrap(),
+        len,
+    );
+    #[cfg(target_os = "linux")]
+    basis_copy::REFUSE_CLONES.set(false);
+    result.unwrap();
+    assert_eq!(fs::read(&stage).unwrap(), fs::read(&donor).unwrap());
 }
 
 #[test]

@@ -1283,7 +1283,7 @@ impl FsOps {
         })?;
         writing.bytes(written);
         drop(writing);
-        self.ensure_copy_length(file, patch.len)?;
+        ensure_copy_length(file, patch.len)?;
         check_written_file(&target.root, Some(dev), file, &target.label)?;
         let current = file.metadata()?;
         finish_updated_metadata(target, file, &current, &patch.meta, patch.flags)?;
@@ -1434,7 +1434,7 @@ impl FsOps {
             }
             (None, None) => {}
         }
-        self.ensure_copy_length(file, patch.len)?;
+        ensure_copy_length(file, patch.len)?;
         Ok(())
     }
 
