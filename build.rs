@@ -8,9 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Repository paths that affect the compiled `syq` binary (plus `schemas`,
 /// currently `include_str!`-ed only under `#[cfg(test)]`). Keep this in sync
-/// with compile-time inputs in `src/` and `build.rs` so edits to docs, scripts,
-/// workflows, or `tests/` neither rerun `build.rs` nor dirty
-/// `SYQ_BUILD_IDENTITY`.
+/// with non-test compile-time inputs (`#[path]`, `include_str!`,
+/// `include_bytes!`, `cc::Build`, and any path dependencies or workspace
+/// crates) in `src/` and `build.rs` so edits to docs, scripts, workflows, or
+/// `tests/` neither rerun `build.rs` nor dirty `SYQ_BUILD_IDENTITY`.
 const BINARY_INPUTS: &[&str] = &[
     "src",
     "schemas",
@@ -224,21 +225,13 @@ fn working_tree_hash() -> Option<String> {
         content.extend_from_slice(name);
         content.push(0);
         let path = String::from_utf8_lossy(name);
-        if let Ok(meta) = fs::symlink_metadata(path.as_ref()) {
-            if meta.file_type().is_symlink() {
-                content.push(b'l');
-                if let Ok(target) = fs::read_link(path.as_ref()) {
-                    let target = target.to_string_lossy();
-                    content.extend_from_slice(&(target.len() as u64).to_le_bytes());
-                    content.extend_from_slice(target.as_bytes());
-                }
-            } else {
-                content.push(b'f');
-                if let Ok(bytes) = fs::read(path.as_ref()) {
-                    content.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                    content.extend_from_slice(&bytes);
-                }
-            }
+        // Follow symlinks via `fs::read` so editing an untracked/newly-staged
+        // symlink's target file changes the hash (matching Cargo's symlink-
+        // following directory watch and rustc's compiled bytes).
+        if let Ok(bytes) = fs::read(path.as_ref()) {
+            content.push(b'f');
+            content.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            content.extend_from_slice(&bytes);
         }
         content.push(0);
     }

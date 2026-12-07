@@ -397,6 +397,26 @@ fn binary_inputs_are_watched_and_hashed_while_non_binary_edits_are_ignored() {
     assert_eq!(identity(&run()), clean_expected);
     git(&["reset", "-q", "--", "src/new.rs"]);
 
+    // Untracked/newly-staged symlinks hash the target file's content so edits
+    // to the target produce a distinct build identity.
+    #[cfg(unix)]
+    {
+        write("docs/linked.rs", "pub fn linked() -> u32 { 1 }\n");
+        std::os::unix::fs::symlink("../docs/linked.rs", package.join("src/linked.rs")).unwrap();
+        let link_v1 = identity(&run());
+        assert_dirty(&link_v1, &head);
+        git(&["add", "src/linked.rs"]);
+        assert_eq!(identity(&run()), link_v1);
+        write("docs/linked.rs", "pub fn linked() -> u32 { 2 }\n");
+        let link_v2 = identity(&run());
+        assert_dirty(&link_v2, &head);
+        assert_ne!(link_v1, link_v2);
+        fs::remove_file(package.join("src/linked.rs")).unwrap();
+        fs::remove_file(package.join("docs/linked.rs")).unwrap();
+        git(&["reset", "-q", "--", "src/linked.rs"]);
+        assert_eq!(identity(&run()), clean_expected);
+    }
+
     // Unstaged `mv` and staged `git mv` also produce the same dirty identity.
     fs::rename(package.join("src/main.rs"), package.join("src/moved.rs")).unwrap();
     let unstaged_mv = identity(&run());
