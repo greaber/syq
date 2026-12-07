@@ -50,8 +50,19 @@ pub(crate) use partial::SeedAccess;
 /// Copy the first `len` bytes of `input` into `output`, which this receiver
 /// created: by cloning where the filesystem can, or else by copying `input`'s
 /// data in the kernel or through a bounded buffer, keeping its holes.
+/// Establish the requested length even when the donor ends in a hole.
 pub(crate) fn copy_from_donor(input: &File, output: &File, len: u64) -> Result<()> {
-    basis_copy::seed(input, output, len, || Ok(()))
+    basis_copy::seed(input, output, len, || Ok(()))?;
+    ensure_copy_length(output, len)?;
+    Ok(())
+}
+
+/// On XFS even a same-size truncate can wait for buffered writes.
+fn ensure_copy_length(file: &File, size: u64) -> io::Result<()> {
+    if file.metadata()?.len() != size {
+        file.set_len(size)?;
+    }
+    Ok(())
 }
 
 /// Clone all of `input` into `output`, if the filesystem can.
@@ -3942,7 +3953,7 @@ fn observed_write(
 fn write_data(file: &File, data: &[u8], off: u64, sparse: bool) -> std::io::Result<()> {
     if sparse {
         crate::sparse::write_at(file, data, off, false)?;
-        crate::sparse::set_len(file, off + data.len() as u64)
+        ensure_copy_length(file, off + data.len() as u64)
     } else {
         file.write_all_at(data, off)
     }

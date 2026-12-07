@@ -773,14 +773,6 @@ impl FsOps {
         }
     }
 
-    pub(super) fn ensure_copy_length(&self, file: &File, size: u64) -> io::Result<()> {
-        // On XFS even a same-size truncate can wait for buffered writes.
-        if file.metadata()?.len() != size {
-            self.set_copy_length(file, size)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn preallocate_new_partial(&mut self, file: &File, size: u64) -> Result<()> {
         if self.sparse {
             return crate::sparse::set_len(file, size).context("set sparse partial length");
@@ -852,14 +844,14 @@ impl FsOps {
                     if looks_only {
                         return Ok(Preparation::default());
                     }
-                    self.ensure_copy_length(&held.file, size).with_context(|| {
+                    ensure_copy_length(&held.file, size).with_context(|| {
                         format!("resize confined file {}", target.label.display())
                     })?;
                     stages::declare(stages::of(self.stage_scope, &target, copy_id, true), size);
                     (held.file, held.in_use)
                 }
                 Some(InplaceOutput::Updated(file, in_use)) => {
-                    self.ensure_copy_length(&file, size).with_context(|| {
+                    ensure_copy_length(&file, size).with_context(|| {
                         format!("resize confined file {}", target.label.display())
                     })?;
                     (file, in_use)
@@ -1419,7 +1411,7 @@ impl FsOps {
                 "staged comparison basis",
             )?;
             // Never replace an existing partial with an older final-file donor.
-            self.ensure_copy_length(&output, len)?;
+            ensure_copy_length(&output, len)?;
             let in_use = stages::hold(
                 stages::of(self.stage_scope, &target, copy_id, false),
                 &relative,
@@ -1517,7 +1509,7 @@ impl FsOps {
                 }
             }
         }
-        self.ensure_copy_length(&output, len)?;
+        ensure_copy_length(&output, len)?;
         let in_use = stages::hold(
             stages::of(self.stage_scope, &target, copy_id, false),
             &relative,
@@ -2054,7 +2046,7 @@ impl FsOps {
                 prepared.advance(size - remaining, prepare);
             }
             drop(prepared);
-            self.ensure_copy_length(&d, size)?;
+            ensure_copy_length(&d, size)?;
         }
         if inplace {
             // Creation can return a writable descriptor for a read-only mode.

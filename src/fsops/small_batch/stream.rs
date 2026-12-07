@@ -476,7 +476,7 @@ impl FsOps {
             .stage
             .as_ref()
             .context("streamed patch has no stage")?;
-        self.ensure_copy_length(&stage.file, stream.patch.len)?;
+        ensure_copy_length(&stage.file, stream.patch.len)?;
         check_written_file(
             &stage.target.root,
             Some(stage.created.dev()),
