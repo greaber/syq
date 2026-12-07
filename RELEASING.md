@@ -32,11 +32,15 @@ The Python SDK shares the version of the syq release it pins and uses
    and deny verified actions generally. This narrow exception lets the release
    exchange GitHub OIDC identity for a crates.io credential without broadening
    the Actions trust boundary beyond the one official Rust action it needs.
-4. Publish the first `syq` version to crates.io manually, then add a GitHub
-   trusted publisher for repository `greaber/syq`, workflow `release.yml`, and
-   environment `release`. Do not put a long-lived crates.io token in GitHub
-   secrets. After the first automated publication succeeds, enable
-   trusted-publishing-only mode on crates.io and revoke the bootstrap token.
+4. Each release publishes five crates: `syq-expr`, `syq-proto`, `syq-rooted`,
+   `syq-tune`, and `syq`. Trusted publishing cannot create a crate, so publish
+   a first version of each new crate to crates.io manually, at a version below
+   the next release's so that the release workflow still publishes that one.
+   Then add a GitHub trusted publisher to each of the five crates for
+   repository `greaber/syq`, workflow `release.yml`, and environment `release`.
+   Do not put a long-lived crates.io token in GitHub secrets. After the first
+   automated publication succeeds, enable trusted-publishing-only mode on each
+   crate and revoke the bootstrap token.
 5. Create a dedicated SSH deploy key for `greaber/homebrew-tap`. Install its
    public half on that repository with write access and supply its private
    half as `HOMEBREW_TAP_DEPLOY_KEY` in the protected `release` environment.
@@ -152,8 +156,11 @@ skips C warnings and runs no tests.
 For an already-prepared version with matching evidence, start at step 2. A new
 release request does not require another preparation PR or another test run.
 
-1. Update the package version in `Cargo.toml`, run `cargo check` to refresh
-   `Cargo.lock`, then run the normal locked checks to validate it. Finalize the
+1. Update the version in `Cargo.toml`: `version` under `[workspace.package]`
+   and the four exact `=<version>` requirements of `syq-expr`, `syq-proto`,
+   `syq-rooted`, and `syq-tune` under `[workspace.dependencies]`. Run
+   `cargo check` to refresh `Cargo.lock`, then run the normal locked checks to
+   validate it. Finalize the
    `Unreleased` entry in `CHANGELOG.md` with the version and release date,
    checking it against the changes since the previous release. Use that entry
    to write the curated introduction and breaking-change notes in
@@ -221,7 +228,9 @@ release request does not require another preparation PR or another test run.
    candidate or an eligible first-parent ancestor, from this repository's
    `master`, to succeed and carry that certificate in its current attempt.
    `scripts/release_test_inputs.py` permits reuse only across changes to the syq
-   package version in Cargo.toml/Cargo.lock and recognized prose: root project
+   version in Cargo.toml/Cargo.lock (the workspace version, with the workspace
+   crates' requirements and lock entries moving to the same version) and
+   recognized prose: root project
    guides, changelog, release notes, and Markdown under docs except the executable
    examples in mappings.md, automation.md, and commands/map.md. It compares all
    remaining committed inputs. Changes to those examples require successful
@@ -265,7 +274,8 @@ release request does not require another preparation PR or another test run.
    all three full-suite workflow certifications; an SSH tag-signing key registered with
    GitHub; the selected-Actions allowlist; the protected `release` environment,
    tag policy, variables, and secret names; and absence of the tag or version
-   from GitHub, crates.io, and the Homebrew tap. It makes no local or remote
+   from GitHub, from each of the five crates on crates.io, which must already
+   exist there (setup step 4), and from the Homebrew tap. It makes no local or remote
    changes. Do not wait for candidate binary builds once these checks pass:
    the tag workflow waits for the candidate binaries and source crate. Then create and push a signed annotated tag matching the package
    version. Its signing key and email must be configured on your GitHub account
@@ -301,8 +311,10 @@ release request does not require another preparation PR or another test run.
    the separate manifest of zstd archives (Ed25519 over RFC 8785 canonical
    JSON), and exact asset-inventory checks, also finish before publication. The
    job creates provenance attestations, uploads a draft, checks every uploaded
-   byte, publishes it, publishes the matching source package to
-   crates.io with a short-lived OIDC credential, and finally updates the tap.
+   byte, publishes it, publishes the five matching source crates to crates.io
+   with a short-lived OIDC credential (`syq-expr`, `syq-proto`, `syq-rooted`,
+   and `syq-tune`, then `syq`, which requires their exact versions), and
+   finally updates the tap.
    Once the entire release workflow succeeds, the Python SDK preparation
    workflow opens and merges a pull request for the matching SDK release using
    this immutable syq manifest. The `$syq-release` flow waits for the exact
@@ -319,8 +331,9 @@ release request does not require another preparation PR or another test run.
    ```
 
    The report correlates the exact tag commit, release runs and pending
-   environments, GitHub release state, crates.io, the matching PyPI SDK version,
-   and the Homebrew formula without modifying any of them. The timing report
+   environments, GitHub release state, each crate on crates.io, the matching
+   PyPI SDK version, and the Homebrew formula without modifying any of them.
+   The timing report
    reconstructs the observable GitHub wall-clock window and the duration of
    each workflow, job, and (in JSON) step. Workflow and job times can overlap
    and should not be added together.

@@ -940,7 +940,8 @@ fn remove_pinned(name: &PinnedName, held_directory: Option<&File>) -> Result<Rem
 /// outcomes already arise from an unrelated process removing the entry, so
 /// the race is not serialized.
 fn unlink_pinned(name: &PinnedName, directory: bool) -> Result<RemovePinnedOutcome> {
-    let entry = crate::rooted::RemovalEntry::new(name.parent.file(), &name.name);
+    let entry = crate::rooted::RemovalEntry::new(name.parent.file(), &name.name)
+        .context("check pinned removal name")?;
     let current = match entry.metadata() {
         Ok(metadata) => identity_from_root(metadata),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

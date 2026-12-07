@@ -172,24 +172,9 @@ pub(crate) fn is_resumable_partial_name(name: &OsStr) -> bool {
     is_partial_name(name) || is_s3_partial_name(name)
 }
 
-pub(super) const RECOVERY_PREFIX: &str = ".syq-swap-";
-
-pub(crate) fn recovery_name(process: u32, counter: u64) -> String {
-    format!("{RECOVERY_PREFIX}{process}-{counter}")
-}
-
-/// Names used for displaced entries during interrupted replacement. Keep
-/// this separate from resumable partials: clean-partials must not remove them.
-pub fn is_recovery_name(name: &OsStr) -> bool {
-    let Some(suffix) = name.as_bytes().strip_prefix(RECOVERY_PREFIX.as_bytes()) else {
-        return false;
-    };
-    let mut fields = suffix.split(|byte| *byte == b'-');
-    let decimal = |field: Option<&[u8]>| {
-        field.is_some_and(|field| !field.is_empty() && field.iter().all(u8::is_ascii_digit))
-    };
-    decimal(fields.next()) && decimal(fields.next()) && fields.next().is_none()
-}
+pub use syq_rooted::is_recovery_name;
+#[cfg(test)]
+pub(crate) use syq_rooted::recovery_name;
 
 pub fn is_partial_name(name: &OsStr) -> bool {
     let name = name.as_bytes();

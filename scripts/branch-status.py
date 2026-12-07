@@ -56,7 +56,7 @@ BASELINE = [
     ("fmt", ["cargo", "fmt", "--all", "--", "--check"]),
     ("clippy", ["cargo", "clippy", "--locked", "--all-targets", "--all-features", "--", "-D",
                 "warnings"]),
-    ("unit-tests", ["cargo", "nextest", "run", "--locked", "--bin", "syq"]),
+    ("unit-tests", ["cargo", "nextest", "run", "--locked", "--workspace", "--lib", "--bins"]),
 ]
 CHANGE_CODES = {"M", "A", "D", "R", "C", "T"}
 UNFINISHED = ("queued", "in_progress", "pending", "waiting", "requested")

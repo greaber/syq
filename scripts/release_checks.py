@@ -20,6 +20,9 @@ REPOSITORY = "greaber/syq"
 # The check runs a native release requires beyond the full-suite certificates.
 # release.yml passes the same list to verify-release-tag.py.
 REQUIRED_CHECKS = ("rust", "sdks", "macos", "linux-arm64", "conformance")
+# The crates each release publishes to crates.io, in the order release.yml
+# publishes them: syq last, after the workspace crates it pins.
+CRATES = ("syq-expr", "syq-proto", "syq-rooted", "syq-tune", "syq")
 
 
 def run(*args):

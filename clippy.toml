@@ -2,9 +2,10 @@
 # there needs a descriptor-inheritance design before it can pass Clippy.
 disallowed-methods = [
     "std::process::Command::new",
-    "syq::process::CommandExt::spawn_guarded",
-    "syq::process::CommandExt::status_guarded",
-    "syq::process::CommandExt::capture_output",
+    # `syq::process` exists in the `syq` binary target, not in `syq` lib or subcrates.
+    { path = "syq::process::CommandExt::spawn_guarded", allow-invalid = true },
+    { path = "syq::process::CommandExt::status_guarded", allow-invalid = true },
+    { path = "syq::process::CommandExt::capture_output", allow-invalid = true },
     "std::process::Command::spawn",
     "std::process::Command::output",
     "std::process::Command::status",

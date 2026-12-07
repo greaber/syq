@@ -1,0 +1,24 @@
+[package]
+name = "syq-expr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Typed three-valued file selection expression parser, evaluator, and S3 pushdown planner for syq"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+include = [
+    "/src/**",
+    "/Cargo.toml",
+    "/LICENSE",
+]
+
+[dependencies]
+anyhow.workspace = true
+globset.workspace = true
+regex.workspace = true
+serde.workspace = true
+time.workspace = true
+
+[lints]
+workspace = true

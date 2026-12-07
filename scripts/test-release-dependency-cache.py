@@ -19,7 +19,7 @@ def output(tree, package):
 with tempfile.TemporaryDirectory(prefix="syq-release-cache-") as tmp:
     tree = pathlib.Path(tmp)
     for name in ("flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock",
-                 "build.rs", "rust-toolchain.toml", "src", "nix"):
+                 "build.rs", "rust-toolchain.toml", "src", "crates", "nix"):
         source = ROOT / name
         if source.is_dir():
             shutil.copytree(source, tree / name)
@@ -34,12 +34,27 @@ with tempfile.TemporaryDirectory(prefix="syq-release-cache-") as tmp:
     assert source_release != release, "source edit reused the final binary"
 
     manifest = tree / "Cargo.toml"
-    old = tomllib.loads(manifest.read_text())["package"]["version"]
-    for name in ("Cargo.toml", "Cargo.lock"):
-        path = tree / name
-        before = f'name = "syq"\nversion = "{old}"'
-        assert path.read_text().count(before) == 1
-        path.write_text(path.read_text().replace(before, 'name = "syq"\nversion = "99.0.0"'))
+    parsed = tomllib.loads(manifest.read_text())
+    pkg_version = parsed["package"]["version"]
+    old = pkg_version if isinstance(pkg_version, str) else parsed["workspace"]["package"]["version"]
+    manifest_text = manifest.read_text()
+    ws_before = f'[workspace.package]\nversion = "{old}"'
+    assert manifest_text.count(ws_before) == 1
+    manifest_text = manifest_text.replace(ws_before, '[workspace.package]\nversion = "99.0.0"')
+    for crate in ("syq-expr", "syq-proto", "syq-rooted", "syq-tune"):
+        dep_before = f'{crate} = {{ version = "={old}", path = "crates/{crate}" }}'
+        assert manifest_text.count(dep_before) == 1, dep_before
+        manifest_text = manifest_text.replace(
+            dep_before, f'{crate} = {{ version = "=99.0.0", path = "crates/{crate}" }}'
+        )
+    manifest.write_text(manifest_text)
+    lock_path = tree / "Cargo.lock"
+    lock_text = lock_path.read_text()
+    for crate in ("syq", "syq-expr", "syq-proto", "syq-rooted", "syq-tune"):
+        before = f'name = "{crate}"\nversion = "{old}"'
+        assert lock_text.count(before) == 1, before
+        lock_text = lock_text.replace(before, f'name = "{crate}"\nversion = "99.0.0"')
+    lock_path.write_text(lock_text)
     assert output(tree, "release-deps") == deps, "version bump invalidated dependencies"
     changed_release = output(tree, "release")
     assert changed_release != source_release, "version bump reused the final binary"

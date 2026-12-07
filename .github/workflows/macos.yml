@@ -116,8 +116,8 @@ jobs:
         if: github.event_name != 'push'
         run: |
           set -euo pipefail
-          cargo nextest run --locked --bin syq --run-ignored only --no-tests fail -- \
-            --exact tune::network::macos::tests::native_router_fingerprint
+          cargo nextest run --locked -p syq-tune --lib --run-ignored only --no-tests fail -- \
+            --exact network::macos::tests::native_router_fingerprint
           # Reuse the compiled tests under sudo without running Cargo as root.
           cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/cargo-metadata.json"
           cargo nextest list --locked --test local --list-type binaries-only \
@@ -190,9 +190,11 @@ jobs:
               python -m unittest discover -s sdk/python/tests
           done
           rm -rf -- target/sdk-python-from-sdist
-          # Archive mtimes can repeat across commits. Rebuild syq itself while
-          # keeping dependencies outside the disposable extraction directory.
-          cargo clean --package syq --target-dir "$GITHUB_WORKSPACE/target"
+          # Archive mtimes can repeat across commits. Rebuild every workspace
+          # package while keeping dependencies outside the disposable
+          # extraction directory.
+          cargo clean --package syq --package syq-expr --package syq-proto \
+            --package syq-rooted --package syq-tune --target-dir "$GITHUB_WORKSPACE/target"
           CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
             MATURIN_PEP517_ARGS="--profile dev --strip" uv build --wheel \
             target/sdk-python-dist/*.tar.gz --out-dir target/sdk-python-from-sdist

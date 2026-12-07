@@ -662,7 +662,7 @@ impl<W: Sink> Walk<'_, W> {
         if self.policy.selection.is_some()
             && !self
                 .policy
-                .selects_listing(&crate::expression::File::from_entry(entry), path)?
+                .selects_listing(&crate::expression::file_from_entry(entry), path)?
         {
             return Ok(());
         }

@@ -3247,6 +3247,10 @@ dependencies = [
  "ssh-agent-lib",
  "ssh-key",
  "subtle",
+ "syq-expr",
+ "syq-proto",
+ "syq-rooted",
+ "syq-tune",
  "tempfile",
  "time",
  "tokio",
@@ -3255,6 +3259,63 @@ dependencies = [
  "xxhash-rust",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "syq-expr"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "globset",
+ "regex",
+ "serde",
+ "time",
+]
+
+[[package]]
+name = "syq-proto"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "blake3",
+ "clap",
+ "getrandom 0.4.3",
+ "lz4",
+ "md-5",
+ "postcard",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2 0.11.1",
+ "xxhash-rust",
+ "zstd",
+]
+
+[[package]]
+name = "syq-rooted"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "getrandom 0.4.3",
+ "libc",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
+name = "syq-tune"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "getrandom 0.4.3",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

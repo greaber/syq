@@ -227,24 +227,6 @@ pub(super) fn with_rooted_partial<T>(
     }
 }
 
-impl TargetCondition {
-    /// Whether an object found with this identity and change time meets
-    /// the condition. `Absent` is met only by finding nothing.
-    pub(crate) fn check(self, dev: u64, ino: u64, ctime: (i64, u32)) -> bool {
-        match self {
-            TargetCondition::Any => true,
-            TargetCondition::Absent => false,
-            TargetCondition::Matches { dev: d, ino: i } => (dev, ino) == (d, i),
-            TargetCondition::MatchesFingerprint {
-                dev: d,
-                ino: i,
-                ctime: c,
-                ctime_nsec: n,
-            } => (dev, ino, ctime) == (d, i, (c, n)),
-        }
-    }
-}
-
 /// Observe the object at a destination path and hold it to the planner's
 /// condition. `Absent` requires nothing there (the following `*at` creation
 /// then fails atomically if something appears); the matching conditions
@@ -1092,38 +1074,13 @@ pub(super) fn create_rooted_directory_or_existing(
 /// The marker of a destination that did not meet an operation's
 /// condition, found before anything was changed
 /// (`WireError::condition_not_met`).
-#[derive(Debug)]
-pub(crate) struct ConditionNotMet(pub(crate) String);
-
-impl std::fmt::Display for ConditionNotMet {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ConditionNotMet {}
-
-/// The error for a destination that does not meet an operation's
-/// condition, found before anything was changed. The copy's existing-file
-/// policy may keep it: under `--if-exists=keep` and `--only-existing` such
-/// a file is skipped, not failed.
-pub(crate) fn condition_not_met(message: String) -> anyhow::Error {
-    anyhow::Error::new(ConditionNotMet(message))
-}
-
-/// `condition_not_met`, keeping the operating system's error that showed
-/// it, so its kind still reaches the copy's results.
-pub(crate) fn condition_not_met_by(error: std::io::Error, message: String) -> anyhow::Error {
-    anyhow::Error::new(error).context(ConditionNotMet(message))
-}
+pub(crate) use syq_rooted::{condition_not_met, ConditionNotMet};
 
 /// Whether `error` says the destination did not meet the operation's
 /// condition and nothing was changed (`condition_not_met`), here or at the
 /// receiver.
 pub(crate) fn is_condition_not_met(error: &anyhow::Error) -> bool {
-    // A context layer downcasts through the error itself, not its chain.
-    error.downcast_ref::<ConditionNotMet>().is_some()
-        || error.chain().any(|cause| cause.is::<ConditionNotMet>())
+    syq_rooted::is_local_condition_not_met(error)
         || crate::conn::wire_error_of(error).is_some_and(is_condition_not_met_wire)
 }
 
@@ -1418,35 +1375,7 @@ pub(super) fn set_meta_handle_known(
     set_meta_file_inner(file, keep::Handle::Path, meta, flags, current, false, true)
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn set_mode_handle(file: &File, mode: u32) -> Result<()> {
-    let fd = file.as_raw_fd();
-    let r = unsafe { libc::fchmodat(fd, c"".as_ptr(), mode as libc::mode_t, libc::AT_EMPTY_PATH) };
-    if r == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if !matches!(
-        error.raw_os_error(),
-        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
-    ) {
-        return Err(error.into());
-    }
-    // Older libc/kernel combinations do not expose fchmodat2's AT_EMPTY_PATH
-    // support. procfs still resolves this stable O_PATH descriptor, never the
-    // possibly replaced pathname.
-    fs::set_permissions(
-        crate::sys::proc_fd_path(file),
-        fs::Permissions::from_mode(mode),
-    )?;
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn set_mode_handle(file: &File, mode: u32) -> Result<()> {
-    file.set_permissions(fs::Permissions::from_mode(mode))?;
-    Ok(())
-}
+pub(crate) use syq_rooted::set_mode_handle;
 
 /// Refuse to keep, as its owner check would, a hard-link representative
 /// whose name ends with `SYQ_TEST_REFUSE_REPRESENTATIVE`: the copy replaces

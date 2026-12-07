@@ -55,10 +55,16 @@ def sha256_file(path):
 
 
 def cargo_version(path):
-    """The package version in a Cargo.toml."""
+    """The package version in a Cargo.toml (resolving workspace inheritance)."""
     try:
         with open(path, "rb") as source:
-            return tomllib.load(source)["package"]["version"]
+            manifest = tomllib.load(source)
+        version = manifest["package"]["version"]
+        if isinstance(version, dict) and version.get("workspace") is True:
+            version = manifest["workspace"]["package"]["version"]
+        if not isinstance(version, str):
+            raise TypeError(f"expected string version, got {type(version).__name__}")
+        return version
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise ToolError(f"cannot read the package version from {path}: {error}") from None
 

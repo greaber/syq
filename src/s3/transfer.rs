@@ -2787,7 +2787,7 @@ impl Engine {
         }
         let destination_file = || -> Result<crate::expression::File<'static>> {
             let mut file = existing
-                .map(crate::expression::File::from_root)
+                .map(crate::expression::file_from_root)
                 .unwrap_or_default();
             if file.kind == Some(crate::proto::Kind::Symlink) {
                 file.link_target = Some(root.read_link(&path)?.into());

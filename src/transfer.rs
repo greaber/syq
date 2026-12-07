@@ -1251,7 +1251,7 @@ fn attempt_small_copy(
         {
             return Ok(SmallCopy::Declined);
         }
-        let source_file = crate::expression::File::from_entry(&entry);
+        let source_file = crate::expression::file_from_entry(&entry);
         let source_path = crate::expression::source_path(&source.path, b"");
         let destination_path = if args.placement == Placement::As {
             dst.basename()
@@ -1341,7 +1341,7 @@ fn attempt_small_copy(
                 size: entry.size,
                 expression_source: args.copy_if.as_ref().map(|_| {
                     (
-                        crate::expression::File::owned_entry(entry),
+                        crate::expression::file_owned_entry(entry),
                         crate::expression::source_path(&source.path, b"").to_vec(),
                     )
                 }),
@@ -2622,7 +2622,7 @@ fn first_capacity_error(errors: &[Option<WireError>]) -> Option<WireError> {
 fn start_tuning_history(progress: &Progress, details: &mut Option<serde_json::Value>) {
     if let Some(history) = details
         .take()
-        .and_then(|d| tune::history::Recorder::start(progress.start, d))
+        .and_then(|d| tune::history::start_recorder(progress.start, d))
     {
         let _ = progress.tuning_history.set(history);
     }
@@ -5582,8 +5582,8 @@ fn run_transfer(
     ) {
         history.finish_learning(
             initial,
-            &src_ep,
-            &dst_ep,
+            &tune::endpoint_info(&src_ep),
+            &tune::endpoint_info(&dst_ep),
             autotune && args.tuning_options.is_none(),
         );
     }

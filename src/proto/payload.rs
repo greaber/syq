@@ -1,210 +1,13 @@
-//! An incoming write or block reply owns its encoded frame, exposing only its
-//! file bytes. This keeps queued messages independent without copying the
-//! payload out of the frame. Locally produced payloads own their original Vec
-//! directly.
+//! Request and block-reply decoding over recycled [`syq_proto::payload`]
+//! frames.
+#[cfg(test)]
+use std::sync::Arc;
+pub use syq_proto::payload::{FrameBuffer, FramePool, Payload};
+
 use super::{Request, Response, WireRequest, WireResponse};
 use crate::wire_budget::{self, Budgeted};
-use serde::{Deserializer, Serializer};
 use std::io;
-use std::ops::{Deref, DerefMut, Range};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-
-// Keep ordinary bulk frames, without letting an exceptional frame determine
-// idle memory. One returned allocation per reader; queued writes remain owned.
-const MIN_RECYCLED_FRAME: usize = 64 << 10;
-const MAX_RECYCLED_FRAME: usize = 8 << 20;
-type ReturnedFrame = Mutex<Option<Vec<u8>>>;
-
-#[derive(Default)]
-pub(super) struct FramePool {
-    returned: Option<Arc<ReturnedFrame>>,
-}
-
-impl FramePool {
-    pub(super) fn buffer(&mut self, len: usize, recycle: bool) -> FrameBuffer {
-        if !recycle || !(MIN_RECYCLED_FRAME..=MAX_RECYCLED_FRAME).contains(&len) {
-            self.clear();
-            return vec![0; len].into();
-        }
-        let returned = self.returned.get_or_insert_with(Default::default);
-        let mut bytes = returned.lock().unwrap().take().unwrap_or_default();
-        if bytes.len() < len {
-            bytes.reserve_exact(len - bytes.len());
-            bytes.resize(len, 0);
-        }
-        FrameBuffer {
-            bytes,
-            len,
-            returned: Arc::downgrade(returned),
-        }
-    }
-
-    pub(super) fn clear(&mut self) {
-        // Outstanding writes hold Weak references, so neither their storage nor
-        // a return slot keeps the reader alive after a phase change or failure.
-        self.returned = None;
-    }
-}
-
-/// Initialized storage travels with the request until its consumer releases it.
-/// Only the current frame is visible, even when a reused allocation is longer.
-pub struct FrameBuffer {
-    bytes: Vec<u8>,
-    len: usize,
-    returned: Weak<ReturnedFrame>,
-}
-
-impl From<Vec<u8>> for FrameBuffer {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self {
-            len: bytes.len(),
-            bytes,
-            returned: Weak::new(),
-        }
-    }
-}
-impl Deref for FrameBuffer {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-}
-impl DerefMut for FrameBuffer {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.bytes[..self.len]
-    }
-}
-impl Drop for FrameBuffer {
-    fn drop(&mut self) {
-        if let Some(returned) = self.returned.upgrade() {
-            let mut slot = returned.lock().unwrap();
-            if slot.is_none() && self.bytes.capacity() <= MAX_RECYCLED_FRAME {
-                *slot = Some(std::mem::take(&mut self.bytes));
-            }
-        }
-    }
-}
-impl FrameBuffer {
-    fn into_vec(mut self) -> Vec<u8> {
-        self.returned = Weak::new();
-        let mut bytes = std::mem::take(&mut self.bytes);
-        bytes.truncate(self.len);
-        bytes
-    }
-}
-
-pub struct Payload {
-    storage: FrameBuffer,
-    range: Range<usize>,
-}
-
-impl std::fmt::Debug for Payload {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&**self, f)
-    }
-}
-
-impl From<Vec<u8>> for Payload {
-    fn from(storage: Vec<u8>) -> Self {
-        let range = 0..storage.len();
-        Self {
-            storage: storage.into(),
-            range,
-        }
-    }
-}
-impl Clone for Payload {
-    fn clone(&self) -> Self {
-        self.to_vec().into()
-    }
-}
-impl Deref for Payload {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.storage[self.range.clone()]
-    }
-}
-impl DerefMut for Payload {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.storage[self.range.clone()]
-    }
-}
-impl PartialEq for Payload {
-    fn eq(&self, other: &Self) -> bool {
-        **self == **other
-    }
-}
-impl Eq for Payload {}
-impl PartialEq<[u8]> for Payload {
-    fn eq(&self, other: &[u8]) -> bool {
-        &**self == other
-    }
-}
-impl PartialEq<&[u8]> for Payload {
-    fn eq(&self, other: &&[u8]) -> bool {
-        &**self == *other
-    }
-}
-impl<const N: usize> PartialEq<[u8; N]> for Payload {
-    fn eq(&self, other: &[u8; N]) -> bool {
-        &**self == other.as_slice()
-    }
-}
-impl<const N: usize> PartialEq<&[u8; N]> for Payload {
-    fn eq(&self, other: &&[u8; N]) -> bool {
-        &**self == other.as_slice()
-    }
-}
-impl PartialEq<Vec<u8>> for Payload {
-    fn eq(&self, other: &Vec<u8>) -> bool {
-        &**self == other.as_slice()
-    }
-}
-impl Payload {
-    /// Allocation kept live while this payload is in the reply queue.
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.storage.bytes.capacity()
-    }
-
-    /// Outgoing buffers have offset zero, so returning them to the producer
-    /// preserves their allocation. A forwarded received frame is compacted.
-    pub(crate) fn into_vec(mut self) -> Vec<u8> {
-        if self.range.start != 0 {
-            self.storage.copy_within(self.range.clone(), 0);
-        }
-        self.storage.len = self.range.len();
-        self.storage.into_vec()
-    }
-
-    /// Return the backing `Vec` when this payload owns an unpooled offset-zero
-    /// allocation (locally read file bytes). A frame-sliced payload is dropped
-    /// instead so its allocation returns straight to its `FramePool` without
-    /// compacting bytes via `copy_within`.
-    pub(crate) fn into_recyclable_vec(self) -> Option<Vec<u8>> {
-        if self.range.start != 0 || self.storage.returned.strong_count() > 0 {
-            return None;
-        }
-        Some(self.into_vec())
-    }
-
-    /// Shorten the visible payload slice in place without reallocating or
-    /// detaching a pooled frame buffer.
-    pub(crate) fn truncate(&mut self, len: usize) {
-        if len < self.range.len() {
-            self.range.end = self.range.start + len;
-        }
-    }
-}
-impl serde_bytes::Serialize for Payload {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(self)
-    }
-}
-impl<'de> serde_bytes::Deserialize<'de> for Payload {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        <Vec<u8> as serde_bytes::Deserialize>::deserialize(deserializer).map(Self::from)
-    }
-}
+use std::sync::OnceLock;
 
 /// The postcard tag of a wire variant, derived from the same enum the writer
 /// uses: there is no second wire schema.
@@ -251,25 +54,12 @@ fn block_tag() -> u32 {
     })
 }
 
-// Postcard borrows the payload from frame. Store a checked offset, never a
-// pointer or a reference to storage that the reader may reuse.
-fn locate_in_frame(frame: &FrameBuffer, data: &[u8]) -> io::Result<Range<usize>> {
-    let start = (data.as_ptr() as usize)
-        .checked_sub(frame.as_ptr() as usize)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "payload outside frame"))?;
-    let end = start
-        .checked_add(data.len())
-        .filter(|end| *end <= frame.len())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "payload outside frame"))?;
-    Ok(start..end)
-}
-
 pub(super) fn decode_request(mut frame: FrameBuffer) -> io::Result<Budgeted<Request>> {
     let tag = postcard::take_from_bytes::<u32>(&frame).map(|(tag, _)| tag);
     if tag != Ok(write_range_tag()) && tag != Ok(patch_data_tag()) {
         // Only raw file payloads return buffers; other requests keep their
         // existing allocation lifetime.
-        frame.returned = Weak::new();
+        frame.detach_pool();
         return wire_budget::decode(&frame);
     }
     let decoded = wire_budget::decode::<WireRequest<&[u8]>>(&frame)?;
@@ -279,6 +69,8 @@ pub(super) fn decode_request(mut frame: FrameBuffer) -> io::Result<Budgeted<Requ
     hold.grow(
         std::mem::size_of::<Request>().saturating_sub(std::mem::size_of::<WireRequest<&[u8]>>()),
     )?;
+    // Postcard borrows the payload from frame. Store a checked offset, never
+    // a pointer or a reference to storage that the reader may reuse.
     let value = match request {
         WireRequest::WriteRange {
             path,
@@ -289,7 +81,7 @@ pub(super) fn decode_request(mut frame: FrameBuffer) -> io::Result<Budgeted<Requ
             hash,
             data,
         } => {
-            let range = locate_in_frame(&frame, data)?;
+            let range = frame.locate_slice(data)?;
             Request::WriteRange {
                 path,
                 inplace,
@@ -297,19 +89,13 @@ pub(super) fn decode_request(mut frame: FrameBuffer) -> io::Result<Budgeted<Requ
                 attempt,
                 off,
                 hash,
-                data: Payload {
-                    storage: frame,
-                    range,
-                },
+                data: Payload::from_frame(frame, range),
             }
         }
         WireRequest::PatchData { data, hash } => {
-            let range = locate_in_frame(&frame, data)?;
+            let range = frame.locate_slice(data)?;
             Request::PatchData {
-                data: Payload {
-                    storage: frame,
-                    range,
-                },
+                data: Payload::from_frame(frame, range),
                 hash,
             }
         }
@@ -327,7 +113,7 @@ pub(super) fn decode_response(mut frame: FrameBuffer) -> io::Result<Budgeted<Res
     let tag = postcard::take_from_bytes::<u32>(&frame).map(|(tag, _)| tag);
     if tag != Ok(block_tag()) {
         // Only raw file block payloads return buffers to the pool.
-        frame.returned = Weak::new();
+        frame.detach_pool();
         return wire_budget::decode(&frame);
     }
     let decoded = wire_budget::decode::<WireResponse<&[u8]>>(&frame)?;
@@ -337,7 +123,7 @@ pub(super) fn decode_response(mut frame: FrameBuffer) -> io::Result<Budgeted<Res
     )?;
     let value = match response {
         WireResponse::Block { off, hash, data } => {
-            let range = locate_in_frame(&frame, data)?;
+            let range = frame.locate_slice(data)?;
             if range.end != frame.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -347,10 +133,7 @@ pub(super) fn decode_response(mut frame: FrameBuffer) -> io::Result<Budgeted<Res
             Response::Block {
                 off,
                 hash,
-                data: Payload {
-                    storage: frame,
-                    range,
-                },
+                data: Payload::from_frame(frame, range),
             }
         }
         _ => {
@@ -367,6 +150,7 @@ pub(super) fn decode_response(mut frame: FrameBuffer) -> io::Result<Budgeted<Res
 mod tests {
     use super::*;
     use crate::proto::{FrameReader, FrameWriter};
+    use syq_proto::payload::MIN_RECYCLED_FRAME;
 
     fn request(data: Vec<u8>) -> Request {
         Request::WriteRange {
@@ -406,8 +190,8 @@ mod tests {
         let Request::WriteRange { data, .. } = decoded.value else {
             panic!("not a write")
         };
-        assert_eq!(data.storage.as_ptr(), ptr);
-        assert!(data.range.start > 0);
+        assert_eq!(data.storage_ptr(), ptr);
+        assert!(data.range_start() > 0);
         assert_eq!(&*data, bytes);
         assert_eq!(data.clone().into_vec(), bytes);
         assert_eq!(data.into_vec(), bytes);
@@ -432,7 +216,7 @@ mod tests {
         let Request::PatchData { data, hash } = decoded.value else {
             panic!("not a patch piece")
         };
-        assert_eq!(data.storage.as_ptr(), ptr);
+        assert_eq!(data.storage_ptr(), ptr);
         assert_eq!(&*data, bytes);
         assert_eq!(hash, [9; 32]);
         // The patch's other requests decode as any other request does.
@@ -521,22 +305,22 @@ mod tests {
                 panic!("not a write");
             };
             assert_eq!(&**data, vec![i as u8; size]);
-            let ptr = data.storage.bytes.as_ptr() as usize;
+            let ptr = data.storage_ptr() as usize;
             match original {
                 None => {
                     original = Some(ptr);
-                    initialized = data.storage.bytes.len();
+                    initialized = data.storage_len();
                 }
                 Some(original) => {
                     assert_eq!(ptr, original);
-                    assert_eq!(data.storage.bytes.len(), initialized);
+                    assert_eq!(data.storage_len(), initialized);
                 }
             }
             // A clone is independent and must not return a live write's buffer.
             let cloned = data.clone();
             std::thread::spawn(move || drop(message)).join().unwrap();
             assert_eq!(&*cloned, vec![i as u8; size]);
-            let slot = reader.pool.returned.as_ref().unwrap().lock().unwrap();
+            let slot = reader.pool.returned_slot().unwrap().lock().unwrap();
             assert_eq!(slot.as_ref().unwrap().as_ptr() as usize, ptr);
         }
     }
@@ -559,12 +343,12 @@ mod tests {
                 let Request::WriteRange { data, .. } = &message.value else {
                     panic!("not a write")
                 };
-                data.storage.bytes.as_ptr() as usize
+                data.storage_ptr() as usize
             })
             .collect();
         let distinct: std::collections::HashSet<_> = pointers.iter().collect();
         assert_eq!(distinct.len(), 5);
-        let returned = Arc::downgrade(reader.pool.returned.as_ref().unwrap());
+        let returned = Arc::downgrade(reader.pool.returned_slot().unwrap());
         assert!(returned.upgrade().unwrap().lock().unwrap().is_none());
         // Complete in reverse order. Later returns are freed when the slot is full.
         drop(messages.pop());
@@ -584,7 +368,7 @@ mod tests {
         let Request::WriteRange { data, .. } = &next.value else {
             panic!("not a write")
         };
-        assert_eq!(data.storage.bytes.as_ptr() as usize, pointers[4]);
+        assert_eq!(data.storage_ptr() as usize, pointers[4]);
         assert_eq!(&**data, vec![5; 256 << 10]);
         drop(reader);
         assert!(returned.upgrade().is_none());
@@ -615,10 +399,10 @@ mod tests {
             wire.extend_from_slice(&compressed);
             let mut reader = FrameReader::new(wire.as_slice());
             drop(reader.read_budgeted::<Request>().unwrap());
-            let returned = Arc::downgrade(reader.pool.returned.as_ref().unwrap());
+            let returned = Arc::downgrade(reader.pool.returned_slot().unwrap());
             let next = reader.read_budgeted::<Request>().unwrap();
             assert!(returned.upgrade().is_none());
-            assert!(reader.pool.returned.is_none());
+            assert!(reader.pool.returned_slot().is_none());
             let Request::WriteRange { data, .. } = next.value else {
                 panic!("not a write")
             };
@@ -633,39 +417,10 @@ mod tests {
         wire.extend_from_slice(b"truncated body");
         let mut reader = FrameReader::new(wire.as_slice());
         drop(reader.read_budgeted::<Request>().unwrap());
-        let returned = Arc::downgrade(reader.pool.returned.as_ref().unwrap());
+        let returned = Arc::downgrade(reader.pool.returned_slot().unwrap());
         assert!(reader.read_budgeted::<Request>().is_err());
         assert!(returned.upgrade().is_none());
-        assert!(reader.pool.returned.is_none());
-    }
-
-    #[test]
-    fn recycling_limits_and_outgoing_extraction_do_not_retain_extra_storage() {
-        let mut pool = FramePool::default();
-        drop(pool.buffer(MAX_RECYCLED_FRAME, true));
-        assert_eq!(
-            pool.returned
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .len(),
-            MAX_RECYCLED_FRAME
-        );
-        let returned = Arc::downgrade(pool.returned.as_ref().unwrap());
-        drop(pool.buffer(MAX_RECYCLED_FRAME + 1, true));
-        assert!(returned.upgrade().is_none());
-        assert!(pool.returned.is_none());
-        drop(pool.buffer(MIN_RECYCLED_FRAME, true));
-        drop(pool.buffer(MIN_RECYCLED_FRAME - 1, true));
-        assert!(pool.returned.is_none());
-        let buffer = pool.buffer(MIN_RECYCLED_FRAME, true);
-        let ptr = buffer.as_ptr();
-        let bytes = buffer.into_vec();
-        assert_eq!(bytes.as_ptr(), ptr);
-        assert!(pool.returned.as_ref().unwrap().lock().unwrap().is_none());
+        assert!(reader.pool.returned_slot().is_none());
     }
 
     #[test]
@@ -709,12 +464,12 @@ mod tests {
             panic!("not a block");
         };
         assert_eq!((off, hash), (4096, [0x3a; 32]));
-        assert_eq!(data.storage.as_ptr(), ptr);
-        assert!(data.range.start > 0);
+        assert_eq!(data.storage_ptr(), ptr);
+        assert!(data.range_start() > 0);
         assert_eq!(data, bytes);
         data.truncate(128);
         assert_eq!(data.len(), 128);
-        assert_eq!(data.storage.as_ptr(), ptr);
+        assert_eq!(data.storage_ptr(), ptr);
         assert_eq!(&*data, &bytes[..128]);
         assert!(data.into_recyclable_vec().is_none());
 
@@ -741,13 +496,13 @@ mod tests {
         let Response::Block { data, .. } = first.value else {
             panic!("not a block");
         };
-        let pooled_ptr = data.storage.bytes.as_ptr() as usize;
+        let pooled_ptr = data.storage_ptr() as usize;
         assert!(data.into_recyclable_vec().is_none());
         let second = reader.read_budgeted::<Response>().unwrap();
         let Response::Block { data, .. } = second.value else {
             panic!("not a block");
         };
-        assert_eq!(data.storage.bytes.as_ptr() as usize, pooled_ptr);
+        assert_eq!(data.storage_ptr() as usize, pooled_ptr);
         assert_eq!(data, vec![2u8; 256 << 10]);
         drop(data);
         // Large non-Block response must not return its frame to the pool.
@@ -755,8 +510,7 @@ mod tests {
         assert!(matches!(hashes.value, Response::Hashes(v) if v.len() == 4096));
         assert!(reader
             .pool
-            .returned
-            .as_ref()
+            .returned_slot()
             .unwrap()
             .lock()
             .unwrap()

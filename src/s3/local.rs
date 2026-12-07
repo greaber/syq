@@ -49,7 +49,7 @@ impl Source {
         }
     }
     pub fn expression_file(&self) -> Result<crate::expression::File<'static>> {
-        let mut file = crate::expression::File::from_root(self.meta);
+        let mut file = crate::expression::file_from_root(self.meta);
         if self.meta.is_symlink() {
             file.link_target = Some(self.root.read_link(&RelativePath::new(&self.path)?)?.into());
         }

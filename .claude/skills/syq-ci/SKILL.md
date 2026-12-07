@@ -112,4 +112,6 @@ justifies them rather than adding a permanent option for every repair.
 For an exact Rust test on another platform, pass `--run-ignored all` and
 `--no-tests fail` as in the first example: the test runs even where it is
 marked ignored, and the check fails when the name does not exist on that
-platform. Replace `--bin syq` with `--test <target>` for an integration test.
+platform. For a unit test in one of the workspace crates under `crates/`,
+replace `--bin syq` with `-p <crate> --lib`; for an integration test, with
+`--test <target>`.

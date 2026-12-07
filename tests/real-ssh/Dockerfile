@@ -6,12 +6,18 @@ FROM rust:1.94.1-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
-# Compile the locked dependencies against a stub program. This layer changes
-# only with the manifest, lock file or build script, so CI can cache it.
-RUN mkdir src \
+COPY crates/syq-expr/Cargo.toml crates/syq-expr/Cargo.toml
+COPY crates/syq-proto/Cargo.toml crates/syq-proto/Cargo.toml
+COPY crates/syq-rooted/Cargo.toml crates/syq-rooted/Cargo.toml
+COPY crates/syq-tune/Cargo.toml crates/syq-tune/Cargo.toml
+# Compile the locked dependencies against stub targets. This layer changes
+# only with the manifests, lock file or build script, so CI can cache it.
+RUN mkdir -p src crates/syq-expr/src crates/syq-proto/src crates/syq-rooted/src crates/syq-tune/src \
     && printf 'fn main() {}\n' > src/main.rs \
+    && : > src/lib.rs \
+    && for crate in syq-expr syq-proto syq-rooted syq-tune; do : > "crates/$crate/src/lib.rs"; done \
     && cargo build --locked --bin syq \
-    && rm -r src
+    && rm -r src crates
 
 FROM dependencies AS builder
 
@@ -31,12 +37,13 @@ RUN curl -fsSLo /tmp/openssh.tar.gz https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/
     && cp sshd /opt/openssh-8.8/sbin/
 
 COPY schemas ./schemas
+COPY crates ./crates
 COPY src ./src
 # The second PATH fixture has a real distinct identity and return wire version.
 # It must hand off before making anything beyond a stable readiness probe.
-# The stub build's artifacts can look newer than these sources. Rebuild this
-# package, including its identity build script; keep dependency artifacts.
-RUN cargo clean -p syq \
+# The stub build's artifacts can look newer than these sources. Rebuild the
+# workspace packages, including syq's identity build script; keep dependency artifacts.
+RUN cargo clean -p syq -p syq-expr -p syq-proto -p syq-rooted -p syq-tune \
     && cargo build --locked --bin syq \
     && cp target/debug/syq /tmp/syq \
     && printf '%s\n' '{"git":{"sha1":"1234567890abcdef1234567890abcdef12345678"}}' > .cargo_vcs_info.json \

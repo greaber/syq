@@ -22,6 +22,15 @@
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
           craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
           manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+          syqVersion =
+            if builtins.isString manifest.package.version
+            then manifest.package.version
+            else manifest.workspace.package.version;
+          workspacePackages = [ "syq" "syq-expr" "syq-proto" "syq-rooted" "syq-tune" ];
+          neutralizeWorkspaceDep = _name: spec:
+            if builtins.isAttrs spec && spec ? path && spec ? version
+            then spec // { version = "0.0.0"; }
+            else spec;
           # Nix removes these SDK stubs in favor of its own libiconv dylib.
           # Standalone executables must instead reference macOS's system copy.
           systemLibiconv = pkgs.runCommand "syq-system-libiconv" { } ''
@@ -40,10 +49,10 @@
           '';
           releaseArgs = {
             pname = "syq";
-            version = manifest.package.version;
+            version = syqVersion;
             src = lib.fileset.toSource {
               root = ./.;
-              fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./build.rs ./src ];
+              fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./build.rs ./src ./crates ];
             };
             # Intel macOS keeps the ordinary release profile: its runners are the
             # slowest, and whole-program optimization would lengthen every release.
@@ -78,21 +87,41 @@
             '';
           };
           # A syq version bump does not change third-party dependencies. Keep
-          # the placeholder crate and its lock entry version-neutral as well.
+          # the placeholder workspace crates and their lock entries version-neutral as well.
           depsLib = craneLib.overrideScope (_final: prev: {
             cleanCargoToml = args:
-              let cleaned = prev.cleanCargoToml args;
-              in cleaned // { package = cleaned.package // { version = "0.0.0"; }; };
+              let
+                cleaned = prev.cleanCargoToml args;
+                withPackage =
+                  if cleaned ? package && cleaned.package ? version && builtins.isString cleaned.package.version
+                  then cleaned // { package = cleaned.package // { version = "0.0.0"; }; }
+                  else cleaned;
+                withWorkspacePkg =
+                  if withPackage ? workspace && withPackage.workspace ? package && withPackage.workspace.package ? version
+                  then withPackage // {
+                    workspace = withPackage.workspace // {
+                      package = withPackage.workspace.package // { version = "0.0.0"; };
+                    };
+                  }
+                  else withPackage;
+              in
+                if withWorkspacePkg ? workspace && withWorkspacePkg.workspace ? dependencies
+                then withWorkspacePkg // {
+                  workspace = withWorkspacePkg.workspace // {
+                    dependencies = builtins.mapAttrs neutralizeWorkspaceDep withWorkspacePkg.workspace.dependencies;
+                  };
+                }
+                else withWorkspacePkg;
           });
           release-deps = depsLib.buildDepsOnly (releaseArgs // {
             version = "0.0.0";
             src = lib.fileset.toSource {
               root = ./.;
-              fileset = lib.fileset.unions [ ./Cargo.toml ./build.rs ./src ];
+              fileset = lib.fileset.unions [ ./Cargo.toml ./build.rs ./src ./crates ];
             };
             cargoLock = builtins.toFile "Cargo.lock" (builtins.replaceStrings
-              [ "name = \"syq\"\nversion = \"${manifest.package.version}\"" ]
-              [ "name = \"syq\"\nversion = \"0.0.0\"" ]
+              (map (pkg: "name = \"${pkg}\"\nversion = \"${syqVersion}\"") workspacePackages)
+              (map (pkg: "name = \"${pkg}\"\nversion = \"0.0.0\"") workspacePackages)
               (builtins.readFile ./Cargo.lock));
             cargoVendorDir = craneLib.vendorCargoDeps { src = releaseArgs.src; };
             # Only release dependencies are needed, not cargo-check metadata.
@@ -109,8 +138,8 @@
             # Compress only after final stripping and Darwin signing fixups.
             dontPatchELF = true;
             postFixup = ''
-              test "$("$out/bin/syq" --version)" = "syq ${manifest.package.version}"
-              test "$("$out/bin/syq" --build-identity)" = "v${manifest.package.version}"
+              test "$("$out/bin/syq" --version)" = "syq ${syqVersion}"
+              test "$("$out/bin/syq" --build-identity)" = "v${syqVersion}"
               ${pkgs.gzip}/bin/gzip -9 -n -c "$out/bin/syq" > "$out/bin/syq.gz"
               # Single-threaded, so the archive does not depend on the zstd
               # command's default threading or ZSTD_NBTHREADS.

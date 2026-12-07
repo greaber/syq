@@ -23,11 +23,17 @@ BINARY = "syq-0.6.0.data/scripts/syq"
 
 def fixture(path, source_root):
     reference = f"path+file://{source_root}#syq@0.6.0"
+    # A workspace crate's reference names its directory under the checkout.
+    member = f"path+file://{source_root}/crates/syq-proto#0.6.0"
     sbom = {
         "metadata": {"component": {"bom-ref": reference, "name": "syq"}},
         "components": [{"bom-ref": reference + " bin-target-0"},
-                       {"bom-ref": "path+file:///external#other@1.0.0"}],
-        "dependencies": [{"ref": reference, "dependsOn": ["registry+https://example.invalid/#other@1.0.0"]}],
+                       {"bom-ref": "path+file:///external#other@1.0.0"},
+                       {"bom-ref": member, "name": "syq-proto",
+                        "purl": "pkg:cargo/syq-proto@0.6.0?download_url=file://crates/syq-proto"}],
+        "dependencies": [{"ref": reference, "dependsOn": [
+                             "registry+https://example.invalid/#other@1.0.0", member]},
+                         {"ref": member, "dependsOn": []}],
     }
     contents = {SBOM: json.dumps(sbom).encode(), BINARY: b"signed binary payload\x00\xff",
                 "syq/client.py": b"# unchanged Python\n"}
@@ -71,6 +77,11 @@ class WheelNormalizationTests(unittest.TestCase):
                 self.assertEqual(archive.read("syq/client.py"), python)
                 sbom = json.loads(archive.read(SBOM))
                 self.assertEqual(sbom["components"][1]["bom-ref"], "path+file:///external#other@1.0.0")
+                member = "path+file:///build/source/crates/syq-proto#0.6.0"
+                self.assertEqual(sbom["components"][2]["bom-ref"], member)
+                self.assertEqual(sbom["dependencies"][0]["dependsOn"][1], member)
+                self.assertEqual(sbom["dependencies"][1]["ref"], member)
+                self.assertNotIn("/tmp/one", archive.read(SBOM).decode())
                 rows = list(csv.reader(io.StringIO(archive.read(RECORD).decode())))
                 self.assertEqual({r[0] for r in rows}, set(archive.namelist()))
                 for name, digest, size in rows:

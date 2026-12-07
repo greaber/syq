@@ -233,17 +233,7 @@ pub type ContentDigest = [u8; 32];
 /// Fresh nonce for one invocation. Workers derive private per-file names from it.
 pub type CopyId = [u8; 16];
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Dir,
-    File,
-    Symlink,
-    Fifo,
-    Socket,
-    CharDev,
-    BlockDev,
-    Other,
-}
+pub use syq_expr::Kind;
 
 /// One raw directory entry returned for interactive shell completion.
 ///
@@ -257,16 +247,7 @@ pub struct CompletionEntry {
     pub directory: bool,
 }
 
-/// How a directly supplied endpoint pathname treats symlink components.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum OperatorSymlinkPolicy {
-    /// Native default: refuse every symlink that resolution would traverse.
-    Refuse,
-    /// Rsync compatibility: follow links owned by root or the endpoint euid.
-    TrustedOwner,
-    /// Explicit convenience mode: follow links regardless of ownership.
-    FollowAll,
-}
+pub use syq_rooted::OperatorSymlinkPolicy;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Entry {
@@ -413,25 +394,7 @@ impl Entry {
     }
 }
 
-/// A target condition carried to the receiver that performs the mutation.
-/// `Absent` is enforced with no-replace creation/publication; the matching
-/// variants bind an existing-target operation to the object the planner saw.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum TargetCondition {
-    #[default]
-    Any,
-    Absent,
-    Matches {
-        dev: u64,
-        ino: u64,
-    },
-    MatchesFingerprint {
-        dev: u64,
-        ino: u64,
-        ctime: i64,
-        ctime_nsec: u32,
-    },
-}
+pub use syq_rooted::TargetCondition;
 
 /// One whole-file read in the pipelined small-file path.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1140,16 +1103,7 @@ pub struct Preparation {
     pub has_candidates: bool,
 }
 
-/// One allocated data run inside a `Response::SparseBlock` or
-/// `Request::WriteSparseRange`, relative to the enclosing range's `off`.
-/// Extents must be strictly ascending, non-overlapping, non-empty, and stay
-/// within the enclosing `len`; gaps between extents represent logical zeros.
-#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
-pub struct SparseExtent {
-    pub off: u32,
-    #[serde(with = "serde_bytes")]
-    pub data: Vec<u8>,
-}
+pub use syq_proto::payload::SparseExtent;
 
 /// Validate sparse extents against their declared logical length `len`.
 pub(crate) fn validate_sparse_extents(len: u32, extents: &[SparseExtent]) -> io::Result<()> {

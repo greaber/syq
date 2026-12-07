@@ -2,7 +2,7 @@
 """Require a published crates.io version to be the exact package assembled from
 the release tag. Exit 3 means that the version has not been published yet.
 
-Usage: scripts/verify-crates-io-package.py VERSION CRATE_FILE
+Usage: scripts/verify-crates-io-package.py [--crate NAME] VERSION CRATE_FILE
 
 For tests, SYQ_TEST_CRATES_IO_RESPONSE and SYQ_TEST_CRATES_IO_STATUS replace
 the registry request with a response file and HTTP status.
@@ -33,10 +33,21 @@ def version_field(response, name):
 
 
 def main():
-    if len(sys.argv) != 3:
-        print(f"usage: {sys.argv[0]} VERSION CRATE_FILE", file=sys.stderr)
+    arguments = sys.argv[1:]
+    crate = "syq"
+    if arguments[:1] == ["--crate"]:
+        if len(arguments) < 2:
+            print(f"usage: {sys.argv[0]} [--crate NAME] VERSION CRATE_FILE", file=sys.stderr)
+            return 2
+        crate = arguments[1]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", crate):
+            print(f"invalid crate name: {crate}", file=sys.stderr)
+            return 2
+        arguments = arguments[2:]
+    if len(arguments) != 2:
+        print(f"usage: {sys.argv[0]} [--crate NAME] VERSION CRATE_FILE", file=sys.stderr)
         return 2
-    version, package = sys.argv[1:]
+    version, package = arguments
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?", version):
         print(f"invalid crate version: {version}", file=sys.stderr)
         return 2
@@ -62,7 +73,7 @@ def main():
             completed = subprocess.run([
                 "curl", "--silent", "--show-error", "--proto", "=https", "--user-agent",
                 "syq-release-verifier (https://github.com/greaber/syq)", "--output", response_path,
-                "--write-out", "%{http_code}", f"https://crates.io/api/v1/crates/syq/{version}"],
+                "--write-out", "%{http_code}", f"https://crates.io/api/v1/crates/{crate}/{version}"],
                 stdout=subprocess.PIPE, text=True)
             if completed.returncode:
                 return completed.returncode
@@ -71,10 +82,10 @@ def main():
             response = source.read()
 
     if status == "404":
-        print(f"syq {version} is not published on crates.io")
+        print(f"{crate} {version} is not published on crates.io")
         return 3
     if status != "200":
-        print(f"crates.io returned HTTP {status} for syq {version}", file=sys.stderr)
+        print(f"crates.io returned HTTP {status} for {crate} {version}", file=sys.stderr)
         try:
             errors = json.loads(response).get("errors") or []
             details = [error.get("detail") for error in errors if isinstance(error, dict)]
@@ -95,11 +106,11 @@ def main():
         return fail(f"crates.io returned version {published_version}, expected {version}")
     local_checksum = sha256_file(package)
     if published_checksum != local_checksum:
-        print(f"crates.io syq {version} differs from the package assembled from this tag",
+        print(f"crates.io {crate} {version} differs from the package assembled from this tag",
               file=sys.stderr)
         print(f"published: {published_checksum}", file=sys.stderr)
         return fail(f"local:     {local_checksum}")
-    print(f"crates.io syq {version} is byte-for-byte identical to this package")
+    print(f"crates.io {crate} {version} is byte-for-byte identical to this package")
     return 0
 
 

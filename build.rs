@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// `tests/` neither rerun `build.rs` nor dirty `SYQ_BUILD_IDENTITY`.
 const BINARY_INPUTS: &[&str] = &[
     "src",
+    "crates",
     "schemas",
     "build.rs",
     "Cargo.toml",
@@ -99,9 +100,10 @@ fn register_inputs(packaged: bool) {
         println!("cargo::rerun-if-changed=.cargo_vcs_info.json");
     }
     // Watch only binary-affecting paths that exist. Cargo walks watched
-    // directories recursively, so edits, additions, and deletions under `src`
-    // or `schemas` rerun this script without listing every file or watching
-    // unrelated trees such as `docs/`, `scripts/`, `.github/`, or `tests/`.
+    // directories recursively, so edits, additions, and deletions under `src`,
+    // `crates`, or `schemas` rerun this script without listing every file or
+    // watching unrelated trees such as `docs/`, `scripts/`, `.github/`, or
+    // `tests/`.
     for path in BINARY_INPUTS {
         if fs::metadata(path).is_ok() {
             println!("cargo::rerun-if-changed={path}");

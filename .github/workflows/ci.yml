@@ -200,6 +200,7 @@ jobs:
           if [[ "$FULL_SUITE" == true || " ${integration_targets[*]} " == *" all "* ]]; then
             cargo nextest run --locked --all-targets
           else
+            cargo nextest run --locked --workspace --lib
             targets=(--bin syq)
             for target in "${integration_targets[@]}"; do
               targets+=(--test "$target")
@@ -420,8 +421,10 @@ jobs:
           done
           rm -rf -- target/sdk-python-from-sdist
           # Rebuild syq from the archive, reusing only its compiled dependencies.
-          # Archive mtimes can repeat across commits, so discard syq artifacts first.
-          cargo clean --package syq --target-dir "$GITHUB_WORKSPACE/target"
+          # Archive mtimes can repeat across commits, so discard the artifacts of
+          # every workspace package first.
+          cargo clean --package syq --package syq-expr --package syq-proto \
+            --package syq-rooted --package syq-tune --target-dir "$GITHUB_WORKSPACE/target"
           CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
             MATURIN_PEP517_ARGS="--profile dev" uv build --wheel \
             target/sdk-python-dist/*.tar.gz --out-dir target/sdk-python-from-sdist
@@ -683,7 +686,7 @@ jobs:
           set -euo pipefail
           digest=$({
             awk '/^FROM /{stage++} stage <= 1' tests/real-ssh/Dockerfile
-            cat Cargo.toml Cargo.lock build.rs
+            cat Cargo.toml crates/*/Cargo.toml Cargo.lock build.rs
           } | sha256sum)
           echo "key=real-ssh-dependencies-$RUNNER_OS-$RUNNER_ARCH-${digest%% *}" >> "$GITHUB_OUTPUT"
       - name: Restore the lab's dependency build

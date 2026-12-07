@@ -109,17 +109,19 @@ class WorkflowTextTests(unittest.TestCase):
         script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n      - ", 1)[0])
         dockerfile = (ROOT / "tests/real-ssh/Dockerfile").read_text()
         final = dockerfile.index("\nFROM debian:")
-        dependencies = dockerfile.index("\nRUN mkdir src")
+        dependencies = dockerfile.index("\nRUN mkdir -p src ")
         edits = {"final": dockerfile[:final] + "\n# edit" + dockerfile[final:],
                  "dependencies": dockerfile[:dependencies] + "\n# edit" + dockerfile[dependencies:]}
 
-        def key(text, lock="lock\n"):
+        def key(text, lock="lock\n", crate="crate toml\n"):
             with tempfile.TemporaryDirectory(prefix="syq-real-ssh-key-") as temporary:
                 root = Path(temporary)
                 (root / "tests/real-ssh").mkdir(parents=True)
+                (root / "crates/syq-expr").mkdir(parents=True)
                 (root / "tests/real-ssh/Dockerfile").write_text(text)
                 for name, content in [("Cargo.toml", "toml\n"), ("Cargo.lock", lock),
-                                      ("build.rs", "build\n")]:
+                                      ("build.rs", "build\n"),
+                                      ("crates/syq-expr/Cargo.toml", crate)]:
                     (root / name).write_text(content)
                 output = root / "output"
                 env = dict(BASE_ENV, RUNNER_OS="Linux", RUNNER_ARCH="X64",
@@ -142,6 +144,7 @@ class WorkflowTextTests(unittest.TestCase):
         self.assertEqual(key(edits["final"]), original)
         self.assertNotEqual(key(edits["dependencies"]), original)
         self.assertNotEqual(key(dockerfile, lock="other\n"), original)
+        self.assertNotEqual(key(dockerfile, crate="other\n"), original)
 
     def test_release_workflow_requires_checks_and_notes(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
@@ -624,9 +627,14 @@ else:
 """
 
 FAKE_PREFLIGHT_CURL = """#!{python}
-import json, os
+import json, os, sys
+crate = sys.argv[-1].rsplit("/", 1)[-1]
+if crate == os.environ.get("SYQ_TEST_MISSING_CRATE"):
+    print("curl: (22) The requested URL returned error: 404", file=sys.stderr)
+    sys.exit(22)
 version = os.environ.get("SYQ_TEST_EXISTING_CRATE_VERSION", "")
-print(json.dumps({{"versions": [{{"num": version}}] if version else []}}))
+published = os.environ.get("SYQ_TEST_EXISTING_CRATE", crate)
+print(json.dumps({{"versions": [{{"num": version}}] if version and crate == published else []}}))
 """
 
 
@@ -772,7 +780,12 @@ class PreflightTests(Scratch):
                  "required check conformance is missing"),
                 ({"SYQ_TEST_WORKFLOW_RUNS_JSON": '{"workflow_runs":[]}'},
                  "has no push, schedule, or workflow_dispatch run on master"),
-                ({"SYQ_TEST_EXISTING_CRATE_VERSION": "9.9.9"}, "already published on crates.io")]:
+                ({"SYQ_TEST_EXISTING_CRATE_VERSION": "9.9.9"}, "already published on crates.io"),
+                # Each workspace crate is checked, not only syq.
+                ({"SYQ_TEST_EXISTING_CRATE_VERSION": "9.9.9", "SYQ_TEST_EXISTING_CRATE": "syq-tune"},
+                 "syq-tune 9.9.9 is already published on crates.io"),
+                ({"SYQ_TEST_MISSING_CRATE": "syq-rooted"},
+                 "cannot read crates.io's record of syq-rooted")]:
             with self.subTest(message=message):
                 self.assertFails(self.preflight(**env), message)
         # Readiness reports the same missing named check that preflight rejects.
@@ -955,7 +968,9 @@ import json, os, sys
 joined = " " + " ".join(sys.argv[1:]) + " "
 version = os.environ["SYQ_TEST_STATUS_VERSION"]
 if "crates.io/" in joined:
-    print(json.dumps({{"versions": [{{"num": version}}]}}))
+    crate = sys.argv[-1].rsplit("/", 1)[-1]
+    unpublished = crate == os.environ.get("SYQ_TEST_STATUS_UNPUBLISHED_CRATE")
+    print(json.dumps({{"versions": [] if unpublished else [{{"num": version}}]}}))
 elif "pypi.org/" in joined:
     print(json.dumps({{"info": {{"version": version}}, "releases": {{version: [{{}}]}}}}))
 else:
@@ -1008,6 +1023,18 @@ class ReleaseStatusTests(Scratch):
         status = self.status(SYQ_TEST_STATUS_RUN_STATUS="completed",
                              SYQ_TEST_STATUS_RUN_CONCLUSION="success")
         self.assertIs(status["complete"], True)
+        self.assertEqual(set(status["publications"]["crates_io"]["crates"]),
+                         {"syq-expr", "syq-proto", "syq-rooted", "syq-tune", "syq"})
+
+    def test_one_unpublished_crate_leaves_the_release_incomplete(self):
+        status = self.status(SYQ_TEST_STATUS_RUN_STATUS="completed",
+                             SYQ_TEST_STATUS_RUN_CONCLUSION="success",
+                             SYQ_TEST_STATUS_UNPUBLISHED_CRATE="syq-tune")
+        crates_io = status["publications"]["crates_io"]
+        self.assertEqual(crates_io["state"], "missing")
+        self.assertEqual(crates_io["crates"]["syq-tune"], "missing")
+        self.assertEqual(crates_io["crates"]["syq"], "published")
+        self.assertIs(status["complete"], False)
 
     def test_failed_attempt_does_not_hide_later_publication(self):
         # A failed provisional attempt does not make a later successful publication

@@ -1,13 +1,76 @@
-[package]
-name = "syq"
+[workspace]
+members = [
+    ".",
+    "crates/syq-expr",
+    "crates/syq-proto",
+    "crates/syq-rooted",
+    "crates/syq-tune",
+]
+default-members = [
+    ".",
+    "crates/syq-expr",
+    "crates/syq-proto",
+    "crates/syq-rooted",
+    "crates/syq-tune",
+]
+resolver = "2"
+
+[workspace.package]
 version = "0.11.0"
 edition = "2021"
 rust-version = "1.94"
-description = "Parallel file copy with an explicit native CLI and rsync compatibility"
 license = "MIT"
 repository = "https://github.com/greaber/syq"
-readme = "README.md"
 publish = ["crates-io"]
+
+[workspace.dependencies]
+syq-expr = { version = "=0.11.0", path = "crates/syq-expr" }
+syq-proto = { version = "=0.11.0", path = "crates/syq-proto" }
+syq-rooted = { version = "=0.11.0", path = "crates/syq-rooted" }
+syq-tune = { version = "=0.11.0", path = "crates/syq-tune" }
+
+anyhow = "1"
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["non-fips", "alloc"] }
+blake3 = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "wrap_help"] }
+flate2 = "1"
+getrandom = "0.4"
+globset = "0.4.22"
+libc = "0.2"
+lz4 = "1.28.1"
+md-5 = "0.11"
+postcard = { version = "1", default-features = false, features = ["alloc", "use-std"] }
+regex = "1"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1.0.157"
+sha2 = "0.11"
+tempfile = "3"
+time = { version = "0.3", features = ["parsing"] }
+xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
+# Without `legacy`: old-format frames size their own window, past the
+# limit the frame reader sets. Neither `arrays` nor dictionary building is
+# used.
+zstd = { version = "0.14", default-features = false }
+
+[workspace.lints.clippy]
+# Receiver modules opt into the subprocess restrictions in clippy.toml.
+disallowed_methods = "allow"
+# Product code opts into the stderr macro restriction; tests may print.
+disallowed_macros = "allow"
+
+[package]
+name = "syq"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Parallel file copy with an explicit native CLI and rsync compatibility"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish.workspace = true
 keywords = ["copy", "rsync", "ssh", "parallel", "transfer"]
 categories = ["command-line-utilities", "filesystem"]
 include = [
@@ -28,7 +91,12 @@ include = [
 ]
 
 [dependencies]
-bytes = "1"
+syq-expr.workspace = true
+syq-proto = { workspace = true, features = ["clap"] }
+syq-rooted.workspace = true
+syq-tune.workspace = true
+
+bytes.workspace = true
 http-body = "1"
 http-body-util = "0.1"
 aws-config = { version = "1.13.0", default-features = false, features = ["rt-tokio", "default-https-client", "credentials-process", "sso"] }
@@ -48,53 +116,50 @@ http = "1"
 url = "2"
 percent-encoding = "2"
 socket2 = "0.6"
-anyhow = "1"
-clap = { version = "4", features = ["derive", "wrap_help"] }
-serde = { version = "1", features = ["derive"] }
-postcard = { version = "1", default-features = false, features = ["alloc", "use-std"] }
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+postcard.workspace = true
 rayon = "1.12"
 ignore = "0.4"
-globset = "0.4.22"
-regex = "1"
-time = { version = "0.3", features = ["parsing"] }
-blake3 = "1"
-xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
-# Without `legacy`: old-format frames size their own window, past the
-# limit the frame reader sets. Neither `arrays` nor dictionary building is
-# used.
-zstd = { version = "0.14", default-features = false }
-libc = "0.2"
+globset.workspace = true
+regex.workspace = true
+time.workspace = true
+blake3.workspace = true
+xxhash-rust.workspace = true
+zstd.workspace = true
+libc.workspace = true
 shell-words = "1"
-serde_bytes = "0.11"
-aws-lc-rs = { version = "1.18.1", default-features = false, features = ["non-fips", "alloc"] }
-getrandom = "0.4"
+serde_bytes.workspace = true
+aws-lc-rs.workspace = true
+getrandom.workspace = true
 hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "chacha", "x25519"] }
 zeroize = "1"
-serde_json = "1.0.157"
+serde_json.workspace = true
 serde_json_canonicalizer = "0.4"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 ed25519-dalek = "3"
-flate2 = "1"
+flate2.workspace = true
 semver = "1"
-sha2 = "0.11"
-md-5 = "0.11"
+sha2.workspace = true
+md-5.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
 ssh-agent-lib = { version = "0.6", default-features = false }
 ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "p384", "p521", "rsa"] }
-tempfile = "3"
+tempfile.workspace = true
 signature = "2"
 rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
 sha2-compat = { package = "sha2", version = "0.10" }
 subtle = "2.6.1"
 signal-hook = "0.4.4"
-lz4 = "1.28.1"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+lz4.workspace = true
+rusqlite.workspace = true
 
 [build-dependencies]
 cc = "1"
-serde_json = "1.0.157"
+serde_json.workspace = true
 
 # Keep CPU-heavy copies practical in development and test builds.
 [profile.dev]
@@ -146,11 +211,13 @@ md-5.opt-level = 3
 crypto-bigint.opt-level = 3
 
 [dev-dependencies]
+syq-rooted = { workspace = true, features = ["test-hooks"] }
+syq-tune = { workspace = true, features = ["test-hooks"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 cc = "1"
 tokio = { version = "1", features = ["test-util"] }
-libc = "0.2"
-serde_json = "1.0.157"
+libc.workspace = true
+serde_json.workspace = true
 jsonschema = { version = "0.63", default-features = false }
 
 # BLAKE3 uses C/NEON on ARM, unlike the x86 assembly backend. Keep it
@@ -158,8 +225,5 @@ jsonschema = { version = "0.63", default-features = false }
 [profile.dev.package.blake3]
 opt-level = 3
 
-[lints.clippy]
-# Receiver modules opt into the subprocess restrictions in clippy.toml.
-disallowed_methods = "allow"
-# Product code opts into the stderr macro restriction; tests may print.
-disallowed_macros = "allow"
+[lints]
+workspace = true

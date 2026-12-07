@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 
-from release_checks import REPOSITORY as CANONICAL_REPOSITORY, REQUIRED_CHECKS, ReleaseCheck
+from release_checks import CRATES, REPOSITORY as CANONICAL_REPOSITORY, REQUIRED_CHECKS, ReleaseCheck
 from tooling import ToolError, json_output, output, report_errors
 
 SCRIPTS = Path(os.path.abspath(__file__)).parent
@@ -149,13 +149,20 @@ def check_unpublished(tag):
     pages = gh_api("--paginate", "--slurp", f"repos/{CANONICAL_REPOSITORY}/releases?per_page=100")
     require(not any(release.get("tag_name") == tag for page in pages for release in page),
             f"GitHub release {tag} already exists")
-    crates = json_output(
-        "curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
-        "--proto-redir", "=https", "--user-agent",
-        "syq-release-preflight (https://github.com/greaber/syq)",
-        "https://crates.io/api/v1/crates/syq")
-    require(not any(item.get("num") == version for item in crates.get("versions") or []),
-            f"syq {version} is already published on crates.io")
+    for crate in CRATES:
+        try:
+            record = json_output(
+                "curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
+                "--proto-redir", "=https", "--user-agent",
+                "syq-release-preflight (https://github.com/greaber/syq)",
+                f"https://crates.io/api/v1/crates/{crate}")
+        except ToolError:
+            # Trusted publishing cannot create a crate: its first version is
+            # published by hand (RELEASING.md).
+            raise ToolError(f"cannot read crates.io's record of {crate}; is it registered "
+                            "there with a trusted publisher?") from None
+        require(not any(item.get("num") == version for item in record.get("versions") or []),
+                f"{crate} {version} is already published on crates.io")
     formula = gh_api(f"repos/{HOMEBREW_REPOSITORY}/contents/Formula/syq.rb")
     try:
         content = base64.b64decode(formula["content"].replace("\n", ""))
@@ -184,7 +191,8 @@ def main():
     print(f"Release preflight passed for {tag} at {head}.")
     print(f"Tag signing key: {signing_fingerprint}")
     print(f"Required checks: {','.join(REQUIRED_CHECKS)}")
-    print("No existing GitHub release, crates.io version, or Homebrew formula was found.")
+    print(f"No existing GitHub release, crates.io version ({', '.join(CRATES)}), "
+          "or Homebrew formula was found.")
     return 0
 
 

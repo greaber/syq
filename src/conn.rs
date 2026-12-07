@@ -2043,36 +2043,7 @@ pub(crate) fn is_overlay_address(address: &str) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum DataAddressSource {
-    RemoteInterface,
-    SshTarget,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TcpCandidate {
-    pub address: String,
-    pub speed_mbps: u32,
-    pub source: DataAddressSource,
-    /// None means the probe did not finish before route selection.
-    pub reachable: Option<bool>,
-    pub selected: bool,
-    /// Whether this address and the SSH target name lead to the same place:
-    /// for an advertised address, the name resolved to it; for the SSH
-    /// target, every address the name resolved to was advertised too.
-    /// Diagnostics then show the address once, under the name the user gave.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub same_as_ssh_target: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TcpProbe {
-    pub port: u16,
-    pub encrypted: bool,
-    /// Effective algorithm read back from the remote listener, when exposed.
-    pub congestion_control: Option<String>,
-    pub candidates: Vec<TcpCandidate>,
-}
+pub use syq_tune::history::{DataAddressSource, TcpCandidate, TcpProbe};
 
 /// Copy-scoped outgoing budget. Pulls configure its rate on the source helper;
 /// pushes share the local budget across all destination connections.
