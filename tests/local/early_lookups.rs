@@ -1,7 +1,9 @@
 //! Destination lookups a remote copy sends before their batch's turn.
 //!
 //! `SYQ_TEST_SCAN_AHEAD_WAIT` makes the scan hold every batch it may before
-//! the planner takes the next one, so each lookup that can be sent early is.
+//! the planner takes the next one, so each lookup that can be sent early is,
+//! and fill its first batch however slow it is, so batches split at the same
+//! entries on every machine.
 //! `SYQ_TEST_EARLY_LOOKUPS` records what became of each: `sent`, then `used`,
 //! `deferred` to chunked lookups, `repeated` in the batch's turn, `withdrawn`
 //! while its batch still waits, or `discarded`.
@@ -338,7 +340,7 @@ fn an_early_lookup_naming_unselected_entries_is_repeated() {
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(sent >= 2, "{sent} lookups were sent early");
     assert_eq!((used, repeated, withdrawn, discarded), (0, sent, 0, 0));
-    // Every batch asked again in its turn.
+    // Every batch holds selected files, so each asked again in its turn.
     assert_eq!(batch_lookups(&t), 2 * sent + 1);
     assert!(looked_up(&t) > 2400);
 }

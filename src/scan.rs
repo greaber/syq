@@ -515,6 +515,21 @@ fn arrived_chunk(rx: &Receiver<ScanChunk>) -> Result<ScanChunk, TryRecvError> {
     rx.try_recv()
 }
 
+/// The next chunk for a first batch that already holds `FIRST_BATCH`
+/// entries, if it arrives within `remaining`.
+fn first_batch_chunk(
+    rx: &Receiver<ScanChunk>,
+    remaining: Duration,
+) -> Result<ScanChunk, RecvTimeoutError> {
+    // Tests fill the first batch however slow the scan is, so that batches
+    // split at the same entries on every machine.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_SCAN_AHEAD_WAIT").is_some() {
+        return rx.recv().map_err(|_| RecvTimeoutError::Disconnected);
+    }
+    rx.recv_timeout(remaining)
+}
+
 /// Give the scan's events to `sink`, `ignored` and `warn` in order. With
 /// `upcoming`, batches after the first are also shown to it as soon as they
 /// are complete: up to `AHEAD` are held, filled only from chunks that have
@@ -583,7 +598,7 @@ fn receive_scan(
         }
         let chunk = if first_batch && batch.len() >= FIRST_BATCH {
             let remaining = FIRST_BATCH_MAX_DELAY.saturating_sub(scan_started.elapsed());
-            match rx.recv_timeout(remaining) {
+            match first_batch_chunk(rx, remaining) {
                 Ok(chunk) => Some(chunk),
                 Err(RecvTimeoutError::Timeout) => {
                     held.push_back(Held::Batch(std::mem::replace(
