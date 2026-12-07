@@ -2209,6 +2209,7 @@ pub struct RemoteSpec {
     /// same process-local cwd anchoring as an SSH receiver while its workers
     /// share one TCP listener instead of spawning one process each.
     pub local_process: bool,
+    pub(crate) io_uring: bool,
     pub user: Option<String>,
     pub host: String,
     pub port: Option<u16>,
@@ -2278,6 +2279,7 @@ impl RemoteSpec {
     ) -> Self {
         Self {
             local_process: false,
+            io_uring: false,
             user,
             host,
             port,
@@ -2922,6 +2924,9 @@ impl RemoteSpec {
             // The same executable receives, so this internal flag is always
             // understood; it keeps the data listener on loopback.
             command.args(&server_args).arg("--local-receiver");
+            if self.io_uring {
+                command.arg("--io-uring");
+            }
             command
         } else {
             if self

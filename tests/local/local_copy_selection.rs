@@ -1360,3 +1360,71 @@ fn many_named_sources_with_several_workers_claim_every_source() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn io_uring_copies_local_files_and_replaces_longer_destinations() {
+    use linux_raw_sys::io_uring::io_uring_params;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let t = Tmp::new();
+    let run = |inplace| {
+        let mut command = compat_command();
+        if inplace {
+            command.arg("--inplace");
+        }
+        command
+            .args([
+                "-a",
+                "--whole-file",
+                "--stats",
+                "--no-progress",
+                "--performance-tuning=copy-path=io-uring,workers=1",
+                &t.s("src/"),
+                &t.s("dst/"),
+            ])
+            .run()
+            .unwrap()
+    };
+    // Independently probe the host. A policy-denied kernel must report a
+    // failed copy and preserve the existing destination; any other failure
+    // on a supported host fails the test.
+    let mut params: io_uring_params = unsafe { std::mem::zeroed() };
+    let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 32u32, &mut params) };
+    if fd < 0 {
+        assert!(matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+        ));
+        write(&t.path("src/file"), b"new data");
+        write(&t.path("dst/file"), b"old");
+        let out = run(false);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("copy-path=io-uring"));
+        assert_eq!(read(&t.path("dst/file")), b"old");
+        return;
+    }
+    drop(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+    let sizes = [0, 1, 65539, (5 << 20) + 71];
+    for (i, size) in sizes.into_iter().enumerate() {
+        write(&t.path(&format!("src/{i}")), &prng(size, i as u64));
+        write(&t.path(&format!("dst/{i}")), &prng(size + 77, 42));
+    }
+    let out = run(false);
+    assert_output_ok(&out);
+    assert_eq!(tuning_observed(&out)["local_whole_files"], 3);
+    for i in 0..sizes.len() {
+        assert_eq!(
+            read(&t.path(&format!("dst/{i}"))),
+            read(&t.path(&format!("src/{i}")))
+        );
+    }
+    let inode = fs::metadata(t.path("dst/3")).unwrap().ino();
+    let shorter = prng(93713, 51);
+    write(&t.path("src/3"), &shorter);
+    let out = run(true);
+    assert_output_ok(&out);
+    assert_eq!(tuning_observed(&out)["local_whole_files"], 1);
+    assert_eq!(fs::metadata(t.path("dst/3")).unwrap().ino(), inode);
+    assert_eq!(read(&t.path("dst/3")), shorter);
+    assert!(partial_files(&t.0).is_empty());
+}

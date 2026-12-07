@@ -1762,10 +1762,12 @@ impl FsOps {
                 && !destination_fs.is_nfs
                 && !destination_fs.synchronous);
         let copy_pair = (source_key, destination_key);
-        let copy_pair_unsupported = unsupported_copy_pairs()
-            .lock()
-            .unwrap()
-            .contains(&copy_pair);
+        let ring = crate::io_uring_io::local_ring(size)?;
+        let copy_pair_unsupported = ring.is_none()
+            && unsupported_copy_pairs()
+                .lock()
+                .unwrap()
+                .contains(&copy_pair);
         if copy_pair_unsupported && !use_userspace_fallback {
             // An earlier file already showed that this pair cannot offload.
             // Leave the destination alone: a sidecar created only to be
@@ -1866,7 +1868,7 @@ impl FsOps {
         };
         let mut userspace_fallback = copy_pair_unsupported && use_userspace_fallback;
         #[cfg(debug_assertions)]
-        if std::env::var_os("SYQ_TEST_COPY_LOCAL_EXDEV").is_some() {
+        if ring.is_none() && std::env::var_os("SYQ_TEST_COPY_LOCAL_EXDEV").is_some() {
             unsupported_copy_pairs().lock().unwrap().insert(copy_pair);
             if use_userspace_fallback {
                 userspace_fallback = true;
@@ -1897,7 +1899,22 @@ impl FsOps {
         // copy_file_range can clone on filesystems outside the measured
         // read-ahead set too. Sparse mode cannot use its byte-copy fallback,
         // which can fill holes, so try an explicit clone before scanning zeros.
-        let cloned = (local_read_ahead || self.sparse)
+        let copied_with_ring = if let Some(ring) = ring {
+            ring.copy(&s, &d, size, |total| progress.advance(total))
+                .with_context(|| {
+                    format!(
+                        "io_uring copy {} -> {}",
+                        source_label.display(),
+                        target_label.display()
+                    )
+                })?;
+            self.set_copy_length(&d, size)?;
+            true
+        } else {
+            false
+        };
+        let cloned = !copied_with_ring
+            && (local_read_ahead || self.sparse)
             && !userspace_fallback
             && crate::local_copy::try_clone(&s, &d, size);
         #[cfg(debug_assertions)]
@@ -1906,10 +1923,11 @@ impl FsOps {
         }
         userspace_fallback |= self.sparse && !cloned;
         let preparation = &mut self.read_ahead;
-        let mut read_ahead = (local_read_ahead && !cloned).then(|| preparation.range(&s, 0..size));
+        let mut read_ahead = (local_read_ahead && !cloned && !copied_with_ring)
+            .then(|| preparation.range(&s, 0..size));
         let mut source_offset: libc::off64_t = 0;
         let mut destination_offset: libc::off64_t = 0;
-        let mut remaining = if cloned { 0 } else { size };
+        let mut remaining = if cloned || copied_with_ring { 0 } else { size };
         let mut previous_input = crate::read_ahead::Activity::sample();
         while remaining > 0 && !userspace_fallback {
             // SAFETY: each offset is its own local that outlives the call, so

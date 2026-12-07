@@ -35,6 +35,8 @@ mod hashing;
 mod help;
 mod identity;
 mod inode_metadata;
+#[cfg(target_os = "linux")]
+mod io_uring_io;
 mod janky_cat;
 #[cfg(target_os = "linux")]
 mod local_copy;
@@ -325,6 +327,10 @@ fn run() {
         fsops::reserve_startup_descriptors();
         let local_receiver = argv.get(1).and_then(|arg| arg.to_str()) == Some("--server")
             && argv.get(2).and_then(|arg| arg.to_str()) == Some("--local-receiver");
+        #[cfg(target_os = "linux")]
+        if local_receiver && argv.get(3).is_some_and(|arg| arg == "--io-uring") {
+            io_uring_io::enable_local_receiver();
+        }
         if let Err(e) = server::run(local_receiver) {
             if e.is::<server::ClientGone>() {
                 crate::output::exit(1);

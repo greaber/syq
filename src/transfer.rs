@@ -179,6 +179,10 @@ const LOCAL_FAST_FILE_BYTES: u64 = 64 * 1024;
 fn fast_file_size_limit(opts: &Opts, bwlimit: Option<&BandwidthLimit>) -> u64 {
     // New files have no comparison basis. Their batching ceiling follows
     // transfer payload and batch limits, independently of hash granularity.
+    if opts.tuning.io_uring() {
+        // Nonempty files go through CopyLocal, including the smallest ones.
+        return 0;
+    }
     let request = opts.tuning.request_size(opts.block, bwlimit);
     let limit = opts.tuning.batch_bytes().min(request);
     if opts.copy_policy(bwlimit.is_some()).prefer_whole_files() {
@@ -2671,6 +2675,20 @@ fn run_transfer(
         .map(|(_, sources)| sources)
         .unwrap_or(&[]);
     let (dst, original_srcs) = locs.split_last().unwrap();
+    let io_uring = args.tuning_options.unwrap_or_default().io_uring();
+    if io_uring {
+        anyhow::ensure!(
+            !locs.iter().any(Location::is_remote)
+                && args.direct_source.is_none()
+                && args.direct_destination.is_none()
+                && args.restricted_grant.is_none(),
+            "copy-path=io-uring requires local filesystem endpoints"
+        );
+        anyhow::ensure!(
+            !args.sparse && bwlimit.is_none(),
+            "copy-path=io-uring does not support sparse writes or bandwidth limits"
+        );
+    }
     if args.interface == Interface::Rsync && original_srcs[0].is_remote() && dst.is_remote() {
         bail!("syq rsync does not support remote-to-remote transfers");
     }
@@ -2816,6 +2834,7 @@ fn run_transfer(
     // the receiver itself has no child-process launch paths on that platform.
     if matches!(dst_ep, Endpoint::Local { .. }) {
         let mut receiver = RemoteSpec::local_receiver(args.quiet);
+        receiver.io_uring = io_uring;
         receiver.read_ahead = args.tuning_options.unwrap_or_default().pipeline_depth();
         dst_ep = Endpoint::Remote(receiver);
     }

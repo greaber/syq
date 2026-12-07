@@ -24,7 +24,7 @@ syq cp large-file --to server --as /scratch/benchmark-copy -v \
 | `comparison-block-size` | 4 MiB; 64 KiB for replaced files up to 64 MiB; automatic for larger files between machines (see [Scattered edits](#scattered-edits-in-existing-files)) | 64 KiB through 64 MiB; filesystem copies only. Comparison can use up to 64 MiB of memory per worker |
 | `request-size` | Automatic, normally up to 4 MiB; at most 2 MiB for streaming | 512 bytes through 64 MiB |
 | `pipeline-depth` | 4; automatic when comparing replaced files over 64 MiB | 1 through 64 outstanding range requests per endpoint per worker |
-| `copy-path` | `auto` | `auto`, `ranges`, `streaming`, `auto-streaming`; see below |
+| `copy-path` | `auto` | `auto`, `ranges`, `streaming`, `auto-streaming`, `io-uring`; see below |
 | `batch-files` | Up to 2048 | 1 through 4096 files per worker batch |
 | `batch-bytes` | 16 MiB | 512 bytes through 64 MiB per worker batch |
 | `split-min-size` | 32 MiB | 1 byte through 1 GiB: the smallest part of a file an idle worker can take over from another |
@@ -36,6 +36,14 @@ small-file batches, and streams long remote ranges. `ranges` copies every file
 in range requests without those shortcuts. The experimental `streaming`
 streams every range without shortcuts, and `auto-streaming` keeps the
 shortcuts and streams all other ranges.
+
+On Linux, the experimental `io-uring` setting uses batched reads and writes
+instead of cloning when copying a whole local file. Each worker can have up
+to 32 requests of 64 KiB in flight for that file. Empty files need no data
+I/O. Files that require range processing, such as a resumed partial, keep
+that behavior. If the kernel refuses the ring, the copy reports an error.
+This setting requires local filesystem endpoints and cannot be combined with
+sparse writes or a bandwidth limit.
 
 <a id="average-rate-and-burst-patterns"></a>
 

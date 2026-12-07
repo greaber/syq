@@ -14,6 +14,7 @@ fn local_start_reduces_only_for_one_or_two_cpus() {
 pub(super) fn remote(host: &str, tcp: bool) -> Endpoint {
     Endpoint::Remote(crate::conn::RemoteSpec {
         local_process: false,
+        io_uring: false,
         user: Some("user".into()),
         host: host.into(),
         port: None,

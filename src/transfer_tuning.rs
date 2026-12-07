@@ -23,6 +23,7 @@ pub(crate) enum CopyPath {
     Ranges,
     Streaming,
     AutoStreaming,
+    IoUring,
 }
 
 impl std::fmt::Display for CopyPath {
@@ -32,6 +33,7 @@ impl std::fmt::Display for CopyPath {
             Self::Ranges => "ranges",
             Self::Streaming => "streaming",
             Self::AutoStreaming => "auto-streaming",
+            Self::IoUring => "io-uring",
         })
     }
 }
@@ -64,6 +66,9 @@ impl TransferTuning {
     }
     pub fn force_ranges(self) -> bool {
         matches!(self.copy_path, Some(CopyPath::Ranges | CopyPath::Streaming))
+    }
+    pub fn io_uring(self) -> bool {
+        self.copy_path == Some(CopyPath::IoUring)
     }
     pub fn streaming(self) -> bool {
         matches!(
@@ -286,7 +291,9 @@ fn copy_path(value: &str, _key: &str) -> Result<CopyPath> {
         "ranges" => CopyPath::Ranges,
         "streaming" => CopyPath::Streaming,
         "auto-streaming" => CopyPath::AutoStreaming,
-        _ => bail!("copy-path must be auto, ranges, streaming or auto-streaming"),
+        "io-uring" if cfg!(target_os = "linux") => CopyPath::IoUring,
+        "io-uring" => bail!("copy-path=io-uring requires Linux"),
+        _ => bail!("copy-path must be auto, ranges, streaming, auto-streaming or io-uring"),
     })
 }
 

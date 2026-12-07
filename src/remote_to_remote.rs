@@ -2179,6 +2179,7 @@ fn run_remote(
     } else {
         crate::conn::RemoteSpec {
             local_process: false,
+            io_uring: false,
             user: coordinator.user.clone(),
             host: coordinator_host.clone(),
             port: coordinator.port,
