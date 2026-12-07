@@ -1336,7 +1336,11 @@ impl Worker {
                     message: None,
                 });
             }
-            if self.opts.verbose > 0 {
+            self.opts
+                .settled_source_file(&j.src(), &j.entry, j.dst_entry.as_deref());
+            if self.opts.itemize {
+                self.progress.println(&self.opts.itemized_job(j, false));
+            } else if self.opts.verbose > 0 {
                 self.progress.println(j.rel());
             }
         }
@@ -3378,6 +3382,13 @@ impl Worker {
     }
 
     pub(super) fn complete_file(&self, job: WorkerJob, matched: bool) -> Result<()> {
+        self.opts
+            .settled_source_file(&job.src(), &job.entry, job.dst_entry.as_deref());
+        if self.opts.itemize {
+            if let Some(line) = self.opts.itemized_completion(&job, matched) {
+                self.progress.println(&line);
+            }
+        }
         if matched {
             // Every byte of a matched file was counted as unchanged.
             self.progress.files_total.fetch_sub(1, Relaxed);
@@ -3405,7 +3416,7 @@ impl Worker {
                 );
             }
         }
-        if !matched && self.opts.verbose > 0 {
+        if !matched && self.opts.verbose > 0 && !self.opts.itemize {
             self.progress.println(job.rel());
         }
         Ok(())
@@ -3592,7 +3603,20 @@ impl Worker {
                 reason,
             });
         }
-        if self.opts.verbose > 0 {
+        if self.opts.itemize {
+            let line = self.opts.itemized(
+                if matched {
+                    Update::Attributes
+                } else {
+                    Update::Transfer
+                },
+                &job.entry,
+                job.dst_entry.as_deref(),
+                job.rel_bytes(),
+                self.opts.checksum && !contents_match,
+            );
+            self.progress.println(&line);
+        } else if self.opts.verbose > 0 {
             self.progress.println(&if matched {
                 format!(
                     "update metadata {} (requested file metadata differs)",

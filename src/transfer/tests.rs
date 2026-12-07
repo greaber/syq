@@ -608,6 +608,9 @@ fn pipeline_worker(
         operator_symlink_policy: OperatorSymlinkPolicy::Refuse,
         max_size: None,
         min_size: None,
+        rsync_filter: None,
+        itemize: false,
+        source_removals: None,
         inplace_update: false,
     });
     Worker {

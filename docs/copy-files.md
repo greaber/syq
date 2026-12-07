@@ -266,7 +266,8 @@ directory, in filesystem and S3 copies alike. For example, `/build/` excludes
 the top-level `build` directory inside every selected source, but not a
 selected directory named `build`. Rules apply in command-line order, the last
 match wins, and `!` re-includes a path. `syq rsync` uses the same rules with
-`--syq-ignore` and `--syq-ignore-from`.
+`--syq-ignore` and `--syq-ignore-from`, and also takes rsync's own
+[filter rules](rsync-compat.md#filter-rules).
 
 | Pattern | Matches |
 |---|---|

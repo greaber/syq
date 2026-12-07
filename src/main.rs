@@ -69,6 +69,7 @@ mod rm;
 #[cfg_attr(all(target_os = "macos", not(test)), deny(clippy::disallowed_methods))]
 mod rooted;
 mod route;
+mod rsync_filter;
 mod s3;
 #[cfg_attr(all(target_os = "macos", not(test)), deny(clippy::disallowed_methods))]
 mod sandbox;

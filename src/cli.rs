@@ -603,6 +603,59 @@ pub struct Args {
     /// Syq extension: read gitignore-style patterns from FILE (repeatable)
     #[arg(long = "syq-ignore-from", value_name = "FILE")]
     pub ignore_from: Vec<OsString>,
+    /// Skip paths matching PATTERN, an rsync filter rule; the first matching rule decides
+    /// (repeatable)
+    #[arg(
+        long,
+        value_name = "PATTERN",
+        allow_hyphen_values = true,
+        conflicts_with_all = RSYNC_FILTER_CONFLICTS
+    )]
+    pub exclude: Vec<String>,
+    /// Copy paths matching PATTERN even if a later rule excludes them (repeatable)
+    #[arg(
+        long,
+        value_name = "PATTERN",
+        allow_hyphen_values = true,
+        conflicts_with_all = RSYNC_FILTER_CONFLICTS
+    )]
+    pub include: Vec<String>,
+    /// Read exclude patterns from FILE, one per line; `-` reads stdin (repeatable)
+    #[arg(long, value_name = "FILE", conflicts_with_all = RSYNC_FILTER_CONFLICTS)]
+    pub exclude_from: Vec<OsString>,
+    /// Read include patterns from FILE, one per line; `-` reads stdin (repeatable)
+    #[arg(long, value_name = "FILE", conflicts_with_all = RSYNC_FILTER_CONFLICTS)]
+    pub include_from: Vec<OsString>,
+    /// Add an rsync filter rule: `- PATTERN`, `+ PATTERN`, `merge FILE`, or `!` to clear
+    /// earlier rules (repeatable)
+    #[arg(
+        short = 'f',
+        long = "filter",
+        value_name = "RULE",
+        allow_hyphen_values = true,
+        conflicts_with_all = RSYNC_FILTER_CONFLICTS
+    )]
+    pub filter: Vec<String>,
+    /// Rsync filter options in command-line order, read with the other copy
+    /// inputs.
+    #[arg(skip)]
+    pending_filter_inputs: Vec<crate::rsync_filter::Input>,
+    /// The parsed rsync filter rules, which decide whether a source given
+    /// without a trailing slash is itself excluded. `ignore_lines` holds
+    /// their translation for everything below it.
+    #[arg(skip)]
+    pub(crate) rsync_filter: Option<std::sync::Arc<crate::rsync_filter::Rules>>,
+    /// Keep each source's path below the current directory (or below `/./` in it) at the
+    /// destination, creating the directories it names
+    #[arg(short = 'R', long)]
+    pub relative: bool,
+    /// After each regular file is copied or found already up to date, remove it from the
+    /// source (local sources only)
+    #[arg(long)]
+    pub remove_source_files: bool,
+    /// List each change as an rsync-style itemized line (YXcstpoguax PATH)
+    #[arg(short = 'i', long = "itemize-changes", action = clap::ArgAction::Count)]
+    pub itemize_changes: u8,
     /// Syq extension: which directories you own may briefly get the owner permission the copy needs; each is restored afterwards
     #[arg(
         long = "syq-widen-dirs",
@@ -637,7 +690,8 @@ pub struct Args {
     pub delete: bool,
     #[arg(skip)]
     pub prune_before: bool,
-    /// With --delete, also remove destination paths that the --syq-ignore patterns exclude
+    /// With --delete, also remove destination paths that the filter rules or --syq-ignore
+    /// patterns exclude
     #[arg(long, requires = "delete")]
     pub delete_excluded: bool,
     /// With --delete, refuse all deletions if more than N are planned (exit 25).
@@ -704,6 +758,11 @@ pub struct Args {
     )]
     pub paths: Vec<String>,
 }
+
+/// Options an rsync filter option can't be combined with: syq's own
+/// gitignore patterns, whose order relative to rsync's first-match rules would
+/// be ambiguous, and the explicit path lists of `--files-from` and `-R`.
+const RSYNC_FILTER_CONFLICTS: [&str; 4] = ["ignore", "ignore_from", "files_from", "relative"];
 
 /// Extra command-line arguments taken from the environment, for adjusting a
 /// `syq cp`, `syq rsync`, or `syq rm` invocation inside a script
@@ -855,11 +914,14 @@ impl Args {
         args.in_place_update = args.inplace;
         reject_rsync_receiving_names(&args.paths)?;
         reject_remote_to_remote(&args)?;
-        finish_parse(args, &matches)
+        let mut args = finish_parse(args, &matches)?;
+        args.pending_filter_inputs = ordered_filter_inputs(&args, &matches);
+        finish_rsync_options(&mut args)?;
+        Ok(args)
     }
 
     pub(crate) fn has_pending_ignore_inputs(&self) -> bool {
-        !self.pending_ignore_inputs.is_empty()
+        !self.pending_ignore_inputs.is_empty() || !self.pending_filter_inputs.is_empty()
     }
 
     pub(crate) fn read_copy_inputs(&mut self) -> Result<()> {
@@ -884,6 +946,15 @@ impl Args {
                 policy,
                 option,
             )?;
+        }
+        if !self.pending_filter_inputs.is_empty() {
+            let inputs = std::mem::take(&mut self.pending_filter_inputs);
+            let rules = crate::rsync_filter::Rules::parse(
+                &inputs,
+                &mut crate::rsync_filter::Reader::new(policy),
+            )?;
+            self.ignore_lines = rsync_filter_lines(&rules, &self.paths)?;
+            self.rsync_filter = Some(std::sync::Arc::new(rules));
         }
         if self.pending_files_from {
             self.files_from_lines =
@@ -1200,6 +1271,183 @@ fn reject_remote_to_remote(args: &Args) -> Result<()> {
         bail!("The source and destination cannot both be remote.");
     }
     Ok(())
+}
+
+/// The rsync filter options in command-line order, which decides which rule
+/// matches first.
+fn ordered_filter_inputs(
+    args: &Args,
+    matches: &clap::ArgMatches,
+) -> Vec<crate::rsync_filter::Input> {
+    use crate::rsync_filter::Input;
+    let mut items: Vec<(usize, Input)> = Vec::new();
+    let mut add = |id: &str, values: Vec<Input>| {
+        if let Some(indices) = matches.indices_of(id) {
+            items.extend(indices.zip(values));
+        }
+    };
+    add(
+        "exclude",
+        args.exclude.iter().cloned().map(Input::Exclude).collect(),
+    );
+    add(
+        "include",
+        args.include.iter().cloned().map(Input::Include).collect(),
+    );
+    add(
+        "exclude_from",
+        args.exclude_from
+            .iter()
+            .cloned()
+            .map(Input::ExcludeFrom)
+            .collect(),
+    );
+    add(
+        "include_from",
+        args.include_from
+            .iter()
+            .cloned()
+            .map(Input::IncludeFrom)
+            .collect(),
+    );
+    add(
+        "filter",
+        args.filter.iter().cloned().map(Input::Filter).collect(),
+    );
+    items.sort_by_key(|(index, _)| *index);
+    items.into_iter().map(|(_, item)| item).collect()
+}
+
+/// Translate rsync filter rules into the gitignore lines every scanner and
+/// the deletion pass apply below each selected source. A source given without
+/// a trailing slash keeps its own name in rsync's paths, so rules can name it;
+/// all sources must get the same lines, as syq applies one list to every
+/// source.
+fn rsync_filter_lines(rules: &crate::rsync_filter::Rules, paths: &[String]) -> Result<Vec<String>> {
+    let sources = paths
+        .split_last()
+        .map(|(_, sources)| sources)
+        .unwrap_or_default();
+    let mut chosen: Option<(&str, Vec<String>)> = None;
+    for source in sources {
+        let location = Location::parse(source)?;
+        let name = (!location.copies_contents()).then(|| location.basename());
+        let lines = rules.gitignore_lines(name.as_deref());
+        match &chosen {
+            None => chosen = Some((source, lines)),
+            Some((first, first_lines)) if *first_lines != lines => bail!(
+                "the filter rules mean different things below {first} and {source}, because they name a source directory; give each source with a trailing slash and leave its name out of the patterns, or copy the sources separately"
+            ),
+            Some(_) => {}
+        }
+    }
+    Ok(chosen.map(|(_, lines)| lines).unwrap_or_default())
+}
+
+/// Checks and rewrites for the rsync options whose meaning depends on the
+/// sources: `-i`, `--remove-source-files`, and `-R`.
+fn finish_rsync_options(args: &mut Args) -> Result<()> {
+    if args.itemize_changes > 1 {
+        bail!("-ii (also listing unchanged files) is not supported; use -i");
+    }
+    let sources: Vec<Location> = match args.paths.split_last() {
+        Some((_, sources)) => sources
+            .iter()
+            .map(|source| Location::parse(source))
+            .collect::<Result<_>>()?,
+        None => Vec::new(),
+    };
+    if args.remove_source_files {
+        if sources.iter().any(Location::is_remote) {
+            bail!("--remove-source-files supports only local sources; syq does not remove files on a remote source");
+        }
+        if args.hardlinks {
+            bail!("--remove-source-files cannot be combined with -H/--hard-links");
+        }
+    }
+    if args.relative {
+        if args.files_from.is_some() {
+            bail!("-R/--relative cannot be combined with --files-from, which already keeps the listed paths");
+        }
+        if args.delete {
+            bail!("-R/--relative cannot be combined with --delete");
+        }
+        let (base, lines) = relative_sources(&args.paths)?;
+        let destination = args.paths.pop().expect("a destination operand");
+        args.paths = vec![base, destination];
+        // The kept paths are selected as a --files-from list relative to
+        // their shared base directory, which recreates the directories
+        // leading to each one with their source metadata.
+        args.files_from = Some(OsString::from("-R"));
+        args.files_from_lines = lines;
+        args.pending_files_from = false;
+    }
+    Ok(())
+}
+
+/// For `-R`: the base directory operand the sources share and the path each
+/// keeps below it. The kept part starts after `/./` when a source has one,
+/// otherwise after the current directory (or `/` for an absolute path).
+fn relative_sources(paths: &[String]) -> Result<(String, Vec<Vec<u8>>)> {
+    let Some((_, sources)) = paths.split_last() else {
+        bail!("-R needs at least one source");
+    };
+    let mut shared: Option<(String, Vec<u8>, String)> = None;
+    let mut lines = Vec::new();
+    for source in sources {
+        let location = Location::parse(source)?;
+        let path = location.path.as_slice();
+        let (base, kept): (&[u8], &[u8]) = match path.windows(3).position(|w| w == b"/./") {
+            Some(0) => (b"/", &path[3..]),
+            Some(index) => (&path[..index], &path[index + 3..]),
+            None if path.starts_with(b"./") => (b".", &path[2..]),
+            None if path.starts_with(b"/") => (b"/", path),
+            None => (b".", path),
+        };
+        let mut normalized = Vec::new();
+        for component in kept.split(|byte| *byte == b'/') {
+            if component == b".." {
+                bail!("-R: {source} keeps a `..` component at the destination; mark where the kept path starts with /./, as in DIR/./PATH");
+            }
+            if component.is_empty() || component == b"." {
+                continue;
+            }
+            if !normalized.is_empty() {
+                normalized.push(b'/');
+            }
+            normalized.extend_from_slice(component);
+        }
+        if normalized.is_empty() {
+            bail!("-R: {source} keeps no path at the destination; to copy a directory's contents, leave out -R");
+        }
+        lines.push(normalized);
+        // The operand that names the base directory, on the same machine.
+        let prefix = match &location.host {
+            Some(_) => &source[..=source.find(':').expect("a remote operand has a colon")],
+            None => "",
+        };
+        let base = String::from_utf8(base.to_vec()).expect("operands are UTF-8");
+        let operand = if base.ends_with('/') {
+            format!("{prefix}{base}")
+        } else {
+            format!("{prefix}{base}/")
+        };
+        let endpoint = format!("{:?}@{:?}", location.user, location.host);
+        match &shared {
+            None => shared = Some((operand, base.into_bytes(), endpoint)),
+            Some((_, shared_base, shared_endpoint))
+                if *shared_base != base.as_bytes() || *shared_endpoint != endpoint =>
+            {
+                bail!(
+                    "-R: every source must keep its path below the same directory on the same machine; {source} uses {}",
+                    if base == "." { "the current directory".to_string() } else { base.clone() }
+                );
+            }
+            Some(_) => {}
+        }
+    }
+    let (operand, ..) = shared.expect("at least one source");
+    Ok((operand, lines))
 }
 
 #[derive(Clone, Debug)]
@@ -4038,6 +4286,11 @@ fn reject_unsupported_rsync_flags(argv: &[OsString]) -> Result<()> {
         "--syq-tcp-ports",
         "--syq-tcp-congestion",
         "--rsync-path",
+        "--exclude",
+        "--include",
+        "--exclude-from",
+        "--include-from",
+        "--filter",
     ];
     let mut skip_next = false;
     for raw in argv {
@@ -4053,7 +4306,7 @@ fn reject_unsupported_rsync_flags(argv: &[OsString]) -> Result<()> {
         if tok == "--" {
             break; // end of options; the rest are paths
         }
-        if value_long.contains(&tok) || matches!(tok, "-e" | "-B") {
+        if value_long.contains(&tok) || matches!(tok, "-e" | "-B" | "-f") {
             skip_next = true;
             continue;
         }
@@ -4086,7 +4339,7 @@ fn unsupported_message(tok: &str) -> Option<String> {
         // Bundled short flags (e.g. `-auHz`): stop at the first value-taking
         // short, since everything after it is that option's value.
         for c in cluster.chars() {
-            if matches!(c, 'e' | 'B') {
+            if matches!(c, 'e' | 'B' | 'f') {
                 break;
             }
             if let Some(m) = message_for_short(c) {
@@ -4097,16 +4350,17 @@ fn unsupported_message(tok: &str) -> Option<String> {
     None
 }
 
-const FILTER_MSG: &str = "syq has no --exclude/--include/--filter. The Syq extension --syq-ignore (or --syq-ignore-from) takes gitignore-style patterns: e.g. `--exclude node_modules` becomes `--syq-ignore node_modules`. See https://greaber.github.io/syq/copy-files.html#ignoring-paths";
-const ITEMIZE_MSG: &str = "syq does not implement rsync's -i/--itemize-changes. Use -n -c to preview content changes; this does not produce rsync's itemized output.";
+const PER_DIRECTORY_FILTER_MSG: &str = "syq does not implement per-directory filter files (-F, -C/--cvs-exclude); use --exclude-from FILE or --filter 'merge FILE' for one rules file.";
 const DELETE_MSG: &str = "syq deletes only after the transfer (--delete; --delete-after and --delete-delay are synonyms); --delete-before, --delete-during and --force are not supported.";
 const SOURCE_LINK_TRAVERSAL_MSG: &str = "syq does not implement rsync's source descendant-link traversal (-L/--copy-links, --copy-unsafe-links, or -k/--copy-dirlinks); -l copies symlinks as symlinks, and --insecure-links does not enable these modes.";
 const DESTINATION_LINK_TRAVERSAL_MSG: &str = "syq does not implement -K/--keep-dirlinks because it follows existing destination directory symlinks; syq refuses to copy a directory onto an in-tree symlink.";
 
 fn message_for_long(base: &str) -> Option<&'static str> {
     Some(match base {
-        "exclude" | "exclude-from" | "include" | "include-from" | "filter" => FILTER_MSG,
-        "itemize-changes" => ITEMIZE_MSG,
+        "cvs-exclude" => PER_DIRECTORY_FILTER_MSG,
+        "no-implied-dirs" => {
+            "syq does not implement --no-implied-dirs; -R always creates the directories leading to each kept path."
+        }
         "force" => DELETE_MSG,
         _ if base.starts_with("delete-")
             && !matches!(base, "delete-after" | "delete-delay" | "delete-excluded") =>
@@ -4139,7 +4393,7 @@ fn message_for_short(c: char) -> Option<&'static str> {
         'L' => "copy-links",
         'k' => "copy-dirlinks",
         'K' => "keep-dirlinks",
-        'i' => "itemize-changes",
+        'C' | 'F' => "cvs-exclude",
         _ => return None,
     })
 }

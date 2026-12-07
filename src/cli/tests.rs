@@ -1383,6 +1383,95 @@ fn rsync_defers_file_lists_and_ignore_inputs_until_after_account_handoff() {
 }
 
 #[test]
+fn rsync_filter_options_keep_command_line_order_and_defer_rule_files() {
+    let root = crate::test_support::tempdir().unwrap();
+    let rules = root.path().join("rules");
+    let mut args = Args::parse_rsync(&[
+        OsString::from("--include=keep.o"),
+        OsString::from("--exclude-from"),
+        rules.clone().into_os_string(),
+        OsString::from("-f"),
+        OsString::from("- /build"),
+        OsString::from("-af+ *.c"),
+        OsString::from("--exclude"),
+        OsString::from("--delete"),
+        OsString::from("source/"),
+        OsString::from("destination"),
+    ])
+    .unwrap();
+    // `-af+ *.c` bundles -a with a filter rule; `--exclude --delete` excludes
+    // a name and does not enable deletion.
+    assert!(args.archive && !args.delete);
+    assert!(args.ignore_lines.is_empty() && args.rsync_filter.is_none());
+    std::fs::write(&rules, b"*.o\n").unwrap();
+    args.read_copy_inputs().unwrap();
+    assert_eq!(
+        args.ignore_lines,
+        ["\\-\\-delete", "!*\\.c", "/build", "*\\.o", "!keep\\.o"]
+    );
+    assert!(args.rsync_filter.is_some());
+}
+
+#[test]
+fn rsync_filters_are_rewritten_for_a_named_source() {
+    let mut args = Args::parse_rsync(&[
+        OsString::from("--exclude=/src/build"),
+        OsString::from("--exclude=*.o"),
+        OsString::from("dir/src"),
+        OsString::from("destination/"),
+    ])
+    .unwrap();
+    args.read_copy_inputs().unwrap();
+    assert_eq!(args.ignore_lines, ["*\\.o", "/build"]);
+    let rules = args.rsync_filter.unwrap();
+    assert!(!rules.excludes_top_level(b"src", true));
+    assert!(rules.excludes_top_level(b"x.o", false));
+}
+
+#[test]
+fn rsync_relative_sources_become_a_kept_path_list() {
+    let parse =
+        |words: &[&str]| Args::parse_rsync(&words.iter().map(OsString::from).collect::<Vec<_>>());
+    let args = parse(&["-R", "a/b/", "./c//d", "dst/"]).unwrap();
+    assert_eq!(args.paths, ["./", "dst/"]);
+    assert_eq!(args.files_from_lines, [b"a/b".to_vec(), b"c/d".to_vec()]);
+    assert!(args.files_from.is_some() && args.relative);
+    let args = parse(&["-R", "/usr/./lib/x", "/usr/./share", "dst/"]).unwrap();
+    assert_eq!(args.paths, ["/usr/", "dst/"]);
+    assert_eq!(
+        args.files_from_lines,
+        [b"lib/x".to_vec(), b"share".to_vec()]
+    );
+    let args = parse(&["-R", "/etc/hosts", "dst/"]).unwrap();
+    assert_eq!(args.paths, ["/", "dst/"]);
+    assert_eq!(args.files_from_lines, [b"etc/hosts".to_vec()]);
+    let args = parse(&["-R", "user@host:base/./x/y", "dst/"]).unwrap();
+    assert_eq!(args.paths, ["user@host:base/", "dst/"]);
+    assert_eq!(args.files_from_lines, [b"x/y".to_vec()]);
+    for (words, message) in [
+        (vec!["-R", "../x", "dst/"], "`..`"),
+        (vec!["-R", "a/./b/../../c", "dst/"], "`..`"),
+        (vec!["-R", "a/./", "dst/"], "keeps no path"),
+        (vec!["-R", "a", "/b", "dst/"], "same directory"),
+        (vec!["-R", "host:a", "b", "dst/"], "same directory"),
+    ] {
+        let error = format!("{:#}", parse(&words).unwrap_err());
+        assert!(error.contains(message), "{words:?}: {error}");
+    }
+}
+
+#[test]
+fn rsync_remove_source_files_and_itemize_need_supported_shapes() {
+    let parse =
+        |words: &[&str]| Args::parse_rsync(&words.iter().map(OsString::from).collect::<Vec<_>>());
+    assert!(parse(&["--remove-source-files", "src/", "host:dst/"]).is_ok());
+    assert!(parse(&["--remove-source-files", "host:src/", "dst/"]).is_err());
+    assert!(parse(&["--remove-source-files", "-H", "src/", "dst/"]).is_err());
+    assert_eq!(parse(&["-i", "src/", "dst/"]).unwrap().itemize_changes, 1);
+    assert!(parse(&["-ii", "src/", "dst/"]).is_err());
+}
+
+#[test]
 fn removal_tuning_accepts_only_the_matching_endpoint_control() {
     let parse =
         |words: &[&str]| Args::parse_args(&words.iter().map(OsString::from).collect::<Vec<_>>());
@@ -2030,6 +2119,17 @@ mod coordinator_argv_roundtrip {
             storage_signing,
             pending_ignore_inputs,
             pending_files_from,
+            // rsync-only options; native copies never set them.
+            exclude,
+            include,
+            exclude_from,
+            include_from,
+            filter,
+            pending_filter_inputs,
+            rsync_filter,
+            relative,
+            remove_source_files,
+            itemize_changes,
             delete_excluded,
             max_delete_from_approver,
             receiver_max_entries,
@@ -2335,6 +2435,20 @@ mod coordinator_argv_roundtrip {
             ctx()
         );
         assert!(pending_ignore_inputs.is_empty());
+        assert!(
+            exclude.is_empty()
+                && include.is_empty()
+                && exclude_from.is_empty()
+                && include_from.is_empty()
+                && filter.is_empty()
+                && pending_filter_inputs.is_empty()
+                && rsync_filter.is_none()
+                && !relative
+                && !remove_source_files
+                && *itemize_changes == 0,
+            "{}",
+            ctx()
+        );
         assert!(!*pending_files_from);
         assert!(!*delete_excluded);
         assert!(!*max_delete_from_approver);

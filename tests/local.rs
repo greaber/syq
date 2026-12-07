@@ -1319,6 +1319,8 @@ mod results;
 mod resume;
 #[path = "local/rm.rs"]
 mod rm;
+#[path = "local/rsync_options.rs"]
+mod rsync_options;
 #[path = "local/selection.rs"]
 mod selection;
 #[path = "local/sparse.rs"]

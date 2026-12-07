@@ -760,7 +760,21 @@ impl Planner<'_> {
                                 }
                             },
                         });
-                        if root.kind != Kind::Dir && pl.selected_file_is_ignored(src_root)? {
+                        // Rsync applies its filter rules to a source given
+                        // without a trailing slash too; the translated
+                        // patterns cover only what is below it.
+                        let excluded = match &pl.opts.rsync_filter {
+                            Some(rules) => {
+                                !contents
+                                    && crate::cli::native_basename(src_root).is_some_and(|name| {
+                                        rules.excludes_top_level(name, root.kind == Kind::Dir)
+                                    })
+                            }
+                            None => {
+                                root.kind != Kind::Dir && pl.selected_file_is_ignored(src_root)?
+                            }
+                        };
+                        if excluded {
                             pl.progress.paths_ignored.fetch_add(1, Relaxed);
                             if pl.track_claims && !pl.opts.delete_excluded {
                                 pl.dst_seen
@@ -2114,6 +2128,7 @@ impl Planner<'_> {
                 if !self.create_directories(&planned, dst_root, leaves, &mut leaf_ops)? {
                     return Ok(());
                 }
+                self.itemize_existing_directories(&planned, dst_root);
                 self.defer_directory_metadata(&planned)?;
                 self.flush_meta_fixes(leaf_ops.meta_fixes)?;
                 return self.flush_leaf_ops(leaf_ops.ops, &leaf_ops.names);
@@ -2127,6 +2142,7 @@ impl Planner<'_> {
                 )? {
                     return Ok(());
                 }
+                self.itemize_existing_directories(&planned, dst_root);
                 self.defer_directory_metadata(&planned)?;
             }
         }
@@ -2464,7 +2480,15 @@ impl Planner<'_> {
                             None,
                             "metadata_differs",
                         );
-                        if opts.verbose > 0 {
+                        if opts.itemize {
+                            self.progress.println(&opts.itemized(
+                                Update::Attributes,
+                                &e,
+                                Some(d),
+                                &dst_rel,
+                                false,
+                            ));
+                        } else if opts.verbose > 0 {
                             self.progress.println(&format!(
                                 "update metadata {} (requested file metadata differs)",
                                 display(&dst_path)
@@ -2501,6 +2525,7 @@ impl Planner<'_> {
             self.progress.files_unchanged.fetch_add(1, Relaxed);
             self.progress.bytes_unchanged.fetch_add(e.size, Relaxed);
             self.progress.add_unchanged_file_bytes(e.size);
+            opts.settled_source_file(&src_path, &e, dst_entry.as_ref());
         } else if opts.dry_run
             && opts.previews_by_comparing()
             && dst_entry
@@ -2566,7 +2591,17 @@ impl Planner<'_> {
                 Some(_) => "metadata_differs",
             },
         );
-        if opts.verbose > 0 {
+        if opts.itemize {
+            let contents_differ = opts.checksum
+                && dst_entry.is_some_and(|d| d.kind == Kind::File && d.size != e.size);
+            self.progress.println(&opts.itemized(
+                Update::Transfer,
+                e,
+                dst_entry,
+                dst_rel,
+                contents_differ,
+            ));
+        } else if opts.verbose > 0 {
             let shown = display(dst_path);
             let action = match dst_entry {
                 _ if replace => format!(
@@ -2665,7 +2700,15 @@ impl Planner<'_> {
                 None,
                 "metadata_differs",
             );
-            if self.opts.verbose > 0 {
+            if self.opts.itemize {
+                self.progress.println(&self.opts.itemized(
+                    Update::Local,
+                    source,
+                    Some(destination),
+                    rel,
+                    false,
+                ));
+            } else if self.opts.verbose > 0 {
                 self.progress.println(&format!(
                     "replace {} {} (requested metadata differs)",
                     kind_label(source.kind),
@@ -2675,7 +2718,12 @@ impl Planner<'_> {
             return;
         }
         let shown = display(path);
+        let itemized = (self.opts.itemize && differs).then(|| {
+            self.opts
+                .itemized(Update::Local, source, Some(destination), rel, false)
+        });
         ops.names.push(QueuedLeafOp {
+            itemized,
             dst_rel: rel.to_vec(),
             action: if symlink {
                 "create_symlink"
@@ -2813,7 +2861,15 @@ impl Planner<'_> {
                     Some(_) => "content_differs",
                 },
             );
-            if opts.verbose > 0 {
+            if opts.itemize {
+                self.progress.println(&opts.itemized(
+                    Update::Local,
+                    &e,
+                    dst_entry.as_ref(),
+                    &dst_rel,
+                    false,
+                ));
+            } else if opts.verbose > 0 {
                 let shown = display(&dst_path);
                 let label = kind_label(e.kind);
                 let arrow = arrow();
@@ -2842,6 +2898,9 @@ impl Planner<'_> {
             kind,
             name: if symlink { rel + &arrow() } else { rel },
             quiet: false,
+            itemized: opts
+                .itemize
+                .then(|| opts.itemized(Update::Local, &e, dst_entry.as_ref(), &dst_rel, false)),
         });
         let condition = self.leaf_condition_for(&dst_path, dst_entry.as_ref());
         let meta = opts.metadata_for(&dst_rel, &e);
@@ -3611,7 +3670,9 @@ impl Planner<'_> {
             }
             self.created_dirs.insert(self.dst_root.clone());
             self.progress.directories_created.fetch_add(1, Relaxed);
-            if opts.verbose > 0 {
+            if opts.itemize {
+                self.progress.println(&itemize::new_directory(b""));
+            } else if opts.verbose > 0 {
                 self.progress
                     .println(&format!("{}/", display(&self.dst_root)));
             }
@@ -3662,6 +3723,9 @@ impl Planner<'_> {
                 if name == &self.dst_root && *condition != TargetCondition::Any {
                     self.collision = true;
                 }
+            } else if opts.itemize {
+                self.progress
+                    .println(&itemize::new_directory(destination_entry(name, dst_root)));
             } else if opts.verbose > 0 {
                 self.progress.println(&format!("{}/", display(name)));
             }
@@ -3707,16 +3771,54 @@ impl Planner<'_> {
         Ok(())
     }
 
+    /// Whether the copy changes the metadata of the existing directory `d`
+    /// planned at `p` (as `trace_dry_run_dirs` reports it).
+    fn existing_directory_metadata_differs(
+        &self,
+        p: &PathBytes,
+        dst_rel: &[u8],
+        e: &Entry,
+        d: &Entry,
+    ) -> bool {
+        let opts = self.opts;
+        !opts.preserve_existing_directory_metadata
+            && !self.unselected_dirs.contains(p)
+            && (metadata_differs(
+                &opts.metadata_for(dst_rel, e),
+                &d.meta(),
+                opts.matching_flags_for(dst_rel),
+                opts.two_second_mtimes(),
+            ) || opts.metadata_fix_flags(dst_rel, e, d) != 0)
+            && !self.implicit_dirs.contains(p)
+    }
+
+    /// With -i, list the directories of a live batch whose metadata the
+    /// copy changes. Created directories are listed as they are created.
+    fn itemize_existing_directories(&self, planned: &[PlannedDir], dst_root: &[u8]) {
+        if !self.opts.itemize {
+            return;
+        }
+        for (p, dst_rel, e, destination) in planned {
+            if let Some(d) = destination.as_ref().filter(|d| d.kind == Kind::Dir) {
+                if !self.created_dirs.contains(p)
+                    && self.existing_directory_metadata_differs(p, dst_rel, e, d)
+                {
+                    self.progress.println(&self.opts.itemized(
+                        Update::Attributes,
+                        e,
+                        Some(d),
+                        destination_entry(p, dst_root),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+
     /// Record what a live run would do to this batch's directories.
     fn trace_dry_run_dirs(&mut self, planned: &[PlannedDir], dst_root: &[u8]) {
         let opts = self.opts;
         for (p, dst_rel, e, destination) in planned {
-            let meta_flags = if destination.is_some() {
-                opts.matching_flags_for(dst_rel)
-            } else {
-                opts.flags_for(dst_rel)
-            };
-            let meta = opts.metadata_for(dst_rel, e);
             match destination {
                 None => {
                     // The insert doubles as a dedupe: an explicit
@@ -3731,7 +3833,10 @@ impl Planner<'_> {
                         self.dry_run_changes
                             .directory_creates
                             .push((p.clone(), "destination_missing"));
-                        if opts.verbose > 0 {
+                        if opts.itemize {
+                            self.progress
+                                .println(&itemize::new_directory(destination_entry(p, dst_root)));
+                        } else if opts.verbose > 0 {
                             self.progress.println(&format!(
                                 "create directory {} (destination missing)",
                                 display_directory(p)
@@ -3739,17 +3844,7 @@ impl Planner<'_> {
                         }
                     }
                 }
-                Some(d)
-                    if !opts.preserve_existing_directory_metadata
-                        && !self.unselected_dirs.contains(p)
-                        && (metadata_differs(
-                            &meta,
-                            &d.meta(),
-                            meta_flags,
-                            opts.two_second_mtimes(),
-                        ) || opts.metadata_fix_flags(dst_rel, e, d) != 0)
-                        && !self.implicit_dirs.contains(p) =>
-                {
+                Some(d) if self.existing_directory_metadata_differs(p, dst_rel, e, d) => {
                     self.dry_run_changes.metadata_directories.insert(p.clone());
                     if let Some(dst_rel) = strip_dst_root(p, dst_root) {
                         self.emit_trace_with_src(
@@ -3761,7 +3856,15 @@ impl Planner<'_> {
                             !self.implicit_dirs.contains(p),
                         );
                     }
-                    if opts.verbose > 0 {
+                    if opts.itemize {
+                        self.progress.println(&opts.itemized(
+                            Update::Attributes,
+                            e,
+                            Some(d),
+                            destination_entry(p, dst_root),
+                            false,
+                        ));
+                    } else if opts.verbose > 0 {
                         self.progress.println(&format!(
                             "update metadata {} (requested directory metadata differs)",
                             display_directory(p)
@@ -3883,7 +3986,26 @@ impl Planner<'_> {
         let _burst = self.sched.file_burst();
         for ((dst, kind, replacement), error) in entries.into_iter().zip(errors) {
             match (error, replacement) {
-                (None, _) => {}
+                (None, Some(replacement)) => {
+                    let Replacement {
+                        source: (src_path, _),
+                        entry,
+                        destination,
+                        ..
+                    } = *replacement;
+                    self.opts
+                        .settled_source_file(&src_path, &entry, Some(&destination));
+                    if self.opts.itemize {
+                        self.progress.println(&self.opts.itemized(
+                            Update::Attributes,
+                            &entry,
+                            Some(&destination),
+                            &dst,
+                            false,
+                        ));
+                    }
+                }
+                (None, None) => {}
                 // The receiver will not change this file's metadata in
                 // place: it is copied as a changed file and replaced.
                 (Some(error), Some(replacement))
@@ -4003,7 +4125,9 @@ impl Planner<'_> {
                         self.progress.specials_created.fetch_add(1, Relaxed);
                     }
                 }
-                if opts.verbose > 0 {
+                if let Some(line) = &queued.itemized {
+                    self.progress.println(line);
+                } else if opts.verbose > 0 && !opts.itemize {
                     self.progress.println(&queued.name);
                 }
             }
@@ -5086,7 +5210,9 @@ impl Planner<'_> {
                         if let Some(dst_rel) = strip_dst_root(p, &me.dst_root) {
                             me.emit_trace("delete", dst_rel, kind, None, "destination_only");
                         }
-                        if opts.verbose > 0 {
+                        if opts.itemize {
+                            me.progress.println(&itemize::deleting(rel));
+                        } else if opts.verbose > 0 {
                             me.progress
                                 .println(&format!("delete {rel} (destination only)"));
                         }
@@ -5115,7 +5241,9 @@ impl Planner<'_> {
                                 me.directory_restorations.remove(p);
                             }
                             me.progress.deletions_completed.fetch_add(1, Relaxed);
-                            if opts.verbose > 0 {
+                            if opts.itemize {
+                                me.progress.println(&itemize::deleting(rel));
+                            } else if opts.verbose > 0 {
                                 me.progress.println(&format!("deleting {rel}"));
                             }
                         }
@@ -6488,6 +6616,8 @@ pub(super) struct QueuedLeafOp {
     pub(super) name: String,
     /// Report the operation only if it fails.
     pub(super) quiet: bool,
+    /// With -i, the line listing it once it succeeds.
+    pub(super) itemized: Option<String>,
 }
 
 /// The container-relative spelling of a full destination path; None for the

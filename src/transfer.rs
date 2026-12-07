@@ -40,14 +40,17 @@ mod dry_run;
 mod dst;
 mod early_lookups;
 mod hardlinks;
+mod itemize;
 mod planner;
 mod publication;
 mod small_compare;
+mod source_removal;
 mod work_budget;
 mod worker;
 
 use diagnostics::*;
 use dry_run::*;
+use itemize::Update;
 use planner::*;
 use work_budget::{WorkBudget, WorkSize};
 use worker::*;
@@ -327,6 +330,14 @@ pub struct Opts {
     /// --max-size / --min-size: regular files outside the range are not transferred.
     pub max_size: Option<u64>,
     pub min_size: Option<u64>,
+    /// `syq rsync` filter rules, which decide whether a source given without
+    /// a trailing slash is itself excluded; `ignore` holds the rest.
+    pub rsync_filter: Option<Arc<crate::rsync_filter::Rules>>,
+    /// `syq rsync -i`: list each change as an itemized line.
+    pub itemize: bool,
+    /// `syq rsync --remove-source-files`: the source files this copy
+    /// settled, removed once it finishes.
+    pub source_removals: Option<Mutex<Vec<source_removal::Settled>>>,
 }
 
 impl Opts {
@@ -2961,6 +2972,9 @@ fn run_transfer(
         operator_symlink_policy: destination_operator_symlink_policy(&args, !dst_ep.is_remote()),
         max_size,
         min_size,
+        rsync_filter: args.rsync_filter.clone(),
+        itemize: args.itemize_changes > 0 && !args.quiet,
+        source_removals: args.remove_source_files.then(|| Mutex::new(Vec::new())),
     };
     if let Some(results) = progress.results_writer() {
         results.mapping_metadata(opts.mapping_metadata.clone());
@@ -3938,7 +3952,8 @@ fn run_transfer(
     if args.files_from.is_some() {
         if let Some(e) = dst_root_entry.as_ref().filter(|e| e.kind != Kind::Dir) {
             bail!(
-                "--files-from needs a directory destination; {} is a {:?}",
+                "{} needs a directory destination; {} is a {:?}",
+                if args.relative { "-R" } else { "--files-from" },
                 display_plan_target(dst, &dst_root, &args),
                 e.kind
             );
@@ -4397,6 +4412,15 @@ fn run_transfer(
                         "source and destination are the same directory {:?}",
                         display(&source.path)
                     ),
+                    // -R copies only the paths it keeps, so a destination
+                    // elsewhere below their shared base is not inside them.
+                    DirectoryRelation::Descendant
+                        if args.relative
+                            && relative_destination_outside_kept_paths(
+                                &source.path,
+                                &dst.path,
+                                &args.files_from_lines,
+                            ) => {}
                     DirectoryRelation::Descendant => bail!(
                         "destination {:?} maps inside source {:?} — that would copy the directory into itself",
                         display(&dst.path), display(&source.path)
@@ -5128,11 +5152,17 @@ fn run_transfer(
             &src.path,
             &dst_root,
             &args.files_from_lines,
-            args.recursive_explicit,
+            // -R walks the directories it keeps whenever -r is in effect,
+            // as rsync does; --files-from only with an explicit -r.
+            args.recursive_explicit || (args.relative && args.recursive),
         ) {
             Ok(()) => dry_run_mappings.push(DryRunMapping {
                 target: dst_root.clone(),
-                semantics: "paths selected by --files-from",
+                semantics: if args.relative {
+                    "paths kept by -R"
+                } else {
+                    "paths selected by --files-from"
+                },
             }),
             Err(e) => scan_err = Some(e),
         }
@@ -5501,6 +5531,11 @@ fn run_transfer(
             progress.error(&format!("syq: restore directory permissions: {error:#}"));
         }
     }
+    // Only a copy that ran to its end removes sources, and only those whose
+    // copies it settled; one that stopped on an error removes none.
+    if !aborted {
+        opts.remove_settled_sources(&progress);
+    }
     if debug() {
         crate::output::diagnostic!(
             "syq: deferred metadata complete at {:.2}s",
@@ -5593,7 +5628,9 @@ fn run_transfer(
     let elapsed = progress.display_elapsed().as_secs_f64();
     if !args.quiet && !aborted && !args.suppress_summary {
         if opts.dry_run {
-            if args.verbose > 0 && dry_run_creates_root {
+            if opts.itemize && dry_run_creates_root {
+                crate::output::human_stdout!("{}", itemize::new_directory(b""));
+            } else if args.verbose > 0 && dry_run_creates_root {
                 crate::output::human_stdout!(
                     "create directory {} (destination missing)",
                     display_directory(&dst_root)
@@ -5682,6 +5719,62 @@ fn run_transfer(
         dst_ctl.detach();
     }
     Ok(exit_code)
+}
+
+/// For `-R` on one machine: whether the destination, inside the shared base
+/// directory `base`, lies outside every kept path, so that copying them never
+/// reads the copy's own output. Anything it cannot tell counts as inside.
+fn relative_destination_outside_kept_paths(
+    base: &[u8],
+    destination: &[u8],
+    kept: &[PathBytes],
+) -> bool {
+    use std::path::{Component, Path, PathBuf};
+    let Ok(base) = std::fs::canonicalize(Path::new(OsStr::from_bytes(base))) else {
+        return false;
+    };
+    // The destination may not exist yet: resolve its longest existing
+    // ancestor and append the rest, which must be plain names.
+    let destination = Path::new(OsStr::from_bytes(destination));
+    let mut existing = destination.to_path_buf();
+    let mut rest = Vec::new();
+    let resolved = loop {
+        match std::fs::canonicalize(if existing.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &existing
+        }) {
+            Ok(resolved) => break resolved,
+            Err(_) => {
+                let Some(name) = existing.file_name().map(|name| name.to_os_string()) else {
+                    return false;
+                };
+                rest.push(name);
+                if !existing.pop() {
+                    return false;
+                }
+            }
+        }
+    };
+    let mut resolved: PathBuf = resolved;
+    for name in rest.iter().rev() {
+        if Path::new(name)
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return false;
+        }
+        resolved.push(name);
+    }
+    let Ok(inside) = resolved.strip_prefix(&base) else {
+        return false;
+    };
+    let inside = inside.as_os_str().as_bytes();
+    !inside.is_empty()
+        && kept.iter().all(|kept| {
+            !(inside == kept.as_slice()
+                || inside.starts_with(kept) && inside.get(kept.len()) == Some(&b'/'))
+        })
 }
 
 /// The last line of a copy that stopped on an error while the progress
