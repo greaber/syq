@@ -528,7 +528,9 @@ mod tests {
     fn dense_files_and_cached_data_extents_leave_the_seek_position_untouched() {
         use std::io::{Seek, SeekFrom};
         let directory = crate::test_support::tempdir().unwrap();
-        let data = vec![0x51; 64 << 10];
+        // Avoid compressing the dense fixture down to a single block.
+        let mut data = vec![0; 64 << 10];
+        blake3::Hasher::new().finalize_xof().fill(&mut data);
         for sparse in [false, true] {
             let path = directory.path().join(sparse.to_string());
             std::fs::write(&path, &data).unwrap();
@@ -537,14 +539,20 @@ mod tests {
                 file.set_len(8 << 20).unwrap();
             }
             file.sync_all().unwrap();
+            let metadata = file.metadata().unwrap();
+            let fully_allocated = metadata.blocks() * 512 >= metadata.len();
             let mut extents = SourceExtents::default();
             file.seek(SeekFrom::Start(123)).unwrap();
             assert_eq!(extents.scan(&file, 0, 8192).unwrap(), ExtentScan::Dense);
+            if fully_allocated {
+                assert_eq!(file.stream_position().unwrap(), 123);
+            }
             if sparse {
                 // A short request discovers the whole data extent.
                 assert!(extents.data.end >= 16384);
-                file.seek(SeekFrom::Start(123)).unwrap();
             }
+            // Compression can trigger an initial probe even for the dense fixture.
+            file.seek(SeekFrom::Start(123)).unwrap();
             assert_eq!(extents.scan(&file, 8192, 16384).unwrap(), ExtentScan::Dense);
             assert_eq!(file.stream_position().unwrap(), 123);
         }
