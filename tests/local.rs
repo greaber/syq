@@ -1292,6 +1292,8 @@ mod metadata;
 mod network_directories;
 #[path = "local/own_files.rs"]
 mod own_files;
+#[path = "local/pack.rs"]
+mod pack;
 #[path = "local/persistence.rs"]
 mod persistence;
 #[path = "local/progress.rs"]

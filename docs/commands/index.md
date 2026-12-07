@@ -29,6 +29,7 @@ syq --self-update
 | [`ls`](ls.md) | List the entries directly in a directory (find --depth 1) |
 | [`map`](map.md) | Print source-to-destination mappings as NDJSON |
 | [`rsync`](rsync.md) | Copy using rsync-compatible syntax |
+| [`pack`](pack.md) | Bundle files into one compact stream, and extract it again |
 | [`persist`](persist.md) | Keep SSH connections open, and receive files and requests from connected servers |
 | [`completion`](completion.md) | Generate shell completion and manage cached endpoint suggestions |
 | [`tuning-cache`](tuning-cache.md) | Inspect and clear local transfer tuning history |

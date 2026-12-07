@@ -1,0 +1,114 @@
+use super::*;
+
+fn pack_command(t: &Tmp, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .arg("pack")
+        .args(args)
+        .current_dir(&t.0)
+        .env("SYQ_NO_UPDATE_CHECK", "1");
+    command
+}
+
+fn tree(t: &Tmp) {
+    fs::create_dir_all(t.path("src/dir/sub")).unwrap();
+    fs::write(t.path("src/dir/sub/tiny"), b"tiny").unwrap();
+    fs::write(t.path("src/empty"), b"").unwrap();
+    fs::write(t.path("src/dir/large"), vec![7u8; 1 << 20]).unwrap();
+    std::os::unix::fs::symlink("dir/sub/tiny", t.path("src/link")).unwrap();
+}
+
+#[test]
+fn pack_streams_through_a_pipe_and_lists_names_exactly() {
+    let t = Tmp::new();
+    tree(&t);
+    let mut create = pack_command(&t, &["create", "src", "-o", "-", "--compress", "lz4"]);
+    create.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut create = create.start().unwrap();
+    let pipe = create.stdout.take().unwrap();
+    let extract = pack_command(&t, &["extract", "-", "--into", "out"])
+        .stdin(Stdio::from(pipe))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    let created = create.wait_with_output().unwrap();
+    assert_output_ok(&created);
+    assert_output_ok(&extract);
+    for path in ["dir/sub/tiny", "empty", "dir/large"] {
+        assert_eq!(
+            fs::read(t.path("src").join(path)).unwrap(),
+            fs::read(t.path("out/src").join(path)).unwrap(),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        fs::read_link(t.path("out/src/link")).unwrap(),
+        Path::new("dir/sub/tiny")
+    );
+
+    let created = pack_command(&t, &["create", "--srcs-in", "src", "-o", "src.syqpack"])
+        .run()
+        .unwrap();
+    assert_output_ok(&created);
+    let listed = pack_command(&t, &["list", "-0", "src.syqpack"])
+        .run()
+        .unwrap();
+    assert_output_ok(&listed);
+    assert_eq!(
+        listed.stdout,
+        b"dir/\0dir/large\0dir/sub/\0dir/sub/tiny\0empty\0link\0"
+    );
+}
+
+#[test]
+fn pack_failures_are_visible() {
+    let t = Tmp::new();
+    tree(&t);
+    let created = pack_command(&t, &["create", "src", "-o", "whole.syqpack"])
+        .run()
+        .unwrap();
+    assert_output_ok(&created);
+    let whole = fs::read(t.path("whole.syqpack")).unwrap();
+    fs::write(t.path("cut.syqpack"), &whole[..whole.len() - 40]).unwrap();
+    let extracted = pack_command(&t, &["extract", "cut.syqpack", "--into", "out"])
+        .run()
+        .unwrap();
+    assert_eq!(extracted.status.code(), Some(1));
+    let stderr = stderr_of(&extracted);
+    assert!(stderr.starts_with("syq pack: "), "{stderr}");
+    assert!(stderr.contains("the pack is truncated"), "{stderr}");
+
+    let usage = pack_command(&t, &["extract", "whole.syqpack"])
+        .run()
+        .unwrap();
+    assert_eq!(usage.status.code(), Some(2), "{}", stderr_of(&usage));
+    assert!(stderr_of(&usage).contains("--into <DIR>"));
+}
+
+#[test]
+fn pack_refuses_a_fifo_without_waiting_for_a_writer() {
+    let t = Tmp::new();
+    tree(&t);
+    let fifo = std::ffi::CString::new(t.path("src/dir/pipe").into_os_string().into_vec()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let mut child = pack_command(&t, &["create", "src", "-o", "out.syqpack"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("syq pack create blocked on a FIFO");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr_of(&output).contains("src/dir/pipe: it is a FIFO"));
+    assert!(!t.path("out.syqpack").exists());
+}

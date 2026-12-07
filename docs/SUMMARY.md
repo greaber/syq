@@ -35,6 +35,7 @@
   - [ssh](commands/ssh.md)
   - [exec](commands/exec.md)
   - [rsync](commands/rsync.md)
+  - [pack](commands/pack.md)
   - [persist](commands/persist.md)
   - [receiver](commands/receiver.md)
   - [completion](commands/completion.md)

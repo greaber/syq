@@ -238,6 +238,7 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
             "ls",
             "map",
             "rsync",
+            "pack",
             "persist",
             "completion",
             "tuning-cache",
@@ -250,6 +251,17 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
         &t,
         &["syq", "tuning-cache", ""],
         &["list", "show", "export", "clear", "help"],
+    );
+    assert_completion_candidates(
+        &t,
+        &["syq", "pack", ""],
+        &["create", "extract", "list", "help"],
+    );
+    assert_completion_candidates(&t, &["syq", "pack", "create", "--c"], &["--compress"]);
+    assert_completion_candidates(
+        &t,
+        &["syq", "pack", "create", "--compress", ""],
+        &["zstd", "lz4", "none"],
     );
     assert_completion_candidates(
         &t,

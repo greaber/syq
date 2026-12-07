@@ -78,6 +78,8 @@ fn configure_at(mut command: Command, path: &str) -> Command {
                     "syq persist receive wait" | "syq persist destinations wait" => {
                         matches!(arg.get_id().as_str(), "timeout" | "name")
                     }
+                    "syq pack create" => matches!(arg.get_id().as_str(), "srcs_in" | "compress"),
+                    "syq pack list" => arg.get_id() == "null",
                     _ => false,
                 };
             arg.hide_short_help(!common)
@@ -424,6 +426,7 @@ pub(crate) fn root() -> Command {
         .subcommand(Command::new("ls").about("List the entries directly in a directory (find --depth 1)"))
         .subcommand(Command::new("map").about("Print source-to-destination mappings as NDJSON"))
         .subcommand(Command::new("rsync").about("Copy using rsync-compatible syntax"))
+        .subcommand(Command::new("pack").about("Bundle files into one compact stream, and extract it again"))
         .subcommand(Command::new("persist").about("Keep SSH connections open, and receive files and requests from connected servers"))
         .subcommand(Command::new("completion").about("Generate shell completion and manage cached endpoint suggestions"))
         .subcommand(Command::new("tuning-cache").about("Inspect and clear local transfer tuning history"))
@@ -511,6 +514,7 @@ pub(crate) fn show_topic(topics: &[std::ffi::OsString]) -> anyhow::Result<()> {
         Some("completion") => crate::completion::command_for_help(),
         Some("receiver") => receiver(),
         Some("tuning-cache") => crate::tune::history::command_for_help(),
+        Some("pack") => crate::pack::command_for_help(),
         Some("--self-update") => lifecycle(),
         Some(name) => crate::cli::command_for_completion(name)
             .ok_or_else(|| anyhow::anyhow!("unknown help topic {name:?}"))?,

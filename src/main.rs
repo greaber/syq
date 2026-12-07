@@ -46,6 +46,7 @@ mod native_find;
 mod native_map;
 mod native_rm;
 mod output;
+mod pack;
 mod persistence;
 #[cfg_attr(all(target_os = "macos", not(test)), deny(clippy::disallowed_methods))]
 mod private_broker;
@@ -406,6 +407,14 @@ fn run() {
             Ok(code) => crate::output::exit(code),
             Err(error) => {
                 crate::output::exit_on_error(&error, 1, "syq tuning-cache");
+            }
+        }
+    }
+    if argv.get(1).and_then(|arg| arg.to_str()) == Some("pack") {
+        match pack::run(&argv[2..]) {
+            Ok(code) => crate::output::exit(code),
+            Err(error) => {
+                crate::output::exit_on_error(&error, 1, "syq pack");
             }
         }
     }
