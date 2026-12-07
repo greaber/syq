@@ -2035,3 +2035,74 @@ fn explicit_blocks_above_half_the_receivers_hold_still_compare() {
         assert_eq!(copied.read(&mut b).unwrap(), 0, "{block}");
     }
 }
+
+#[test]
+fn fastcdc_reuses_shifted_bytes_and_publishes_a_separate_inode() {
+    let t = Tmp::new();
+    let old = prng(4 << 20, 1473);
+    let source = [&b"seventeen bytes!!"[..], &old].concat();
+    write(&t.path("src"), &source);
+    write(&t.path("dst"), &old);
+    fs::hard_link(t.path("dst"), t.path("original")).unwrap();
+    let results = t.path("results.jsonl");
+    let run = |results: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([
+                "cp",
+                "--transfer-strategy",
+                "fastcdc",
+                "--hash",
+                "--results",
+            ])
+            .arg(results)
+            .arg(t.path("src"))
+            .arg("--as")
+            .arg(t.path("dst"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .run()
+            .unwrap()
+    };
+    assert_output_ok(&run(&results));
+    assert_eq!(read(&t.path("dst")), source);
+    assert_eq!(read(&t.path("original")), old);
+    let records = fs::read_to_string(&results).unwrap();
+    let summary: serde_json::Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();
+    let literal = summary["bytes_transferred"].as_u64().unwrap();
+    assert!(
+        literal > 0 && literal < source.len() as u64 / 10,
+        "{summary}"
+    );
+    assert_eq!(summary["bytes_unchanged"], source.len() as u64 - literal);
+    let inode = fs::metadata(t.path("dst")).unwrap().ino();
+    assert_output_ok(&run(&t.path("second.jsonl")));
+    assert_eq!(fs::metadata(t.path("dst")).unwrap().ino(), inode);
+}
+
+#[test]
+fn fastcdc_refuses_remote_and_in_place_updates_before_copying() {
+    let t = Tmp::new();
+    write(&t.path("src"), b"new data");
+    write(&t.path("dst"), b"old");
+    for (flag, expected) in [
+        (
+            vec!["--to", "example.invalid"],
+            "local filesystem endpoints",
+        ),
+        (vec!["--in-place=update"], "staged updates"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--transfer-strategy", "fastcdc"])
+            .arg(t.path("src"))
+            .args(flag)
+            .arg("--as")
+            .arg(t.path("dst"))
+            .run()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{out:?}"
+        );
+        assert_eq!(read(&t.path("dst")), b"old");
+    }
+}

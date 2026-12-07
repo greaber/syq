@@ -695,7 +695,7 @@ impl Worker {
     fn replaces_in_batch(&self, job: &FileJobData, existing: &Entry) -> bool {
         // `--in-place=update` writes the file where it is, on the per-file
         // path.
-        if job.inplace {
+        if job.inplace || self.opts.transfer_strategy == crate::cli::TransferStrategy::FastCdc {
             return false;
         }
         let inspects_destination = self.inspects_destination(job)
@@ -757,7 +757,8 @@ impl Worker {
         }
         let jobs = self.sched.jobs.lock().unwrap();
         let j = &jobs[idx];
-        !j.compared
+        self.opts.transfer_strategy != crate::cli::TransferStrategy::FastCdc
+            && !j.compared
             && !self.opts.dry_run
             && j.attempt == 0
             && !self.opts.has_expected_for(j)
@@ -1551,6 +1552,38 @@ impl Worker {
                 .dst_entry
                 .as_deref()
                 .filter(|entry| entry.kind == Kind::File);
+            if self.opts.transfer_strategy == crate::cli::TransferStrategy::FastCdc
+                && final_file.is_some()
+            {
+                let prepared = self.prepare_file(idx, &job, false)?;
+                if prepared.partial_size.is_some() || prepared.has_candidates {
+                    return Ok(Plan::Send(self.resume_ranges(idx, &job)?));
+                }
+                let reply = self.dst.call(Request::FastCdcLocal {
+                    source: job.source.clone(),
+                    dst: job.dst.clone(),
+                    copy_id: self.copy_id(),
+                    size,
+                    condition: job.target_condition,
+                    replace: job.replace,
+                })?;
+                match change_ok(reply, "stage local FastCDC delta")? {
+                    Response::FastCdcLocal(None) => {
+                        self.finish_matched_basis(idx, &job)?;
+                        return Ok(Plan::Matched);
+                    }
+                    Response::FastCdcLocal(Some(literal)) if literal <= size => {
+                        self.progress.add_bytes(literal);
+                        self.progress.bytes_total.fetch_sub(size - literal, Relaxed);
+                        self.progress
+                            .bytes_unchanged
+                            .fetch_add(size - literal, Relaxed);
+                        job.done().store(size, Relaxed);
+                        return Ok(Plan::Copied);
+                    }
+                    other => bail!("unexpected local delta response {other:?}"),
+                }
+            }
             // An explicit content check decides whether an existing file needs
             // copying; it does not change how the copy is made. Without block
             // reuse a differing file is replaced whole, so on the same host probe

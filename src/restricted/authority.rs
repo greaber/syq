@@ -3994,6 +3994,7 @@ impl RestrictedAuthority {
             }
             Request::PatchData { .. } | Request::PatchEnd { .. } => {}
             Request::CopyLocal { .. }
+            | Request::FastCdcLocal { .. }
             | Request::ReadRange { .. }
             | Request::ReadComparedRange { .. }
             | Request::ReadStream(_)

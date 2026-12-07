@@ -564,7 +564,9 @@ impl Opts {
                 || !self.local_copy_fd_budget
                 || self.dry_run
                 || self.restricted_receiver
-                || (cfg!(target_os = "macos") && self.inplace),
+                || (cfg!(target_os = "macos")
+                    && self.inplace
+                    && self.transfer_strategy != crate::cli::TransferStrategy::FastCdc),
         }
     }
 }
@@ -3100,6 +3102,10 @@ fn run_transfer(
     };
     if clone_claim_workers < copy_local_claim_workers {
         opts.local_copy_fd_budget = false;
+    }
+    if opts.transfer_strategy == crate::cli::TransferStrategy::FastCdc && !opts.dry_run {
+        anyhow::ensure!(opts.copy_policy(bwlimit.is_some()).allows_receiver_copy(),
+            "--transfer-strategy fastcdc requires a local receiver with access to the selected source descriptors");
     }
     let source_independent_handoff_workers = clone_claim_workers
         .checked_add(remote_source_handoff_workers)

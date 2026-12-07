@@ -92,6 +92,7 @@ pub(crate) fn copy_donor_range(
 #[cfg(target_os = "linux")]
 mod btrfs;
 mod entry;
+mod fastcdc;
 mod fs_caps;
 pub(crate) mod keep;
 mod leases;
@@ -437,7 +438,7 @@ fn discard_rooted_copy_partial(
     Ok(())
 }
 
-#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[cfg(debug_assertions)]
 fn hold_copy_local_before_destination_open_for_test() -> Result<()> {
     test_race_barrier(
         "SYQ_TEST_COPY_LOCAL_READY_FILE",
@@ -2401,6 +2402,7 @@ impl FsOps {
                 | Request::PatchSmallBatch(_)
                 | Request::PatchBegin { .. }
                 | Request::CopyLocal { .. }
+                | Request::FastCdcLocal { .. }
         ) {
             bail!("{UNROOTED_MUTATION}");
         }
@@ -2749,7 +2751,7 @@ impl FsOps {
             | Request::ValidateDigest { path, .. }
             | Request::Canonicalize { path } => map(path)?,
             Request::ReadRange { path, .. } | Request::ReadComparedRange { path, .. } => map(path)?,
-            Request::CopyLocal { dst, .. } => map(dst)?,
+            Request::CopyLocal { dst, .. } | Request::FastCdcLocal { dst, .. } => map(dst)?,
             Request::ReadSmallBatch(reads) => {
                 for read in reads {
                     map(&mut read.path)?;

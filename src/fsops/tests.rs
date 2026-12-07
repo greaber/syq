@@ -7257,6 +7257,7 @@ fn unrooted_session_refuses_destination_basis_and_sidecar_requests() {
     // A sidecar a pathname lookup would have found and reported.
     fs::write(partial_path(&path, &id).unwrap(), b"partial").unwrap();
     let mut ops = FsOps::new();
+    let (_source, selections, _control) = registered_source_worker(&[&path]);
     let path = path_bytes(&path);
     let digest = crate::hashing::Digest::hash_bytes(ops.hash_policy.algorithm, b"contents").into();
     let hash = |off, which| Request::HashBlocks {
@@ -7273,6 +7274,14 @@ fn unrooted_session_refuses_destination_basis_and_sidecar_requests() {
         Request::ProbePartial {
             path: path.clone(),
             copy_id: id,
+        },
+        Request::FastCdcLocal {
+            source: selections[0].clone(),
+            dst: path.clone(),
+            copy_id: id,
+            size: 8,
+            condition: TargetCondition::Any,
+            replace: false,
         },
         Request::HashAndHold {
             off: 0,

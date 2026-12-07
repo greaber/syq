@@ -1683,7 +1683,6 @@ impl FsOps {
     /// `inspect_parent` sees the directory that will hold the copy, so a
     /// caller can learn about the destination filesystem before it creates
     /// anything there.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn prepare_local_copy<T>(
         &self,
         source: &RegisteredPath,
@@ -4065,6 +4064,16 @@ impl FsOps {
                     },
                 )
                 .map(|(basis, _)| Response::SeededBasis(basis)),
+            Request::FastCdcLocal {
+                source,
+                dst,
+                copy_id,
+                size,
+                condition,
+                replace,
+            } => self
+                .fastcdc_local(source, dst, copy_id, *size, *condition, *replace)
+                .map(Response::FastCdcLocal),
             Request::CopyLocal {
                 source,
                 dst,
@@ -4306,6 +4315,9 @@ impl FsOps {
             }
             (Request::CreateOperatorDirectory { .. }, Response::EndpointError(error)) => {
                 self.annotate_operator_failure(None, error)
+            }
+            (Request::FastCdcLocal { dst, .. }, Response::EndpointError(error)) => {
+                self.annotate_permission_failure(dst, 0o300, error)
             }
             (Request::CopyLocal { dst, inplace, .. }, Response::EndpointError(error)) => {
                 self.annotate_permission_failure(dst, if *inplace { 0o100 } else { 0o300 }, error)

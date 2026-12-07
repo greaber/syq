@@ -1752,6 +1752,17 @@ pub enum WireRequest<Data> {
         hash: ContentDigest,
         extents: Vec<SparseExtent>,
     },
+    /// A staged content-defined delta entirely within a local receiver's
+    /// registered source and destination roots.
+    FastCdcLocal {
+        source: RegisteredPath,
+        #[serde(with = "crate::wire_budget::budgeted_bytes")]
+        dst: PathBytes,
+        copy_id: CopyId,
+        size: u64,
+        condition: TargetCondition,
+        replace: bool,
+    },
 }
 
 /// A non-fatal scan problem. `path` is where it happened, relative to the
@@ -2167,6 +2178,9 @@ pub enum WireResponse<Data> {
         hash: ContentDigest,
         extents: Vec<SparseExtent>,
     },
+    /// None means an identical, retained destination, ready for FinishBasis.
+    /// Some counts source literal bytes written to a verified stage.
+    FastCdcLocal(Option<u64>),
 }
 
 /// Who a file the receiver creates in the destination belongs to.

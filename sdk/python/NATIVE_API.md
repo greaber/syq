@@ -104,7 +104,7 @@ what they do.
 | `sparse` | Write zero ranges as sparse holes on filesystem destinations |
 | `in_place` | `"new"`: write new files at their final names instead of under a temporary name, except a new file that must not replace anything (`as_new`, or under `if_exists="error"` or `"error-if-different"`). `"update"`: also update existing files in place, as `--in-place=update` describes |
 | `no_compress` | Disable compression |
-| `transfer_strategy` | `"whole-file"`, `"aligned-block"`, or `"locality"` (default); filesystem copies only; see [transfer strategies](https://greaber.github.io/syq/copy-files.html#choose-a-transfer-strategy) |
+| `transfer_strategy` | `"whole-file"`, `"aligned-block"`, `"fastcdc"` (staged local updates), or `"locality"` (default); filesystem copies only; see [transfer strategies](https://greaber.github.io/syq/copy-files.html#choose-a-transfer-strategy) |
 | `performance_tuning` | Overrides such as `"workers=4"` or `"s3-objects=4,s3-parts-per-object=8"`; default: automatic |
 | `resource_limits` | Ceilings such as `"bandwidth=10M,workers=4"`, below which tuning stays automatic; a concurrency key cannot also appear in `performance_tuning` |
 | `s3_endpoint`, `s3_region`, `s3_profile` | S3 endpoint URL, signing region, and AWS profile |

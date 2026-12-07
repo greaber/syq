@@ -30,6 +30,9 @@ pub enum TransferStrategy {
     WholeFile,
     /// Reuse matching blocks at the same offsets in the corresponding destination file.
     AlignedBlock,
+    /// Reuse content-defined chunks even when data shifts. For staged updates on one machine.
+    #[value(name = "fastcdc")]
+    FastCdc,
     /// Whole-file when source and destination are on the same machine, aligned-block when they are on different machines.
     #[default]
     Locality,
@@ -39,14 +42,15 @@ impl TransferStrategy {
     pub(crate) fn reuse_destination_blocks(self, same_host: bool) -> bool {
         match self {
             Self::WholeFile => false,
-            Self::AlignedBlock => true,
+            Self::AlignedBlock | Self::FastCdc => true,
             Self::Locality => !same_host,
         }
     }
 
     pub(crate) fn history_suffix(self, same_host: bool) -> String {
-        if self.reuse_destination_blocks(same_host)
-            == Self::default().reuse_destination_blocks(same_host)
+        if self != Self::FastCdc
+            && self.reuse_destination_blocks(same_host)
+                == Self::default().reuse_destination_blocks(same_host)
         {
             String::new()
         } else {
@@ -58,6 +62,7 @@ impl TransferStrategy {
         match self {
             Self::WholeFile => "whole-file",
             Self::AlignedBlock => "aligned-block",
+            Self::FastCdc => "fastcdc",
             Self::Locality => "locality",
         }
     }
@@ -978,6 +983,16 @@ impl Args {
                 .map(crate::bwlimit::parse_rate)
                 .transpose()?
                 .unwrap_or(0);
+        }
+        if self.transfer_strategy == Some(TransferStrategy::FastCdc) {
+            anyhow::ensure!(
+                !self.locations.iter().any(Location::is_remote),
+                "--transfer-strategy fastcdc requires local filesystem endpoints"
+            );
+            anyhow::ensure!(!self.in_place_update,
+                "--transfer-strategy fastcdc requires staged updates and conflicts with --in-place=update");
+            anyhow::ensure!(self.bwlimit.is_none() && !self.tuning_options.unwrap_or_default().force_ranges(),
+                "--transfer-strategy fastcdc uses the local receiver and conflicts with bandwidth limits and copy-path=ranges");
         }
         if let Some(checks) = self.integrity_checking {
             if let Some(compare) = checks.compare {

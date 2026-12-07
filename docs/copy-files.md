@@ -182,12 +182,20 @@ including to a mounted network filesystem, copies whole files.
 |---|---|
 | `whole-file` | Copy each file in full, without looking at the old destination file |
 | `aligned-block` | Send only the blocks that differ from the old destination file, matching blocks at the same offset |
+| `fastcdc` | Reuse chunks from the old destination even when an insertion or deletion shifts their offsets (local filesystem copies only) |
 | `locality` (default) | `whole-file` within one machine, `aligned-block` between machines |
 
 ```sh
 syq cp --srcs-in source --to server --into destination \
   --transfer-strategy whole-file
 ```
+
+For example, use `syq cp --transfer-strategy fastcdc archive --as backup/archive`
+when bytes have been inserted near the start. Syq reads both files, writes a
+separate staging file, and checks its full BLAKE3 digest before replacement.
+This strategy requires enough space for the staged file. It cannot be combined
+with `--in-place=update`, a bandwidth limit, or `copy-path=ranges`. New files
+and resumable partials use the usual copy and resume paths.
 
 In `syq rsync`, `-W` (`--whole-file`) selects `whole-file` and `--no-W`
 selects `aligned-block`. S3 and descriptor copies don't accept the option. See
