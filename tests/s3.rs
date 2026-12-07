@@ -2511,8 +2511,17 @@ fn validate_results(temp: &Path) {
         .iter()
         .any(|e| e["kind"] == "s3" && e["host"] == "s3://bucket"));
 }
+/// The direct data plane (`--performance-tuning s3-data-plane=direct`)
+/// sends the requests these tests check, with nothing else changed.
+const DATA_PLANES: [&[&str]; 2] = [&[], &["--performance-tuning", "s3-data-plane=direct"]];
+
 #[test]
 fn s3_ranges_signed_headers_metadata_and_results() {
+    for plane in DATA_PLANES {
+        s3_ranges_signed_headers_metadata_and_results_with(plane);
+    }
+}
+fn s3_ranges_signed_headers_metadata_and_results_with(plane: &[&str]) {
     let server = Server::start("patterned");
     let temp = crate::test_support::tempdir().unwrap();
     // A hostname exercises the production DNS resolver as parallel GETs
@@ -2521,6 +2530,7 @@ fn s3_ranges_signed_headers_metadata_and_results() {
     let output = server
         .command(temp.path())
         .args(["--s3-endpoint", &endpoint])
+        .args(plane)
         .args([
             "--from",
             "s3://bucket",
@@ -3870,22 +3880,26 @@ fn s3_transfer_integrity_is_opt_in_but_framing_stays_mandatory() {
 
 #[test]
 fn s3_write_headers_reach_only_object_writes() {
+    for plane in DATA_PLANES {
+        s3_write_headers_reach_only_object_writes_with(plane);
+    }
+}
+fn s3_write_headers_reach_only_object_writes_with(plane: &[&str]) {
     let server = Server::start("upload-default");
     let temp = crate::test_support::tempdir().unwrap();
     std::fs::write(temp.path().join("source"), b"payload").unwrap();
     let probe = format!("{WRITE_PROBE}: yes");
-    let output = server.cp(
-        temp.path(),
-        &[
-            "source",
-            "--to",
-            "s3://bucket",
-            "--as",
-            "object",
-            "--s3-write-header",
-            &probe,
-        ],
-    );
+    let mut args = vec![
+        "source",
+        "--to",
+        "s3://bucket",
+        "--as",
+        "object",
+        "--s3-write-header",
+        &probe,
+    ];
+    args.extend_from_slice(plane);
+    let output = server.cp(temp.path(), &args);
     assert!(output.status.success(), "{}", output_text(&output));
     assert!(server.gate.0.load(Ordering::Acquire));
     assert_eq!(server.probes.load(Ordering::Relaxed), 1, "one PutObject");

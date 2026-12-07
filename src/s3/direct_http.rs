@@ -96,8 +96,7 @@ pub(super) struct Settings {
     /// Send a CRC32 trailer with each single-request upload.
     pub trailer: bool,
     /// Fixed socket buffer sizes, so that a test can tell what syq buffers
-    /// from what the kernel does.
-    #[cfg(test)]
+    /// from what the kernel does. `None` leaves them to the kernel.
     pub socket_buffer: Option<usize>,
 }
 
@@ -180,7 +179,7 @@ impl Client {
         let settings = Settings {
             http2: tuning.s3_http2 == Some(Switch::On),
             trailer: tuning.s3_trailer_checksum == Some(TrailerChecksum::Crc32),
-            ..Settings::default()
+            socket_buffer: None,
         };
         let plain = options
             .endpoint
@@ -217,11 +216,8 @@ impl Client {
         ));
         tcp.set_nodelay(true);
         tcp.enforce_http(false);
-        #[cfg(test)]
-        {
-            tcp.set_send_buffer_size(settings.socket_buffer);
-            tcp.set_recv_buffer_size(settings.socket_buffer);
-        }
+        tcp.set_send_buffer_size(settings.socket_buffer);
+        tcp.set_recv_buffer_size(settings.socket_buffer);
         let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -658,7 +654,7 @@ async fn signed_probe(
     sdk: &aws_sdk_s3::Client,
     bucket: &str,
     key: &str,
-) -> Result<(String, Vec<(String, String)>), BoxError> {
+) -> Result<Signed, BoxError> {
     let captured = Arc::new(Mutex::new(None));
     let result = sdk
         .get_object()
@@ -682,7 +678,9 @@ async fn signed_probe(
 
 /// Records the signed request and stops it before it is sent.
 #[derive(Debug)]
-struct Capture(Arc<Mutex<Option<(String, Vec<(String, String)>)>>>);
+struct Capture(Arc<Mutex<Option<Signed>>>);
+/// A signed request's URI and headers.
+type Signed = (String, Vec<(String, String)>);
 impl Intercept for Capture {
     fn name(&self) -> &'static str {
         "SyqDirectEndpoint"

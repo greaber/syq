@@ -510,12 +510,15 @@ async fn aws_chunked_bodies_match_the_sdk_encoding() {
 #[tokio::test]
 async fn aws_chunked_bodies_reject_a_source_of_another_length() {
     let data = data(100_000);
-    for (declared, error) in [(100_001, "ended before"), (99_999, "exceeded")] {
+    for (declared, expected) in [(100_001, "ended before"), (99_999, "exceeded")] {
         let result = Chunked::new(framed(data, &[4096]), declared)
             .collect()
             .await;
-        let message = result.err().expect("the length differs").to_string();
-        assert!(message.contains(error), "{message}");
+        let Err(error) = result else {
+            panic!("a source of {declared} bytes was accepted")
+        };
+        let message = error.to_string();
+        assert!(message.contains(expected), "{message}");
     }
 }
 
