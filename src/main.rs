@@ -94,6 +94,7 @@ mod update;
 mod use_version;
 mod user_dirs;
 mod version_is;
+mod watch;
 mod wire_budget;
 mod write_gate;
 
@@ -398,6 +399,17 @@ fn run() {
             Ok(code) => crate::output::exit(code),
             Err(error) => {
                 crate::output::exit_on_error(&error, 1, "syq persist");
+            }
+        }
+    }
+    if argv.get(1).and_then(|arg| arg.to_str()) == Some("watch") {
+        match watch::run(&argv[1..]) {
+            Ok(code) => crate::output::exit(code),
+            Err(error) => {
+                if let Some(error) = error.downcast_ref::<clap::Error>() {
+                    crate::output::exit_with(error);
+                }
+                crate::output::exit_on_error(&error, 1, "syq watch");
             }
         }
     }

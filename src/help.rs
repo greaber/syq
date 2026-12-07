@@ -41,6 +41,7 @@ fn configure_at(mut command: Command, path: &str) -> Command {
     if !matches!(
         path,
         "syq cp"
+            | "syq watch"
             | "syq rm"
             | "syq clean-partials"
             | "syq map"
@@ -416,6 +417,7 @@ pub(crate) fn root() -> Command {
             .help("Install the newest signed release (standalone installs); Homebrew: brew upgrade syq"))
         .disable_help_subcommand(true)
         .subcommand(Command::new("cp").about("Copy files and directories, optionally removing destination-only files"))
+        .subcommand(Command::new("watch").about(crate::watch::ABOUT))
         .subcommand(Command::new("ssh").about("Open an SSH shell or run a command, using your own or approved SSH access"))
         .subcommand(Command::new("exec").about("From a server, run a command on a receiving machine after it approves"))
         .subcommand(Command::new("rm").about("Remove selected files and directory trees"))

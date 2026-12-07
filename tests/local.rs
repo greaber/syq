@@ -1340,3 +1340,6 @@ mod block_reuse;
 #[cfg(debug_assertions)]
 #[path = "local/transport_bandwidth.rs"]
 mod transport_bandwidth;
+
+#[path = "local/watch.rs"]
+mod watch;

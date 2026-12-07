@@ -21,6 +21,7 @@ syq --self-update
 | Command | Purpose |
 |---|---|
 | [`cp`](cp.md) | Copy files and directories, optionally removing destination-only files |
+| [`watch`](watch.md) | Keep a local directory in sync as its source changes |
 | [`ssh`](ssh.md) | Open an SSH shell or run a command, using your own or approved SSH access |
 | [`exec`](exec.md) | From a server, run a command on a receiving machine after it approves |
 | [`rm`](rm.md) | Remove selected files and directory trees |

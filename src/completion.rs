@@ -533,7 +533,7 @@ fn candidates(index: usize, words: &[OsString]) -> Result<Vec<Candidate>> {
     };
     let args_before = &words[2..index];
     match command {
-        "completion" | "persist" | "receiver" | "exec" | "ssh" | "tuning-cache" => {
+        "completion" | "persist" | "receiver" | "exec" | "ssh" | "tuning-cache" | "watch" => {
             management_candidates(command, args_before, current)
         }
         "help" => Ok(help_candidates(args_before, current)),
@@ -679,6 +679,7 @@ fn bash_replacement_candidates(
 fn root_candidates(current: &[u8]) -> Vec<Candidate> {
     [
         "cp",
+        "watch",
         "ssh",
         "exec",
         "rm",

@@ -27,6 +27,7 @@
 
 - [Command reference](commands/index.md)
   - [cp](commands/cp.md)
+  - [watch](commands/watch.md)
   - [rm](commands/rm.md)
   - [clean-partials](commands/clean-partials.md)
   - [find](commands/find.md)

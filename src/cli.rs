@@ -1273,6 +1273,7 @@ pub(crate) fn command_for_completion(name: &str) -> Option<clap::Command> {
     match name {
         "rsync" => Some(crate::help::filesystem(Args::command())),
         "cp" => Some(crate::help::filesystem(NativeCopyCommand::command())),
+        "watch" => Some(crate::watch::command_for_help()),
         "rm" => Some(crate::help::filesystem(NativeRmCommand::command())),
         "clean-partials" => Some(crate::help::filesystem(CleanPartialsCommand::command())),
         "map" => Some(crate::help::filesystem(NativeMapCommand::command())),
