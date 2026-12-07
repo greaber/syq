@@ -2576,6 +2576,85 @@ fn meta_with_access_acl(mode: u32, access: Option<Vec<u8>>) -> Meta {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn acl_and_xattr_writes_follow_held_file_and_directory_handles_after_rename() {
+    use crate::inode_metadata::{capture, Selection};
+
+    let tree = crate::test_support::tempdir().unwrap();
+    let root = Root::open(tree.path()).unwrap();
+    let source = tree.path().join("source");
+    fs::write(&source, []).unwrap();
+    #[cfg(target_os = "linux")]
+    if !set_acl_or_skip(&source, c"system.posix_acl_access", &acl_for_mode(0o750)) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    assert!(std::process::Command::new("/bin/chmod")
+        .args(["+a", "user:nobody allow read"])
+        .arg(&source)
+        .status_guarded()
+        .unwrap()
+        .success());
+
+    let read = |path: &Path| {
+        let selection = Selection {
+            acls: true,
+            xattrs: true,
+            ..Default::default()
+        };
+        capture(&File::open(path).unwrap(), selection, Default::default())
+            .unwrap()
+            .unwrap()
+    };
+    let mut desired = read(&source);
+    let attrs = desired.xattrs.as_mut().unwrap();
+    attrs
+        .values
+        .push((b"user.org.syq.marker".to_vec(), b"held".to_vec()));
+    attrs.values.sort();
+    let meta = Meta {
+        inode_metadata: Some(desired.clone()),
+        mode: 0o750,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+        mtime_nsec: 0,
+    };
+    for name in ["file", "directory"] {
+        let path = tree.path().join(name);
+        let moved = path.with_extension("moved");
+        let relative = RelativePath::new(name.as_bytes()).unwrap();
+        let create = || {
+            if name == "file" {
+                fs::write(&path, [])
+            } else {
+                fs::create_dir(&path)
+            }
+        };
+        create().unwrap();
+        let handle = if name == "file" {
+            root.open_metadata(&relative)
+        } else {
+            root.open_directory_for_metadata(&relative)
+        }
+        .unwrap();
+        let opened = handle.metadata().unwrap();
+        fs::rename(&path, &moved).unwrap();
+        create().unwrap();
+        let replacement = read(&path);
+
+        set_meta_handle_known(&handle, &meta, flags::MODE, &opened).unwrap();
+
+        for (path, expected) in [(&moved, &desired), (&path, &replacement)] {
+            let actual = read(path);
+            assert_eq!(actual.acls, expected.acls, "{}", path.display());
+            assert_eq!(actual.macos_acl, expected.macos_acl, "{}", path.display());
+            assert_eq!(actual.xattrs, expected.xattrs, "{}", path.display());
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn the_mode_is_set_where_setting_an_acl_leaves_it_alone() {

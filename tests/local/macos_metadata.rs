@@ -1109,13 +1109,24 @@ fn macos_inplace_and_staged_acl_xattr_stay_confined_on_symlink_swap() {
                 &t.s("src/"),
                 &t.s("dst/"),
             ])
-            .env("SYQ_TEST_FINALIZE_READY_FILE", &ready)
-            .env("SYQ_TEST_FINALIZE_CONTINUE_FILE", &continuation)
+            .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+            .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &continuation)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .start()
             .unwrap();
-        wait_for_confinement_marker(&mut child, &ready, "macOS staged finalize");
+        wait_for_confinement_marker(
+            &mut child,
+            &ready,
+            "macOS source recheck before publication",
+        );
+        assert_eq!(
+            fs::symlink_metadata(t.path("dst/sub/file"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound,
+            "the destination file must still be unpublished"
+        );
         fs::rename(t.path("dst/sub"), t.path("dst/sub-orig")).unwrap();
         std::os::unix::fs::symlink(t.path("outside"), t.path("dst/sub")).unwrap();
         release_confinement_barrier(&continuation);
