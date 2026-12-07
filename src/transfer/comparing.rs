@@ -597,7 +597,38 @@ impl Worker {
                     attempt: job.attempt,
                     off,
                     hash,
-                    data: data.into(),
+                    data,
+                })?;
+                flow.awaited.push_back(Awaited::Write {
+                    len: read.len,
+                    reused: false,
+                    sent: Instant::now(),
+                    data: sizes.adaptive && self.opts.dst_remote,
+                });
+                true
+            }
+            Response::SparseBlock {
+                off,
+                len,
+                hash,
+                extents,
+            } => {
+                validate_sparse_reply(read.off, read.len, off, len, &extents)?;
+                if sizes.adaptive && self.opts.src_remote && !self.opts.dst_remote && waited {
+                    self.comparison
+                        .sent(read.len, arrived.saturating_duration_since(started));
+                }
+                self.benchmark.range_requests += 1;
+                self.limit(read.len);
+                self.dst.send(Request::WriteSparseRange {
+                    path: job.dst.clone(),
+                    inplace: false,
+                    copy_id: self.copy_id(),
+                    attempt: job.attempt,
+                    off,
+                    len,
+                    hash,
+                    extents,
                 })?;
                 flow.awaited.push_back(Awaited::Write {
                     len: read.len,

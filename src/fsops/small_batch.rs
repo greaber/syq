@@ -1568,11 +1568,14 @@ impl FsOps {
             if stage.file.metadata()?.len() < patch.len {
                 crate::sparse::set_len(&stage.file, patch.len)?;
             }
+            let probe = crate::sparse::reliable_extent_map(&source.old, &old);
             let chunk = (CHECKED_COPY_CHUNK / patch.block).max(1) * patch.block;
             let mut start = 0;
             while start < len {
                 let end = start.saturating_add(chunk).min(len);
-                if super::basis_copy::copy_data(&source.old, &stage.file, start, end).is_err() {
+                if super::basis_copy::copy_data(&source.old, &stage.file, start, end, probe)
+                    .is_err()
+                {
                     return Ok(false);
                 }
                 let blocks = (start / patch.block) as usize

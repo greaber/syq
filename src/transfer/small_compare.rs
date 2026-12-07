@@ -924,16 +924,22 @@ impl Worker {
                             data,
                             hash,
                         }) if at == off && data.len() == len as usize => Some((data, hash)),
+                        Ok(Response::SparseBlock {
+                            off: at,
+                            len: got,
+                            hash,
+                            extents,
+                        }) if at == off && got == len => {
+                            crate::proto::validate_sparse_extents(got, &extents)?;
+                            Some((crate::proto::expand_sparse(got, extents).into(), hash))
+                        }
                         Ok(other) => bail!("unexpected response {other:?}"),
                         Err(_) => None,
                     };
                     match piece {
                         Some((data, hash)) if state.begun && !state.failed => {
                             self.limit(u64::from(len));
-                            self.dst.send(Request::PatchData {
-                                data: data.into(),
-                                hash,
-                            })?;
+                            self.dst.send(Request::PatchData { data, hash })?;
                             destination.push_back((
                                 StreamStep::Ack(index, len),
                                 std::time::Instant::now(),

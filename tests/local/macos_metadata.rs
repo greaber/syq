@@ -289,6 +289,13 @@ fn compressed_storage_is_excluded_and_resource_fork_conflicts_fail_without_corru
         fs::metadata(t.path("compressed")).unwrap().st_flags() & libc::UF_COMPRESSED,
         0
     );
+    run_ok(&[
+        "-a",
+        "--performance-tuning=copy-path=ranges",
+        &t.s("compressed"),
+        &t.s("ranged-copy"),
+    ]);
+    assert!(read(&t.path("ranged-copy")) == data);
     set_attr(&t.path("compressed"), "org.syq.binary", b"public attribute");
     run_ok(&["-aAX", &t.s("compressed"), &t.s("copy")]);
     assert_eq!(read(&t.path("copy")), data);

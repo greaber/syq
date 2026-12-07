@@ -1128,6 +1128,70 @@ pub struct Preparation {
     pub has_candidates: bool,
 }
 
+/// One allocated data run inside a `Response::SparseBlock` or
+/// `Request::WriteSparseRange`, relative to the enclosing range's `off`.
+/// Extents must be strictly ascending, non-overlapping, non-empty, and stay
+/// within the enclosing `len`; gaps between extents represent logical zeros.
+#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
+pub struct SparseExtent {
+    pub off: u32,
+    #[serde(with = "serde_bytes")]
+    pub data: Vec<u8>,
+}
+
+/// Validate sparse extents against their declared logical length `len`.
+pub(crate) fn validate_sparse_extents(len: u32, extents: &[SparseExtent]) -> io::Result<()> {
+    if u64::from(len) > MAX_READ_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("sparse range length {len} exceeds {MAX_READ_BYTES}-byte protocol limit"),
+        ));
+    }
+    if extents.len() > crate::sparse::MAX_SPARSE_EXTENTS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many sparse extents",
+        ));
+    }
+    let mut cursor = 0u64;
+    for extent in extents {
+        if extent.data.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sparse range contains an empty data extent",
+            ));
+        }
+        let start = u64::from(extent.off);
+        if start < cursor {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sparse range extents overlap or are out of order",
+            ));
+        }
+        let end = start
+            .checked_add(extent.data.len() as u64)
+            .filter(|end| *end <= u64::from(len))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "sparse range extent extends past range length",
+                )
+            })?;
+        cursor = end;
+    }
+    Ok(())
+}
+
+/// Materialize a validated sparse range into a flat zero-filled buffer.
+pub(crate) fn expand_sparse(len: u32, extents: Vec<SparseExtent>) -> Vec<u8> {
+    let mut out = vec![0u8; len as usize];
+    for extent in extents {
+        let start = extent.off as usize;
+        out[start..start + extent.data.len()].copy_from_slice(&extent.data);
+    }
+    out
+}
+
 pub type Request = WireRequest<Payload>;
 
 // The writer and borrowed receiver view share one enum and field order.
@@ -1662,6 +1726,20 @@ pub enum WireRequest<Data> {
         path: PathBytes,
         probe: bool,
     },
+    /// Write a logical `len`-byte range at `off` from non-hole `extents`,
+    /// punching or zeroing the implicit hole gaps. `hash` is the payload digest
+    /// of the full logical `len`-byte buffer (with zero bytes in the gaps).
+    WriteSparseRange {
+        #[serde(with = "crate::wire_budget::budgeted_bytes")]
+        path: PathBytes,
+        inplace: bool,
+        copy_id: CopyId,
+        attempt: u32,
+        off: u64,
+        len: u32,
+        hash: ContentDigest,
+        extents: Vec<SparseExtent>,
+    },
 }
 
 /// A non-fatal scan problem. `path` is where it happened, relative to the
@@ -1902,8 +1980,14 @@ impl Request {
     }
 }
 
+pub type Response = WireResponse<Payload>;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub enum Response {
+#[serde(bound(
+    serialize = "Data: serde_bytes::Serialize",
+    deserialize = "Data: serde_bytes::Deserialize<'de>"
+))]
+pub enum WireResponse<Data> {
     HelloOk {
         descriptors: Option<crate::resources::Descriptors>,
         platform: String,
@@ -1964,7 +2048,7 @@ pub enum Response {
         off: u64,
         hash: ContentDigest,
         #[serde(with = "serde_bytes")]
-        data: Vec<u8>,
+        data: Data,
     },
     SmallBlocks(Vec<std::result::Result<SmallBlock, String>>),
     FileHash {
@@ -2062,6 +2146,15 @@ pub enum Response {
     NewFileOwner(NewFileOwner),
     /// Rich metadata needs the ordinary, chunked directory and leaf lookups.
     BatchPlanDeferred,
+    /// A logical `len`-byte block at `off` encoded as its allocated `extents`,
+    /// omitting `SEEK_DATA`/`SEEK_HOLE` zero gaps. `hash` covers the full
+    /// logical `len`-byte block including zero gaps.
+    SparseBlock {
+        off: u64,
+        len: u32,
+        hash: ContentDigest,
+        extents: Vec<SparseExtent>,
+    },
 }
 
 /// Who a file the receiver creates in the destination belongs to.
@@ -2322,6 +2415,7 @@ impl SizeHint for Request {
             Request::Hello { .. } => MAX_HANDSHAKE_FRAME,
             Request::DescriptorCopy(_)
             | Request::WriteRange { .. }
+            | Request::WriteSparseRange { .. }
             | Request::PutSmallBatch(_)
             | Request::PatchSmallBatch(_)
             | Request::PatchData { .. }
@@ -2333,6 +2427,14 @@ impl SizeHint for Request {
     fn size_hint(&self) -> usize {
         match self {
             Request::WriteRange { data, path, .. } => data.len() + path.len() + 64,
+            Request::WriteSparseRange { path, extents, .. } => {
+                extents
+                    .iter()
+                    .map(|extent| extent.data.len() + 12)
+                    .sum::<usize>()
+                    + path.len()
+                    + 80
+            }
             Request::PatchData { data, .. } => data.len() + 48,
             Request::PatchBegin { patch, .. } => {
                 patch.reuse.len() * 33 + patch.path.len() + patch.meta.size_hint() + 136
@@ -2426,6 +2528,14 @@ impl SizeHint for Request {
 }
 
 impl SizeHint for Response {
+    fn recycle_frames() -> bool {
+        true
+    }
+
+    fn decode_frame(payload: FrameBuffer) -> io::Result<crate::wire_budget::Budgeted<Self>> {
+        payload::decode_response(payload)
+    }
+
     fn direct_payload(&self) -> bool {
         matches!(self, Response::Block { .. })
     }
@@ -2433,6 +2543,7 @@ impl SizeHint for Response {
         match self {
             Response::HelloOk { .. } => MAX_HANDSHAKE_FRAME,
             Response::Block { .. }
+            | Response::SparseBlock { .. }
             | Response::SmallBlocks(_)
             | Response::ExistingHashes(_)
             | Response::DifferingBlocks(_)
@@ -2445,6 +2556,13 @@ impl SizeHint for Response {
     fn size_hint(&self) -> usize {
         match self {
             Response::Block { data, .. } => data.len() + 64,
+            Response::SparseBlock { extents, .. } => {
+                extents
+                    .iter()
+                    .map(|extent| extent.data.len() + 12)
+                    .sum::<usize>()
+                    + 64
+            }
             Response::SmallBlocks(blocks) => {
                 blocks
                     .iter()

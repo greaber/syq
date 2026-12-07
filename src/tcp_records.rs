@@ -81,19 +81,31 @@ pub struct RecordWriter<W: Write> {
     buf: Vec<u8>,
 }
 
+fn write_all_vectored<W: Write>(
+    inner: &mut W,
+    mut remaining: &mut [io::IoSlice<'_>],
+) -> io::Result<()> {
+    while !remaining.is_empty() {
+        match inner.write_vectored(remaining) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(n) => io::IoSlice::advance_slices(&mut remaining, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 impl<W: Write> RecordWriter<W> {
     pub fn new(inner: W, cipher: Option<Cipher>) -> Self {
-        let capacity = RECORD_MAX
-            + if cipher.is_some() {
-                AES_256_GCM.tag_len()
-            } else {
-                0
-            };
-        RecordWriter {
-            inner,
-            cipher,
-            buf: Vec::with_capacity(capacity),
-        }
+        let buf = if cipher.is_some() {
+            Vec::with_capacity(RECORD_MAX + AES_256_GCM.tag_len())
+        } else {
+            // Unencrypted full-record writes go straight out via write_vectored,
+            // so allocate lazily and only for small coalesced writes.
+            Vec::new()
+        };
+        RecordWriter { inner, cipher, buf }
     }
     fn emit(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
@@ -105,18 +117,7 @@ impl<W: Write> RecordWriter<W> {
         // Keep the header and body in one socket write without copying them.
         let header = (self.buf.len() as u32).to_le_bytes();
         let mut slices = [io::IoSlice::new(&header), io::IoSlice::new(&self.buf)];
-        let mut remaining = &mut slices[..];
-        let result = (|| {
-            while !remaining.is_empty() {
-                match self.inner.write_vectored(remaining) {
-                    Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-                    Ok(n) => io::IoSlice::advance_slices(&mut remaining, n),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(())
-        })();
+        let result = write_all_vectored(&mut self.inner, &mut slices);
         // A failed record write is fatal to this stream. Retain the allocation,
         // but never treat a failed record's ciphertext as fresh plaintext.
         self.buf.clear();
@@ -127,6 +128,38 @@ impl<W: Write> RecordWriter<W> {
 impl<W: Write> Write for RecordWriter<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let room = RECORD_MAX - self.buf.len();
+        if self.cipher.is_none() {
+            if data.len() >= room {
+                let header = (RECORD_MAX as u32).to_le_bytes();
+                let result = if self.buf.is_empty() {
+                    let mut slices = [
+                        io::IoSlice::new(&header),
+                        io::IoSlice::new(&data[..RECORD_MAX]),
+                    ];
+                    write_all_vectored(&mut self.inner, &mut slices)
+                } else {
+                    let mut slices = [
+                        io::IoSlice::new(&header),
+                        io::IoSlice::new(&self.buf),
+                        io::IoSlice::new(&data[..room]),
+                    ];
+                    let result = write_all_vectored(&mut self.inner, &mut slices);
+                    self.buf.clear();
+                    result
+                };
+                result?;
+                return Ok(room);
+            }
+            if !data.is_empty() {
+                let needed = self.buf.len() + data.len();
+                if self.buf.capacity() < needed {
+                    let cap = needed.next_power_of_two().min(RECORD_MAX);
+                    self.buf.reserve_exact(cap - self.buf.len());
+                }
+                self.buf.extend_from_slice(data);
+            }
+            return Ok(data.len());
+        }
         let n = data.len().min(room);
         self.buf.extend_from_slice(&data[..n]);
         if self.buf.len() == RECORD_MAX {
@@ -638,5 +671,109 @@ mod tests {
             w.flush().unwrap();
         }
         assert_eq!(sink.0, b"\x05\x00\x00\x00hello");
+    }
+
+    #[test]
+    fn unencrypted_full_records_bypass_internal_buffer() {
+        let plain: Vec<u8> = (0..3 * RECORD_MAX).map(|i| (i % 251) as u8).collect();
+        let mut wire = Vec::new();
+        let mut writer = RecordWriter::new(&mut wire, None);
+        assert_eq!(writer.buf.capacity(), 0);
+        writer.write_all(&plain).unwrap();
+        assert_eq!(writer.buf.capacity(), 0);
+        writer.flush().unwrap();
+        assert_eq!(writer.buf.capacity(), 0);
+
+        let mut expected = Vec::new();
+        for chunk in plain.chunks(RECORD_MAX) {
+            expected.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            expected.extend_from_slice(chunk);
+        }
+        assert_eq!(wire, expected);
+
+        let mut reader = RecordReader::new(Cursor::new(wire), None);
+        let mut decoded = vec![0u8; plain.len()];
+        reader.read_exact(&mut decoded).unwrap();
+        assert_eq!(decoded, plain);
+    }
+
+    #[test]
+    fn unencrypted_prefixed_full_records_handle_short_writes_and_coalesce() {
+        let prefix = vec![0x33u8; 100];
+        let body: Vec<u8> = (0..2 * RECORD_MAX + 55).map(|i| (i % 239) as u8).collect();
+        let mut combined = prefix.clone();
+        combined.extend_from_slice(&body);
+        let mut expected = Vec::new();
+        for chunk in combined.chunks(RECORD_MAX) {
+            expected.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            expected.extend_from_slice(chunk);
+        }
+
+        for max in [1, 3, 4, 5, 103, 104, 105, 127, RECORD_MAX, usize::MAX] {
+            let mut sink = ShortWriter {
+                data: Vec::new(),
+                max,
+                interrupted: true,
+                zero: false,
+            };
+            {
+                let mut writer = RecordWriter::new(&mut sink, None);
+                assert_eq!(writer.write(&prefix).unwrap(), prefix.len());
+                assert!(writer.inner.data.is_empty(), "small write must coalesce");
+                writer.write_all(&body).unwrap();
+                assert!(
+                    writer.buf.capacity() < RECORD_MAX,
+                    "full record should not copy into buf (cap={})",
+                    writer.buf.capacity()
+                );
+                writer.flush().unwrap();
+            }
+            assert_eq!(sink.data, expected, "max={max}");
+        }
+
+        let mut scalar = ScalarWriter(Vec::new());
+        {
+            let mut writer = RecordWriter::new(&mut scalar, None);
+            writer.write_all(&prefix).unwrap();
+            writer.write_all(&body).unwrap();
+            writer.flush().unwrap();
+        }
+        assert_eq!(scalar.0, expected);
+
+        // Coalesced small writes stay bounded to RECORD_MAX capacity.
+        let mut wire = Vec::new();
+        let mut writer = RecordWriter::new(&mut wire, None);
+        for _ in 0..3 {
+            writer.write_all(&[0x11; 70_000]).unwrap();
+        }
+        assert!(writer.inner.is_empty());
+        assert_eq!(writer.buf.len(), 210_000);
+        assert!(writer.buf.capacity() <= RECORD_MAX);
+        writer.flush().unwrap();
+        assert_eq!(wire.len(), 4 + 210_000);
+    }
+
+    #[test]
+    fn unencrypted_direct_write_errors_clear_prefix() {
+        let mut sink = ShortWriter {
+            data: Vec::new(),
+            max: 4,
+            interrupted: false,
+            zero: true,
+        };
+        let mut writer = RecordWriter::new(&mut sink, None);
+        assert_eq!(
+            writer.write(&vec![0xaa; RECORD_MAX]).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert_eq!(writer.buf.capacity(), 0);
+
+        writer.write_all(b"prefix").unwrap();
+        assert_eq!(writer.buf.len(), 6);
+        assert_eq!(
+            writer.write(&vec![0xbb; RECORD_MAX]).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert!(writer.buf.is_empty());
     }
 }

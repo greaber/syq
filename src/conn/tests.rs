@@ -422,7 +422,7 @@ fn client_reader_requires_accepted_hello_before_large_data() {
             .write_msg(&Response::Block {
                 off: 0,
                 hash: [0; 32],
-                data: vec![7; 2 << 20],
+                data: vec![7; 2 << 20].into(),
             })
             .unwrap();
         drop(writer);
@@ -1647,7 +1647,7 @@ fn tuning_pipeline_drains_responses_while_sending_large_requests() {
                     .write_msg(&Response::Block {
                         off,
                         hash: [0; 32],
-                        data: vec![7; len as usize],
+                        data: vec![7; len as usize].into(),
                     })
                     .unwrap();
             }
@@ -1724,7 +1724,7 @@ fn a_full_reply_byte_limit_still_drains_replies_while_requests_are_sent() {
                 .write_msg(&Response::Block {
                     off,
                     hash: [0; 32],
-                    data: vec![7; len as usize],
+                    data: vec![7; len as usize].into(),
                 })
                 .unwrap();
         }
@@ -1793,7 +1793,7 @@ fn a_handshake_reply_carrying_data_counts_against_the_reply_byte_limit() {
         .write_msg(&Response::Block {
             off: 0,
             hash: [0; 32],
-            data: vec![1],
+            data: vec![1].into(),
         })
         .unwrap();
     let (rx, reader, _) = spawn_observed_reader(
@@ -1829,7 +1829,7 @@ fn a_reply_byte_limit_stops_the_reader_until_replies_are_taken() {
                 .write_msg(&Response::Block {
                     off,
                     hash: [0; 32],
-                    data: vec![1; 1 << 20],
+                    data: vec![1; 1 << 20].into(),
                 })
                 .unwrap();
         }
@@ -1854,7 +1854,8 @@ fn a_reply_byte_limit_stops_the_reader_until_replies_are_taken() {
         std::thread::yield_now();
     }
     std::thread::sleep(std::time::Duration::from_millis(100));
-    assert_eq!(rx.queued_bytes(), 2 << 20);
+    // Both complete frames, including their encoded block headers, are held.
+    assert!(((2 << 20)..(3 << 20)).contains(&rx.queued_bytes()));
     for off in 0..8 {
         assert!(matches!(take(&rx), Response::Block { off: got, .. } if got == off));
     }
@@ -4021,7 +4022,7 @@ fn a_timed_request_is_not_waited_for_and_reports_its_round_trip_once_read() {
         .write_msg(&Response::Block {
             off: 0,
             hash: crate::fsops::content_digest(&data),
-            data,
+            data: data.into(),
         })
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

@@ -42,7 +42,7 @@ pub(crate) use fs_caps::reports_owners_faithfully;
 pub(crate) use fs_caps::type_facts;
 #[cfg(target_os = "linux")]
 pub(crate) use fs_caps::{
-    leases_show_writers, leases_trusted, TypeFacts, FUSE_SUPER_MAGIC, PROC_SUPER_MAGIC,
+    is_ntfs, leases_show_writers, leases_trusted, TypeFacts, FUSE_SUPER_MAGIC, PROC_SUPER_MAGIC,
     UNKNOWN_TYPE,
 };
 pub(crate) use partial::SeedAccess;
@@ -1213,6 +1213,40 @@ impl FsOps {
         Ok(())
     }
 
+    fn observed_sparse_payload_hash(
+        &self,
+        len: u64,
+        extents: &[crate::proto::SparseExtent],
+    ) -> ContentDigest {
+        let _hash = self
+            .operation
+            .span(crate::transfer_observations::Stage::Hashing);
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+        let mut digest = self
+            .hash_policy
+            .payload_algorithm()
+            .hash_sparse(len, extents);
+        #[cfg(debug_assertions)]
+        if test_corrupt_payload_once() {
+            digest[0] ^= 1;
+        }
+        digest
+    }
+
+    fn check_sparse_payload(
+        &self,
+        len: u64,
+        extents: &[crate::proto::SparseExtent],
+        expected: ContentDigest,
+    ) -> Result<()> {
+        if self.hash_policy.transfer_integrity
+            && self.observed_sparse_payload_hash(len, extents) != expected
+        {
+            return Err(CorruptedInTransit.into());
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self::with_descriptor_session(DescriptorSessionSlot::default())
     }
@@ -2349,6 +2383,7 @@ impl FsOps {
                 | Request::ReuseComparedRange { .. }
                 | Request::FinishBasis { .. }
                 | Request::WriteRange { .. }
+                | Request::WriteSparseRange { .. }
                 | Request::Finalize { .. }
                 | Request::PutSmallBatch(_)
                 | Request::HashExistingBatch { .. }
@@ -2697,6 +2732,7 @@ impl FsOps {
             | Request::HashWindow { path, .. }
             | Request::HashBlocks { path, .. }
             | Request::WriteRange { path, .. }
+            | Request::WriteSparseRange { path, .. }
             | Request::Finalize { path, .. }
             | Request::FileHash { path, .. }
             | Request::ValidateDigest { path, .. }
@@ -2820,7 +2856,7 @@ impl FsOps {
         }
     }
 
-    fn cached(&mut self, p: &Path, attempt: u32) -> Result<&CachedFile> {
+    fn cache_source_path(&mut self, p: &Path, attempt: u32) -> Result<FdKey> {
         let key = FdKey {
             location: FileLocation::Path(p.to_path_buf()),
             attempt,
@@ -2833,7 +2869,7 @@ impl FsOps {
             self.fds.insert(key.clone(), CachedFile::new(f));
             self.fd_order.push(key.clone());
         }
-        Ok(self.fds.get(&key).unwrap())
+        Ok(key)
     }
 
     fn cache_entry(
@@ -2935,13 +2971,13 @@ impl FsOps {
         Ok((self.fds.get(&key(&found)).unwrap(), found))
     }
 
-    fn cached_source_read(
+    fn cache_registered_source(
         &mut self,
         root_id: RegisteredRootId,
         relative_bytes: &[u8],
         target: &RegisteredSourceTarget,
         attempt: u32,
-    ) -> Result<&File> {
+    ) -> Result<FdKey> {
         let key = FdKey {
             location: FileLocation::RegisteredSource {
                 root: root_id,
@@ -2961,7 +2997,7 @@ impl FsOps {
             );
             self.fd_order.push(key.clone());
         }
-        Ok(self.fds.get(&key).unwrap().file())
+        Ok(key)
     }
 
     /// Batches are statted on several threads: on network filesystems each

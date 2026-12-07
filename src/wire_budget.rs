@@ -831,11 +831,11 @@ mod tests {
         let shared = budget();
         use crate::proto::Response;
 
-        let decode_block = |data| {
+        let decode_block = |data: Vec<u8>| {
             let block = Response::Block {
                 off: 0,
                 hash: [0; 32],
-                data,
+                data: data.into(),
             };
             let bytes = postcard::to_stdvec(&block).unwrap();
             decode_with_hold::<Response>(&bytes, hold(&shared)).unwrap()
@@ -891,7 +891,7 @@ mod tests {
             Response::Block {
                 off: 0,
                 hash: Default::default(),
-                data: vec![7; 16],
+                data: vec![7; 16].into(),
             },
             Response::RangeMatched {
                 off: 0,

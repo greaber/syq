@@ -5723,6 +5723,18 @@ fn validate_range_reply(expected_off: u64, expected_len: u64, off: u64, len: usi
     Ok(())
 }
 
+fn validate_sparse_reply(
+    expected_off: u64,
+    expected_len: u64,
+    off: u64,
+    len: u32,
+    extents: &[crate::proto::SparseExtent],
+) -> Result<()> {
+    validate_range_reply(expected_off, expected_len, off, len as usize)?;
+    crate::proto::validate_sparse_extents(len, extents)
+        .map_err(|error| anyhow::Error::new(RangeReplyMismatch).context(error.to_string()))
+}
+
 fn stat_many_registered(
     conn: &mut dyn Conn,
     mut paths: Vec<PathBytes>,

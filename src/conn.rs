@@ -1473,7 +1473,12 @@ impl Conn for RemoteConn {
         let _wait = self.rpc_observation.as_ref().map(|o| o.span(true));
         anyhow::ensure!(
             self.write_stream.is_none()
-                || matches!(req, Request::WriteRange { .. } | Request::WriteStreamFence),
+                || matches!(
+                    req,
+                    Request::WriteRange { .. }
+                        | Request::WriteSparseRange { .. }
+                        | Request::WriteStreamFence
+                ),
             "only writes and their fence are valid during streaming writes"
         );
         self.batch_receipts.request(&req)?;
@@ -1485,7 +1490,7 @@ impl Conn for RemoteConn {
             let Request::WriteRange { data, .. } = req else {
                 unreachable!("matched above")
             };
-            return Ok(Some(data.into_vec()));
+            return Ok(data.into_recyclable_vec());
         }
         // Free a request's data once it is encoded, before it is compressed.
         self.w.write_owned(req).map_err(|e| self.io_err(e.into()))?;

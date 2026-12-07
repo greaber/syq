@@ -123,12 +123,12 @@ fn draining_counts_discarded_payload_and_preserves_the_next_response() {
         Response::Block {
             off: 0,
             hash: [0; 32],
-            data: vec![0; 7],
+            data: vec![0; 7].into(),
         },
         Response::Block {
             off: 7,
             hash: [0; 32],
-            data: vec![0; 11],
+            data: vec![0; 11].into(),
         },
         Response::ReadStreamDone,
         Response::Ok,
@@ -154,7 +154,7 @@ fn streaming_claim_preserves_a_stolen_suffix_and_checks_its_hash() {
         pos: 0,
         end: 5,
     }));
-    let mut data = b"abcdefgh".to_vec();
+    let mut data: Payload = b"abcdefgh".to_vec().into();
     let mut bad_hash = [0; 32];
     assert!(claim_block(&range, 0, &mut bad_hash, &mut data).is_err());
     assert_eq!(range.lock().unwrap().pos, 0);
@@ -177,7 +177,7 @@ fn split_hashing_unlocks_the_range_and_revalidates_a_further_steal() {
         pos: 0,
         end: 5,
     }));
-    let mut data = b"abcdefgh".to_vec();
+    let mut data: Payload = b"abcdefgh".to_vec().into();
     let mut hash = crate::fsops::content_digest(&data);
     let mut hashed_lengths = Vec::new();
     let claimed = claim_block_with_digest(&range, 0, &mut hash, &mut data, |bytes| {
@@ -204,7 +204,7 @@ fn split_hashing_preserves_payload_when_cancelled_or_position_changes() {
             pos: 0,
             end: 5,
         }));
-        let mut data = b"abcdefgh".to_vec();
+        let mut data: Payload = b"abcdefgh".to_vec().into();
         let original_hash = crate::fsops::content_digest(&data);
         let mut hash = original_hash;
         let claimed = claim_block_with_digest(&range, 0, &mut hash, &mut data, |bytes| {
@@ -239,7 +239,7 @@ fn unsplit_or_exhausted_blocks_need_no_extra_hash() {
             pos: 0,
             end,
         }));
-        let mut data = b"abcdefgh".to_vec();
+        let mut data: Payload = b"abcdefgh".to_vec().into();
         let mut hash = crate::fsops::content_digest(&data);
         let claimed = claim_block_with_digest(&range, 0, &mut hash, &mut data, |_| {
             panic!("only split frames need a coordinator-side hash")
@@ -286,4 +286,91 @@ fn streaming_replies_forward_transport_failure_and_allow_teardown_without_a_fenc
     drop(replies);
     drop(reader.begin().unwrap());
     assert!(!reader.collect(Ok(&Response::Ok)));
+}
+
+#[test]
+fn draining_and_claiming_sparse_blocks_preserve_hashes_across_steals() {
+    let mut responses = [
+        Response::SparseBlock {
+            off: 0,
+            len: 8192,
+            hash: [0; 32],
+            extents: Vec::new(),
+        },
+        Response::Block {
+            off: 8192,
+            hash: [0; 32],
+            data: vec![1; 19].into(),
+        },
+        Response::ReadStreamDone,
+    ]
+    .into_iter();
+    assert_eq!(drain_reads(|| Ok(responses.next().unwrap())).unwrap(), 8211);
+
+    let extents_template = vec![
+        SparseExtent {
+            off: 10,
+            data: b"hello".to_vec(),
+        },
+        SparseExtent {
+            off: 20,
+            data: b"world".to_vec(),
+        },
+    ];
+    let alg = crate::hashing::HashAlgorithm::Blake3;
+    let full_hash = alg.hash_sparse(30, &extents_template);
+
+    // Bad hash leaves len, hash, and extents untouched.
+    let range = Arc::new(Mutex::new(crate::sched::RangeState {
+        split: None,
+        idx: 0,
+        pos: 0,
+        end: 23,
+    }));
+    let mut len = 30;
+    let mut bad_hash = [0; 32];
+    let mut extents = extents_template.clone();
+    assert!(claim_sparse_block_with_digest(
+        &range,
+        0,
+        &mut len,
+        &mut bad_hash,
+        &mut extents,
+        |prefix, exts| alg.hash_sparse_prefix(prefix, exts),
+    )
+    .is_err());
+    assert_eq!(len, 30);
+    assert_eq!(extents, extents_template);
+
+    // Concurrent further steal while unlocked re-hashes only the smaller prefix.
+    let mut hash = full_hash;
+    let mut seen = Vec::new();
+    let claimed = claim_sparse_block_with_digest(
+        &range,
+        0,
+        &mut len,
+        &mut hash,
+        &mut extents,
+        |prefix, exts| {
+            let mut assigned = range.try_lock().expect("hashing held the range mutex");
+            seen.push(prefix);
+            if prefix == 23 {
+                assigned.end = 13;
+            }
+            alg.hash_sparse_prefix(prefix, exts)
+        },
+    )
+    .unwrap();
+    assert_eq!(seen, [30, 23, 13]);
+    assert_eq!(claimed, 13);
+    assert_eq!(len, 13);
+    assert_eq!(
+        extents,
+        vec![SparseExtent {
+            off: 10,
+            data: b"hel".to_vec(),
+        }]
+    );
+    assert_eq!(hash, alg.hash_sparse(13, &extents));
+    assert_eq!(range.lock().unwrap().pos, 13);
 }

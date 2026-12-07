@@ -310,3 +310,408 @@ fn sparse_local_buffered_failure_resumes_from_partial_with_changed_source() {
         assert_earlier_partial_removed_where_possible(partial);
     }
 }
+
+fn write_sparse_extents(path: &Path, total_len: u64, extents: &[(u64, &[u8])]) -> Vec<u8> {
+    use std::os::unix::fs::FileExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = fs::File::create(path).unwrap();
+    file.set_len(total_len).unwrap();
+    let mut expected = vec![0u8; total_len as usize];
+    for &(off, bytes) in extents {
+        file.write_all_at(bytes, off).unwrap();
+        expected[off as usize..off as usize + bytes.len()].copy_from_slice(bytes);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let block = 4096u64;
+        let mut sorted: Vec<(u64, u64)> = extents
+            .iter()
+            .map(|&(off, bytes)| {
+                let start = off - (off % block);
+                let end = (off + bytes.len() as u64)
+                    .next_multiple_of(block)
+                    .min(total_len);
+                (start, end)
+            })
+            .collect();
+        sorted.sort_unstable();
+        let mut cursor = 0u64;
+        for (start, end) in sorted {
+            if start > cursor {
+                let hole = libc::fpunchhole_t {
+                    fp_flags: 0,
+                    reserved: 0,
+                    fp_offset: cursor as _,
+                    fp_length: (start - cursor) as _,
+                };
+                assert_eq!(
+                    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) },
+                    0
+                );
+            }
+            cursor = cursor.max(end);
+        }
+        let aligned_end = total_len - (total_len % block);
+        if aligned_end > cursor {
+            let hole = libc::fpunchhole_t {
+                fp_flags: 0,
+                reserved: 0,
+                fp_offset: cursor as _,
+                fp_length: (aligned_end - cursor) as _,
+            };
+            assert_eq!(
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) },
+                0
+            );
+        }
+    }
+    assert_sparse_copy(path, &expected);
+    expected
+}
+
+fn counting_rsh(t: &Tmp) -> PathBuf {
+    let path = t.path("counting-rsh");
+    executable(
+        &path,
+        br#"#!/bin/sh
+shift
+HOME="$FAKE_REMOTE_HOME"
+PATH="$FAKE_REMOTE_BIN:/usr/bin:/bin"
+export HOME PATH
+unset SYQ_TEST_PLATFORM SYQ_TEST_CONFINED_SOCKET_NODES SSH_CONNECTION
+id="$$"
+in_file="$WIRE_COUNT_DIR/in-$id"
+out_file="$WIRE_COUNT_DIR/out-$id"
+tee "$in_file" | /bin/sh -c "$1" | tee "$out_file"
+"#,
+    );
+    path
+}
+
+fn total_wire_bytes(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum()
+}
+
+#[test]
+fn sparse_wire_transport_avoids_shipping_holes_and_preserves_integrity() {
+    let t = Tmp::new();
+    t.expose_remote_syq();
+    let total_len = 32u64 << 20;
+    let ext0 = prng(64 << 10, 901);
+    let ext1 = prng(64 << 10, 902);
+    let ext2 = prng(64 << 10, 903);
+    let expected = write_sparse_extents(
+        &t.path("src/sparse.bin"),
+        total_len,
+        &[(0, &ext0), ((16 << 20) + 4096, &ext1), (31 << 20, &ext2)],
+    );
+    let rsh = counting_rsh(&t);
+
+    // Uncompressed SSH push & pull for both streaming and pipelined ranges
+    // must ship only the 192 KiB of allocated data plus compact framing.
+    for (label, pull, tuning, integrity) in [
+        (
+            "push-streaming-sha256",
+            false,
+            "copy-path=streaming",
+            "transfer=sha256",
+        ),
+        (
+            "pull-streaming-off",
+            true,
+            "copy-path=streaming",
+            "transfer=off",
+        ),
+        (
+            "push-ranges-blake3",
+            false,
+            "copy-path=ranges",
+            "transfer=blake3",
+        ),
+        (
+            "pull-ranges-xxh3",
+            true,
+            "copy-path=ranges",
+            "transfer=xxh3-128",
+        ),
+    ] {
+        let count_dir = t.path(&format!("wire-{label}"));
+        fs::create_dir_all(&count_dir).unwrap();
+        let dst = t.path(&format!("dst-{label}"));
+        let src_arg = if pull {
+            format!("fake:{}", t.s("src/sparse.bin"))
+        } else {
+            t.s("src/sparse.bin")
+        };
+        let dst_arg = if pull {
+            dst.to_string_lossy().into_owned()
+        } else {
+            format!("fake:{}", dst.to_string_lossy())
+        };
+        let out = remote_syq_command(
+            &t,
+            &rsh,
+            &[
+                "-aS",
+                "--no-compress",
+                "--syq-no-bootstrap",
+                "--block-size=2M",
+                &format!("--performance-tuning={tuning}"),
+                &format!("--integrity-checking={integrity}"),
+                &src_arg,
+                &dst_arg,
+            ],
+        )
+        .env("WIRE_COUNT_DIR", &count_dir)
+        .run()
+        .unwrap();
+        assert_output_ok(&out);
+        assert_sparse_copy(&dst, &expected);
+        let wire = total_wire_bytes(&count_dir);
+        assert!(
+            wire < (512 << 10),
+            "{label}: sent {wire} uncompressed wire bytes for {total_len}-byte sparse file (expected < 512 KiB)"
+        );
+    }
+
+    // Re-running with --checksum hashes logical zeros identically and keeps inode.
+    let kept = t.path("dst-push-streaming-sha256");
+    let before_ino = fs::metadata(&kept).unwrap().ino();
+    let check_dir = t.path("wire-checksum");
+    fs::create_dir_all(&check_dir).unwrap();
+    let out = remote_syq_command(
+        &t,
+        &rsh,
+        &[
+            "-aSc",
+            "--no-compress",
+            "--syq-no-bootstrap",
+            &t.s("src/sparse.bin"),
+            &format!("fake:{}", kept.to_string_lossy()),
+        ],
+    )
+    .env("WIRE_COUNT_DIR", &check_dir)
+    .run()
+    .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(fs::metadata(&kept).unwrap().ino(), before_ino);
+
+    // Loopback TCP (both unencrypted zero-copy RecordWriter and encrypted).
+    let plain_rsh = fake_rsh(&t);
+    for (label, plain_tcp, pull) in [
+        ("tcp-plain-push", true, false),
+        ("tcp-plain-pull", true, true),
+        ("tcp-enc-pull", false, true),
+    ] {
+        let dst = t.path(&format!("dst-{label}"));
+        let src_arg = if pull {
+            format!("127.0.0.1:{}", t.s("src/sparse.bin"))
+        } else {
+            t.s("src/sparse.bin")
+        };
+        let dst_arg = if pull {
+            dst.to_string_lossy().into_owned()
+        } else {
+            format!("127.0.0.1:{}", dst.to_string_lossy())
+        };
+        let mut cmd = compat_command();
+        cmd.args([
+            "-aS",
+            "--no-compress",
+            "--no-progress",
+            "-e",
+            plain_rsh.to_str().unwrap(),
+            "--syq-no-bootstrap",
+            "--syq-tcp-ports",
+            EPHEMERAL_TCP_PORTS,
+            "--performance-tuning=workers=1,copy-path=streaming",
+        ])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_REQUIRE_TCP", "1");
+        if plain_tcp {
+            cmd.arg("--syq-no-tcp-encryption");
+        }
+        let out = cmd.args([&src_arg, &dst_arg]).run().unwrap();
+        assert_output_ok(&out);
+        assert_sparse_copy(&dst, &expected);
+    }
+
+    // Native expected_hash validates full logical zero bytes at Finalize.
+    let digest = blake3::hash(&expected).to_hex().to_string();
+    let ok_map = super::hashing::expected_mapping(
+        &t,
+        "sparse.bin",
+        "dst-expected-ok",
+        Some(&format!("blake3:{digest}")),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args([
+            "cp",
+            "--sparse",
+            "--no-compress",
+            "--no-progress",
+            "--performance-tuning=copy-path=ranges",
+            "--mapping",
+            &ok_map,
+            "-C",
+            &t.s("src"),
+            "--into",
+            &t.s(""),
+        ])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_sparse_copy(&t.path("dst-expected-ok"), &expected);
+
+    let bad_digest = format!(
+        "{}{}",
+        if digest.starts_with('0') { '1' } else { '0' },
+        &digest[1..]
+    );
+    let bad_map = super::hashing::expected_mapping(
+        &t,
+        "sparse.bin",
+        "dst-expected-bad",
+        Some(&format!("blake3:{bad_digest}")),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args([
+            "cp",
+            "--sparse",
+            "--no-compress",
+            "--no-progress",
+            "--performance-tuning=copy-path=ranges",
+            "--mapping",
+            &bad_map,
+            "-C",
+            &t.s("src"),
+            "--into",
+            &t.s(""),
+        ])
+        .run()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!t.path("dst-expected-bad").exists());
+}
+
+#[test]
+fn sparse_wire_holes_follow_destination_allocation_mode_without_fallocate() {
+    let t = Tmp::new();
+    let len = 64 << 20;
+    let data = write_sparse_extents(
+        &t.path("src"),
+        len,
+        &[(4096, b"start"), (len - 4096, b"end")],
+    );
+    for path in ["ranges", "streaming"] {
+        for sparse in [false, true] {
+            let destination = t.s(&format!("dest-{path}-{sparse}"));
+            let mut command = compat_command();
+            command
+                .args([
+                    "-a",
+                    "--block-size=2M",
+                    &format!("--performance-tuning=copy-path={path}"),
+                ])
+                .env("SYQ_TEST_FALLOCATE_ERRNO", "unsupported");
+            if sparse {
+                command.arg("--sparse");
+            }
+            let out = command.args([&t.s("src"), &destination]).run().unwrap();
+            assert_output_ok(&out);
+            let dst = Path::new(&destination);
+            if sparse {
+                assert_sparse_copy(dst, &data);
+            } else {
+                let file = fs::File::open(dst).unwrap();
+                file.sync_all().unwrap();
+                let allocated = file.metadata().unwrap().blocks() * 512;
+                assert!(
+                    allocated >= len,
+                    "{path}: {allocated} allocated for {len} bytes"
+                );
+                assert!(read(dst) == data);
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_in_place_update_overwrites_nonzero_data_over_wire() {
+    let t = Tmp::new();
+    let total_len = 16u64 << 20;
+    let ext0 = prng(64 << 10, 911);
+    let ext1 = prng(64 << 10, 912);
+    let expected = write_sparse_extents(
+        &t.path("src/file"),
+        total_len,
+        &[(0, &ext0), ((8 << 20) + 17, &ext1)],
+    );
+    let ssh = fake_ssh(&t);
+    for (sparse_flag, strategy) in [
+        (true, "whole-file"),
+        (false, "whole-file"),
+        (true, "locality"),
+        (false, "locality"),
+    ] {
+        let dst = t.path("dst/file");
+        write(&dst, &vec![0x5au8; total_len as usize]);
+        fs::File::open(&dst).unwrap().sync_all().unwrap();
+        let before_ino = fs::metadata(&dst).unwrap().ino();
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_syq"));
+        cmd.args([
+            "cp",
+            "--in-place=update",
+            "--no-compress",
+            "--no-progress",
+            "--no-tcp",
+            "--syq-path",
+            env!("CARGO_BIN_EXE_syq"),
+            "--transfer-strategy",
+            strategy,
+            "--performance-tuning=workers=1,copy-path=streaming",
+            "--srcs-in",
+            &t.s("src"),
+            "--to",
+            "fake.example",
+            "--into",
+            &t.s("dst"),
+        ])
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", ssh.parent().unwrap().display()),
+        );
+        if sparse_flag {
+            cmd.arg("--sparse");
+        }
+        let out = cmd.run().unwrap();
+        assert_output_ok(&out);
+        assert_eq!(
+            fs::metadata(&dst).unwrap().ino(),
+            before_ino,
+            "sparse={sparse_flag} strategy={strategy}"
+        );
+        if sparse_flag {
+            assert_sparse_copy(&dst, &expected);
+        } else {
+            assert!(
+                read(&dst) == expected,
+                "old non-zero bytes remained for sparse={sparse_flag} strategy={strategy}"
+            );
+        }
+    }
+}

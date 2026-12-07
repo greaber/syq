@@ -2,6 +2,7 @@
 //! hashes are subsequently read from the private output, never from the donor.
 use std::fs::File;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
@@ -33,7 +34,8 @@ pub(super) fn seed(
     len: u64,
     prepare_copy: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let len = len.min(input.metadata()?.len());
+    let metadata = input.metadata()?;
+    let len = len.min(metadata.len());
     #[cfg(all(test, target_os = "linux"))]
     SEEDED.set(len);
     if len == 0 {
@@ -44,21 +46,36 @@ pub(super) fn seed(
         return Ok(());
     }
     prepare_copy()?;
-    copy_data(input, output, 0, len)
+    copy_data(
+        input,
+        output,
+        0,
+        len,
+        crate::sparse::reliable_extent_map(input, &metadata),
+    )
 }
 
 /// Copy the data of `input` between `start` and `end` into `output` at the
 /// same offsets, in the kernel where it can, keeping holes as holes.
-pub(super) fn copy_data(input: &File, output: &File, start: u64, end: u64) -> anyhow::Result<()> {
+pub(super) fn copy_data(
+    input: &File,
+    output: &File,
+    start: u64,
+    end: u64,
+    probe: bool,
+) -> anyhow::Result<()> {
+    if !probe {
+        return buffered(input, output, start, end).map_err(Into::into);
+    }
     // Whole-file copy_file_range can materialize holes on ext4. Discover data
     // extents first; filesystems without SEEK_DATA use bounded sparse writes.
     let len = end;
     let mut off = start;
     while off < len {
-        let data = match seek_extent(input, off, libc::SEEK_DATA) {
+        let data = match crate::sparse::seek_extent(input, off, libc::SEEK_DATA) {
             Ok(data) => data.min(len),
             Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
-            Err(e) if extent_unsupported(&e) => {
+            Err(e) if crate::sparse::extent_unsupported(&e) => {
                 return buffered(input, output, off, len).map_err(Into::into)
             }
             Err(e) => return Err(e.into()),
@@ -66,12 +83,12 @@ pub(super) fn copy_data(input: &File, output: &File, start: u64, end: u64) -> an
         if data == len {
             break;
         }
-        let end = match seek_extent(input, data, libc::SEEK_HOLE) {
+        let end = match crate::sparse::seek_extent(input, data, libc::SEEK_HOLE) {
             Ok(end) => end.min(len),
             // A donor can shrink between extent queries. Missing bytes are
             // obtained from the source after the staged file is compared.
             Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
-            Err(e) if extent_unsupported(&e) => {
+            Err(e) if crate::sparse::extent_unsupported(&e) => {
                 return buffered(input, output, off, len).map_err(Into::into)
             }
             Err(e) => return Err(e.into()),
@@ -83,26 +100,6 @@ pub(super) fn copy_data(input: &File, output: &File, start: u64, end: u64) -> an
         off = end;
     }
     Ok(())
-}
-
-fn extent_unsupported(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS)
-    )
-}
-
-fn seek_extent(file: &File, off: u64, whence: i32) -> io::Result<u64> {
-    let off = libc::off_t::try_from(off)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "donor offset overflow"))?;
-    // SAFETY: live descriptor and representable offset. The donor is private
-    // to this preparation; subsequent copying uses explicit offsets.
-    let result = unsafe { libc::lseek(file.as_raw_fd(), off, whence) };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(result as u64)
-    }
 }
 
 pub(super) fn copy_extent(input: &File, output: &File, start: u64, end: u64) -> io::Result<()> {
