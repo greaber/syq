@@ -528,7 +528,7 @@ mod tests {
     fn dense_files_and_cached_data_extents_leave_the_seek_position_untouched() {
         use std::io::{Seek, SeekFrom};
         let directory = crate::test_support::tempdir().unwrap();
-        // Incompressible data keeps the dense fixture on the no-probe path.
+        // Avoid compressing the dense fixture down to a single block.
         let mut data = vec![0; 64 << 10];
         blake3::Hasher::new().finalize_xof().fill(&mut data);
         for sparse in [false, true] {
@@ -542,7 +542,9 @@ mod tests {
             let mut extents = SourceExtents::default();
             file.seek(SeekFrom::Start(123)).unwrap();
             assert_eq!(extents.scan(&file, 0, 8192).unwrap(), ExtentScan::Dense);
-            if sparse {
+            let metadata = file.metadata().unwrap();
+            if metadata.blocks() * 512 < metadata.len() {
+                // Even dense files can report fewer blocks on compressed filesystems.
                 // A short request discovers the whole data extent.
                 assert!(extents.data.end >= 16384);
                 file.seek(SeekFrom::Start(123)).unwrap();
