@@ -69,6 +69,33 @@ fn no_clobber_keeps_the_existing_file_and_leaves_no_temporary() {
 }
 
 #[test]
+fn a_redirected_parent_cannot_redirect_atomic_publication() {
+    let t = crate::test_support::tempdir().unwrap();
+    let path = t.path().join("destination");
+    let moved = t.path().join("moved");
+    let other = t.path().join("other");
+    fs::create_dir(&path).unwrap();
+    fs::create_dir(&other).unwrap();
+    let directory = File::open(&path).unwrap();
+    assert!(write_atomic_at_with(
+        &directory,
+        OsStr::new("result"),
+        0o640,
+        Publish::NoClobber,
+        Durability::RenameOnly,
+        |out| -> io::Result<()> {
+            fs::rename(&path, &moved)?;
+            std::os::unix::fs::symlink(&other, &path)?;
+            out.write_all(b"complete")
+        }
+    )
+    .unwrap());
+    assert_eq!(names(&moved), ["result"]);
+    assert_eq!(fs::read(moved.join("result")).unwrap(), b"complete");
+    assert!(names(&other).is_empty());
+}
+
+#[test]
 fn replace_does_not_follow_or_write_through_a_symlink() {
     let directory = crate::test_support::tempdir().unwrap();
     let target = directory.path().join("target");

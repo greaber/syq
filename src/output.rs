@@ -136,6 +136,10 @@ pub(crate) fn warn_stdout(error: &io::Error) {
     }
 }
 
+pub(crate) fn command_stdout_had_error() -> bool {
+    STDOUT_FAILED.load(Relaxed)
+}
+
 fn command_stdout_lost() -> bool {
     STDOUT_CLOSED.load(Relaxed) || STDOUT_FAILED.load(Relaxed)
 }

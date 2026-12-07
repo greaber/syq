@@ -2,11 +2,14 @@
 use crate::completion_details::display_bytes;
 use crate::fsops::join;
 use crate::hashing::{Digest, HashAlgorithm};
+use crate::output::{command_println, diagnostic};
 use crate::proto::OperatorSymlinkPolicy;
 use crate::rooted::{
-    root_metadata_from_std, OperatorFinalComponent, OperatorResolver, PinnedPath, RelativePath,
+    open_operator_directory_at, operator_directory_flags, root_metadata_from_std,
+    OperatorFinalComponent, OperatorResolver, PinnedPath, RefusedOperandSymlink, RelativePath,
     Root, RootMetadata,
 };
+use crate::state_file::{self, Durability, FileRule, Publish};
 use anyhow::{ensure, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use serde::{Deserialize, Serialize};
@@ -14,13 +17,18 @@ use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey, SshSig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) const DIFF_ABOUT: &str = "Compare two local files or directory trees";
 pub(crate) const VERIFY_ABOUT: &str = "Create or check a local file integrity manifest";
-const NAMESPACE: &str = "syq-manifest-v1@syq";
+const NAMESPACE: &str = "syq-manifest-v1@greaber.github";
+
+const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+const MAX_KEY_BYTES: usize = 1024 * 1024;
 
 #[derive(Parser)]
 #[command(name = "syq diff", bin_name = "syq diff", about = DIFF_ABOUT, version = crate::identity::version())]
@@ -80,7 +88,8 @@ pub(crate) fn run(name: &str, argv: &[OsString]) -> Result<i32> {
         let options = Diff::from_arg_matches(&diff_command().try_get_matches_from(argv)?)?;
         let algorithm = options.hash.then(|| options.hash_algo.unwrap_or_default());
         let read = |side: &str, operand: &Path| -> Result<Tree> {
-            let result = scan(operand, algorithm, None)
+            let result = select_operand(operand, false)
+                .and_then(|root| scan(root, algorithm, Scan::Diff))
                 .with_context(|| format!("reading {side} operand {operand:?}"));
             if let Err(error) = &result {
                 if options.json {
@@ -88,21 +97,14 @@ pub(crate) fn run(name: &str, argv: &[OsString]) -> Result<i32> {
                     let record = serde_json::json!({"kind":"error", "side":side,
                         "path":crate::results::tagged(path), "display":display_path(path),
                         "message":format!("{error:#}")});
-                    crate::output::write_stdout(format_args!("{record}"))?;
+                    command_println!("{record}");
                 }
             }
             result
         };
         let left = read("left", &options.left)?;
         let right = read("right", &options.right)?;
-        compare(
-            &left,
-            &right,
-            algorithm,
-            options.metadata,
-            false,
-            options.json,
-        )
+        compare(&left, &right, algorithm, options.metadata, options.json)
     } else {
         let options = Verify::from_arg_matches(&verify_command().try_get_matches_from(argv)?)?;
         local_operand(&options.manifest)?;
@@ -110,20 +112,23 @@ pub(crate) fn run(name: &str, argv: &[OsString]) -> Result<i32> {
             write_manifest(&options)?;
             Ok(0)
         } else {
-            let bytes = fs::read(&options.manifest)
-                .with_context(|| format!("read manifest {:?}", options.manifest))?;
-            let payload = authenticated_payload(&bytes, options.verify_key.as_deref())?;
+            let bytes = read_input(&options.manifest, "manifest", MAX_MANIFEST_BYTES)?;
+            let key = options.verify_key.as_deref().map(trusted_key).transpose()?;
+            let payload = authenticated_payload(&bytes, key)?;
             let (algorithm, expected) = parse_manifest(payload)?;
-            let actual = scan(&options.root, Some(algorithm), Some(&expected))
+            let actual = select_operand(&options.root, true)
+                .and_then(|root| {
+                    scan(
+                        root,
+                        Some(algorithm),
+                        Scan::Verify {
+                            expected: &expected,
+                            allow_extra: options.allow_extra,
+                        },
+                    )
+                })
                 .with_context(|| format!("reading root {:?}", options.root))?;
-            compare(
-                &expected,
-                &actual,
-                Some(algorithm),
-                true,
-                options.allow_extra,
-                false,
-            )
+            compare(&expected, &actual, Some(algorithm), true, false)
         }
     }
 }
@@ -215,6 +220,7 @@ fn hash_file(
     relative: &RelativePath,
     expected: RootMetadata,
     algorithm: ManifestHash,
+    buffer: &mut [u8],
 ) -> Result<String> {
     let mut file = root.open_regular_read(relative)?;
     let check = |file: &fs::File| -> Result<()> {
@@ -226,7 +232,7 @@ fn hash_file(
     };
     check(&file)?;
     let algorithm = HashAlgorithm::from(algorithm);
-    let digest = algorithm.hash_reader(&mut file)?;
+    let digest = algorithm.hash_reader(&mut file, buffer)?;
     check(&file)?;
     Ok(Digest::from_hash(algorithm, &digest).value)
 }
@@ -264,17 +270,41 @@ fn local_operand(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn scan(operand: &Path, algorithm: Option<ManifestHash>, expected: Option<&Tree>) -> Result<Tree> {
+fn select_operand(operand: &Path, allow_missing: bool) -> Result<PinnedPath> {
     local_operand(operand)?;
-    let selection = OperatorResolver::resolve_process(
+    OperatorResolver::resolve_process(
         operand.as_os_str().as_bytes(),
         OperatorSymlinkPolicy::Refuse,
         OperatorFinalComponent::Entry {
             follow_symlink: false,
         },
-        expected.is_some(),
+        allow_missing,
         &mut Vec::new(),
-    )?;
+    )
+    .map_err(|error| {
+        if let Some(RefusedOperandSymlink(component)) = error.downcast_ref() {
+            anyhow::anyhow!(
+                "symlink {:?} in operand path; use its real parent directory",
+                OsStr::from_bytes(component)
+            )
+        } else {
+            error
+        }
+    })
+}
+
+enum Scan<'a> {
+    Diff,
+    Record {
+        output_parent: (u64, u64),
+    },
+    Verify {
+        expected: &'a Tree,
+        allow_extra: bool,
+    },
+}
+
+fn scan(selection: PinnedPath, algorithm: Option<ManifestHash>, purpose: Scan<'_>) -> Result<Tree> {
     // A named directory is its own authority boundary. A named leaf stays
     // relative to its pinned parent, but has the same logical root path "".
     let (parent, first, initial, _pin) = match selection {
@@ -291,6 +321,7 @@ fn scan(operand: &Path, algorithm: Option<ManifestHash>, expected: Option<&Tree>
     };
     let root = Root::from_directory(parent)?;
     let mut tree = Tree::new();
+    let mut hash_buffer = algorithm.map(|algo| (algo, vec![0; crate::hashing::HASH_BUFFER_SIZE]));
     let mut pending = vec![(Vec::new(), initial)];
     while let Some((path, meta)) = pending.pop() {
         let relative = RelativePath::new(if path.is_empty() { &first } else { &path })?;
@@ -298,20 +329,43 @@ fn scan(operand: &Path, algorithm: Option<ManifestHash>, expected: Option<&Tree>
         let at_path = || ScanPath(path.clone());
         // A change of type or an extra entry is already a difference. Never
         // open such a file or descend into such a directory during verification.
-        if expected.is_none_or(|entries| entries.get(&path).is_some_and(|e| e.kind == entry.kind)) {
+        let inspect = match purpose {
+            Scan::Verify { expected, .. } => {
+                expected.get(&path).is_some_and(|e| e.kind == entry.kind)
+            }
+            _ => true,
+        };
+        if inspect {
             match entry.kind {
                 Kind::File => {
-                    if let Some(algorithm) = algorithm {
+                    if let Some((algorithm, buffer)) = &mut hash_buffer {
                         entry.hash = Some(
-                            hash_file(&root, &relative, meta, algorithm).with_context(at_path)?,
+                            hash_file(&root, &relative, meta, *algorithm, buffer)
+                                .with_context(at_path)?,
                         );
                     }
                 }
                 Kind::Dir => {
+                    if let Scan::Record { output_parent } = purpose {
+                        ensure!(
+                            (meta.dev, meta.ino) != output_parent,
+                            "write the manifest outside the tree it describes"
+                        );
+                    }
                     let dir = root
                         .open_directory_verified(&relative, meta)
                         .with_context(at_path)?;
-                    for name in root.read_open_directory(&dir).with_context(at_path)? {
+                    let names = match purpose {
+                        Scan::Verify {
+                            expected,
+                            allow_extra: true,
+                        } => root.read_open_directory_matching(&dir, |name| {
+                            expected.contains_key(&join(&path, name))
+                        }),
+                        _ => root.read_open_directory(&dir),
+                    }
+                    .with_context(at_path)?;
+                    for name in names {
                         let child = join(&path, &name);
                         let metadata = root
                             .metadata_in_directory(&dir, &name)
@@ -363,7 +417,7 @@ fn difference(
             })
     {
         Some("modified")
-    } else if metadata && left.mode != right.mode {
+    } else if metadata && left.kind != Kind::Symlink && left.mode != right.mode {
         Some("metadata_changed")
     } else {
         None
@@ -375,7 +429,6 @@ fn compare(
     right: &Tree,
     algorithm: Option<ManifestHash>,
     metadata: bool,
-    allow_extra: bool,
     json: bool,
 ) -> Result<i32> {
     let mut count = 0usize;
@@ -384,9 +437,6 @@ fn compare(
         let Some(kind) = difference(l, r, algorithm.is_some(), metadata) else {
             continue;
         };
-        if allow_extra && l.is_none() {
-            continue;
-        }
         count += 1;
         let display = display_path(path);
         if json {
@@ -400,9 +450,9 @@ fn compare(
             };
             let record = serde_json::json!({"kind":kind,"path":crate::results::tagged(path),"display":display,
                 "left":l.map(side).transpose()?, "right":r.map(side).transpose()?, "hash_algorithm":algorithm});
-            crate::output::write_stdout(format_args!("{record}"))?;
+            command_println!("{record}");
         } else {
-            crate::output::write_stdout(format_args!("{kind:16} {display}"))?;
+            command_println!("{kind:16} {display}");
         }
     }
     if !json {
@@ -411,9 +461,13 @@ fn compare(
         } else {
             "differences"
         };
-        crate::output::write_stdout(format_args!("{count} {noun}"))?;
+        command_println!("{count} {noun}");
     }
-    Ok(i32::from(count != 0))
+    Ok(if crate::output::command_stdout_had_error() {
+        2
+    } else {
+        i32::from(count != 0)
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -443,24 +497,114 @@ fn json_line(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn read_input(path: &Path, label: &str, limit: usize) -> Result<Vec<u8>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .with_context(|| format!("open {label} {path:?}"))?;
+    state_file::read_open(
+        file,
+        &format_args!("{label} {path:?}"),
+        limit,
+        FileRule::Regular,
+    )
+}
+
+fn signing_key(path: &Path) -> Result<PrivateKey> {
+    let bytes = zeroize::Zeroizing::new(read_input(path, "signing key", MAX_KEY_BYTES)?);
+    let key =
+        PrivateKey::from_openssh(&*bytes).with_context(|| format!("parse signing key {path:?}"))?;
+    ensure!(
+        key.algorithm() == Algorithm::Ed25519 && !key.is_encrypted(),
+        "signing requires an unencrypted OpenSSH Ed25519 private key"
+    );
+    Ok(key)
+}
+
 fn write_manifest(options: &Verify) -> Result<()> {
-    let algorithm = options.hash_algo.unwrap_or_default();
-    let tree = scan(&options.root, Some(algorithm), None)
+    let root = select_operand(&options.root, false)
         .with_context(|| format!("reading root {:?}", options.root))?;
     let parent = options
         .manifest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    if tree[&Vec::new()].kind == Kind::Dir {
-        ensure!(
-            !parent
-                .canonicalize()?
-                .starts_with(options.root.canonicalize()?),
-            "write the manifest outside the tree it describes"
-        );
+    let raw_name = options
+        .manifest
+        .as_os_str()
+        .as_bytes()
+        .rsplit(|b| *b == b'/')
+        .next()
+        .unwrap_or_default();
+    let name = OsStr::from_bytes(raw_name);
+    ensure!(
+        !raw_name.is_empty() && raw_name != b"." && raw_name != b"..",
+        "manifest path must end in a file name"
+    );
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(operator_directory_flags() & !libc::O_NOFOLLOW)
+        .open(parent)
+        .with_context(|| format!("open manifest directory {parent:?}"))?;
+    let meta = directory.metadata()?;
+    let output_parent = (meta.dev(), meta.ino());
+    if let PinnedPath::Directory(root) = &root {
+        // Check the ordinary ancestor chain before creating even a temporary
+        // file. The walk also checks each directory for bind-mounted aliases.
+        let root = root.metadata();
+        let mut ancestor = directory.try_clone()?;
+        let mut identity = output_parent;
+        loop {
+            ensure!(
+                identity != (root.dev, root.ino),
+                "write the manifest outside the tree it describes"
+            );
+            ancestor = open_operator_directory_at(&ancestor, b"..")?;
+            let parent = ancestor.metadata()?;
+            let next = (parent.dev(), parent.ino());
+            if next == identity {
+                break;
+            }
+            identity = next;
+        }
     }
-    let mut output = tempfile::NamedTempFile::new_in(parent)?;
+    let leaf = std::ffi::CString::new(name.as_bytes())?;
+    match crate::rooted::metadata_at(directory.as_raw_fd(), &leaf) {
+        Ok(_) => anyhow::bail!("manifest {:?} already exists", options.manifest),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect manifest destination"),
+    }
+    let key = options.sign_key.as_deref().map(signing_key).transpose()?;
+    let algorithm = options.hash_algo.unwrap_or_default();
+    let published = state_file::write_atomic_at_with(
+        &directory,
+        name,
+        0o666 & !crate::fsops::process_umask(),
+        Publish::NoClobber,
+        Durability::RenameOnly,
+        |output| -> Result<()> {
+            let tree = scan(root, Some(algorithm), Scan::Record { output_parent })
+                .with_context(|| format!("reading root {:?}", options.root))?;
+            serialize_manifest(output, algorithm, tree, key.as_ref())?;
+            ensure!(
+                output.metadata()?.len() <= MAX_MANIFEST_BYTES as u64,
+                "manifest exceeds {MAX_MANIFEST_BYTES} bytes"
+            );
+            crate::fsops::check_destination_writes(output, &options.manifest)
+        },
+    )
+    .with_context(|| format!("create new manifest {:?}", options.manifest))?;
+    ensure!(published, "manifest {:?} already exists", options.manifest);
+    Ok(())
+}
+
+fn serialize_manifest(
+    output: &mut fs::File,
+    algorithm: ManifestHash,
+    tree: Tree,
+    key: Option<&PrivateKey>,
+) -> Result<()> {
     let header = Header {
         version: 1,
         hash_algorithm: algorithm,
@@ -480,34 +624,27 @@ fn write_manifest(options: &Verify) -> Result<()> {
         out.flush()?;
         Ok(())
     };
-    if let Some(path) = &options.sign_key {
-        let key = PrivateKey::read_openssh_file(path)
-            .with_context(|| format!("read signing key {path:?}"))?;
-        ensure!(
-            key.algorithm() == Algorithm::Ed25519 && !key.is_encrypted(),
-            "signing requires an unencrypted OpenSSH Ed25519 private key"
-        );
+    if let Some(key) = key {
         let mut payload = Vec::new();
         serialize(&mut payload)?;
         let signature = key
             .sign(NAMESPACE, HashAlg::Sha512, &payload)?
             .to_pem(LineEnding::LF)?;
-        json_line(&mut output, &Signature { signature })?;
+        json_line(output, &Signature { signature })?;
         output.write_all(&payload)?;
     } else {
-        serialize(&mut output)?;
+        serialize(output)?;
     }
-    output
-        .persist_noclobber(&options.manifest)
-        .with_context(|| format!("create new manifest {:?}", options.manifest))?;
     Ok(())
 }
 
 fn trusted_key(value: &OsStr) -> Result<PublicKey> {
     let key = match value.to_str().filter(|s| s.starts_with("ssh-ed25519 ")) {
         Some(text) => PublicKey::from_openssh(text)?,
-        None => PublicKey::read_openssh_file(Path::new(value))
-            .with_context(|| format!("read verification key {value:?}"))?,
+        None => {
+            let bytes = read_input(Path::new(value), "verification key", MAX_KEY_BYTES)?;
+            PublicKey::from_openssh(std::str::from_utf8(&bytes)?)?
+        }
     };
     ensure!(
         key.algorithm() == Algorithm::Ed25519,
@@ -516,7 +653,7 @@ fn trusted_key(value: &OsStr) -> Result<PublicKey> {
     Ok(key)
 }
 
-fn authenticated_payload<'a>(bytes: &'a [u8], key: Option<&OsStr>) -> Result<&'a [u8]> {
+fn authenticated_payload(bytes: &[u8], key: Option<PublicKey>) -> Result<&[u8]> {
     let end = bytes
         .iter()
         .position(|&b| b == b'\n')
@@ -528,6 +665,10 @@ fn authenticated_payload<'a>(bytes: &'a [u8], key: Option<&OsStr>) -> Result<&'a
     crate::delegation::validate_canonical_sshsig(record.signature.as_bytes())?;
     let signature = SshSig::from_pem(&record.signature).context("parse manifest signature")?;
     ensure!(
+        signature.to_pem(LineEnding::LF)? == record.signature,
+        "noncanonical manifest signature"
+    );
+    ensure!(
         signature.algorithm() == Algorithm::Ed25519,
         "manifest requires an Ed25519 signature"
     );
@@ -535,14 +676,15 @@ fn authenticated_payload<'a>(bytes: &'a [u8], key: Option<&OsStr>) -> Result<&'a
         serde_json::to_vec(&record)? == bytes[..end],
         "noncanonical signature record"
     );
-    let public = match key {
-        Some(key) => trusted_key(key)?,
-        None => PublicKey::from(signature.public_key().clone()),
-    };
+    let embedded_only = key.is_none();
+    let public = key.unwrap_or_else(|| PublicKey::from(signature.public_key().clone()));
     let payload = &bytes[end + 1..];
     public
         .verify(NAMESPACE, payload, &signature)
         .context("verify manifest signature")?;
+    if embedded_only {
+        diagnostic!("syq verify: signature checked against the embedded key only. Use --verify-key to require a trusted signer.");
+    }
     Ok(payload)
 }
 
@@ -624,6 +766,47 @@ mod tests {
             json_line(&mut bytes, entry).unwrap();
         }
         bytes
+    }
+
+    #[test]
+    fn record_excludes_the_output_directory_by_inode_anywhere_in_the_tree() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let sub = temp.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        for path in [temp.path(), &sub] {
+            let meta = fs::metadata(path).unwrap();
+            let root = select_operand(temp.path(), false).unwrap();
+            let result = scan(
+                root,
+                None,
+                Scan::Record {
+                    output_parent: (meta.dev(), meta.ino()),
+                },
+            );
+            assert!(result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("outside the tree"));
+        }
+    }
+
+    #[test]
+    fn verify_scan_omits_allowed_extras_from_the_observed_tree() {
+        let temp = crate::test_support::tempdir().unwrap();
+        fs::write(temp.path().join("extra"), []).unwrap();
+        let (_, expected) = parse_manifest(&manifest(&[dir("")])).unwrap();
+        let root = select_operand(temp.path(), false).unwrap();
+        let observed = scan(
+            root,
+            None,
+            Scan::Verify {
+                expected: &expected,
+                allow_extra: true,
+            },
+        )
+        .unwrap();
+        assert!(observed.keys().eq(expected.keys()));
     }
 
     #[test]

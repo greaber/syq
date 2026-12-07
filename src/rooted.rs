@@ -31,9 +31,9 @@
 use crate::fsops::CopyLocalOutcome;
 use crate::proto::OperatorSymlinkPolicy;
 use crate::sys::{
-    absent_or_nondirectory, directory_is_empty, directory_names, get_errno, open_at, retry_zero,
-    set_errno, stat_dev, stat_mode, COMMON_NAME_MAX, MODE_DIRECTORY, MODE_FIFO, MODE_REGULAR,
-    MODE_SYMLINK, MODE_TYPE_MASK, NAME_MAX_CACHE_CAP,
+    absent_or_nondirectory, directory_is_empty, get_errno, open_at, retry_zero, set_errno,
+    stat_dev, stat_mode, COMMON_NAME_MAX, MODE_DIRECTORY, MODE_FIFO, MODE_REGULAR, MODE_SYMLINK,
+    MODE_TYPE_MASK, NAME_MAX_CACHE_CAP,
 };
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, VecDeque};
@@ -1477,13 +1477,21 @@ impl Root {
     /// stream gets its own open-file description, so retries and concurrent
     /// scans never share a directory offset.
     pub(crate) fn read_open_directory(&self, directory: &File) -> Result<Vec<Vec<u8>>> {
+        self.read_open_directory_matching(directory, |_| true)
+    }
+
+    pub(crate) fn read_open_directory_matching(
+        &self,
+        directory: &File,
+        include: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Vec<Vec<u8>>> {
         // dup()/try_clone() would share the directory open-file-description
         // offset. Reopen `.` so concurrent scans and retries each start with
         // an independent readable stream, including when the authority is an
         // O_PATH/O_SEARCH descriptor.
         let readable = open_readable_directory_at(directory, b".")
             .context("open readable confined directory")?;
-        directory_names(readable).context("read confined directory")
+        crate::sys::directory_names_matching(readable, include).context("read confined directory")
     }
 
     /// Whether a retained directory has no entries, reading only as far as

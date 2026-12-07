@@ -13,8 +13,8 @@ By default, regular files match when their sizes and modification times
 match, down to the nanosecond. Use `--hash` to compare sizes and content
 digests instead. Symlinks match when their target bytes match, including
 dangling links. Directory sizes and timestamps are ignored. `--metadata`
-also compares the Unix permission and special mode bits on every entry,
-including the root.
+also compares the Unix permission and special mode bits on files and
+directories, including the root.
 
 The command reads both operands without following symlinks. A symlink in a
 parent component of an operand is an error. Use `./` before a local name

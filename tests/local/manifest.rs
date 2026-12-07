@@ -205,7 +205,18 @@ fn verify_checks_symlinks_as_entries() {
     assert!(report.contains("removed          dir/child\n"), "{report}");
     symlink("tree", t.path("alias")).unwrap();
     run(&t, &["verify", "m", "alias"], 1);
-    run(&t, &["diff", "alias/dir", "tree/dir"], 2);
+    for args in [
+        &["diff", "alias/dir", "tree/dir"][..],
+        &["verify", "m", "alias/dir"],
+    ] {
+        let out = run(&t, args, 2);
+        let message = stderr_of(&out);
+        assert!(
+            message.contains("symlink") && message.contains("alias"),
+            "{message}"
+        );
+        assert!(!message.contains("--follow"), "{message}");
+    }
     run(&t, &["verify", "--write", "link-manifest", "tree/dir"], 0);
     run(&t, &["verify", "link-manifest", "tree/dir"], 0);
 }
@@ -254,8 +265,15 @@ fn signed_manifest_requires_the_selected_key_and_authenticates_the_exact_payload
         0,
     );
     for trusted in ["key.pub", public.as_str()] {
-        run(&t, &["verify", "--verify-key", trusted, "m", "tree"], 0);
+        assert!(
+            run(&t, &["verify", "--verify-key", trusted, "m", "tree"], 0)
+                .stderr
+                .is_empty()
+        );
     }
+    let embedded = run(&t, &["verify", "m", "tree"], 0);
+    assert!(stderr_of(&embedded).contains("embedded key only"));
+    assert_eq!(stderr_of(&embedded).lines().count(), 1);
     let other = PrivateKey::random(&mut ssh_key::rand_core::OsRng, Algorithm::Ed25519).unwrap();
     run(
         &t,
@@ -271,6 +289,23 @@ fn signed_manifest_requires_the_selected_key_and_authenticates_the_exact_payload
     let bytes = fs::read(t.path("m")).unwrap();
     let start = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
     let payload = &bytes[start..];
+    let record: Value = serde_json::from_slice(&bytes[..start]).unwrap();
+    let pem = record["signature"].as_str().unwrap();
+    let sig = ssh_key::SshSig::from_pem(pem).unwrap();
+    key.public_key()
+        .verify("syq-manifest-v1@greaber.github", payload, &sig)
+        .unwrap();
+    assert_eq!(sig.to_pem(LineEnding::LF).unwrap(), pem);
+    let noncanonical = pem.replace('\n', "\r\n");
+    let mut bad = serde_json::to_vec(&serde_json::json!({"signature":noncanonical})).unwrap();
+    bad.push(b'\n');
+    bad.extend_from_slice(payload);
+    fs::write(t.path("noncanonical"), bad).unwrap();
+    run(
+        &t,
+        &["verify", "--verify-key", "key.pub", "noncanonical", "tree"],
+        2,
+    );
     let mut tampered = bytes.clone();
     tampered.insert(start, b' ');
     fs::write(t.path("tampered"), &tampered).unwrap();
@@ -313,5 +348,152 @@ fn verify_rejects_unsafe_paths_even_when_extra_entries_are_allowed() {
         assert_ne!(bad, valid);
         fs::write(t.path("bad"), bad).unwrap();
         run(&t, &["verify", "--allow-extra", "bad", "tree"], 2);
+    }
+}
+
+#[test]
+fn verify_ignores_recorded_symlink_mode() {
+    let t = Tmp::new();
+    symlink("target", t.path("link")).unwrap();
+    run(&t, &["verify", "--write", "m", "link"], 0);
+    let bytes = fs::read_to_string(t.path("m")).unwrap();
+    let (header, row) = bytes.split_once('\n').unwrap();
+    let mut row: Value = serde_json::from_str(row).unwrap();
+    row["mode"] = (row["mode"].as_u64().unwrap() ^ 0o077).into();
+    fs::write(t.path("m"), format!("{header}\n{row}\n")).unwrap();
+    run(&t, &["verify", "m", "link"], 0);
+}
+
+#[test]
+fn manifest_and_key_inputs_must_be_bounded_regular_files() {
+    let t = Tmp::new();
+    write(&t.path("file"), b"content");
+    run(&t, &["verify", "--write", "m", "file"], 0);
+    mkfifo(&t.path("fifo"));
+    File::create(t.path("large"))
+        .unwrap()
+        .set_len(256 * 1024 * 1024 + 1)
+        .unwrap();
+    for (input, message) in [("fifo", "regular file"), ("large", "exceeds")] {
+        for args in [
+            &["verify", input, "file"][..],
+            &["verify", "--verify-key", input, "m", "file"],
+            &["verify", "--write", "--sign-key", input, "new", "file"],
+        ] {
+            let out = run(&t, args, 2);
+            assert!(stderr_of(&out).contains(message), "{out:?}");
+        }
+    }
+    OpenOptions::new()
+        .write(true)
+        .open(t.path("large"))
+        .unwrap()
+        .set_len(1024 * 1024 + 1)
+        .unwrap();
+    let out = run(&t, &["verify", "--verify-key", "large", "m", "file"], 2);
+    assert!(stderr_of(&out).contains("exceeds"), "{out:?}");
+    assert!(!t.path("new").exists());
+}
+
+#[test]
+fn write_checks_the_destination_and_signer_before_scanning() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("tree")).unwrap();
+    // Encountering the FIFO during a record scan would give a different error.
+    mkfifo(&t.path("tree/fifo"));
+    write(&t.path("existing"), b"keep");
+    write(&t.path("bad-key"), b"invalid key");
+    fs::create_dir(t.path("tree/sub")).unwrap();
+    symlink("tree/sub", t.path("alias")).unwrap();
+    for (args, reason) in [
+        (
+            &["verify", "--write", "existing", "tree"][..],
+            "already exists",
+        ),
+        (
+            &["verify", "--write", "alias/m", "tree"],
+            "outside the tree",
+        ),
+        (
+            &["verify", "--write", "missing/m", "tree"],
+            "manifest directory",
+        ),
+        (
+            &["verify", "--write", "--sign-key", "bad-key", "new", "tree"],
+            "signing key",
+        ),
+    ] {
+        let out = run(&t, args, 2);
+        let message = stderr_of(&out);
+        assert!(
+            message.contains(reason) && !message.contains("unsupported file type"),
+            "{message}"
+        );
+    }
+    assert_eq!(fs::read(t.path("existing")).unwrap(), b"keep");
+    assert!(!t.path("tree/sub/m").exists());
+    assert!(!t.path("new").exists());
+}
+
+#[test]
+fn manifest_output_respects_the_process_umask() {
+    let t = Tmp::new();
+    write(&t.path("file"), b"abc");
+    for (name, mask, mode) in [("shared", 0o027, 0o640), ("private", 0o077, 0o600)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .current_dir(&t.0)
+            .args(["verify", "--write", name, "file"]);
+        unsafe {
+            command.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        assert_output_ok(&command.run().unwrap());
+        assert_eq!(fs::metadata(t.path(name)).unwrap().mode() & 0o777, mode);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn manifest_writeback_failure_leaves_no_output_or_temporary() {
+    let t = Tmp::new();
+    write(&t.path("file"), b"content");
+    fs::create_dir(t.path("out")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(&t.0)
+        .env("SYQ_TEST_FAIL_WRITER_CLOSE", "manifest")
+        .args(["verify", "--write", "out/manifest", "file"])
+        .run()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(stderr_of(&output).contains("check destination writes"));
+    assert_eq!(fs::read_dir(t.path("out")).unwrap().count(), 0);
+}
+
+#[test]
+fn closed_diff_stdout_preserves_comparison_status() {
+    let t = Tmp::new();
+    write(&t.path("left"), b"one");
+    write(&t.path("right"), b"longer");
+    for (args, code) in [
+        (&["diff", "left", "right"][..], 1),
+        (&["diff", "--json", "left", "right"], 1),
+        (&["diff", "left", "left"], 0),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&t.0)
+            .args(args)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
     }
 }

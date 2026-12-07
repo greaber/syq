@@ -207,6 +207,22 @@ pub(crate) struct OperatorResolver {
     pub(super) symlink_policy: OperatorSymlinkPolicy,
 }
 
+/// A symlink the operand policy refuses. Commands without follow options
+/// can explain how to name their operands instead.
+#[derive(Debug)]
+pub(crate) struct RefusedOperandSymlink(pub(crate) Vec<u8>);
+
+impl std::fmt::Display for RefusedOperandSymlink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to follow symlink {:?} in a path you gave; {OPERATOR_SYMLINK_FOLLOW_ADVICE}",
+            String::from_utf8_lossy(&self.0)
+        )
+    }
+}
+impl std::error::Error for RefusedOperandSymlink {}
+
 impl OperatorResolver {
     /// Begin at the process root or cwd. Absolute symlink targets may restart
     /// at `/` because this form is not confined beneath a caller-provided base.
@@ -623,10 +639,7 @@ impl OperatorResolver {
     ) -> Result<()> {
         let euid = unsafe { libc::geteuid() };
         match self.symlink_policy {
-            OperatorSymlinkPolicy::Refuse => bail!(
-                "refusing to follow symlink {:?} in a path you gave; {OPERATOR_SYMLINK_FOLLOW_ADVICE}",
-                String::from_utf8_lossy(component),
-            ),
+            OperatorSymlinkPolicy::Refuse => Err(RefusedOperandSymlink(component.to_vec()).into()),
             OperatorSymlinkPolicy::TrustedOwner
                 if !operator_symlink_owner_is_trusted(metadata.uid, euid) =>
             {
@@ -856,7 +869,7 @@ pub(super) fn operator_component_cstring(component: &[u8]) -> Result<CString> {
     CString::new(component).context("path component contains NUL")
 }
 
-pub(super) fn operator_directory_flags() -> libc::c_int {
+pub(crate) fn operator_directory_flags() -> libc::c_int {
     #[cfg(target_os = "linux")]
     {
         libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC

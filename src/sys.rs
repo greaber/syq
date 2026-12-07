@@ -199,9 +199,18 @@ pub(crate) fn open_at(
 /// over `directory`'s open file description and its read offset, so pass a
 /// descriptor opened for this listing rather than a shared one.
 pub(crate) fn directory_names(directory: File) -> io::Result<Vec<Vec<u8>>> {
+    directory_names_matching(directory, |_| true)
+}
+
+pub(crate) fn directory_names_matching(
+    directory: File,
+    mut include: impl FnMut(&[u8]) -> bool,
+) -> io::Result<Vec<Vec<u8>>> {
     let mut names = Vec::new();
     read_directory_entries_until(directory, |name| {
-        names.push(name.to_vec());
+        if include(name) {
+            names.push(name.to_vec());
+        }
         true
     })?;
     Ok(names)

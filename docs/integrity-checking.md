@@ -81,6 +81,8 @@ matches. Dry runs don't check expectations.
 
 ## Compare without copying
 
+Use [syq diff](commands/diff.md) to compare two local trees or [syq verify](commands/verify.md) to check one against a saved manifest.
+
 Use `--dry-run --hash` to compare without copying, with `-v` to list each
 difference:
 

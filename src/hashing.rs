@@ -219,18 +219,19 @@ impl Digest {
     }
 
     pub fn verify_reader(&self, reader: &mut impl Read) -> Result<()> {
-        self.verify(&self.algorithm.hash_reader(reader)?)
+        let mut buffer = vec![0; HASH_BUFFER_SIZE];
+        self.verify(&self.algorithm.hash_reader(reader, &mut buffer)?)
     }
 }
 
+pub(crate) const HASH_BUFFER_SIZE: usize = 1024 * 1024;
+
 impl HashAlgorithm {
-    pub fn hash_reader(self, reader: &mut impl Read) -> Result<[u8; 32]> {
+    pub fn hash_reader(self, reader: &mut impl Read, buffer: &mut [u8]) -> Result<[u8; 32]> {
         let mut hasher = self.hasher();
-        let mut buffer = vec![0; 1024 * 1024];
+        assert!(!buffer.is_empty());
         loop {
-            let count = reader
-                .read(&mut buffer)
-                .context("read file for expected hash")?;
+            let count = reader.read(buffer).context("read file for expected hash")?;
             if count == 0 {
                 break;
             }
@@ -290,7 +291,7 @@ impl ExpectedHashes {
             );
         }
         let mut hashers: Vec<_> = digests.iter().map(|d| d.algorithm.hasher()).collect();
-        let mut buffer = vec![0; 1024 * 1024];
+        let mut buffer = vec![0; HASH_BUFFER_SIZE];
         loop {
             let count = reader
                 .read(&mut buffer)

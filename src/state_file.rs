@@ -89,17 +89,32 @@ pub(crate) fn write_atomic_at(
     publish: Publish,
     durability: Durability,
 ) -> io::Result<bool> {
+    write_atomic_at_with(directory, name, mode, publish, durability, |file| {
+        file.write_all(contents)
+    })
+}
+
+/// Fill a private temporary file in the pinned directory before publishing
+/// it. A failed write or pre-publication check leaves the destination alone.
+pub(crate) fn write_atomic_at_with<E: From<io::Error>>(
+    directory: &File,
+    name: &OsStr,
+    mode: u32,
+    publish: Publish,
+    durability: Durability,
+    write: impl FnOnce(&mut File) -> Result<(), E>,
+) -> Result<bool, E> {
     let destination = leaf(name)?;
     let (temporary_name, mut file) = create_temporary(directory, mode)?;
     // Whether the temporary name still exists once this is done.
     let mut temporary_remains = true;
-    let result = (|| -> io::Result<bool> {
+    let result = (|| -> Result<bool, E> {
+        write(&mut file)?;
         // The creation mode passed through the umask; the file gets
         // exactly `mode`, whatever the umask.
         if file.metadata()?.mode() & 0o7777 != mode {
             file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
-        file.write_all(contents)?;
         if durability != Durability::RenameOnly {
             file.sync_all()?;
         }
@@ -122,7 +137,7 @@ pub(crate) fn write_atomic_at(
                 match rename_no_replace(directory, &temporary_name, &destination) {
                     Ok(linked) => temporary_remains = linked,
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(error.into()),
                 }
             }
         }
@@ -287,7 +302,10 @@ pub(crate) fn read_open(
     if let Some(problem) = problem {
         bail!("{label} must {problem}");
     }
-    let capacity = usize::try_from(metadata.len()).map_or(maximum, |len| len.min(maximum)) + 1;
+    if metadata.len() > maximum as u64 {
+        bail!("{label} exceeds {maximum} bytes");
+    }
+    let capacity = metadata.len() as usize + 1;
     let mut contents = Vec::with_capacity(capacity);
     Read::by_ref(&mut file)
         .take(maximum as u64 + 1)
