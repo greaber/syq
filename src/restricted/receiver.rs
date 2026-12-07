@@ -624,6 +624,7 @@ pub(crate) fn admit_session(enrollment: &str, generation: &str) -> Result<Sessio
             ssh::enter_state_directory(&state)?;
             let socket = ssh::join(&ticket)?;
             drop(slot);
+            let _ = crate::sandbox::apply_restricted_worker();
             crate::descriptor_broker::hand_over_standard_streams(socket)
                 .context("hand the restricted SSH worker to the receiver")?;
             Ok(Session::Worker)

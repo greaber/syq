@@ -188,6 +188,11 @@ impl SourceAuthority {
         self.state.lock().unwrap().open = false;
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn policy(&self) -> &SourcePolicy {
+        &self.policy
+    }
+
     /// Admit the one TCP listener a receiving machine sets up by dialing the
     /// coordinator, as `SourceConnection::authorize` admits `TcpListen`.
     pub(crate) fn authorize_reverse_tcp(

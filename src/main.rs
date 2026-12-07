@@ -70,6 +70,8 @@ mod rm;
 mod rooted;
 mod route;
 mod s3;
+#[cfg_attr(all(target_os = "macos", not(test)), deny(clippy::disallowed_methods))]
+mod sandbox;
 mod scan;
 mod sched;
 #[cfg_attr(all(target_os = "macos", not(test)), deny(clippy::disallowed_methods))]

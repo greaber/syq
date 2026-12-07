@@ -747,6 +747,35 @@ impl RestrictedAuthority {
         self.root.identity()
     }
 
+    /// Directory descriptor for Linux Landlock confinement and whether the copy
+    /// may create cross-directory hard links. Narrows to the destination
+    /// directory itself when it already exists as a directory, placement is not
+    /// `ExactPath`, and `--widen-dirs` is off; otherwise confines to the held
+    /// parent/confinement root so missing-destination creation, exact-path
+    /// staging, and directory widening keep working.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sandbox_root(&self) -> Result<(File, bool)> {
+        let exact_path = self.rules.copy.policy.placement == DestinationPlacement::ExactPath;
+        let widen_dirs = self.rules.copy.options.widen_dirs != DirectoryWidening::None;
+        let hardlinks = self.rules.copy.options.hardlinks;
+        if !exact_path && !widen_dirs {
+            let root_path = Path::new(OsStr::from_bytes(&self.root_path));
+            let destination = Path::new(OsStr::from_bytes(&self.destination));
+            if let Ok(relative) = destination.strip_prefix(root_path) {
+                let bytes = relative.as_os_str().as_bytes();
+                if !bytes.is_empty() {
+                    if let Ok(rel) = RelativePath::new(bytes) {
+                        if let Ok(directory) = self.root.open_directory(&rel) {
+                            return Ok((directory, hardlinks));
+                        }
+                    }
+                }
+            }
+        }
+        let directory = self.root.open_directory(&RelativePath::new(b"")?)?;
+        Ok((directory, hardlinks))
+    }
+
     /// The files that may take new names by hard link, when the grant keeps
     /// existing objects and copies hard links: those this receiver created
     /// for the grant. Without hard links nothing is recorded.
