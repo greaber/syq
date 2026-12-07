@@ -179,7 +179,9 @@ func (c Client) run(ctx context.Context, command string, opts any, paths []strin
 		reader.Close()
 		diagnostics.Close()
 	}()
+	waited := false
 	wait := func() error {
+		waited = true
 		<-drained
 		err := cmd.Wait()
 		close(finished)
@@ -188,7 +190,7 @@ func (c Client) run(ctx context.Context, command string, opts any, paths []strin
 		return err
 	}
 	defer func() {
-		if cmd.ProcessState == nil { // A handler panicked before Wait.
+		if !waited { // A handler panicked before Wait.
 			cancel()
 			wait()
 		}
