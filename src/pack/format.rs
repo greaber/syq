@@ -613,7 +613,14 @@ impl Body {
     /// complete compressed frame, and nothing after it.
     fn finish(self) -> Result<()> {
         fn at_end(input: &mut impl BufRead) -> Result<()> {
-            if input.fill_buf().map_err(read_error)?.is_empty() {
+            let empty = loop {
+                match input.fill_buf() {
+                    Ok(buffer) => break buffer.is_empty(),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(read_error(error)),
+                }
+            };
+            if empty {
                 Ok(())
             } else {
                 bail!(TRAILING)

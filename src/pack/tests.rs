@@ -317,6 +317,14 @@ fn a_rewritten_pack_keeps_its_permissions() {
         create().unwrap();
         assert_eq!(mode_of(&output) & 0o7777, expected, "{existing:o}");
     }
+    // Permissions changed while the pack is written are the ones kept.
+    fs::set_permissions(&output, fs::Permissions::from_mode(0o644)).unwrap();
+    let (staged, mut file) = create::Output::stage(create::Target::find(&output).unwrap()).unwrap();
+    std::io::Write::write_all(&mut file, b"new").unwrap();
+    fs::set_permissions(&output, fs::Permissions::from_mode(0o600)).unwrap();
+    staged.commit(file).unwrap();
+    assert_eq!(fs::read(&output).unwrap(), b"new");
+    assert_eq!(mode_of(&output) & 0o7777, 0o600);
     // A link at the name is replaced, not followed.
     fs::remove_file(&output).unwrap();
     fs::write(dir.path().join("target"), b"keep").unwrap();
@@ -524,6 +532,183 @@ fn sources_that_would_share_a_name_are_refused() {
         Compression::None,
     ));
     assert!(message.contains("--srcs-in"), "{message}");
+}
+
+/// `-o` names a file: a spelling that names a directory is refused even
+/// when a file has that name.
+#[test]
+fn an_output_spelled_as_a_directory_is_refused() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("f"), b"f").unwrap();
+    let archive = dir.path().join("archive");
+    fs::write(&archive, b"keep").unwrap();
+    let spelled = archive.as_os_str().as_bytes();
+    for suffix in [&b"/"[..], b"/.", b"/./", b"//"] {
+        let output = PathBuf::from(OsStr::from_bytes(&[spelled, suffix].concat()));
+        let message = error_text(create::run(
+            std::slice::from_ref(&source),
+            &[],
+            &output,
+            Compression::None,
+        ));
+        assert!(message.contains("does not name a file"), "{message}");
+    }
+    assert_eq!(fs::read(&archive).unwrap(), b"keep");
+    assert_eq!(
+        walk(dir.path()),
+        ["archive", "source", "source/f"].map(PathBuf::from)
+    );
+}
+
+/// A link at `-o` that leads to a FIFO, socket or device, as `/dev/stdout`
+/// does on Linux, stands for where the pack should go, and is refused
+/// rather than replaced.
+#[test]
+fn an_output_link_to_a_special_file_is_refused() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("f"), b"f").unwrap();
+    mkfifo(&dir.path().join("fifo"));
+    let output = dir.path().join("out.syqpack");
+    for (target, kind) in [
+        (Path::new("/dev/null"), "a character device"),
+        (Path::new("fifo"), "a FIFO"),
+    ] {
+        std::os::unix::fs::symlink(target, &output).unwrap();
+        let message = error_text(create::run(
+            std::slice::from_ref(&source),
+            &[],
+            &output,
+            Compression::None,
+        ));
+        assert!(
+            message.contains(&format!("it is a symbolic link to {kind}"))
+                && message.contains("use -o -"),
+            "{message}"
+        );
+        assert!(fs::symlink_metadata(&output).unwrap().is_symlink());
+        fs::remove_file(&output).unwrap();
+    }
+    assert_eq!(
+        walk(dir.path()),
+        ["fifo", "source", "source/f"].map(PathBuf::from)
+    );
+    // A link that leads nowhere, or to a directory, is replaced.
+    for target in ["missing", "source"] {
+        std::os::unix::fs::symlink(target, &output).unwrap();
+        create::run(
+            std::slice::from_ref(&source),
+            &[],
+            &output,
+            Compression::None,
+        )
+        .unwrap();
+        assert!(fs::symlink_metadata(&output).unwrap().is_file());
+        fs::remove_file(&output).unwrap();
+    }
+}
+
+/// A link at `-o`, which the pack replaces, is never packed: met in a
+/// directory being packed it is left out, and naming it is an error.
+#[test]
+fn an_output_link_is_never_packed() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("f"), b"f").unwrap();
+    let output = source.join("out.syqpack");
+    std::os::unix::fs::symlink("f", &output).unwrap();
+    create::run(
+        &[],
+        std::slice::from_ref(&source),
+        &output,
+        Compression::None,
+    )
+    .unwrap();
+    assert_eq!(list(&fs::read(&output).unwrap()).unwrap(), b"f\n");
+
+    fs::remove_file(&output).unwrap();
+    std::os::unix::fs::symlink("f", &output).unwrap();
+    let message = error_text(create::run(
+        std::slice::from_ref(&output),
+        &[],
+        &output,
+        Compression::None,
+    ));
+    assert!(
+        message.contains("out.syqpack: it is the pack being written"),
+        "{message}"
+    );
+    assert!(fs::symlink_metadata(&output).unwrap().is_symlink());
+}
+
+/// The pack a rerun replaces is left out before names are compared, so it
+/// does not collide with a file of the same name in another `--srcs-in`
+/// directory.
+#[test]
+fn a_refreshed_pack_does_not_collide_with_another_source() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+    fs::create_dir(&one).unwrap();
+    fs::create_dir(&two).unwrap();
+    fs::write(one.join("a"), b"a").unwrap();
+    fs::write(two.join("x.syqpack"), b"not the output").unwrap();
+    let output = one.join("x.syqpack");
+    for _ in 0..2 {
+        create::run(&[], &[one.clone(), two.clone()], &output, Compression::None).unwrap();
+        assert_eq!(
+            list(&fs::read(&output).unwrap()).unwrap(),
+            b"a\nx.syqpack\n"
+        );
+    }
+    let out = dir.path().join("out");
+    extract_bytes(&fs::read(&output).unwrap(), &out).unwrap();
+    assert_eq!(fs::read(out.join("x.syqpack")).unwrap(), b"not the output");
+}
+
+/// The directories the caller names are found through links, and missing
+/// `--into` directories are created through a link to a directory but not
+/// through a link that leads nowhere.
+#[test]
+fn caller_paths_follow_links_to_directories() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir_all(real.join("source/sub")).unwrap();
+    fs::write(real.join("source/sub/f"), b"f").unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink("real", &link).unwrap();
+    let output = link.join("out.syqpack");
+    create::run(
+        &[link.join("source/sub/f")],
+        &[],
+        &output,
+        Compression::None,
+    )
+    .unwrap();
+    let bytes = fs::read(real.join("out.syqpack")).unwrap();
+    assert_eq!(list(&bytes).unwrap(), b"f\n");
+    create::run(
+        &[],
+        &[link.join("source/sub/../sub")],
+        &output,
+        Compression::None,
+    )
+    .unwrap();
+    assert_eq!(list(&fs::read(&output).unwrap()).unwrap(), b"f\n");
+
+    extract_bytes(&bytes, &link.join("new/deeper")).unwrap();
+    assert_eq!(fs::read(real.join("new/deeper/f")).unwrap(), b"f");
+    let dangling = dir.path().join("dangling");
+    std::os::unix::fs::symlink("nowhere/else", &dangling).unwrap();
+    let message = error_text(extract_bytes(&bytes, &dangling.join("new")));
+    assert!(
+        message.contains("exists and is not a directory"),
+        "{message}"
+    );
+    assert!(!dir.path().join("nowhere").exists());
 }
 
 /// A small pack holding a directory, files and a link.

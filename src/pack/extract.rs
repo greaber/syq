@@ -116,16 +116,17 @@ fn open_into(into: &Path) -> Result<File> {
         } else {
             prefix
         };
-        match crate::rooted::canonicalize_following_protected(&prefix) {
-            Ok(real) => {
-                break super::open_real_directory(&real)
-                    .map_err(|error| super::not_a_directory(error, &prefix))?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && existing > 0 => {
+        match super::find_caller_directory(&prefix) {
+            Ok(directory) => break directory,
+            Err(error)
+                if existing > 0
+                    && super::io_error(&error)
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
                 existing -= 1;
             }
             Err(error) => {
-                return Err(super::not_a_directory(error, &prefix))
+                return Err(super::caller_directory_error(error, &prefix))
                     .with_context(|| format!("cannot create {}", into.display()))
             }
         }

@@ -9,7 +9,7 @@ use clap::{Arg, ArgAction, ArgGroup, Command};
 use std::ffi::{CStr, CString, OsString};
 use std::fs::File;
 use std::io::{self, IsTerminal, Read};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -250,27 +250,50 @@ pub(crate) fn existing_at(parent: RawFd, name: &CStr) -> io::Result<Existing> {
 /// user owns in a sticky directory anyone can write to, such as /tmp, which
 /// is refused: that link could lead anywhere its owner chose.
 pub(crate) fn open_caller_directory(path: &Path) -> Result<File> {
-    let real = crate::rooted::canonicalize_following_protected(path);
-    real.and_then(|real| open_real_directory(&real))
-        .map_err(|error| not_a_directory(error, path))
+    find_caller_directory(path).map_err(|error| caller_directory_error(error, path))
 }
 
-/// Open a directory at a path with no symbolic links in it.
-pub(crate) fn open_real_directory(real: &Path) -> io::Result<File> {
-    let real = CString::new(real.as_os_str().as_bytes())?;
-    crate::sys::open_at(
-        libc::AT_FDCWD,
-        &real,
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+/// `open_caller_directory`, with the resolver's own errors. Each component
+/// is opened relative to the directory before it, so the directory opened
+/// is the one whose links were checked, whatever changes in the path
+/// meanwhile.
+pub(crate) fn find_caller_directory(path: &Path) -> Result<File> {
+    use crate::rooted::{OperatorFinalComponent, OperatorResolver, PinnedPath};
+    let selected = OperatorResolver::resolve_process(
+        path.as_os_str().as_bytes(),
+        crate::proto::OperatorSymlinkPolicy::FollowAll,
+        OperatorFinalComponent::Directory,
+        false,
+        &mut Vec::new(),
+    )?;
+    let PinnedPath::Directory(directory) = selected else {
+        return Err(io::Error::from_raw_os_error(libc::ENOTDIR).into());
+    };
+    // The resolver's descriptor may only locate the directory; open the
+    // same directory through it for listing and creating names.
+    let (directory, _) = directory.into_parts();
+    Ok(crate::sys::open_at(
+        directory.as_raw_fd(),
+        c".",
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         0,
-    )
+    )?)
 }
 
-pub(crate) fn not_a_directory(error: io::Error, path: &Path) -> anyhow::Error {
-    if error.raw_os_error() == Some(libc::ENOTDIR) {
-        anyhow::anyhow!("{} is not a directory", path.display())
-    } else {
-        anyhow::Error::new(error).context(format!("cannot open directory {}", path.display()))
+/// The system error behind a resolver error, if there is one.
+pub(crate) fn io_error(error: &anyhow::Error) -> Option<&io::Error> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+}
+
+/// A `find_caller_directory` error, for messages.
+pub(crate) fn caller_directory_error(error: anyhow::Error, path: &Path) -> anyhow::Error {
+    let opening = || format!("cannot open directory {}", path.display());
+    match io_error(&error).and_then(io::Error::raw_os_error) {
+        Some(libc::ENOTDIR) => anyhow::anyhow!("{} is not a directory", path.display()),
+        Some(code) => anyhow::Error::new(io::Error::from_raw_os_error(code)).context(opening()),
+        None => error.context(opening()),
     }
 }
 

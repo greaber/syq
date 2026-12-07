@@ -135,8 +135,50 @@ fn pack_names_more_files_than_the_descriptor_limit() {
     assert_eq!(listed.stdout.split(|byte| *byte == b'\n').count(), 401);
 }
 
+/// `-o /dev/stdout`, or any link to where standard output goes, is refused
+/// rather than replaced; `-o -` writes to standard output.
+#[test]
+fn pack_refuses_to_replace_a_link_to_standard_output() {
+    let t = Tmp::new();
+    tree(&t);
+    if fs::symlink_metadata("/dev/stdout").is_ok() {
+        let created = pack_command(&t, &["create", "src", "-o", "/dev/stdout"])
+            .run()
+            .unwrap();
+        assert_eq!(created.status.code(), Some(1), "{}", stderr_of(&created));
+        assert!(
+            stderr_of(&created).contains("refusing to replace /dev/stdout")
+                && stderr_of(&created).contains("use -o -"),
+            "{}",
+            stderr_of(&created)
+        );
+        assert!(created.stdout.is_empty());
+    }
+    // Standard output redirected to a file, and a link to that file.
+    std::os::unix::fs::symlink("captured", t.path("link")).unwrap();
+    let captured = fs::File::create(t.path("captured")).unwrap();
+    let created = pack_command(&t, &["create", "src", "-o", "link"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(captured))
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    assert_eq!(created.status.code(), Some(1), "{}", stderr_of(&created));
+    assert!(
+        stderr_of(&created).contains("standard input, output or error"),
+        "{}",
+        stderr_of(&created)
+    );
+    assert!(fs::symlink_metadata(t.path("link")).unwrap().is_symlink());
+    assert!(fs::read(t.path("captured")).unwrap().is_empty());
+}
+
 /// A write error that only shows when the file is closed, as on NFS,
-/// fails the command before the file replaces anything.
+/// fails the command before the file replaces anything. The failure is
+/// injected by a hook only debug builds have.
+#[cfg(debug_assertions)]
 #[test]
 fn pack_delayed_write_errors_replace_nothing() {
     let t = Tmp::new();

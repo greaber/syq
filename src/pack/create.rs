@@ -73,6 +73,13 @@ pub(super) fn run(
             });
         }
     }
+    let target = if output.as_os_str() == "-" {
+        None
+    } else {
+        let target = Target::find(output)?;
+        leave_out_replaced(&mut tops, &target)?;
+        Some(target)
+    };
     tops.sort_by(|left, right| left.name.cmp(&right.name));
     if let Some(pair) = tops.windows(2).find(|pair| pair[0].name == pair[1].name) {
         bail!(
@@ -89,7 +96,7 @@ pub(super) fn run(
         );
     }
 
-    let (destination, sink) = Destination::open(output)?;
+    let (destination, sink) = Destination::open(target)?;
     let writer = PackWriter::new(sink, compression)?;
     let mut walk = Walk {
         writer,
@@ -126,6 +133,54 @@ pub(super) fn run(
     drop(named_parent);
     let (sink, _) = walk.writer.finish()?;
     destination.commit(sink)
+}
+
+/// Leave out a `--srcs-in` name that is the file the pack replaces, before
+/// names are compared, so that refreshing a pack does not find its old
+/// copy sharing a name with another source. Naming that file is an error.
+fn leave_out_replaced(tops: &mut Vec<Top>, target: &Target) -> Result<()> {
+    let Some(replaced) = target.replaces.as_ref().map(identity) else {
+        return Ok(());
+    };
+    let name = target.name.as_bytes();
+    let mut index = 0;
+    while index < tops.len() {
+        let top = &tops[index];
+        if top.name != name || top.identity() != Some(replaced) {
+            index += 1;
+            continue;
+        }
+        if matches!(top.parent, Parent::Named(_)) {
+            bail!(
+                "cannot pack {}: it is the pack being written",
+                top.base.join(OsStr::from_bytes(&top.name)).display()
+            );
+        }
+        // The names are sorted next.
+        tops.swap_remove(index);
+    }
+    Ok(())
+}
+
+impl Top {
+    /// The file the name leads to, without following a link, when it
+    /// can be inspected; the walk reports any problem.
+    fn identity(&self) -> Option<Identity> {
+        let name = CString::new(self.name.as_slice()).ok()?;
+        let stat = match &self.parent {
+            Parent::Listed(parent) => stat_at(parent.as_raw_fd(), &name),
+            Parent::Named(path) => {
+                let path = if path.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    path
+                };
+                let parent = super::open_caller_directory(path).ok()?;
+                stat_at(parent.as_raw_fd(), &name)
+            }
+        };
+        stat.ok().map(|stat| identity(&stat))
+    }
 }
 
 struct Walk {
@@ -189,10 +244,7 @@ impl Walk {
         match directory_type(mode) {
             libc::DT_REG => {
                 if self.skip.contains(&identity(&stat)) {
-                    if self.named && !self.path.contains(&b'/') {
-                        bail!("cannot pack {}: it is the pack being written", self.shown());
-                    }
-                    return Ok(());
+                    return self.leave_out();
                 }
                 let entry = self.entry(Kind::File, &stat, Vec::new());
                 let mut file = file;
@@ -233,10 +285,22 @@ impl Walk {
                 self.shown()
             );
         }
+        if self.skip.contains(&identity(&stat)) {
+            return self.leave_out();
+        }
         let target = read_link_at(parent, name)
             .with_context(|| format!("cannot read symbolic link {}", self.shown()))?;
         let entry = self.entry(Kind::Symlink, &stat, target);
         self.writer.add(&entry, None, &mut self.buffer)
+    }
+
+    /// Leave out the pack being written, or the file or link it replaces,
+    /// met in a directory being packed. Naming it is an error.
+    fn leave_out(&self) -> Result<()> {
+        if self.named && !self.path.contains(&b'/') {
+            bail!("cannot pack {}: it is the pack being written", self.shown());
+        }
+        Ok(())
     }
 
     fn refuse(&self, kind: u8) -> Result<()> {
@@ -367,8 +431,9 @@ enum Destination {
 }
 
 impl Destination {
-    fn open(output: &Path) -> Result<(Self, Sink)> {
-        if output.as_os_str() == "-" {
+    /// Standard output, or the named file `target` when there is one.
+    fn open(target: Option<Target>) -> Result<(Self, Sink)> {
+        let Some(target) = target else {
             let stdout = std::io::stdout();
             if stdout.is_terminal() {
                 bail!("refusing to write a pack to a terminal; use -o FILE or redirect standard output");
@@ -379,8 +444,8 @@ impl Destination {
                 .map(|stat| identity(&stat));
             let sink = Sink::Stdout(crate::output::command_stdout());
             return Ok((Self::Stdout(identity), sink));
-        }
-        let (output, file) = Output::open(output)?;
+        };
+        let (output, file) = Output::stage(target)?;
         Ok((Self::File(output), Sink::File(file)))
     }
 
@@ -402,28 +467,26 @@ impl Destination {
     }
 }
 
-/// A pack being written to a temporary file in the named file's
-/// directory, which is held open from the file's creation until it is
-/// renamed into place or removed.
-struct Output {
+/// The file `-o` names: its directory, held open from here until the pack
+/// is renamed into place, and what is at its name now.
+pub(super) struct Target {
     /// The name as given, for messages.
     path: PathBuf,
     parent: File,
     name: CString,
-    temporary: CString,
-    /// The temporary file.
-    staged: Identity,
-    /// The regular file the pack replaces, if there is one.
-    replaces: Option<Identity>,
-    /// The pack's permissions: those of the file it replaces, or the
-    /// usual ones for a new file.
-    mode: u32,
-    committed: bool,
+    /// The file or symbolic link the pack replaces, if there is one.
+    replaces: Option<libc::stat>,
 }
 
-impl Output {
-    fn open(path: &Path) -> Result<(Self, File)> {
-        let Some(name) = path.file_name() else {
+impl Target {
+    pub(super) fn find(path: &Path) -> Result<Self> {
+        // `Path::file_name` ignores a trailing `/` or `/.`, which name a
+        // directory, not a file to replace.
+        let spelled = path.as_os_str().as_bytes();
+        let name = path
+            .file_name()
+            .filter(|_| !spelled.ends_with(b"/") && !spelled.ends_with(b"/."));
+        let Some(name) = name else {
             bail!("{} does not name a file", path.display());
         };
         let parent = match path.parent() {
@@ -433,6 +496,39 @@ impl Output {
         let parent = super::open_caller_directory(parent)?;
         let name = CString::new(name.as_bytes()).expect("paths from arguments have no NUL");
         let replaces = replaceable(&parent, &name, path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            parent,
+            name,
+            replaces,
+        })
+    }
+}
+
+/// A pack being written to a temporary file in the named file's
+/// directory, which is held open from the file's creation until it is
+/// renamed into place or removed.
+pub(super) struct Output {
+    /// The name as given, for messages.
+    path: PathBuf,
+    parent: File,
+    name: CString,
+    temporary: CString,
+    /// The temporary file.
+    staged: Identity,
+    /// The file or symbolic link the pack replaces, if there is one.
+    replaces: Option<Identity>,
+    committed: bool,
+}
+
+impl Output {
+    pub(super) fn stage(target: Target) -> Result<(Self, File)> {
+        let Target {
+            path,
+            parent,
+            name,
+            replaces,
+        } = target;
         let flags =
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // Private until it is complete; `commit` sets its permissions.
@@ -442,22 +538,13 @@ impl Output {
             })
             .with_context(|| format!("cannot write {}", path.display()))?;
         let staged = identity(&fstat(file.as_raw_fd())?);
-        let mode = match &replaces {
-            Some(stat) if directory_type(crate::sys::stat_mode(stat)) == libc::DT_REG => {
-                crate::sys::stat_mode(stat) & 0o777
-            }
-            _ => 0o666 & !crate::fsops::process_umask(),
-        };
         let output = Self {
-            path: path.to_path_buf(),
+            path,
             parent,
             name,
             temporary,
             staged,
-            replaces: replaces
-                .filter(|stat| directory_type(crate::sys::stat_mode(stat)) == libc::DT_REG)
-                .map(|stat| identity(&stat)),
-            mode,
+            replaces: replaces.as_ref().map(identity),
             committed: false,
         };
         Ok((output, file))
@@ -469,16 +556,24 @@ impl Output {
             .is_ok_and(|stat| identity(&stat) == self.staged)
     }
 
-    fn commit(mut self, file: File) -> Result<()> {
+    pub(super) fn commit(mut self, file: File) -> Result<()> {
         let shown = self.path.display();
         crate::fsops::check_destination_writes(&file, &self.path)?;
+        // The permissions of the file the pack replaces as it is now, so
+        // that a change made while the pack was written is kept, or the
+        // usual ones for a new file.
+        let mode = match replaceable(&self.parent, &self.name, &self.path)? {
+            Some(stat) if directory_type(crate::sys::stat_mode(&stat)) == libc::DT_REG => {
+                crate::sys::stat_mode(&stat) & 0o777
+            }
+            _ => 0o666 & !crate::fsops::process_umask(),
+        };
         // SAFETY: fchmod on a descriptor this function holds.
-        if unsafe { libc::fchmod(file.as_raw_fd(), self.mode as libc::mode_t) } != 0 {
+        if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("cannot set the permissions of {shown}"));
         }
         drop(file);
-        replaceable(&self.parent, &self.name, &self.path)?;
         if !self.still_staged() {
             bail!("cannot write {shown}: its temporary file was replaced while it was written");
         }
@@ -511,11 +606,58 @@ fn replaceable(parent: &File, name: &CStr, path: &Path) -> Result<Option<libc::s
         .with_context(|| format!("cannot inspect {}", path.display()))?;
     match existing {
         Existing::Missing => Ok(None),
-        Existing::Replaceable(stat) => Ok(Some(stat)),
+        Existing::Replaceable(stat) => {
+            if directory_type(crate::sys::stat_mode(&stat)) == libc::DT_LNK {
+                check_link(parent, name, path)?;
+            }
+            Ok(Some(stat))
+        }
         Existing::Directory(_) => bail!("{} is a directory", path.display()),
         Existing::Special(_, kind) => bail!(
             "refusing to replace {}: it is {kind}; a pack replaces only a file or a symbolic link",
             path.display()
         ),
     }
+}
+
+/// Refuse to replace a symbolic link that leads to a FIFO, socket or
+/// device, or to this command's standard input, output or error. Such a
+/// name, like `/dev/stdout` on Linux, stands for where the caller wants
+/// the pack to go; replacing the link would leave a file in its place
+/// (in /dev itself, for root) and write nothing there.
+fn check_link(parent: &File, name: &CStr, path: &Path) -> Result<()> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstatat writes a complete stat on success.
+    let followed =
+        unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), stat.as_mut_ptr(), 0) };
+    if followed != 0 {
+        let error = std::io::Error::last_os_error();
+        // A link that leads nowhere is replaced like any other.
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+        ) {
+            return Ok(());
+        }
+        return Err(error)
+            .with_context(|| format!("cannot inspect what {} links to", path.display()));
+    }
+    // SAFETY: fstatat succeeded.
+    let stat = unsafe { stat.assume_init() };
+    let what = match directory_type(crate::sys::stat_mode(&stat)) {
+        libc::DT_REG => {
+            let target = identity(&stat);
+            let standard = (0..=2).any(|fd| fstat(fd).is_ok_and(|stat| identity(&stat) == target));
+            if !standard {
+                return Ok(());
+            }
+            "a file this command has open as standard input, output or error"
+        }
+        libc::DT_DIR => return Ok(()),
+        kind => super::special_kind(kind),
+    };
+    bail!(
+        "refusing to replace {}: it is a symbolic link to {what}; use -o - to write the pack to standard output",
+        path.display()
+    )
 }

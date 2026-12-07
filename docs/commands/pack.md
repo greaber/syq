@@ -62,10 +62,12 @@ replaced file's permissions, without set-user-ID, set-group-ID or sticky bits;
 a new pack gets the usual permissions for a new file. Until then it is written
 privately as `.NAME.syq-tmp.RANDOM` beside the file, which an interrupted
 command can leave behind; remove it with
-[`syq clean-partials`](clean-partials.md). The pack never replaces a
-directory, FIFO, socket or device, and never includes itself or the file it
-replaces, so you can write it inside the tree you pack; naming that file as a
-source is an error.
+[`syq clean-partials`](clean-partials.md). The pack replaces a symbolic link
+at that name rather than writing through it. It never replaces a directory,
+FIFO, socket or device, or a link to one of those or to the command's own
+standard output, such as `/dev/stdout`; use `-o -` to write to standard
+output. It never includes itself or the file or link it replaces, so you can
+write it inside the tree you pack; naming that file as a source is an error.
 
 zstd compression suits most data; `lz4` uses less CPU and compresses less,
 and `none` stores the data as it is.
