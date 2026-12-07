@@ -42,8 +42,8 @@ pub(crate) use fs_caps::reports_owners_faithfully;
 pub(crate) use fs_caps::type_facts;
 #[cfg(target_os = "linux")]
 pub(crate) use fs_caps::{
-    leases_show_writers, leases_trusted, supports_extent_reads, TypeFacts, FUSE_SUPER_MAGIC,
-    PROC_SUPER_MAGIC, UNKNOWN_TYPE,
+    is_ntfs, leases_show_writers, leases_trusted, TypeFacts, FUSE_SUPER_MAGIC, PROC_SUPER_MAGIC,
+    UNKNOWN_TYPE,
 };
 pub(crate) use partial::SeedAccess;
 

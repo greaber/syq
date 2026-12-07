@@ -4998,6 +4998,7 @@ impl FileSystemTraits {
 pub(crate) fn can_allocate_zero_range(file: &File) -> bool {
     opened_file_system(file).is_ok_and(|(_, traits)| {
         traits.file_system_type != 0
+            && !is_ntfs(traits.file_system_type)
             && !traits.skip_nfs_preallocation()
             && !traits.uses_btrfs_compression(file)
     })

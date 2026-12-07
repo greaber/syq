@@ -127,8 +127,8 @@ const NTFS_SB_MAGIC: u32 = 0x5346_544e;
 
 /// The compressed runs on NTFS can look like holes to SEEK_DATA.
 #[cfg(target_os = "linux")]
-pub(crate) fn supports_extent_reads(magic: u32) -> bool {
-    !matches!(magic, NTFS3_SUPER_MAGIC | NTFS_SB_MAGIC)
+pub(crate) fn is_ntfs(magic: u32) -> bool {
+    matches!(magic, NTFS3_SUPER_MAGIC | NTFS_SB_MAGIC)
 }
 #[cfg(target_os = "linux")]
 const F2FS_SUPER_MAGIC: u32 = 0xf2f5_2010;
@@ -1722,7 +1722,7 @@ mod volume_tests {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn extent_reads_exclude_both_linux_ntfs_drivers() {
-    assert!(!supports_extent_reads(0x7366_746e));
-    assert!(!supports_extent_reads(0x5346_544e));
-    assert!(supports_extent_reads(XFS_SUPER_MAGIC));
+    assert!(is_ntfs(0x7366_746e));
+    assert!(is_ntfs(0x5346_544e));
+    assert!(!is_ntfs(XFS_SUPER_MAGIC));
 }
