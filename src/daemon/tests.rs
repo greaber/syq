@@ -421,3 +421,37 @@ fn the_socket_stays_with_the_directory_that_was_checked() {
     let error = Listener::bind(&long).err().unwrap().to_string();
     assert!(error.contains("longer than this system allows"), "{error}");
 }
+
+#[test]
+fn a_directory_form_socket_path_is_rejected_before_binding() {
+    let directory = private_directory();
+    let path = directory.path().join("s/");
+    assert!(Listener::bind(&path).is_err());
+    assert!(!directory.path().join("s").exists());
+}
+
+#[test]
+fn a_failed_socket_check_leaves_the_entry_alone() {
+    let directory = private_directory();
+    let path = directory.path().join("s");
+    let listener = UnixListener::bind(&path).unwrap();
+    let verify = |socket| {
+        Listener::from_bound(
+            socket,
+            &path,
+            File::open(directory.path()).unwrap(),
+            CString::new("s").unwrap(),
+        )
+    };
+
+    // A default ACL can take away the owner's write permission at bind.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(verify(listener.try_clone().unwrap()).is_err());
+    assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, 0o400);
+
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, b"replacement").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(verify(listener).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"replacement");
+}

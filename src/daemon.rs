@@ -240,10 +240,13 @@ impl Daemon<'_> {
                 }
                 // Take requests that other clients sent meanwhile, so that
                 // they get their turns before this client's next one.
+                if self.listener.is_some() {
+                    self.remove_finished();
+                }
                 self.wait(Some(Duration::ZERO))?;
                 continue;
             }
-            self.connections.retain(|connection| !connection.finished());
+            self.remove_finished();
             let timeout = match (self.stop, self.idle_timeout) {
                 (Some(_), _) => None,
                 (None, _) if self.listener.is_none() && self.connections.is_empty() => {
@@ -260,6 +263,19 @@ impl Daemon<'_> {
             };
             self.wait(timeout)?;
         }
+    }
+
+    fn remove_finished(&mut self) {
+        let cursor = self.next;
+        let mut index = 0;
+        self.connections.retain(|connection| {
+            let finished = connection.finished();
+            if finished && index < cursor {
+                self.next -= 1;
+            }
+            index += 1;
+            !finished
+        });
     }
 
     /// Nobody reads a daemon whose stdout failed, so it stops. A failure
@@ -941,6 +957,11 @@ impl Listener {
     /// The socket's directory must be accessible only to this user, so no
     /// one else can reach the socket.
     fn bind(path: &Path) -> Result<Self> {
+        ensure!(
+            !path.as_os_str().as_bytes().ends_with(b"/"),
+            "{} does not name a file for the socket",
+            path.display()
+        );
         let (directory_path, name) = match (path.parent(), path.file_name()) {
             (Some(parent), Some(name)) if parent.as_os_str().is_empty() => (Path::new("."), name),
             (Some(parent), Some(name)) => (parent, name),
@@ -982,15 +1003,28 @@ impl Listener {
                 return Err(error).with_context(|| format!("listen on {}", path.display()))
             }
         };
-        let created = match stat_at(&directory, &name) {
-            Ok(created) => created,
-            Err(error) => {
-                // Nothing else can have replaced it in a private directory.
-                let _ = unlink_at(&directory, &name);
-                return Err(error)
-                    .with_context(|| format!("inspect the new socket {}", path.display()));
-            }
-        };
+        Self::from_bound(listener, path, directory, name)
+    }
+
+    fn from_bound(
+        listener: UnixListener,
+        path: &Path,
+        directory: File,
+        name: CString,
+    ) -> Result<Self> {
+        let created = stat_at(&directory, &name)
+            .with_context(|| format!("inspect the new socket {}", path.display()))?;
+        let mode = crate::sys::stat_mode(&created);
+        // SAFETY: geteuid has no preconditions.
+        let user = unsafe { libc::geteuid() };
+        ensure!(
+            mode & crate::sys::MODE_TYPE_MASK == crate::sys::MODE_SOCKET
+                && created.st_uid == user
+                && mode & 0o7777 == 0o600,
+            "the new socket {} must be a socket owned by you with mode 0600 (mode {:o})",
+            path.display(),
+            mode & 0o7777
+        );
         let listener = Self {
             listener,
             path: path.to_path_buf(),
@@ -998,17 +1032,6 @@ impl Listener {
             name,
             identity: (crate::sys::stat_dev(&created), created.st_ino),
         };
-        let mode = crate::sys::stat_mode(&created);
-        // SAFETY: geteuid has no preconditions.
-        let user = unsafe { libc::geteuid() };
-        ensure!(
-            mode & crate::sys::MODE_TYPE_MASK == crate::sys::MODE_SOCKET
-                && created.st_uid == user
-                && mode & 0o077 == 0,
-            "the new socket {} is not private to you (mode {:o})",
-            path.display(),
-            mode & 0o777
-        );
         listener.listener.set_nonblocking(true)?;
         Ok(listener)
     }
@@ -1079,12 +1102,7 @@ fn bind_in(directory: &File, name: &CStr) -> io::Result<UnixListener> {
     let bound = UnixListener::bind(OsStr::from_bytes(name.to_bytes()));
     unsafe { libc::umask(previous) };
     // SAFETY: as above.
-    if let Err(error) = crate::sys::retry_zero(|| unsafe { libc::fchdir(working.as_raw_fd()) }) {
-        if bound.is_ok() {
-            let _ = unlink_at(directory, name);
-        }
-        return Err(error);
-    }
+    crate::sys::retry_zero(|| unsafe { libc::fchdir(working.as_raw_fd()) })?;
     bound
 }
 

@@ -638,3 +638,44 @@ fn sigterm_ends_a_daemon_whose_client_stopped_reading() {
     assert_eq!(output.status.signal(), Some(libc::SIGTERM), "{output:?}");
     assert!(!socket.exists(), "the daemon removes its socket");
 }
+
+#[test]
+fn disconnected_clients_free_slots_while_requests_are_pipelined() {
+    let t = Tmp::new();
+    let fifo = t.path("fifo");
+    make_fifo(&fifo);
+    let private = private_directory();
+    let socket = private.path().join("s");
+    let mut daemon = daemon_command(
+        &t.0,
+        &["--socket", socket.to_str().unwrap(), "--idle-timeout", "10"],
+    )
+    .start()
+    .unwrap();
+    wait_for_socket(&mut daemon, &socket);
+
+    // Fill all 64 slots. The last client holds the daemon in its first
+    // request until the other clients leave and a new one is queued.
+    let idle: Vec<_> = (0..63)
+        .map(|_| UnixStream::connect(&socket).unwrap())
+        .collect();
+    let mut busy = UnixStream::connect(&socket).unwrap();
+    let pipeline = request(json!(0), "cp", &["-q", "fifo", "--as", "out"])
+        + &request(json!(1), "ping", &[]).repeat(8)
+        + &request(json!(2), "shutdown", &[]);
+    busy.write_all(pipeline.as_bytes()).unwrap();
+    let writer = fs::OpenOptions::new().write(true).open(fifo).unwrap();
+    drop(idle);
+    let mut newcomer = UnixStream::connect(&socket).unwrap();
+    newcomer
+        .write_all(request(json!(3), "ping", &[]).as_bytes())
+        .unwrap();
+    drop(writer);
+
+    assert_output_ok(&wait_for_child_output(daemon, DEADLINE));
+    let mut reply = String::new();
+    BufReader::new(newcomer).read_line(&mut reply).unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["id"], 3);
+    assert_ok(&reply);
+}
