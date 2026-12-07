@@ -231,6 +231,7 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
         &["syq", "help", ""],
         &[
             "cp",
+            "watch",
             "ssh",
             "exec",
             "rm",
@@ -245,6 +246,11 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
             "receiver",
             "--self-update",
         ],
+    );
+    assert_completion_candidates(
+        &t,
+        &["syq", "watch", "--p"],
+        &["--poll-interval", "--prune"],
     );
     assert_completion_candidates(
         &t,
