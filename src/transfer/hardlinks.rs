@@ -94,31 +94,31 @@ enum Linked {
 }
 
 impl Linked {
-    fn src(&self) -> &PathBytes {
+    fn src(&self) -> PathBytes {
         match self {
-            Self::Job(job) => &job.src,
-            Self::Kept(kept) => &kept.leaf.src,
+            Self::Job(job) => job.src(),
+            Self::Kept(kept) => kept.leaf.src.clone(),
         }
     }
 
-    fn source(&self) -> &RegisteredPath {
+    fn source(&self) -> RegisteredPath {
         match self {
-            Self::Job(job) => &job.source,
-            Self::Kept(kept) => &kept.leaf.source,
+            Self::Job(job) => job.source(),
+            Self::Kept(kept) => kept.leaf.source.clone(),
         }
     }
 
-    fn dst(&self) -> &PathBytes {
+    fn dst(&self) -> PathBytes {
         match self {
-            Self::Job(job) => &job.dst,
-            Self::Kept(kept) => &kept.leaf.dst,
+            Self::Job(job) => job.dst(),
+            Self::Kept(kept) => kept.leaf.dst.clone(),
         }
     }
 
     /// Its path below the destination root.
-    fn rel(&self) -> &PathBytes {
+    fn rel(&self) -> &[u8] {
         match self {
-            Self::Job(job) => &job.rel_bytes,
+            Self::Job(job) => job.rel_bytes(),
             Self::Kept(kept) => &kept.leaf.dst_rel,
         }
     }
@@ -190,14 +190,14 @@ impl Planner<'_> {
         if let Some(&index) = self.hardlinks.by_inode.get(&identity) {
             let group = &mut self.hardlinks.groups[index];
             let jobs = self.sched.jobs.lock().unwrap();
-            let (entry, rel) = if let Some(preview) = &group.preview {
+            let (entry, rel): (_, &[u8]) = if let Some(preview) = &group.preview {
                 let (leaf, _) = &**preview;
                 (&leaf.e, &leaf.dst_rel)
             } else if let Some(kept) = &group.kept {
                 (&kept.leaf.e, &kept.leaf.dst_rel)
             } else {
                 let representative = &jobs[group.representative];
-                (&representative.entry, &representative.rel_bytes)
+                (&representative.entry, representative.rel_bytes())
             };
             let flags = self.opts.flags_for(rel);
             let metadata = self.opts.metadata_for(rel, entry);
@@ -1046,11 +1046,11 @@ impl Planner<'_> {
         } else {
             let paths = links
                 .iter()
-                .flat_map(|(g, f)| [g.representative.src().clone(), f.src.clone()])
+                .flat_map(|(g, f)| [g.representative.src(), f.src.clone()])
                 .collect();
             let references = links
                 .iter()
-                .flat_map(|(g, f)| [g.representative.source().clone(), f.source.clone()])
+                .flat_map(|(g, f)| [g.representative.source(), f.source.clone()])
                 .collect();
             stat_many_registered(source, paths, Some(references), false)?
         };
@@ -1061,7 +1061,7 @@ impl Planner<'_> {
                 continue;
             }
             if self.opts.dry_run {
-                self.preview_hardlink(follower, group.representative.dst(), group.published);
+                self.preview_hardlink(follower, &group.representative.dst(), group.published);
                 continue;
             }
             if !same_source(current[2 * index].as_ref(), group.representative.entry())
@@ -1087,7 +1087,7 @@ impl Planner<'_> {
             }
             operations.push(Op::Hardlink {
                 path: follower.dst.clone(),
-                source: group.representative.dst().clone(),
+                source: group.representative.dst(),
                 dev,
                 ino,
                 condition: follower.condition,
@@ -1251,7 +1251,7 @@ fn same_source(current: Option<&Entry>, expected: &Entry) -> bool {
 
 impl Worker {
     pub(super) fn publication_flags(&self, job: &WorkerJob) -> u8 {
-        publication_metadata_flags(self.opts.flags_for(&job.rel_bytes))
+        publication_metadata_flags(self.opts.flags_for(job.rel_bytes()))
             | if self.opts.hardlinks && job.entry.nlink > 1 {
                 flags::REPORT_IDENTITY
             } else {
@@ -1263,16 +1263,16 @@ impl Worker {
     /// match: publication's, with the times policy of a content match.
     pub(super) fn unchanged_flags(&self, job: &WorkerJob) -> u8 {
         (self.publication_flags(job) & !flags::TIMES)
-            | (self.opts.matching_flags_for(&job.rel_bytes) & flags::TIMES)
+            | (self.opts.matching_flags_for(job.rel_bytes()) & flags::TIMES)
     }
 
     pub(super) fn finish_matched_basis(&mut self, idx: usize, job: &WorkerJob) -> Result<()> {
-        let mut meta = self.opts.metadata_for(&job.rel_bytes, &job.entry);
+        let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         meta.mode = self.create_mode(job);
         let response = change_ok(
             self.dst.call(Request::FinishBasis {
                 expected_hash: self.opts.expected_hashes_for(job),
-                path: job.dst.clone(),
+                path: job.dst(),
                 copy_id: self.copy_id(),
                 meta,
                 flags: self.unchanged_flags(job),

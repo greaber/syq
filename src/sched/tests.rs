@@ -9,12 +9,18 @@ pub(crate) fn test_job(name: &[u8], size: u64) -> FileJob {
             resume_partial: false,
             replace: false,
             recompared: 0,
-            src: name.to_vec(),
-            source: RegisteredPath::new(serde_json::from_str("0").unwrap(), name.to_vec()).unwrap(),
-            dst: [name, b"-dst"].concat(),
-            rel: String::from_utf8(name.to_vec()).unwrap(),
-            rel_bytes: name.to_vec(),
-            src_rel: None,
+            paths: JobPaths::new(
+                &mut JobRoots::default(),
+                JobPathSpellings {
+                    src: name.to_vec(),
+                    source: RegisteredPath::new(serde_json::from_str("0").unwrap(), name.to_vec())
+                        .unwrap(),
+                    dst: [name, b"-dst"].concat(),
+                    rel: String::from_utf8(name.to_vec()).unwrap(),
+                    rel_bytes: name.to_vec(),
+                    src_rel: None,
+                },
+            ),
             scanned: Default::default(),
             entry: Entry {
                 path: Vec::new(),
@@ -105,7 +111,7 @@ fn requeued_files_keep_their_identity_with_concurrent_batch_consumers() {
     let sched = Arc::new(Sched::new(64, 128));
     for idx in 0..257 {
         let mut job = test_job(b"source", 4096);
-        job.rel = idx.to_string();
+        job.edit_paths(|paths| paths.rel = idx.to_string());
         assert_eq!(sched.push_file(job), idx);
         sched
             .jobs
@@ -125,7 +131,7 @@ fn requeued_files_keep_their_identity_with_concurrent_batch_consumers() {
                     batch.extend(sched.take_small(4096, 3, 3 * 4096));
                     for idx in batch {
                         let jobs = sched.jobs.lock().unwrap();
-                        assert_eq!(jobs[idx].rel, idx.to_string());
+                        assert_eq!(jobs[idx].rel(), idx.to_string());
                         assert_eq!(jobs.done(idx).load(Relaxed), idx as u64);
                         drop(jobs);
                         seen.lock().unwrap().push(idx);
@@ -249,19 +255,27 @@ fn jobs_preserve_indexes_snapshots_retries_and_release_capacity() {
                 resume_partial: false,
                 replace: false,
                 recompared: 0,
-                src: b"src/file".to_vec(),
-                source: RegisteredPath::new(serde_json::from_str("0").unwrap(), b"file".to_vec())
-                    .unwrap(),
-                dst: b"dst/file".to_vec(),
-                rel: i.to_string(),
+                paths: JobPaths::new(
+                    &mut JobRoots::default(),
+                    JobPathSpellings {
+                        src: b"src/file".to_vec(),
+                        source: RegisteredPath::new(
+                            serde_json::from_str("0").unwrap(),
+                            b"file".to_vec(),
+                        )
+                        .unwrap(),
+                        dst: b"dst/file".to_vec(),
+                        rel: i.to_string(),
+                        rel_bytes: i.to_string().into_bytes(),
+                        src_rel: None,
+                    },
+                ),
                 entry: entry.clone(),
                 target_condition: crate::proto::TargetCondition::Any,
                 policy_condition: false,
                 attempt: 0,
                 inplace: false,
                 in_place_refusal: None,
-                rel_bytes: i.to_string().into_bytes(),
-                src_rel: None,
                 scanned: Default::default(),
             },
         });
@@ -270,7 +284,7 @@ fn jobs_preserve_indexes_snapshots_retries_and_release_capacity() {
     let mut jobs = sched.jobs.lock().unwrap();
     assert_eq!(jobs.len(), 2 * JOBS_PER_CHUNK + 1);
     for i in 0..jobs.len() {
-        assert_eq!(jobs[i].rel, i.to_string());
+        assert_eq!(jobs[i].rel(), i.to_string());
         assert_eq!(jobs.destination(i).is_some(), i % 2 == 0);
     }
     let before = jobs.snapshot(1);
@@ -1500,7 +1514,7 @@ fn enqueue_waiting_for_queue_releases_jobs_and_preserves_the_path() {
             if jobs.len() != 1 {
                 return false;
             }
-            assert_eq!(jobs[0].dst, b"parent/file-dst");
+            assert_eq!(jobs[0].dst(), b"parent/file-dst");
             true
         });
         if available {

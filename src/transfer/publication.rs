@@ -52,8 +52,8 @@ enum Stage {
 /// The request that checks the source again before publication.
 fn source_recheck_request(job: &WorkerJob) -> Request {
     Request::StatMany {
-        paths: vec![job.src.clone()],
-        sources: Some(vec![job.source.clone()]),
+        paths: vec![job.src()],
+        sources: Some(vec![job.source()]),
         follow: false,
     }
 }
@@ -127,7 +127,7 @@ impl Worker {
         };
         // A source file this copy writes beside it, named as one of its
         // partials, is not an earlier copy's: the receiver then removes none.
-        if earlier_partials && self.writes_partial_named_payload_for(&job.dst) {
+        if earlier_partials && self.writes_partial_named_payload_for(&job.dst()) {
             earlier_partials = false;
         }
         if job.done().load(Relaxed) != job.entry.size {

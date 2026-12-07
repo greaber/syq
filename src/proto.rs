@@ -167,6 +167,13 @@ impl RegisteredPath {
         Ok(Self { root, relative })
     }
 
+    /// `new` for the relative path of another `RegisteredPath` of `root`,
+    /// which was checked when that one was made.
+    pub(crate) fn new_checked(root: RegisteredRootId, relative: PathBytes) -> Self {
+        debug_assert!(validate_relative_path(&relative).is_ok());
+        Self { root, relative }
+    }
+
     pub(crate) fn relative(&self) -> &[u8] {
         &self.relative
     }
@@ -887,30 +894,35 @@ pub(crate) struct SmallFileReplies {
 }
 
 impl SmallFileReplies {
-    fn bound(path: &[u8]) -> usize {
-        3 * (3 * path.len() + 32) + 320
+    fn bound(len: usize) -> usize {
+        3 * (3 * len + 32) + 320
     }
 
-    /// Whether the failure of `path` still fits after those of `group`, the
-    /// paths already added since the last `start`.
-    pub(crate) fn fits<'a>(&mut self, group: impl Iterator<Item = &'a [u8]>, path: &[u8]) -> bool {
+    /// Whether the failure of a path of `len` bytes still fits after those
+    /// of the group, the paths already added since the last `start`. What
+    /// the failures of the group and of the path add
+    /// (`failed_small_file_hint`) is asked for only when the group could
+    /// come near the limit, so that their paths need not be built before.
+    pub(crate) fn fits(
+        &mut self,
+        len: usize,
+        group: impl FnOnce() -> usize,
+        path: impl FnOnce() -> usize,
+    ) -> bool {
         if !self.exact {
-            if self.bytes.saturating_add(Self::bound(path)) <= METADATA_REPLY_BYTES {
+            if self.bytes.saturating_add(Self::bound(len)) <= METADATA_REPLY_BYTES {
                 return true;
             }
-            self.bytes = group.map(failed_small_file_hint).sum();
+            self.bytes = group();
             self.exact = true;
         }
-        self.bytes.saturating_add(failed_small_file_hint(path)) <= METADATA_REPLY_BYTES
+        self.bytes.saturating_add(path()) <= METADATA_REPLY_BYTES
     }
 
-    /// Add `path`'s failure, which `fits` allowed or which starts a group.
-    pub(crate) fn add(&mut self, path: &[u8]) {
-        let bytes = if self.exact {
-            failed_small_file_hint(path)
-        } else {
-            Self::bound(path)
-        };
+    /// Add the failure of a path of `len` bytes, which `fits` allowed or
+    /// which starts a group; `path` is what it adds, as `fits` asks.
+    pub(crate) fn add(&mut self, len: usize, path: impl FnOnce() -> usize) {
+        let bytes = if self.exact { path() } else { Self::bound(len) };
         self.bytes = self.bytes.saturating_add(bytes);
     }
 
