@@ -615,17 +615,23 @@ fn object_stream_respects_aws_ignore_configured_endpoint_urls() {
     );
 
     // With AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true, the stale env endpoints
-    // are ignored completely (fails locally on missing credentials, never hits
-    // service_url rejection for http://stale.example).
+    // are ignored completely. Pinning an empty profile prevents inheriting
+    // runner web-identity or ECS credentials, so signing fails locally before
+    // any request leaves the host.
+    std::fs::write(path.join("empty-config"), "[profile empty]\n").unwrap();
     let ignored = dest
         .command(path, &certificates)
         .env("AWS_ENDPOINT_URL_S3", "http://stale.example")
         .env("AWS_ENDPOINT_URL", "http://stale.example")
         .env("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true")
+        .env("SYQ_SOURCE_S3_PROFILE", "empty")
         .env_remove("AWS_ACCESS_KEY_ID")
         .env_remove("AWS_SECRET_ACCESS_KEY")
         .env_remove("AWS_SESSION_TOKEN")
-        .env("AWS_CONFIG_FILE", path.join("missing-config"))
+        .env_remove("AWS_WEB_IDENTITY_TOKEN_FILE")
+        .env_remove("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+        .env_remove("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+        .env("AWS_CONFIG_FILE", path.join("empty-config"))
         .env("AWS_SHARED_CREDENTIALS_FILE", path.join("missing-creds"))
         .env("AWS_EC2_METADATA_DISABLED", "true")
         .args([
@@ -641,8 +647,9 @@ fn object_stream_respects_aws_ignore_configured_endpoint_urls() {
     assert!(!ignored.status.success(), "{ignored:?}");
     let stderr = String::from_utf8_lossy(&ignored.stderr);
     assert!(
-        !stderr.contains("storage endpoint requires HTTPS"),
-        "stale env endpoint was not ignored: {stderr}"
+        stderr.contains("S3 GET failed before receiving a response")
+            && !stderr.contains("storage endpoint requires HTTPS"),
+        "expected local credential failure after ignoring stale env endpoint: {stderr}"
     );
 
     // Explicit --dest-endpoint still overrides AWS_IGNORE_CONFIGURED_ENDPOINT_URLS.
