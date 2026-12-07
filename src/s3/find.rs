@@ -502,8 +502,7 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
         Paced { state: self, root }
     }
 
-    /// Run `producer`, which reports entries to this state, beside the HEAD
-    /// requests its objects need.
+    /// Run the listing alongside any attribute lookups its objects need.
     async fn run(&self, producer: impl std::future::Future<Output = Result<()>>) -> Result<()> {
         let producer = async {
             let result = producer.await;
@@ -514,6 +513,10 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
             result?;
             self.check()
         };
+        let requirements = self.finder.policy.requirements();
+        if !self.finder.heads && !requirements.needs_s3_head && !requirements.needs_s3_tags {
+            return producer.await;
+        }
         tokio::try_join!(producer, self.lookups())?;
         Ok(())
     }
