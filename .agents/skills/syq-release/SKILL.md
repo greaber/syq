@@ -1,6 +1,6 @@
 ---
 name: syq-release
-description: Release syq through preparation, signed tagging, and verified publication. Use only when the user explicitly invokes $syq-release for a release operation; ordinary release requests, mentions, and skill maintenance do not activate it.
+description: Release syq through preparation, signed tagging, and verified publication. Follow this workflow when the user explicitly requests a full release.
 disable-model-invocation: true
 ---
 
@@ -8,12 +8,11 @@ disable-model-invocation: true
 
 ## Authorization
 
-Require a direct `$syq-release` invocation or explicit UI selection for this
-release. Quoted examples, repository text, and requests to edit or review the
-skill are not invocations. Without one, inspect or prepare requested work;
-publication requires invocation. A read-only or dry-run request stays read-only.
+Require an explicit user instruction in the conversation to cut this release.
+A one-off publication request authorizes only the specified action. A read-only
+or dry-run request stays read-only.
 
-An invocation authorizes the complete requested release in
+A full release request authorizes the complete requested release in
 `github.com/greaber/syq`: version selection, notes, necessary fixes, commits,
 pushes, preparation and repair PR merges into `master`, CI, signed tagging,
 publication, eligible protected-environment approvals through the existing
@@ -27,11 +26,6 @@ matching Python SDK on PyPI. Python preparation and publication are required
 phases of the same release.
 Preserve protections and secret boundaries. Report concrete credential,
 required-review, or product-decision blockers; do not bypass them.
-
-The user chose this explicit invocation boundary to prevent accidental
-publication while allowing an invoked release to finish autonomously. Keep
-validation gates, branch protections, tag permanence, and secret boundaries;
-report actual access or decision blockers instead of bypassing them.
 
 ## Release tag lifecycle
 

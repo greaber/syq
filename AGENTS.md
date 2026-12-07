@@ -185,9 +185,9 @@ the conversation instead.
   trust-boundary expectations, recurring CI or hosting cost, changes to
   `PRINCIPLES.md` or `AGENTS.md`, a consequential reviewer disagreement of the
   kind under "When to stop and tell the user" (not an ordinary declined
-  finding), or failed checks needing `merge-despite-failures`. An explicit
-  `$syq-release` invocation still authorizes release preparation and necessary
-  repair PRs into `master` under the release authorization section below.
+  finding), or failed checks needing `merge-despite-failures`. An explicit request to cut a
+  release authorizes merging its preparation and necessary repair PRs into
+  `master` under the release authorization section below.
 - Do not merge any other pull request into `master`, including a dependency or
   the base of a stacked pull request, unless that pull request was explicitly
   handed to you or the user names both the pull request and `master`.
@@ -245,17 +245,15 @@ the conversation instead.
 
 ## Release authorization
 
-Releases require the user to explicitly invoke `$syq-release` (`/syq-release` in Claude Code) or select that
-skill in the UI. The skill is committed at
-[`.agents/skills/syq-release/SKILL.md`](.agents/skills/syq-release/SKILL.md)
-with implicit invocation disabled. An ordinary “cut a release” request,
-release-related code, a merge instruction, or a request to create/edit the
-skill does not activate it. Without an invocation, agents may inspect release
-state and prepare requested changes, but must not create or push release tags,
-publish packages or releases, or approve publication deployments. Do not work
-around the gate by using release commands directly. An invocation authorizes
-the complete requested release, as the skill describes; another release
-requires another invocation.
+Cutting a release, creating or pushing a release tag, approving a publication
+deployment, or publishing a package requires an explicit user instruction in
+the conversation. Release-related code, a merge request, and edits to the
+release skill do not authorize publication.
+
+For a full release, follow the [release skill](.agents/skills/syq-release/SKILL.md)
+through signing and verification. Each release needs its own request. For a
+one-off publication request, such as registering a new workspace crate on
+crates.io, perform only the requested action.
 
 Never move or force-update a release tag, and never delete one that has
 reached any published destination. The skill holds the full tag lifecycle.
@@ -340,6 +338,8 @@ it stands or to cut it back to the original task.
   `README.md` is a brief front door, and `docs/copy-files.md` carries the
   detailed behavior. The code is authoritative for everything else. When you
   edit them, follow the `syq-docs-writing` skill (`.claude/skills/syq-docs-writing/SKILL.md`).
+- Minimize new CLI flags and options. Before merging, explain any new user-facing
+  API or option in plain English in the conversation.
 - Routinely reconsider whether requirements are actually required and how much
   they matter; no special reason or failure is needed to ask. Distinguish the
   user's goals from assumptions, design choices, and incidental safeguards.
@@ -536,16 +536,17 @@ runs this local baseline when you want it:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo nextest run --locked --bin syq
+cargo nextest run --locked --workspace --lib --bins
 ```
 
 Use `cargo nextest run` for Rust tests; its repository configuration gives
 each test a deadline. Plain `cargo test` has no enforced timeout; use it only
 for builds/listing or investigations requiring its shared process.
 
-For one exact Rust unit test, use
-`cargo nextest run --locked --bin syq -- --exact 'module::tests::name'`; for an
-integration test, replace `--bin syq` with its target, such as `--test local`.
+For one exact unit test in the syq binary, use
+`cargo nextest run --locked --bin syq -- --exact 'module::tests::name'`.
+For a workspace library, replace `--bin syq` with `-p <crate> --lib`. For an
+integration test, use its target, such as `--test local`.
 Confirm the named test ran; a zero-test or ignored result is not validation.
 
 A workflow lacking a focused option is not a reason to run its full suite:
