@@ -108,14 +108,16 @@ async fn service(sim: &mut Sim) {
             let n = attempts.get();
             attempts.set(n + 1);
             // Deliver the signal the client's response interceptor passes to Outage.
-            let reply = codes.get(n).map_or(Ok(()), |&code| {
+            let reply = if let Some(&code) = codes.get(n) {
                 outage.throttled();
                 let error =
                     PutObjectError::generic(ErrorMetadata::builder().code("SlowDown").build());
                 let response =
                     HttpResponse::new(StatusCode::try_from(code).unwrap(), SdkBody::empty());
                 Err(SdkError::service_error(error, response))
-            });
+            } else {
+                Ok(())
+            };
             ready(Ok(reply))
         }));
         for n in 0..=retries {
