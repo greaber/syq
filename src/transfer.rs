@@ -33,6 +33,8 @@ mod comparing;
 mod diagnostics;
 mod directory_stream;
 mod dry_run;
+#[cfg(test)]
+mod dst;
 mod early_lookups;
 mod hardlinks;
 mod planner;
