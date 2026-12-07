@@ -1,42 +1,45 @@
-//! Per-channel transport compression. Codec selection weighs observed wire
-//! drain rate against measured compression savings and CPU time, and skips
-//! bulk compression with exponential byte-budget backoff on incompressible or
-//! CPU-unprofitable streams.
+//! Per-channel transport compression. Codec selection (`Lz4`, `Zstd1`, `Zstd3`)
+//! weighs observed wire drain rate against measured compression savings and
+//! CPU time with hysteresis, keeping compressible payloads compressed (at least
+//! with `Lz4`). Bulk frames (`>= 64 KiB`) skip compression with time-bounded
+//! exponential byte-budget backoff after consecutive incompressible frames
+//! (`< 1%` savings), reprobing one frame in `Lz4` after each budget drains.
 
 use std::io;
 use std::time::{Duration, Instant};
 
 pub(crate) const ZSTD: u8 = 1;
 pub(crate) const LZ4: u8 = 2;
-pub(crate) const COMPRESS_MIN: usize = 512;
 
+const COMPRESS_MIN: usize = 512;
 const REUSE_LIMIT: usize = 8 << 20;
 const MIN_SAMPLE_BYTES: usize = 64 << 10;
 const SAMPLE_BYTES: usize = 4 << 20;
 const SAMPLE_TIME: Duration = Duration::from_millis(100);
 
-/// Consecutive low-gain bulk frames (`< 1%` savings) or unprofitable LZ4
-/// windows required before skipping compression.
+/// Consecutive low-gain bulk frames (`< 1%` savings) before skipping compression.
 const LOW_GAIN_THRESHOLD: u8 = 2;
-/// Initial and maximum skipped byte budgets between single-frame reprobes.
+/// Initial and maximum skipped byte budgets between single-frame LZ4 reprobes.
 const INITIAL_SKIP_BYTES: usize = 4 << 20;
 const MAX_SKIP_BYTES: usize = 64 << 20;
+/// Bounds a single skip window to ~0.2 s of observed wire time so transitions
+/// from incompressible to compressible data do not stall slow links.
+const MAX_SKIP_DURATION: Duration = Duration::from_millis(200);
 /// Frames smaller than this bypass skip backoff so control, metadata, and
 /// small-file batches stay compressed and trigger prompt recovery on file
 /// transitions.
 const BACKOFF_MIN_FRAME: usize = 64 << 10;
 
-/// Hysteresis thresholds on `benefit = (saved_bytes / wire_rate) / compress_time`.
-/// Wide step-up margins reflect the ~2-3x CPU step between adjacent codecs so
-/// borderline streams do not flap.
+/// Hysteresis thresholds on `benefit = (saved_bytes / wire_rate) / compress_time`
+/// when stepping between `Lz4`, `Zstd1`, and `Zstd3`. Wide step-up margins
+/// reflect the ~2-3x CPU step between adjacent codecs so borderline streams do
+/// not flap. Compressible payloads never drop below `Lz4`.
 const STEP_DOWN_BENEFIT: f64 = 0.8;
-const RESUME_BENEFIT: f64 = 1.25;
 const STEP_UP_BENEFIT: f64 = 2.0;
 const STEP_UP_TWO_BENEFIT: f64 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Mode {
-    Skip,
     Lz4,
     Zstd1,
     Zstd3,
@@ -49,7 +52,7 @@ fn rate_target(current: Mode, rate_mib: f64) -> Mode {
     match current {
         _ if rate_mib < 6.0 => Mode::Zstd3,
         _ if rate_mib > 200.0 => Mode::Lz4,
-        Mode::Skip | Mode::Lz4 if rate_mib < 150.0 => Mode::Zstd1,
+        Mode::Lz4 if rate_mib < 150.0 => Mode::Zstd1,
         Mode::Zstd3 if rate_mib > 10.0 => Mode::Zstd1,
         mode => mode,
     }
@@ -67,18 +70,13 @@ fn save_rate(saved_bytes: usize, elapsed: Duration) -> f64 {
 
 struct Policy {
     mode: Mode,
-    reported_mode: Mode,
     wire_bytes: usize,
     wire_elapsed: Duration,
     last_wire_rate: Option<f64>,
     compress_bytes: usize,
     saved_bytes: usize,
     compress_elapsed: Duration,
-    /// Bytes saved per CPU second from the most recent bulk compression sample,
-    /// allowing `Mode::Skip` to resume early if the wire slows down.
-    last_save_rate: Option<f64>,
     low_gain_streak: u8,
-    unprofitable_windows: u8,
     skip_window: usize,
     skip_remaining: usize,
 }
@@ -87,25 +85,56 @@ impl Policy {
     fn new() -> Self {
         Self {
             mode: Mode::Lz4,
-            reported_mode: Mode::Lz4,
             wire_bytes: 0,
             wire_elapsed: Duration::ZERO,
             last_wire_rate: None,
             compress_bytes: 0,
             saved_bytes: 0,
             compress_elapsed: Duration::ZERO,
-            last_save_rate: None,
             low_gain_streak: 0,
-            unprofitable_windows: 0,
             skip_window: 0,
             skip_remaining: 0,
         }
     }
 
     fn encode_mode(&self) -> Mode {
-        match self.mode {
-            Mode::Skip => Mode::Lz4,
-            mode => mode,
+        if self.skip_window > 0 {
+            Mode::Lz4
+        } else {
+            self.mode
+        }
+    }
+
+    fn max_skip_bytes(&self) -> usize {
+        let cap = match self.last_wire_rate {
+            Some(rate) if rate.is_finite() && rate > 0.0 => {
+                let timed = rate * MAX_SKIP_DURATION.as_secs_f64();
+                if timed >= MAX_SKIP_BYTES as f64 {
+                    MAX_SKIP_BYTES
+                } else {
+                    timed as usize
+                }
+            }
+            // Before any wire rate is known, keep backoff bounded to the
+            // initial window rather than ramping to 64 MiB on a slow link.
+            _ => INITIAL_SKIP_BYTES,
+        };
+        if cap <= BACKOFF_MIN_FRAME {
+            0
+        } else {
+            cap
+        }
+    }
+
+    fn clamp_backoff(&mut self) {
+        let max_skip = self.max_skip_bytes();
+        if max_skip == 0 {
+            self.low_gain_streak = 0;
+            self.skip_window = 0;
+            self.skip_remaining = 0;
+        } else {
+            self.skip_window = self.skip_window.min(max_skip);
+            self.skip_remaining = self.skip_remaining.min(self.skip_window);
         }
     }
 
@@ -117,41 +146,31 @@ impl Policy {
         if input_len < BACKOFF_MIN_FRAME || self.skip_remaining == 0 {
             return false;
         }
+        if self.last_wire_rate.is_some() && input_len > self.max_skip_bytes() {
+            return false;
+        }
         self.skip_remaining = self.skip_remaining.saturating_sub(input_len);
         true
     }
 
-    fn is_profitable(&self, saved_bytes: usize, elapsed: Duration, min_benefit: f64) -> bool {
-        let Some(wire_rate) = self.last_wire_rate else {
-            return saved_bytes > 0;
-        };
-        save_rate(saved_bytes, elapsed) / wire_rate >= min_benefit
-    }
-
-    fn reset_backoff(&mut self) {
-        self.low_gain_streak = 0;
-        self.unprofitable_windows = 0;
-        self.skip_window = 0;
-        self.skip_remaining = 0;
-    }
-
     fn advance_backoff(&mut self) {
+        let max_skip = self.max_skip_bytes();
+        if max_skip == 0 {
+            self.low_gain_streak = 0;
+            self.skip_window = 0;
+            self.skip_remaining = 0;
+            return;
+        }
         if self.skip_window > 0 {
-            self.skip_window = self.skip_window.saturating_mul(2).min(MAX_SKIP_BYTES);
+            self.skip_window = self.skip_window.saturating_mul(2).min(max_skip);
             self.skip_remaining = self.skip_window;
         } else {
             self.low_gain_streak = self.low_gain_streak.saturating_add(1);
             if self.low_gain_streak >= LOW_GAIN_THRESHOLD {
-                self.skip_window = INITIAL_SKIP_BYTES;
-                self.skip_remaining = INITIAL_SKIP_BYTES;
+                self.skip_window = INITIAL_SKIP_BYTES.min(max_skip);
+                self.skip_remaining = self.skip_window;
             }
         }
-    }
-
-    fn take_mode_change(&mut self) -> bool {
-        let changed = self.mode != self.reported_mode;
-        self.reported_mode = self.mode;
-        changed
     }
 
     fn observe_encode(
@@ -161,43 +180,22 @@ impl Policy {
         elapsed: Duration,
         kept: bool,
     ) {
+        self.compress_bytes = self.compress_bytes.saturating_add(input_len);
+        self.saved_bytes = self.saved_bytes.saturating_add(saved_bytes);
+        self.compress_elapsed = self.compress_elapsed.saturating_add(elapsed);
+
         if input_len < BACKOFF_MIN_FRAME {
             if kept {
                 self.low_gain_streak = 0;
-                if self.skip_remaining > 0
-                    && (self.mode != Mode::Skip
-                        || self.is_profitable(saved_bytes, elapsed, RESUME_BENEFIT))
-                {
+                if self.skip_remaining > 0 {
                     // Arm an immediate reprobe on the next bulk frame so
                     // switching past an incompressible file recovers promptly.
                     self.skip_remaining = 0;
                 }
             }
-            if self.mode != Mode::Skip {
-                self.compress_bytes = self.compress_bytes.saturating_add(input_len);
-                self.saved_bytes = self.saved_bytes.saturating_add(saved_bytes);
-                self.compress_elapsed = self.compress_elapsed.saturating_add(elapsed);
-            }
             return;
         }
 
-        if self.mode == Mode::Skip {
-            self.last_save_rate = Some(save_rate(saved_bytes, elapsed));
-            if kept && self.is_profitable(saved_bytes, elapsed, RESUME_BENEFIT) {
-                self.mode = Mode::Lz4;
-                self.reset_backoff();
-                self.compress_bytes = input_len;
-                self.saved_bytes = saved_bytes;
-                self.compress_elapsed = elapsed;
-            } else {
-                self.advance_backoff();
-            }
-            return;
-        }
-
-        self.compress_bytes = self.compress_bytes.saturating_add(input_len);
-        self.saved_bytes = self.saved_bytes.saturating_add(saved_bytes);
-        self.compress_elapsed = self.compress_elapsed.saturating_add(elapsed);
         if kept {
             self.low_gain_streak = 0;
             self.skip_window = 0;
@@ -209,20 +207,21 @@ impl Policy {
 
     fn observe(&mut self, bytes: usize, elapsed: Duration) -> bool {
         if elapsed.is_zero() {
-            return self.take_mode_change();
+            return false;
         }
         self.wire_bytes = self.wire_bytes.saturating_add(bytes);
         self.wire_elapsed = self.wire_elapsed.saturating_add(elapsed);
         if self.wire_bytes < MIN_SAMPLE_BYTES
             || (self.wire_bytes < SAMPLE_BYTES && self.wire_elapsed < SAMPLE_TIME)
         {
-            return self.take_mode_change();
+            return false;
         }
         let wire_rate = self.wire_bytes as f64 / self.wire_elapsed.as_secs_f64();
         let rate_mib = wire_rate / (1 << 20) as f64;
         self.wire_bytes = 0;
         self.wire_elapsed = Duration::ZERO;
         self.last_wire_rate = Some(wire_rate);
+        self.clamp_backoff();
 
         let compress_bytes = self.compress_bytes;
         let saved_bytes = self.saved_bytes;
@@ -231,89 +230,55 @@ impl Policy {
         self.saved_bytes = 0;
         self.compress_elapsed = Duration::ZERO;
 
-        if self.mode == Mode::Skip {
-            if self
-                .last_save_rate
-                .is_some_and(|rate| rate / wire_rate >= RESUME_BENEFIT)
-            {
-                self.mode = Mode::Lz4;
-                self.reset_backoff();
-            }
-            return self.take_mode_change();
-        }
-
         let rate_mode = rate_target(self.mode, rate_mib);
-        if compress_bytes < MIN_SAMPLE_BYTES {
+        let next = if compress_bytes < MIN_SAMPLE_BYTES {
             // Without bulk compression observations in this window, keep pure
             // wire-rate selection except never step up while backing off.
-            self.mode = if self.skip_window > 0 && rate_mode > self.mode {
+            if self.skip_window > 0 && rate_mode > self.mode {
                 self.mode
             } else {
                 rate_mode
-            };
-            return self.take_mode_change();
-        }
-
-        let current_save_rate = save_rate(saved_bytes, compress_elapsed);
-        self.last_save_rate = Some(current_save_rate);
-        let benefit = current_save_rate / wire_rate;
-        if benefit >= STEP_DOWN_BENEFIT {
-            self.unprofitable_windows = 0;
-        }
-
-        self.mode = match self.mode {
-            Mode::Skip => unreachable!("handled above"),
-            Mode::Zstd3 => {
-                if rate_mode == Mode::Lz4 {
-                    Mode::Lz4
-                } else if rate_mode == Mode::Zstd1 || benefit < STEP_DOWN_BENEFIT {
-                    Mode::Zstd1
-                } else {
-                    Mode::Zstd3
-                }
             }
-            Mode::Zstd1 => {
-                if rate_mode == Mode::Lz4 || benefit < STEP_DOWN_BENEFIT {
-                    Mode::Lz4
-                } else if rate_mode == Mode::Zstd3
-                    && self.skip_window == 0
-                    && benefit >= STEP_UP_BENEFIT
-                {
-                    Mode::Zstd3
-                } else {
-                    Mode::Zstd1
-                }
-            }
-            Mode::Lz4 => {
-                if benefit < STEP_DOWN_BENEFIT {
-                    if saved_bytes == 0 {
-                        if self.skip_window > 0 {
-                            Mode::Skip
-                        } else {
-                            Mode::Lz4
-                        }
+        } else {
+            let benefit = save_rate(saved_bytes, compress_elapsed) / wire_rate;
+            match self.mode {
+                Mode::Zstd3 => {
+                    if rate_mode == Mode::Lz4 {
+                        Mode::Lz4
+                    } else if rate_mode == Mode::Zstd1 || benefit < STEP_DOWN_BENEFIT {
+                        Mode::Zstd1
                     } else {
-                        self.unprofitable_windows = self.unprofitable_windows.saturating_add(1);
-                        if self.unprofitable_windows >= LOW_GAIN_THRESHOLD {
-                            self.skip_window = self.skip_window.max(INITIAL_SKIP_BYTES);
-                            self.skip_remaining = self.skip_window;
-                            Mode::Skip
-                        } else {
-                            Mode::Lz4
-                        }
+                        Mode::Zstd3
                     }
-                } else if self.skip_window > 0 {
-                    Mode::Lz4
-                } else {
-                    match rate_mode {
-                        Mode::Zstd3 if benefit >= STEP_UP_TWO_BENEFIT => Mode::Zstd3,
-                        Mode::Zstd3 | Mode::Zstd1 if benefit >= STEP_UP_BENEFIT => Mode::Zstd1,
-                        _ => Mode::Lz4,
+                }
+                Mode::Zstd1 => {
+                    if rate_mode == Mode::Lz4 || benefit < STEP_DOWN_BENEFIT {
+                        Mode::Lz4
+                    } else if rate_mode == Mode::Zstd3
+                        && self.skip_window == 0
+                        && benefit >= STEP_UP_BENEFIT
+                    {
+                        Mode::Zstd3
+                    } else {
+                        Mode::Zstd1
+                    }
+                }
+                Mode::Lz4 => {
+                    if self.skip_window > 0 {
+                        Mode::Lz4
+                    } else {
+                        match rate_mode {
+                            Mode::Zstd3 if benefit >= STEP_UP_TWO_BENEFIT => Mode::Zstd3,
+                            Mode::Zstd3 | Mode::Zstd1 if benefit >= STEP_UP_BENEFIT => Mode::Zstd1,
+                            _ => Mode::Lz4,
+                        }
                     }
                 }
             }
         };
-        self.take_mode_change()
+        let changed = next != self.mode;
+        self.mode = next;
+        changed
     }
 }
 
@@ -332,7 +297,7 @@ impl Compressor {
         }
     }
 
-    /// True while bulk frames are being skipped under backoff.
+    /// True while bulk frames are eligible to skip under incompressible backoff.
     pub(crate) fn is_skipping(&self) -> bool {
         self.policy.is_skipping()
     }
@@ -344,8 +309,8 @@ impl Compressor {
     }
 
     /// Compress `input` unless it is at or below `COMPRESS_MIN` or covered by
-    /// active bulk-frame skip backoff. A compressed representation must save
-    /// at least 1%, including its prefix.
+    /// active incompressible-frame skip backoff. A compressed representation
+    /// must save at least 1%, including its prefix.
     pub(crate) fn encode(&mut self, input: &[u8]) -> io::Result<Option<(u8, usize)>> {
         if input.len() <= COMPRESS_MIN || self.policy.try_skip(input.len()) {
             return Ok(None);
@@ -354,7 +319,6 @@ impl Compressor {
         let bound = match codec_mode {
             Mode::Lz4 => lz4::block::compress_bound(input.len())? + 4,
             Mode::Zstd1 | Mode::Zstd3 => zstd::zstd_safe::compress_bound(input.len()),
-            Mode::Skip => unreachable!("encode_mode maps Skip to Lz4"),
         };
         if self.output.len() < bound {
             self.output
@@ -387,7 +351,6 @@ impl Compressor {
                 let len = compressor.compress_to_buffer(input, &mut self.output[..bound])?;
                 (ZSTD, len, start.elapsed())
             }
-            Mode::Skip => unreachable!("encode_mode maps Skip to Lz4"),
         };
         let kept = len <= input.len().saturating_sub(input.len().div_ceil(100));
         let saved = if kept { input.len() - len } else { 0 };
@@ -413,7 +376,6 @@ impl Compressor {
 
     pub(crate) fn name(&self) -> &'static str {
         match self.policy.mode {
-            Mode::Skip => "none",
             Mode::Lz4 => "lz4",
             Mode::Zstd1 => "zstd level 1",
             Mode::Zstd3 => "zstd level 3",
@@ -567,6 +529,8 @@ mod tests {
     #[test]
     fn incompressible_backoff_grows_exponentially_caps_and_resets_on_probe() {
         let mut policy = Policy::new();
+        // Fast link (>= 320 MiB/s) allows the full 64 MiB backoff cap.
+        observe(&mut policy, 400);
         let frame = 1 << 20;
 
         // First low-gain frame does not activate backoff.
@@ -608,6 +572,66 @@ mod tests {
     }
 
     #[test]
+    fn backoff_window_is_capped_by_observed_wire_rate_and_disabled_when_tiny() {
+        let frame = 1 << 20;
+
+        // Before any wire rate is observed, backoff stays capped at INITIAL_SKIP_BYTES (4 MiB).
+        let mut unknown = Policy::new();
+        for _ in 0..5 {
+            unknown.skip_remaining = 0;
+            unknown.observe_encode(frame, 0, Duration::from_millis(1), false);
+        }
+        assert_eq!(unknown.skip_window, INITIAL_SKIP_BYTES);
+
+        // At 10 MiB/s, 0.2 s is 2 MiB: 1 MiB frames skip 2 MiB, while 4 MiB frames never skip.
+        let mut slow = Policy::new();
+        observe(&mut slow, 10);
+        slow.observe_encode(frame, 0, Duration::from_millis(1), false);
+        slow.observe_encode(frame, 0, Duration::from_millis(1), false);
+        assert_eq!(slow.skip_window, 2 << 20);
+        assert!(!slow.try_skip(4 << 20));
+        assert_eq!(slow.skip_remaining, 2 << 20);
+        assert!(slow.try_skip(frame));
+        assert!(slow.try_skip(frame));
+        assert!(!slow.try_skip(frame));
+        slow.observe_encode(frame, 0, Duration::from_millis(1), false);
+        assert_eq!(slow.skip_window, 2 << 20);
+
+        // At 100 MiB/s, 0.2 s caps the sequence at 20 MiB (4 -> 8 -> 16 -> 20 MiB).
+        let mut medium = Policy::new();
+        observe(&mut medium, 100);
+        medium.observe_encode(frame, 0, Duration::from_millis(1), false);
+        for expected_mib in [4usize, 8, 16, 20, 20] {
+            medium.skip_remaining = 0;
+            medium.observe_encode(frame, 0, Duration::from_millis(1), false);
+            assert_eq!(medium.skip_window, expected_mib << 20);
+        }
+
+        // Slowing from 400 MiB/s to 4 MiB/s clamps an active 64 MiB window down to ~819 KiB.
+        let mut slowed = Policy::new();
+        observe(&mut slowed, 400);
+        slowed.skip_window = MAX_SKIP_BYTES;
+        slowed.skip_remaining = MAX_SKIP_BYTES;
+        observe(&mut slowed, 4);
+        assert_eq!(slowed.skip_window, ((4 << 20) as f64 * 0.2) as usize);
+        assert_eq!(slowed.skip_remaining, slowed.skip_window);
+
+        // Very slow link (256 KiB/s -> ~51 KiB <= 64 KiB): backoff is disabled completely.
+        let mut crawl = Policy::new();
+        crawl.observe(256 << 10, Duration::from_secs(1));
+        for _ in 0..4 {
+            crawl.observe_encode(frame, 0, Duration::from_millis(1), false);
+            assert!(!crawl.is_skipping());
+            assert_eq!(crawl.skip_window, 0);
+        }
+
+        // Dropping onto a very slow link clears an existing backoff window.
+        slowed.observe(256 << 10, Duration::from_secs(1));
+        assert!(!slowed.is_skipping());
+        assert_eq!(slowed.skip_window, 0);
+    }
+
+    #[test]
     fn compressor_encode_skips_during_backoff_and_recovers_on_reprobe() {
         let random = deterministic_random(1 << 20, 0xfedcba9876543210);
         let line = b"{\"event\":\"transfer\",\"status\":\"ok\",\"path\":\"/data/shard.json\"}\n";
@@ -628,7 +652,7 @@ mod tests {
         }
         assert!(!compressor.is_skipping());
 
-        // The 5th frame reprobes, compresses, decodes cleanly, and clears backoff.
+        // The 5th frame reprobes in LZ4, decodes cleanly, and clears backoff.
         let (flag, len) = compressor.encode(&text).unwrap().unwrap();
         assert_eq!(flag, LZ4);
         assert_eq!(
@@ -642,6 +666,7 @@ mod tests {
     #[test]
     fn small_frames_bypass_backoff_and_arm_prompt_bulk_recovery() {
         let mut policy = Policy::new();
+        observe(&mut policy, 400);
         let bulk = 1 << 20;
         let small = 8 << 10;
 
@@ -653,10 +678,13 @@ mod tests {
         assert!(!policy.is_skipping());
         assert_eq!(policy.low_gain_streak, 0);
 
-        // Drive bulk backoff to the 64 MiB cap.
+        // Drive bulk backoff to the 64 MiB cap (even while policy.mode is Zstd3,
+        // reprobes and small frames run in Lz4).
+        policy.mode = Mode::Zstd3;
         policy.skip_window = MAX_SKIP_BYTES;
         policy.skip_remaining = MAX_SKIP_BYTES;
         policy.low_gain_streak = LOW_GAIN_THRESHOLD;
+        assert_eq!(policy.encode_mode(), Mode::Lz4);
 
         // A small incompressible frame is still attempted and does not disrupt backoff.
         assert!(!policy.try_skip(small));
@@ -674,28 +702,17 @@ mod tests {
         policy.observe_encode(bulk, 0, Duration::from_millis(1), false);
         assert_eq!(policy.skip_remaining, MAX_SKIP_BYTES);
 
-        // In Mode::Skip on a medium link (50 MiB/s), a profitable small frame arms reprobe.
-        policy.mode = Mode::Skip;
-        policy.last_wire_rate = Some((50 << 20) as f64);
+        // After another small compressible batch, a compressible bulk frame clears backoff
+        // and restores the active codec mode.
         policy.observe_encode(small, 6 << 10, Duration::from_micros(5), true);
         assert_eq!(policy.skip_remaining, 0);
-
-        // Next bulk compressible frame resumes Mode::Lz4 immediately.
         policy.observe_encode(bulk, 768 << 10, Duration::from_millis(1), true);
-        assert_eq!(policy.mode, Mode::Lz4);
         assert_eq!(policy.skip_window, 0);
-
-        // In Mode::Skip on a 2 GiB/s link, an unprofitable small frame does not clear skip budget.
-        policy.mode = Mode::Skip;
-        policy.last_wire_rate = Some((2000 << 20) as f64);
-        policy.skip_window = MAX_SKIP_BYTES;
-        policy.skip_remaining = MAX_SKIP_BYTES;
-        policy.observe_encode(small, 4 << 10, Duration::from_micros(20), true);
-        assert_eq!(policy.skip_remaining, MAX_SKIP_BYTES);
+        assert_eq!(policy.encode_mode(), Mode::Zstd3);
     }
 
     #[test]
-    fn codec_selection_weighs_ratio_and_cpu_across_link_speeds() {
+    fn codec_selection_weighs_ratio_and_cpu_without_skipping_compressible_data() {
         // Highly compressible text/JSON (70-80% saved).
         let mut slow = Policy::new();
         observe_window(&mut slow, 4, 4, 0.70, 1200.0);
@@ -713,17 +730,14 @@ mod tests {
         observe_window(&mut fast, 250, 4, 0.70, 1200.0);
         assert_eq!(fast.mode, Mode::Lz4);
 
-        // Ultra-fast link faster than LZ4 savings rate: enters Mode::Skip after 2 windows,
-        // then resumes immediately when the wire slows down.
-        let mut ultrafast = Policy::new();
-        observe_window(&mut ultrafast, 2000, 4, 0.70, 1000.0);
-        assert_eq!(ultrafast.mode, Mode::Lz4);
-        observe_window(&mut ultrafast, 2000, 4, 0.70, 1000.0);
-        assert_eq!(ultrafast.mode, Mode::Skip);
-        assert_eq!(ultrafast.skip_window, INITIAL_SKIP_BYTES);
-        assert!(observe(&mut ultrafast, 100));
-        assert_eq!(ultrafast.mode, Mode::Lz4);
-        assert_eq!(ultrafast.skip_window, 0);
+        // Even when apparent wire rate greatly exceeds LZ4 speed (e.g. overlapped
+        // kernel buffer drain), compressible data stays on Lz4 and never skips.
+        let mut overlapped = Policy::new();
+        for _ in 0..5 {
+            observe_window(&mut overlapped, 2000, 4, 0.70, 500.0);
+            assert_eq!(overlapped.mode, Mode::Lz4);
+            assert!(!overlapped.is_skipping());
+        }
 
         // Barely compressible (2% saved) on a slow link (4 MiB/s): LZ4 benefit = 3.0
         // (between STEP_UP_BENEFIT and STEP_UP_TWO_BENEFIT) -> steps to Zstd1, not Zstd3.
@@ -735,62 +749,53 @@ mod tests {
         assert_eq!(slow_barely.mode, Mode::Zstd1);
 
         // Barely compressible (2% saved) on a medium link (80 MiB/s): Zstd3 steps down
-        // Zstd3 -> Zstd1 -> Lz4 -> Skip instead of burning CPU.
+        // Zstd3 -> Zstd1 -> Lz4, then floors at Lz4 without skipping compressible frames.
         let mut med_barely = Policy::new();
         med_barely.mode = Mode::Zstd3;
-        med_barely.reported_mode = Mode::Zstd3;
         observe_window(&mut med_barely, 80, 4, 0.02, 200.0);
         assert_eq!(med_barely.mode, Mode::Zstd1);
         observe_window(&mut med_barely, 80, 4, 0.02, 400.0);
         assert_eq!(med_barely.mode, Mode::Lz4);
-        observe_window(&mut med_barely, 80, 4, 0.02, 800.0);
-        assert_eq!(med_barely.mode, Mode::Lz4);
-        observe_window(&mut med_barely, 80, 4, 0.02, 800.0);
-        assert_eq!(med_barely.mode, Mode::Skip);
-
-        // Reprobe that is still barely compressible doubles backoff and stays in Skip.
-        med_barely.skip_remaining = 0;
-        med_barely.observe_encode(4 << 20, (4 << 20) / 50, Duration::from_millis(5), true);
-        assert_eq!(med_barely.mode, Mode::Skip);
-        assert_eq!(med_barely.skip_window, 8 << 20);
-
-        // Profitable reprobe exits Skip -> Lz4 and reports the change on the next write.
-        med_barely.skip_remaining = 0;
-        med_barely.observe_encode(4 << 20, 3 << 20, Duration::from_millis(4), true);
-        assert_eq!(med_barely.mode, Mode::Lz4);
-        assert_eq!(med_barely.skip_window, 0);
-        assert!(med_barely.observe(1024, Duration::from_millis(1)));
-        assert!(!med_barely.observe(1024, Duration::from_millis(1)));
+        for _ in 0..3 {
+            observe_window(&mut med_barely, 80, 4, 0.02, 800.0);
+            assert_eq!(med_barely.mode, Mode::Lz4);
+            assert!(!med_barely.is_skipping());
+        }
     }
 
     #[test]
-    fn incompressible_data_stops_step_up_and_does_not_wake_on_slowdown() {
+    fn incompressible_data_blocks_step_up_and_steps_zstd_down_to_lz4() {
         let mut policy = Policy::new();
         // A single incompressible frame on a 4 MiB/s link blocks stepping up without skipping.
         observe_window(&mut policy, 4, 4, 0.0, 2000.0);
         assert_eq!(policy.mode, Mode::Lz4);
         assert!(!policy.is_skipping());
 
-        // Second consecutive incompressible frame enters backoff and Mode::Skip.
+        // Second consecutive incompressible frame activates time-capped backoff, staying on Lz4.
         observe_window(&mut policy, 4, 4, 0.0, 2000.0);
-        assert_eq!(policy.mode, Mode::Skip);
-        assert_eq!(policy.skip_window, INITIAL_SKIP_BYTES);
-
-        // Wire slowdown with last_save_rate == 0.0 must not wake Mode::Skip.
-        assert!(!observe(&mut policy, 1));
-        assert_eq!(policy.mode, Mode::Skip);
+        assert_eq!(policy.mode, Mode::Lz4);
+        assert!(policy.is_skipping());
+        assert_eq!(policy.skip_window, ((4 << 20) as f64 * 0.2) as usize);
 
         // While backing off in Zstd1 with no encoded bytes in the window, slow wire
         // samples must not step up to Zstd3, while fast samples still step down to Lz4.
         let mut backing_off = Policy::new();
         backing_off.mode = Mode::Zstd1;
-        backing_off.reported_mode = Mode::Zstd1;
         backing_off.skip_window = INITIAL_SKIP_BYTES;
         backing_off.skip_remaining = INITIAL_SKIP_BYTES;
         observe(&mut backing_off, 2);
         assert_eq!(backing_off.mode, Mode::Zstd1);
+        assert_eq!(backing_off.encode_mode(), Mode::Lz4);
         observe(&mut backing_off, 250);
         assert_eq!(backing_off.mode, Mode::Lz4);
+
+        // Active Zstd3 steps down to Zstd1 then Lz4 on incompressible samples.
+        let mut zstd = Policy::new();
+        zstd.mode = Mode::Zstd3;
+        observe_window(&mut zstd, 4, 1, 0.0, 500.0);
+        assert_eq!(zstd.mode, Mode::Zstd1);
+        observe_window(&mut zstd, 4, 1, 0.0, 500.0);
+        assert_eq!(zstd.mode, Mode::Lz4);
     }
 
     #[test]
@@ -798,12 +803,10 @@ mod tests {
         let mut lz4 = Policy::new();
         let mut zstd1 = Policy::new();
         zstd1.mode = Mode::Zstd1;
-        zstd1.reported_mode = Mode::Zstd1;
         let mut zstd3 = Policy::new();
         zstd3.mode = Mode::Zstd3;
-        zstd3.reported_mode = Mode::Zstd3;
 
-        // Benefits inside [0.8, 2.0) hold steady across all active codecs.
+        // Benefits inside [0.8, 2.0) hold steady across all codecs.
         for benefit in [0.85, 1.9, 0.81, 1.75, 1.0, 1.99] {
             assert!(!observe_window(&mut lz4, 100, 4, 0.5, benefit * 200.0));
             assert_eq!(lz4.mode, Mode::Lz4);
@@ -811,27 +814,6 @@ mod tests {
             assert_eq!(zstd1.mode, Mode::Zstd1);
             assert!(!observe_window(&mut zstd3, 4, 4, 0.5, benefit * 8.0));
             assert_eq!(zstd3.mode, Mode::Zstd3);
-        }
-
-        // Single glitch window below STEP_DOWN_BENEFIT in Lz4 resets on recovery.
-        assert!(!observe_window(&mut lz4, 100, 4, 0.5, 100.0)); // benefit = 0.5
-        assert_eq!(lz4.mode, Mode::Lz4);
-        assert_eq!(lz4.unprofitable_windows, 1);
-        assert!(!observe_window(&mut lz4, 100, 4, 0.5, 300.0)); // benefit = 1.5
-        assert_eq!(lz4.mode, Mode::Lz4);
-        assert_eq!(lz4.unprofitable_windows, 0);
-
-        // Benefits below RESUME_BENEFIT (1.25) keep Mode::Skip steady.
-        let mut skipped = Policy::new();
-        skipped.mode = Mode::Skip;
-        skipped.reported_mode = Mode::Skip;
-        skipped.last_wire_rate = Some((100 << 20) as f64);
-        skipped.skip_window = INITIAL_SKIP_BYTES;
-        for benefit in [0.9, 1.1, 1.24] {
-            skipped.skip_remaining = 0;
-            let elapsed = Duration::from_secs_f64(2.0 / (benefit * 100.0));
-            skipped.observe_encode(4 << 20, 2 << 20, elapsed, true);
-            assert_eq!(skipped.mode, Mode::Skip);
         }
     }
 
@@ -869,15 +851,15 @@ mod tests {
         zero_saved.observe_encode(4 << 20, 0, Duration::ZERO, false);
         assert!(!observe(&mut zero_saved, 4));
         assert_eq!(zero_saved.mode, Mode::Lz4);
-        assert_eq!(zero_saved.last_save_rate, Some(0.0));
         zero_saved.observe_encode(4 << 20, 0, Duration::ZERO, false);
-        assert!(observe(&mut zero_saved, 4));
-        assert_eq!(zero_saved.mode, Mode::Skip);
+        assert!(!observe(&mut zero_saved, 4));
+        assert_eq!(zero_saved.mode, Mode::Lz4);
+        assert!(zero_saved.is_skipping());
 
-        // Zero-elapsed profitable reprobe exits Mode::Skip cleanly.
+        // A profitable zero-elapsed reprobe resets backoff cleanly.
         zero_saved.skip_remaining = 0;
         zero_saved.observe_encode(4 << 20, 2 << 20, Duration::ZERO, true);
-        assert_eq!(zero_saved.mode, Mode::Lz4);
+        assert!(!zero_saved.is_skipping());
         assert_eq!(zero_saved.skip_window, 0);
     }
 

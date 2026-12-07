@@ -744,9 +744,11 @@ fn frames_mix_lz4_zstd_and_raw_without_losing_boundaries() {
     {
         let mut writer = FrameWriter::new(&mut bytes, true);
         writer.write_msg(&block_message(inputs[0].clone())).unwrap();
+        // Use a very low synthetic drain rate so estimated wire time saved
+        // dwarfs real LZ4 wall time on 128 KiB even under heavy CPU contention.
         writer
             .compression
-            .observe_write(4 << 20, std::time::Duration::from_secs(1));
+            .observe_write(4 << 20, std::time::Duration::from_secs(86_400));
         writer.write_msg(&block_message(inputs[1].clone())).unwrap();
         writer.write_msg(&block_message(inputs[2].clone())).unwrap();
         // The writer adds the real time of its large writes to this sample.
@@ -812,6 +814,11 @@ fn direct_frames_stream_raw_during_compression_backoff_and_reprobe() {
     };
     {
         let mut writer = FrameWriter::new(&mut output, true);
+        // Seed a fast wire rate so time-bounded backoff allows the full 4 MiB skip
+        // even if the two random writes stall under heavy CPU contention.
+        writer
+            .compression
+            .observe_write(1 << 30, std::time::Duration::from_millis(1));
         writer.write_msg(&block_message(random.clone())).unwrap();
         writer.write_msg(&block_message(random.clone())).unwrap();
         assert!(writer.compression.is_skipping());

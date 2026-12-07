@@ -2715,7 +2715,7 @@ impl<W: Write> FrameWriter<W> {
     }
 
     fn write_payload(&mut self, payload: Vec<u8>) -> io::Result<()> {
-        let encoded = if self.compress && payload.len() > crate::compression::COMPRESS_MIN {
+        let encoded = if self.compress {
             self.compression.encode(&payload).ok().flatten()
         } else {
             None
