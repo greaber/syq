@@ -9,6 +9,9 @@
 
 mod payload;
 pub use payload::{FrameBuffer, Payload};
+/// Wire protocol 2 prototype; not used by any connection.
+#[cfg(test)]
+pub(crate) mod v2;
 
 use crate::descriptor_broker::{DescriptorTicket, RegisteredRootId};
 use anyhow::{bail, Result};

@@ -22,6 +22,9 @@ pub(crate) use batch_progress::BatchProgress;
 pub(crate) use batch_progress::BatchReceipts;
 mod bootstrap;
 mod local;
+/// Wire protocol 2 prototype; not used by any connection.
+#[cfg(test)]
+pub(crate) mod mux;
 mod replies;
 mod reverse_tcp;
 pub(crate) mod ssh_auth;
