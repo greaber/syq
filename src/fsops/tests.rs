@@ -2411,9 +2411,10 @@ fn put_small_stages_with_final_mode_and_truncates_reused_sidecar() {
 
 /// A file published over one with set-ID bits takes its mode, keeping the
 /// setuid bit only with that file's owner and the setgid bit only with its
-/// group, whether the receiver looks the file up or the sender's scan found
-/// its mode; a bit the file no longer has when the receiver looks goes, and
-/// where the filesystem does not show owners faithfully both go.
+/// group, as the new file has them, whether the receiver looks the file up
+/// or the sender's scan found its mode; where the receiver looks, the mode
+/// is the one it finds, and where the filesystem does not show owners
+/// faithfully both bits go.
 #[test]
 fn a_replacement_keeps_set_id_bits_only_with_the_owner_and_group_they_were_for() {
     let dir = crate::test_support::tempdir().unwrap();
@@ -2476,11 +2477,32 @@ fn a_replacement_keeps_set_id_bits_only_with_the_owner_and_group_they_were_for()
         ("ours-scanned", 0o6755, None, scanned, 0o6755),
         // The scan saw set-ID bits the file no longer has.
         ("cleared-since-scanned", 0o755, None, scanned, 0o755),
+        // Or execute bits: the file takes the mode it has when looked at.
+        ("unexecutable-since-scanned", 0o6644, None, scanned, 0o6644),
     ];
     if let Some(group) = other_group {
+        // On Linux a new file takes this process's group, not that of its
+        // directory, unless the directory is setgid; on macOS the
+        // directory's.
+        let theirs = dir.path().join("their-directory");
+        fs::create_dir(&theirs).unwrap();
+        std::os::unix::fs::chown(&theirs, None, Some(group)).unwrap();
+        fs::set_permissions(&theirs, fs::Permissions::from_mode(0o755)).unwrap();
+        let in_their_directory = if cfg!(target_os = "linux") {
+            0o6755
+        } else {
+            0o4755
+        };
         cases.extend([
             ("theirs-looked-up", 0o6755, Some(group), looked_up, 0o4755),
             ("theirs-scanned", 0o6755, Some(group), scanned, 0o4755),
+            (
+                "their-directory/ours",
+                0o6755,
+                Some(own_group),
+                looked_up,
+                in_their_directory,
+            ),
         ]);
     }
     for (name, mode, group, _, _) in &cases {
@@ -2724,7 +2746,7 @@ fn acls_are_set_before_the_mode_so_inherited_entries_stay_masked() {
         let applied = if directory {
             set_meta_handle_known(&stage, &meta, flags::MODE, &current)
         } else {
-            set_meta_written_file_for_publication(&stage, &meta, flags::MODE, &current)
+            set_meta_written_file_for_publication(&stage, &meta, flags::MODE, &current, None)
         };
         ACCESS_CHANGED.set(None);
         applied.unwrap();
@@ -2879,7 +2901,7 @@ fn the_mode_is_set_where_setting_an_acl_leaves_it_alone() {
         let current = file.metadata().unwrap();
         crate::inode_metadata::ACL_KEEPS_MODE.set(true);
         let applied = if name == "new stage" {
-            set_meta_written_file_for_publication(&file, &meta, flags::MODE, &current)
+            set_meta_written_file_for_publication(&file, &meta, flags::MODE, &current, None)
         } else {
             set_meta_file(&file, &meta, flags::MODE)
         };

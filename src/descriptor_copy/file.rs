@@ -74,17 +74,12 @@ struct Destination {
     existed: bool,
 }
 impl Destination {
-    /// The mode the stage ends with when its metadata step gives it `meta`
-    /// under `flags`: `meta`'s, which, taken from the file it replaces, has
-    /// only the set-ID bits that file's owner and group let it keep
-    /// (`fsops::staged_inherited_mode`). A mapping entry's mode is its own.
-    fn final_mode(&self, stage: &File, meta: &crate::proto::Meta, flags: u8) -> u32 {
-        match self.replaced {
-            Some(replaced) if self.metadata.overrides.is_none_or(|o| o.mode.is_none()) => {
-                crate::fsops::staged_inherited_mode(stage, replaced, meta, flags)
-            }
-            _ => meta.mode,
-        }
+    /// The file whose mode the stage takes, keeping the set-ID bits its
+    /// final owner and group allow (`fsops::with_kept_set_id`), unless a
+    /// mapping entry gives it a mode of its own.
+    fn replaced(&self) -> Option<crate::fsops::Replaced> {
+        self.replaced
+            .filter(|_| self.metadata.overrides.is_none_or(|o| o.mode.is_none()))
     }
 }
 impl Drop for Destination {
@@ -470,19 +465,14 @@ impl FileSession {
                                 // file's mode, it keeps the set-ID bits its
                                 // owner and group allow.
                                 stream.file.sync_all()?;
-                                let mut replacement = overlaid(&current, &meta, flags);
-                                let inherited = flags & crate::proto::flags::MODE == 0;
-                                let flags =
-                                    crate::proto::flags::MODE | crate::proto::flags::TIMES | flags;
-                                if inherited {
-                                    replacement.mode = crate::fsops::staged_inherited_mode(
-                                        &stream.file,
-                                        crate::fsops::Replaced::from(&current),
-                                        &replacement,
-                                        flags,
-                                    );
-                                }
-                                crate::fsops::set_meta_file(&stream.file, &replacement, flags)?;
+                                let replaced = (flags & crate::proto::flags::MODE == 0)
+                                    .then(|| crate::fsops::Replaced::from(&current));
+                                crate::fsops::set_replacement_meta_file(
+                                    &stream.file,
+                                    &overlaid(&current, &meta, flags),
+                                    crate::proto::flags::MODE | crate::proto::flags::TIMES | flags,
+                                    replaced,
+                                )?;
                                 destination.root.replace_regular_if_same(
                                     &destination.temporary,
                                     &destination.target,
@@ -514,16 +504,18 @@ impl FileSession {
                         None => None,
                     };
                     match with_overrides(&stream.file, base, destination.metadata.overrides)? {
-                        Some((mut meta, flags)) => {
-                            meta.mode = destination.final_mode(&stream.file, &meta, flags);
-                            crate::fsops::set_meta_file(&stream.file, &meta, flags)?
-                        }
+                        Some((meta, flags)) => crate::fsops::set_replacement_meta_file(
+                            &stream.file,
+                            &meta,
+                            flags,
+                            destination.replaced(),
+                        )?,
                         None => {
-                            let meta = crate::proto::Meta {
-                                mode: destination.mode,
-                                ..Default::default()
-                            };
-                            let mode = destination.final_mode(&stream.file, &meta, 0);
+                            let mode = crate::fsops::with_kept_set_id(
+                                &stream.file,
+                                destination.mode,
+                                destination.replaced(),
+                            )?;
                             stream.file.set_permissions(Permissions::from_mode(mode))?;
                             crate::fsops::access_changed(&stream.file);
                         }

@@ -73,7 +73,15 @@ pub(crate) fn keep_existing(
     }
     #[cfg(debug_assertions)]
     fail_set_meta_for_test(place.label)?;
-    let set = set_meta_file_inner(file, keeping.handle, meta, flags, current, false, true);
+    let set = set_meta_file_inner(
+        file,
+        keeping.handle,
+        meta,
+        flags,
+        current,
+        (false, true),
+        None,
+    );
     match keeping.setting {
         Some(doing) => set.with_context(|| format!("{doing} {}", place.label.display()))?,
         None => set?,

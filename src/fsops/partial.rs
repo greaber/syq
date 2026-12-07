@@ -2578,14 +2578,15 @@ impl FsOps {
                 return Ok(identity);
             }
             let mut put = put.clone();
-            self.resolve_publication(
+            let replaced = self.resolve_publication(
                 &rooted,
                 &mut put.meta,
                 &mut put.flags,
                 &mut None,
                 put.scanned,
             )?;
-            let stage = self.create_small_stage(&put, rooted)?;
+            let mut stage = self.create_small_stage(&put, rooted)?;
+            stage.replaced = replaced;
             self.write_small_stage(&put, None, &stage, None)?;
             let published = self.publish_small_stage(&put, &stage)?;
             return self.finish_small_stage(&put, stage, published);
@@ -3407,12 +3408,14 @@ impl FsOps {
             .then(|| {
                 let (mut meta, mut flags) = (meta.clone(), flags);
                 self.resolve_publication(target, &mut meta, &mut flags, &mut None, scanned)
-                    .map(|()| (meta, flags))
+                    .map(|replaced| (meta, flags, replaced))
             })
             .transpose()?;
-        let (meta, flags) = resolved
+        let (meta, flags, replaced) = resolved
             .as_ref()
-            .map_or((meta, flags), |(meta, flags)| (meta, *flags));
+            .map_or((meta, flags, None), |(meta, flags, replaced)| {
+                (meta, *flags, *replaced)
+            });
         // A sidecar with no metadata read, as one resumed from an earlier
         // attempt or written by a whole-file local copy, is checked
         // whatever it is on.
@@ -3423,8 +3426,10 @@ impl FsOps {
         }
 
         match &created {
-            Some(created) => set_meta_written_file_for_publication(&file, meta, flags, created),
-            None => set_meta_file_for_publication(&file, meta, flags),
+            Some(created) => {
+                set_meta_written_file_for_publication(&file, meta, flags, created, replaced)
+            }
+            None => set_meta_file_for_publication(&file, meta, flags, replaced),
         }
         .with_context(|| format!("set metadata {}", src.display()))?;
         require_safe_rooted_named_partial(&target.root, &src_relative, &src, &file)?;
@@ -3456,7 +3461,7 @@ impl FsOps {
         crate::inode_metadata::finish_publication(
             &file,
             meta.inode_metadata.as_deref(),
-            meta.mode,
+            with_kept_set_id(&file, meta.mode, replaced)?,
         )?;
         let identity = match &created {
             Some(created) => Ok(known_identity(created, flags)),
@@ -5150,13 +5155,33 @@ fn fail_writer_close_for_test(label: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn set_meta_file(f: &File, meta: &Meta, flags: u8) -> Result<()> {
+    set_replacement_meta_file(f, meta, flags, None)
+}
+
+/// The same for a file that takes the mode of `replaced`, the file it
+/// replaces, and keeps those of its set-ID bits that the owner and group
+/// it ends with allow (`with_kept_set_id`).
+pub(crate) fn set_replacement_meta_file(
+    f: &File,
+    meta: &Meta,
+    flags: u8,
+    replaced: Option<Replaced>,
+) -> Result<()> {
     if flags & (flags::MODE | flags::OWNER | flags::GROUP | flags::TIMES) == 0
         && meta.inode_metadata.is_none()
     {
         return Ok(());
     }
     let current = f.metadata()?;
-    set_meta_file_known(f, meta, flags, &current)
+    set_meta_file_inner(
+        f,
+        keep::Handle::Open,
+        meta,
+        flags,
+        &current,
+        (false, true),
+        replaced,
+    )
 }
 
 pub(super) fn set_meta_file_known(
@@ -5165,7 +5190,15 @@ pub(super) fn set_meta_file_known(
     flags: u8,
     current: &fs::Metadata,
 ) -> Result<()> {
-    set_meta_file_inner(f, keep::Handle::Open, meta, flags, current, false, true)
+    set_meta_file_inner(
+        f,
+        keep::Handle::Open,
+        meta,
+        flags,
+        current,
+        (false, true),
+        None,
+    )
 }
 
 /// Set a written file's metadata from the metadata read when it was created.
@@ -5178,7 +5211,15 @@ pub(super) fn set_meta_written_file(
     flags: u8,
     created: &fs::Metadata,
 ) -> Result<()> {
-    set_meta_file_inner(f, keep::Handle::Open, meta, flags, created, false, false)
+    set_meta_file_inner(
+        f,
+        keep::Handle::Open,
+        meta,
+        flags,
+        created,
+        (false, false),
+        None,
+    )
 }
 
 /// Give an existing file `--in-place=update` wrote its final metadata,
@@ -5208,40 +5249,62 @@ pub(super) fn finish_updated_metadata(
         .with_context(|| format!("set metadata {}", target.label.display()))
 }
 
-pub(super) fn set_meta_file_for_publication(f: &File, meta: &Meta, flags: u8) -> Result<()> {
+/// Set the metadata of a staged file about to be published, which takes
+/// the mode of `replaced`, the file it replaces, with the set-ID bits its
+/// final owner and group allow (`with_kept_set_id`).
+pub(super) fn set_meta_file_for_publication(
+    f: &File,
+    meta: &Meta,
+    flags: u8,
+    replaced: Option<Replaced>,
+) -> Result<()> {
     set_meta_file_inner(
         f,
         keep::Handle::Open,
         meta,
         flags,
         &f.metadata()?,
-        true,
-        true,
+        (true, true),
+        replaced,
     )
 }
 
-/// The same for a staged file about to be published.
+/// The same from the metadata read when it was created
+/// (`set_meta_written_file`).
 pub(super) fn set_meta_written_file_for_publication(
     f: &File,
     meta: &Meta,
     flags: u8,
     created: &fs::Metadata,
+    replaced: Option<Replaced>,
 ) -> Result<()> {
-    set_meta_file_inner(f, keep::Handle::Open, meta, flags, created, true, false)
+    set_meta_file_inner(
+        f,
+        keep::Handle::Open,
+        meta,
+        flags,
+        created,
+        (true, false),
+        replaced,
+    )
 }
 
 /// Apply `meta` under `flags` to the file `f` refers to, whose metadata
-/// `current` was read through it, through `f` alone. A `Handle::Path`
-/// handle on Linux goes through the calls that take a handle with an empty
-/// path, and cannot set times; an open descriptor through the plain ones.
+/// `current` was read through it, through `f` alone, `before_publication`
+/// of a staged file or not, with `times_current` when `current` was read
+/// after the last write. A `Handle::Path` handle on Linux goes through the
+/// calls that take a handle with an empty path, and cannot set times; an
+/// open descriptor through the plain ones. A file that takes the mode of
+/// `replaced` gets the set-ID bits its owner and group allow once they are
+/// set (`with_kept_set_id`).
 pub(super) fn set_meta_file_inner(
     f: &File,
     handle: keep::Handle,
     meta: &Meta,
     flags: u8,
     current: &fs::Metadata,
-    before_publication: bool,
-    times_current: bool,
+    (before_publication, times_current): (bool, bool),
+    replaced: Option<Replaced>,
 ) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     // macOS mode and ACL must change together. Keep private staging
@@ -5278,6 +5341,7 @@ pub(super) fn set_meta_file_inner(
     if owner_changed {
         super::access_changed(f);
     }
+    let mode = with_kept_set_id(f, meta.mode, replaced)?;
     #[cfg(debug_assertions)]
     if before_publication && atomic_acl_mode && owner_changed {
         test_race_barrier(
@@ -5304,7 +5368,7 @@ pub(super) fn set_meta_file_inner(
     let narrowed = crate::inode_metadata::apply_acls(
         f,
         meta.inode_metadata.as_deref(),
-        meta.mode,
+        mode,
         flags & flags::MODE != 0,
     )?;
     if flags & flags::MODE != 0 && !atomic_acl_mode {
@@ -5313,7 +5377,7 @@ pub(super) fn set_meta_file_inner(
         // chown, which clears them, and when the metadata predates a write,
         // which clears them for an unprivileged writer.
         let cur = narrowed.unwrap_or(current.mode() & 0o7777);
-        let want = meta.mode & 0o7777;
+        let want = mode & 0o7777;
         if cur != want || ((owner_changed || !times_current) && want & 0o6000 != 0) {
             if path_handle {
                 set_mode_handle(f, want)?;
@@ -5327,10 +5391,10 @@ pub(super) fn set_meta_file_inner(
         crate::inode_metadata::apply_after_acls_before_publication(
             f,
             meta.inode_metadata.as_deref(),
-            meta.mode,
+            mode,
         )
     } else {
-        crate::inode_metadata::apply_after_acls(f, meta.inode_metadata.as_deref(), meta.mode)
+        crate::inode_metadata::apply_after_acls(f, meta.inode_metadata.as_deref(), mode)
     }
 }
 

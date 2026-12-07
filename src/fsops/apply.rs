@@ -1372,7 +1372,15 @@ pub(super) fn set_meta_handle_known(
     flags: u8,
     current: &fs::Metadata,
 ) -> Result<()> {
-    set_meta_file_inner(file, keep::Handle::Path, meta, flags, current, false, true)
+    set_meta_file_inner(
+        file,
+        keep::Handle::Path,
+        meta,
+        flags,
+        current,
+        (false, true),
+        None,
+    )
 }
 
 pub(crate) use syq_rooted::set_mode_handle;

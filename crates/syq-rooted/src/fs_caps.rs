@@ -772,10 +772,11 @@ pub fn distrust_owners_for_test() -> impl Drop {
 /// Whether the filesystem `file` is on is a local one that shows a file this
 /// process creates as owned by the account it runs as, and a new file's
 /// group as the platform's rule gives it: ext4, XFS, btrfs, ZFS, tmpfs,
-/// overlayfs and f2fs on Linux, APFS and HFS+ on macOS. On network, FUSE and
-/// other filesystems, such as NFS that squashes root, SSHFS without uid
-/// mapping or CIFS mounted with `uid=`, the owner is learned from what this
-/// process creates there (`rooted::created_owner`). Debug builds given
+/// overlayfs and f2fs on Linux, APFS and HFS+ on macOS unless mounted to
+/// ignore ownership. On network, FUSE and other filesystems, such as NFS
+/// that squashes root, SSHFS without uid mapping or CIFS mounted with
+/// `uid=`, the owner is learned from what this process creates there
+/// (`rooted::created_owner`). Debug builds given
 /// another account to compare owners with (`SYQ_TEST_OWN_UID`) stand in for
 /// such a filesystem everywhere.
 pub fn reports_owners_faithfully(file: &File) -> bool {
@@ -796,13 +797,21 @@ pub fn reports_owners_faithfully(file: &File) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        matches!(file_system.kind(), b"apfs" | b"hfs")
+        macos_reports_owners_faithfully(file_system.kind(), file_system.flags())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = file_system;
         false
     }
+}
+
+/// Of macOS filesystems, APFS and HFS+ report owners faithfully, unless
+/// mounted to ignore ownership ("Ignore ownership on this volume"), which
+/// shows every file as the viewer's.
+#[cfg(target_os = "macos")]
+fn macos_reports_owners_faithfully(kind: &[u8], flags: u32) -> bool {
+    matches!(kind, b"apfs" | b"hfs") && flags & libc::MNT_IGNORE_OWNERSHIP as u32 == 0
 }
 
 /// Whether the filesystem at `path` shows every file with an owner and mode
@@ -1410,6 +1419,21 @@ mod tests {
             b"apfs",
             libc::MNT_IGNORE_OWNERSHIP as u32
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apfs_and_hfs_report_owners_unless_ownership_is_ignored() {
+        for kind in [&b"apfs"[..], b"hfs"] {
+            assert!(macos_reports_owners_faithfully(kind, 0));
+            assert!(!macos_reports_owners_faithfully(
+                kind,
+                libc::MNT_IGNORE_OWNERSHIP as u32
+            ));
+        }
+        for kind in [&b"nfs"[..], b"smbfs", b"msdos", b"macfuse"] {
+            assert!(!macos_reports_owners_faithfully(kind, 0));
+        }
     }
 
     #[test]

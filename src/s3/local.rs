@@ -885,7 +885,7 @@ pub(super) fn symlink_metadata(
 // Use the file we wrote, so replacement of a temporary pathname cannot redirect
 // chmod, chown or timestamp restoration to a different inode. Without -p, a
 // file that replaces `replaced` takes its mode, keeping a set-ID bit only
-// with its owner or group (`fsops::staged_inherited_mode`), and a new file
+// with its owner or group (`fsops::with_kept_set_id`), and a new file
 // gets its object's permission bits limited as creating it would limit them,
 // by the bits `permitted` returns: its directory's default ACL, or else the
 // umask.
@@ -919,13 +919,14 @@ pub(super) fn apply_file_metadata(
         mtime: metadata.mtime,
         mtime_nsec: metadata.nsec,
     };
-    if !args.perms && explicit.mode.is_none() {
+    let inherits = !args.perms && explicit.mode.is_none();
+    if inherits {
         meta.mode = match replaced {
-            Some(replaced) => crate::fsops::staged_inherited_mode(file, replaced, &meta, flags),
+            Some(replaced) => replaced.mode & 0o7777,
             None => metadata.mode & 0o777 & permitted()?,
         };
     }
-    crate::fsops::set_meta_file(file, &meta, flags)
+    crate::fsops::set_replacement_meta_file(file, &meta, flags, replaced.filter(|_| inherits))
 }
 
 #[cfg(test)]

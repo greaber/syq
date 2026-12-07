@@ -320,6 +320,47 @@ fn replacements_keep_set_id_bits_only_with_their_owner_and_group() {
     }
 }
 
+/// On Linux a new file takes this process's group, not that of a
+/// directory that is not setgid: replacing a file of this process's group
+/// in a directory of another group keeps its setgid bit, small or large.
+#[cfg(target_os = "linux")]
+#[test]
+fn replacements_in_another_groups_directory_keep_setgid_for_their_own_group() {
+    let Some(group) = another_group() else {
+        eprintln!("skipped: this process has no second group");
+        return;
+    };
+    let t = Tmp::new();
+    let dst = t.path("dst");
+    fs::create_dir(&dst).unwrap();
+    std::os::unix::fs::chown(&dst, None, Some(group)).unwrap();
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+    let own_group = unsafe { libc::getegid() };
+    for (name, size) in [("small", 100), ("large", 3 << 20)] {
+        write(&t.path("src").join(name), &prng(size, 1));
+        write(&dst.join(name), &prng(size, 2));
+        std::os::unix::fs::chown(dst.join(name), None, Some(own_group)).unwrap();
+        fs::set_permissions(dst.join(name), fs::Permissions::from_mode(0o6755)).unwrap();
+        set_mtime(&dst.join(name), 1_600_000_000);
+    }
+    let output = native_copy_with_umask(
+        0o022,
+        &[
+            "cp",
+            "-q",
+            "--srcs-in",
+            &t.s("src"),
+            "--into",
+            dst.to_str().unwrap(),
+        ],
+    );
+    assert_output_ok(&output);
+    for name in ["small", "large"] {
+        assert_eq!(read(&dst.join(name)), read(&t.path("src").join(name)));
+        assert_eq!(permission_bits(&dst.join(name)), 0o6755, "{name}");
+    }
+}
+
 /// The default ACL of `directory`, as the kernel stores one: (tag,
 /// permissions, id) entries.
 #[cfg(target_os = "linux")]
