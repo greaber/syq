@@ -86,7 +86,12 @@ pub(crate) fn run(argv: &[OsString]) -> Result<i32> {
     let request = crate::cli::mv::parse(argv).map_err(usage)?;
     let copy = &request.copy;
     check_same_endpoint(copy).map_err(usage)?;
-    let local = copy.s3.is_none() && copy.locations.iter().all(|location| !location.is_remote());
+    let local = copy.storage.options.is_none()
+        && copy
+            .native
+            .locations
+            .iter()
+            .all(|location| !location.is_remote());
     // A base directory that cannot be resolved is the copy's to report.
     if let Some(local) = local.then(|| Local::new(copy)).flatten() {
         local.check_overlap()?;
@@ -104,7 +109,7 @@ pub(crate) fn run(argv: &[OsString]) -> Result<i32> {
 /// bucket, could write a source onto itself before removing it. A server is
 /// the same whatever user or port reaches it, and its name ignores case.
 fn check_same_endpoint(copy: &Args) -> Result<()> {
-    let (target, sources) = copy.locations.split_last().expect("copy target");
+    let (target, sources) = copy.native.locations.split_last().expect("copy target");
     let Some(from) = sources.first().and_then(|source| source.host.as_deref()) else {
         return Ok(());
     };
@@ -119,9 +124,10 @@ fn check_same_endpoint(copy: &Args) -> Result<()> {
         _ => return Ok(()),
     }
     let base = copy
-        .native_source_root
+        .native
+        .source_root
         .as_deref()
-        .or(copy.native_source_cwd.as_deref())
+        .or(copy.native.source_cwd.as_deref())
         .unwrap_or(b"");
     let target = key(b"", &target.path);
     for source in sources {
@@ -314,10 +320,10 @@ impl<'a> Local<'a> {
         let destination_policy = policy(copy.follows_native_destination_paths());
         // Absolute sources ignore -C, as the copy and the removal do, so an
         // unused -C that does not resolve skips no check.
-        let relative = copy.locations[..copy.locations.len() - 1]
+        let relative = copy.native.locations[..copy.native.locations.len() - 1]
             .iter()
             .any(|source| !expand(&source.path).starts_with(b"/"));
-        let base = match (&copy.native_source_root, &copy.native_source_cwd) {
+        let base = match (&copy.native.source_root, &copy.native.source_cwd) {
             (Some(root), _) => Some((resolve_directory(&expand(root), source_policy)?, true)),
             (None, Some(cwd)) if relative => {
                 Some((resolve_directory(&expand(cwd), source_policy)?, false))
@@ -333,15 +339,15 @@ impl<'a> Local<'a> {
     }
 
     fn sources(&self) -> &'a [Location] {
-        &self.copy.locations[..self.copy.locations.len() - 1]
+        &self.copy.native.locations[..self.copy.native.locations.len() - 1]
     }
 
     fn target(&self) -> Vec<u8> {
-        expand_destination(&self.copy.locations.last().expect("copy target").path)
+        expand_destination(&self.copy.native.locations.last().expect("copy target").path)
     }
 
     fn target_label(&self) -> PathBuf {
-        label(&self.copy.locations.last().expect("copy target").path)
+        label(&self.copy.native.locations.last().expect("copy target").path)
     }
 
     /// A source's final component, not followed, as `syq rm` selects it.
@@ -372,7 +378,7 @@ impl<'a> Local<'a> {
 
     fn landing(&self) -> Result<Option<Landing>> {
         let target = self.target();
-        if self.copy.placement == Placement::As {
+        if self.copy.native.placement == Placement::As {
             let entry = OperatorFinalComponent::Entry {
                 follow_symlink: false,
             };
@@ -550,7 +556,7 @@ impl<'a> Local<'a> {
         let Some(landing) = landing.filter(|_| !roots.is_empty()) else {
             return Ok(());
         };
-        let target = label(&self.copy.locations.last().expect("copy target").path);
+        let target = label(&self.copy.native.locations.last().expect("copy target").path);
         let by_id: HashMap<Id, usize> = roots
             .iter()
             .enumerate()
@@ -713,7 +719,7 @@ impl<'a> Local<'a> {
         }
 
         // The directory that receives the renamed entries.
-        let (container, name) = if copy.placement == Placement::As {
+        let (container, name) = if copy.native.placement == Placement::As {
             let name = crate::cli::native_basename(&target)?;
             let parent = &target[..target.len() - name.len()];
             let parent = if parent.is_empty() { b"." } else { parent };
@@ -739,7 +745,7 @@ impl<'a> Local<'a> {
             _ => return None,
         };
         let exists = missing.is_empty();
-        match (copy.target_existence, name.is_some()) {
+        match (copy.native.target_existence, name.is_some()) {
             // --into-new needs a new directory; --into-existing needs one
             // that exists.
             (Existence::New, false) if exists => return None,
@@ -777,7 +783,7 @@ impl<'a> Local<'a> {
         Some(Plan {
             renames,
             nearest,
-            fresh: copy.target_existence == Existence::New && name.is_none(),
+            fresh: copy.native.target_existence == Existence::New && name.is_none(),
             missing,
         })
     }

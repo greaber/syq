@@ -36,7 +36,7 @@ fn named(location: &Location) -> bool {
 /// The route of `args`, from its endpoints alone. The checks of each route
 /// (`refuse_options` and the route's own) decide whether it can carry them.
 pub(crate) fn classify(args: &Args) -> Route {
-    let Some((destination, sources)) = args.locations.split_last() else {
+    let Some((destination, sources)) = args.native.locations.split_last() else {
         return Route::Own;
     };
     if sources.iter().any(named) {
@@ -83,11 +83,11 @@ impl Opt {
             Opt::Rsh => args.rsh.is_some(),
             Opt::SyqPath => args.syq_path.is_some(),
             Opt::NoBootstrap => args.no_bootstrap,
-            Opt::Detach => args.detach,
-            Opt::Relay => args.relay,
-            Opt::RestrictedGrant => args.restricted_grant.is_some(),
-            Opt::PeerAuth => args.peer_auth != PeerAuth::Restricted,
-            Opt::CoordinateAt(allowed) => !allowed.contains(&args.coordinate_at),
+            Opt::Detach => args.route.detach,
+            Opt::Relay => args.route.relay,
+            Opt::RestrictedGrant => args.receiver.restricted_grant.is_some(),
+            Opt::PeerAuth => args.route.peer_auth != PeerAuth::Restricted,
+            Opt::CoordinateAt(allowed) => !allowed.contains(&args.route.coordinate_at),
             Opt::NoTcpEncryption => args.no_tcp_encryption,
         }
     }

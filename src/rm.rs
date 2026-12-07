@@ -123,20 +123,21 @@ fn hold_move_for_test(_phase: &str) -> Result<()> {
 }
 
 pub fn run(mut args: Args) -> Result<i32> {
-    let listed = match args.move_fd {
+    let listed = match args.native.move_fd {
         Some(fd) => match list_for_move(&args, fd)? {
             Some(listed) => Some(listed),
             None => return Ok(0),
         },
         None => None,
     };
-    let selectors_total = args.locations.len() as u64;
+    let selectors_total = args.native.locations.len() as u64;
     let remote = args
+        .native
         .locations
         .first()
         .is_some_and(|location| location.is_remote());
     let show_progress = !args.no_progress && !args.quiet && !args.dry_run;
-    let progress = Progress::new(show_progress, args.progress, args.width);
+    let progress = Progress::new(show_progress, args.progress, args.output.width);
     let progress = {
         let mut value = Arc::try_unwrap(progress).ok().expect("fresh progress");
         value.rm = true;
@@ -261,8 +262,8 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Arc<crate::native_rm::Li
         let (endpoint, selections) = endpoint_and_selections(args)?;
         let mut connection = connect_ctl(&endpoint, args)?;
         connection.native_remove(
-            args.native_rm_cwd.as_deref(),
-            args.native_rm_root.as_deref(),
+            args.native.rm_cwd.as_deref(),
+            args.native.rm_root.as_deref(),
             &selections,
             args.follows_native_source_paths(),
             true,
@@ -302,17 +303,17 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Arc<crate::native_rm::Li
 }
 
 fn workers(args: &Args) -> usize {
-    if args.connections_default {
+    if args.transfer.connections_default {
         0
     } else {
-        args.connections
+        args.transfer.connections
     }
 }
 
 fn endpoint_and_selections(
     args: &Args,
 ) -> Result<(crate::conn::Endpoint, Vec<NativeRemoveSelection>)> {
-    let locs = &args.locations;
+    let locs = &args.native.locations;
     for location in locs {
         if !location.same_host(&locs[0]) {
             bail!("all paths must be on the same host");
@@ -323,7 +324,7 @@ fn endpoint_and_selections(
         .iter()
         .map(|location| NativeRemoveSelection {
             path: location.path.clone(),
-            kind: if args.clean_partials {
+            kind: if args.native.clean_partials {
                 NativeRemoveKind::Partials
             } else {
                 match location.selection {
@@ -371,8 +372,8 @@ fn run_remove(
         Ok(())
     };
     let (cwd, root) = (
-        args.native_rm_cwd.as_deref(),
-        args.native_rm_root.as_deref(),
+        args.native.rm_cwd.as_deref(),
+        args.native.rm_root.as_deref(),
     );
     let follow = args.follows_native_source_paths();
     match listed {

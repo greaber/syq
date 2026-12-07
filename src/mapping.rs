@@ -275,10 +275,10 @@ pub(crate) fn parsed_manifest(
 /// Reuse an already validated in-process mapping without a JSON round trip.
 pub(crate) fn load(args: &crate::cli::Args) -> Result<std::sync::Arc<ParsedManifest>> {
     use std::io::Read;
-    if let Some(parsed) = &args.parsed_mapping {
+    if let Some(parsed) = &args.mapping.parsed {
         return Ok(parsed.clone());
     }
-    let path = args.native_mapping.as_deref().context("missing mapping")?;
+    let path = args.mapping.path.as_deref().context("missing mapping")?;
     let mut contents = Vec::new();
     if path == b"-" {
         std::io::stdin()
@@ -287,7 +287,7 @@ pub(crate) fn load(args: &crate::cli::Args) -> Result<std::sync::Arc<ParsedManif
     } else {
         crate::fsops::open_operator_file_read(
             path,
-            if args.native_follow {
+            if args.native.follow {
                 crate::proto::OperatorSymlinkPolicy::FollowAll
             } else {
                 crate::proto::OperatorSymlinkPolicy::Refuse

@@ -46,10 +46,14 @@ pub(super) fn trusts_absence(args: &Args) -> bool {
     // The object would be skipped by --only-existing, refused instead of kept
     // by keep, overwritten though newer by update-if-older, and judged by
     // --copy-if as if nothing were there.
-    if args.existing || args.ignore_existing || args.update || args.expressions.update.is_some() {
+    if args.existing
+        || args.ignore_existing
+        || args.update
+        || args.selection.expressions.update.is_some()
+    {
         return false;
     }
-    match args.if_exists {
+    match args.copy_policy.if_exists {
         // An object with the same contents is accepted, where a write that
         // must create its object would be refused.
         Some(IfExists::ErrorIfDifferent) => false,
@@ -79,7 +83,7 @@ pub(super) fn trusts_absence_of(args: &Args, key: &str) -> bool {
 /// without judging it, so their keys keep their HEADs, which leave only the
 /// time from each HEAD to its write.
 pub(super) fn trusts_empty_prefix(args: &Args) -> bool {
-    !(args.update || args.expressions.update.is_some())
+    !(args.update || args.selection.expressions.update.is_some())
 }
 
 /// Planned keys beneath a prefix worth one request to learn that it is

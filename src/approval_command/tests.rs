@@ -48,8 +48,8 @@ fn server_args(command: &[Vec<u8>]) -> crate::cli::Args {
     args.normalize();
     crate::persistence::mark_explicit_scope(&mut args).unwrap();
     args.read_copy_inputs().unwrap();
-    if args.native_mapping.is_some() {
-        args.mapping_contents = Some(std::sync::Arc::new(
+    if args.mapping.path.is_some() {
+        args.mapping.contents = Some(std::sync::Arc::new(
             std::sync::Arc::unwrap_or_clone(crate::mapping::load(&args).unwrap()).input,
         ));
     }
@@ -58,7 +58,7 @@ fn server_args(command: &[Vec<u8>]) -> crate::cli::Args {
 /// What the requesting server sends beside `args`' command.
 fn server_inputs(args: &crate::cli::Args) -> crate::directive::Inputs {
     crate::directive::Inputs {
-        ignore: args.ignore_lines.clone(),
+        ignore: args.selection.ignore_lines.clone(),
         mapping: crate::directive::mapping_authorization(args).unwrap(),
     }
 }
@@ -82,7 +82,7 @@ fn issued(command: &[Vec<u8>], inputs: crate::directive::Inputs) -> crate::direc
 const RECEIVED_AT: &[u8] = b"/home/me/runs";
 fn storage_request(command: &[Vec<u8>]) -> crate::s3::authorization::Request {
     let args = parse(command).unwrap();
-    crate::s3::authorization::request_for(&args, args.s3.as_ref().unwrap()).unwrap()
+    crate::s3::authorization::request_for(&args, args.storage.options.as_ref().unwrap()).unwrap()
 }
 
 #[test]
@@ -194,7 +194,8 @@ fn server_files_supply_only_their_own_contents() {
         let with_file = command(&argv);
         let mapped = receiving_command(&with_file, "laptop")
             .unwrap()
-            .native_mapping
+            .mapping
+            .path
             .is_some();
         let mapping = Some(crate::mapping::Authorization::from_contents(b"{}"));
         let inputs = crate::directive::Inputs {
@@ -289,10 +290,10 @@ fn derivation_ignores_this_machines_files() {
         "@laptop",
     ]);
     let args = parse_with(&upload, crate::cli::SourceProbe::AssumePipes).unwrap();
-    let plan = args.descriptor_copy.as_ref().unwrap();
+    let plan = args.streams.plan.as_ref().unwrap();
     let stream = crate::s3::stream::authorization_request(
         &args,
-        args.s3.as_ref().unwrap(),
+        args.storage.options.as_ref().unwrap(),
         plan.key.as_deref().unwrap(),
         plan.placement.existence,
     );
@@ -417,10 +418,10 @@ fn storage_removal_and_streams_derive_the_same_request() {
         "@laptop",
     ]);
     let args = parse(&stream).unwrap();
-    let plan = args.descriptor_copy.as_ref().unwrap();
+    let plan = args.streams.plan.as_ref().unwrap();
     let mut request = crate::s3::stream::authorization_request(
         &args,
-        args.s3.as_ref().unwrap(),
+        args.storage.options.as_ref().unwrap(),
         plan.key.as_deref().unwrap(),
         plan.placement.existence,
     );

@@ -119,8 +119,9 @@ impl Tuning {
         outage: Arc<Outage>,
     ) -> Self {
         let requests = Arc::new(Budget::new(
-            args.tuning_options.and_then(|t| t.s3_requests),
-            args.resource_limits
+            args.transfer.tuning_options.and_then(|t| t.s3_requests),
+            args.transfer
+                .resource_limits
                 .as_ref()
                 .and_then(|limits| limits.s3_requests),
         ));

@@ -164,8 +164,16 @@ fn args(options: &[&str]) -> Args {
 
 #[test]
 fn rsync_files_from_only_walks_listed_directories_with_explicit_recursion() {
-    assert!(!args(&["-a", "--files-from=list"]).recursive_explicit);
-    assert!(args(&["-ar", "--files-from=list"]).recursive_explicit);
+    assert!(
+        !args(&["-a", "--files-from=list"])
+            .selection
+            .recursive_explicit
+    );
+    assert!(
+        args(&["-ar", "--files-from=list"])
+            .selection
+            .recursive_explicit
+    );
     for delete in ["--delete", "--delete-after", "--delete-delay"] {
         let error =
             Args::try_parse_from(["syq", "--files-from=list", delete, "src", "dst"]).unwrap_err();
@@ -247,8 +255,11 @@ fn comparison_block_size_is_a_native_advanced_control() {
     )
     .unwrap();
     assert_eq!(args.block_size, 64 << 10);
-    assert!(!args.block_size_explicit);
-    assert_eq!(args.tuning_options.unwrap().request_size, Some(4 << 20));
+    assert!(!args.transfer.block_size_explicit);
+    assert_eq!(
+        args.transfer.tuning_options.unwrap().request_size,
+        Some(4 << 20)
+    );
     let error = parse_native_copy(
         &[
             "source",
@@ -270,7 +281,7 @@ fn comparison_block_size_is_a_native_advanced_control() {
             Args::parse_rsync(&["source", "destination", spelling, "128K"].map(OsString::from))
                 .unwrap();
         assert_eq!(args.block_size, 128 << 10);
-        assert!(args.block_size_explicit);
+        assert!(args.transfer.block_size_explicit);
         let error = Args::parse_rsync(
             &[
                 "source",
@@ -330,7 +341,7 @@ fn automatic_workers_have_only_the_requested_ceiling() {
         let mut argv: Vec<_> = ["source", "--as", "target"].map(OsString::from).into();
         argv.extend(extra.map(OsString::from));
         let args = parse_native_copy(&argv).unwrap();
-        assert!(args.connections_default);
+        assert!(args.transfer.connections_default);
         assert_eq!(args.automatic_worker_limit(), expected);
     }
 }
@@ -338,9 +349,9 @@ fn automatic_workers_have_only_the_requested_ceiling() {
 #[test]
 fn automatic_workers_still_respect_restricted_receiver_authority() {
     let mut args = native_engine_defaults();
-    args.restricted_grant = Some("signed grant".into());
+    args.receiver.restricted_grant = Some("signed grant".into());
     assert_eq!(args.automatic_worker_limit(), 128);
-    args.resource_limits = Some(crate::advanced::ResourceLimits {
+    args.transfer.resource_limits = Some(crate::advanced::ResourceLimits {
         workers: Some(3),
         ..Default::default()
     });
@@ -350,23 +361,23 @@ fn automatic_workers_still_respect_restricted_receiver_authority() {
 #[test]
 fn automatic_workers_respect_source_scope_but_not_full_account_ssh() {
     let mut args = native_engine_defaults();
-    args.source_directive = Some("signed source directive".into());
+    args.receiver.source_directive = Some("signed source directive".into());
     assert_eq!(args.automatic_worker_limit(), 128);
-    args.resource_limits = Some(crate::advanced::ResourceLimits {
+    args.transfer.resource_limits = Some(crate::advanced::ResourceLimits {
         workers: Some(3),
         ..Default::default()
     });
     assert_eq!(args.automatic_worker_limit(), 3);
-    args.resource_limits.as_mut().unwrap().workers = Some(1000);
+    args.transfer.resource_limits.as_mut().unwrap().workers = Some(1000);
     assert_eq!(args.automatic_worker_limit(), 128);
     // Account-authorized copies use a primed ordinary RemoteSpec instead of
     // the source's enrolled receiver.
-    args.source_directive = None;
+    args.receiver.source_directive = None;
     args.auth_from =
         crate::cli::AuthFrom::Provider(crate::auth_from::Provider::Return("laptop".into()));
-    args.direct_source = Some(Box::new(crate::conn::RemoteSpec::local_receiver(true)));
+    args.route.direct_source = Some(Box::new(crate::conn::RemoteSpec::local_receiver(true)));
     assert_eq!(args.automatic_worker_limit(), 1000);
-    args.resource_limits = None;
+    args.transfer.resource_limits = None;
     assert_eq!(args.automatic_worker_limit(), usize::MAX);
 }
 
@@ -376,7 +387,7 @@ fn resource_limits_keep_automatic_workers_and_reject_conflicts() {
         &["source", "--as", "target", "--resource-limits=workers=3"].map(OsString::from),
     )
     .unwrap();
-    assert!(args.connections_default);
+    assert!(args.transfer.connections_default);
     assert_eq!(args.automatic_worker_limit(), 3);
     for extra in [
         "--performance-tuning=workers=3",
@@ -433,7 +444,7 @@ fn advanced_groups_separate_limits_tuning_and_integrity() {
         .map(OsString::from),
     )
     .unwrap();
-    let tuning = args.tuning_options.unwrap();
+    let tuning = args.transfer.tuning_options.unwrap();
     assert_eq!(tuning.s3_requests, Some(4));
     assert_eq!(tuning.s3_object_workers, Some(3));
     assert_eq!(
@@ -443,14 +454,14 @@ fn advanced_groups_separate_limits_tuning_and_integrity() {
             .unwrap(),
         tuning
     );
-    assert_eq!(args.bwlimit_bytes, 1 << 20);
+    assert_eq!(args.transfer.bwlimit_bytes, 1 << 20);
     assert!(args.checksum);
-    assert!(args.transfer_integrity);
+    assert!(args.hashing.transfer_integrity);
     assert_eq!(
-        args.transfer_hash_type,
+        args.hashing.transfer_hash_type,
         Some(crate::hashing::HashAlgorithm::Sha256)
     );
-    let options = args.s3.unwrap();
+    let options = args.storage.options.unwrap();
     assert_eq!(options.concurrency, 2);
     assert_eq!(options.part_size, 8 << 20);
     for flags in [
@@ -495,8 +506,11 @@ fn rsync_hash_controls_use_syq_prefix() {
     ])
     .unwrap();
     parsed.apply_advanced().unwrap();
-    assert_eq!(parsed.hash_algorithm, crate::hashing::HashAlgorithm::Xxh3);
-    assert!(parsed.transfer_integrity);
+    assert_eq!(
+        parsed.hashing.algorithm,
+        crate::hashing::HashAlgorithm::Xxh3
+    );
+    assert!(parsed.hashing.transfer_integrity);
     for option in [
         "--hash-algorithm=md5",
         "--transfer-integrity",
@@ -540,8 +554,12 @@ fn unencrypted_tcp_checks_payloads_unless_transfer_is_chosen() {
             Args::parse_rsync(&os(&rsync)).unwrap(),
         ] {
             assert_eq!(args.no_tcp_encryption, !encrypted);
-            assert_eq!(args.transfer_integrity, expected.is_some(), "{transfer:?}");
-            assert_eq!(args.transfer_hash_type, expected, "{transfer:?}");
+            assert_eq!(
+                args.hashing.transfer_integrity,
+                expected.is_some(),
+                "{transfer:?}"
+            );
+            assert_eq!(args.hashing.transfer_hash_type, expected, "{transfer:?}");
         }
     }
     // The comparison algorithm stays independent of transport encryption.
@@ -554,7 +572,7 @@ fn unencrypted_tcp_checks_payloads_unless_transfer_is_chosen() {
     ]))
     .unwrap();
     assert!(args.checksum);
-    assert_eq!(args.hash_algorithm, Xxh3);
+    assert_eq!(args.hashing.algorithm, Xxh3);
 }
 
 #[test]
@@ -574,8 +592,8 @@ fn native_copy_policies_lower_to_the_shared_engine() {
     .map(std::ffi::OsString::from);
     let mut args = parse_native_copy(&argv).unwrap();
     args.read_copy_inputs().unwrap();
-    assert!(args.native_follow);
-    assert_eq!(args.ignore_lines, ["*.tmp", "!keep.tmp"]);
+    assert!(args.native.follow);
+    assert_eq!(args.selection.ignore_lines, ["*.tmp", "!keep.tmp"]);
     assert!(args.perms);
     assert!(args.owner);
     assert!(args.group);
@@ -601,13 +619,13 @@ fn native_inplace_is_refused_naming_in_place_new_and_rsync_inplace_updates_in_pl
         .map(std::ffi::OsString::from);
         let args = parse_native_copy(&argv).unwrap();
         assert!(args.inplace, "{mode}");
-        assert_eq!(args.in_place_update, update, "{mode}");
+        assert_eq!(args.copy_policy.in_place_update, update, "{mode}");
     }
     let args = Args::parse_args(
         &["rsync", "--inplace", "source", "destination"].map(std::ffi::OsString::from),
     )
     .unwrap();
-    assert!(args.inplace && args.in_place_update);
+    assert!(args.inplace && args.copy_policy.in_place_update);
 }
 
 #[test]
@@ -621,17 +639,17 @@ fn native_directional_follow_is_distinct_from_the_umbrella() {
     ]
     .map(std::ffi::OsString::from);
     let args = parse_native_copy(&argv).unwrap();
-    assert!(!args.native_follow);
-    assert!(args.native_follow_src);
-    assert!(args.native_follow_dst);
+    assert!(!args.native.follow);
+    assert!(args.native.follow_src);
+    assert!(args.native.follow_dst);
     assert!(args.follows_native_source_paths());
     assert!(args.follows_native_destination_paths());
 
     let argv = ["--follow", "source", "--into", "destination"].map(std::ffi::OsString::from);
     let args = parse_native_copy(&argv).unwrap();
-    assert!(args.native_follow);
-    assert!(!args.native_follow_src);
-    assert!(!args.native_follow_dst);
+    assert!(args.native.follow);
+    assert!(!args.native.follow_src);
+    assert!(!args.native.follow_dst);
     assert!(args.follows_native_source_paths());
     assert!(args.follows_native_destination_paths());
 }
@@ -666,28 +684,29 @@ fn native_remote_controls_lower_to_the_shared_engine() {
     ]
     .map(std::ffi::OsString::from);
     let args = parse_native_copy(&argv).unwrap();
-    assert_eq!(args.coordinate_at, super::CoordinateAt::Dst);
+    assert_eq!(args.route.coordinate_at, super::CoordinateAt::Dst);
     assert_eq!(args.rsh.as_deref(), Some("ssh -J jump"));
     assert_eq!(args.syq_path.as_deref(), Some("/opt/syq"));
     assert!(!args.no_bootstrap);
     assert!(args.no_tcp);
     assert_eq!(args.tcp_ports, "49000-49010");
-    assert!(args.detach);
+    assert!(args.route.detach);
 }
 
 #[test]
 fn native_rm_named_paths_use_existing_file_selector_and_preserve_s3_marker_keys() {
     let argv = ["one", "--src=two", "--srcs", "three", "four"].map(std::ffi::OsString::from);
     let args = parse_native_rm(&argv).unwrap();
-    assert_eq!(args.locations.len(), 4);
+    assert_eq!(args.native.locations.len(), 4);
     assert!(args
+        .native
         .locations
         .iter()
         .all(|l| l.selection == SourceSelection::File));
     let argv =
         ["--on=s3://bucket", "foo/", "--s3-version-id=version"].map(std::ffi::OsString::from);
     let args = parse_native_rm(&argv).unwrap();
-    assert_eq!(args.locations[0].path, b"foo/");
+    assert_eq!(args.native.locations[0].path, b"foo/");
 }
 
 #[test]
@@ -716,7 +735,7 @@ fn pinned_s3_copy_source_keeps_its_exact_key() {
     ]
     .map(std::ffi::OsString::from);
     let args = parse_native_copy(&argv).unwrap();
-    assert_eq!(args.locations[0].path, b"reports");
+    assert_eq!(args.native.locations[0].path, b"reports");
 }
 
 #[test]
@@ -735,7 +754,7 @@ fn pinned_s3_copy_checks_decoded_delegated_keys() {
                 .then(|| OsString::from("0123456789abcdef"))
         })
     };
-    assert_eq!(parse("YWI/").unwrap().locations[0].path, b"ab?");
+    assert_eq!(parse("YWI/").unwrap().native.locations[0].path, b"ab?");
     let error = parse("YWIv").unwrap_err().to_string();
     assert!(error.contains("trailing /"), "{error}");
 }
@@ -935,9 +954,9 @@ fn native_remote_copy_default_placement_and_prune_guard() {
     ] {
         let argv = argv.into_iter().map(OsString::from).collect::<Vec<_>>();
         let args = parse_native_copy(&argv).unwrap();
-        assert_eq!(args.placement, Placement::Into);
-        assert_eq!(args.target_existence, Existence::Any);
-        assert_eq!(args.locations.last().unwrap().path, b".");
+        assert_eq!(args.native.placement, Placement::Into);
+        assert_eq!(args.native.target_existence, Existence::Any);
+        assert_eq!(args.native.locations.last().unwrap().path, b".");
         let pruning = argv;
         // Mapping has a separate clap-level conflict with --prune.
         if pruning.iter().any(|arg| arg == "--mapping") {
@@ -975,17 +994,26 @@ fn native_operational_options_may_follow_destination_arguments() {
     ]
     .map(std::ffi::OsString::from);
     let args = parse_native_copy(&argv).unwrap();
-    assert_eq!(args.placement, Placement::Into);
-    assert_eq!(args.locations.len(), 2);
-    assert_eq!(args.locations[0].host.as_deref(), Some("source.test"));
-    assert_eq!(args.locations[0].path, b"one");
-    assert_eq!(args.locations[0].selection, SourceSelection::NamedNoFollow);
-    assert_eq!(args.native_source_cwd.as_deref(), Some(&b"base"[..]));
-    assert!(args.native_source_root.is_none());
-    assert_eq!(args.locations[1].host.as_deref(), Some("target.test"));
-    assert_eq!(args.locations[1].path, b"dest");
+    assert_eq!(args.native.placement, Placement::Into);
+    assert_eq!(args.native.locations.len(), 2);
+    assert_eq!(
+        args.native.locations[0].host.as_deref(),
+        Some("source.test")
+    );
+    assert_eq!(args.native.locations[0].path, b"one");
+    assert_eq!(
+        args.native.locations[0].selection,
+        SourceSelection::NamedNoFollow
+    );
+    assert_eq!(args.native.source_cwd.as_deref(), Some(&b"base"[..]));
+    assert!(args.native.source_root.is_none());
+    assert_eq!(
+        args.native.locations[1].host.as_deref(),
+        Some("target.test")
+    );
+    assert_eq!(args.native.locations[1].path, b"dest");
     assert!(args.dry_run);
-    assert!(args.native_follow_src);
+    assert!(args.native.follow_src);
 }
 
 #[test]
@@ -1032,7 +1060,10 @@ fn storage_authorization_is_explicit_and_preserves_provider_options() {
         assert!(
             matches!(args.auth_from, super::AuthFrom::Provider(crate::auth_from::Provider::Return(ref name)) if name == "laptop")
         );
-        assert_eq!(args.s3.unwrap().profile.as_deref(), Some("storage"));
+        assert_eq!(
+            args.storage.options.unwrap().profile.as_deref(),
+            Some("storage")
+        );
     }
     for mode in ["auto", "ssh", "alice@provider:2222"] {
         let error = parse_native_copy(&argv(&[
@@ -1069,7 +1100,7 @@ fn storage_callbacks_preserve_an_explicit_authorizer() {
         "@laptop",
     ]))
     .unwrap();
-    assert_eq!(args.stream_mapping_fd, Some(4));
+    assert_eq!(args.streams.mapping_fd, Some(4));
     assert!(
         matches!(args.auth_from, super::AuthFrom::Provider(crate::auth_from::Provider::Return(ref name)) if name == "laptop")
     );
@@ -1145,8 +1176,8 @@ fn native_mtime_matching_is_explicit_and_has_no_opt_out() {
         command.extend(["source", "--as", "destination"]);
         let args = parse_native_copy(&argv(&command)).unwrap();
         assert!(args.times);
-        assert_eq!(args.copy_mtime_metadata, explicit);
-        assert_eq!(args.stream_preserve_times, explicit);
+        assert_eq!(args.copy_policy.copy_mtime_metadata, explicit);
+        assert_eq!(args.streams.preserve_times, explicit);
         assert_eq!(
             args.matching_meta_flags() & crate::proto::flags::TIMES != 0,
             explicit
@@ -1202,8 +1233,8 @@ fn transfer_strategy_preserves_automatic_tuning_and_existing_defaults() {
                 Args::parse_rsync(&command)
             }
             .unwrap();
-            assert!(args.tuning_options.is_none());
-            assert!(args.connections_default);
+            assert!(args.transfer.tuning_options.is_none());
+            assert!(args.transfer.connections_default);
             for local in [false, true] {
                 let reuse = match strategy {
                     Some("whole-file") => false,
@@ -1211,7 +1242,8 @@ fn transfer_strategy_preserves_automatic_tuning_and_existing_defaults() {
                     _ => !local,
                 };
                 assert_eq!(
-                    args.transfer_strategy
+                    args.transfer
+                        .strategy
                         .unwrap_or_default()
                         .reuse_destination_blocks(local),
                     reuse,
@@ -1314,9 +1346,9 @@ fn rsync_whole_file_spellings_follow_last_option_and_keep_native_defaults_separa
         let mut command = argv(&flags);
         command.extend(argv(&["source", "destination"]));
         let args = Args::parse_rsync(&command).unwrap();
-        assert_eq!(args.transfer_strategy, Some(expected), "{flags:?}");
-        assert!(args.tuning_options.is_none());
-        assert!(args.connections_default);
+        assert_eq!(args.transfer.strategy, Some(expected), "{flags:?}");
+        assert!(args.transfer.tuning_options.is_none());
+        assert!(args.transfer.connections_default);
     }
     for flag in [
         "--transfer-strategy=whole-file",
@@ -1377,7 +1409,7 @@ fn account_auth_selection_is_explicit_for_each_ssh_operation() {
                 .map(|word| if *word == "@laptop" { provider } else { *word })
                 .collect();
             let args = Args::parse_args(&argv(&words)).unwrap();
-            assert!(args.auth_from_explicit, "{words:?}");
+            assert!(args.route.auth_from_explicit, "{words:?}");
             assert_eq!(args.auth_from, super::parse_auth_from(provider).unwrap());
         }
     }
@@ -1415,17 +1447,20 @@ fn rsync_defers_file_lists_and_ignore_inputs_until_after_account_handoff() {
         OsString::from("last"),
     ])
     .unwrap();
-    assert!(file_args.files_from_lines.is_empty());
-    assert!(ignore_args.ignore_lines.is_empty());
+    assert!(file_args.selection.files_from_lines.is_empty());
+    assert!(ignore_args.selection.ignore_lines.is_empty());
     std::fs::write(&files, b"file-one\nfile-two\n").unwrap();
     std::fs::write(&ignore, b"middle\n").unwrap();
     file_args.read_copy_inputs().unwrap();
     ignore_args.read_copy_inputs().unwrap();
     assert_eq!(
-        file_args.files_from_lines,
+        file_args.selection.files_from_lines,
         [b"file-one".to_vec(), b"file-two".to_vec()]
     );
-    assert_eq!(ignore_args.ignore_lines, ["first", "middle", "last"]);
+    assert_eq!(
+        ignore_args.selection.ignore_lines,
+        ["first", "middle", "last"]
+    );
     std::fs::remove_file(files).unwrap();
     std::fs::remove_file(ignore).unwrap();
     file_args.read_copy_inputs().unwrap();
@@ -1452,14 +1487,14 @@ fn rsync_filter_options_keep_command_line_order_and_defer_rule_files() {
     // `-af+ *.c` bundles -a with a filter rule; `--exclude --delete` excludes
     // a name and does not enable deletion.
     assert!(args.archive && !args.delete);
-    assert!(args.ignore_lines.is_empty() && args.rsync_filter.is_none());
+    assert!(args.selection.ignore_lines.is_empty() && args.selection.rsync_filter.is_none());
     std::fs::write(&rules, b"*.o\n").unwrap();
     args.read_copy_inputs().unwrap();
     assert_eq!(
-        args.ignore_lines,
+        args.selection.ignore_lines,
         ["\\-\\-delete", "!*\\.c", "/build", "*\\.o", "!keep\\.o"]
     );
-    assert!(args.rsync_filter.is_some());
+    assert!(args.selection.rsync_filter.is_some());
 }
 
 #[test]
@@ -1472,8 +1507,8 @@ fn rsync_filters_are_rewritten_for_a_named_source() {
     ])
     .unwrap();
     args.read_copy_inputs().unwrap();
-    assert_eq!(args.ignore_lines, ["*\\.o", "/build"]);
-    let rules = args.rsync_filter.unwrap();
+    assert_eq!(args.selection.ignore_lines, ["*\\.o", "/build"]);
+    let rules = args.selection.rsync_filter.unwrap();
     assert!(!rules.excludes_top_level(b"src", true));
     assert!(rules.excludes_top_level(b"x.o", false));
 }
@@ -1484,26 +1519,32 @@ fn rsync_relative_sources_become_a_kept_path_list() {
         |words: &[&str]| Args::parse_rsync(&words.iter().map(OsString::from).collect::<Vec<_>>());
     let args = parse(&["-R", "a/b/", "./c//d", "dst/"]).unwrap();
     assert_eq!(args.paths, ["./", "dst/"]);
-    assert_eq!(args.files_from_lines, [b"a/b".to_vec(), b"c/d".to_vec()]);
+    assert_eq!(
+        args.selection.files_from_lines,
+        [b"a/b".to_vec(), b"c/d".to_vec()]
+    );
     // `a/b/` must name a directory, not a symlink -R would copy as a link.
-    assert_eq!(args.relative_directories, [b"a/b".to_vec()]);
+    assert_eq!(args.selection.relative_directories, [b"a/b".to_vec()]);
     assert!(args.files_from.is_some() && args.relative);
     // So must `a/b/.`, although the `.` is dropped from the kept path.
     let args = parse(&["-R", "a/b/.", "c", "dst/"]).unwrap();
-    assert_eq!(args.files_from_lines, [b"a/b".to_vec(), b"c".to_vec()]);
-    assert_eq!(args.relative_directories, [b"a/b".to_vec()]);
+    assert_eq!(
+        args.selection.files_from_lines,
+        [b"a/b".to_vec(), b"c".to_vec()]
+    );
+    assert_eq!(args.selection.relative_directories, [b"a/b".to_vec()]);
     let args = parse(&["-R", "/usr/./lib/x", "/usr/./share", "dst/"]).unwrap();
     assert_eq!(args.paths, ["/usr/", "dst/"]);
     assert_eq!(
-        args.files_from_lines,
+        args.selection.files_from_lines,
         [b"lib/x".to_vec(), b"share".to_vec()]
     );
     let args = parse(&["-R", "/etc/hosts", "dst/"]).unwrap();
     assert_eq!(args.paths, ["/", "dst/"]);
-    assert_eq!(args.files_from_lines, [b"etc/hosts".to_vec()]);
+    assert_eq!(args.selection.files_from_lines, [b"etc/hosts".to_vec()]);
     let args = parse(&["-R", "user@host:base/./x/y", "dst/"]).unwrap();
     assert_eq!(args.paths, ["user@host:base/", "dst/"]);
-    assert_eq!(args.files_from_lines, [b"x/y".to_vec()]);
+    assert_eq!(args.selection.files_from_lines, [b"x/y".to_vec()]);
     for (words, message) in [
         (vec!["-R", "../x", "dst/"], "`..`"),
         (vec!["-R", "a/./b/../../c", "dst/"], "`..`"),
@@ -1542,7 +1583,7 @@ fn removal_tuning_accepts_only_the_matching_endpoint_control() {
     let parse =
         |words: &[&str]| Args::parse_args(&words.iter().map(OsString::from).collect::<Vec<_>>());
     let filesystem = parse(&["rm", "file", "--performance-tuning=workers=3"]).unwrap();
-    assert_eq!(filesystem.connections_opt, Some(3));
+    assert_eq!(filesystem.transfer.connections_opt, Some(3));
     let s3 = parse(&[
         "rm",
         "--on=s3://bucket",
@@ -1550,7 +1591,7 @@ fn removal_tuning_accepts_only_the_matching_endpoint_control() {
         "--performance-tuning=s3-requests=4",
     ])
     .unwrap();
-    assert_eq!(s3.tuning_options.unwrap().s3_requests, Some(4));
+    assert_eq!(s3.transfer.tuning_options.unwrap().s3_requests, Some(4));
     for words in [
         vec!["rm", "file", "--performance-tuning=s3-requests=4"],
         vec![
@@ -1581,7 +1622,7 @@ fn prune_before_enables_pruning_and_requires_placement() {
     ]
     .map(std::ffi::OsString::from);
     let args = parse_native_copy(&argv).unwrap();
-    assert!(args.delete && args.prune_before);
+    assert!(args.delete && args.copy_policy.prune_before);
     assert_eq!(args.max_delete, Some(3));
     let argv = ["--prune-before", "source", "--to", "host"].map(std::ffi::OsString::from);
     assert!(parse_native_copy(&argv)
@@ -1633,14 +1674,14 @@ fn only_ordinary_keep_copies_rename_unchecked() {
     assert!(!args(&[]).keeps_unchecked());
     for policy in [super::IfExists::Error, super::IfExists::ErrorIfDifferent] {
         let mut protected = args(&["--ignore-existing"]);
-        protected.if_exists = Some(policy);
+        protected.copy_policy.if_exists = Some(policy);
         assert!(!protected.keeps_unchecked());
     }
     let mut new_root = args(&["--ignore-existing"]);
-    new_root.target_existence = super::Existence::New;
+    new_root.native.target_existence = super::Existence::New;
     assert!(!new_root.keeps_unchecked());
     let mut restricted = args(&["--ignore-existing"]);
-    restricted.restricted_grant = Some(Default::default());
+    restricted.receiver.restricted_grant = Some(Default::default());
     assert!(!restricted.keeps_unchecked());
 }
 
@@ -1652,7 +1693,7 @@ fn receiving_names_are_refused_where_no_receiving_machine_can_serve() {
     let parse = |words: &[&str]| Args::parse_args(&argv(words));
     let error = |words: &[&str]| format!("{:#}", parse(words).unwrap_err());
     let destination = parse(&["cp", "file", "--to", "@laptop"]).unwrap();
-    let target = destination.locations.last().unwrap();
+    let target = destination.native.locations.last().unwrap();
     assert_eq!(
         (target.user.as_deref(), target.host.as_deref()),
         (None, Some("@laptop"))
@@ -1673,7 +1714,7 @@ fn receiving_names_are_refused_where_no_receiving_machine_can_serve() {
     ] {
         let args = parse(words).unwrap();
         assert_eq!(
-            args.locations[0].host.as_deref(),
+            args.native.locations[0].host.as_deref(),
             Some("@laptop"),
             "{words:?}"
         );
@@ -1914,7 +1955,7 @@ fn a_dash_after_an_attached_variadic_value_is_positional() {
 /// accounted for.
 mod coordinator_argv_roundtrip {
     use super::super::{
-        parse_native_copy_with_env, reject_detached_dash_native_values, Args, AuthFrom,
+        parse_native_copy_with_env, reject_detached_dash_native_values, state, Args, AuthFrom,
         CoordinateAt, Location, NativeCopyCommand, PeerAuth, SourceProbe,
     };
     use crate::remote_to_remote::{coordinator_arguments, CoordinatorCommand};
@@ -1960,13 +2001,13 @@ mod coordinator_argv_roundtrip {
 
     fn round_trip_case(words: &[OsString], options: CaseOptions<'_>) -> Vec<String> {
         let original = parse_and_load(words);
-        let (dst, srcs) = original.locations.split_last().unwrap();
+        let (dst, srcs) = original.native.locations.split_last().unwrap();
         let peer = if options.coordinator_at_dst {
             &srcs[0]
         } else {
             dst
         };
-        let storage = original.s3.as_ref();
+        let storage = original.storage.options.as_ref();
         let remote = coordinator_arguments(
             &original,
             (srcs, dst, peer),
@@ -2035,17 +2076,6 @@ mod coordinator_argv_roundtrip {
         // must be explicitly checked or classified below.
         let Args {
             // Forwarded transfer & policy semantics (must match original).
-            interface,
-            placement,
-            target_existence,
-            native_source_cwd,
-            native_source_root,
-            native_follow,
-            native_follow_src,
-            native_follow_dst,
-            copy_mtime_metadata,
-            stream_preserve_times,
-            if_exists,
             dry_run,
             quiet,
             verbose,
@@ -2053,25 +2083,14 @@ mod coordinator_argv_roundtrip {
             no_compress,
             checksum,
             hash_or_copy,
-            hash_algorithm,
-            transfer_integrity,
-            transfer_hash_type,
-            resource_limits,
             bwlimit,
-            bwlimit_bytes,
             existing,
             update,
             ignore_existing,
-            where_expression,
-            copy_if,
-            expressions,
             widen_dirs,
             delete,
-            prune_before,
             max_delete,
             inplace,
-            in_place_update,
-            ignore_lines,
             times,
             acls,
             xattrs,
@@ -2079,25 +2098,17 @@ mod coordinator_argv_roundtrip {
             open_noatime,
             crtimes,
             atimes,
-            snapshots,
             hardlinks,
             perms,
             owner,
             group,
             devices,
-            tuning_options,
-            transfer_strategy,
             stats,
-            connections_opt,
-            connections,
-            connections_default,
             block_size,
             progress,
             no_progress,
 
             // Topology-dependent fields (SSH/TCP/helper vs storage vs endpoints).
-            locations,
-            s3,
             syq_path,
             no_bootstrap,
             no_tcp,
@@ -2105,10 +2116,6 @@ mod coordinator_argv_roundtrip {
             tcp_congestion,
             tcp_ports,
             rsh,
-            native_mapping,
-
-            // Internal delegated marker set by `--delegated-operands-b64`.
-            delegated,
 
             // Raw CLI vectors whose normalized forms are asserted above.
             ignore,
@@ -2116,51 +2123,11 @@ mod coordinator_argv_roundtrip {
             performance_tuning: _,
             resource_limits_arg: _,
             integrity_checking_arg: _,
-            integrity_checking: _,
 
             // Handled outside `coordinator_arguments` (invoking machine,
             // internal launcher env, signed grant, or non-cp commands):
             // assert they stay at their defaults on the reparsed coordinator.
-            descriptor_copy,
-            http_source,
-            stream_mapping_fd,
-            stream_concurrency,
-            s3_metadata,
-            results_override,
-            parsed_mapping,
-            storage_authorization,
-            s3_remove,
-            return_selection,
-            coordinated_copy,
-            direct_destination,
-            direct_source,
-            source_directive,
-            named_source,
-            prepared_source,
-            receiver_keys,
-            receiver_host,
-            auth_from_explicit,
             auth_from,
-            native_rm_cwd,
-            native_rm_root,
-            clean_partials,
-            move_fd,
-            native_map_cwd,
-            native_map_root,
-            native_map_target,
-            native_map_include,
-            native_find,
-            mapping_contents,
-            native_results,
-            native_results_fd,
-            suppress_summary,
-            relay_results,
-            moving,
-            results_token,
-            coordinate_at,
-            relay,
-            detach,
-            peer_auth,
             help,
             self_update,
             register_standalone_install,
@@ -2170,76 +2137,186 @@ mod coordinator_argv_roundtrip {
             insecure_links,
             human_readable,
             numeric_ids,
-            block_size_explicit,
             whole_file,
             no_whole_file,
             p_flag,
             partial,
             pscope,
-            pscope_explicit,
-            restricted_grant,
-            receiver_known_hosts,
-            entry_key_stdin,
-            directive_stdin,
-            width,
-            plan_source_host,
-            requester_stdin,
-            storage_signing,
-            pending_ignore_inputs,
-            pending_files_from,
             // rsync-only options; native copies never set them.
             exclude,
             include,
             exclude_from,
             include_from,
             filter,
-            pending_filter_inputs,
-            rsync_filter,
             relative,
-            relative_directories,
             remove_source_files,
             itemize_changes,
             delete_excluded,
-            max_delete_from_approver,
-            receiver_max_entries,
-            receiver_max_bytes,
             max_size,
             min_size,
             files_from,
             from0,
-            files_from_lines,
-            recursive_explicit,
-            rm,
             paths,
+            native:
+                state::NativeOperands {
+                    interface,
+                    placement,
+                    target_existence,
+                    locations,
+                    rm,
+                    clean_partials,
+                    move_fd,
+                    source_cwd: native_source_cwd,
+                    source_root: native_source_root,
+                    rm_cwd: native_rm_cwd,
+                    rm_root: native_rm_root,
+                    follow: native_follow,
+                    follow_src: native_follow_src,
+                    follow_dst: native_follow_dst,
+                    map_cwd: native_map_cwd,
+                    map_root: native_map_root,
+                    map_target: native_map_target,
+                    map_include: native_map_include,
+                    find: native_find,
+                },
+            selection:
+                state::SelectionInputs {
+                    ignore_lines,
+                    pending_ignore_inputs,
+                    pending_filter_inputs,
+                    rsync_filter,
+                    pending_files_from,
+                    files_from_lines,
+                    relative_directories,
+                    recursive_explicit,
+                    where_expression,
+                    copy_if,
+                    expressions,
+                },
+            copy_policy:
+                state::CopyPolicy {
+                    if_exists,
+                    in_place_update,
+                    copy_mtime_metadata,
+                    prune_before,
+                    moving,
+                    snapshots,
+                },
+            transfer:
+                state::TransferSettings {
+                    connections_opt,
+                    connections,
+                    connections_default,
+                    block_size_explicit,
+                    strategy: transfer_strategy,
+                    tuning_options,
+                    resource_limits,
+                    bwlimit_bytes,
+                    integrity_checking: _,
+                },
+            hashing:
+                crate::hashing::HashPolicy {
+                    algorithm: hash_algorithm,
+                    transfer_integrity,
+                    transfer_hash_type,
+                },
+            mapping:
+                state::MappingManifest {
+                    path: native_mapping,
+                    contents: mapping_contents,
+                    parsed: parsed_mapping,
+                },
+            streams:
+                state::StreamCopy {
+                    plan: descriptor_copy,
+                    http_source,
+                    mapping_fd: stream_mapping_fd,
+                    concurrency: stream_concurrency,
+                    preserve_times: stream_preserve_times,
+                },
+            storage:
+                state::S3State {
+                    options: s3,
+                    metadata: s3_metadata,
+                    remove: s3_remove,
+                    authorization: storage_authorization,
+                    signing: storage_signing,
+                },
+            output:
+                state::RunOutput {
+                    results: native_results,
+                    results_fd: native_results_fd,
+                    results_override,
+                    relay_results,
+                    results_token,
+                    suppress_summary,
+                    width,
+                    plan_source_host,
+                },
+            route:
+                state::CopyRoute {
+                    coordinate_at,
+                    relay,
+                    detach,
+                    delegated,
+                    peer_auth,
+                    auth_from_explicit,
+                    pscope_explicit,
+                    return_selection,
+                    coordinated_copy,
+                    direct_source,
+                    direct_destination,
+                    prepared_source,
+                    requester_stdin,
+                },
+            receiver:
+                state::ReceiverState {
+                    source_directive,
+                    named_source,
+                    keys: receiver_keys,
+                    host: receiver_host,
+                    restricted_grant,
+                    known_hosts: receiver_known_hosts,
+                    entry_key_stdin,
+                    directive_stdin,
+                    max_delete_from_approver,
+                    max_entries: receiver_max_entries,
+                    max_bytes: receiver_max_bytes,
+                },
         } = reparsed;
 
         // 1. Core cp flags & normalized engine settings.
-        assert_eq!(*interface, original.interface, "{}", ctx());
-        assert_eq!(*placement, original.placement, "{}", ctx());
-        assert_eq!(*target_existence, original.target_existence, "{}", ctx());
-        assert_eq!(*native_source_cwd, original.native_source_cwd, "{}", ctx());
+        assert_eq!(*interface, original.native.interface, "{}", ctx());
+        assert_eq!(*placement, original.native.placement, "{}", ctx());
         assert_eq!(
-            *native_source_root,
-            original.native_source_root,
+            *target_existence,
+            original.native.target_existence,
             "{}",
             ctx()
         );
-        assert_eq!(*native_follow, original.native_follow, "{}", ctx());
-        assert_eq!(*native_follow_src, original.native_follow_src, "{}", ctx());
-        assert_eq!(*native_follow_dst, original.native_follow_dst, "{}", ctx());
+        assert_eq!(*native_source_cwd, original.native.source_cwd, "{}", ctx());
+        assert_eq!(
+            *native_source_root,
+            original.native.source_root,
+            "{}",
+            ctx()
+        );
+        assert_eq!(*native_follow, original.native.follow, "{}", ctx());
+        assert_eq!(*native_follow_src, original.native.follow_src, "{}", ctx());
+        assert_eq!(*native_follow_dst, original.native.follow_dst, "{}", ctx());
         assert_eq!(
             *copy_mtime_metadata,
-            original.copy_mtime_metadata,
+            original.copy_policy.copy_mtime_metadata,
             "{}",
             ctx()
         );
         assert_eq!(
             *stream_preserve_times,
-            original.stream_preserve_times,
+            original.streams.preserve_times,
             "{}",
             ctx()
         );
-        assert_eq!(*if_exists, original.if_exists, "{}", ctx());
+        assert_eq!(*if_exists, original.copy_policy.if_exists, "{}", ctx());
         assert_eq!(*dry_run, original.dry_run, "{}", ctx());
         assert_eq!(*quiet, original.quiet, "{}", ctx());
         assert_eq!(*verbose, original.verbose, "{}", ctx());
@@ -2252,41 +2329,61 @@ mod coordinator_argv_roundtrip {
             "{}",
             ctx()
         );
-        assert_eq!(*hash_algorithm, original.hash_algorithm, "{}", ctx());
+        assert_eq!(*hash_algorithm, original.hashing.algorithm, "{}", ctx());
         assert_eq!(
             *transfer_integrity,
-            original.transfer_integrity,
+            original.hashing.transfer_integrity,
             "{}",
             ctx()
         );
         assert_eq!(
             *transfer_hash_type,
-            original.transfer_hash_type,
+            original.hashing.transfer_hash_type,
             "{}",
             ctx()
         );
-        assert_eq!(*resource_limits, original.resource_limits, "{}", ctx());
+        assert_eq!(
+            *resource_limits,
+            original.transfer.resource_limits,
+            "{}",
+            ctx()
+        );
         assert_eq!(*bwlimit, original.bwlimit, "{}", ctx());
-        assert_eq!(*bwlimit_bytes, original.bwlimit_bytes, "{}", ctx());
+        assert_eq!(*bwlimit_bytes, original.transfer.bwlimit_bytes, "{}", ctx());
         assert_eq!(*existing, original.existing, "{}", ctx());
         assert_eq!(*update, original.update, "{}", ctx());
         assert_eq!(*ignore_existing, original.ignore_existing, "{}", ctx());
-        assert_eq!(*where_expression, original.where_expression, "{}", ctx());
-        assert_eq!(*copy_if, original.copy_if, "{}", ctx());
+        assert_eq!(
+            *where_expression,
+            original.selection.where_expression,
+            "{}",
+            ctx()
+        );
+        assert_eq!(*copy_if, original.selection.copy_if, "{}", ctx());
         assert_eq!(
             expressions.active(),
-            original.expressions.active(),
+            original.selection.expressions.active(),
             "{}",
             ctx()
         );
         assert_eq!(*widen_dirs, original.widen_dirs, "{}", ctx());
         assert_eq!(*delete, original.delete, "{}", ctx());
-        assert_eq!(*prune_before, original.prune_before, "{}", ctx());
+        assert_eq!(
+            *prune_before,
+            original.copy_policy.prune_before,
+            "{}",
+            ctx()
+        );
         assert_eq!(*max_delete, original.max_delete, "{}", ctx());
         assert_eq!(*inplace, original.inplace, "{}", ctx());
-        assert_eq!(*in_place_update, original.in_place_update, "{}", ctx());
-        assert_eq!(*ignore_lines, original.ignore_lines, "{}", ctx());
-        assert_eq!(*ignore, original.ignore_lines, "{}", ctx());
+        assert_eq!(
+            *in_place_update,
+            original.copy_policy.in_place_update,
+            "{}",
+            ctx()
+        );
+        assert_eq!(*ignore_lines, original.selection.ignore_lines, "{}", ctx());
+        assert_eq!(*ignore, original.selection.ignore_lines, "{}", ctx());
         assert!(ignore_from.is_empty(), "{}", ctx());
         assert_eq!(*times, original.times, "{}", ctx());
         assert_eq!(*acls, original.acls, "{}", ctx());
@@ -2309,14 +2406,24 @@ mod coordinator_argv_roundtrip {
         assert_eq!(*owner, original.owner || original.group, "{}", ctx());
         assert_eq!(*group, original.owner || original.group, "{}", ctx());
         assert_eq!(*devices, original.devices, "{}", ctx());
-        assert_eq!(*tuning_options, original.tuning_options, "{}", ctx());
-        assert_eq!(*transfer_strategy, original.transfer_strategy, "{}", ctx());
+        assert_eq!(
+            *tuning_options,
+            original.transfer.tuning_options,
+            "{}",
+            ctx()
+        );
+        assert_eq!(*transfer_strategy, original.transfer.strategy, "{}", ctx());
         assert_eq!(*stats, original.stats, "{}", ctx());
-        assert_eq!(*connections_opt, original.connections_opt, "{}", ctx());
-        assert_eq!(*connections, original.connections, "{}", ctx());
+        assert_eq!(
+            *connections_opt,
+            original.transfer.connections_opt,
+            "{}",
+            ctx()
+        );
+        assert_eq!(*connections, original.transfer.connections, "{}", ctx());
         assert_eq!(
             *connections_default,
-            original.connections_default,
+            original.transfer.connections_default,
             "{}",
             ctx()
         );
@@ -2336,11 +2443,12 @@ mod coordinator_argv_roundtrip {
         } else {
             assert!(native_mapping.is_none(), "{}", ctx());
             let expected_locations: Vec<Location> = original
+                .native
                 .locations
                 .iter()
                 .enumerate()
                 .map(|(index, loc)| {
-                    let is_dst = index + 1 == original.locations.len();
+                    let is_dst = index + 1 == original.native.locations.len();
                     let keep_host = !topology.same_host
                         && ((topology.coordinator_at_dst && !is_dst)
                             || (!topology.coordinator_at_dst && is_dst));
@@ -2388,7 +2496,7 @@ mod coordinator_argv_roundtrip {
         }
 
         if topology.storage {
-            let orig_s3 = original.s3.as_ref().unwrap();
+            let orig_s3 = original.storage.options.as_ref().unwrap();
             let new_s3 = s3.as_ref().expect("storage route must round-trip");
             assert_eq!(new_s3.bucket, orig_s3.bucket, "{}", ctx());
             assert_eq!(new_s3.route, orig_s3.route, "{}", ctx());

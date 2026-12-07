@@ -286,7 +286,9 @@ impl Engine {
         let roots = if self.authorization.is_some() {
             super::authorization::upload_roots(&self.args, &self.options)?
         } else {
-            vec![local::key_path(&self.args.locations.last().unwrap().path)?]
+            vec![local::key_path(
+                &self.args.native.locations.last().unwrap().path,
+            )?]
         };
         Ok(roots
             .into_iter()
@@ -303,6 +305,7 @@ impl Engine {
         let path = path.trim_end_matches('/');
         let root = self
             .args
+            .native
             .locations
             .last()
             .map(|l| l.path.as_slice())
@@ -318,7 +321,7 @@ impl Engine {
     }
     pub async fn new(args: Arc<Args>, progress: Arc<Progress>) -> Result<Arc<Self>> {
         let setup = super::diagnostics::start();
-        let mut options = args.s3.clone().unwrap();
+        let mut options = args.storage.options.clone().unwrap();
         // A delegated signing request carries the caller's endpoint. For a
         // local client, leave environment and profile resolution to the SDK.
         if super::authorization::started::receiving_machine(&args).is_some() {
@@ -350,8 +353,8 @@ impl Engine {
             cancel_wake: tokio::sync::Notify::new(),
             uploads,
             authorization,
-            bandwidth: (args.bwlimit_bytes != 0)
-                .then(|| crate::bwlimit::BandwidthLimit::new(args.bwlimit_bytes)),
+            bandwidth: (args.transfer.bwlimit_bytes != 0)
+                .then(|| crate::bwlimit::BandwidthLimit::new(args.transfer.bwlimit_bytes)),
             args,
             options,
             client,
@@ -494,7 +497,7 @@ impl Engine {
                         .await?;
                     self.prepare_pruning(&prune).await?;
                     self.finish_authorization().await?;
-                    if self.args.prune_before {
+                    if self.args.copy_policy.prune_before {
                         self.prune(std::mem::take(&mut prune), None).await?;
                     }
                     Ok::<_, anyhow::Error>(())
@@ -532,7 +535,7 @@ impl Engine {
                 })
                 .await?;
             } else {
-                if self.args.prune_before {
+                if self.args.copy_policy.prune_before {
                     self.prune(std::mem::take(&mut prune), None).await?;
                 }
                 let mut position = 0..;
@@ -556,7 +559,7 @@ impl Engine {
                 .await?;
             }
             self.progress.finish_transfer();
-            if !self.args.prune_before {
+            if !self.args.copy_policy.prune_before {
                 self.prune(prune, None).await?;
             }
         } else {
@@ -572,7 +575,7 @@ impl Engine {
             let mut path_access = crate::fsops::TemporaryDirectorySearchAccess::default();
             if widen == WidenDirs::All {
                 crate::fsops::prepare_destination_path(
-                    &self.args.locations.last().unwrap().path,
+                    &self.args.native.locations.last().unwrap().path,
                     Destination::symlink_policy(&self.args),
                     !self.args.existing,
                     &mut path_access,
@@ -598,8 +601,8 @@ impl Engine {
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.
             // A contents source fills the destination directory itself.
-            let fills_destination = self.args.native_mapping.is_none()
-                && self.args.locations[..self.args.locations.len() - 1]
+            let fills_destination = self.args.mapping.path.is_none()
+                && self.args.native.locations[..self.args.native.locations.len() - 1]
                     .iter()
                     .any(Location::copies_contents);
             let mut directory_access = directory_permissions::TemporaryAccess::new(
@@ -609,7 +612,7 @@ impl Engine {
             );
             let mut copies_finished = false;
             let transferred = async {
-                if self.args.prune_before {
+                if self.args.copy_policy.prune_before {
                     directory_access.prepare(&destination, &plan)?;
                     self.prune(
                         std::mem::take(&mut prune),
@@ -686,7 +689,7 @@ impl Engine {
                     "SYQ_TEST_FINALIZATION_CONTINUE_FILE",
                     "copy finalization",
                 )?;
-                if !self.args.prune_before {
+                if !self.args.copy_policy.prune_before {
                     self.prune(prune, Some((&destination, &mut directory_access)))
                         .await?;
                 }
@@ -1150,7 +1153,7 @@ impl Engine {
                 || args.existing
                 || args.dry_run
                 || !(args.ignore_existing
-                    || args.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent)))
+                    || args.copy_policy.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent)))
     }
     /// The result of a listing the copy can do without: its failure leaves
     /// each key to its HEAD. A wrong region still gets the normal diagnostic.
@@ -1214,10 +1217,10 @@ impl Engine {
         )
     }
     async fn check_upload_placement(&self, single_object: Option<bool>) -> Result<()> {
-        if self.args.target_existence == Existence::Any {
+        if self.args.native.target_existence == Existence::Any {
             return Ok(());
         }
-        let target = local::key_path(&self.args.locations.last().unwrap().path)?;
+        let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
         let exact = if target.is_empty() {
             false
         } else {
@@ -1230,16 +1233,19 @@ impl Engine {
         } else {
             format!("{target}/")
         };
-        let needs_prefix = self.args.target_existence == Existence::Existing
-            && (self.args.placement != Placement::As || single_object == Some(false));
+        let needs_prefix = self.args.native.target_existence == Existence::Existing
+            && (self.args.native.placement != Placement::As || single_object == Some(false));
         let present = (!needs_prefix && exact)
             || client::prefix_exists(&self.client, &self.options.bucket, &prefix).await?;
-        if (self.args.target_existence == Existence::New && present)
-            || (self.args.target_existence == Existence::Existing && !present)
+        if (self.args.native.target_existence == Existence::New && present)
+            || (self.args.native.target_existence == Existence::Existing && !present)
         {
             bail!("S3 destination existence condition failed");
         }
-        if self.args.placement == Placement::As && single_object == Some(true) && present && !exact
+        if self.args.native.placement == Placement::As
+            && single_object == Some(true)
+            && present
+            && !exact
         {
             bail!("S3 destination is a prefix, not an object");
         }
@@ -1440,8 +1446,8 @@ impl Engine {
         {
             return Ok(UploadPreparation::Skipped);
         }
-        if self.args.expressions.update.is_some()
-            && !self.args.expressions.permits(
+        if self.args.selection.expressions.update.is_some()
+            && !self.args.selection.expressions.permits(
                 &source.expression_file()?,
                 source.expression_path(),
                 &existing
@@ -1457,7 +1463,7 @@ impl Engine {
         anyhow::ensure!(
             source.kind() == ObjectKind::Dir
                 || existing.is_none()
-                || self.args.if_exists != Some(crate::cli::IfExists::Error),
+                || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
             "destination already exists: {} (--if-exists=error)",
             source.key
         );
@@ -1490,10 +1496,10 @@ impl Engine {
             source.key
         );
         let requested_algorithm = expected_hash.map(|d| d.algorithm).or_else(|| {
-            if self.args.transfer_integrity {
-                Some(self.args.transfer_hash_type.unwrap_or_default())
+            if self.args.hashing.transfer_integrity {
+                Some(self.args.hashing.transfer_hash_type.unwrap_or_default())
             } else if self.args.checksum {
-                Some(self.args.hash_algorithm)
+                Some(self.args.hashing.algorithm)
             } else {
                 None
             }
@@ -1529,7 +1535,7 @@ impl Engine {
             && (self.args.checksum || protected_existing || stored_hash.is_some()))
         .then(|| {
             stored_hash.map_or(
-                ComparisonAlgorithm::Hash(self.args.hash_algorithm),
+                ComparisonAlgorithm::Hash(self.args.hashing.algorithm),
                 |(algorithm, _)| algorithm,
             )
         });
@@ -1700,7 +1706,7 @@ impl Engine {
             return Ok(UploadPreparation::Preview(size));
         }
         let must_be_new = self.args.ignore_existing
-            || self.args.target_existence == Existence::New
+            || self.args.native.target_existence == Existence::New
             || (self.args.protects_existing_contents() && existing.is_none());
         let multipart = if size > part_size && source.kind() == ObjectKind::File {
             Some(
@@ -2187,16 +2193,17 @@ impl Engine {
 
     async fn download_plan(&self, destination_prefix: &str) -> Result<DownloadPlan> {
         let mut prune = super::prune::Plan::default();
-        let count = self.args.locations.len() - 1;
+        let count = self.args.native.locations.len() - 1;
         let base = local::key_path(
             self.args
-                .native_source_root
+                .native
+                .source_root
                 .as_deref()
-                .or(self.args.native_source_cwd.as_deref())
+                .or(self.args.native.source_cwd.as_deref())
                 .unwrap_or(b"."),
         )?;
-        let manifest = if self.args.native_mapping.is_some() {
-            Some(match self.args.parsed_mapping.clone() {
+        let manifest = if self.args.mapping.path.is_some() {
+            Some(match self.args.mapping.parsed.clone() {
                 Some(parsed) => parsed,
                 None => {
                     let args = self.args.clone();
@@ -2243,14 +2250,15 @@ impl Engine {
                     entry.metadata,
                 ))
             });
-        let locations = &self.args.locations[..if self.args.native_mapping.is_some() {
+        let locations = &self.args.native.locations[..if self.args.mapping.path.is_some() {
             0
         } else {
             count
         }];
         let path_selectors = locations.iter().map(|location| {
             let key = local::join(&base, &local::key_path(&location.path)?);
-            let path = if self.args.placement == Placement::As || location.copies_contents() {
+            let path = if self.args.native.placement == Placement::As || location.copies_contents()
+            {
                 destination_prefix.to_owned()
             } else {
                 local::join(
@@ -2264,7 +2272,7 @@ impl Engine {
             Ok((key, path, location.selection, None, None, None))
         });
         let selectors = mapping_selectors.chain(path_selectors);
-        let matcher = crate::scan::build_ignore(&self.args.ignore_lines)?;
+        let matcher = crate::scan::build_ignore(&self.args.selection.ignore_lines)?;
         let min = self
             .args
             .min_size
@@ -2292,8 +2300,8 @@ impl Engine {
         let mut selector_count = 0usize;
         let mut first_exact_non_dir = false;
         let mut service_times = Vec::new();
-        let retain_times =
-            !self.options.route.is_server_copy() && self.args.expressions.uses_source_s3_time();
+        let retain_times = !self.options.route.is_server_copy()
+            && self.args.selection.expressions.uses_source_s3_time();
         let mut claims = BTreeMap::new();
         let same_bucket = self.options.route.source_bucket() == Some(self.options.bucket.as_str());
         let mut copy_sources = Vec::new();
@@ -2303,7 +2311,7 @@ impl Engine {
             .map(|selector| async move {
                 self.check_cancelled()?;
                 let selector = selector?;
-                let prefix = self.args.native_mapping.is_none()
+                let prefix = self.args.mapping.path.is_none()
                     && matches!(
                         selector.2,
                         SourceSelection::Contents | SourceSelection::Directory
@@ -2316,7 +2324,7 @@ impl Engine {
                     let ask_checksums =
                         !self.options.route.is_server_copy() && self.uses_provider_checksums();
                     let mut source = self.source_head(&selector.0, ask_checksums).await?;
-                    if source.is_none() && self.args.native_mapping.is_some() {
+                    if source.is_none() && self.args.mapping.path.is_some() {
                         source = self.source_head(&format!("{}/", selector.0), false).await?;
                     }
                     if self.options.route.is_server_copy() {
@@ -2335,7 +2343,7 @@ impl Engine {
                 exact,
                 mut copy_source,
             ) = selector?;
-            let expression_root = if self.args.expressions.active() {
+            let expression_root = if self.args.selection.expressions.active() {
                 key.clone()
             } else {
                 String::new()
@@ -2351,12 +2359,12 @@ impl Engine {
                 format!("{key}/")
             };
             let exact = async {
-                let exact = if !key.is_empty() && directory && self.args.native_mapping.is_none() {
+                let exact = if !key.is_empty() && directory && self.args.mapping.path.is_none() {
                     client::head(&self.client, source_bucket, &key).await?
                 } else {
                     exact
                 };
-                if exact.is_some() && directory && self.args.native_mapping.is_none() {
+                if exact.is_some() && directory && self.args.mapping.path.is_none() {
                     bail!("S3 selector requires a prefix but an object exists at {key:?}");
                 }
                 Ok::<_, anyhow::Error>(exact)
@@ -2364,7 +2372,7 @@ impl Engine {
             // Explicit prefix selectors need both reads. Start the listing
             // while checking for a conflicting object, but validate both
             // results before any file transfer or publication can begin.
-            let (exact, listed) = if directory && self.args.native_mapping.is_none() {
+            let (exact, listed) = if directory && self.args.mapping.path.is_none() {
                 let (exact, listed) = tokio::try_join!(
                     exact,
                     client::list_with_times(
@@ -2374,14 +2382,14 @@ impl Engine {
                         &prefix,
                         matcher.as_ref(),
                         self.options.concurrency,
-                        self.args.expressions.uses_source_s3_time(),
+                        self.args.selection.expressions.uses_source_s3_time(),
                     )
                 )?;
                 (exact, Some(listed))
             } else {
                 (exact.await?, None)
             };
-            let from_listing = self.args.native_mapping.is_none() && exact.is_none();
+            let from_listing = self.args.mapping.path.is_none() && exact.is_none();
             selector_count += 1;
             if selector_count == 1
                 && !contents
@@ -2392,7 +2400,7 @@ impl Engine {
             {
                 first_exact_non_dir = true;
             }
-            if self.args.native_mapping.is_some() {
+            if self.args.mapping.path.is_some() {
                 // Mapping entries name individual objects. A directory entry
                 // copies its marker, while explicit child entries copy children.
                 let object = exact
@@ -2439,7 +2447,7 @@ impl Engine {
                                 &prefix,
                                 matcher.as_ref(),
                                 self.options.concurrency,
-                                self.args.expressions.uses_source_s3_time(),
+                                self.args.selection.expressions.uses_source_s3_time(),
                             )
                             .await?
                         }
@@ -2541,14 +2549,14 @@ impl Engine {
                     } else if self.options.route.is_server_copy()
                         && !self.args.ignore_existing
                         && !self.args.existing
-                        && !self.args.expressions.active()
+                        && !self.args.selection.expressions.active()
                     {
                         prune.claim_file(path.as_bytes());
                     } else {
                         prune.protect(path.as_bytes());
                     }
                 }
-                let expression_destination_path = if !self.args.expressions.active() {
+                let expression_destination_path = if !self.args.selection.expressions.active() {
                     String::new()
                 } else {
                     path.strip_prefix(destination_prefix)
@@ -2568,9 +2576,9 @@ impl Engine {
                 } else {
                     &key
                 };
-                let expression_path = if !self.args.expressions.active() {
+                let expression_path = if !self.args.selection.expressions.active() {
                     String::new()
-                } else if self.args.native_mapping.is_some() {
+                } else if self.args.mapping.path.is_some() {
                     if base.is_empty() {
                         expression_key
                     } else {
@@ -2608,6 +2616,7 @@ impl Engine {
                 );
                 let selected = self
                     .args
+                    .selection
                     .expressions
                     .selects_known(facts, expression_path.as_bytes())?;
                 if selected == Some(false) {
@@ -2615,7 +2624,7 @@ impl Engine {
                     continue;
                 }
                 if selected == Some(true)
-                    && self.args.expressions.permits_known(
+                    && self.args.selection.expressions.permits_known(
                         facts,
                         expression_path.as_bytes(),
                         crate::expression::Facts::Unread,
@@ -2765,6 +2774,7 @@ impl Engine {
                     };
                     let keep = self
                         .args
+                        .selection
                         .expressions
                         .selects(&source.expression_file(), expr_path.as_bytes())?;
                     Ok((idx, Some((source, head, keep))))
@@ -2807,6 +2817,7 @@ impl Engine {
         );
         let selected = self
             .args
+            .selection
             .expressions
             .selects_known(source_facts, job.expression_path.as_bytes())?;
         if selected == Some(false) {
@@ -2853,11 +2864,11 @@ impl Engine {
             Ok(file)
         };
         let mut observed_destination = None;
-        let permitted = if self.args.expressions.update.is_none() {
+        let permitted = if self.args.selection.expressions.update.is_none() {
             Some(true)
         } else if selected == Some(true) {
             let file = destination_file()?;
-            let result = self.args.expressions.permits_known(
+            let result = self.args.selection.expressions.permits_known(
                 source_facts,
                 job.expression_path.as_bytes(),
                 crate::expression::Facts::Complete(&file),
@@ -2946,10 +2957,11 @@ impl Engine {
                 .context("S3 source disappeared after listing")?
         };
         job.kind = object.kind();
-        if self.args.expressions.active() {
+        if self.args.selection.expressions.active() {
             let source = object.expression_file();
             if !self
                 .args
+                .selection
                 .expressions
                 .selects(&source, job.expression_path.as_bytes())?
             {
@@ -2957,10 +2969,10 @@ impl Engine {
             }
             let dest = match observed_destination {
                 Some(file) => file,
-                None if self.args.expressions.update.is_some() => destination_file()?,
+                None if self.args.selection.expressions.update.is_some() => destination_file()?,
                 None => crate::expression::File::default(),
             };
-            if !self.args.expressions.permits(
+            if !self.args.selection.expressions.permits(
                 &source,
                 job.expression_path.as_bytes(),
                 &dest,
@@ -2995,7 +3007,7 @@ impl Engine {
         anyhow::ensure!(
             object.kind() == ObjectKind::Dir
                 || existing.is_none()
-                || self.args.if_exists != Some(crate::cli::IfExists::Error),
+                || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
             "destination already exists: {} (--if-exists=error)",
             job.path
         );
@@ -3047,7 +3059,7 @@ impl Engine {
             if let Some(hash) = metadata
                 .hash
                 .as_ref()
-                .filter(|_| self.args.transfer_integrity)
+                .filter(|_| self.args.hashing.transfer_integrity)
             {
                 if Digest::hash_bytes(metadata.hash_algorithm, &bytes).value != *hash {
                     bail!("symlink checksum mismatch");
@@ -3178,7 +3190,7 @@ impl Engine {
                     && metadata.mode & 0o7777 != current.mode & 0o7777)
                     || ((self.args.owner || explicit.uid.is_some()) && metadata.uid != current.uid)
                     || ((self.args.group || explicit.gid.is_some()) && metadata.gid != current.gid)
-                    || ((self.args.copy_mtime_metadata || explicit.mtime.is_some())
+                    || ((self.args.copy_policy.copy_mtime_metadata || explicit.mtime.is_some())
                         && (metadata.mtime, metadata.nsec) != (current.mtime, current.mtime_nsec));
                 if differs {
                     if self.args.verbose > 0 {
@@ -3551,7 +3563,7 @@ impl Engine {
     }
     fn download_digests(&self, metadata: &Metadata, expected: Option<&Digest>) -> Vec<Digest> {
         let mut digests = expected.cloned().into_iter().collect::<Vec<_>>();
-        if self.args.transfer_integrity {
+        if self.args.hashing.transfer_integrity {
             if let Some(value) = &metadata.hash {
                 let digest = Digest {
                     algorithm: metadata.hash_algorithm,
@@ -3605,7 +3617,7 @@ impl Engine {
                 Some(file.ctime),
             ),
             None if self.args.ignore_existing
-                || self.args.target_existence == Existence::New
+                || self.args.native.target_existence == Existence::New
                 || self.args.protects_existing_contents() =>
             {
                 root.publish_new_regular(partial, path, identity)
@@ -3815,7 +3827,7 @@ impl Engine {
             dev: m.dev(),
             ino: m.ino(),
             parts: BTreeMap::new(),
-            hash_algorithm: self.args.hash_algorithm,
+            hash_algorithm: self.args.hashing.algorithm,
         };
         if save {
             state.save(&record)?;
@@ -3875,7 +3887,7 @@ impl Engine {
         let state = FileState::of(&file.metadata()?);
         let stored = self.stored_comparison_hash(object);
         let algorithm = stored.map_or(
-            ComparisonAlgorithm::Hash(self.args.hash_algorithm),
+            ComparisonAlgorithm::Hash(self.args.hashing.algorithm),
             |(algorithm, _)| algorithm,
         );
         let expected =
@@ -4043,7 +4055,7 @@ impl Engine {
         // can reuse any supported stored whole-file hash.
         if let Some(metadata) = object.metadata.as_ref() {
             if let Some(hash) = metadata.hash.as_deref() {
-                if !self.args.checksum || metadata.hash_algorithm == self.args.hash_algorithm {
+                if !self.args.checksum || metadata.hash_algorithm == self.args.hashing.algorithm {
                     return Some((ComparisonAlgorithm::Hash(metadata.hash_algorithm), hash));
                 }
             }
@@ -4526,7 +4538,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let options = args.s3.clone().unwrap();
+        let options = args.storage.options.clone().unwrap();
         let outage = Arc::new(crate::s3::outage::Outage::default());
         let tuning =
             crate::s3::tuning::Tuning::new(&options, &args, Arc::default(), outage.clone());

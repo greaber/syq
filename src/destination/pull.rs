@@ -10,19 +10,20 @@ use crate::restricted::source::{SourceAuthority, SourcePolicy, SourceTcpPolicy};
 pub(crate) fn eligible_target(args: &crate::cli::Args) -> Result<String> {
     use crate::route::Route;
     let (_, sources) = args
+        .native
         .locations
         .split_last()
         .context("copy endpoints missing")?;
     let source = sources.first().context("copy source missing")?;
-    if args.interface != crate::cli::Interface::NativeCp
-        || args.s3.is_some()
+    if args.native.interface != crate::cli::Interface::NativeCp
+        || args.storage.options.is_some()
         || crate::route::classify(args) != Route::Download
         || sources.iter().any(|other| !other.same_host(source))
     {
         bail!("source authorization requires syq cp from one SSH server to this machine");
     }
     crate::route::refuse_options(Route::Download, args)?;
-    anyhow::ensure!(args.descriptor_copy.is_none(), "source authorization requires pathname file selections; descriptor streams are not supported");
+    anyhow::ensure!(args.streams.plan.is_none(), "source authorization requires pathname file selections; descriptor streams are not supported");
     let target = crate::remote_to_remote::endpoint_arg(source, None, None);
     forward::target_endpoint(&target)?;
     Ok(target)
@@ -37,11 +38,13 @@ pub(crate) fn source_request(
     args: &crate::cli::Args,
     caps: Option<&crate::directive::Caps>,
 ) -> Result<SourcePolicy> {
-    let sources =
-        crate::transfer::distinct_native_sources(&args.locations[..args.locations.len() - 1]);
+    let sources = crate::transfer::distinct_native_sources(
+        &args.native.locations[..args.native.locations.len() - 1],
+    );
     let (base, selections, symlink_policy) = crate::transfer::source_registration(&sources, args);
     let max_total_bytes = args
-        .receiver_max_bytes
+        .receiver
+        .max_bytes
         .unwrap_or(crate::directive::DEFAULT_MAX_BYTES);
     let max_file_bytes = args
         .max_size
@@ -50,10 +53,11 @@ pub(crate) fn source_request(
         .transpose()?
         .unwrap_or(max_total_bytes)
         .min(max_total_bytes);
-    let workers = if args.connections_opt.is_some() {
-        args.connections
+    let workers = if args.transfer.connections_opt.is_some() {
+        args.transfer.connections
     } else {
-        args.resource_limits
+        args.transfer
+            .resource_limits
             .as_ref()
             .and_then(|limits| limits.workers)
             .unwrap_or(usize::from(crate::delegation::MAX_CONNECTIONS))
@@ -68,11 +72,7 @@ pub(crate) fn source_request(
         selections,
         selection_types: sources.iter().map(|source| source.selection).collect(),
         symlink_policy,
-        hashing: crate::hashing::HashPolicy {
-            algorithm: args.hash_algorithm,
-            transfer_integrity: args.transfer_integrity,
-            transfer_hash_type: args.transfer_hash_type,
-        },
+        hashing: args.hashing,
         preservation: crate::inode_metadata::Selection {
             acls: args.acls,
             xattrs: args.xattrs,
@@ -88,10 +88,11 @@ pub(crate) fn source_request(
             port_hi,
             congestion_control: args.tcp_congestion.clone(),
         },
-        send_rate: (args.bwlimit_bytes != 0).then_some(args.bwlimit_bytes),
+        send_rate: (args.transfer.bwlimit_bytes != 0).then_some(args.transfer.bwlimit_bytes),
         limits: crate::delegation::CopyLimits {
             max_entries: args
-                .receiver_max_entries
+                .receiver
+                .max_entries
                 .unwrap_or(crate::directive::DEFAULT_MAX_ENTRIES),
             max_total_bytes,
             max_file_bytes,
@@ -179,16 +180,16 @@ pub(super) fn apply(
     }
     let endpoint = forward::target_endpoint(source)?;
     let receiver = access.connect(&endpoint, "checking the source's", args.quiet)?;
-    let count = args.locations.len() - 1;
-    for source in &mut args.locations[..count] {
+    let count = args.native.locations.len() - 1;
+    for source in &mut args.native.locations[..count] {
         source.host = Some(endpoint.host.clone());
         source.user = Some(access.login.clone());
         source.port = endpoint.port;
     }
-    args.source_directive = Some(access.directive);
+    args.receiver.source_directive = Some(access.directive);
     args.rsh = Some(shell_words::join(receiver.remote_shell));
-    args.receiver_host = Some(receiver.receiver_host);
-    args.receiver_keys = Some(Arc::new(receiver.directory));
+    args.receiver.host = Some(receiver.receiver_host);
+    args.receiver.keys = Some(Arc::new(receiver.directory));
     Ok(())
 }
 

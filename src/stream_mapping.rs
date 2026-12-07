@@ -81,7 +81,7 @@ pub(crate) fn run(args: Args) -> Result<i32> {
 }
 
 fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Result<()> {
-    let channel = Arc::new(channel::Channel::connect(args.stream_mapping_fd.unwrap())?);
+    let channel = Arc::new(channel::Channel::connect(args.streams.mapping_fd.unwrap())?);
     let outcome = (|| {
         let manifest = read_manifest(args)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -89,8 +89,8 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
             .enable_all()
             .build()?;
         let mut shared = args.clone();
-        if let Some(options) = &args.s3 {
-            shared.storage_authorization =
+        if let Some(options) = &args.storage.options {
+            shared.storage.authorization =
                 runtime.block_on(crate::s3::authorization::connect(args, options))?;
         }
         let args = &shared;
@@ -102,7 +102,7 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
             runtime.block_on(sessions.prepare(args, &manifest, resources.clone()))?;
             runtime.block_on(sessions.prepare_storage(args, &manifest.callbacks))?;
             if manifest.paths.entries.is_empty() {
-                if let Some(authorization) = &args.storage_authorization {
+                if let Some(authorization) = &args.storage.authorization {
                     runtime.block_on(authorization.finish())?;
                 }
             } else {
@@ -126,7 +126,8 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
 fn read_manifest(args: &Args) -> Result<manifest::Manifest> {
     let mut contents = Vec::new();
     let path = args
-        .native_mapping
+        .mapping
+        .path
         .as_deref()
         .context("missing stream mapping manifest")?;
     if path == b"-" {
@@ -134,7 +135,7 @@ fn read_manifest(args: &Args) -> Result<manifest::Manifest> {
     } else {
         crate::fsops::open_operator_file_read(
             path,
-            if args.native_follow {
+            if args.native.follow {
                 crate::proto::OperatorSymlinkPolicy::FollowAll
             } else {
                 crate::proto::OperatorSymlinkPolicy::Refuse
@@ -158,16 +159,16 @@ fn run_pathname_phase(
     totals: &mut Totals,
 ) -> Result<()> {
     let mut ordinary = args.clone();
-    ordinary.stream_mapping_fd = None;
+    ordinary.streams.mapping_fd = None;
     let callback_paths = callbacks.iter().any(|e| e.dst.path().is_some());
     if callback_paths {
-        ordinary.target_existence = Existence::Any;
+        ordinary.native.target_existence = Existence::Any;
     }
-    if let Some(s3) = ordinary.s3.as_mut() {
+    if let Some(s3) = ordinary.storage.options.as_mut() {
         if s3.directory_markers == crate::s3::DirectoryMarkers::Empty
             && s3.route != crate::s3::Route::Download
         {
-            let destination = &ordinary.locations.last().unwrap().path;
+            let destination = &ordinary.native.locations.last().unwrap().path;
             for entry in callbacks {
                 if let Some(dst) = entry.dst.path() {
                     s3.extra_destination_paths
@@ -176,11 +177,11 @@ fn run_pathname_phase(
             }
         }
     }
-    ordinary.parsed_mapping = Some(Arc::new(paths));
+    ordinary.mapping.parsed = Some(Arc::new(paths));
     let phase = ResultsWriter::phase(writer.clone());
-    ordinary.results_override = Some(phase.clone());
-    ordinary.suppress_summary = true;
-    let result = if ordinary.s3.is_some() {
+    ordinary.output.results_override = Some(phase.clone());
+    ordinary.output.suppress_summary = true;
+    let result = if ordinary.storage.options.is_some() {
         crate::s3::run(ordinary)
     } else {
         crate::transfer::run(ordinary)
@@ -249,7 +250,7 @@ fn run_callback_phase(
         let (sigint, term) = &mut *signals;
         let entries = stream::iter(entries)
             .map(|entry| run_callback(args, entry, &shared, &progress, cancelled.clone()))
-            .buffer_unordered(args.stream_concurrency);
+            .buffer_unordered(args.streams.concurrency);
         tokio::pin!(entries);
         let signal = async {
             tokio::select! {
@@ -378,16 +379,20 @@ fn entry_controls(args: &Args, entry: &Entry, writer: Option<Arc<ResultsWriter>>
 
 fn entry_args(args: &Args) -> Args {
     let mut args = args.clone();
-    args.times = args.stream_preserve_times;
+    args.times = args.streams.preserve_times;
     args.no_progress = true;
     args
 }
 fn validate(args: &Args, manifest: &manifest::Manifest) -> Result<()> {
     ensure!(
-        !args.detach && matches!(args.coordinate_at, CoordinateAt::Auto | CoordinateAt::Local),
+        !args.route.detach
+            && matches!(
+                args.route.coordinate_at,
+                CoordinateAt::Auto | CoordinateAt::Local
+            ),
         "Stream callbacks run on the invoking machine; use --coordinate-at local"
     );
-    ensure!(!args.locations.iter().any(|l| l.host.as_deref().is_some_and(|h| h.starts_with('@'))), "callback mappings require unrestricted endpoints; named receiver grants authorize pathname entries");
+    ensure!(!args.native.locations.iter().any(|l| l.host.as_deref().is_some_and(|h| h.starts_with('@'))), "callback mappings require unrestricted endpoints; named receiver grants authorize pathname entries");
     ensure!(
         !args.delete,
         "callback mappings cannot prune a tree: byte streams do not describe its complete contents"
@@ -395,7 +400,9 @@ fn validate(args: &Args, manifest: &manifest::Manifest) -> Result<()> {
     ensure!(!args.inplace, "callback mappings publish only after the producer succeeds; --in-place cannot provide that behavior");
     ensure!(!args.checksum, "callback mappings cannot compare content before invoking producers; use expected_hash to check produced bytes");
     ensure!(
-        args.ignore.is_empty() && args.ignore_from.is_empty() && args.ignore_lines.is_empty(),
+        args.ignore.is_empty()
+            && args.ignore_from.is_empty()
+            && args.selection.ignore_lines.is_empty(),
         "callback mappings have no source tree to filter; filter the mapping entries in the script"
     );
     ensure!(
@@ -403,10 +410,14 @@ fn validate(args: &Args, manifest: &manifest::Manifest) -> Result<()> {
         "callback mappings require explicit entry selection; filter promised sizes in the script"
     );
     if !manifest.paths.entries.is_empty()
-        && args.locations.iter().all(|l| l.host.is_some())
-        && args.s3.as_ref().is_none_or(|o| !o.route.is_server_copy())
+        && args.native.locations.iter().all(|l| l.host.is_some())
+        && args
+            .storage
+            .options
+            .as_ref()
+            .is_none_or(|o| !o.route.is_server_copy())
     {
-        ensure!(args.coordinate_at == CoordinateAt::Local, "mixed remote pathname copies require --coordinate-at local; callbacks must not silently change the data route");
+        ensure!(args.route.coordinate_at == CoordinateAt::Local, "mixed remote pathname copies require --coordinate-at local; callbacks must not silently change the data route");
     }
     let mut controls_args = entry_args(args);
     copy::validate_controls(&mut controls_args)?;
@@ -415,15 +426,16 @@ fn validate(args: &Args, manifest: &manifest::Manifest) -> Result<()> {
         for (endpoint, location, base) in [
             (
                 &entry.src,
-                &args.locations[0],
-                args.native_source_root
+                &args.native.locations[0],
+                args.native
+                    .source_root
                     .as_deref()
-                    .or(args.native_source_cwd.as_deref()),
+                    .or(args.native.source_cwd.as_deref()),
             ),
             (
                 &entry.dst,
-                args.locations.last().unwrap(),
-                Some(args.locations.last().unwrap().path.as_slice()),
+                args.native.locations.last().unwrap(),
+                Some(args.native.locations.last().unwrap().path.as_slice()),
             ),
         ] {
             if location
@@ -468,8 +480,8 @@ impl Sessions {
         manifest: &manifest::Manifest,
         resources: Arc<copy::session::Resources>,
     ) -> Result<()> {
-        let source = &args.locations[0];
-        let destination = args.locations.last().unwrap();
+        let source = &args.native.locations[0];
+        let destination = args.native.locations.last().unwrap();
         for location in [source, destination] {
             let needed = if std::ptr::eq(location, source) {
                 manifest.callbacks.iter().any(|e| e.src.path().is_some())
@@ -489,16 +501,16 @@ impl Sessions {
                     continue;
                 }
                 let mut entry_args = entry_args(args);
-                let mut options = args.s3.clone().context("missing S3 options")?;
+                let mut options = args.storage.options.clone().context("missing S3 options")?;
                 options.bucket = location
                     .host
                     .as_deref()
                     .unwrap()
                     .trim_start_matches("s3://")
                     .into();
-                entry_args.s3 = Some(options.clone());
+                entry_args.storage.options = Some(options.clone());
                 copy::validate_controls(&mut entry_args)?;
-                options = entry_args.s3.clone().unwrap();
+                options = entry_args.storage.options.clone().unwrap();
                 let report =
                     copy::report::Report::entry(&entry_args, 0, None, Value::Null, Value::Null);
                 let mut controls = Controls::new(&entry_args, report);
@@ -506,7 +518,7 @@ impl Sessions {
                 let mut session = crate::s3::stream::Session::connect(
                     options,
                     &controls,
-                    args.storage_authorization.clone(),
+                    args.storage.authorization.clone(),
                 )
                 .await?;
                 if let Some(other) = self.objects.values().next() {
@@ -526,12 +538,12 @@ impl Sessions {
         if manifest.callbacks.iter().any(|e| e.dst.path().is_some()) {
             if let Some(session) = self.objects.get(&identity(destination)) {
                 session
-                    .check_container(&destination.path, args.target_existence)
+                    .check_container(&destination.path, args.native.target_existence)
                     .await?;
             } else {
                 let session = self.files[&identity(destination)].clone();
                 let path = destination.path.clone();
-                let existence = args.target_existence;
+                let existence = args.native.target_existence;
                 let follow = args.follows_native_destination_paths();
                 tokio::task::spawn_blocking(move || -> Result<()> {
                     let response = crate::conn::ok(
@@ -562,7 +574,7 @@ impl Sessions {
         Ok(())
     }
     async fn prepare_storage(&self, args: &Args, entries: &[Entry]) -> Result<()> {
-        if args.storage_authorization.is_none() {
+        if args.storage.authorization.is_none() {
             return Ok(());
         }
         for entry in entries {
@@ -571,9 +583,9 @@ impl Sessions {
             }
             let upload = entry.src.callback();
             let location = if upload {
-                args.locations.last().unwrap()
+                args.native.locations.last().unwrap()
             } else {
-                &args.locations[0]
+                &args.native.locations[0]
             };
             let Some(session) = self.objects.get(&identity(location)) else {
                 continue;
@@ -586,9 +598,10 @@ impl Sessions {
             let base = if upload {
                 Some(location.path.as_slice())
             } else {
-                args.native_source_root
+                args.native
+                    .source_root
                     .as_deref()
-                    .or(args.native_source_cwd.as_deref())
+                    .or(args.native.source_cwd.as_deref())
             };
             let key = crate::s3::stream::source_key(path, base)?;
             let controls = entry_controls(args, entry, None);
@@ -604,7 +617,10 @@ impl Sessions {
 
     async fn cleanup_storage(&self, args: &Args) {
         let prepared = std::mem::take(&mut *self.prepared.lock().unwrap());
-        let Some(session) = self.objects.get(&identity(args.locations.last().unwrap())) else {
+        let Some(session) = self
+            .objects
+            .get(&identity(args.native.locations.last().unwrap()))
+        else {
             return;
         };
         for (_, prepared) in prepared {
@@ -639,9 +655,9 @@ impl Sessions {
         }
         let upload = entry.src.callback();
         let location = if upload {
-            args.locations.last().unwrap()
+            args.native.locations.last().unwrap()
         } else {
-            &args.locations[0]
+            &args.native.locations[0]
         };
         let path = if upload {
             entry.dst.path().unwrap()
@@ -651,12 +667,13 @@ impl Sessions {
         let base = if upload {
             Some(location.path.as_slice())
         } else {
-            args.native_source_root
+            args.native
+                .source_root
                 .as_deref()
-                .or(args.native_source_cwd.as_deref())
+                .or(args.native.source_cwd.as_deref())
         };
         let mut location = location.clone();
-        location.path = if !upload && args.native_source_root.is_some() {
+        location.path = if !upload && args.native.source_root.is_some() {
             path.to_vec()
         } else {
             join(base.unwrap_or(b"."), path)
@@ -686,7 +703,7 @@ impl Sessions {
             } else {
                 args.follows_native_source_paths()
             },
-            root: (!upload).then(|| args.native_source_root.clone()).flatten(),
+            root: (!upload).then(|| args.native.source_root.clone()).flatten(),
             placement: Default::default(),
         };
         copy::parallel::execute(

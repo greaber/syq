@@ -21,7 +21,7 @@ pub(crate) struct Policy {
 impl Policy {
     pub fn new(args: &Args) -> Self {
         Self {
-            if_exists: args.if_exists,
+            if_exists: args.copy_policy.if_exists,
             preserve: if args.perms { flags::MODE } else { 0 }
                 | if args.owner { flags::OWNER } else { 0 }
                 | if args.group { flags::GROUP } else { 0 }

@@ -1,3 +1,5 @@
+mod state;
+
 use crate::proto::OperatorSymlinkPolicy;
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
@@ -177,172 +179,27 @@ pub enum CoordinateAt {
 )]
 pub struct Args {
     #[arg(skip)]
-    pub(crate) http_source: Option<crate::http_source::Plan>,
+    pub(crate) native: state::NativeOperands,
     #[arg(skip)]
-    pub(crate) descriptor_copy: Option<crate::descriptor_copy::Plan>,
+    pub(crate) selection: state::SelectionInputs,
     #[arg(skip)]
-    pub(crate) stream_mapping_fd: Option<i32>,
+    pub(crate) copy_policy: state::CopyPolicy,
     #[arg(skip)]
-    pub(crate) stream_concurrency: usize,
+    pub(crate) transfer: state::TransferSettings,
     #[arg(skip)]
-    pub(crate) stream_preserve_times: bool,
-    /// Whether native copies explicitly reconcile mtime on unchanged entries.
+    pub(crate) hashing: crate::hashing::HashPolicy,
     #[arg(skip)]
-    pub(crate) copy_mtime_metadata: bool,
+    pub(crate) mapping: state::MappingManifest,
     #[arg(skip)]
-    pub(crate) s3_metadata: crate::s3::metadata_fields::Selection,
+    pub(crate) streams: state::StreamCopy,
     #[arg(skip)]
-    pub(crate) if_exists: Option<IfExists>,
+    pub(crate) storage: state::S3State,
     #[arg(skip)]
-    pub(crate) results_override: Option<std::sync::Arc<crate::results::ResultsWriter>>,
+    pub(crate) output: state::RunOutput,
     #[arg(skip)]
-    pub(crate) parsed_mapping: Option<std::sync::Arc<crate::mapping::ParsedManifest>>,
-    /// Process-local S3 transfer settings; never serialized into helper requests.
+    pub(crate) route: state::CopyRoute,
     #[arg(skip)]
-    pub(crate) s3: Option<crate::s3::Options>,
-    /// Shared only within one invoking process, including mixed stream mappings.
-    #[arg(skip)]
-    pub(crate) storage_authorization:
-        Option<std::sync::Arc<crate::s3::authorization::Authorization>>,
-    #[arg(skip)]
-    pub(crate) s3_remove: crate::s3::RemoveFlags,
-    #[arg(skip)]
-    pub(crate) return_selection: Option<Option<crate::destination::handoff::Selection>>,
-    /// A copy between two servers that a receiving machine approved, which
-    /// the source's receiver runs.
-    #[arg(skip)]
-    pub(crate) coordinated_copy: Option<std::sync::Arc<crate::remote_to_remote::CoordinatedCopy>>,
-    /// Destination SSH connection opened while choosing automatic authorization.
-    #[arg(skip)]
-    pub(crate) direct_destination: Option<Box<crate::conn::RemoteSpec>>,
-    /// Source SSH connection opened while choosing automatic authorization.
-    #[arg(skip)]
-    pub(crate) direct_source: Option<Box<crate::conn::RemoteSpec>>,
-    /// The signed directive for the enrolled receiver of this copy's
-    /// sources, which a receiving machine approved this copy for.
-    #[arg(skip)]
-    pub(crate) source_directive: Option<String>,
-    /// The route to a receiving machine that approved sending this copy's
-    /// sources (`destination::send`).
-    #[arg(skip)]
-    pub(crate) named_source: Option<String>,
-    /// Local source work overlapped with the automatic authorization SSH attempt.
-    #[arg(skip)]
-    pub(crate) prepared_source: Option<std::sync::Arc<crate::transfer::PreparedSource>>,
-    /// The entry key and host keys of the enrolled receiver a receiving
-    /// machine approved this copy for, kept for the copy's connections.
-    #[arg(skip)]
-    pub(crate) receiver_keys: Option<std::sync::Arc<crate::private_broker::SignalCleanedDir>>,
-    /// The enrolled receiver's host as this copy dials it, and what
-    /// preparing its host-key checking found.
-    #[arg(skip)]
-    pub(crate) receiver_host: Option<(String, crate::conn::ReceiverHost)>,
-    #[arg(skip)]
-    pub(crate) auth_from_explicit: bool,
-    /// Which public command produced this execution request.
-    #[arg(skip)]
-    pub interface: Interface,
-    /// Explicit native placement; rsync mode derives placement from its operands.
-    #[arg(skip)]
-    pub placement: Placement,
-    /// Lightweight native placement-root existence condition.
-    #[arg(skip)]
-    pub target_existence: Existence,
-    /// Native parsing keeps endpoints separate from raw Unix path bytes.
-    #[arg(skip)]
-    pub locations: Vec<Location>,
-    /// Endpoint-side base for native removal. Unlike copy's `--cwd`, this is
-    /// not joined into selector strings by the coordinator.
-    #[arg(skip)]
-    pub native_rm_cwd: Option<Vec<u8>>,
-    /// Endpoint-side containment boundary for native removal.
-    #[arg(skip)]
-    pub native_rm_root: Option<Vec<u8>>,
-    #[arg(skip)]
-    pub clean_partials: bool,
-    /// Internal, for `syq mv` (`rm --move-fd`): list the selected entries,
-    /// say so on this descriptor, and wait there for the move's copy; then
-    /// remove only the listed entries.
-    #[arg(skip)]
-    pub move_fd: Option<i32>,
-    /// Endpoint-side base for native copy source selectors. Unlike `--root`,
-    /// this is not a containment boundary.
-    #[arg(skip)]
-    pub native_source_cwd: Option<Vec<u8>>,
-    /// Endpoint-side containment boundary for native copy source selectors.
-    #[arg(skip)]
-    pub native_source_root: Option<Vec<u8>>,
-    /// Permit symlinks that must be traversed in directly supplied native paths.
-    #[arg(skip)]
-    pub native_follow: bool,
-    /// Permit symlinks that must be traversed in directly supplied source paths.
-    #[arg(skip)]
-    pub native_follow_src: bool,
-    /// Permit symlinks that must be traversed in directly supplied destination paths.
-    #[arg(skip)]
-    pub native_follow_dst: bool,
-    /// Source-side base for `syq map` selectors, joined at walk time so the
-    /// emitted `src` values stay relative to it.
-    #[arg(skip)]
-    pub native_map_cwd: Option<Vec<u8>>,
-    /// Confined source-side base for `syq map` selectors.
-    #[arg(skip)]
-    pub native_map_root: Option<Vec<u8>>,
-    /// The placement target for `syq map`, kept only for `--as` renaming;
-    /// `syq map` never contacts a destination.
-    #[arg(skip)]
-    pub native_map_target: Option<Vec<u8>>,
-    #[arg(skip)]
-    pub native_map_include: Vec<crate::native_map::Field>,
-    /// What `syq find` or `syq ls` lists, and how it prints it.
-    #[arg(skip)]
-    pub native_find: Option<Box<crate::native_find::Options>>,
-    /// NDJSON mapping manifest consumed by native cp instead of selectors;
-    /// `-` reads stdin and the complete input is acquired before mutation.
-    #[arg(skip)]
-    pub native_mapping: Option<Vec<u8>>,
-    /// Frozen local manifest input shared with signing and remote coordination.
-    #[arg(skip)]
-    pub mapping_contents: Option<std::sync::Arc<crate::mapping::Input>>,
-    /// `--results` NDJSON outcome stream for native cp or rm.
-    #[arg(skip)]
-    pub native_results: Option<Vec<u8>>,
-    /// `--results-fd`: an inherited descriptor the caller opened for the
-    /// stream; validated and wrapped at startup.
-    #[arg(skip)]
-    pub native_results_fd: Option<i32>,
-    /// Internal delegated-run marker: skip the final human summary (the
-    /// invoking machine renders it from the results it settles).
-    #[arg(skip)]
-    pub suppress_summary: bool,
-    /// Internal: a remote coordinator writes its results as marked lines on
-    /// standard output for the syq that started it.
-    #[arg(skip)]
-    pub relay_results: bool,
-    /// Internal: this copy belongs to a `syq mv`, which removes the sources
-    /// once it succeeds (`--compare-contents`).
-    #[arg(skip)]
-    pub moving: bool,
-    /// Internal: the token marking results lines a remote coordinator relays,
-    /// its own and a restricted destination's.
-    #[arg(skip)]
-    pub(crate) results_token: Option<String>,
-    /// Internal: this run is a remote-to-remote coordinator, whose `--rsh`
-    /// was chosen by the invoking machine.
-    #[arg(skip)]
-    pub delegated: bool,
-    /// Native coordinator placement.
-    #[arg(skip)]
-    pub coordinate_at: CoordinateAt,
-    /// Native local-relay selection derived from `--coordinate-at local`.
-    #[arg(skip)]
-    pub relay: bool,
-    /// Native detached remote coordinator.
-    #[arg(skip)]
-    pub detach: bool,
-    /// How a native remote coordinator authenticates to the peer.
-    #[arg(skip)]
-    pub peer_auth: PeerAuth,
+    pub(crate) receiver: state::ReceiverState,
 
     /// Print help
     #[arg(long, action = clap::ArgAction::Help)]
@@ -370,8 +227,6 @@ pub struct Args {
     /// Preserve hard links between selected regular files
     #[arg(short = 'H', long = "hard-links")]
     pub hardlinks: bool,
-    #[arg(skip)]
-    pub(crate) snapshots: crate::fsops::snapshots::Options,
     /// Preserve native Linux or macOS ACLs; implies permissions
     #[arg(short = 'A', long)]
     pub acls: bool,
@@ -434,21 +289,9 @@ pub struct Args {
     #[arg(long)]
     pub numeric_ids: bool,
 
-    /// Normalized fixed parallelism override; omitted means automatic tuning.
-    #[arg(skip)]
-    pub connections_opt: Option<usize>,
-    #[arg(skip)]
-    pub connections: usize,
-    #[arg(skip)]
-    pub connections_default: bool,
     /// Block size for comparing files and reusing matching blocks (64K through 64M)
     #[arg(short = 'B', long, default_value = "4M", value_name = "SIZE", value_parser = parse_rsync_block_size)]
     pub block_size: u64,
-    #[arg(skip)]
-    pub block_size_explicit: bool,
-    /// Normalized strategy, shared with native copies.
-    #[arg(skip)]
-    pub transfer_strategy: Option<TransferStrategy>,
     /// Copy selected files whole; the default for local copies
     #[arg(short = 'W', long, overrides_with_all = ["whole_file", "no_whole_file"])]
     pub whole_file: bool,
@@ -458,8 +301,6 @@ pub struct Args {
     /// Override transfer internals for performance troubleshooting (normally automatic)
     #[arg(long = "performance-tuning", value_name = "KEY=VALUE,...", long_help = crate::transfer_tuning::help(true), help_heading = "Advanced controls")]
     pub performance_tuning: Vec<String>,
-    #[arg(skip)]
-    pub tuning_options: Option<crate::transfer_tuning::TransferTuning>,
     /// Limit bandwidth and automatically chosen copy concurrency
     #[arg(
         long = "resource-limits",
@@ -468,8 +309,6 @@ pub struct Args {
         help_heading = "Advanced controls"
     )]
     pub resource_limits_arg: Vec<String>,
-    #[arg(skip)]
-    pub resource_limits: Option<crate::advanced::ResourceLimits>,
     /// Extra payload checks: transfer=off|blake3|sha256|md5|xxh3-128
     #[arg(
         long = "integrity-checking",
@@ -478,13 +317,9 @@ pub struct Args {
         help_heading = "Advanced controls"
     )]
     pub integrity_checking_arg: Vec<String>,
-    #[arg(skip)]
-    pub integrity_checking: Option<crate::advanced::IntegrityChecking>,
     /// Limit the total transfer rate, the same limit as the bandwidth resource limit; SSH and TCP copies count compressed bytes (default unit: KiB/s; 0 disables)
     #[arg(long, value_name = "RATE")]
     pub bwlimit: Option<String>,
-    #[arg(skip)]
-    pub bwlimit_bytes: u64,
 
     /// Show progress (default when stderr is a terminal)
     #[arg(long, overrides_with = "no_progress")]
@@ -508,23 +343,11 @@ pub struct Args {
     /// Don't skip files whose size and modification time match: compare them where blocks are reused (by default, between different machines) and copy the rest whole
     #[arg(short = 'I', long = "ignore-times")]
     pub hash_or_copy: bool,
-    /// Algorithm for file content comparisons and optional transfer checks
-    #[arg(skip)]
-    pub hash_algorithm: crate::hashing::HashAlgorithm,
-    /// Add payload checksums independently of transport encryption
-    #[arg(skip)]
-    pub transfer_integrity: bool,
-    #[arg(skip)]
-    pub transfer_hash_type: Option<crate::hashing::HashAlgorithm>,
     /// Update existing files in place, writing only what changed, as syq cp --in-place=update
     /// does. Cannot be combined with -u or --ignore-existing, which would skip a file that an
     /// interrupted update left incomplete
     #[arg(long, conflicts_with_all = ["update", "ignore_existing"])]
     pub inplace: bool,
-    /// Existing files are updated in place too (`--in-place=update`, and
-    /// `syq rsync --inplace`), where the receiver can vouch for them.
-    #[arg(skip)]
-    pub in_place_update: bool,
     /// Remote shell command (default: ssh); when set, it controls SSH options and agent forwarding
     #[arg(short = 'e', long = "rsh", value_name = "COMMAND")]
     pub rsh: Option<String>,
@@ -561,40 +384,6 @@ pub struct Args {
     /// Syq extension: use the scope that `syq persist on --ephemeral` created at PATH, with its own connections and settings; requires the default ssh or an -e ssh command
     #[arg(long = "syq-pscope", value_name = "PATH")]
     pub pscope: Option<PathBuf>,
-    /// Whether --syq-pscope was supplied rather than selected by the user-level policy
-    #[arg(skip)]
-    pub pscope_explicit: bool,
-    /// An enrolled receiver's signed directive (base64url), or the marker
-    /// of a route through a receiving machine
-    #[arg(skip)]
-    pub restricted_grant: Option<String>,
-    /// Laptop-trusted destination keys for the restricted coordinator's SSH connections
-    #[arg(skip)]
-    pub(crate) receiver_known_hosts: Option<String>,
-    /// A native remote coordinator's standard input starts with this many
-    /// bytes of the enrollment's entry key, for its SSH connections to the
-    /// restricted receiver.
-    #[arg(skip)]
-    pub(crate) entry_key_stdin: Option<usize>,
-    /// The signed directive's length, which follows the entry key on the
-    /// coordinator's input.
-    #[arg(skip)]
-    pub(crate) directive_stdin: Option<usize>,
-    /// Terminal width for a native remote coordinator's progress display
-    #[arg(skip)]
-    pub width: Option<usize>,
-    /// Original source endpoint for a native remote coordinator's dry-run summary
-    #[arg(skip)]
-    pub plan_source_host: Option<String>,
-    /// A native remote coordinator's standard input comes from the attached
-    /// syq that started it: this many mapping manifest bytes, then a marker,
-    /// then end of input when that syq ends.
-    #[arg(skip)]
-    pub(crate) requester_stdin: Option<u64>,
-    /// On a server: the machine that started this copy signs its storage
-    /// requests, and runs the build with this identity.
-    #[arg(skip)]
-    pub(crate) storage_signing: Option<String>,
     /// Syq extension: skip paths matching a gitignore-style PATTERN (repeatable). Skipping a
     /// directory skips its whole subtree, so to copy only *.jpg use: --syq-ignore '*'
     /// --syq-ignore '!*/' --syq-ignore '!*.jpg'
@@ -640,23 +429,10 @@ pub struct Args {
         conflicts_with_all = RSYNC_FILTER_CONFLICTS
     )]
     pub filter: Vec<String>,
-    /// Rsync filter options in command-line order, read with the other copy
-    /// inputs.
-    #[arg(skip)]
-    pending_filter_inputs: Vec<crate::rsync_filter::Input>,
-    /// The parsed rsync filter rules, which decide whether a source given
-    /// without a trailing slash is itself excluded. `ignore_lines` holds
-    /// their translation for everything below it.
-    #[arg(skip)]
-    pub(crate) rsync_filter: Option<std::sync::Arc<crate::rsync_filter::Rules>>,
     /// Keep each source's path below the current directory (or below `/./` in it) at the
     /// destination, creating the directories it names
     #[arg(short = 'R', long)]
     pub relative: bool,
-    /// The `-R` paths given with a trailing slash, which must be
-    /// directories.
-    #[arg(skip)]
-    pub(crate) relative_directories: Vec<Vec<u8>>,
     /// After each regular file is copied or found already up to date, remove it from the
     /// source (local sources only)
     #[arg(long)]
@@ -672,20 +448,6 @@ pub struct Args {
         default_value_t = WidenDirs::Rsync
     )]
     pub widen_dirs: WidenDirs,
-    /// All ignore patterns, loaded before authorization or opening results.
-    #[arg(skip)]
-    pub ignore_lines: Vec<String>,
-    #[arg(skip)]
-    pub where_expression: Option<String>,
-    #[arg(skip)]
-    pub copy_if: Option<String>,
-    #[arg(skip)]
-    pub expressions: crate::expression::Policy,
-    /// Copy inputs are read only after selecting the executing build.
-    #[arg(skip)]
-    pending_ignore_inputs: Vec<IgnoreInput>,
-    #[arg(skip)]
-    pending_files_from: bool,
 
     /// After copying, delete destination files the source does not have; skipped if scanning
     /// reported errors, and ignored paths are kept. Also accepted as --delete-after or
@@ -696,8 +458,6 @@ pub struct Args {
         conflicts_with = "files_from"
     )]
     pub delete: bool,
-    #[arg(skip)]
-    pub prune_before: bool,
     /// With --delete, also remove destination paths that the filter rules or --syq-ignore
     /// patterns exclude
     #[arg(long, requires = "delete")]
@@ -711,15 +471,6 @@ pub struct Args {
         allow_hyphen_values = true
     )]
     pub max_delete: Option<u64>,
-    /// The approving machine's own --max-delete set `max_delete`, lower
-    /// than any the command gave.
-    #[arg(skip)]
-    pub max_delete_from_approver: bool,
-    /// Native-only command-restricted receiver ceilings, signed into the grant.
-    #[arg(skip)]
-    pub receiver_max_entries: Option<u64>,
-    #[arg(skip)]
-    pub receiver_max_bytes: Option<u64>,
     /// Skip regular files that are newer on the destination (directories,
     /// symlinks and specials are unaffected)
     #[arg(short = 'u', long)]
@@ -746,17 +497,6 @@ pub struct Args {
     /// --files-from entries are NUL-separated instead of one per line
     #[arg(long, requires = "files_from")]
     pub from0: bool,
-    /// Paths read from --files-from (filled by parse_args)
-    #[arg(skip)]
-    pub files_from_lines: Vec<Vec<u8>>,
-    /// -r given on the command line itself (not via -a); decides whether --files-from
-    /// directories are copied with their contents
-    #[arg(skip)]
-    pub recursive_explicit: bool,
-
-    /// Native `syq rm` dispatch marker
-    #[arg(skip)]
-    pub rm: bool,
 
     /// Source(s) and destination
     #[arg(
@@ -830,15 +570,15 @@ impl EnvironmentOptions {
 
 impl Args {
     pub(crate) fn only_new_native_entries(&self) -> bool {
-        self.interface == Interface::NativeCp && self.ignore_existing
+        self.native.interface == Interface::NativeCp && self.ignore_existing
     }
 
     pub(crate) fn follows_native_source_paths(&self) -> bool {
-        self.native_follow || self.native_follow_src
+        self.native.follow || self.native.follow_src
     }
 
     pub(crate) fn follows_native_destination_paths(&self) -> bool {
-        self.native_follow || self.native_follow_dst
+        self.native.follow || self.native.follow_dst
     }
 
     /// Parse another machine's `cp` or `rm` command without inspecting this
@@ -919,28 +659,29 @@ impl Args {
             .unwrap_or_else(|error| crate::output::exit_with(error));
         let mut args = Args::from_arg_matches(&matches)?;
         // rsync updates existing files in place.
-        args.in_place_update = args.inplace;
+        args.copy_policy.in_place_update = args.inplace;
         reject_rsync_receiving_names(&args.paths)?;
         reject_remote_to_remote(&args)?;
         let mut args = finish_parse(args, &matches)?;
-        args.pending_filter_inputs = ordered_filter_inputs(&args, &matches);
+        args.selection.pending_filter_inputs = ordered_filter_inputs(&args, &matches);
         finish_rsync_options(&mut args)?;
         Ok(args)
     }
 
     pub(crate) fn has_pending_ignore_inputs(&self) -> bool {
-        !self.pending_ignore_inputs.is_empty() || !self.pending_filter_inputs.is_empty()
+        !self.selection.pending_ignore_inputs.is_empty()
+            || !self.selection.pending_filter_inputs.is_empty()
     }
 
     pub(crate) fn read_copy_inputs(&mut self) -> Result<()> {
-        let (policy, option) = if self.interface == Interface::Rsync {
+        let (policy, option) = if self.native.interface == Interface::Rsync {
             (
                 rsync_operator_symlink_policy(self.insecure_links),
                 "--syq-ignore-from",
             )
         } else {
             (
-                if self.native_follow {
+                if self.native.follow {
                     OperatorSymlinkPolicy::FollowAll
                 } else {
                     OperatorSymlinkPolicy::Refuse
@@ -948,26 +689,26 @@ impl Args {
                 "--ignore-from",
             )
         };
-        if !self.pending_ignore_inputs.is_empty() {
-            self.ignore_lines = read_ignore_inputs(
-                std::mem::take(&mut self.pending_ignore_inputs),
+        if !self.selection.pending_ignore_inputs.is_empty() {
+            self.selection.ignore_lines = read_ignore_inputs(
+                std::mem::take(&mut self.selection.pending_ignore_inputs),
                 policy,
                 option,
             )?;
         }
-        if !self.pending_filter_inputs.is_empty() {
-            let inputs = std::mem::take(&mut self.pending_filter_inputs);
+        if !self.selection.pending_filter_inputs.is_empty() {
+            let inputs = std::mem::take(&mut self.selection.pending_filter_inputs);
             let rules = crate::rsync_filter::Rules::parse(
                 &inputs,
                 &mut crate::rsync_filter::Reader::new(policy),
             )?;
-            self.ignore_lines = rsync_filter_lines(&rules, &self.paths)?;
-            self.rsync_filter = Some(std::sync::Arc::new(rules));
+            self.selection.ignore_lines = rsync_filter_lines(&rules, &self.paths)?;
+            self.selection.rsync_filter = Some(std::sync::Arc::new(rules));
         }
-        if self.pending_files_from {
-            self.files_from_lines =
+        if self.selection.pending_files_from {
+            self.selection.files_from_lines =
                 read_files_from(self.files_from.as_ref().unwrap(), self.from0, policy)?;
-            self.pending_files_from = false;
+            self.selection.pending_files_from = false;
         }
         Ok(())
     }
@@ -979,7 +720,7 @@ impl Args {
         if self.acls {
             self.perms = true;
         }
-        self.recursive_explicit = self.recursive;
+        self.selection.recursive_explicit = self.recursive;
         if self.archive {
             self.recursive = true;
             self.links = true;
@@ -993,18 +734,18 @@ impl Args {
             self.progress = true;
             self.partial = true;
         }
-        self.connections_default = self.connections_opt.is_none();
-        self.connections = self.connections_opt.unwrap_or(8);
+        self.transfer.connections_default = self.transfer.connections_opt.is_none();
+        self.transfer.connections = self.transfer.connections_opt.unwrap_or(8);
     }
 
     fn apply_advanced(&mut self) -> Result<()> {
         if self.whole_file {
-            self.transfer_strategy = Some(TransferStrategy::WholeFile);
+            self.transfer.strategy = Some(TransferStrategy::WholeFile);
         } else if self.no_whole_file {
-            self.transfer_strategy = Some(TransferStrategy::AlignedBlock);
+            self.transfer.strategy = Some(TransferStrategy::AlignedBlock);
         }
         if !self.performance_tuning.is_empty() {
-            self.tuning_options = Some(
+            self.transfer.tuning_options = Some(
                 self.performance_tuning
                     .join(",")
                     .parse()
@@ -1012,7 +753,7 @@ impl Args {
             );
         }
         if !self.resource_limits_arg.is_empty() {
-            self.resource_limits = Some(
+            self.transfer.resource_limits = Some(
                 self.resource_limits_arg
                     .join(",")
                     .parse()
@@ -1020,7 +761,7 @@ impl Args {
             );
         }
         if !self.integrity_checking_arg.is_empty() {
-            self.integrity_checking = Some(
+            self.transfer.integrity_checking = Some(
                 self.integrity_checking_arg
                     .join(",")
                     .parse()
@@ -1028,18 +769,18 @@ impl Args {
             );
         }
 
-        if self.transfer_strategy.is_some() {
+        if self.transfer.strategy.is_some() {
             anyhow::ensure!(
-                !self.rm && self.s3.is_none() && self.descriptor_copy.is_none(),
+                !self.native.rm && self.storage.options.is_none() && self.streams.plan.is_none(),
                 "--transfer-strategy requires a filesystem copy"
             );
         }
 
-        if let Some(tuning) = self.tuning_options {
+        if let Some(tuning) = self.transfer.tuning_options {
             // Streams narrow the filesystem keys further once the copy
             // knows it copies streams (`descriptor_copy::validate_controls`).
             use crate::transfer_tuning::TuningRoute;
-            tuning.check_route(match (self.rm, self.s3.is_some()) {
+            tuning.check_route(match (self.native.rm, self.storage.options.is_some()) {
                 (false, false) => TuningRoute::Copy,
                 (false, true) => TuningRoute::S3Copy,
                 (true, false) => TuningRoute::Removal,
@@ -1048,41 +789,41 @@ impl Args {
             if let Some(block) = tuning.comparison_block_size {
                 self.block_size = block;
             }
-            self.connections_opt = tuning.workers;
+            self.transfer.connections_opt = tuning.workers;
         }
-        if let Some(limits) = &self.resource_limits {
+        if let Some(limits) = &self.transfer.resource_limits {
             limits.validate(
-                self.tuning_options.unwrap_or_default(),
-                self.s3.is_some(),
-                self.rm,
+                self.transfer.tuning_options.unwrap_or_default(),
+                self.storage.options.is_some(),
+                self.native.rm,
             )?;
             if limits.bandwidth.is_some() && self.bwlimit.is_some() {
                 bail!("--bwlimit conflicts with --resource-limits bandwidth");
             }
             self.bwlimit = limits.bandwidth.clone().or(self.bwlimit.clone());
-            self.bwlimit_bytes = self
+            self.transfer.bwlimit_bytes = self
                 .bwlimit
                 .as_deref()
                 .map(crate::bwlimit::parse_rate)
                 .transpose()?
                 .unwrap_or(0);
         }
-        if let Some(checks) = self.integrity_checking {
+        if let Some(checks) = self.transfer.integrity_checking {
             if let Some(compare) = checks.compare {
                 if self.checksum && compare != Some(crate::hashing::HashAlgorithm::Blake3) {
                     bail!("--hash/--checksum conflicts with integrity-checking compare");
                 }
                 self.checksum = compare.is_some();
-                self.hash_algorithm = compare.unwrap_or_default();
+                self.hashing.algorithm = compare.unwrap_or_default();
             }
             if let Some(transfer) = checks.transfer {
-                self.transfer_integrity = transfer.is_some();
-                self.transfer_hash_type = transfer;
+                self.hashing.transfer_integrity = transfer.is_some();
+                self.hashing.transfer_hash_type = transfer;
             }
         }
         self.check_unencrypted_tcp();
-        self.connections_default = self.connections_opt.is_none();
-        self.connections = self.connections_opt.unwrap_or(8);
+        self.transfer.connections_default = self.transfer.connections_opt.is_none();
+        self.transfer.connections = self.transfer.connections_opt.unwrap_or(8);
         Ok(())
     }
 
@@ -1092,20 +833,22 @@ impl Args {
     fn check_unencrypted_tcp(&mut self) {
         if self.no_tcp_encryption
             && self
+                .transfer
                 .integrity_checking
                 .is_none_or(|checks| checks.transfer.is_none())
         {
-            self.transfer_integrity = true;
-            self.transfer_hash_type = Some(crate::hashing::HashAlgorithm::Xxh3);
+            self.hashing.transfer_integrity = true;
+            self.hashing.transfer_hash_type = Some(crate::hashing::HashAlgorithm::Xxh3);
         }
     }
 
     pub(crate) fn warn_unsupported_options(&self) {
         let mut options = Vec::new();
-        if self.interface == Interface::NativeCp && self.existing {
+        if self.native.interface == Interface::NativeCp && self.existing {
             options.push("--only-existing");
         }
         if self
+            .transfer
             .integrity_checking
             .is_some_and(|checks| checks.compare.is_some())
         {
@@ -1121,6 +864,7 @@ impl Args {
 
     pub fn automatic_worker_limit(&self) -> usize {
         let requested = self
+            .transfer
             .resource_limits
             .as_ref()
             .and_then(|limits| limits.workers)
@@ -1138,14 +882,14 @@ impl Args {
     /// Whether an endpoint of this copy enforces a signed grant, which
     /// counts each worker connection against the copy's worker allowance.
     pub fn signs_connection_limits(&self) -> bool {
-        self.restricted_grant.is_some()
-            || self.source_directive.is_some()
-            || self.named_source.is_some()
+        self.receiver.restricted_grant.is_some()
+            || self.receiver.source_directive.is_some()
+            || self.receiver.named_source.is_some()
     }
 
     pub(crate) fn protects_existing_contents(&self) -> bool {
         matches!(
-            self.if_exists,
+            self.copy_policy.if_exists,
             Some(IfExists::ErrorIfDifferent | IfExists::Error)
         )
     }
@@ -1156,15 +900,15 @@ impl Args {
     /// (`Request::ConfigurePreservation::unchecked_keep`). Not for a copy
     /// with `--as-new` or `--into-new`, nor on a restricted receiver.
     pub(crate) fn keeps_unchecked(&self) -> bool {
-        self.restricted_grant.is_none()
+        self.receiver.restricted_grant.is_none()
             && self.ignore_existing
             && !self.protects_existing_contents()
-            && self.target_existence != Existence::New
+            && self.native.target_existence != Existence::New
     }
 
     pub(crate) fn matching_meta_flags(&self) -> u8 {
         let flags = self.meta_flags();
-        if self.interface == Interface::NativeCp && !self.copy_mtime_metadata {
+        if self.native.interface == Interface::NativeCp && !self.copy_policy.copy_mtime_metadata {
             flags & !crate::proto::flags::TIMES
         } else {
             flags
@@ -1191,26 +935,28 @@ impl Args {
 }
 
 fn finish_parse(mut args: Args, matches: &clap::ArgMatches) -> Result<Args> {
-    args.auth_from_explicit =
+    args.route.auth_from_explicit =
         matches.value_source("auth_from") == Some(clap::parser::ValueSource::CommandLine);
     args.apply_advanced()?;
-    args.block_size_explicit =
+    args.transfer.block_size_explicit =
         matches.value_source("block_size") == Some(clap::parser::ValueSource::CommandLine);
     if matches.value_source("block_size") == Some(clap::parser::ValueSource::CommandLine)
         && args
+            .transfer
             .tuning_options
             .is_some_and(|t| t.comparison_block_size.is_some())
     {
         bail!("--block-size/-B conflicts with performance-tuning comparison-block-size");
     }
-    args.bwlimit_bytes = args
+    args.transfer.bwlimit_bytes = args
         .bwlimit
         .as_deref()
         .map(crate::bwlimit::parse_rate)
         .transpose()?
         .unwrap_or(0);
-    args.pending_ignore_inputs = ordered_ignore_inputs(&args.ignore, &args.ignore_from, matches);
-    args.pending_files_from = args.files_from.is_some();
+    args.selection.pending_ignore_inputs =
+        ordered_ignore_inputs(&args.ignore, &args.ignore_from, matches);
+    args.selection.pending_files_from = args.files_from.is_some();
     Ok(args)
 }
 
@@ -1228,11 +974,11 @@ pub(crate) fn rsync_operator_symlink_policy(insecure_links: bool) -> OperatorSym
 /// can hand it to ssh.
 fn reject_receiving_names(command: &str, args: &Args) -> Result<()> {
     use crate::destination::notices;
-    for location in &args.locations {
+    for location in &args.native.locations {
         let Some(name) = location.host.as_deref().and_then(|h| h.strip_prefix('@')) else {
             continue;
         };
-        if args.interface != Interface::NativeCp {
+        if args.native.interface != Interface::NativeCp {
             bail!(notices::unsupported(&format!("syq {command}"), name));
         }
     }
@@ -1392,9 +1138,9 @@ fn finish_rsync_options(args: &mut Args) -> Result<()> {
         // their shared base directory, which recreates the directories
         // leading to each one with their source metadata.
         args.files_from = Some(OsString::from("-R"));
-        args.files_from_lines = lines;
-        args.relative_directories = directories;
-        args.pending_files_from = false;
+        args.selection.files_from_lines = lines;
+        args.selection.relative_directories = directories;
+        args.selection.pending_files_from = false;
     }
     Ok(())
 }
@@ -2403,11 +2149,11 @@ fn parse_clean_partials(argv: &[OsString]) -> Result<Args> {
         parsed.results_output,
         None,
     )?;
-    args.clean_partials = true;
+    args.native.clean_partials = true;
     args.pscope = parsed.pscope;
-    args.auth_from_explicit = parsed.auth_from.is_some();
+    args.route.auth_from_explicit = parsed.auth_from.is_some();
     args.auth_from = parsed.auth_from.unwrap_or_default();
-    args.locations = parsed
+    args.native.locations = parsed
         .trees
         .into_iter()
         .map(|tree| {
@@ -2876,11 +2622,11 @@ fn parse_descriptor_copy(
         None
     };
     let mut args = native_engine_defaults();
-    args.interface = Interface::NativeCp;
+    args.native.interface = Interface::NativeCp;
     // Output descriptors belong to their opener. Named stream destinations
     // preserve source timestamps separately when publishing the file.
     args.times = false;
-    args.descriptor_copy = Some(crate::descriptor_copy::Plan {
+    args.streams.plan = Some(crate::descriptor_copy::Plan {
         source,
         as_fd,
         commit_fd: copy.stream_commit_fd,
@@ -2895,17 +2641,18 @@ fn parse_descriptor_copy(
                 copy.selection.source.follow_src
             },
     });
-    args.s3 = s3;
-    args.native_results = copy.results_output.results.map(OsStringExt::into_vec);
-    args.native_results_fd = copy.results_output.results_fd;
-    args.native_follow = copy.selection.source.follow;
+    args.storage.options = s3;
+    args.output.results = copy.results_output.results.map(OsStringExt::into_vec);
+    args.output.results_fd = copy.results_output.results_fd;
+    args.native.follow = copy.selection.source.follow;
     args.pscope = parsed.pscope;
     apply_native_copy_operational(&mut args, copy.operational, matches)?;
     crate::descriptor_copy::validate_controls(&mut args)?;
     apply_native_remote(&mut args, parsed.remote)?;
-    if args.s3.is_none()
+    if args.storage.options.is_none()
         && !args
-            .descriptor_copy
+            .streams
+            .plan
             .as_ref()
             .and_then(|plan| plan.location.as_ref())
             .is_some_and(Location::is_remote)
@@ -3015,7 +2762,7 @@ fn parse_http_copy(
         "invalid HTTP download destination"
     );
     let mut args = native_engine_defaults();
-    args.http_source = Some(crate::http_source::Plan {
+    args.streams.http_source = Some(crate::http_source::Plan {
         url,
         destination: path.as_bytes().to_vec(),
         placement: crate::descriptor_copy::StreamPlacement {
@@ -3023,8 +2770,8 @@ fn parse_http_copy(
             existence: option.existence,
         },
     });
-    args.interface = Interface::NativeCp;
-    args.native_follow_dst = copy.follow_dst;
+    args.native.interface = Interface::NativeCp;
+    args.native.follow_dst = copy.follow_dst;
     apply_native_copy_operational(&mut args, copy.operational, matches)?;
     args.times = false; // Last-Modified is optional.
     Ok(args)
@@ -3248,18 +2995,18 @@ fn parse_native_copy_with_env(
     ));
 
     let mut args = native_engine_defaults();
-    args.s3 = s3_options;
-    args.interface = Interface::NativeCp;
-    args.placement = placement;
-    args.target_existence = existence;
-    args.locations = locations;
+    args.storage.options = s3_options;
+    args.native.interface = Interface::NativeCp;
+    args.native.placement = placement;
+    args.native.target_existence = existence;
+    args.native.locations = locations;
     args.delete = prune || prune_before;
-    args.prune_before = prune_before;
+    args.copy_policy.prune_before = prune_before;
     args.max_delete = max_delete;
-    args.native_mapping = mapping.map(OsStringExt::into_vec);
-    args.stream_mapping_fd = copy.stream_mapping_fd;
-    args.stream_concurrency = usize::from(copy.stream_concurrency.unwrap_or(4));
-    args.stream_preserve_times = copy
+    args.mapping.path = mapping.map(OsStringExt::into_vec);
+    args.streams.mapping_fd = copy.stream_mapping_fd;
+    args.streams.concurrency = usize::from(copy.stream_concurrency.unwrap_or(4));
+    args.streams.preserve_times = copy
         .operational
         .copy_metadata
         .iter()
@@ -3269,37 +3016,45 @@ fn parse_native_copy_with_env(
             _ => None,
         })
         .unwrap_or(false);
-    if let Some(fd) = args.stream_mapping_fd {
+    if let Some(fd) = args.streams.mapping_fd {
         anyhow::ensure!(
             fd > 2 && Some(fd) != results_fd,
             "stream mapping control requires a distinct descriptor greater than 2"
         );
     }
-    args.native_results = results.map(OsStringExt::into_vec);
-    args.native_results_fd = results_fd;
-    args.suppress_summary = copy.suppress_summary;
-    args.relay_results = copy.relay_results;
+    args.output.results = results.map(OsStringExt::into_vec);
+    args.output.results_fd = results_fd;
+    args.output.suppress_summary = copy.suppress_summary;
+    args.output.relay_results = copy.relay_results;
     let compare_contents = copy.compare_contents;
-    args.delegated = copy.delegated_operands_b64;
+    args.route.delegated = copy.delegated_operands_b64;
     args.pscope = pscope;
-    args.native_source_cwd = copy.selection.source.cwd.clone().map(OsStringExt::into_vec);
-    args.native_source_root = copy
+    args.native.source_cwd = copy.selection.source.cwd.clone().map(OsStringExt::into_vec);
+    args.native.source_root = copy
         .selection
         .source
         .root
         .clone()
         .map(OsStringExt::into_vec);
-    args.native_follow = copy.selection.source.follow;
-    args.native_follow_src = copy.selection.source.follow_src;
-    args.native_follow_dst = copy.follow_dst;
+    args.native.follow = copy.selection.source.follow;
+    args.native.follow_src = copy.selection.source.follow_src;
+    args.native.follow_dst = copy.follow_dst;
     apply_native_copy_operational(&mut args, copy.operational, &matches)?;
     apply_native_remote(&mut args, remote)?;
-    if args.receiver_max_entries.is_some() || args.receiver_max_bytes.is_some() {
+    if args.receiver.max_entries.is_some() || args.receiver.max_bytes.is_some() {
         // These are assertions for hostB's enrolled receiver to enforce; with
         // no such receiver in the topology, nothing would enforce them, so
         // refuse rather than let them read as local limits.
-        let src_remote = args.locations.first().is_some_and(|l| l.host.is_some());
-        let dst_remote = args.locations.last().is_some_and(|l| l.host.is_some());
+        let src_remote = args
+            .native
+            .locations
+            .first()
+            .is_some_and(|l| l.host.is_some());
+        let dst_remote = args
+            .native
+            .locations
+            .last()
+            .is_some_and(|l| l.host.is_some());
         if !(src_remote && dst_remote) {
             bail!(
                 "--receiver-max-entries and --receiver-max-bytes limit a restricted copy between two servers; they do not apply to this copy"
@@ -3307,28 +3062,28 @@ fn parse_native_copy_with_env(
         }
     }
     apply_internal_native_direct(&mut args, env)?;
-    if args.native_results.is_some() || args.native_results_fd.is_some() {
+    if args.output.results.is_some() || args.output.results_fd.is_some() {
         // Usage-lane refusals (exit 2, no stream): the contract promises a
         // terminal record for every run that gets past argument parsing, so
         // combinations that could never settle a stream stop here.
-        if args.detach {
+        if args.route.detach {
             bail!(
                 "--results cannot be used with --detach because the result stream would not remain attached"
             );
         }
     }
-    if args.relay_results {
+    if args.output.relay_results {
         anyhow::ensure!(
-            args.delegated && args.results_token.is_some(),
+            args.route.delegated && args.output.results_token.is_some(),
             "--relay-results is internal to a copy between two servers"
         );
     }
-    if let Some(options) = &args.s3 {
+    if let Some(options) = &args.storage.options {
         if args.devices {
             bail!("--copy-metadata=specials is not supported for S3 copies");
         }
         if options.route.is_server_copy()
-            && (args.checksum || args.hash_or_copy || args.transfer_integrity)
+            && (args.checksum || args.hash_or_copy || args.hashing.transfer_integrity)
         {
             bail!("S3-to-S3 copies stay server-side; content hash and verification options require reading object contents and are not supported");
         }
@@ -3336,10 +3091,10 @@ fn parse_native_copy_with_env(
     // After the check above: a server-side copy compares only the evidence
     // the provider stores, and reads nothing. --hash-or-copy already never
     // trusts size and time.
-    args.moving = compare_contents;
+    args.copy_policy.moving = compare_contents;
     args.checksum |= compare_contents && !args.hash_or_copy;
-    if let Some(options) = &args.s3 {
-        let (destination, sources) = args.locations.split_last_mut().unwrap();
+    if let Some(options) = &args.storage.options {
+        let (destination, sources) = args.native.locations.split_last_mut().unwrap();
         match &options.route {
             crate::s3::Route::Upload => {
                 destination.host = Some(format!("s3://{}", options.bucket));
@@ -3449,25 +3204,25 @@ fn parse_native_map(argv: &[OsString]) -> Result<Args> {
     };
 
     let mut args = native_engine_defaults();
-    args.interface = Interface::NativeMap;
+    args.native.interface = Interface::NativeMap;
     args.pscope = parsed.pscope;
-    args.auth_from_explicit = parsed.auth_from.is_some();
+    args.route.auth_from_explicit = parsed.auth_from.is_some();
     args.auth_from = parsed.auth_from.unwrap_or_default();
-    args.placement = placement;
-    args.locations = locations;
-    args.native_map_cwd = map_cwd;
-    args.native_map_root = map_root;
-    args.native_map_target = target;
-    args.native_map_include = parsed.include;
-    args.expressions =
+    args.native.placement = placement;
+    args.native.locations = locations;
+    args.native.map_cwd = map_cwd;
+    args.native.map_root = map_root;
+    args.native.map_target = target;
+    args.native.map_include = parsed.include;
+    args.selection.expressions =
         crate::expression::Policy::compile(parsed.where_expression.as_deref(), None)?;
-    args.where_expression = parsed.where_expression;
+    args.selection.where_expression = parsed.where_expression;
     args.rsh = parsed.rsh;
     args.syq_path = parsed.helper.syq_path;
     args.no_bootstrap = parsed.helper.no_bootstrap;
-    args.s3 = s3;
-    args.native_follow = parsed.source.follow;
-    args.native_follow_src = parsed.source.follow_src;
+    args.storage.options = s3;
+    args.native.follow = parsed.source.follow;
+    args.native.follow_src = parsed.source.follow_src;
     Ok(args)
 }
 
@@ -3690,25 +3445,25 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
     };
     options.check_fields(s3.is_some())?;
     let mut args = native_engine_defaults();
-    args.interface = Interface::NativeFind;
+    args.native.interface = Interface::NativeFind;
     args.pscope = parsed.pscope;
-    args.auth_from_explicit = parsed.auth_from.is_some();
+    args.route.auth_from_explicit = parsed.auth_from.is_some();
     args.auth_from = parsed.auth_from.unwrap_or_default();
-    args.locations = vec![Location::native(
+    args.native.locations = vec![Location::native(
         endpoint,
         b".".to_vec(),
         SourceSelection::Contents,
     )];
     if let Some(options) = &s3 {
-        args.locations[0].host = Some(format!("s3://{}", options.bucket));
+        args.native.locations[0].host = Some(format!("s3://{}", options.bucket));
     }
     args.rsh = parsed.rsh;
     args.syq_path = parsed.helper.syq_path;
     args.no_bootstrap = parsed.helper.no_bootstrap;
-    args.s3 = s3;
-    args.tuning_options = tuning;
-    args.native_follow = follow;
-    args.native_find = Some(Box::new(options));
+    args.storage.options = s3;
+    args.transfer.tuning_options = tuning;
+    args.native.follow = follow;
+    args.native.find = Some(Box::new(options));
     Ok(args)
 }
 
@@ -3767,28 +3522,28 @@ fn parse_native_rm(argv: &[OsString]) -> Result<Args> {
         parsed.results_output,
         s3.clone(),
     )?;
-    args.locations = locations;
+    args.native.locations = locations;
     if let Some(options) = &s3 {
-        for location in &mut args.locations {
+        for location in &mut args.native.locations {
             location.host = Some(format!("s3://{}", options.bucket));
         }
     }
-    args.s3 = s3;
-    args.s3_remove = parsed.s3_remove;
-    args.auth_from_explicit = parsed.auth_from.is_some();
+    args.storage.options = s3;
+    args.storage.remove = parsed.s3_remove;
+    args.route.auth_from_explicit = parsed.auth_from.is_some();
     args.auth_from = parsed.auth_from.unwrap_or_default();
-    args.native_follow = parsed.selection.source.follow;
-    args.native_follow_src = parsed.selection.source.follow_src;
+    args.native.follow = parsed.selection.source.follow;
+    args.native.follow_src = parsed.selection.source.follow_src;
     args.pscope = parsed.pscope;
     if let Some(fd) = parsed.move_fd {
         if fd <= 2 {
             bail!("--move-fd must be above 2");
         }
-        if args.s3_remove.s3_all_versions || args.s3_remove.s3_version_id.is_some() {
+        if args.storage.remove.s3_all_versions || args.storage.remove.s3_version_id.is_some() {
             bail!("--move-fd removes current objects only");
         }
     }
-    args.move_fd = parsed.move_fd;
+    args.native.move_fd = parsed.move_fd;
     Ok(args)
 }
 
@@ -3803,13 +3558,13 @@ fn native_removal_args(
     s3: Option<crate::s3::Options>,
 ) -> Result<Args> {
     let mut args = native_engine_defaults();
-    args.s3 = s3;
-    args.interface = Interface::NativeRm;
-    args.rm = true;
-    args.native_rm_cwd = cwd.map(OsStringExt::into_vec);
-    args.native_rm_root = root.map(OsStringExt::into_vec);
-    args.native_results = results.results.map(OsStringExt::into_vec);
-    args.native_results_fd = results.results_fd;
+    args.storage.options = s3;
+    args.native.interface = Interface::NativeRm;
+    args.native.rm = true;
+    args.native.rm_cwd = cwd.map(OsStringExt::into_vec);
+    args.native.rm_root = root.map(OsStringExt::into_vec);
+    args.output.results = results.results.map(OsStringExt::into_vec);
+    args.output.results_fd = results.results_fd;
     args.syq_path = helper.syq_path;
     args.no_bootstrap = helper.no_bootstrap;
     apply_native_operational(&mut args, operational);
@@ -4034,33 +3789,39 @@ fn apply_native_copy_operational(
         "--inplace is no longer supported: use --in-place=new, which writes only new files in place and replaces existing files through a staging file, or --in-place=update, which also updates existing files in place, as --inplace did, where syq can vouch for them"
     );
     let inplace = in_place.is_some();
-    args.in_place_update = in_place == Some(InPlace::Update);
-    args.expressions =
+    args.copy_policy.in_place_update = in_place == Some(InPlace::Update);
+    args.selection.expressions =
         crate::expression::Policy::compile(where_expression.as_deref(), copy_if.as_deref())?;
-    args.where_expression = where_expression;
-    args.copy_if = copy_if;
-    args.receiver_max_entries = receiver_max_entries;
-    args.receiver_max_bytes = receiver_max_bytes.as_deref().map(parse_size).transpose()?;
-    args.snapshots = snapshots;
-    if args.snapshots.enabled() {
+    args.selection.where_expression = where_expression;
+    args.selection.copy_if = copy_if;
+    args.receiver.max_entries = receiver_max_entries;
+    args.receiver.max_bytes = receiver_max_bytes.as_deref().map(parse_size).transpose()?;
+    args.copy_policy.snapshots = snapshots;
+    if args.copy_policy.snapshots.enabled() {
         anyhow::ensure!(
-            args.snapshots.link_dest.len() <= 20,
+            args.copy_policy.snapshots.link_dest.len() <= 20,
             "--link-dest accepts at most 20 directories"
         );
         anyhow::ensure!(
-            !args.snapshots.dedupe || cfg!(target_os = "linux"),
+            !args.copy_policy.snapshots.dedupe || cfg!(target_os = "linux"),
             "--dedupe requires Linux"
         );
         anyhow::ensure!(
-            args.s3.is_none() && args.descriptor_copy.is_none() && args.stream_mapping_fd.is_none()
-                && args.locations.last().is_some_and(|location| !location.is_remote()),
+            args.storage.options.is_none()
+                && args.streams.plan.is_none()
+                && args.streams.mapping_fd.is_none()
+                && args
+                    .native
+                    .locations
+                    .last()
+                    .is_some_and(|location| !location.is_remote()),
             "--link-dest and --dedupe require a named filesystem source and a local filesystem destination"
         );
     }
     args.checksum = hash;
     args.hash_or_copy = hash_or_copy;
-    args.transfer_strategy = transfer_strategy;
-    args.if_exists = Some(if_exists);
+    args.transfer.strategy = transfer_strategy;
+    args.copy_policy.if_exists = Some(if_exists);
     args.ignore_existing = if_exists == IfExists::Keep;
     anyhow::ensure!(
         !(existing && if_exists == IfExists::Keep),
@@ -4075,7 +3836,7 @@ fn apply_native_copy_operational(
     args.integrity_checking_arg = integrity_checking_arg;
     args.resource_limits_arg = resource_limits_arg;
     args.stats = stats;
-    args.pending_ignore_inputs = ordered_ignore_inputs(&ignore, &ignore_from, matches);
+    args.selection.pending_ignore_inputs = ordered_ignore_inputs(&ignore, &ignore_from, matches);
     args.ignore = ignore;
     args.ignore_from = ignore_from;
     anyhow::ensure!(
@@ -4090,7 +3851,7 @@ fn apply_native_copy_operational(
         match attribute {
             NativeCopyMetadata::Mtime => {
                 args.times = true;
-                args.copy_mtime_metadata = true;
+                args.copy_policy.copy_mtime_metadata = true;
             }
             NativeCopyMetadata::Permissions => args.perms = true,
             NativeCopyMetadata::Ownership => {
@@ -4106,22 +3867,28 @@ fn apply_native_copy_operational(
             NativeCopyMetadata::Xattrs => args.xattrs = true,
             NativeCopyMetadata::Atimes => args.atimes = 1,
             NativeCopyMetadata::Crtimes => args.crtimes = true,
-            NativeCopyMetadata::ContentType => args.s3_metadata.content_type = true,
-            NativeCopyMetadata::ContentEncoding => args.s3_metadata.content_encoding = true,
-            NativeCopyMetadata::ContentLanguage => args.s3_metadata.content_language = true,
-            NativeCopyMetadata::ContentDisposition => args.s3_metadata.content_disposition = true,
-            NativeCopyMetadata::CacheControl => args.s3_metadata.cache_control = true,
-            NativeCopyMetadata::Expires => args.s3_metadata.expires = true,
-            NativeCopyMetadata::WebsiteRedirect => args.s3_metadata.website_redirect = true,
-            NativeCopyMetadata::UserMetadata => args.s3_metadata.user_metadata = true,
-            NativeCopyMetadata::Tags => args.s3_metadata.tags = true,
-            NativeCopyMetadata::StorageClass => args.s3_metadata.storage_class = true,
+            NativeCopyMetadata::ContentType => args.storage.metadata.content_type = true,
+            NativeCopyMetadata::ContentEncoding => args.storage.metadata.content_encoding = true,
+            NativeCopyMetadata::ContentLanguage => args.storage.metadata.content_language = true,
+            NativeCopyMetadata::ContentDisposition => {
+                args.storage.metadata.content_disposition = true
+            }
+            NativeCopyMetadata::CacheControl => args.storage.metadata.cache_control = true,
+            NativeCopyMetadata::Expires => args.storage.metadata.expires = true,
+            NativeCopyMetadata::WebsiteRedirect => args.storage.metadata.website_redirect = true,
+            NativeCopyMetadata::UserMetadata => args.storage.metadata.user_metadata = true,
+            NativeCopyMetadata::Tags => args.storage.metadata.tags = true,
+            NativeCopyMetadata::StorageClass => args.storage.metadata.storage_class = true,
         }
     }
-    if args.s3_metadata.active()
-        && (!args.s3.as_ref().is_some_and(|s3| s3.route.is_server_copy())
-            || args.descriptor_copy.is_some()
-            || args.stream_mapping_fd.is_some())
+    if args.storage.metadata.active()
+        && (!args
+            .storage
+            .options
+            .as_ref()
+            .is_some_and(|s3| s3.route.is_server_copy())
+            || args.streams.plan.is_some()
+            || args.streams.mapping_fd.is_some())
     {
         bail!("S3 content headers, user-metadata, tags and storage-class selections require named S3-to-S3 copies");
     }
@@ -4132,7 +3899,9 @@ fn apply_native_copy_operational(
         || args.crtimes
         || args.open_noatime
         || args.sparse)
-        && (args.descriptor_copy.is_some() || args.stream_mapping_fd.is_some() || args.s3.is_some())
+        && (args.streams.plan.is_some()
+            || args.streams.mapping_fd.is_some()
+            || args.storage.options.is_some())
     {
         bail!("hardlink, ACL, xattr, access-time and birth-time preservation, no-atime reads and sparse allocation require named filesystem sources and destinations; descriptors, streams, and S3 are unsupported");
     }
@@ -4150,9 +3919,9 @@ fn apply_native_remote(args: &mut Args, remote: NativeRemoteArgs) -> Result<()> 
             "--detach cannot be combined with --peer-auth broker or full-agent; a brokered or forwarded agent exists only while syq stays attached"
         );
     }
-    args.auth_from_explicit = remote.auth_from.is_some();
+    args.route.auth_from_explicit = remote.auth_from.is_some();
     args.auth_from = remote.auth_from.unwrap_or_default();
-    args.coordinate_at = remote.coordinate_at;
+    args.route.coordinate_at = remote.coordinate_at;
     args.rsh = remote.rsh;
     args.syq_path = remote.helper.syq_path;
     args.no_bootstrap = remote.helper.no_bootstrap;
@@ -4162,8 +3931,8 @@ fn apply_native_remote(args: &mut Args, remote: NativeRemoteArgs) -> Result<()> 
     crate::conn::parse_ports(&remote.tcp_ports)?;
     args.tcp_ports = remote.tcp_ports;
     args.tcp_congestion = remote.tcp_congestion;
-    args.detach = remote.detach;
-    args.peer_auth = remote.peer_auth;
+    args.route.detach = remote.detach;
+    args.route.peer_auth = remote.peer_auth;
     Ok(())
 }
 
@@ -4184,37 +3953,37 @@ fn apply_internal_native_direct(
             })
             .transpose()
     };
-    args.results_token = utf8(crate::destination_results::relay::TOKEN_ENV)?;
-    if let Some(token) = &args.results_token {
+    args.output.results_token = utf8(crate::destination_results::relay::TOKEN_ENV)?;
+    if let Some(token) = &args.output.results_token {
         anyhow::ensure!(
             crate::destination_results::relay::valid_token(token),
             "invalid internal results token"
         );
     }
-    args.receiver_known_hosts = utf8(crate::remote_to_remote::RECEIVER_KNOWN_HOSTS)?;
-    args.entry_key_stdin = utf8(crate::remote_to_remote::ENTRY_KEY_STDIN)?
+    args.receiver.known_hosts = utf8(crate::remote_to_remote::RECEIVER_KNOWN_HOSTS)?;
+    args.receiver.entry_key_stdin = utf8(crate::remote_to_remote::ENTRY_KEY_STDIN)?
         .map(|bytes| {
             bytes
                 .parse()
                 .map_err(|_| anyhow::anyhow!("invalid internal entry key length"))
         })
         .transpose()?;
-    args.directive_stdin = utf8(crate::remote_to_remote::DIRECTIVE_STDIN)?
+    args.receiver.directive_stdin = utf8(crate::remote_to_remote::DIRECTIVE_STDIN)?
         .map(|bytes| {
             bytes
                 .parse()
                 .map_err(|_| anyhow::anyhow!("invalid internal directive length"))
         })
         .transpose()?;
-    args.plan_source_host = utf8("SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST")?;
-    if args.delegated {
-        args.max_delete_from_approver |=
+    args.output.plan_source_host = utf8("SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST")?;
+    if args.route.delegated {
+        args.receiver.max_delete_from_approver |=
             utf8(crate::remote_to_remote::MAX_DELETE_FROM_APPROVER)?.as_deref() == Some("1");
     }
-    if args.delegated {
-        args.storage_signing = utf8(crate::s3::authorization::started::SIGNING_ENV)?;
+    if args.route.delegated {
+        args.storage.signing = utf8(crate::s3::authorization::started::SIGNING_ENV)?;
     }
-    args.requester_stdin = utf8(crate::remote_to_remote::REQUESTER_STDIN)?
+    args.route.requester_stdin = utf8(crate::remote_to_remote::REQUESTER_STDIN)?
         .map(|bytes| {
             bytes
                 .parse()
@@ -4222,7 +3991,7 @@ fn apply_internal_native_direct(
         })
         .transpose()?;
     if let Some(width) = utf8("SYQ_INTERNAL_NATIVE_PROGRESS_WIDTH")? {
-        args.width = Some(
+        args.output.width = Some(
             width
                 .parse()
                 .map_err(|_| anyhow::anyhow!("invalid internal native progress width"))?,

@@ -385,12 +385,14 @@ impl Summary {
         let sources = parsed
             .as_ref()
             .map(|args| {
-                let count = args.locations.len().saturating_sub(1);
+                let count = args.native.locations.len().saturating_sub(1);
                 let base = args
-                    .native_source_root
+                    .native
+                    .source_root
                     .as_deref()
-                    .or(args.native_source_cwd.as_deref());
-                args.locations
+                    .or(args.native.source_cwd.as_deref());
+                args.native
+                    .locations
                     .iter()
                     .take(count)
                     .map(|location| match &source_server {
@@ -993,7 +995,8 @@ fn storage_request(
     let local = parsed
         .as_ref()
         .map(|args| {
-            args.locations
+            args.native
+                .locations
                 .iter()
                 .filter(|location| location.host.is_none() || location.is_ssh_server())
                 .map(|location| match &location.host {
@@ -1007,9 +1010,9 @@ fn storage_request(
         .unwrap_or_default();
     let (removes, uploads, prunes, dry_run) = match &parsed {
         Some(args) => (
-            args.rm,
+            args.native.rm,
             matches!(
-                args.s3.as_ref().map(|options| &options.route),
+                args.storage.options.as_ref().map(|options| &options.route),
                 Some(crate::s3::Route::Upload | crate::s3::Route::ServerCopy { .. })
             ),
             args.delete,
@@ -2473,11 +2476,11 @@ mod tests {
         args.normalize();
         crate::persistence::mark_explicit_scope(&mut args).unwrap();
         args.read_copy_inputs().unwrap();
-        args.mapping_contents = Some(std::sync::Arc::new(
+        args.mapping.contents = Some(std::sync::Arc::new(
             std::sync::Arc::unwrap_or_clone(crate::mapping::load(&args).unwrap()).input,
         ));
         let inputs = crate::directive::Inputs {
-            ignore: args.ignore_lines.clone(),
+            ignore: args.selection.ignore_lines.clone(),
             mapping: crate::directive::mapping_authorization(&args).unwrap(),
         };
         let issued = crate::directive::issue_here(

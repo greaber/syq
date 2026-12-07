@@ -709,7 +709,7 @@ pub(crate) fn claim_switch_now(control: &Path) -> SwitchClaim {
 /// configuration or runtime state. Commands that never construct an eligible
 /// local SSH connection must not depend on either location being accessible.
 pub(crate) fn mark_explicit_scope(args: &mut Args) -> Result<()> {
-    args.pscope_explicit = args.pscope.is_some();
+    args.route.pscope_explicit = args.pscope.is_some();
     if args.pscope.is_some()
         && args
             .rsh

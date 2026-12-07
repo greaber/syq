@@ -330,7 +330,7 @@ mod tests {
             target.clone().into_os_string(),
         ])
         .unwrap();
-        let plan = args.http_source.as_ref().unwrap();
+        let plan = args.streams.http_source.as_ref().unwrap();
         let cancelled = AtomicBool::new(false);
         let error = crate::descriptor_copy::write_local_stream(
             &args,

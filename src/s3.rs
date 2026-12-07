@@ -465,10 +465,11 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     // Checking a file's hash, often against one stored with the object,
     // costs less than an upload or download, so --hash-or-copy compares.
     args.checksum |= std::mem::take(&mut args.hash_or_copy);
-    if args.rm {
+    if args.native.rm {
         return remove::run(args);
     }
     if args
+        .native
         .locations
         .iter()
         .any(crate::cli::Location::is_ssh_server)
@@ -479,7 +480,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         &args,
         crate::results::RunMode::Cp {
             prune: args.delete,
-            mapping: args.native_mapping.is_some(),
+            mapping: args.mapping.path.is_some(),
         },
     )?;
     let progress = Progress::new(!args.quiet && !args.no_progress, args.progress, None);
@@ -507,7 +508,8 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     })();
     diagnostics::finish();
     let unreachable = args
-        .storage_authorization
+        .storage
+        .authorization
         .as_deref()
         .and_then(authorization::started::unreachable_hint)
         .filter(|_| result.is_err() || progress.errors.load(Relaxed) != 0);
@@ -672,7 +674,12 @@ mod directory_marker_tests {
     fn cli_validates_s3_directory_markers_destination_and_mode() {
         let default_upload = parse(&["cp", "src", "--to", "s3://bucket", "--into", "dst"]).unwrap();
         assert_eq!(
-            default_upload.s3.as_ref().unwrap().directory_markers,
+            default_upload
+                .storage
+                .options
+                .as_ref()
+                .unwrap()
+                .directory_markers,
             DirectoryMarkers::All
         );
 
@@ -684,13 +691,24 @@ mod directory_marker_tests {
             let flag = format!("--s3-directory-markers={mode_arg}");
             let upload =
                 parse(&["cp", "src", "--to", "s3://bucket", "--into", "dst", &flag]).unwrap();
-            assert_eq!(upload.s3.as_ref().unwrap().directory_markers, expected);
+            assert_eq!(
+                upload.storage.options.as_ref().unwrap().directory_markers,
+                expected
+            );
 
             let server_copy = parse(&[
                 "cp", "--from", "s3://src", "a", "--to", "s3://dst", "--into", "out", &flag,
             ])
             .unwrap();
-            assert_eq!(server_copy.s3.as_ref().unwrap().directory_markers, expected);
+            assert_eq!(
+                server_copy
+                    .storage
+                    .options
+                    .as_ref()
+                    .unwrap()
+                    .directory_markers,
+                expected
+            );
 
             let download =
                 parse(&["cp", "--from", "s3://bucket", "a", "--into", "dst", &flag]).unwrap_err();

@@ -30,7 +30,7 @@ pub(crate) fn current() -> Result<Vec<Vec<u8>>> {
 /// anything is asked when an approval cannot carry it.
 pub(crate) fn copy_command(args: &crate::cli::Args) -> Result<Vec<Vec<u8>>> {
     let command = current()?;
-    ensure_command_fits(&command, args.locations.len().saturating_sub(1))?;
+    ensure_command_fits(&command, args.native.locations.len().saturating_sub(1))?;
     Ok(command)
 }
 
@@ -95,10 +95,14 @@ pub(crate) fn receiving_command(command: &[Vec<u8>], receiver: &str) -> Result<c
 /// (`receive_approval::copy_warnings`).
 pub(crate) fn check_receiving_command(args: &crate::cli::Args, receiver: &str) -> Result<()> {
     anyhow::ensure!(
-        args.interface == crate::cli::Interface::NativeCp && args.s3.is_none(),
+        args.native.interface == crate::cli::Interface::NativeCp && args.storage.options.is_none(),
         "copy requests must come from syq cp"
     );
-    let destination = args.locations.last().context("copy destination missing")?;
+    let destination = args
+        .native
+        .locations
+        .last()
+        .context("copy destination missing")?;
     anyhow::ensure!(
         destination.host.as_deref() == Some(&format!("@{receiver}")),
         "the requesting command copies to a different destination"
@@ -162,14 +166,15 @@ fn check_storage_as(
 ) -> Result<()> {
     let args = parse_with(command, sources)?;
     let options = args
-        .s3
+        .storage
+        .options
         .as_ref()
         .context("storage requests must name s3://")?;
     anyhow::ensure!(
         matches!(&args.auth_from, crate::cli::AuthFrom::Provider(crate::auth_from::Provider::Return(name)) if name == receiver),
         "the requesting command authorizes from a different machine"
     );
-    let mut derived = match &args.descriptor_copy {
+    let mut derived = match &args.streams.plan {
         Some(plan) => crate::s3::stream::authorization_request(
             &args,
             options,

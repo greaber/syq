@@ -340,7 +340,8 @@ fn an_in_process_signature_verifies_with_every_field_bound() {
 #[test]
 fn delete_excluded_filters_remain_valid_when_deletion_is_forbidden() {
     let args = crate::approval_command::parse(&fixture_directive(50).command).unwrap();
-    let copy = crate::directive::copy_operation(&args, &args.locations[..1], b"/srv").unwrap();
+    let copy =
+        crate::directive::copy_operation(&args, &args.native.locations[..1], b"/srv").unwrap();
     assert_eq!(copy.policy.deletion, DeletionPolicy::Forbid);
     let filters = FilterPolicy {
         ignore: vec!["*.tmp".into()],

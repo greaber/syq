@@ -43,7 +43,7 @@ impl Approving {
                 let reply = crate::auth_from::selected_context(
                     forward::ask_provider(args, &provider, asked.clone(), timeout),
                     &args.auth_from,
-                    args.auth_from_explicit,
+                    args.route.auth_from_explicit,
                 )?;
                 Ok((Self::Provider(provider), reply))
             }
@@ -82,6 +82,7 @@ impl Asking {
                 // Such as an out-of-range limit or too many sources: the
                 // receiving machine derives the copy's rules the same way.
                 let (_, sources) = args
+                    .native
                     .locations
                     .split_last()
                     .context("copy endpoints missing")?;
@@ -108,7 +109,8 @@ impl Asking {
                 // Refused here as a local copy refuses it.
                 crate::fsops::ensure_source_count(
                     crate::transfer::distinct_native_sources(
-                        args.locations
+                        args.native
+                            .locations
                             .split_last()
                             .map_or(&[], |(_, sources)| sources),
                     )
@@ -205,7 +207,7 @@ pub(super) fn prepare(args: &mut crate::cli::Args, approving: Approving) -> Resu
         inputs: match &asking {
             Asking::FromNamed(_) => Default::default(),
             _ => crate::directive::Inputs {
-                ignore: args.ignore_lines.clone(),
+                ignore: args.selection.ignore_lines.clone(),
                 mapping: crate::directive::mapping_authorization(args)?,
             },
         },

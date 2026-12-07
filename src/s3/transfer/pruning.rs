@@ -59,7 +59,7 @@ impl Engine {
             for c in &found {
                 self.deletion_record(c, "blocked", Some("safety_limit"), None);
             }
-            return if self.args.prune_before {
+            return if self.args.copy_policy.prune_before {
                 Ok(())
             } else {
                 Err(prune::Limit.into())
@@ -170,7 +170,7 @@ impl Engine {
         std::collections::BTreeMap<Vec<u8>, crate::rooted::RootMetadata>,
     )> {
         let mut unwritable = std::collections::BTreeMap::new();
-        let matcher = crate::scan::build_ignore(&self.args.ignore_lines)?;
+        let matcher = crate::scan::build_ignore(&self.args.selection.ignore_lines)?;
         let mut identities = BTreeSet::new();
         // Claims outside the walked scopes can still have aliases inside them.
         if let Some(dst) = destination {

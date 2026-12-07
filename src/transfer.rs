@@ -602,14 +602,18 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
         None => Endpoint::local(),
         Some(h) => {
             // A receiving machine's files come over the route it approved.
-            let named_source = args.named_source.clone().filter(|_| h.starts_with('@'));
+            let named_source = args
+                .receiver
+                .named_source
+                .clone()
+                .filter(|_| h.starts_with('@'));
             // So do the sources of a copy a receiving machine approved for
             // their server's enrolled receiver: this copy's destination is
             // local, so every remote endpoint is the source.
             let restricted_grant = named_source
                 .clone()
-                .or_else(|| args.restricted_grant.clone())
-                .or_else(|| args.source_directive.clone());
+                .or_else(|| args.receiver.restricted_grant.clone())
+                .or_else(|| args.receiver.source_directive.clone());
             let rsh = parse_rsh(&args.rsh)?;
             if loc.port.is_some() && args.rsh.is_some() && !rsh[0].ends_with("ssh") {
                 bail!(
@@ -629,7 +633,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                     crate::conn::shareable_ssh_options(&rsh).map(|_| (None, false))
                 }
                 None => Some((None, true)),
-                Some(_) if args.delegated || restricted_grant.is_some() => None,
+                Some(_) if args.route.delegated || restricted_grant.is_some() => None,
                 Some(_) => crate::conn::shareable_ssh_options(&rsh).map(|sharing| {
                     if sharing.options.is_empty() {
                         return (None, sharing.persist);
@@ -706,11 +710,16 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                 ssh_multiplexer,
                 quiet: args.quiet,
                 receiver_host: args
-                    .receiver_host
+                    .receiver
+                    .host
                     .as_ref()
                     .filter(|(dialed, _)| dialed == h)
                     .map(|(_, receiver)| std::sync::Arc::new(receiver.clone())),
-                read_ahead: args.tuning_options.unwrap_or_default().pipeline_depth(),
+                read_ahead: args
+                    .transfer
+                    .tuning_options
+                    .unwrap_or_default()
+                    .pipeline_depth(),
                 ..RemoteSpec::new(loc.user.clone(), h.clone(), loc.port, rsh)
             })
         }
@@ -723,11 +732,11 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
 /// flag here. Rsync mode never places the coordinator remotely, so "this
 /// machine" is the one the operator invoked syq on.
 fn rsync_insecure_links(args: &Args, endpoint_is_local: bool) -> bool {
-    args.interface == Interface::Rsync && args.insecure_links && endpoint_is_local
+    args.native.interface == Interface::Rsync && args.insecure_links && endpoint_is_local
 }
 
 fn source_operator_symlink_policy(args: &Args, source_is_local: bool) -> OperatorSymlinkPolicy {
-    if args.interface == Interface::Rsync {
+    if args.native.interface == Interface::Rsync {
         rsync_operator_symlink_policy(rsync_insecure_links(args, source_is_local))
     } else if args.follows_native_source_paths() {
         OperatorSymlinkPolicy::FollowAll
@@ -740,7 +749,7 @@ fn destination_operator_symlink_policy(
     args: &Args,
     destination_is_local: bool,
 ) -> OperatorSymlinkPolicy {
-    if args.interface == Interface::Rsync {
+    if args.native.interface == Interface::Rsync {
         rsync_operator_symlink_policy(rsync_insecure_links(args, destination_is_local))
     } else if args.follows_native_destination_paths() {
         OperatorSymlinkPolicy::FollowAll
@@ -764,14 +773,7 @@ pub fn connect_ctl(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> {
     let mut connection = open_control_connection(ep, args)?;
     // The reply carries nothing but success: check it with the next one
     // rather than spending a round trip on it.
-    connection.send_expecting_ok(
-        Request::ConfigureHashing(crate::hashing::HashPolicy {
-            algorithm: args.hash_algorithm,
-            transfer_integrity: args.transfer_integrity,
-            transfer_hash_type: args.transfer_hash_type,
-        }),
-        "configure hashing",
-    )?;
+    connection.send_expecting_ok(Request::ConfigureHashing(args.hashing), "configure hashing")?;
     configure_preservation(
         &mut *connection,
         crate::inode_metadata::Selection {
@@ -783,7 +785,7 @@ pub fn connect_ctl(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> {
         },
         args.sparse,
         false,
-        args.interface == Interface::Rsync,
+        args.native.interface == Interface::Rsync,
         (false, false, false),
     )?;
     Ok(connection)
@@ -1056,6 +1058,7 @@ pub(crate) fn connect_for_authorization(
         connection
     };
     let (dst, sources) = args
+        .native
         .locations
         .split_last()
         .context("copy endpoints missing")?;
@@ -1072,10 +1075,10 @@ pub(crate) fn connect_for_authorization(
     {
         return connect();
     }
-    let shared_workers = if args.connections_default {
+    let shared_workers = if args.transfer.connections_default {
         0
     } else {
-        args.connections
+        args.transfer.connections
     };
     let (connection, source) = std::thread::scope(|scope| {
         let source = scope.spawn(|| {
@@ -1101,7 +1104,7 @@ pub(crate) fn connect_for_authorization(
     let connection = connection?;
     // Keep source errors for normal transfer preflight. A failed SSH attempt
     // discards this work before selecting or execing a receiving helper.
-    args.prepared_source = Some(Arc::new(PreparedSource {
+    args.route.prepared_source = Some(Arc::new(PreparedSource {
         endpoint: source_endpoint,
         control: Mutex::new(Some(source)),
     }));
@@ -1165,11 +1168,11 @@ fn small_copy_eligible(
     if std::env::var_os("SYQ_TEST_DISABLE_SMALL_COPY").is_some() {
         return false;
     }
-    args.interface == Interface::NativeCp
-        && !args.tuning_options.unwrap_or_default().force_ranges()
-        && !args.tuning_options.unwrap_or_default().batch_override()
-        && matches!(args.placement, Placement::Into | Placement::As)
-        && args.target_existence == Existence::Any
+    args.native.interface == Interface::NativeCp
+        && !args.transfer.tuning_options.unwrap_or_default().force_ranges()
+        && !args.transfer.tuning_options.unwrap_or_default().batch_override()
+        && matches!(args.native.placement, Placement::Into | Placement::As)
+        && args.native.target_existence == Existence::Any
         && dst.is_remote()
         && dst_ep.is_remote()
         && !src_ep.is_remote()
@@ -1192,15 +1195,15 @@ fn small_copy_eligible(
         && !args.ignore_existing
         && !args.existing
         && args.files_from.is_none()
-        && args.native_mapping.is_none()
-        && args.ignore_lines.is_empty()
+        && args.mapping.path.is_none()
+        && args.selection.ignore_lines.is_empty()
         && args.max_size.is_none()
         && args.min_size.is_none()
         && !args.follows_native_destination_paths()
         && !srcs.is_empty()
         && srcs.len() <= SMALL_COPY_MAX_FILES
         && srcs.iter().all(|source| !source.copies_contents())
-        && (args.placement == Placement::Into || srcs.len() == 1)
+        && (args.native.placement == Placement::Into || srcs.len() == 1)
         && clean_root(&dst.path) != b"~"
 }
 
@@ -1269,7 +1272,7 @@ fn attempt_small_copy(
         }
         let source_file = crate::expression::file_from_entry(&entry);
         let source_path = crate::expression::source_path(&source.path, b"");
-        let destination_path = if args.placement == Placement::As {
+        let destination_path = if args.native.placement == Placement::As {
             dst.basename()
         } else {
             source.basename()
@@ -1308,7 +1311,7 @@ fn attempt_small_copy(
 
     // Destination spellings exactly as the planner produces them.
     let operator_dst_root = clean_root(&dst.path);
-    let (directory, dst_leaf) = match args.placement {
+    let (directory, dst_leaf) = match args.native.placement {
         Placement::Into => (operator_dst_root.clone(), None),
         Placement::As => {
             let Some(leaf) = operator_dst_root
@@ -1325,7 +1328,7 @@ fn attempt_small_copy(
     let request_prefix = directory.clone();
     let mut targets: Vec<(PathBytes, PathBytes, String)> = Vec::with_capacity(srcs.len());
     for source in srcs {
-        let (dst_path, rel_bytes) = if args.placement == Placement::Into {
+        let (dst_path, rel_bytes) = if args.native.placement == Placement::Into {
             let name = source.basename();
             (join(&operator_dst_root, &name), name)
         } else {
@@ -1355,7 +1358,7 @@ fn attempt_small_copy(
             SmallCopyFile {
                 path: dst_path.clone(),
                 size: entry.size,
-                expression_source: args.copy_if.as_ref().map(|_| {
+                expression_source: args.selection.copy_if.as_ref().map(|_| {
                     (
                         crate::expression::file_owned_entry(entry),
                         crate::expression::source_path(&source.path, b"").to_vec(),
@@ -1370,10 +1373,14 @@ fn attempt_small_copy(
             .transfer_strategy
             .reuse_destination_blocks(opts.same_host)
             .then_some(opts.block),
-        if_exists: args.if_exists.unwrap_or(crate::cli::IfExists::Update),
+        if_exists: args
+            .copy_policy
+            .if_exists
+            .unwrap_or(crate::cli::IfExists::Update),
         matching_flags: opts.matching_flags,
         hash_policy: opts.hash_policy,
         copy_if: args
+            .selection
             .copy_if
             .clone()
             .map(|text| (text, opts.expressions.now)),
@@ -1468,7 +1475,7 @@ fn attempt_small_copy(
                 }
                 if let Err(error) = dst_ctl.observe(&progress.observations, actor, false, 0) {
                     // A restricted receiver's copy has one control connection.
-                    if args.restricted_grant.is_some() {
+                    if args.receiver.restricted_grant.is_some() {
                         return Err(error).context("observe the destination's control connection");
                     }
                     // Nothing has been copied yet. Reopen the control connection before
@@ -1758,13 +1765,13 @@ fn attempt_small_copy(
     // The shortcut neither plans directories nor prunes.
     let terminal = progress.result_record(status, exit_code, false, false, false);
     let elapsed = progress.display_elapsed().as_secs_f64();
-    if !args.quiet && !args.suppress_summary {
+    if !args.quiet && !args.output.suppress_summary {
         print_transfer_summary(
             &terminal,
             Some(progress.bytes_reused()),
             elapsed,
             "",
-            &received_at(args, dst, args.placement == Placement::Into),
+            &received_at(args, dst, args.native.placement == Placement::Into),
         );
     }
     print_timings(args, progress);
@@ -1789,7 +1796,7 @@ fn attempt_small_copy(
 /// The control connection a copy goes on over when the small-copy shortcut
 /// does not finish it: a restricted receiver's copy has only one.
 fn fallback_connection(args: &Args) -> &'static str {
-    if args.restricted_grant.is_some() {
+    if args.receiver.restricted_grant.is_some() {
         "the same control connection"
     } else {
         "a new control connection"
@@ -1800,7 +1807,7 @@ fn show_statistics(args: &Args) -> bool {
     // Restricted coordinators suppress their outcome summary because the
     // invoking machine prints it from the destination's results. Those do
     // not contain diagnostics, so requested statistics still come from here.
-    !args.suppress_summary || args.restricted_grant.is_some()
+    !args.output.suppress_summary || args.receiver.restricted_grant.is_some()
 }
 
 /// Keep the interactive summary compact; `--stats` also requests it in pipes.
@@ -1978,7 +1985,7 @@ pub(crate) fn print_transfer_summary(
 /// work out the profile's directory. Other copies name their destination in
 /// the command and leave it out.
 fn received_at(args: &Args, dst: &Location, into: bool) -> String {
-    if !crate::destination::is_named(&args.restricted_grant)
+    if !crate::destination::is_named(&args.receiver.restricted_grant)
         || !dst
             .host
             .as_deref()
@@ -2215,7 +2222,7 @@ pub fn run(mut args: Args) -> Result<i32> {
     let progress = Progress::transfer_starting_at(
         show_progress,
         args.progress,
-        args.width,
+        args.output.width,
         crate::destination::handoff::copy_start(),
     );
     // Re-exec before consuming stdin or opening results. A failed handoff still
@@ -2242,7 +2249,7 @@ pub fn run(mut args: Args) -> Result<i32> {
     }
     // A remote coordinator relays a restricted destination's results frames
     // from whichever connection they arrive on.
-    if let Some(token) = &args.results_token {
+    if let Some(token) = &args.output.results_token {
         crate::destination_results::relay::install(token);
     }
     // Detached runs were refused at argument parsing (exit 2, no stream);
@@ -2251,26 +2258,26 @@ pub fn run(mut args: Args) -> Result<i32> {
         &args,
         crate::results::RunMode::Cp {
             prune: args.delete,
-            mapping: args.native_mapping.is_some(),
+            mapping: args.mapping.path.is_some(),
         },
     )? {
         progress.set_results(writer);
     }
     let mut history_details = (!args.dry_run).then(|| serde_json::json!({
-                "policy_version": tune::POLICY_VERSION, "automatic": args.connections_default,
-                "configured_workers": (!args.connections_default).then_some(args.connections), "worker_limit": (args.automatic_worker_limit() != usize::MAX).then(|| args.automatic_worker_limit()),
-                "bandwidth_limit": args.bwlimit_bytes, "compression": args.compress,
+                "policy_version": tune::POLICY_VERSION, "automatic": args.transfer.connections_default,
+                "configured_workers": (!args.transfer.connections_default).then_some(args.transfer.connections), "worker_limit": (args.automatic_worker_limit() != usize::MAX).then(|| args.automatic_worker_limit()),
+                "bandwidth_limit": args.transfer.bwlimit_bytes, "compression": args.compress,
                 "inplace": args.inplace, "checksum": args.checksum,
-                "comparison_hash": args.hash_algorithm, "transfer_integrity": args.transfer_integrity,
-                "transfer_hash": args.transfer_hash_type, "overrides": args.tuning_options,
+                "comparison_hash": args.hashing.algorithm, "transfer_integrity": args.hashing.transfer_integrity,
+                "transfer_hash": args.hashing.transfer_hash_type, "overrides": args.transfer.tuning_options,
                 "sample_ms": tune::SAMPLE.as_millis(), "file_credit": tune::FILE_CREDIT
             }));
     let dry_run = args.dry_run;
     let prune = args.delete;
-    let in_place_update = args.in_place_update;
+    let in_place_update = args.copy_policy.in_place_update;
     // A caller that lends this copy its stream, as a stream mapping does for
     // its pathname phase, records a fatal failure there itself.
-    let records_failure = args.results_override.is_none();
+    let records_failure = args.output.results_override.is_none();
     let outcome =
         handoff.and_then(|()| run_transfer(args, Arc::clone(&progress), &mut history_details));
     // Keep early failures inspectable even if the worker path never started.
@@ -2339,8 +2346,9 @@ pub(crate) fn uses_remote_coordinator(args: &Args, sources: &[Location], dst: &L
     };
     source.is_remote()
         && dst.is_remote()
-        && !args.relay
-        && (args.interface == Interface::Rsync || args.coordinate_at != CoordinateAt::Local)
+        && !args.route.relay
+        && (args.native.interface == Interface::Rsync
+            || args.route.coordinate_at != CoordinateAt::Local)
 }
 
 fn os_kind_of(error: &anyhow::Error) -> Option<&'static str> {
@@ -2658,40 +2666,43 @@ fn run_transfer(
     crate::remote_to_remote::follow_requester(&mut args)?;
     // The executing build consumes stdin once, then shares immutable bytes with
     // authorization and remote coordination. Neither may reopen the manifest.
-    let mapping_entries = if args.native_mapping.is_some() {
-        if args.detach {
+    let mapping_entries = if args.mapping.path.is_some() {
+        if args.route.detach {
             bail!("--mapping requires an attached copy");
         }
-        let parsed = match args.parsed_mapping.take() {
+        let parsed = match args.mapping.parsed.take() {
             Some(parsed) => parsed,
             None => crate::mapping::load(&args)?,
         };
         let parsed = Arc::unwrap_or_clone(parsed);
-        args.mapping_contents = Some(Arc::new(parsed.input));
+        args.mapping.contents = Some(Arc::new(parsed.input));
         Some(parsed.entries)
     } else {
         None
     };
     // Authorization failures settle the already-open automation stream too.
-    if args.interface == Interface::NativeCp {
+    if args.native.interface == Interface::NativeCp {
         crate::destination::prepare(&mut args)?;
     }
     let block = args.block_size;
-    args.tuning_options.unwrap_or_default().validate()?;
+    args.transfer
+        .tuning_options
+        .unwrap_or_default()
+        .validate()?;
     let max_size = args.max_size.as_deref().map(parse_size).transpose()?;
     let min_size = args.min_size.as_deref().map(parse_size).transpose()?;
-    let bwlimit = (args.bwlimit_bytes > 0)
-        .then_some(args.bwlimit_bytes)
+    let bwlimit = (args.transfer.bwlimit_bytes > 0)
+        .then_some(args.transfer.bwlimit_bytes)
         .map(BandwidthLimit::new)
         .map(Arc::new);
-    let native_locations = !args.locations.is_empty();
+    let native_locations = !args.native.locations.is_empty();
     let locs: Vec<Location> = if !native_locations {
         args.paths
             .iter()
             .map(|p| Location::parse(p))
             .collect::<Result<_>>()?
     } else {
-        args.locations.clone()
+        args.native.locations.clone()
     };
     if locs.len() < 2 {
         bail!("need at least one source and a destination");
@@ -2702,23 +2713,26 @@ fn run_transfer(
         .map(|(_, sources)| sources)
         .unwrap_or(&[]);
     let (dst, original_srcs) = locs.split_last().unwrap();
-    if args.interface == Interface::Rsync && original_srcs[0].is_remote() && dst.is_remote() {
+    if args.native.interface == Interface::Rsync && original_srcs[0].is_remote() && dst.is_remote()
+    {
         bail!("syq rsync does not support remote-to-remote transfers");
     }
     let coordinator_is_remote = uses_remote_coordinator(&args, original_srcs, dst);
     let direct_remote_to_remote = original_srcs[0].is_remote()
         && dst.is_remote()
         && !original_srcs[0].same_host(dst)
-        && !args.relay
-        && args.coordinate_at != CoordinateAt::Local;
-    if (args.detach || args.peer_auth != crate::cli::PeerAuth::Restricted)
+        && !args.route.relay
+        && args.route.coordinate_at != CoordinateAt::Local;
+    if (args.route.detach || args.route.peer_auth != crate::cli::PeerAuth::Restricted)
         && !direct_remote_to_remote
     {
         bail!(
             "--detach and --peer-auth apply only to a direct copy between two different remote endpoints"
         );
     }
-    if args.restricted_grant.is_some() && (original_srcs[0].is_remote() || !dst.is_remote()) {
+    if args.receiver.restricted_grant.is_some()
+        && (original_srcs[0].is_remote() || !dst.is_remote())
+    {
         bail!("a signed receiver grant is valid only for a local-to-remote coordinator");
     }
     for source in original_srcs {
@@ -2788,10 +2802,12 @@ fn run_transfer(
                 );
             }
         }
-        if args.connections_default {
-            args.connections = tune::START_SSH.min(args.automatic_worker_limit());
+        if args.transfer.connections_default {
+            args.transfer.connections = tune::START_SSH.min(args.automatic_worker_limit());
         }
-        if args.interface != Interface::Rsync && args.coordinate_at == CoordinateAt::Dst {
+        if args.native.interface != Interface::Rsync
+            && args.route.coordinate_at == CoordinateAt::Dst
+        {
             return crate::remote_to_remote::coordinate_at_dst(
                 &args,
                 srcs,
@@ -2802,37 +2818,45 @@ fn run_transfer(
         return crate::remote_to_remote::run(&args, srcs, dst, progress.results_writer().cloned());
     }
     if srcs[0].is_remote() && dst.is_remote() {
-        if args.interface != Interface::Rsync && args.coordinate_at == CoordinateAt::Local {
-            args.relay = true;
+        if args.native.interface != Interface::Rsync
+            && args.route.coordinate_at == CoordinateAt::Local
+        {
+            args.route.relay = true;
         }
         // Delegated operands are base64 in the remote argv, so every
         // non-relay remote-to-remote copy took the direct return above; the
         // only way here is the operator's explicit --coordinate-at local.
-        debug_assert!(args.relay);
+        debug_assert!(args.route.relay);
         if !args.quiet {
             crate::output::diagnostic!(
                 "syq: remote-to-remote transfer: relaying data through this machine"
             );
         }
-    } else if args.interface != Interface::Rsync && args.coordinate_at != CoordinateAt::Auto {
+    } else if args.native.interface != Interface::Rsync
+        && args.route.coordinate_at != CoordinateAt::Auto
+    {
         bail!("--coordinate-at currently applies only to copies between two remote endpoints");
     }
     // The copy runs here, not on a remote coordinator, which warns itself.
     // `syq rsync --inplace` warns of nothing, as rsync does not.
-    if args.in_place_update && !args.dry_run && !args.quiet && args.interface != Interface::Rsync {
+    if args.copy_policy.in_place_update
+        && !args.dry_run
+        && !args.quiet
+        && args.native.interface != Interface::Rsync
+    {
         crate::output::diagnostic!(
             "syq: warning: --in-place=update: anyone who already has an existing file open can read its new contents, and an interruption leaves a file partly updated"
         );
     }
-    let prepared_source = args.prepared_source.take();
-    let src_ep = match args.direct_source.take() {
+    let prepared_source = args.route.prepared_source.take();
+    let src_ep = match args.route.direct_source.take() {
         Some(spec) => Endpoint::Remote(*spec),
         None => match &prepared_source {
             Some(source) => source.endpoint.clone(),
             None => endpoint(&srcs[0], &args)?,
         },
     };
-    let mut dst_ep = match args.direct_destination.take() {
+    let mut dst_ep = match args.route.direct_destination.take() {
         Some(spec) => Endpoint::Remote(*spec),
         None => endpoint(dst, &args)?,
     };
@@ -2847,12 +2871,16 @@ fn run_transfer(
     // the receiver itself has no child-process launch paths on that platform.
     if matches!(dst_ep, Endpoint::Local { .. }) {
         let mut receiver = RemoteSpec::local_receiver(args.quiet);
-        receiver.snapshots = args.snapshots.clone();
+        receiver.snapshots = args.copy_policy.snapshots.clone();
         receiver.snapshots.follow = args.follows_native_destination_paths();
         // The receiver opens these again; a missing one is reported here,
         // before the receiver starts.
         receiver.snapshots.open_directories()?;
-        receiver.read_ahead = args.tuning_options.unwrap_or_default().pipeline_depth();
+        receiver.read_ahead = args
+            .transfer
+            .tuning_options
+            .unwrap_or_default()
+            .pipeline_depth();
         dst_ep = Endpoint::Remote(receiver);
     }
     // TCP data connections are the default (auto-selecting the fastest reachable
@@ -2864,9 +2892,9 @@ fn run_transfer(
     let use_tcp = !args.no_tcp && (src_ep.has_data_server() || dst_ep.has_data_server());
     // Without -j the worker count is tuned while the transfer runs (see tune.rs);
     // start conservatively until TCP reachability has been established below.
-    let autotune = args.connections_default;
+    let autotune = args.transfer.connections_default;
     if autotune {
-        args.connections = if src_ep.is_remote() || dst_ep.is_remote() {
+        args.transfer.connections = if src_ep.is_remote() || dst_ep.is_remote() {
             tune::START_SSH
         } else {
             tune::start_local()
@@ -2883,11 +2911,7 @@ fn run_transfer(
 
     let mut opts = Opts {
         local_copy_fd_budget: true,
-        hash_policy: crate::hashing::HashPolicy {
-            algorithm: args.hash_algorithm,
-            transfer_integrity: args.transfer_integrity,
-            transfer_hash_type: args.transfer_hash_type,
-        },
+        hash_policy: args.hashing,
         mapping_metadata: mapping_entries
             .as_ref()
             .map(|entries| {
@@ -2913,23 +2937,23 @@ fn run_transfer(
             })
             .unwrap_or_default(),
         block,
-        block_explicit: args.block_size_explicit,
-        tuning: args.tuning_options.unwrap_or_default(),
-        transfer_strategy: args.transfer_strategy.unwrap_or_default(),
-        benchmark: ((args.tuning_options.is_some() || debug())
+        block_explicit: args.transfer.block_size_explicit,
+        tuning: args.transfer.tuning_options.unwrap_or_default(),
+        transfer_strategy: args.transfer.strategy.unwrap_or_default(),
+        benchmark: ((args.transfer.tuning_options.is_some() || debug())
             && !args.quiet
             && (args.stats || args.verbose > 0 || debug()))
         .then(|| Mutex::new(crate::transfer_tuning::BenchmarkStats::default())),
         flags: args.meta_flags(),
         matching_flags: args.matching_meta_flags(),
-        if_exists: args.if_exists,
+        if_exists: args.copy_policy.if_exists,
         recursive: args.recursive,
         links: args.links,
         perms: args.perms,
-        rsync_creation: args.interface == Interface::Rsync,
+        rsync_creation: args.native.interface == Interface::Rsync,
         widen_dirs: args.widen_dirs,
         hardlinks: args.hardlinks,
-        snapshots: args.snapshots.clone(),
+        snapshots: args.copy_policy.snapshots.clone(),
         sparse: args.sparse,
         inode_preservation: crate::inode_metadata::Selection {
             acls: args.acls,
@@ -2946,18 +2970,19 @@ fn run_transfer(
         devices: args.devices,
         checksum: args.checksum,
         hash_or_copy: args.hash_or_copy && !args.checksum,
-        precise_mtime: !matches!(args.placement, Placement::Rsync),
+        precise_mtime: !matches!(args.native.placement, Placement::Rsync),
         two_second_mtimes: Default::default(),
         symlink_times: AtomicBool::new(true),
         destination_link_counts_trusted: AtomicBool::new(true),
         inplace: args.inplace,
-        inplace_update: args.in_place_update,
-        new_target: args.target_existence == Existence::New,
+        inplace_update: args.copy_policy.in_place_update,
+        new_target: args.native.target_existence == Existence::New,
         same_host: !src_ep.is_remote() && !dst_ep.is_remote(),
-        allow_sequential_nfs_fallback: args.connections_default || args.connections == 1,
+        allow_sequential_nfs_fallback: args.transfer.connections_default
+            || args.transfer.connections == 1,
         src_remote: src_ep.is_remote(),
         dst_remote: dst_ep.is_remote(),
-        restricted_receiver: args.restricted_grant.is_some(),
+        restricted_receiver: args.receiver.restricted_grant.is_some(),
         own_links: args.hardlinks
             && args.ignore_existing
             && crate::checks::enabled(crate::checks::Check::OwnLinks),
@@ -2969,12 +2994,12 @@ fn run_transfer(
         quiet: args.quiet,
         verbose: if args.quiet { 0 } else { args.verbose },
         copy_id: crate::resume::fresh_copy_id()?,
-        ignore: args.ignore_lines.clone(),
+        ignore: args.selection.ignore_lines.clone(),
         delete: args.delete,
         delete_excluded: args.delete_excluded,
         max_delete: args.max_delete,
-        max_delete_from_approver: args.max_delete_from_approver,
-        expressions: args.expressions.clone(),
+        max_delete_from_approver: args.receiver.max_delete_from_approver,
+        expressions: args.selection.expressions.clone(),
         update: args.update,
         ignore_existing: args.ignore_existing,
         preserve_existing_directory_metadata: args.only_new_native_entries(),
@@ -2982,7 +3007,7 @@ fn run_transfer(
         operator_symlink_policy: destination_operator_symlink_policy(&args, !dst_ep.is_remote()),
         max_size,
         min_size,
-        rsync_filter: args.rsync_filter.clone(),
+        rsync_filter: args.selection.rsync_filter.clone(),
         itemize: args.itemize_changes > 0 && !args.quiet,
         itemize_root_name: srcs.first().map(Location::basename).unwrap_or_default(),
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
@@ -3005,7 +3030,7 @@ fn run_transfer(
             opts.tuning.batch_bytes(), opts.tuning.split_min_size(block),
         );
     }
-    let mapping_contents = args.mapping_contents.clone();
+    let mapping_contents = args.mapping.contents.clone();
     let t0 = std::time::Instant::now();
     // Pooled sessions are received as descriptors; take them on this thread
     // before the parallel connect can spawn a child beside the receipt.
@@ -3020,7 +3045,7 @@ fn run_transfer(
         args.automatic_worker_limit()
             .min(crate::server::MAX_WORKER_CONNECTIONS)
     } else {
-        args.connections
+        args.transfer.connections
     };
     let local_descriptors = autotune
         .then(crate::resources::Descriptors::current)
@@ -3028,7 +3053,11 @@ fn run_transfer(
     // Descriptor preflight is an estimate, not a reservation. For automatic
     // copies check the source roots and control session, not every worker the
     // tuner might someday try. Fixed counts retain their up-front estimate.
-    let budgeted_workers = if autotune { 0 } else { args.connections };
+    let budgeted_workers = if autotune {
+        0
+    } else {
+        args.transfer.connections
+    };
     let source_shared_workers = match &src_ep {
         Endpoint::Local { .. } => budgeted_workers,
         Endpoint::Remote(_) if use_tcp => budgeted_workers,
@@ -3110,7 +3139,7 @@ fn run_transfer(
     if destination_results {
         ok(
             dst_ctl.call(Request::DestinationResults {
-                records: args.relay_results,
+                records: args.output.relay_results,
             })?,
             "start the destination's results",
         )?;
@@ -3178,7 +3207,7 @@ fn run_transfer(
             t0.elapsed().as_secs_f64()
         );
     }
-    if args.restricted_grant.is_some() {
+    if args.receiver.restricted_grant.is_some() {
         if let Some(contents) = &mapping_contents {
             crate::mapping::send(&contents.contents, &mut *dst_ctl)?;
         }
@@ -3200,7 +3229,7 @@ fn run_transfer(
     // up: everything waits on those, so they must never compete with worker
     // handshakes (at sshd's MaxStartups or a serialized ssh agent). The tuner
     // may spawn more workers later, so the handles live behind a mutex.
-    let gate = Gate::new(args.connections);
+    let gate = Gate::new(args.transfer.connections);
     if args.signs_connection_limits() {
         // The grant admits the copy's worker maximum (see
         // `Args::automatic_worker_limit`); fixed counts stay within it.
@@ -3208,7 +3237,7 @@ fn run_transfer(
     }
     let destination_anchor: DestinationAnchorSlot = std::sync::Arc::new(std::sync::OnceLock::new());
     let source_roots: SourceRootsSlot = std::sync::Arc::new(std::sync::OnceLock::new());
-    let destination_anchor_required = args.restricted_grant.is_none();
+    let destination_anchor_required = args.receiver.restricted_grant.is_none();
     let workers: Arc<Mutex<Vec<std::thread::JoinHandle<Result<()>>>>> =
         Arc::new(Mutex::new(Vec::new()));
     let connect_after_file_plan = Arc::new(AtomicBool::new(false));
@@ -3677,8 +3706,12 @@ fn run_transfer(
     // connections it opens, and a restricted receiver, are paced like any
     // other connection, and a source that a receiving machine or an enrolled
     // receiver approved paces its own sends at the rate its command states.
-    let transport_budget = (args.bwlimit_bytes > 0 && (opts.src_remote || opts.dst_remote))
-        .then(|| Arc::new(crate::bwlimit::transport::Budget::new(args.bwlimit_bytes)));
+    let transport_budget =
+        (args.transfer.bwlimit_bytes > 0 && (opts.src_remote || opts.dst_remote)).then(|| {
+            Arc::new(crate::bwlimit::transport::Budget::new(
+                args.transfer.bwlimit_bytes,
+            ))
+        });
     if let Some(budget) = &transport_budget {
         for (ep, ctl, source) in [
             (&src_ep, &mut src_ctl, true),
@@ -3738,7 +3771,7 @@ fn run_transfer(
                 dst_ctl.detach();
                 return Ok(code);
             }
-            SmallCopy::Reconnect if args.restricted_grant.is_none() => {
+            SmallCopy::Reconnect if args.receiver.restricted_grant.is_none() => {
                 let _setup = progress.clock.setup.begin();
                 dst_ctl = connect_ctl(&dst_ep, &args)?;
             }
@@ -3798,9 +3831,9 @@ fn run_transfer(
     // Only exact placement onto bare `~` needs the receiver's canonical
     // spelling: it names HOME rather than a literal leaf. Other placements
     // keep the operator's spelling; registration handles their path policy.
-    let expand_exact_home = args.interface != Interface::Rsync
-        && args.placement == Placement::As
-        && args.restricted_grant.is_none()
+    let expand_exact_home = args.native.interface != Interface::Rsync
+        && args.native.placement == Placement::As
+        && args.receiver.restricted_grant.is_none()
         && operator_dst_root == b"~";
     // Under `all`, before anything looks the destination up, the owned
     // directories on the way to it get the owner access reaching it and
@@ -3834,17 +3867,17 @@ fn run_transfer(
         // exact placement preserves the final directory entry. A restricted
         // receiver follows them itself, and shows the directory they lead to
         // at the signed destination.
-        if args.interface == Interface::Rsync {
+        if args.native.interface == Interface::Rsync {
             follow_dir_symlink(&mut *dst_ctl, &operator_dst_root, entry)?
         } else if args.follows_native_destination_paths()
-            && args.placement == Placement::Into
-            && args.restricted_grant.is_none()
+            && args.native.placement == Placement::Into
+            && args.receiver.restricted_grant.is_none()
         {
             follow_container_symlink(
                 &mut *dst_ctl,
                 &operator_dst_root,
                 entry,
-                args.target_existence != Existence::Existing,
+                args.native.target_existence != Existence::Existing,
             )?
         } else {
             (operator_dst_root.clone(), entry)
@@ -3885,7 +3918,7 @@ fn run_transfer(
     let mut dst_entry_is_dir = dst_root_entry
         .as_ref()
         .is_some_and(|entry| entry.kind == Kind::Dir);
-    match args.target_existence {
+    match args.native.target_existence {
         Existence::Any => {}
         Existence::New if dst_existed => {
             return Err(new_target_exists(&display_plan_target(
@@ -3898,14 +3931,14 @@ fn run_transfer(
         ),
         Existence::New | Existence::Existing => {}
     }
-    let dst_is_dir = match args.placement {
+    let dst_is_dir = match args.native.placement {
         Placement::Into => {
             // A restricted receiver that follows a destination symlink shows
             // the directory it leads to; one that does not, as a receiving
             // machine, shows the link.
-            if args.interface != Interface::Rsync
+            if args.native.interface != Interface::Rsync
                 && args.follows_native_destination_paths()
-                && args.restricted_grant.is_some()
+                && args.receiver.restricted_grant.is_some()
                 && dst_root_entry
                     .as_ref()
                     .is_some_and(|entry| entry.kind == Kind::Symlink)
@@ -3915,7 +3948,7 @@ fn run_transfer(
                     display_plan_target(dst, &dst_root, &args)
                 );
             }
-            if args.interface != Interface::Rsync
+            if args.native.interface != Interface::Rsync
                 && !args.follows_native_destination_paths()
                 && dst_root_entry
                     .as_ref()
@@ -3960,8 +3993,8 @@ fn run_transfer(
     if let Some(outer) = outer_directory {
         let _ = opts.outer_directory.set(outer);
     }
-    if args.placement == Placement::Into
-        && args.target_existence == Existence::Existing
+    if args.native.placement == Placement::Into
+        && args.native.target_existence == Existence::Existing
         && !dst_entry_is_dir
     {
         bail!(
@@ -3979,7 +4012,7 @@ fn run_transfer(
             );
         }
     }
-    if args.interface != Interface::Rsync {
+    if args.native.interface != Interface::Rsync {
         // Native selectors are structural: validate every selected root before
         // a missing --into target can be created. The registered selection is
         // authoritative here, so its operator path is not resolved again.
@@ -4016,7 +4049,7 @@ fn run_transfer(
     // A signed receiver instead retains and verifies its root fd opened when the grant is redeemed
     // for every request; HostA is not authorized to manage this anchoring
     // state itself.
-    let use_operator_anchor = args.restricted_grant.is_none();
+    let use_operator_anchor = args.receiver.restricted_grant.is_none();
     let operator_directory = if expand_exact_home {
         dst_root.clone()
     } else if dst_is_dir {
@@ -4090,7 +4123,8 @@ fn run_transfer(
     // `--into-new` found its directory missing. One that another program
     // created since is not adopted: the copy refuses it, as the check would
     // have, and later creates its own without replacing anything.
-    if args.target_existence == Existence::New && dst_is_dir && directory_selection.is_some() {
+    if args.native.target_existence == Existence::New && dst_is_dir && directory_selection.is_some()
+    {
         return Err(new_target_exists(&display_plan_target(
             dst, &dst_root, &args,
         )));
@@ -4261,7 +4295,7 @@ fn run_transfer(
         })
     });
     let defer_destination_mutations =
-        args.hardlinks || multiple_distinct_sources || args.prune_before;
+        args.hardlinks || multiple_distinct_sources || args.copy_policy.prune_before;
     // Native new/existing forms check their pathnames above. A new exact
     // target (`--as-new`) is then also published without replacing
     // anything, so that one another program creates at its name first is
@@ -4269,7 +4303,7 @@ fn run_transfer(
     // conditions, with no identity precondition of its own. The directory
     // `--into-new` names is created as the copy's root before anything is
     // planned, so the planner must not require it to be missing again.
-    let exact_condition = if args.target_existence == Existence::New && !dst_is_dir {
+    let exact_condition = if args.native.target_existence == Existence::New && !dst_is_dir {
         TargetCondition::Absent
     } else {
         TargetCondition::Any
@@ -4316,7 +4350,7 @@ fn run_transfer(
             {
                 let suffix = if candidate.copies_contents()
                     || args.files_from.is_some()
-                    || args.placement == Placement::As
+                    || args.native.placement == Placement::As
                 {
                     primary_suffix.clone()
                 } else {
@@ -4435,7 +4469,7 @@ fn run_transfer(
                             relative_outputs_inside_kept_paths(
                                 &source.path,
                                 &dst.path,
-                                &args.files_from_lines,
+                                &args.selection.files_from_lines,
                             )
                         };
                         if inside {
@@ -4510,7 +4544,7 @@ fn run_transfer(
     // The directory `--into-new` names is created without replacing
     // anything: one another program creates there after the check above is
     // refused as the check refuses it.
-    let root_create_condition = if args.target_existence == Existence::New
+    let root_create_condition = if args.native.target_existence == Existence::New
         && dst_is_dir
         && crate::checks::enabled(crate::checks::Check::ExistingFileConditions)
     {
@@ -4527,7 +4561,7 @@ fn run_transfer(
     // loses at the end if its source has none, so an interrupted copy
     // leaves it as it ends. Native cp creates it as `mkdir` does.
     let contents_source = srcs.iter().position(Location::copies_contents).filter(|_| {
-        create_root && dst_is_dir && args.files_from.is_none() && args.native_mapping.is_none()
+        create_root && dst_is_dir && args.files_from.is_none() && args.mapping.path.is_none()
     });
     let mut private_root = (contents_source.is_some()
         && opts.flags & (flags::MODE | flags::GROUP) != 0)
@@ -4657,7 +4691,7 @@ fn run_transfer(
         && (create_root || dry_run_creates_root)
         && srcs.iter().any(Location::copies_contents)
         && args.files_from.is_none()
-        && args.native_mapping.is_none();
+        && args.mapping.path.is_none();
     if itemize_new_root && !defer_destination_mutations {
         progress.println(&itemize::new_directory(b""));
     }
@@ -4792,7 +4826,7 @@ fn run_transfer(
                 });
             }
             if all_remote_endpoints_use_tcp && (src_ep.is_remote() || dst_ep.is_remote()) {
-                args.connections = tune::START_TCP.min(maximum_workers);
+                args.transfer.connections = tune::START_TCP.min(maximum_workers);
             }
         }
         let transport_activity = transport_budget.is_some();
@@ -4815,8 +4849,8 @@ fn run_transfer(
                         (_, true) => "update",
                         (true, false) => "new",
                         (false, false) => "false",
-                    }, args.compress, args.bwlimit_bytes, args.checksum,
-                    args.hash_algorithm, args.transfer_integrity, args.transfer_hash_type,
+                    }, args.compress, args.transfer.bwlimit_bytes, args.checksum,
+                    args.hashing.algorithm, args.hashing.transfer_integrity, args.hashing.transfer_hash_type,
                     opts.transfer_strategy.history_suffix(opts.same_host)
                 ), transport_activity),
             );
@@ -4829,7 +4863,7 @@ fn run_transfer(
             );
             let profile = transport_profile(all_remote_endpoints_use_tcp);
             let default_start = profile.default_start();
-            let hint = (autotune && args.tuning_options.is_none())
+            let hint = (autotune && args.transfer.tuning_options.is_none())
                 .then(|| {
                     history.starting_count(
                         &key,
@@ -4840,11 +4874,11 @@ fn run_transfer(
                 })
                 .flatten();
             if let Some(hint) = &hint {
-                args.connections = hint.workers.min(maximum_workers);
+                args.transfer.connections = hint.workers.min(maximum_workers);
             }
-            gate.set_active(args.connections);
-            args.connections = gate.active();
-            history.event("starting_count", serde_json::json!({"workers":args.connections,
+            gate.set_active(args.transfer.connections);
+            args.transfer.connections = gate.active();
+            history.event("starting_count", serde_json::json!({"workers":args.transfer.connections,
                 "reason":if hint.is_some() {"history"} else if autotune {"default"} else {"explicit"},
                 "hint":hint, "network_destination":network_destination}));
             selected_history = hint;
@@ -4859,14 +4893,14 @@ fn run_transfer(
                 }
             }
         }
-        gate.set_active(args.connections);
-        args.connections = gate.active();
+        gate.set_active(args.transfer.connections);
+        args.transfer.connections = gate.active();
         print_transport_diagnostics(args, &src_ep, &dst_ep);
         if args.verbose >= 2 {
             if let Some(hint) = &selected_history {
                 crate::output::diagnostic!(
                     "syq: auto-tuning: starting with {} connections from transfer {} ({} match)",
-                    args.connections,
+                    args.transfer.connections,
                     hint.run,
                     hint.matched
                 );
@@ -4899,7 +4933,7 @@ fn run_transfer(
         // authentication with work the control connection must do anyway.
         connect_after_file_plan.store(true, Relaxed);
         spawn_workers(
-            args.connections,
+            args.transfer.connections,
             transport_setup.as_ref().and_then(|(_, refine)| *refine),
             transport_profile(true),
         );
@@ -4935,7 +4969,7 @@ fn run_transfer(
     // single-file receiver offload). Larger trees can overlap all three stages.
     let streaming_ready =
         !defer_destination_mutations && !opts.dry_run && transport_setup.is_some();
-    let streaming_connections = args.connections;
+    let streaming_connections = args.transfer.connections;
     let streaming_refine = transport_setup.as_ref().and_then(|(_, refine)| *refine);
     let streaming_profile =
         transport_profile(transport_setup.as_ref().is_some_and(|(tcp, _)| *tcp));
@@ -5080,7 +5114,7 @@ fn run_transfer(
         track_claims: opts.delete
             || multiple_distinct_sources
             || opts.src_remote
-            || args.native_mapping.is_some(),
+            || args.mapping.path.is_some(),
         dst_seen: std::collections::HashMap::new(),
         missing_dirs: std::collections::HashSet::new(),
         blocked_directory_paths: std::collections::HashSet::new(),
@@ -5151,7 +5185,7 @@ fn run_transfer(
         itemize_new_root: itemize_new_root && defer_destination_mutations,
         destination_anchor: &destination_anchor,
         use_operator_anchor,
-        keep_dirs: args.files_from.is_some() || args.native_mapping.is_some(),
+        keep_dirs: args.files_from.is_some() || args.mapping.path.is_some(),
         delete_roots: Vec::new(),
         deletes: Deletes::default(),
         dry_run_changes: {
@@ -5195,11 +5229,11 @@ fn run_transfer(
             &mut *src_ctl,
             &src.path,
             &dst_root,
-            &args.files_from_lines,
-            &args.relative_directories,
+            &args.selection.files_from_lines,
+            &args.selection.relative_directories,
             // -R walks the directories it keeps whenever -r is in effect,
             // as rsync does; --files-from only with an explicit -r.
-            args.recursive_explicit || (args.relative && args.recursive),
+            args.selection.recursive_explicit || (args.relative && args.recursive),
         ) {
             Ok(()) => dry_run_mappings.push(DryRunMapping {
                 target: dst_root.clone(),
@@ -5214,7 +5248,7 @@ fn run_transfer(
     }
     for (source_index, src) in srcs
         .iter()
-        .filter(|_| args.files_from.is_none() && args.native_mapping.is_none())
+        .filter(|_| args.files_from.is_none() && args.mapping.path.is_none())
         .enumerate()
     {
         st.active_source = Some(
@@ -5228,7 +5262,7 @@ fn run_transfer(
         // A bare directory source goes to dest/basename even when dest doesn't
         // exist yet; a non-directory source only does so when dest is a directory
         // (decided once the root entry is seen).
-        let sub = if contents || args.placement == Placement::As {
+        let sub = if contents || args.native.placement == Placement::As {
             Vec::new()
         } else {
             src.basename()
@@ -5247,7 +5281,7 @@ fn run_transfer(
                 existed: dst_existed,
                 is_container: dst_is_dir,
                 entry_is_dir: dst_entry_is_dir,
-                exact: args.placement == Placement::As,
+                exact: args.native.placement == Placement::As,
             },
         ) {
             Ok(mapping) => dry_run_mappings.push(mapping),
@@ -5297,9 +5331,9 @@ fn run_transfer(
                 st.buffered_file_population(fast_file_size_limit(&opts, bwlimit.as_deref()));
             (files > 1).then(|| {
                 if all_small && !opts.tuning.force_ranges() && bwlimit.is_none() {
-                    start_rule(args.connections).batched(files, bytes)
+                    start_rule(args.transfer.connections).batched(files, bytes)
                 } else {
-                    args.connections
+                    args.transfer.connections
                 }
             })
         } else {
@@ -5309,9 +5343,9 @@ fn run_transfer(
         // wait for it to end, and small directory requests would gain nothing.
         st.stream_directories = network_destination && local_start.is_some();
         if let Err(error) = st.replay_buffered(
-            args.prune_before,
+            args.copy_policy.prune_before,
             |planner| {
-                if args.prune_before {
+                if args.copy_policy.prune_before {
                     (deleted, delete_plan) = planner.prune(prune_overlap_unsearchable, true)?;
                 }
                 Ok(())
@@ -5450,9 +5484,9 @@ fn run_transfer(
                             jobs.len() == 1
                         };
                     let mut initial = if multiplex_small_files {
-                        start_rule(args.connections).batched(file_jobs, file_bytes)
+                        start_rule(args.transfer.connections).batched(file_jobs, file_bytes)
                     } else {
-                        args.connections
+                        args.transfer.connections
                     };
                     if autotune
                         && fresh_destination
@@ -5469,20 +5503,20 @@ fn run_transfer(
                             jobs.iter().map(|job| job.entry.size),
                             sched.min_split,
                         );
-                        if initial < args.connections {
-                            sched.arm_direct_fallback(args.connections);
+                        if initial < args.transfer.connections {
+                            sched.arm_direct_fallback(args.transfer.connections);
                         }
                         if jobs.len() == 1 {
                             sched.reserve_initial_ranges(initial);
                         }
-                        if args.verbose >= 2 && initial < args.connections {
+                        if args.verbose >= 2 && initial < args.transfer.connections {
                             crate::output::diagnostic!(
                                 "syq: SSH startup limited to {initial} workers by available files and ranges"
                             );
                         }
                     }
                     if single_direct_candidate {
-                        sched.arm_direct_fallback(args.connections);
+                        sched.arm_direct_fallback(args.transfer.connections);
                         initial = 1;
                     }
                     spawn_workers(
@@ -5564,7 +5598,8 @@ fn run_transfer(
         }
     }
     sched.clear_finished_work();
-    if !args.prune_before && !aborted && opts.delete && scan_err.is_none() && !collision {
+    if !args.copy_policy.prune_before && !aborted && opts.delete && scan_err.is_none() && !collision
+    {
         (deleted, delete_plan) = st.prune(prune_overlap_unsearchable, false)?;
     }
     if !opts.dry_run {
@@ -5670,12 +5705,12 @@ fn run_transfer(
             initial,
             &tune::endpoint_info(&src_ep),
             &tune::endpoint_info(&dst_ep),
-            autotune && args.tuning_options.is_none(),
+            autotune && args.transfer.tuning_options.is_none(),
         );
     }
 
     let elapsed = progress.display_elapsed().as_secs_f64();
-    if !args.quiet && !aborted && !args.suppress_summary {
+    if !args.quiet && !aborted && !args.output.suppress_summary {
         if opts.dry_run {
             if args.verbose > 0 && dry_run_creates_root && !opts.itemize {
                 crate::output::human_stdout!(
@@ -5721,7 +5756,7 @@ fn run_transfer(
             progress.eprintln(&earlier_partials_notice(
                 earlier,
                 &dst_ep,
-                args.restricted_grant.is_some(),
+                args.receiver.restricted_grant.is_some(),
                 &if dst_is_dir {
                     dst_root.clone()
                 } else {
@@ -5744,7 +5779,7 @@ fn run_transfer(
                     .join(" -> "),
                 p.peak
             ),
-            None => args.connections.to_string(),
+            None => args.transfer.connections.to_string(),
         };
         let has_ssh_data = [&src_ep, &dst_ep].into_iter().any(|endpoint| {
             matches!(endpoint, Endpoint::Remote(spec) if !spec.local_process && spec.data_transport() == DataTransport::Ssh)
@@ -5984,7 +6019,7 @@ fn target_identity(entry: &Entry) -> TargetCondition {
 /// here, between checking that target and selecting its directory.
 #[cfg(debug_assertions)]
 fn hold_after_target_precondition_for_test(args: &Args) -> Result<()> {
-    if args.target_existence == Existence::Any {
+    if args.native.target_existence == Existence::Any {
         return Ok(());
     }
     crate::fsops::test_race_barrier(
@@ -6228,14 +6263,14 @@ pub(crate) fn source_registration(
     Vec<SourceRootSelection>,
     OperatorSymlinkPolicy,
 ) {
-    let base = if let Some(path) = &args.native_source_root {
+    let base = if let Some(path) = &args.native.source_root {
         SourceRootBase {
             path: Some(path.clone()),
             confined: true,
         }
     } else {
         SourceRootBase {
-            path: args.native_source_cwd.clone(),
+            path: args.native.source_cwd.clone(),
             confined: false,
         }
     };
@@ -6836,7 +6871,7 @@ fn display_location(loc: &Location, path: &[u8]) -> String {
 
 fn display_plan_source(loc: &Location, args: &Args) -> String {
     if !loc.is_remote() {
-        if let Some(host) = &args.plan_source_host {
+        if let Some(host) = &args.output.plan_source_host {
             return format!("{host}:{}", display(&loc.path));
         }
     }
@@ -6845,7 +6880,7 @@ fn display_plan_source(loc: &Location, args: &Args) -> String {
 
 fn display_plan_target(loc: &Location, path: &[u8], args: &Args) -> String {
     if !loc.is_remote() {
-        if let Some(host) = &args.plan_source_host {
+        if let Some(host) = &args.output.plan_source_host {
             return format!("{host}:{}", display(path));
         }
     }
@@ -6869,11 +6904,11 @@ fn real_remote_spec(endpoint: &Endpoint) -> Option<&RemoteSpec> {
 
 fn selected_route(src: &Endpoint, dst: &Endpoint, args: &Args) -> String {
     let route = match (real_remote_spec(src), real_remote_spec(dst)) {
-        (None, None) => args.plan_source_host.as_ref().map_or_else(
+        (None, None) => args.output.plan_source_host.as_ref().map_or_else(
             || "local filesystem".to_string(),
             |host| format!("local filesystem on {host}"),
         ),
-        (None, Some(spec)) => match &args.plan_source_host {
+        (None, Some(spec)) => match &args.output.plan_source_host {
             Some(source) => format!(
                 "{} from {source} to {}",
                 remote_data_transport(spec),
@@ -6899,14 +6934,18 @@ fn selected_route(src: &Endpoint, dst: &Endpoint, args: &Args) -> String {
         (false, 1) => "worker",
         (false, _) => "workers",
     };
-    let concurrency = if args.connections_default {
+    let concurrency = if args.transfer.connections_default {
         format!(
             "{} initial {} (auto-tuned)",
-            args.connections,
-            unit(args.connections)
+            args.transfer.connections,
+            unit(args.transfer.connections)
         )
     } else {
-        format!("{} {} (fixed)", args.connections, unit(args.connections))
+        format!(
+            "{} {} (fixed)",
+            args.transfer.connections,
+            unit(args.transfer.connections)
+        )
     };
     format!("{route}; {concurrency}")
 }

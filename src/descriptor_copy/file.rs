@@ -587,7 +587,7 @@ pub(crate) fn write_local_stream(
         only_existing: args.existing,
         path: path.into(),
         write: true,
-        follow: args.native_follow_dst,
+        follow: args.native.follow_dst,
         root: None,
         placement: placement.clone(),
         settings: Settings::default(),

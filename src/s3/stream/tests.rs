@@ -225,12 +225,12 @@ async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client()
     .unwrap();
     // The CLI rejects duplicate control keys today; exercise the shared
     // executor when tuning and an enclosing session ceiling are both present.
-    args.resource_limits = Some(crate::advanced::ResourceLimits {
+    args.transfer.resource_limits = Some(crate::advanced::ResourceLimits {
         s3_requests: Some(1),
         ..Default::default()
     });
     let controls = Controls::new(&args, Report::start(&args).unwrap());
-    let mut options = args.s3.unwrap();
+    let mut options = args.storage.options.unwrap();
     options.endpoint = Some(endpoint);
     options.part_size = 8; // The independent fixture accepts tiny multipart parts.
     options.concurrency = 2;

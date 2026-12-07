@@ -717,7 +717,7 @@ pub(super) fn verify_coordination(
         let mut args = crate::directive::coordination(source, &destination)?;
         // The ignore rules the command read from files, which this machine
         // cannot read.
-        args.ignore_lines = source.inputs.ignore.clone();
+        args.selection.ignore_lines = source.inputs.ignore.clone();
         let crate::directive::Role::CoordinatingSource(peer) = &source.binding.role else {
             unreachable!("coordination checks the role");
         };

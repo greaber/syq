@@ -148,7 +148,8 @@ impl Caps {
     /// limits, as [`Caps::apply`] leaves its rules.
     pub(crate) fn command_deletion_ceiling(&self, args: &Args) -> u64 {
         let entries = args
-            .receiver_max_entries
+            .receiver
+            .max_entries
             .unwrap_or(DEFAULT_MAX_ENTRIES)
             .min(self.max_entries);
         self.max_delete.min(entries)
@@ -468,7 +469,11 @@ pub(crate) fn destination_rules(directive: &Directive, home: &Path) -> Result<De
         ),
         "the directive's command is not a copy to a server of the files of the server that asks or of another server"
     );
-    let destination = args.locations.last().expect("a destination's command");
+    let destination = args
+        .native
+        .locations
+        .last()
+        .expect("a destination's command");
     let destination_path = normalize_absolute(OsStr::from_bytes(&destination.path), home)?
         .into_os_string()
         .into_vec();
@@ -526,11 +531,12 @@ fn destination_command(directive: &Directive) -> Result<Args> {
     );
     let args = crate::approval_command::parse(&directive.command)?;
     ensure!(
-        args.interface == crate::cli::Interface::NativeCp && args.s3.is_none(),
+        args.native.interface == crate::cli::Interface::NativeCp && args.storage.options.is_none(),
         "a directive's command must be a syq cp between file systems"
     );
     validate_restricted_args(&args)?;
     let destination = args
+        .native
         .locations
         .last()
         .context("the directive's command names no destination")?;
@@ -539,7 +545,7 @@ fn destination_command(directive: &Directive) -> Result<Args> {
         "the directive's command copies to this machine, not to a server"
     );
     ensure!(
-        args.native_mapping.is_some() == directive.inputs.mapping.is_some(),
+        args.mapping.path.is_some() == directive.inputs.mapping.is_some(),
         "the directive's mapping does not match its command"
     );
     Ok(args)
@@ -554,6 +560,7 @@ fn rules_at(
     follow_dst: bool,
 ) -> Result<DestinationRules> {
     let (_, sources) = args
+        .native
         .locations
         .split_last()
         .context("the directive's command names no destination")?;
@@ -574,7 +581,7 @@ fn rules_at(
             delete_excluded: args.delete_excluded,
         },
         copy,
-        root_existence: root_existence_for(args.target_existence),
+        root_existence: root_existence_for(args.native.target_existence),
         results_recipient: directive.results_key,
         tcp_congestion: args.tcp_congestion.clone(),
         tcp: delegation::TcpPermission::of(args),
@@ -603,7 +610,7 @@ pub(crate) fn source_rules(
     let args = crate::approval_command::parse(&directive.command)?;
     crate::destination::pull::eligible_target(&args)?;
     ensure!(
-        args.native_mapping.is_some() == directive.inputs.mapping.is_some(),
+        args.mapping.path.is_some() == directive.inputs.mapping.is_some(),
         "the directive's mapping does not match its command"
     );
     let mut request = crate::destination::pull::source_request(&args, directive.caps.as_ref())?;
@@ -628,10 +635,11 @@ pub(crate) fn source_rules(
 /// route or connection.
 pub(crate) fn coordinated_endpoints(args: &Args) -> Result<(&Location, &Location)> {
     ensure!(
-        args.interface == crate::cli::Interface::NativeCp && args.s3.is_none(),
+        args.native.interface == crate::cli::Interface::NativeCp && args.storage.options.is_none(),
         "a copy between two servers must be a syq cp between file systems"
     );
     let (destination, sources) = args
+        .native
         .locations
         .split_last()
         .context("the command names no destination")?;
@@ -649,7 +657,7 @@ pub(crate) fn coordinated_endpoints(args: &Args) -> Result<(&Location, &Location
     // The approving machine never sees a mapping's contents, and on the
     // source a mapping chooses which files are read.
     ensure!(
-        args.native_mapping.is_none(),
+        args.mapping.path.is_none(),
         "a copy between two servers approved by another machine cannot use --mapping: the approving machine cannot see which files on the source a mapping chooses"
     );
     validate_restricted_args(args)?;
@@ -726,11 +734,11 @@ pub(crate) fn root_existence_for(existence: Existence) -> RootExistence {
 }
 
 pub(crate) fn validate_restricted_args(args: &Args) -> Result<()> {
-    if let Some(input) = &args.mapping_contents {
+    if let Some(input) = &args.mapping.contents {
         input.validate_restricted_bounds()?;
     }
     if args.follows_native_destination_paths()
-        && args.placement == Placement::Into
+        && args.native.placement == Placement::Into
         && args.widen_dirs == crate::cli::WidenDirs::All
     {
         bail!("--widen-dirs all cannot be combined with --follow-dst on a restricted destination");
@@ -738,7 +746,8 @@ pub(crate) fn validate_restricted_args(args: &Args) -> Result<()> {
     // Range-check every ceiling here, before automatic enrollment can touch
     // the server, rather than leaving it to the receiver.
     if args
-        .receiver_max_entries
+        .receiver
+        .max_entries
         .is_some_and(|entries| entries == 0 || entries > delegation::MAX_ENTRIES)
     {
         bail!(
@@ -747,12 +756,14 @@ pub(crate) fn validate_restricted_args(args: &Args) -> Result<()> {
         );
     }
     if args
-        .receiver_max_bytes
+        .receiver
+        .max_bytes
         .is_some_and(|bytes| bytes == 0 || bytes > delegation::MAX_COPY_BYTES)
     {
         bail!("--receiver-max-bytes must be at least 1 byte");
     }
-    if args.connections_opt.is_some() && args.connections > usize::from(delegation::MAX_CONNECTIONS)
+    if args.transfer.connections_opt.is_some()
+        && args.transfer.connections > usize::from(delegation::MAX_CONNECTIONS)
     {
         bail!(
             "restricted transfers support at most {} connections",
@@ -790,8 +801,8 @@ pub(crate) fn copy_operation(
     } else {
         DeletionPolicy::Forbid
     };
-    let max_entries = args.receiver_max_entries.unwrap_or(DEFAULT_MAX_ENTRIES);
-    let max_total_bytes = args.receiver_max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+    let max_entries = args.receiver.max_entries.unwrap_or(DEFAULT_MAX_ENTRIES);
+    let max_total_bytes = args.receiver.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
     let max_file_bytes = args
         .max_size
         .as_deref()
@@ -808,7 +819,7 @@ pub(crate) fn copy_operation(
         }
     };
     let copies_contents = sources.iter().any(Location::copies_contents);
-    let placement = match args.placement {
+    let placement = match args.native.placement {
         Placement::As => DestinationPlacement::ExactPath,
         Placement::Into | Placement::Rsync if copies_contents => {
             DestinationPlacement::DirectoryContents
@@ -874,7 +885,7 @@ pub(crate) fn copy_operation(
             placement,
             existing,
             deletion,
-            publication: if args.in_place_update {
+            publication: if args.copy_policy.in_place_update {
                 PublicationPolicy::InPlaceUpdate
             } else if args.inplace {
                 PublicationPolicy::InPlaceNew
@@ -913,7 +924,8 @@ pub(crate) fn copy_operation(
             // A ceiling the copy chose (`--resource-limits workers`), not
             // the count a benchmark fixes (`--performance-tuning workers`).
             max_connections: u16::try_from(
-                args.resource_limits
+                args.transfer
+                    .resource_limits
                     .as_ref()
                     .and_then(|limits| limits.workers)
                     .unwrap_or(usize::from(delegation::MAX_CONNECTIONS))
@@ -932,7 +944,7 @@ pub(crate) fn filter_destination_roots(
 ) -> Result<Vec<Vec<u8>>> {
     let mut roots = Vec::with_capacity(sources.len());
     for source in sources {
-        if args.placement == Placement::As || source.copies_contents() {
+        if args.native.placement == Placement::As || source.copies_contents() {
             roots.push(destination.to_vec());
         } else {
             let basename = source.basename();
@@ -948,7 +960,8 @@ pub(crate) fn filter_destination_roots(
 }
 
 pub(crate) fn mapping_authorization(args: &Args) -> Result<Option<crate::mapping::Authorization>> {
-    args.mapping_contents
+    args.mapping
+        .contents
         .as_ref()
         .map(|input| input.authorization())
         .transpose()

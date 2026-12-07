@@ -6,22 +6,25 @@ use anyhow::{bail, Result};
 /// Resolve a matching helper before commands consume stdin or open results.
 /// Ordinary native cp already performs this in its transfer handoff.
 pub(crate) fn prepare_handoff(args: &Args) -> Result<()> {
-    if args.interface == Interface::NativeCp
-        && args.descriptor_copy.is_none()
-        && args.stream_mapping_fd.is_none()
-        && args.coordinate_at != CoordinateAt::Local
+    if args.native.interface == Interface::NativeCp
+        && args.streams.plan.is_none()
+        && args.streams.mapping_fd.is_none()
+        && args.route.coordinate_at != CoordinateAt::Local
     {
         return Ok(());
     }
-    if args.s3.is_none() && !args.delegated && args.restricted_grant.is_none() && args.rsh.is_none()
+    if args.storage.options.is_none()
+        && !args.route.delegated
+        && args.receiver.restricted_grant.is_none()
+        && args.rsh.is_none()
     {
-        let locations = if args.locations.is_empty() {
+        let locations = if args.native.locations.is_empty() {
             args.paths
                 .iter()
                 .map(|path| Location::parse(path))
                 .collect::<Result<Vec<_>>>()?
         } else {
-            args.locations.clone()
+            args.native.locations.clone()
         };
         for location in locations {
             let Some(host) = location.host.filter(|host| !host.starts_with('@')) else {
@@ -31,7 +34,9 @@ pub(crate) fn prepare_handoff(args: &Args) -> Result<()> {
             let mode = crate::auth_from::resolve(
                 &domain,
                 &host,
-                args.auth_from_explicit.then(|| args.auth_from.clone()),
+                args.route
+                    .auth_from_explicit
+                    .then(|| args.auth_from.clone()),
             )?;
             super::handoff::validate_account_selection(&mode)?;
             if let AuthFrom::Provider(authorizer) = &mode {
@@ -47,7 +52,7 @@ pub(crate) fn prepare_handoff(args: &Args) -> Result<()> {
                         command: Vec::new(),
                     }),
                     &mode,
-                    args.auth_from_explicit,
+                    args.route.auth_from_explicit,
                 )?;
             }
         }
@@ -57,13 +62,13 @@ pub(crate) fn prepare_handoff(args: &Args) -> Result<()> {
 }
 
 pub(crate) fn remote(args: &Args) -> Option<(&Location, bool)> {
-    if args.interface != Interface::NativeCp
-        || args.s3.is_some()
+    if args.native.interface != Interface::NativeCp
+        || args.storage.options.is_some()
         || crate::route::refuses_account_access(args)
     {
         return None;
     }
-    let (destination, sources) = args.locations.split_last()?;
+    let (destination, sources) = args.native.locations.split_last()?;
     let source = sources.first()?;
     match crate::route::classify(args) {
         crate::route::Route::Upload => Some((destination, false)),
@@ -87,16 +92,16 @@ pub(super) fn select(args: &mut Args) -> Result<bool> {
     let Some(cached) = crate::auth_from::selected_context(
         super::ssh::persistent::select_or_connect(&domain, &requested, &args.auth_from),
         &args.auth_from,
-        args.auth_from_explicit,
+        args.route.auth_from_explicit,
     )?
     else {
         return Ok(false);
     };
     let spec = approved_connection(args, location, &domain, &cached)?;
     if pull {
-        args.direct_source = Some(Box::new(spec));
+        args.route.direct_source = Some(Box::new(spec));
     } else {
-        args.direct_destination = Some(Box::new(spec));
+        args.route.direct_destination = Some(Box::new(spec));
     }
     Ok(true)
 }
@@ -107,7 +112,9 @@ pub(crate) fn operation(
     location: &Location,
     args: &Args,
 ) -> Result<Option<crate::conn::RemoteSpec>> {
-    if args.interface == Interface::NativeCp && args.coordinate_at != CoordinateAt::Local {
+    if args.native.interface == Interface::NativeCp
+        && args.route.coordinate_at != CoordinateAt::Local
+    {
         return Ok(None);
     }
     approved_operation(location, args)
@@ -120,10 +127,10 @@ pub(crate) fn approved_operation(
     let Some(host) = &location.host else {
         return Ok(None);
     };
-    if args.s3.is_some()
-        || args.delegated
-        || args.restricted_grant.is_some()
-        || args.source_directive.is_some()
+    if args.storage.options.is_some()
+        || args.route.delegated
+        || args.receiver.restricted_grant.is_some()
+        || args.receiver.source_directive.is_some()
     {
         return Ok(None);
     }
@@ -131,7 +138,7 @@ pub(crate) fn approved_operation(
         bail!("named receiving machines support syq cp and syq exec; use an SSH endpoint for this operation");
     }
     if args.rsh.is_some() {
-        if args.auth_from_explicit && matches!(args.auth_from, AuthFrom::Provider(_)) {
+        if args.route.auth_from_explicit && matches!(args.auth_from, AuthFrom::Provider(_)) {
             bail!("--auth-from with an authorization provider cannot be combined with --rsh");
         }
         return Ok(None);
@@ -140,7 +147,9 @@ pub(crate) fn approved_operation(
     let mode = crate::auth_from::resolve(
         &domain,
         host,
-        args.auth_from_explicit.then(|| args.auth_from.clone()),
+        args.route
+            .auth_from_explicit
+            .then(|| args.auth_from.clone()),
     )?;
     let requested = NativeEndpoint {
         user: location.user.clone(),
@@ -150,7 +159,7 @@ pub(crate) fn approved_operation(
     if let Some(cached) = crate::auth_from::selected_context(
         super::ssh::persistent::select_or_connect(&domain, &requested, &mode),
         &mode,
-        args.auth_from_explicit,
+        args.route.auth_from_explicit,
     )? {
         return approved_connection(args, location, &domain, &cached).map(Some);
     }
@@ -191,7 +200,7 @@ fn connection(
             .collect::<Result<Vec<_>>>()?,
     );
     transport.rsh = Some(shell_words::join(words));
-    transport.auth_from_explicit = false;
+    transport.route.auth_from_explicit = false;
     let mut location = location.clone();
     location.user = endpoint.user.clone();
     location.host = Some(endpoint.host.clone());
@@ -244,7 +253,7 @@ mod tests {
         pull.rsh = Some("ssh -i other".into());
         assert!(remote(&pull).is_none());
         pull.rsh = None;
-        pull.pscope_explicit = true;
+        pull.route.pscope_explicit = true;
         assert!(remote(&pull).is_some());
     }
     #[test]
@@ -280,7 +289,7 @@ mod tests {
         ] {
             let mut args = args(&words);
             assert!(remote(&args).is_some());
-            args.restricted_grant = Some("narrow-grant".into());
+            args.receiver.restricted_grant = Some("narrow-grant".into());
             assert!(remote(&args).is_none());
         }
     }
@@ -325,7 +334,7 @@ mod tests {
         assert_eq!(spec.user.as_deref(), Some("approved"));
         assert_eq!(spec.port, Some(2222));
         assert_eq!(
-            args.locations.last().unwrap().host.as_deref(),
+            args.native.locations.last().unwrap().host.as_deref(),
             Some("alias")
         );
         assert_eq!(spec.rsh.iter().filter(|word| *word == "-S").count(), 1);
