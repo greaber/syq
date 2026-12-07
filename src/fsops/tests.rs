@@ -1029,6 +1029,28 @@ fn macos_receiver_refuses_inplace_copy_without_touching_files() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn cross_fs_userspace_copy_is_limited_to_measured_pairs_and_sizes() {
+    use super::partial::cross_fs_userspace_copy;
+    use fs_caps::{BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC};
+    for (source, destination) in [
+        (ZFS_SUPER_MAGIC, XFS_SUPER_MAGIC),
+        (XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC),
+    ] {
+        assert!(cross_fs_userspace_copy(source, destination, 2 << 20));
+        assert!(!cross_fs_userspace_copy(source, destination, (2 << 20) + 1));
+    }
+    for pair in [
+        (XFS_SUPER_MAGIC, XFS_SUPER_MAGIC),
+        (ZFS_SUPER_MAGIC, ZFS_SUPER_MAGIC),
+        (ZFS_SUPER_MAGIC, BTRFS_SUPER_MAGIC),
+        (0, XFS_SUPER_MAGIC),
+    ] {
+        assert!(!cross_fs_userspace_copy(pair.0, pair.1, 2 << 20));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn direct_copy_rejects_eof_before_the_planned_size() {
     let temporary = crate::test_support::tempdir().unwrap();
     let source = temporary.path().join("source");

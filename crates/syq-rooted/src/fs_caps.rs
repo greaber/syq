@@ -118,7 +118,7 @@ impl FileSystem {
 const EXFAT_SUPER_MAGIC: u32 = 0x2011_bab0;
 /// ZFS's filesystem type, which libc does not name.
 #[cfg(target_os = "linux")]
-const ZFS_SUPER_MAGIC: u32 = 0x2fc1_2fc1;
+pub const ZFS_SUPER_MAGIC: u32 = 0x2fc1_2fc1;
 /// ntfs3's filesystem type ("ntfs").
 #[cfg(target_os = "linux")]
 const NTFS3_SUPER_MAGIC: u32 = 0x7366_746e;
@@ -146,7 +146,7 @@ const V9FS_MAGIC: u32 = 0x0102_1997;
 #[cfg(target_os = "linux")]
 const EXT_SUPER_MAGIC: u32 = libc::EXT4_SUPER_MAGIC as u32;
 #[cfg(target_os = "linux")]
-const XFS_SUPER_MAGIC: u32 = libc::XFS_SUPER_MAGIC as u32;
+pub const XFS_SUPER_MAGIC: u32 = libc::XFS_SUPER_MAGIC as u32;
 #[cfg(target_os = "linux")]
 pub const BTRFS_SUPER_MAGIC: u32 = libc::BTRFS_SUPER_MAGIC as u32;
 #[cfg(target_os = "linux")]

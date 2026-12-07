@@ -1,13 +1,9 @@
 //! The sidecars this process has created and not yet published or removed.
 //!
 //! A receiver that is interrupted, or whose copy's control connection is
-//! lost, removes them before it exits. No later run uses a small file's
-//! stage, a grouped or streamed patch's stage, or the partial of a file
-//! copied whole on one machine: each run stages under names of its own,
-//! and a later copy on that machine copies the file whole again. A partial
-//! written in ranges is kept when it is at least `RESUMABLE_PARTIAL_MIN`
-//! long, since a rerun compares its blocks with the source and reuses those
-//! that match; a shorter one is removed.
+//! lost, removes stages before it exits. It keeps a partial at least
+//! `RESUMABLE_PARTIAL_MIN` long if a rerun can compare its blocks with
+//! the source and reuse those that match.
 //!
 //! Each sidecar is known by the inode it was created as. A sweep removes a
 //! name only while it still holds that inode as a singly linked regular
@@ -47,11 +43,9 @@ const ROOT_SLOTS: usize = 8;
 /// What a sidecar holds, which decides whether an interruption keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Sidecar {
-    /// A small file's stage, a grouped or streamed patch's, or the partial
-    /// of a file copied whole on one machine: always removed.
+    /// A stage a rerun replaces in full: always removed.
     Stage,
-    /// A partial written in ranges: kept when long enough to be worth
-    /// resuming.
+    /// A partial a rerun can reuse: kept when long enough to be worth resuming.
     Partial,
 }
 

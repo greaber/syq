@@ -54,6 +54,52 @@ fn local_batch_boundary_and_scheduler_agree() {
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
+fn cross_fs_copy_selects_medium_files_in_mixed_trees() {
+    let t = Tmp::new();
+    for (i, size) in [16 << 10, 2 << 20, (2 << 20) + 1].into_iter().enumerate() {
+        write(&t.path(&format!("src/{i}")), &prng(size, i as u64));
+    }
+    let modes: &[(&str, &[&str], u64)] = &[
+        ("auto", &[], 1),
+        ("ranges", &["--performance-tuning=copy-path=ranges"], 0),
+        ("paced", &["--resource-limits=bandwidth=1G"], 0),
+        ("inplace", &["--in-place=new"], 1),
+    ];
+    for &(dst, args, whole) in modes {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([
+                "cp",
+                "--no-progress",
+                "--srcs-in",
+                &t.s("src"),
+                "--into",
+                &t.s(dst),
+            ])
+            .args(args)
+            .env("SYQ_DEBUG", "1")
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_COPY_LOCAL_EXDEV", "1")
+            .env("SYQ_TEST_COPY_LOCAL_FS", "zfs-xfs")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let observed = tuning_observed(&out);
+        assert_eq!(observed["local_whole_files"], whole, "{dst}: {observed}");
+        if dst == "auto" {
+            assert!(observed["small_batches"].as_u64().unwrap() > 0);
+            assert!(observed["range_requests"].as_u64().unwrap() > 0);
+        }
+        for i in 0..3 {
+            assert_eq!(
+                read(&t.path(&format!("{dst}/{i}"))),
+                read(&t.path(&format!("src/{i}")))
+            );
+        }
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
 fn small_existing_files_are_replaced_in_batches() {
     let t = Tmp::new();
     for i in 0..8 {
@@ -328,7 +374,7 @@ fn medium_failure_keeps_old_destination_and_resumes_changed_source() {
         .args(["-a", "--no-progress", &t.s("src/"), &t.s("dst/")])
         .env("SYQ_DEBUG", "1")
         .env("SYQ_TEST_COPY_LOCAL_EXDEV", "1")
-        .env("SYQ_TEST_COPY_LOCAL_FS", "local")
+        .env("SYQ_TEST_COPY_LOCAL_FS", "zfs-xfs")
         .env("SYQ_TEST_FAIL_COPY_LOCAL_AFTER_WRITE", "1")
         .run()
         .unwrap();
@@ -348,22 +394,16 @@ fn medium_failure_keeps_old_destination_and_resumes_changed_source() {
     changed[..1 << 20].fill(b'c');
     write(&t.path("src/file"), &changed);
     // ENOSPC can stop the companion before it completes. Reproduce that state
-    // deterministically and select ranges so the retry exercises partial reuse
-    // instead of the direct-copy fast path for multiple pending files.
+    // deterministically: a rerun with multiple pending files must still
+    // select ranges for the file with a partial.
     if t.path("dst/small").exists() {
         fs::remove_file(t.path("dst/small")).unwrap();
     }
     let out = compat_command()
-        .args([
-            "-a",
-            "--performance-tuning=copy-path=ranges",
-            "--no-progress",
-            &t.s("src/"),
-            &t.s("dst/"),
-        ])
+        .args(["-a", "--no-progress", &t.s("src/"), &t.s("dst/")])
         .env("SYQ_DEBUG", "1")
         .env("SYQ_TEST_COPY_LOCAL_EXDEV", "1")
-        .env("SYQ_TEST_COPY_LOCAL_FS", "local")
+        .env("SYQ_TEST_COPY_LOCAL_FS", "zfs-xfs")
         .run()
         .unwrap();
     assert_output_ok(&out);

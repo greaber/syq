@@ -573,3 +573,52 @@ fn an_interrupted_local_copy_removes_its_whole_file_partials() {
     assert_rerun_completes(local_copy(&t, "workers=1"), &t);
     assert_eq!(read(&t.path("dst/many/large")), data);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_cross_fs_writer_leaves_a_resumable_prefix() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let t = Tmp::new();
+        let data = prng(2 << 20, 35);
+        write(&t.path("src/many/file"), &data);
+        write(&t.path("src/many/tiny"), b"companion");
+        write(&t.path("dst/many/file"), b"original");
+        let copy = || {
+            let mut command = local_copy(&t, "workers=1,comparison-block-size=256K");
+            command
+                .arg("--if-exists=update")
+                .env("SYQ_TEST_COPY_LOCAL_FS", "zfs-xfs")
+                .env("SYQ_TEST_COPY_LOCAL_EXDEV", "1")
+                .env("SYQ_TEST_COPY_AFTER_PLANNING", "1");
+            command
+        };
+        let ready = t.path("first-write");
+        let mut child = start_job(
+            copy()
+                .env("SYQ_TEST_COPY_LOCAL_WRITTEN_FILE", &ready)
+                .env("SYQ_TEST_COPY_LOCAL_CONTINUE_FILE", t.path("never")),
+        );
+        wait_for_confinement_marker(&mut child, &ready, "first cross-filesystem write");
+        signal_group(&child, signal);
+        let (status, stderr, _) = finish(child, Duration::from_secs(20));
+        assert_eq!(status.signal(), Some(signal), "{stderr}");
+        assert_eq!(read(&t.path("dst/many/file")), b"original");
+        let partials = own_sidecars(&t.path("dst"));
+        assert_eq!(partials.len(), 1);
+        assert_eq!(read(&partials[0]), data[..1 << 20]);
+        // Keep both files pending even if the companion completed first.
+        write(&t.path("src/many/tiny"), b"changed companion");
+        let out = copy()
+            .arg("--results")
+            .arg(t.path("results"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(read(&t.path("dst/many/file")), data);
+        assert_earlier_partial_removed_where_possible(&partials[0]);
+        let records = fs::read_to_string(t.path("results")).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_str(records.lines().last().unwrap()).unwrap();
+        assert_eq!(summary["bytes_unchanged"], 1 << 20, "{summary}");
+    }
+}
