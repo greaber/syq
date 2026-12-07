@@ -546,7 +546,7 @@ impl Planner<'_> {
                 .opts
                 .expressions
                 .permits(
-                    &crate::expression::File::from_entry(entry),
+                    &crate::expression::file_from_entry(entry),
                     crate::expression::source_path(src_root, relative),
                     &crate::expression::File::default(),
                     crate::expression::source_path(dst, dst_rel),
@@ -1308,7 +1308,7 @@ impl Planner<'_> {
                     && !self
                         .opts
                         .expressions
-                        .selects(&crate::expression::File::from_entry(&e), &m.src)
+                        .selects(&crate::expression::file_from_entry(&e), &m.src)
                         .with_context(|| {
                             format!("--mapping line {line_number}: source {}", display(&m.src))
                         })?
@@ -1674,7 +1674,7 @@ impl Planner<'_> {
         crate::fsops::record_test_event("SYQ_TEST_SCANNED_SELECTION", format_args!("evaluated"))?;
         self.opts
             .expressions
-            .selects(&crate::expression::File::from_entry(entry), path)
+            .selects(&crate::expression::file_from_entry(entry), path)
             .with_context(|| format!("source {}", display(path)))
     }
 
@@ -2290,10 +2290,10 @@ impl Planner<'_> {
             return Ok(());
         }
         if opts.expressions.update.is_some() {
-            let source = crate::expression::File::from_entry(&p.e);
+            let source = crate::expression::file_from_entry(&p.e);
             let destination = dst_entry
                 .as_ref()
-                .map(crate::expression::File::from_entry)
+                .map(crate::expression::file_from_entry)
                 .unwrap_or_default();
             let relative = self
                 .src_overrides
@@ -2919,10 +2919,10 @@ impl Planner<'_> {
                 continue;
             }
             if opts.expressions.update.is_some() && !self.implicit_dirs.contains(&p) {
-                let source = crate::expression::File::from_entry(&e);
+                let source = crate::expression::file_from_entry(&e);
                 let destination = st
                     .as_ref()
-                    .map(crate::expression::File::from_entry)
+                    .map(crate::expression::file_from_entry)
                     .unwrap_or_default();
                 let source_path = self
                     .directory_expression_sources

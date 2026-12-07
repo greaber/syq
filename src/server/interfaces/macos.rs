@@ -81,14 +81,9 @@ fn enumerate() -> io::Result<Vec<InterfaceAddress>> {
     Ok(addresses)
 }
 
-unsafe extern "C" {
-    fn syq_macos_link_speed(name: *const libc::c_char) -> f64;
-}
-
 fn interface_speed(name: &CStr) -> u32 {
-    // SAFETY: name is NUL-terminated and lives throughout the native call.
     // The bridge returns Mbps, with zero for unavailable/inactive interfaces.
-    speed_mbps(unsafe { syq_macos_link_speed(name.as_ptr()) })
+    speed_mbps(::syq::macos_link_speed(name))
 }
 
 fn speed_mbps(rate: f64) -> u32 {

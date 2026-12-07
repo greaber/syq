@@ -4961,7 +4961,7 @@ pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits
     // NFS writes grow the sidecar naturally, avoiding separate ALLOCATE and
     // SETATTR operations. Unsupported local filesystems retain the portable
     // sparse-sizing fallback.
-    if traits.skip_nfs_preallocation() {
+    if skip_nfs_preallocation(traits) {
         return Ok(());
     }
     // Btrfs fallocate disables compression, even when explicitly requested.
@@ -4982,14 +4982,12 @@ pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits
 }
 
 #[cfg(target_os = "linux")]
-impl FileSystemTraits {
-    fn skip_nfs_preallocation(self) -> bool {
-        #[cfg(debug_assertions)]
-        if std::env::var_os("SYQ_TEST_DESTINATION_NFS").is_some() {
-            return true;
-        }
-        self.is_nfs
+fn skip_nfs_preallocation(traits: FileSystemTraits) -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_DESTINATION_NFS").is_some() {
+        return true;
     }
+    traits.is_nfs
 }
 
 #[cfg(target_os = "linux")]
@@ -4999,7 +4997,7 @@ pub(crate) fn can_allocate_zero_range(file: &File) -> bool {
             && !is_ntfs(traits.file_system_type)
             && traits.file_system_type != 0x2fc1_2fc1 // ZFS_SUPER_MAGIC: ZERO_RANGE punches holes on OpenZFS
             && traits.file_system_type != 0x794c_7630 // OVERLAYFS_SUPER_MAGIC: backing FS may be ZFS/NTFS
-            && !traits.skip_nfs_preallocation()
+            && !skip_nfs_preallocation(traits)
             && !traits.uses_btrfs_compression(file)
     })
 }

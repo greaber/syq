@@ -200,6 +200,7 @@ jobs:
           if [[ "$FULL_SUITE" == true || " ${integration_targets[*]} " == *" all "* ]]; then
             cargo nextest run --locked --all-targets
           else
+            cargo nextest run --locked --workspace --lib
             targets=(--bin syq)
             for target in "${integration_targets[@]}"; do
               targets+=(--test "$target")
@@ -683,7 +684,7 @@ jobs:
           set -euo pipefail
           digest=$({
             awk '/^FROM /{stage++} stage <= 1' tests/real-ssh/Dockerfile
-            cat Cargo.toml Cargo.lock build.rs
+            cat Cargo.toml crates/*/Cargo.toml Cargo.lock build.rs
           } | sha256sum)
           echo "key=real-ssh-dependencies-$RUNNER_OS-$RUNNER_ARCH-${digest%% *}" >> "$GITHUB_OUTPUT"
       - name: Restore the lab's dependency build

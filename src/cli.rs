@@ -4073,42 +4073,7 @@ fn parse_max_delete(value: &str) -> std::result::Result<u64, String> {
         .map_err(|_| "must be a non-negative integer or -1".to_string())
 }
 
-pub fn parse_size(s: &str) -> Result<u64> {
-    let s = s.trim();
-    let (num, mult) = match s.chars().last() {
-        Some(c) if c.is_ascii_alphabetic() => {
-            let m: u64 = match c.to_ascii_uppercase() {
-                'K' => 1 << 10,
-                'M' => 1 << 20,
-                'G' => 1 << 30,
-                'T' => 1 << 40,
-                _ => bail!("bad size suffix in {s:?}"),
-            };
-            (&s[..s.len() - 1], m)
-        }
-        _ => (s, 1),
-    };
-    // Keep integral inputs exact, both to catch suffix multiplication
-    // overflow and to allow the largest valid u64 without routing it through
-    // f64 (which rounds u64::MAX up to 2^64).
-    if !num.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E')) {
-        let n: u64 = num.parse().map_err(|_| anyhow::anyhow!("bad size {s:?}"))?;
-        return n
-            .checked_mul(mult)
-            .ok_or_else(|| anyhow::anyhow!("bad size {s:?}: value is too large"));
-    }
-    let n: f64 = num.parse().map_err(|_| anyhow::anyhow!("bad size {s:?}"))?;
-    if !n.is_finite() || n.is_sign_negative() {
-        bail!("bad size {s:?}");
-    }
-    let bytes = n * mult as f64;
-    // Integer casts saturate in Rust, so check the exclusive upper bound
-    // explicitly instead of turning an overflow into u64::MAX.
-    if !bytes.is_finite() || bytes >= u64::MAX as f64 {
-        bail!("bad size {s:?}: value is too large");
-    }
-    Ok(bytes as u64)
-}
+pub use syq_tune::parse_size;
 
 #[cfg(test)]
 mod tests;

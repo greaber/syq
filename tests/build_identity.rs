@@ -209,6 +209,7 @@ fn binary_inputs_are_watched_and_hashed_while_non_binary_edits_are_ignored() {
 
     let binary_files = [
         ("src/main.rs", "fn main() {}\n"),
+        ("crates/syq-tune/src/lib.rs", "pub fn tune() {}\n"),
         ("schemas/automation.schema.json", "{}\n"),
         ("build.rs", "fn main() {}\n"),
         (
@@ -298,6 +299,7 @@ fn binary_inputs_are_watched_and_hashed_while_non_binary_edits_are_ignored() {
     let paths = watched(&clean_text);
     for expected in [
         "src",
+        "crates",
         "schemas",
         "build.rs",
         "Cargo.toml",
@@ -431,6 +433,12 @@ fn binary_inputs_are_watched_and_hashed_while_non_binary_edits_are_ignored() {
     let untracked_schema = identity(&run());
     assert_dirty(&untracked_schema, &head);
     fs::remove_file(package.join("schemas/extra.json")).unwrap();
+    assert_eq!(identity(&run()), clean_expected);
+
+    write("crates/syq-tune/src/extra.rs", "pub fn extra() {}\n");
+    let untracked_crate = identity(&run());
+    assert_dirty(&untracked_crate, &head);
+    fs::remove_file(package.join("crates/syq-tune/src/extra.rs")).unwrap();
     assert_eq!(identity(&run()), clean_expected);
 
     // Committing the staged non-binary changes updates HEAD, so the clean

@@ -4,6 +4,8 @@
 !build.rs
 !schemas/
 !schemas/**
+!crates/
+!crates/**
 !src/
 !src/**
 !tests/

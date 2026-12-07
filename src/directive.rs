@@ -579,7 +579,7 @@ fn rules_at(
         tcp_congestion: args.tcp_congestion.clone(),
         tcp: delegation::TcpPermission::of(args),
         mapping: directive.inputs.mapping.clone(),
-        hashing: crate::hashing::CopyHashing::from_args(args),
+        hashing: crate::hashing::copy_hashing_from_args(args),
     };
     delegation::validate_rules(&mut rules)?;
     Ok(rules)

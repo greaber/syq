@@ -203,6 +203,46 @@ else:
         self.assertIn('mapping_docs=true\n', output)
         self.assertIn('full_suite=false\n', output)
 
+    def test_workspace_version_bump_and_crate_paths(self):
+        Path('Cargo.toml').write_text(
+            '[workspace]\nmembers = [".", "crates/syq-expr"]\n'
+            '[workspace.package]\nversion = "0.11.0"\n'
+            '[workspace.dependencies]\nsyq-expr = { version = "0.11.0", path = "crates/syq-expr" }\n'
+            'example = "1.0"\n'
+            '[package]\nname = "syq"\nversion.workspace = true\n'
+        )
+        Path('Cargo.lock').write_text(
+            'version = 4\n'
+            '[[package]]\nname = "example"\nversion = "1.0.0"\n'
+            '[[package]]\nname = "syq"\nversion = "0.11.0"\ndependencies = ["example", "syq-expr"]\n'
+            '[[package]]\nname = "syq-expr"\nversion = "0.11.0"\n'
+        )
+        base = self.commit()
+        for name in ('Cargo.toml', 'Cargo.lock'):
+            p = Path(name)
+            p.write_text(p.read_text().replace('0.11.0', '0.12.0'))
+        bumped = self.commit()
+        self.assertEqual(fingerprint(base), fingerprint(bumped))
+
+        p = Path('Cargo.toml')
+        p.write_text(p.read_text().replace('example = "1.0"', 'example = "2.0"'))
+        self.assertNotEqual(fingerprint(base), fingerprint(self.commit()))
+
+        paths = self.root / '.git/changed-paths'
+        for changed, expected in [
+            ('crates/syq-expr/src/lib.rs', ('native=true\n', 'macos=false\n', 'macos_lint=true\n')),
+            ('crates/syq-rooted/src/inode_metadata/macos_acl.rs', ('native=true\n', 'macos=true\n')),
+            ('crates/syq-expr/Cargo.toml', ('native=true\n', 'tooling_checks=package\n')),
+        ]:
+            paths.write_text(changed + '\n')
+            output = subprocess.check_output(
+                [SCRIPTS / 'ci-scope.py'],
+                text=True,
+                env={**os.environ, 'SYQ_TEST_CHANGED_PATHS_FILE': str(paths)},
+            )
+            for token in expected:
+                self.assertIn(token, output, f'{changed}: {output}')
+
 
 if __name__ == '__main__':
     unittest.main()

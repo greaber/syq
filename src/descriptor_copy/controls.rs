@@ -69,7 +69,7 @@ impl Controls {
         }
         progress.files_total.store(1, Relaxed);
         if args.s3.is_none() && !args.dry_run {
-            if let Some(history) = crate::tune::history::Recorder::start(
+            if let Some(history) = crate::tune::history::start_recorder(
                 progress.start,
                 serde_json::json!({
                     "policy_version":crate::tune::POLICY_VERSION,"driver":"descriptor","automatic":args.connections_default,

@@ -327,14 +327,14 @@ def classify(paths, preparation_only):
         elif matches(path, "tests/fixtures/*"):
             # The same protocol fixtures are consumed by Rust and Python tests.
             native = python_sdk = True
-        elif matches(path, "Cargo.toml", "Cargo.lock"):
+        elif matches(path, "Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"):
             if not preparation_only:
                 native = True
-        elif matches(path, "src/*macos*", "tests/macos*"):
+        elif matches(path, "src/*macos*", "crates/*macos*", "tests/macos*"):
             native = macos = True
         elif path == ".config/nextest.toml":
             native = macos = True
-        elif matches(path, "rust-toolchain.toml", "build.rs", "src/*", "tests/*.rs", "schemas/*"):
+        elif matches(path, "rust-toolchain.toml", "build.rs", "src/*", "crates/*", "tests/*.rs", "schemas/*"):
             native = True
         elif matches(path, ".github/workflows/*", ".github/actionlint.yaml"):
             path_tooling = True
@@ -367,7 +367,7 @@ def classify(paths, preparation_only):
         if matches(path, ".github/workflows/*", ".github/actionlint.yaml", "scripts/check-workflows.py",
                    "scripts/check-script-references.py"):
             path_tooling_checks += ["workflows", "orchestration"]
-        elif matches(path, "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+        elif matches(path, "Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml", "rust-toolchain.toml"):
             if not preparation_only:
                 path_tooling_checks.append("package")
         elif matches(path, "tests/tooling/test-cargo-package.py", "build.rs", "src/identity.rs",

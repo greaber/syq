@@ -272,33 +272,7 @@ impl<S: BuildHasher> PlanningLookups<S> {
     }
 }
 
-/// The device `file` is on, from what the kernel already holds: on NFS a
-/// plain `fstat` can ask the server for fresh attributes, which the device
-/// needs none of.
-pub(crate) fn cached_device(file: &File) -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
-        let result = unsafe {
-            libc::statx(
-                file.as_raw_fd(),
-                c"".as_ptr(),
-                libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
-                0,
-                stat.as_mut_ptr(),
-            )
-        };
-        if result != 0 {
-            return None;
-        }
-        let stat = unsafe { stat.assume_init() };
-        Some(libc::makedev(stat.stx_dev_major, stat.stx_dev_minor))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        file.metadata().ok().map(|metadata| metadata.dev())
-    }
-}
+pub(crate) use syq_rooted::cached_device;
 
 impl FsOps {
     /// Record what this executor's lookups for the planner find in

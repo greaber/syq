@@ -471,7 +471,7 @@ fn hold_map_selection_for_test() -> Result<()> {
 fn emit(out: &mut Emitter<'_, impl Write>, src: &[u8], dst: &[u8], entry: &Entry) -> Result<()> {
     if out.policy.selection.is_some()
         && !out.policy.selects(
-            &crate::expression::File::from_entry(entry),
+            &crate::expression::file_from_entry(entry),
             crate::expression::source_path(src, &entry.path),
         )?
     {

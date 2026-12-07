@@ -118,8 +118,11 @@ fn fixtures_use_shared_temp_constructors() {
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut violations = Vec::new();
-    for directory in ["src", "tests"] {
-        check(&root.join(directory), &mut violations);
+    for directory in ["src", "crates", "tests"] {
+        let dir = root.join(directory);
+        if dir.is_dir() {
+            check(&dir, &mut violations);
+        }
     }
     assert!(
         violations.is_empty(),

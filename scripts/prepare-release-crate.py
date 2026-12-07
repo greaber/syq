@@ -39,33 +39,58 @@ def main():
         return 1
     metadata = json.loads(output("cargo", "metadata", "--locked", "--no-deps",
                                  "--format-version", "1"))
-    versions = [package["version"] for package in metadata["packages"] if package["name"] == "syq"]
-    if versions != [version]:
-        print(f"Cargo metadata reports syq {', '.join(versions) or 'missing'}, not {version}",
+    packages = [
+        package for package in metadata["packages"]
+        if package.get("publish") is None or "crates-io" in package.get("publish", [])
+    ]
+    syq_versions = [package["version"] for package in packages if package["name"] == "syq"]
+    if syq_versions != [version]:
+        print(f"Cargo metadata reports syq {', '.join(syq_versions) or 'missing'}, not {version}",
               file=sys.stderr)
         return 1
-    validated = os.path.join(directory, f"syq-{version}.crate")
-    if verify and (not os.path.isfile(validated) or os.path.islink(validated)):
-        print(f"missing regular prepared crate: {validated}", file=sys.stderr)
+    mismatched = [
+        f"{package['name']} {package['version']}"
+        for package in packages
+        if package["version"] != version
+    ]
+    if mismatched:
+        print(f"Cargo metadata reports mismatched workspace crate versions: {', '.join(mismatched)} (expected {version})",
+              file=sys.stderr)
         return 1
-    package = os.path.join(metadata["target_directory"], "package", f"syq-{version}.crate")
-    if os.path.lexists(package):
-        os.remove(package)
+    names = sorted(package["name"] for package in packages)
+    package_dir = os.path.join(metadata["target_directory"], "package")
+    for name in names:
+        archive = f"{name}-{version}.crate"
+        validated = os.path.join(directory, archive)
+        if verify and (not os.path.isfile(validated) or os.path.islink(validated)):
+            print(f"missing regular prepared crate: {validated}", file=sys.stderr)
+            return 1
+        package = os.path.join(package_dir, archive)
+        if os.path.lexists(package):
+            os.remove(package)
+    # Root Cargo.toml sets default-members to every workspace package, so
+    # `cargo package --locked` packs and verifies all publishable members in
+    # dependency order using locally assembled sibling archives.
     packaged = subprocess.run(["cargo", "package", "--locked", *(["--no-verify"] if verify else [])])
     if packaged.returncode:
         return packaged.returncode
     if verify:
         sys.stdout.flush()
-        if subprocess.run(["cmp", validated, package]).returncode:
-            print("source package differs from the validated artifact; refusing publication",
-                  file=sys.stderr)
-            return 1
-        print(f"Source package matches validated {tag} bytes.")
+        for name in names:
+            archive = f"{name}-{version}.crate"
+            validated = os.path.join(directory, archive)
+            package = os.path.join(package_dir, archive)
+            if subprocess.run(["cmp", validated, package]).returncode:
+                print(f"source package {archive} differs from the validated artifact; refusing publication",
+                      file=sys.stderr)
+                return 1
+        print(f"Source package matches validated {tag} bytes ({', '.join(names)}).")
         return 0
     os.makedirs(directory, exist_ok=True)
-    shutil.copy(package, directory)
+    for name in names:
+        shutil.copy(os.path.join(package_dir, f"{name}-{version}.crate"), directory)
     head = output("git", "rev-parse", "HEAD").rstrip("\n")
-    print(f"Validated source crate {tag} at {head}")
+    print(f"Validated source crate {tag} at {head} ({', '.join(names)})")
     return 0
 
 

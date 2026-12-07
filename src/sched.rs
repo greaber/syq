@@ -12,22 +12,7 @@ use std::time::{Duration, Instant};
 mod paths;
 pub use paths::{JobPathSpellings, JobPaths, JobRoots};
 
-/// The values used by the tuner's remaining-work gate. No paths or file identities.
-#[derive(Clone, Copy, Debug, serde::Serialize)]
-pub(crate) struct TuningWork {
-    pub scan_done: bool,
-    pub remaining_bytes: u64,
-    pub queued_files: usize,
-    pub unread_batch_files: usize,
-    pub unread_batch_bytes: u64,
-    pub work_units: usize,
-    pub minimum_split: u64,
-    pub workers: usize,
-    pub activity: u64,
-    pub minimum_activity: u64,
-    pub parallel: bool,
-    pub sufficient: bool,
-}
+pub(crate) use syq_tune::TuningWork;
 
 #[derive(Clone, Debug)]
 pub struct FileJob<D = Option<Entry>, S = FileJobData> {

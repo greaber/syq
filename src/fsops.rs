@@ -37,14 +37,8 @@ mod basis_copy;
 pub(crate) use fs_caps::distrust_owners_for_test;
 pub(crate) use fs_caps::file_system_of;
 pub(crate) use fs_caps::fixed_owners_and_modes;
-pub(crate) use fs_caps::reports_owners_faithfully;
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) use fs_caps::type_facts;
 #[cfg(target_os = "linux")]
-pub(crate) use fs_caps::{
-    is_ntfs, leases_show_writers, leases_trusted, TypeFacts, FUSE_SUPER_MAGIC, PROC_SUPER_MAGIC,
-    UNKNOWN_TYPE,
-};
+pub(crate) use fs_caps::{is_ntfs, FUSE_SUPER_MAGIC};
 pub(crate) use partial::SeedAccess;
 
 /// Copy the first `len` bytes of `input` into `output`, which this receiver
@@ -89,13 +83,15 @@ pub(crate) fn copy_donor_range(
 ) -> io::Result<()> {
     basis_copy::copy_extent(input, output, start, end)
 }
-#[cfg(target_os = "linux")]
-mod btrfs;
+#[cfg(all(target_os = "linux", test))]
+use syq_rooted::btrfs;
 mod entry;
-mod fs_caps;
+use syq_rooted::fs_caps;
+#[allow(unused_imports)]
+pub(crate) use syq_rooted::fs_traits::*;
 pub(crate) mod keep;
 mod leases;
-mod limits;
+use syq_rooted::limits;
 pub(crate) mod lookups;
 mod operator;
 pub(crate) mod owned;
@@ -110,13 +106,11 @@ pub(crate) mod vouch;
 
 pub(crate) use apply::*;
 pub(crate) use entry::*;
-#[cfg(target_os = "macos")]
-pub(crate) use fs_caps::macos_profile;
 #[cfg(test)]
 pub(crate) use fs_caps::override_profiles_for_test;
-pub(crate) use fs_caps::{
-    kind_has_two_second_mtimes, kind_sets_symlink_times, profile, record_refusal, Profile, Refusal,
-};
+#[cfg(all(target_os = "linux", not(test)))]
+pub(crate) use fs_caps::profile;
+pub(crate) use fs_caps::{kind_has_two_second_mtimes, kind_sets_symlink_times, Profile};
 pub(crate) use limits::*;
 pub(crate) use operator::*;
 pub(crate) use partial::*;
@@ -204,20 +198,8 @@ pub(crate) fn ensure_source_count(count: usize) -> Result<()> {
 }
 
 pub const PARTIAL_MARKER: &str = ".syq-tmp.";
-pub(crate) const FD_CACHE_MAX: usize = 16;
 const PARTIAL_DIRECTORY_CACHE_MAX: usize = 64;
 const PARTIAL_CANDIDATES_MAX: usize = 256;
-const SOURCE_FD_RESERVE: usize = 32;
-// A shared worker may fill its source file cache, retain five copies of its
-// transport socket in a TCP serving process, and open one uncached source file
-// for HashBlocks or FileHash. Those operations are sequential per worker, so
-// one uncached descriptor is the peak. Local source workers have no transport
-// themselves and retain only three client-side copies of a destination TCP
-// socket, but budget the larger remote-source shape for both shared variants.
-const SOURCE_TCP_TRANSPORT_FDS: usize = 5;
-const SOURCE_UNCACHED_FILE_FDS: usize = 1;
-const SOURCE_SHARED_WORKER_FD_RESERVE: usize =
-    FD_CACHE_MAX + SOURCE_TCP_TRANSPORT_FDS + SOURCE_UNCACHED_FILE_FDS;
 /// A destination mutation names a path only relative to an authority: a
 /// registered or installed destination root.
 const UNROOTED_MUTATION: &str = "destination mutation before a destination root was registered";
@@ -226,19 +208,7 @@ pub(crate) const OPEN_PATCH_STREAM: &str =
     "only the open streamed patch's data and end are valid until it ends";
 
 #[cfg(debug_assertions)]
-pub(crate) fn record_test_event(variable: &str, event: std::fmt::Arguments<'_>) -> io::Result<()> {
-    use std::io::Write;
-    if let Some(path) = std::env::var_os(variable) {
-        // Format the whole record before writing so concurrent event fields
-        // are not emitted as separate writes.
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?
-            .write_all(format!("{event}\n").as_bytes())?;
-    }
-    Ok(())
-}
+pub(crate) use syq_rooted::record_test_event;
 
 /// Data the receiver was sent failed its integrity check: it changed on the
 /// way. Copying it again may succeed, so a file that fails with it is
@@ -336,59 +306,13 @@ pub(crate) fn test_race_barrier(ready_env: &str, continue_env: &str, label: &str
     Ok(())
 }
 
+pub(crate) use syq_rooted::access_changed;
 #[cfg(test)]
-pub(crate) type AccessObserver = Box<dyn FnMut(&File)>;
-
-#[cfg(test)]
-thread_local! {
-    /// Runs after each change this thread makes to who may open a file:
-    /// its owner, its mode or an ACL.
-    pub(crate) static ACCESS_CHANGED: std::cell::RefCell<Option<AccessObserver>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Let a test see `file` after a change to its owner, its mode or an ACL.
-#[inline]
-pub(crate) fn access_changed(file: &File) {
-    #[cfg(test)]
-    ACCESS_CHANGED.with(|observer| {
-        if let Some(observer) = observer.borrow_mut().as_mut() {
-            observer(file);
-        }
-    });
-    let _ = file;
-}
+pub(crate) use syq_rooted::ACCESS_CHANGED;
 
 #[cfg(test)]
 pub(crate) fn content_digest(data: &[u8]) -> ContentDigest {
     *blake3::hash(data).as_bytes()
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct FileSystemTraits {
-    is_nfs: bool,
-    /// None on other filesystems; btrfs also checks each file's inherited flags.
-    btrfs_compression: Option<btrfs::Compression>,
-    /// NFS, SMB, Ceph, or a FUSE mount such as sshfs: each operation waits
-    /// for a network round trip.
-    network: bool,
-    synchronous: bool,
-    measured_local_source: bool,
-    local_userspace_copy: bool,
-    /// The filesystem's type, from which `profile` is read.
-    file_system_type: u32,
-    /// What syq relies on this filesystem for (see `fs_caps`), read when a
-    /// publication first needs it: for NFS and CephFS that reads the mount
-    /// table, which a filesystem syq only reads from never needs.
-    profile: Option<Profile>,
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum FileSystemKey {
-    Mount(u64),
-    Device(u64),
 }
 
 // Whole-file copying uses Linux offload or macOS cloning.
@@ -405,12 +329,7 @@ struct CopyLocalPolicy<'a> {
     progress: &'a mut dyn FnMut(u64) -> Result<()>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
-pub(crate) enum CopyLocalOutcome {
-    Copied,
-    Unsupported,
-}
+pub(crate) use syq_rooted::CopyLocalOutcome;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn discard_rooted_copy_partial(
@@ -477,181 +396,9 @@ fn filesystem_hint(file: &File) -> Option<FilesystemHint> {
 }
 
 #[cfg(target_os = "linux")]
-fn inspect_file_system(file: &File, key: FileSystemKey) -> FileSystemTraits {
-    let Ok(file_system) = file_system_of(file) else {
-        return FileSystemTraits::default();
-    };
-    let file_system_type = file_system.magic();
-    let facts = file_system.facts();
-    let mut mount_stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // Unknown mount flags are treated as synchronous so a metadata-query
-    // failure cannot opt an unmeasured topology into the shortcut.
-    // SAFETY: fstatvfs writes only into the local structure.
-    let synchronous = match crate::sys::retry_zero(|| unsafe {
-        libc::fstatvfs(file.as_raw_fd(), mount_stats.as_mut_ptr())
-    }) {
-        Ok(()) => unsafe { mount_stats.assume_init() }.f_flag & libc::ST_SYNCHRONOUS != 0,
-        Err(_) => true,
-    };
-    FileSystemTraits {
-        is_nfs: file_system_type == fs_caps::NFS_SUPER_MAGIC,
-        btrfs_compression: (file_system_type == fs_caps::BTRFS_SUPER_MAGIC)
-            .then(|| btrfs::Compression::for_mount(file, key)),
-        network: facts.network,
-        synchronous,
-        local_userspace_copy: facts.local_userspace_copy,
-        measured_local_source: facts.measured_local_source,
-        file_system_type,
-        profile: None,
-    }
-}
-
-/// The mount `file` was opened through, on kernels that name mounts.
-#[cfg(target_os = "linux")]
-fn mount_id(file: &File) -> Option<u64> {
-    let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
-    let result = unsafe {
-        libc::statx(
-            file.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH,
-            libc::STATX_MNT_ID,
-            stat.as_mut_ptr(),
-        )
-    };
-    if result != 0 {
-        return None;
-    }
-    let stat = unsafe { stat.assume_init() };
-    (stat.stx_mask & libc::STATX_MNT_ID != 0).then_some(stat.stx_mnt_id)
-}
-
-#[cfg(target_os = "linux")]
-fn file_system_key(file: &File, dev: u64) -> FileSystemKey {
-    mount_id(file).map_or(FileSystemKey::Device(dev), FileSystemKey::Mount)
-}
-
-/// The filesystem of an opened file or directory, with its cached traits.
-#[cfg(target_os = "linux")]
-fn opened_file_system(file: &File) -> io::Result<(FileSystemKey, FileSystemTraits)> {
-    let key = match mount_id(file) {
-        Some(mount) => FileSystemKey::Mount(mount),
-        None => FileSystemKey::Device(file.metadata()?.dev()),
-    };
-    Ok((key, file_system_traits(file, key)))
-}
-
-/// Physical preallocation would prevent these writes from being compressed.
-#[cfg(target_os = "linux")]
-pub(crate) fn uses_btrfs_compression(file: &File) -> bool {
-    opened_file_system(file).is_ok_and(|(_, traits)| traits.uses_btrfs_compression(file))
-}
-
-#[cfg(target_os = "linux")]
-impl FileSystemTraits {
-    fn uses_btrfs_compression(self, file: &File) -> bool {
-        self.btrfs_compression
-            .is_some_and(|compression| compression.enabled_for(file))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn file_system_traits(file: &File, key: FileSystemKey) -> FileSystemTraits {
-    if let Some(traits) = file_systems().lock().unwrap().get(&key).copied() {
-        return traits;
-    }
-    let traits = inspect_file_system(file, key);
-    file_systems().lock().unwrap().insert(key, traits);
-    traits
-}
-
-#[cfg(target_os = "linux")]
-fn file_systems() -> &'static Mutex<HashMap<FileSystemKey, FileSystemTraits>> {
-    static FILE_SYSTEMS: OnceLock<Mutex<HashMap<FileSystemKey, FileSystemTraits>>> =
-        OnceLock::new();
-    FILE_SYSTEMS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Linux: the profile of the filesystem `file` is on, read when first
-/// needed and then cached with the filesystem's other traits.
-#[cfg(target_os = "linux")]
-fn file_system_profile(file: &File) -> Option<Profile> {
-    let (key, traits) = opened_file_system(file).ok()?;
-    if let Some(profile) = traits.profile {
-        return Some(profile);
-    }
-    Some(cached_profile(file, key, traits, |_| {}))
-}
-
-/// Linux: change the cached profile of the filesystem `file` is on.
-#[cfg(target_os = "linux")]
-fn update_profile(file: &File, update: impl FnOnce(&mut Profile)) {
-    if let Ok((key, traits)) = opened_file_system(file) {
-        cached_profile(file, key, traits, update);
-    }
-}
-
-/// The cached profile of the filesystem `key`, read first if it has not
-/// been, after `update`.
-#[cfg(target_os = "linux")]
-fn cached_profile(
-    file: &File,
-    key: FileSystemKey,
-    traits: FileSystemTraits,
-    update: impl FnOnce(&mut Profile),
-) -> Profile {
-    // Read outside the lock: for NFS and CephFS it reads the mount table.
-    let read = traits
-        .profile
-        .unwrap_or_else(|| fs_caps::linux_profile(traits.file_system_type, file, key));
-    let mut file_systems = file_systems().lock().unwrap();
-    let profile = file_systems
-        .entry(key)
-        .or_insert(traits)
-        .profile
-        .get_or_insert(read);
-    update(profile);
-    *profile
-}
-
-#[cfg(target_os = "linux")]
 fn unsupported_copy_pairs() -> &'static Mutex<HashSet<(FileSystemKey, FileSystemKey)>> {
     static PAIRS: OnceLock<Mutex<HashSet<(FileSystemKey, FileSystemKey)>>> = OnceLock::new();
     PAIRS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// Whether `file`, on device `dev`, lies on a network filesystem.
-pub(crate) fn on_network_file_system(file: &File, dev: u64) -> bool {
-    #[cfg(debug_assertions)]
-    if std::env::var_os("SYQ_TEST_NETWORK_FILESYSTEM").is_some() {
-        return true;
-    }
-    // Tests mount nothing: they name the one directory that counts as a
-    // network filesystem mounted where it is.
-    #[cfg(all(debug_assertions, target_os = "linux"))]
-    if let Some(directory) = std::env::var_os("SYQ_TEST_NETWORK_DIRECTORY") {
-        if fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-            .is_ok_and(|path| path.as_os_str() == directory)
-        {
-            return true;
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        file_system_traits(file, file_system_key(file, dev)).network
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (file, dev);
-        false
-    }
-}
-
-/// Whether a test names a directory to treat as a network filesystem mounted
-/// on the same device (`SYQ_TEST_NETWORK_DIRECTORY`).
-pub(crate) fn network_directory_named_for_test() -> bool {
-    cfg!(all(debug_assertions, target_os = "linux"))
-        && std::env::var_os("SYQ_TEST_NETWORK_DIRECTORY").is_some()
 }
 
 /// The single directory entry a small-copy file names beneath the request
@@ -1596,7 +1343,7 @@ impl FsOps {
                     .as_ref()
                     .context("small copy condition requires source metadata")?;
                 let destination = stat
-                    .map(crate::expression::File::from_root)
+                    .map(crate::expression::file_from_root)
                     .unwrap_or_default();
                 expression
                     .evaluate(

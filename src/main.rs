@@ -199,6 +199,8 @@ fn main() {
 }
 
 fn run() {
+    syq_rooted::set_diagnostic_sink(output::emit_diagnostic);
+    syq_tune::set_diagnostic_sink(output::emit_diagnostic);
     #[cfg(target_os = "linux")]
     process::restore_self_started_name();
     let argv = match use_version::enter(std::env::args_os().collect()) {

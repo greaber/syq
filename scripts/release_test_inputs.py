@@ -9,21 +9,48 @@ def git(*args):
 
 
 def version_neutral(path, data):
-    # Only the root package version is ignored, never dependency versions or
-    # other package/build metadata. Keep all other bytes for comparison.
+    # Only syq's own package/workspace version and internal path-dependency
+    # pins are ignored, never third-party dependency versions or other
+    # package/build metadata. Keep all other bytes for comparison.
     if path == 'Cargo.toml':
-        section = re.search(rb'(?ms)^\[package\]\n.*?(?=^\[|\Z)', data)
-    else:
-        section = re.search(rb'(?ms)^\[\[package\]\]\nname = "syq"\n.*?(?=^\[\[package\]\]|\Z)', data)
-        if section and re.search(rb'(?m)^source = ', section[0]):
-            return data
-    if not section:
-        return data
-    neutral, count = re.subn(rb'(?m)^version = "[0-9]+\.[0-9]+\.[0-9]+"$',
-                             b'version = "RELEASE"', section[0])
-    if count != 1:
-        return data
-    return data[:section.start()] + neutral + data[section.end():]
+        def replace_section_version(blob, header_pattern):
+            section = re.search(header_pattern, blob)
+            if not section:
+                return blob, False
+            neutral, count = re.subn(rb'(?m)^version = "[0-9]+\.[0-9]+\.[0-9]+"$',
+                                     b'version = "RELEASE"', section[0])
+            if count != 1:
+                return blob, False
+            return blob[:section.start()] + neutral + blob[section.end():], True
+
+        updated, matched_workspace = replace_section_version(
+            data, rb'(?ms)^\[workspace\.package\]\n.*?(?=^\[|\Z)')
+        if matched_workspace:
+            ws_deps = re.search(rb'(?ms)^\[workspace\.dependencies\]\n.*?(?=^\[|\Z)', updated)
+            if ws_deps:
+                neutral_deps = re.sub(
+                    rb'(?m)^(syq-[a-z0-9_-]+ = \{ version = ")[0-9]+\.[0-9]+\.[0-9]+(", path = "crates/[^"]+" \})$',
+                    rb'\g<1>RELEASE\g<2>',
+                    ws_deps[0],
+                )
+                updated = updated[:ws_deps.start()] + neutral_deps + updated[ws_deps.end():]
+            return updated
+        updated, _ = replace_section_version(data, rb'(?ms)^\[package\]\n.*?(?=^\[|\Z)')
+        return updated
+
+    def neutralize_lock_package(match):
+        block = match[0]
+        if re.search(rb'(?m)^source = ', block):
+            return block
+        neutral, count = re.subn(rb'(?m)^version = "[0-9]+\.[0-9]+\.[0-9]+"$',
+                                 b'version = "RELEASE"', block)
+        return neutral if count == 1 else block
+
+    return re.sub(
+        rb'(?ms)^\[\[package\]\]\nname = "syq(?:-[a-z0-9_-]+)?"\n.*?(?=^\[\[package\]\]|\Z)',
+        neutralize_lock_package,
+        data,
+    )
 
 
 EXAMPLE_PAGES = {"docs/mappings.md", "docs/automation.md", "docs/commands/map.md"}

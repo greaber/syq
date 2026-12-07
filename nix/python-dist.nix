@@ -11,6 +11,10 @@ let
     inherit (pin) rev narHash;
   };
   nativeManifest = builtins.fromTOML (builtins.readFile "${nativeSource}/Cargo.toml");
+  nativeVersion =
+    if builtins.isString nativeManifest.package.version
+    then nativeManifest.package.version
+    else nativeManifest.workspace.package.version;
   toolchain = pkgs.rust-bin.fromRustupToolchainFile "${nativeSource}/rust-toolchain.toml";
   rustPlatform = pkgs.makeRustPlatform { cargo = toolchain; rustc = toolchain; };
   sdkSource = lib.fileset.toSource {
@@ -53,7 +57,7 @@ let
 in
 assert pin.tag == releaseManifest.tag;
 assert sdkManifest.project.version == releaseManifest.version;
-assert nativeManifest.package.version == releaseManifest.version;
+assert nativeVersion == releaseManifest.version;
 assert sdkManifest.build-system.requires == [ "maturin==${maturinSpec.version}" ];
 rustPlatform.buildRustPackage {
   pname = "syq-python-dist";

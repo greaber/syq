@@ -1,5 +1,7 @@
-use super::*;
+use super::{date, open, path, read_events, read_run, SCHEMA};
+use anyhow::{bail, Context, Result};
 use clap::{Arg, ArgAction, Command};
+use serde_json::{json, Value};
 use std::io::Write;
 
 pub(crate) fn command_for_help() -> Command {
@@ -171,57 +173,4 @@ pub(crate) fn run(args: &[std::ffi::OsString]) -> Result<i32> {
         _ => unreachable!(),
     }
     Ok(0)
-}
-
-fn date(day: i64) -> String {
-    let seconds = (day.saturating_mul(86400)) as libc::time_t;
-    let mut date = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // SAFETY: gmtime_r initializes date on success and keeps no pointers.
-    if unsafe { libc::gmtime_r(&seconds, date.as_mut_ptr()) }.is_null() {
-        return "unknown".into();
-    }
-    let date = unsafe { date.assume_init() };
-    format!(
-        "{:04}-{:02}-{:02}",
-        date.tm_year + 1900,
-        date.tm_mon + 1,
-        date.tm_mday
-    )
-}
-
-pub(super) fn read_run(db: &Connection, id: i64) -> Result<Value> {
-    let row = db
-        .query_row(
-            "SELECT day,build,context,status,summary,lost,eligible FROM runs WHERE id=?1",
-            [id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, i64>(5)?,
-                    // Whether later copies can start from this run's measurements.
-                    r.get::<_, i64>(6)? == super::inference::MEASUREMENTS,
-                ))
-            },
-        )
-        .optional()?
-        .context(format!("no transfer {id} in tuning history"))?;
-    let (day, build, context, status, summary, lost, eligible) = row;
-    Ok(json!({"id":id, "date":date(day), "build":build,
-        "context":serde_json::from_str::<Value>(&context)?, "status":status,
-        "recommendation_eligible":eligible,
-        "summary":summary.map(|s|serde_json::from_str::<Value>(&s)).transpose()?,
-        "lost_events":lost}))
-}
-
-pub(super) fn read_events(db: &Connection, id: i64) -> Result<Vec<Value>> {
-    let mut statement = db.prepare("SELECT data FROM events WHERE run=?1 ORDER BY sequence")?;
-    let result = statement
-        .query_map([id], |r| r.get::<_, String>(0))?
-        .map(|row| Ok(serde_json::from_str(&row?)?))
-        .collect();
-    result
 }
