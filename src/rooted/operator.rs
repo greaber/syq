@@ -905,7 +905,7 @@ pub(super) fn open_operator_directory_fd(parent: RawFd, component: &CString) -> 
     Ok(directory)
 }
 
-pub(super) fn open_operator_metadata_at(parent: RawFd, name: &CString) -> io::Result<File> {
+pub(crate) fn open_operator_metadata_at(parent: RawFd, name: &CStr) -> io::Result<File> {
     #[cfg(target_os = "linux")]
     let flags =
         libc::O_PATH | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;

@@ -531,6 +531,72 @@ fn the_baseline_lives_in_the_state_directory_and_never_inside_a_tree() {
     );
 }
 
+/// Run each mount in a child user/mount namespace so the fixture disappears
+/// with the child. Some Linux CI runners disable unprivileged user namespaces.
+#[cfg(target_os = "linux")]
+#[test]
+fn bind_mounted_subdirectories_and_state_are_refused_before_writes() {
+    fn namespace() -> Command {
+        let mut cmd = Command::new("unshare");
+        cmd.args(["--user", "--map-root-user", "--mount", "--"]);
+        cmd
+    }
+    if !namespace()
+        .arg("true")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        eprintln!("bind-mount fixture requires a user and mount namespace");
+        return;
+    }
+    let pair = Pair::new();
+    let source = pair.left("projects");
+    let other = pair.right("archive");
+    let xdg = pair.t.path("xdg-state");
+    for path in [&source, &other, &xdg] {
+        fs::create_dir(path).unwrap();
+    }
+    write(&source.join("report"), b"keep");
+    let refuse = |mount_at: &Path, dry_run: bool, reason: &str| {
+        let mut cmd = namespace();
+        cmd.args([
+            "sh",
+            "-ec",
+            r#"mount --bind "$1" "$2"; shift 2; exec "$@""#,
+            "bisync-test",
+        ])
+        .arg(&source)
+        .arg(mount_at)
+        .arg(env!("CARGO_BIN_EXE_syq"))
+        .arg("bisync")
+        .arg(pair.left(""))
+        .arg(pair.right(""))
+        .arg("--resync")
+        .env("XDG_STATE_HOME", &xdg)
+        .env("SYQ_NO_UPDATE_CHECK", "1");
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        let out = cmd.capture_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(stderr(&out).contains(reason), "{}", stderr(&out));
+    };
+    refuse(&other, false, "shared directory");
+    assert!(names(&xdg).is_empty());
+    for dry_run in [false, true] {
+        refuse(&xdg, dry_run, "outside both directories");
+        assert!(!source.join("syq").exists());
+    }
+    let baseline_dir = source.join("syq/bisync");
+    fs::create_dir_all(&baseline_dir).unwrap();
+    fs::set_permissions(&baseline_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    refuse(&xdg, false, "outside both directories");
+    assert_eq!(fs::metadata(&baseline_dir).unwrap().mode() & 0o777, 0o755);
+    assert!(names(&baseline_dir).is_empty());
+    assert_eq!(fs::read(source.join("report")).unwrap(), b"keep");
+    assert!(names(&other).is_empty());
+}
+
 #[test]
 fn a_directory_replaced_by_a_fifo_keeps_its_contents_on_the_other_side() {
     let pair = Pair::new();

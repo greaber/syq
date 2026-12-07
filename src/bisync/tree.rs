@@ -19,7 +19,7 @@ use crate::rooted::{
 use crate::sys::{open_at, retry_zero};
 use anyhow::{bail, Context, Result};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -93,9 +93,6 @@ impl Scanned {
 }
 
 pub(crate) type Listing = BTreeMap<PathKey, Scanned>;
-
-/// A directory a scan must not meet inside a tree, and what it is.
-pub(crate) type Forbidden = ((u64, u64), String);
 
 /// What a file copy produced, for the baseline.
 pub(crate) struct Copied {
@@ -314,7 +311,10 @@ impl Staged<'_> {
         }
     }
 
-    fn remove(&mut self) -> io::Result<()> {
+    fn remove(&mut self, links: u64) -> io::Result<()> {
+        if !lstat(self.directory, &self.name)?.is_some_and(|entry| self.is(entry, links)) {
+            return Err(io::Error::other("the staged name changed before cleanup"));
+        }
         self.published = true;
         unlink(self.directory, &self.name, 0)
     }
@@ -323,7 +323,7 @@ impl Staged<'_> {
 impl Drop for Staged<'_> {
     fn drop(&mut self) {
         if !self.published {
-            let _ = unlink(self.directory, &self.name, 0);
+            let _ = self.remove(1);
         }
     }
 }
@@ -349,9 +349,9 @@ pub(crate) struct Tree {
     /// consecutive paths in depth-first order usually share it. Changes do
     /// not use it, and forget it.
     cached: RefCell<Option<(Vec<u8>, Rc<File>)>>,
-    /// Files with several names of which bisync removed or replaced one in
-    /// this run, which changed their change time.
-    relinked: RefCell<HashSet<(u64, u64)>>,
+    /// For an inode whose link count we reduced, the scanned stamp and the
+    /// exact stamp observed on its descriptor just after the operation.
+    relinked: RefCell<HashMap<(u64, u64), (Stamp, Stamp)>>,
 }
 
 impl Tree {
@@ -370,7 +370,7 @@ impl Tree {
             identity,
             root: Rc::new(root),
             cached: RefCell::new(None),
-            relinked: RefCell::new(HashSet::new()),
+            relinked: RefCell::new(HashMap::new()),
         })
     }
 
@@ -383,12 +383,14 @@ impl Tree {
         super::shown(&full)
     }
 
-    /// List every entry beneath the root, without following symlinks.
-    /// Staging names of interrupted copies are left out. Any error but an
-    /// entry vanishing ends the scan: a subtree that could not be read
-    /// must not look deleted. So does meeting a `forbidden` directory,
-    /// such as the other tree's root reached through a bind mount.
-    pub(crate) fn scan(&self, forbidden: &[Forbidden]) -> Result<Listing> {
+    /// Check the identities of the root and its subdirectories. With a listing,
+    /// also collect the entries to synchronize. The overlap check before locking
+    /// only needs directory names.
+    pub(super) fn walk_tree(
+        &self,
+        mut listing: Option<&mut Listing>,
+        mut check: impl FnMut(&[u8], (u64, u64)) -> Result<()>,
+    ) -> Result<()> {
         struct Frame {
             prefix: Vec<u8>,
             /// Closed while deeper directories are being listed.
@@ -396,10 +398,13 @@ impl Tree {
             identity: (u64, u64),
             names: Vec<Vec<u8>>,
         }
-        let list = |directory: &File| -> io::Result<Vec<Vec<u8>>> {
-            crate::sys::directory_names(directory.try_clone()?)
+        let names = if listing.is_some() {
+            crate::sys::directory_names
+        } else {
+            crate::sys::possible_directory_names
         };
-        let mut listing = Listing::new();
+        let list = |directory: &File| names(directory.try_clone()?);
+        check(b"", self.identity)?;
         // A descriptor of its own: a listing reads through the open file
         // description, whose position a copy of the root's would share.
         let root = open_at(self.root.as_raw_fd(), c".", DIRECTORY_FLAGS, 0)
@@ -440,21 +445,16 @@ impl Tree {
                 continue;
             };
             let mode = metadata.mode & 0o7777;
-            let entry = if metadata.is_dir() {
+            if metadata.is_dir() {
                 let child = open_at(directory.as_raw_fd(), &cname, DIRECTORY_FLAGS, 0)
                     .with_context(|| format!("open {}", self.shown(&path)))?;
                 let child_identity =
                     identity(&child).with_context(|| format!("inspect {}", self.shown(&path)))?;
-                if let Some((_, what)) = forbidden.iter().find(|(id, _)| *id == child_identity) {
-                    bail!(
-                        "{} is {what}, reached another way (through a bind mount, for example); \
-                         LEFT and RIGHT must be separate directories, neither inside the other, \
-                         with the baseline outside both",
-                        self.shown(&path)
-                    );
-                }
+                check(&path, child_identity)?;
                 let names = list(&child).with_context(|| format!("list {}", self.shown(&path)))?;
-                listing.insert(PathKey(path.clone()), Scanned::Dir { mode });
+                if let Some(entries) = &mut listing {
+                    entries.insert(PathKey(path.clone()), Scanned::Dir { mode });
+                }
                 stack.push(Frame {
                     prefix: path,
                     directory: Some(child),
@@ -473,7 +473,11 @@ impl Tree {
                     }
                 }
                 continue;
-            } else if metadata.is_file() {
+            }
+            let Some(entries) = &mut listing else {
+                continue;
+            };
+            let entry = if metadata.is_file() {
                 let stamp = stamp(&metadata);
                 Scanned::File {
                     stamp,
@@ -489,9 +493,9 @@ impl Tree {
             } else {
                 Scanned::Other
             };
-            listing.insert(PathKey(path), entry);
+            entries.insert(PathKey(path), entry);
         }
-        Ok(listing)
+        Ok(())
     }
 
     /// Open the directory at `path` again, requiring it to be the one the
@@ -562,31 +566,53 @@ impl Tree {
         Ok((self.walk(directory).map_err(failed)?, leaf))
     }
 
-    /// Whether `have` is the file the scan saw as `want`. Removing or
-    /// replacing one name of a file with several names changes the file's
-    /// change time, so for a file bisync did that to in this run the change
-    /// time is not compared.
     fn same_file(&self, have: &RootMetadata, want: &Stamp) -> bool {
-        if !have.is_file() {
-            return false;
-        }
-        let have_stamp = stamp(have);
-        have_stamp == *want
-            || (self.relinked.borrow().contains(&(have.dev, have.ino))
-                && Stamp {
-                    ctime: want.ctime,
-                    ctime_nsec: want.ctime_nsec,
-                    ..have_stamp
-                } == *want)
+        let now = stamp(have);
+        have.is_file()
+            && (now == *want
+                || self.relinked.borrow().get(&(have.dev, have.ino)) == Some(&(*want, now)))
     }
 
-    /// Note that bisync is about to remove or replace a name of `metadata`.
-    fn relinking(&self, metadata: &RootMetadata) {
-        if metadata.is_file() && metadata.nlink > 1 {
+    /// Pin a multiply-linked file across the unlink or replacing rename.
+    /// Only that successful operation can authorize the observed ctime change.
+    fn removing_link(
+        &self,
+        directory: &File,
+        name: &CStr,
+        current: &RootMetadata,
+        expected: &Scanned,
+        remove: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Scanned::File { stamp: scanned, .. } = expected else {
+            return remove();
+        };
+        if current.nlink <= 1 {
+            return remove();
+        }
+        let file = crate::rooted::open_operator_metadata_at(directory.as_raw_fd(), name)
+            .map_err(|error| error.to_string())?;
+        let before = file_metadata(&file)?;
+        if before.dev != current.dev
+            || before.nlink != current.nlink
+            || stamp(&before) != stamp(current)
+        {
+            return Err("changed during the run; left as it is".into());
+        }
+        remove()?;
+        let after = file_metadata(&file)?;
+        let observed = stamp(&after);
+        if after.nlink == before.nlink - 1
+            && (Stamp {
+                ctime: scanned.ctime,
+                ctime_nsec: scanned.ctime_nsec,
+                ..observed
+            }) == *scanned
+        {
             self.relinked
                 .borrow_mut()
-                .insert((metadata.dev, metadata.ino));
+                .insert((before.dev, before.ino), (*scanned, observed));
         }
+        Ok(())
     }
 
     /// The entry `name` now, which must still be as the scan saw it
@@ -673,8 +699,9 @@ impl Tree {
         } else {
             0
         };
-        self.relinking(&current);
-        unlink(&directory, &name, flag).map_err(|error| removal_error(error, &self.shown(path)))?;
+        self.removing_link(&directory, &name, &current, expected, || {
+            unlink(&directory, &name, flag).map_err(|error| removal_error(error, &self.shown(path)))
+        })?;
         touched.add(&directory);
         Ok(())
     }
@@ -692,9 +719,12 @@ impl Tree {
             return Ok(());
         }
         let (directory, name) = self.parent_to_change(path)?;
-        if let Some(current) = self.current(&directory, &name, existing)? {
-            self.relinking(&current);
-            unlink(&directory, &name, 0).map_err(|error| error.to_string())?;
+        if let (Some(current), Some(expected)) =
+            (self.current(&directory, &name, existing)?, existing)
+        {
+            self.removing_link(&directory, &name, &current, expected, || {
+                unlink(&directory, &name, 0).map_err(|error| error.to_string())
+            })?;
         }
         let mode = (mode & 0o777) | 0o700;
         match retry_zero(|| unsafe {
@@ -753,19 +783,24 @@ impl Tree {
             return Err(changed());
         }
         match existing {
-            Some(Scanned::File { .. } | Scanned::Symlink { .. }) => {
-                if let Some(replaced) = &replaced {
-                    self.relinking(replaced);
-                }
-                retry_zero(|| unsafe {
-                    libc::renameat(
-                        directory.as_raw_fd(),
-                        staged.name.as_ptr(),
-                        directory.as_raw_fd(),
-                        name.as_ptr(),
-                    )
-                })
-                .map_err(failed)?;
+            Some(expected @ (Scanned::File { .. } | Scanned::Symlink { .. })) => {
+                self.removing_link(
+                    directory,
+                    name,
+                    &replaced.expect("checked existing entry"),
+                    expected,
+                    || {
+                        retry_zero(|| unsafe {
+                            libc::renameat(
+                                directory.as_raw_fd(),
+                                staged.name.as_ptr(),
+                                directory.as_raw_fd(),
+                                name.as_ptr(),
+                            )
+                        })
+                        .map_err(failed)
+                    },
+                )?;
                 staged.published = true;
             }
             _ => {
@@ -789,7 +824,7 @@ impl Tree {
                     if !published.is_some_and(|published| staged.is(published, 2)) {
                         return Err(changed());
                     }
-                    staged.remove().map_err(failed)?;
+                    staged.remove(2).map_err(failed)?;
                 } else {
                     staged.published = true;
                 }
@@ -928,18 +963,19 @@ pub(crate) fn copy_symlink(
     })
     .map_err(failed)?;
     let created = lstat(&directory, &staged_name).map_err(failed)?;
+    let Some(created) = created.filter(|created| created.is_symlink()) else {
+        return Err("the staged symlink was changed during the run; left as it is".into());
+    };
+    if read_link(&directory, &staged_name).map_err(failed)? != *target {
+        return Err("the staged symlink was changed during the run; left as it is".into());
+    }
     let mut staged = Staged {
         directory: &directory,
         name: staged_name,
-        identity: created.map_or((0, 0), |created| (created.dev, created.ino)),
+        identity: (created.dev, created.ino),
         symlink: true,
         published: false,
     };
-    if !created.is_some_and(|created| created.is_symlink())
-        || read_link(&directory, &staged.name).map_err(failed)? != *target
-    {
-        return Err("the staged symlink was changed during the run; left as it is".into());
-    }
     // Best effort, as filesystems differ in setting a symlink's own times.
     let times = [
         libc::timespec {
@@ -963,4 +999,37 @@ pub(crate) fn copy_symlink(
     drop(staged);
     touched.add(&directory);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_preserves_a_replaced_staging_name() {
+        let root = crate::test_support::tempdir().unwrap();
+        let directory = File::open(root.path()).unwrap();
+        let path = root.path().join("stage");
+        for links in [1, 2] {
+            let file = File::create(&path).unwrap();
+            let mut staged = Staged {
+                directory: &directory,
+                name: c"stage".to_owned(),
+                identity: identity(&file).unwrap(),
+                symlink: false,
+                published: false,
+            };
+            if links == 2 {
+                std::fs::hard_link(&path, root.path().join("published")).unwrap();
+            }
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, b"replacement").unwrap();
+            if links == 2 {
+                assert!(staged.remove(2).is_err());
+            }
+            drop(staged);
+            assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
 }

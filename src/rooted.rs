@@ -58,6 +58,7 @@ mod macos_clone_support;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod directory_gate;
 mod operator;
+pub(crate) use operator::open_operator_metadata_at;
 mod publication;
 
 pub(crate) use operator::*;

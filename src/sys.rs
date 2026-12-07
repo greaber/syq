@@ -200,8 +200,21 @@ pub(crate) fn open_at(
 /// descriptor opened for this listing rather than a shared one.
 pub(crate) fn directory_names(directory: File) -> io::Result<Vec<Vec<u8>>> {
     let mut names = Vec::new();
-    read_directory_entries_until(directory, |name| {
+    read_directory_entries_until(directory, |name, _| {
         names.push(name.to_vec());
+        true
+    })?;
+    Ok(names)
+}
+
+/// Names that could be directories. Filesystems without directory-entry
+/// types return every name, which the caller then inspects.
+pub(crate) fn possible_directory_names(directory: File) -> io::Result<Vec<Vec<u8>>> {
+    let mut names = Vec::new();
+    read_directory_entries_until(directory, |name, kind| {
+        if matches!(kind, libc::DT_DIR | libc::DT_UNKNOWN) {
+            names.push(name.to_vec());
+        }
         true
     })?;
     Ok(names)
@@ -211,14 +224,14 @@ pub(crate) fn directory_names(directory: File) -> io::Result<Vec<Vec<u8>>> {
 /// than the first one. Takes over `directory` like [`directory_names`].
 pub(crate) fn directory_is_empty(directory: File) -> io::Result<bool> {
     let mut empty = true;
-    let stop = |_: &[u8]| {
+    let mut stop = || {
         empty = false;
         false
     };
     #[cfg(target_os = "linux")]
-    read_directory_in_steps(&directory, 8 << 10, stop)?;
+    read_directory_in_steps(&directory, 8 << 10, |_| stop())?;
     #[cfg(not(target_os = "linux"))]
-    read_directory_entries_until(directory, stop)?;
+    read_directory_entries_until(directory, |_, _| stop())?;
     Ok(empty)
 }
 
@@ -320,7 +333,7 @@ fn read_directory_step(
 /// false.
 fn read_directory_entries_until(
     directory: File,
-    mut each: impl FnMut(&[u8]) -> bool,
+    mut each: impl FnMut(&[u8], u8) -> bool,
 ) -> io::Result<()> {
     struct DirectoryStream(*mut libc::DIR);
     impl Drop for DirectoryStream {
@@ -348,7 +361,7 @@ fn read_directory_entries_until(
             break;
         }
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if name != b"." && name != b".." && !each(name) {
+        if name != b"." && name != b".." && !each(name, unsafe { (*entry).d_type }) {
             break;
         }
     }

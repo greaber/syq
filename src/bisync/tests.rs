@@ -532,6 +532,40 @@ fn a_damaged_or_newer_baseline_is_refused() {
 }
 
 #[test]
+fn a_baseline_rejects_out_of_range_nanosecond_parts_on_either_side() {
+    let root = crate::test_support::tempdir().unwrap();
+    let path = root.path().join("baseline.json");
+    let seen = Seen {
+        stamp: stamp(1),
+        racy: false,
+    };
+    let baseline = Baseline::from([(
+        PathKey(b"f".to_vec()),
+        Base::File {
+            hash: [1; 32],
+            left: seen,
+            right: seen,
+        },
+    )]);
+    state::save(&path, Path::new("/l"), Path::new("/r"), &baseline).unwrap();
+    let original: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (side, field, nanos) in [
+        ("left", "mtime_nsec", 1_000_000_000u32),
+        ("right", "ctime_nsec", u32::MAX),
+    ] {
+        let mut damaged = original.clone();
+        damaged["entries"][0][side][field] = nanos.into();
+        std::fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
+        let error = format!("{:#}", state::load(&path).err().unwrap());
+        assert!(
+            error.contains("damaged") && error.contains("--resync") && error.contains("nanosecond"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn the_default_baseline_depends_on_both_directories_in_order() {
     let a = state::default_path(Path::new("/a"), Path::new("/b"));
     let b = state::default_path(Path::new("/b"), Path::new("/a"));
@@ -593,9 +627,14 @@ fn max_delete_takes_a_count_or_a_percentage() {
     assert!(parse_limit("many").is_err());
 }
 
+fn listing(tree: &Tree) -> tree::Listing {
+    let mut entries = tree::Listing::new();
+    tree.walk_tree(Some(&mut entries), |_, _| Ok(())).unwrap();
+    entries
+}
+
 fn listing_names(tree: &Tree) -> Vec<(Vec<u8>, Scanned)> {
-    tree.scan(&[])
-        .unwrap()
+    listing(tree)
         .into_iter()
         .map(|(key, scanned)| (key.0, scanned))
         .collect()
@@ -630,8 +669,7 @@ fn a_scan_keeps_raw_names_and_symlinks_and_skips_staging_files() {
 }
 
 fn scanned(tree: &Tree, path: &str) -> Option<Scanned> {
-    tree.scan(&[])
-        .unwrap()
+    listing(tree)
         .get(&PathKey(path.as_bytes().to_vec()))
         .cloned()
 }
@@ -765,18 +803,113 @@ fn removing_every_name_of_a_file_is_not_taken_for_a_change() {
 }
 
 #[test]
-fn a_scan_refuses_a_directory_it_must_not_meet() {
+fn a_timestamp_preserving_edit_after_a_hardlink_unlink_is_kept() {
     let root = crate::test_support::tempdir().unwrap();
-    std::fs::create_dir_all(root.path().join("a/b")).unwrap();
+    let (a, b) = (root.path().join("a"), root.path().join("b"));
+    std::fs::write(&a, b"before").unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    let original_mtime = std::fs::metadata(&b).unwrap().modified().unwrap();
     let tree = Tree::open(root.path()).unwrap();
-    let inner = std::fs::metadata(root.path().join("a/b")).unwrap();
-    // As if `a/b` were the other tree's root, mounted here.
-    let forbidden = vec![((inner.dev(), inner.ino()), "RIGHT /elsewhere".to_string())];
-    let error = format!("{:#}", tree.scan(&forbidden).err().unwrap());
-    assert!(error.contains("a/b is RIGHT /elsewhere"), "{error}");
-    assert!(error.contains("bind mount"), "{error}");
-    let other = vec![((u64::MAX, u64::MAX), "x".to_string())];
-    assert_eq!(tree.scan(&other).unwrap().len(), 2);
+    let list = listing(&tree);
+    let mut touched = Touched::default();
+    tree.remove(b"a", &list[&PathKey(b"a".to_vec())], &mut touched)
+        .unwrap();
+    let after_unlink = std::fs::metadata(&b).unwrap();
+    let file = std::fs::File::options().write(true).open(&b).unwrap();
+    std::fs::write(&b, b"edited").unwrap();
+    file.set_modified(original_mtime).unwrap();
+    // Filesystems differ in ctime granularity. Wait for a distinguishable
+    // change before checking whether bisync detects it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let edited = file.metadata().unwrap();
+        if (edited.ctime(), edited.ctime_nsec())
+            != (after_unlink.ctime(), after_unlink.ctime_nsec())
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ctime did not advance"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        file.set_modified(original_mtime).unwrap();
+    }
+    let error = tree
+        .remove(b"b", &list[&PathKey(b"b".to_vec())], &mut touched)
+        .unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+    assert_eq!(std::fs::read(&b).unwrap(), b"edited");
+}
+
+#[test]
+fn failed_second_conflict_copy_preserves_both_originals() {
+    let root = crate::test_support::tempdir().unwrap();
+    let left = root.path().join("left");
+    let right = root.path().join("right");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    std::fs::write(left.join("f"), b"winning").unwrap();
+    std::fs::write(right.join("f"), b"losing").unwrap();
+    let trees = super::Trees {
+        left: Tree::open(&left).unwrap(),
+        right: Tree::open(&right).unwrap(),
+    };
+    let mut entry = super::Entry {
+        path: b"f".to_vec(),
+        base: None,
+        left: scanned(&trees.left, "f"),
+        right: scanned(&trees.right, "f"),
+        left_hash: None,
+        right_hash: None,
+        saved_as: Some(b"conflict".to_vec()),
+        result: None,
+        saved_result: None,
+        outcome: super::Outcome::Planned,
+    };
+    // The conflict name on the winning side was claimed after planning.
+    std::fs::write(left.join("conflict"), b"occupied").unwrap();
+    super::keep_both(&trees, &mut entry, Side::Right, &mut Touched::default());
+    assert!(
+        matches!(entry.outcome, super::Outcome::Failed(ref e) if e.contains("copying conflict to the left"))
+    );
+    assert!(entry.result.is_none() && entry.saved_result.is_none());
+    assert_eq!(std::fs::read(left.join("f")).unwrap(), b"winning");
+    assert_eq!(std::fs::read(right.join("f")).unwrap(), b"losing");
+    assert_eq!(std::fs::read(right.join("conflict")).unwrap(), b"losing");
+    assert_eq!(std::fs::read(left.join("conflict")).unwrap(), b"occupied");
+}
+
+#[test]
+fn a_scan_refuses_the_other_root_or_an_existing_state_ancestor() {
+    let root = crate::test_support::tempdir().unwrap();
+    let left = root.path().join("left");
+    let inner = left.join("a/b");
+    let right = root.path().join("right");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    let trees = super::Trees {
+        left: Tree::open(&left).unwrap(),
+        right: Tree::open(&right).unwrap(),
+    };
+    let missing = inner.join("syq/bisync/baseline.json");
+    let state = super::existing_state_directory(&missing).unwrap();
+    assert_eq!(state.0, inner);
+    let error = trees.walk(state, None).unwrap_err().to_string();
+    assert!(
+        error.contains("a/b is the baseline directory or its ancestor"),
+        "{error}"
+    );
+    let nested = super::Trees {
+        left: trees.left,
+        right: Tree::open(&inner).unwrap(),
+    };
+    let outside = root.path().join("baseline.json");
+    let error = nested
+        .walk(super::existing_state_directory(&outside).unwrap(), None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("a/b reaches a shared directory"), "{error}");
 }
 
 #[test]
@@ -813,13 +946,12 @@ fn a_deep_scan_reopens_the_directories_it_closed() {
     assert_eq!(names, expected);
 }
 
-/// The keep-both of [`super::keep_both`], stopped after each of its steps,
-/// followed by an ordinary run on the old baseline: no version is lost and
-/// the version that kept the name is never deleted.
+/// Retrying the interrupted resync preserves both versions. An ordinary
+/// sync instead compares the edits with the old baseline.
 #[test]
-fn an_interrupted_keep_both_loses_nothing_on_the_next_run() {
+fn retrying_an_interrupted_resync_uses_the_selected_baseline() {
     use std::time::{Duration, SystemTime};
-    for step in [1, 2] {
+    for (step, resync) in [(1, true), (2, true), (1, false), (2, false)] {
         let root = crate::test_support::tempdir().unwrap();
         let (left, right) = (root.path().join("left"), root.path().join("right"));
         std::fs::create_dir(&left).unwrap();
@@ -863,15 +995,24 @@ fn an_interrupted_keep_both_loses_nothing_on_the_next_run() {
             super::sync(&options(true, Policy::KeepBoth))
         }));
         INTERRUPT_KEEP_BOTH.with(|stop| stop.set(0));
-        assert!(interrupted.is_err(), "step {step}");
+        let panic = interrupted.expect_err("the test must interrupt keep-both");
+        assert_eq!(
+            panic.downcast_ref::<String>().unwrap(),
+            &format!("interrupted after keep-both step {step}")
+        );
         assert_eq!(
             std::fs::read(root.path().join("baseline.json")).unwrap(),
             state
         );
-        // Both names are still on both sides.
+        // Each side still holds its own original under the original name.
         assert_eq!(std::fs::read(left.join("f")).unwrap(), b"baseline");
         assert_eq!(std::fs::read(right.join("f")).unwrap(), b"edited");
-        let code = super::sync(&options(false, Policy::Error)).unwrap();
+        let policy = if resync {
+            Policy::KeepBoth
+        } else {
+            Policy::Error
+        };
+        let code = super::sync(&options(resync, policy)).unwrap();
         assert_eq!(code, 0, "step {step}");
         let contents = |side: &Path| {
             let mut all: Vec<(String, Vec<u8>)> = std::fs::read_dir(side)
@@ -887,16 +1028,29 @@ fn an_interrupted_keep_both_loses_nothing_on_the_next_run() {
             all.sort();
             all
         };
-        assert_eq!(contents(&left), contents(&right), "step {step}");
         let left_contents = contents(&left);
-        let names: Vec<&str> = left_contents.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names.len(), 3, "step {step}: {names:?}");
-        assert_eq!(names[0], "f");
-        assert!(names[1].starts_with("f.syq-conflict-") && names[1].ends_with("-right"));
-        assert_eq!(names[2], "g");
-        // The edit is kept, under both names; the unchanged left version
-        // gives way to it as any unchanged side does.
-        assert_eq!(left_contents[0].1, b"edited");
-        assert_eq!(left_contents[1].1, b"edited");
+        assert_eq!(left_contents, contents(&right), "step {step}");
+        let original = if resync {
+            b"baseline".as_slice()
+        } else {
+            // Only the right changed relative to the old baseline.
+            b"edited".as_slice()
+        };
+        let [first, conflicts @ .., last] = left_contents.as_slice() else {
+            panic!("missing files after step {step}: {left_contents:?}");
+        };
+        assert_eq!(first, &("f".into(), original.to_vec()));
+        assert_eq!(last, &("g".into(), b"unrelated".to_vec()));
+        assert!(
+            !conflicts.is_empty(),
+            "missing conflict copy after step {step}"
+        );
+        for (name, bytes) in conflicts {
+            assert!(
+                name.starts_with("f.syq-conflict-") && name.contains("-right"),
+                "{name}"
+            );
+            assert_eq!(bytes, b"edited");
+        }
     }
 }

@@ -48,10 +48,22 @@ impl PartialOrd for PathKey {
 pub(crate) struct Stamp {
     pub(crate) size: u64,
     pub(crate) mtime: i64,
+    #[serde(deserialize_with = "nanosecond_part")]
     pub(crate) mtime_nsec: u32,
     pub(crate) ctime: i64,
+    #[serde(deserialize_with = "nanosecond_part")]
     pub(crate) ctime_nsec: u32,
     pub(crate) ino: u64,
+}
+
+fn nanosecond_part<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let nanos = u32::deserialize(deserializer)?;
+    if nanos >= 1_000_000_000 {
+        return Err(serde::de::Error::custom(
+            "nanosecond part must be less than one second",
+        ));
+    }
+    Ok(nanos)
 }
 
 impl Stamp {

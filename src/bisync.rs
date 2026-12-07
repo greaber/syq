@@ -310,6 +310,45 @@ impl Trees {
             Side::Right => &self.right,
         }
     }
+
+    fn walk(
+        &self,
+        (state_path, state_directory): (&Path, (u64, u64)),
+        listings: Option<(&mut tree::Listing, &mut tree::Listing)>,
+    ) -> Result<()> {
+        let (left, right) = listings.unzip();
+        let mut left_dirs = HashSet::new();
+        for (tree, listing, side) in [
+            (&self.left, left, Side::Left),
+            (&self.right, right, Side::Right),
+        ] {
+            tree.walk_tree(listing, |path, id| {
+                if id == state_directory {
+                    bail!(
+                        "{} is the baseline directory or its ancestor {}; pass --state with a \
+                         file outside both directories",
+                        tree.shown(path),
+                        state_path.display()
+                    );
+                }
+                if (!path.is_empty() && id == tree.identity)
+                    || (side == Side::Left && id == self.right.identity)
+                    || (side == Side::Right && left_dirs.contains(&id))
+                {
+                    bail!(
+                        "{} reaches a shared directory (through a bind mount, for example); \
+                         LEFT and RIGHT must be separate directories, neither inside the other",
+                        tree.shown(path)
+                    );
+                }
+                if side == Side::Left {
+                    left_dirs.insert(id);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// Compare one side with the baseline, hashing a file only when its stamp
@@ -469,6 +508,10 @@ fn sync(options: &Options) -> Result<i32> {
             );
         }
     }
+    // State setup can create directories, chmod the default directory and
+    // create or chmod a lock. Check aliases while all paths are still untouched.
+    let state_directory = existing_state_directory(&state_path)?;
+    trees.walk(state_directory, None)?;
     if default_state && !options.dry_run {
         state::create_default_directory(&state_path)?;
     }
@@ -501,9 +544,13 @@ fn sync(options: &Options) -> Result<i32> {
         ),
         Some(loaded) => loaded.entries,
     };
-    let forbidden = forbidden_directories(&trees, &state_path)?;
-    let left_listing = trees.left.scan(&forbidden)?;
-    let right_listing = trees.right.scan(&forbidden)?;
+    // Only the listings taken under the pair lock may drive the plan.
+    let mut left_listing = tree::Listing::new();
+    let mut right_listing = tree::Listing::new();
+    trees.walk(
+        existing_state_directory(&state_path)?,
+        Some((&mut left_listing, &mut right_listing)),
+    )?;
     let started = tree::now_ns();
 
     let paths: BTreeSet<&PathKey> = baseline
@@ -621,39 +668,22 @@ fn sync(options: &Options) -> Result<i32> {
     })
 }
 
-/// The directories a scan must not meet inside either tree: either root,
-/// and the directory holding the baseline. Paths that spell one of them
-/// are refused earlier; this catches one reached through a bind mount.
-fn forbidden_directories(trees: &Trees, state_path: &Path) -> Result<Vec<tree::Forbidden>> {
-    let mut forbidden = vec![
-        (
-            trees.left.identity,
-            format!("LEFT {}", trees.left.path.display()),
-        ),
-        (
-            trees.right.identity,
-            format!("RIGHT {}", trees.right.path.display()),
-        ),
-    ];
-    // Absent only in a dry run, which writes no baseline.
-    if let Some(directory) = state_path.parent() {
-        if let Ok(metadata) = std::fs::metadata(directory) {
-            use std::os::unix::fs::MetadataExt;
-            let identity = (metadata.dev(), metadata.ino());
-            if identity == trees.left.identity || identity == trees.right.identity {
-                bail!(
-                    "the baseline {} would be inside LEFT or RIGHT, where it would be \
-                     synchronized too; pass --state with a file outside both directories",
-                    state_path.display()
-                );
+/// The nearest existing directory beneath which state setup would write.
+fn existing_state_directory(state_path: &Path) -> Result<(&Path, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt;
+    for directory in state_path.ancestors().skip(1) {
+        match std::fs::metadata(directory) {
+            Ok(meta) => return Ok((directory, (meta.dev(), meta.ino()))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", directory.display()))
             }
-            forbidden.push((
-                identity,
-                format!("the directory of the baseline {}", state_path.display()),
-            ));
         }
     }
-    Ok(forbidden)
+    bail!(
+        "cannot find a parent directory for {}",
+        state_path.display()
+    )
 }
 
 /// Classify one path, decide its action, and settle a conflict.
@@ -863,14 +893,21 @@ fn keep_both(trees: &Trees, entry: &mut Entry, loser: Side, touched: &mut Touche
     let saved = entry.saved_as.clone().expect("keep-both names its copy");
     let losing = entry.scanned(loser).cloned().expect("both sides exist");
     let winning = entry.scanned(winner).cloned().expect("both sides exist");
+    // Flush the actual directory where the losing copy was published before
+    // replacing its original name, even if a later directory flush fails.
+    let mut saved_directory = Touched::default();
     let kept = match copy_entry(
         trees,
         (loser, &path),
         (loser, &saved),
         &losing,
         None,
-        touched,
-    ) {
+        &mut saved_directory,
+    )
+    .and_then(|kept| {
+        saved_directory.sync().map_err(|error| error.to_string())?;
+        Ok(kept)
+    }) {
         Ok(kept) => kept,
         Err(error) => {
             entry.outcome = Outcome::Failed(format!(
@@ -882,14 +919,29 @@ fn keep_both(trees: &Trees, entry: &mut Entry, loser: Side, touched: &mut Touche
         }
     };
     keep_both_step(1);
-    let copied = copy_entry(
+    let copied = match copy_entry(
         trees,
         (loser, &path),
         (winner, &saved),
         &losing,
         None,
         touched,
-    );
+    ) {
+        Ok(copied) => copied,
+        Err(error) => {
+            entry.outcome = Outcome::Failed(format!(
+                "copying {} to the {} side: {error}",
+                shown(&saved),
+                winner.name()
+            ));
+            return;
+        }
+    };
+    let Some(saved_entry) = saved_base(loser, kept, copied) else {
+        entry.outcome = Outcome::Failed("the two saved conflict copies differ".into());
+        return;
+    };
+    entry.saved_result = Some(saved_entry);
     keep_both_step(2);
     let placed = copy_entry(
         trees,
@@ -899,23 +951,17 @@ fn keep_both(trees: &Trees, entry: &mut Entry, loser: Side, touched: &mut Touche
         Some(&losing),
         touched,
     );
-    entry.outcome = match (&placed, &copied) {
-        (Ok(_), Ok(_)) => Outcome::Done,
-        (Err(error), _) => Outcome::Failed(format!(
+    entry.outcome = match placed {
+        Ok(placed) => {
+            entry.result = Some(copied_base(loser, placed));
+            Outcome::Done
+        }
+        Err(error) => Outcome::Failed(format!(
             "{error} (the {} version is saved as {})",
             loser.name(),
             shown(&saved)
         )),
-        (_, Err(error)) => Outcome::Failed(format!(
-            "copying {} to the {} side: {error}",
-            shown(&saved),
-            winner.name()
-        )),
     };
-    entry.result = placed.ok().map(|placed| copied_base(loser, placed));
-    entry.saved_result = copied
-        .ok()
-        .and_then(|copied| saved_base(loser, kept, copied));
 }
 
 /// What both sides hold after they changed the same way.

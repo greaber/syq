@@ -10,8 +10,9 @@ syq bisync --resync ~/notes /mnt/usb/notes   # the first time
 syq bisync ~/notes /mnt/usb/notes            # every time after that
 ```
 
-Both directories must be on this machine, and neither may be inside the
-other.
+Both directories must be on this machine. Neither may be inside the other,
+and they must not contain the same directory through different paths, such
+as bind mounts.
 
 ## What a run does
 
