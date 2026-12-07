@@ -1213,6 +1213,40 @@ impl FsOps {
         Ok(())
     }
 
+    fn observed_sparse_payload_hash(
+        &self,
+        len: u64,
+        extents: &[crate::proto::SparseExtent],
+    ) -> ContentDigest {
+        let _hash = self
+            .operation
+            .span(crate::transfer_observations::Stage::Hashing);
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+        let mut digest = self
+            .hash_policy
+            .payload_algorithm()
+            .hash_sparse(len, extents);
+        #[cfg(debug_assertions)]
+        if test_corrupt_payload_once() {
+            digest[0] ^= 1;
+        }
+        digest
+    }
+
+    fn check_sparse_payload(
+        &self,
+        len: u64,
+        extents: &[crate::proto::SparseExtent],
+        expected: ContentDigest,
+    ) -> Result<()> {
+        if self.hash_policy.transfer_integrity
+            && self.observed_sparse_payload_hash(len, extents) != expected
+        {
+            return Err(CorruptedInTransit.into());
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self::with_descriptor_session(DescriptorSessionSlot::default())
     }
@@ -2349,6 +2383,7 @@ impl FsOps {
                 | Request::ReuseComparedRange { .. }
                 | Request::FinishBasis { .. }
                 | Request::WriteRange { .. }
+                | Request::WriteSparseRange { .. }
                 | Request::Finalize { .. }
                 | Request::PutSmallBatch(_)
                 | Request::HashExistingBatch { .. }
@@ -2697,6 +2732,7 @@ impl FsOps {
             | Request::HashWindow { path, .. }
             | Request::HashBlocks { path, .. }
             | Request::WriteRange { path, .. }
+            | Request::WriteSparseRange { path, .. }
             | Request::Finalize { path, .. }
             | Request::FileHash { path, .. }
             | Request::ValidateDigest { path, .. }
@@ -2941,7 +2977,7 @@ impl FsOps {
         relative_bytes: &[u8],
         target: &RegisteredSourceTarget,
         attempt: u32,
-    ) -> Result<&File> {
+    ) -> Result<&CachedFile> {
         let key = FdKey {
             location: FileLocation::RegisteredSource {
                 root: root_id,
@@ -2961,7 +2997,7 @@ impl FsOps {
             );
             self.fd_order.push(key.clone());
         }
-        Ok(self.fds.get(&key).unwrap().file())
+        Ok(self.fds.get(&key).unwrap())
     }
 
     /// Batches are statted on several threads: on network filesystems each

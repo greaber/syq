@@ -1400,6 +1400,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 blocks += 1;
                 bytes += data.len() as u64;
             }
+            Request::WriteSparseRange { len, .. } => {
+                blocks += 1;
+                bytes += u64::from(*len);
+            }
             Request::ReadRange { len, .. } | Request::ReadComparedRange { len, .. } => {
                 blocks += 1;
                 bytes += *len as u64;
@@ -1475,6 +1479,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     // ordered connection, including late shrink notifications.
                     if stream.off >= limit && !done_sent {
                         ops.end_source_range();
+                        ops.release_read_buffer();
                         w.write_msg(&Response::ReadStreamDone)?;
                         done_sent = true;
                     }
@@ -1496,17 +1501,32 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         Ok(_) => ops.handle_in_place(&mut request),
                         Err(error) => Response::Err(format!("{error:#}")),
                     };
-                    if let Response::Block { data, .. } = &response {
-                        stream.off += data.len() as u64;
-                        blocks += 1;
-                        bytes += data.len() as u64;
-                    } else {
-                        stream.off = stream.end;
-                        ops.end_source_range();
+                    match &response {
+                        Response::Block { data, .. } => {
+                            stream.off += data.len() as u64;
+                            blocks += 1;
+                            bytes += data.len() as u64;
+                        }
+                        Response::SparseBlock { len, .. } => {
+                            stream.off += u64::from(*len);
+                            blocks += 1;
+                            bytes += u64::from(*len);
+                        }
+                        _ => {
+                            stream.off = stream.end;
+                            ops.end_source_range();
+                            ops.release_read_buffer();
+                        }
                     }
                     w.write_msg(&response)?;
+                    if let Response::Block { data, .. } = response {
+                        if let Some(buffer) = data.into_recyclable_vec() {
+                            ops.reuse_read_buffer(buffer);
+                        }
+                    }
                 }
                 ops.end_source_range();
+                ops.release_read_buffer();
                 if !done_sent {
                     w.write_msg(&Response::ReadStreamDone)?;
                 }
@@ -2303,7 +2323,10 @@ fn drop_after_handling_for_test(request: &Request) -> bool {
             request,
             Request::ReadRange { .. } | Request::ReadComparedRange { .. }
         ),
-        "write" => matches!(request, Request::WriteRange { .. }),
+        "write" => matches!(
+            request,
+            Request::WriteRange { .. } | Request::WriteSparseRange { .. }
+        ),
         "prepare" => matches!(request, Request::Prepare { .. }),
         "finalize" => matches!(request, Request::Finalize { .. }),
         "patch-data" => matches!(request, Request::PatchData { .. }),

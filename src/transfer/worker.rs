@@ -2822,23 +2822,44 @@ impl Worker {
                 };
 
                 let response = self.src.recv();
-                let (off, hash, data) = match ok(response?, "read")? {
-                    Response::Block { off, hash, data } => (off, hash, data),
+                let n = match ok(response?, "read")? {
+                    Response::Block { off, hash, data } => {
+                        validate_range_reply(expected_off, expected_len, off, data.len())?;
+                        let n = data.len() as u64;
+                        if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
+                            path: job.dst.clone(),
+                            inplace: job.inplace,
+                            copy_id: self.copy_id(),
+                            attempt: job.attempt,
+                            off,
+                            hash,
+                            data,
+                        })? {
+                            self.src.reuse_read_buffer(buffer);
+                        }
+                        n
+                    }
+                    Response::SparseBlock {
+                        off,
+                        len,
+                        hash,
+                        extents,
+                    } => {
+                        validate_sparse_reply(expected_off, expected_len, off, len, &extents)?;
+                        self.dst.send(Request::WriteSparseRange {
+                            path: job.dst.clone(),
+                            inplace: job.inplace,
+                            copy_id: self.copy_id(),
+                            attempt: job.attempt,
+                            off,
+                            len,
+                            hash,
+                            extents,
+                        })?;
+                        u64::from(len)
+                    }
                     other => bail!("unexpected response {other:?}"),
                 };
-                validate_range_reply(expected_off, expected_len, off, data.len())?;
-                let n = data.len() as u64;
-                if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
-                    path: job.dst.clone(),
-                    inplace: job.inplace,
-                    copy_id: self.copy_id(),
-                    attempt: job.attempt,
-                    off,
-                    hash,
-                    data: data.into(),
-                })? {
-                    self.src.reuse_read_buffer(buffer);
-                }
                 pending_writes.push_back((slot, n, started));
                 if pending_writes.len() >= write_window {
                     let write = pending_writes.pop_front().expect("pending write");
@@ -2958,46 +2979,96 @@ impl Worker {
                     self.benchmark.stream_shrink_requests += 1;
                 }
                 self.dst.check_streaming_writes()?;
-                let (off, mut hash, mut data) = match ok(self.src.recv()?, "read stream")? {
-                    Response::Block { off, hash, data } => (off, hash, data),
+                let requested = (end - expected).min(block);
+                let policy = self.opts.hash_policy;
+                let claimed = match ok(self.src.recv()?, "read stream")? {
+                    Response::Block {
+                        off,
+                        mut hash,
+                        mut data,
+                    } => {
+                        validate_range_reply(expected, requested, off, data.len())?;
+                        expected += requested;
+                        if !policy.transfer_integrity {
+                            hash = [0; 32];
+                        }
+                        let claimed = crate::streaming::claim_block_with_digest(
+                            h,
+                            off,
+                            &mut hash,
+                            &mut data,
+                            |data| {
+                                if policy.transfer_integrity {
+                                    policy.payload_algorithm().hash(data)
+                                } else {
+                                    [0; 32]
+                                }
+                            },
+                        )?;
+                        self.benchmark.stream_discarded_bytes += requested - claimed;
+                        if claimed == 0 {
+                            break;
+                        }
+                        self.limit(claimed);
+                        if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
+                            path: job.dst.clone(),
+                            inplace: job.inplace,
+                            copy_id: self.copy_id(),
+                            attempt: job.attempt,
+                            off,
+                            hash,
+                            data,
+                        })? {
+                            self.src.reuse_read_buffer(buffer);
+                        }
+                        claimed
+                    }
+                    Response::SparseBlock {
+                        off,
+                        mut len,
+                        mut hash,
+                        mut extents,
+                    } => {
+                        validate_sparse_reply(expected, requested, off, len, &extents)?;
+                        expected += requested;
+                        if !policy.transfer_integrity {
+                            hash = [0; 32];
+                        }
+                        let claimed = crate::streaming::claim_sparse_block_with_digest(
+                            h,
+                            off,
+                            &mut len,
+                            &mut hash,
+                            &mut extents,
+                            |prefix_len, extents| {
+                                if policy.transfer_integrity {
+                                    policy
+                                        .payload_algorithm()
+                                        .hash_sparse_prefix(prefix_len, extents)
+                                } else {
+                                    [0; 32]
+                                }
+                            },
+                        )?;
+                        self.benchmark.stream_discarded_bytes += requested - claimed;
+                        if claimed == 0 {
+                            break;
+                        }
+                        self.limit(claimed);
+                        self.dst.send(Request::WriteSparseRange {
+                            path: job.dst.clone(),
+                            inplace: job.inplace,
+                            copy_id: self.copy_id(),
+                            attempt: job.attempt,
+                            off,
+                            len,
+                            hash,
+                            extents,
+                        })?;
+                        claimed
+                    }
                     _ => bail!("unexpected response in read stream"),
                 };
-                let requested = (end - expected).min(block);
-                validate_range_reply(expected, requested, off, data.len())?;
-                expected += requested;
-                let policy = self.opts.hash_policy;
-                if !policy.transfer_integrity {
-                    hash = [0; 32];
-                }
-                let claimed = crate::streaming::claim_block_with_digest(
-                    h,
-                    off,
-                    &mut hash,
-                    &mut data,
-                    |data| {
-                        if policy.transfer_integrity {
-                            policy.payload_algorithm().hash(data)
-                        } else {
-                            [0; 32]
-                        }
-                    },
-                )?;
-                self.benchmark.stream_discarded_bytes += requested - claimed;
-                if claimed == 0 {
-                    break;
-                }
-                self.limit(claimed);
-                if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
-                    path: job.dst.clone(),
-                    inplace: job.inplace,
-                    copy_id: self.copy_id(),
-                    attempt: job.attempt,
-                    off,
-                    hash,
-                    data: data.into(),
-                })? {
-                    self.src.reuse_read_buffer(buffer);
-                }
                 sent += 1;
                 self.benchmark.streamed_blocks += 1;
                 self.benchmark.max_request_bytes = self.benchmark.max_request_bytes.max(claimed);

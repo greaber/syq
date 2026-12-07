@@ -262,7 +262,7 @@ fn range_reads_reuse_a_returned_buffer_after_short_reads_and_errors() {
         .read_range(path, None, 0, off, len)
         .unwrap()
     {
-        Response::Block { data, .. } => data,
+        Response::Block { data, .. } => data.into_vec(),
         other => panic!("unexpected response {other:?}"),
     };
 

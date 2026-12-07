@@ -60,6 +60,76 @@ impl HashAlgorithm {
         }
         result
     }
+
+    /// Hash `len` logical zero bytes without allocating a buffer. Caches recent
+    /// `(algorithm, len)` pairs per thread so repeated full-hole blocks cost no
+    /// hashing work while producing digests identical to `hash(&vec![0; len])`.
+    pub fn hash_zeros(self, len: u64) -> [u8; 32] {
+        use std::cell::RefCell;
+        type ZeroHashEntry = (HashAlgorithm, u64, [u8; 32]);
+        thread_local! {
+            static CACHE: RefCell<[Option<ZeroHashEntry>; 4]> =
+                const { RefCell::new([None; 4]) };
+        }
+        if let Some(hit) = CACHE.with(|cache| {
+            cache
+                .borrow()
+                .iter()
+                .flatten()
+                .find(|(alg, cached_len, _)| *alg == self && *cached_len == len)
+                .map(|(_, _, digest)| *digest)
+        }) {
+            return hit;
+        }
+        let mut hasher = self.hasher();
+        hasher.update_zeros(len);
+        let digest = hasher.finalize();
+        CACHE.with(|cache| {
+            let mut entries = cache.borrow_mut();
+            entries.rotate_right(1);
+            entries[0] = Some((self, len, digest));
+        });
+        digest
+    }
+
+    /// Hash the logical `len`-byte buffer represented by validated `extents`,
+    /// where gaps between extents are zero bytes.
+    pub fn hash_sparse(self, len: u64, extents: &[crate::proto::SparseExtent]) -> [u8; 32] {
+        self.hash_sparse_prefix(len, extents)
+    }
+
+    /// Hash the first `prefix_len` logical bytes represented by validated
+    /// `extents` without modifying `extents`.
+    pub fn hash_sparse_prefix(
+        self,
+        prefix_len: u64,
+        extents: &[crate::proto::SparseExtent],
+    ) -> [u8; 32] {
+        if extents
+            .first()
+            .is_none_or(|first| u64::from(first.off) >= prefix_len)
+        {
+            return self.hash_zeros(prefix_len);
+        }
+        let mut hasher = self.hasher();
+        let mut cursor = 0u64;
+        for extent in extents {
+            let start = u64::from(extent.off);
+            if start >= prefix_len {
+                break;
+            }
+            if start > cursor {
+                hasher.update_zeros(start - cursor);
+            }
+            let take = (prefix_len - start).min(extent.data.len() as u64) as usize;
+            hasher.update(&extent.data[..take]);
+            cursor = start + take as u64;
+        }
+        if cursor < prefix_len {
+            hasher.update_zeros(prefix_len - cursor);
+        }
+        hasher.finalize()
+    }
 }
 
 impl std::fmt::Display for HashAlgorithm {
@@ -100,6 +170,15 @@ impl Hasher {
             Self::Sha256(h) => h.update(bytes),
             Self::Md5(h) => h.update(bytes),
             Self::Xxh3(h) => h.update(bytes),
+        }
+    }
+
+    pub fn update_zeros(&mut self, mut len: u64) {
+        static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
+        while len > 0 {
+            let chunk = len.min(ZEROS.len() as u64) as usize;
+            self.update(&ZEROS[..chunk]);
+            len -= chunk as u64;
         }
     }
 
@@ -414,5 +493,63 @@ mod tests {
         assert!(serde_json::from_str::<Digest>(r#"{"algorithm":"md5","value":"00"}"#).is_err());
         let parsed: Digest = "md5:900150983CD24FB0D6963F7D28E17F72".parse().unwrap();
         assert_eq!(parsed.value, "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    #[test]
+    fn hash_zeros_and_sparse_match_flat_hashes() {
+        use crate::proto::SparseExtent;
+        let lengths = [
+            0usize, 1, 63, 64, 65, 4095, 4096, 65_535, 65_536, 65_537, 200_000,
+        ];
+        let extents = vec![
+            SparseExtent {
+                off: 4096,
+                data: (0..7000).map(|i| (i * 17 + 3) as u8).collect(),
+            },
+            SparseExtent {
+                off: 140_000,
+                data: (0..1234).map(|i| (i * 29 + 11) as u8).collect(),
+            },
+        ];
+        let total = 200_000usize;
+        let mut flat = vec![0u8; total];
+        for extent in &extents {
+            let start = extent.off as usize;
+            flat[start..start + extent.data.len()].copy_from_slice(&extent.data);
+        }
+        for algorithm in [
+            HashAlgorithm::Blake3,
+            HashAlgorithm::Sha256,
+            HashAlgorithm::Md5,
+            HashAlgorithm::Xxh3,
+        ] {
+            for &len in &lengths {
+                let expected = algorithm.hash(&vec![0u8; len]);
+                // Call twice to exercise both miss and thread-local cache hit.
+                assert_eq!(
+                    algorithm.hash_zeros(len as u64),
+                    expected,
+                    "{algorithm} {len}"
+                );
+                assert_eq!(
+                    algorithm.hash_zeros(len as u64),
+                    expected,
+                    "{algorithm} {len} cached"
+                );
+            }
+            assert_eq!(
+                algorithm.hash_sparse(total as u64, &extents),
+                algorithm.hash(&flat)
+            );
+            for prefix in [
+                0, 100, 4096, 5000, 11_096, 139_999, 140_000, 140_500, 141_234, total,
+            ] {
+                assert_eq!(
+                    algorithm.hash_sparse_prefix(prefix as u64, &extents),
+                    algorithm.hash(&flat[..prefix]),
+                    "{algorithm} prefix={prefix}"
+                );
+            }
+        }
     }
 }

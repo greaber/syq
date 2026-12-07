@@ -1586,6 +1586,7 @@ impl RestrictedAuthority {
                 vec![file(path, *len)]
             }
             Request::WriteRange { path, .. }
+            | Request::WriteSparseRange { path, .. }
             | Request::ReuseComparedRange { path, .. }
             | Request::Finalize { path, .. } => vec![file(path, 0)],
             Request::FinishBasis { path, .. } => {
@@ -2668,6 +2669,7 @@ impl RestrictedAuthority {
             Request::WriteRange { data, .. } | Request::PatchData { data, .. } => {
                 (0, data.len() as u64)
             }
+            Request::WriteSparseRange { len, .. } => (0, u64::from(*len)),
             _ => (0, 0),
         };
         let deletions = match request {
@@ -3867,6 +3869,28 @@ impl RestrictedAuthority {
                 });
                 self.check_file_bytes(path, *off, data.len())?;
             }
+            Request::WriteSparseRange {
+                path,
+                inplace,
+                copy_id,
+                off,
+                len,
+                extents,
+                ..
+            } => {
+                self.require_publication_mode(*inplace, "file write")?;
+                proto::validate_sparse_extents(*len, extents)?;
+                outcomes.push(PendingOutcome::FileStage {
+                    index: 0,
+                    path: path.clone(),
+                    copy_id: *copy_id,
+                    size: None,
+                    stage: FileStage::Write,
+                    skip_if_absent: false,
+                    observation_hold: None,
+                });
+                self.check_file_bytes(path, *off, *len as usize)?;
+            }
             Request::Finalize {
                 expected_hash,
                 path,
@@ -4338,6 +4362,7 @@ fn file_key(request: &Request) -> Option<(Vec<u8>, proto::CopyId)> {
         | Request::StageBasis { path, copy_id, .. }
         | Request::SeedBasis { path, copy_id, .. }
         | Request::WriteRange { path, copy_id, .. }
+        | Request::WriteSparseRange { path, copy_id, .. }
         | Request::ReuseComparedRange { path, copy_id, .. }
         | Request::Finalize { path, copy_id, .. } => Some((path.clone(), *copy_id)),
         _ => None,

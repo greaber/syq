@@ -1,7 +1,8 @@
-//! An incoming write owns its encoded frame, exposing only its file bytes.
-//! This keeps queued writes independent without copying the payload out of
-//! the frame. Locally produced writes own their original Vec directly.
-use super::{Request, WireRequest};
+//! An incoming write or block reply owns its encoded frame, exposing only its
+//! file bytes. This keeps queued messages independent without copying the
+//! payload out of the frame. Locally produced payloads own their original Vec
+//! directly.
+use super::{Request, Response, WireRequest, WireResponse};
 use crate::wire_budget::{self, Budgeted};
 use serde::{Deserializer, Serializer};
 use std::io;
@@ -128,6 +129,37 @@ impl DerefMut for Payload {
         &mut self.storage[self.range.clone()]
     }
 }
+impl PartialEq for Payload {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl Eq for Payload {}
+impl PartialEq<[u8]> for Payload {
+    fn eq(&self, other: &[u8]) -> bool {
+        &**self == other
+    }
+}
+impl PartialEq<&[u8]> for Payload {
+    fn eq(&self, other: &&[u8]) -> bool {
+        &**self == *other
+    }
+}
+impl<const N: usize> PartialEq<[u8; N]> for Payload {
+    fn eq(&self, other: &[u8; N]) -> bool {
+        &**self == other.as_slice()
+    }
+}
+impl<const N: usize> PartialEq<&[u8; N]> for Payload {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        &**self == other.as_slice()
+    }
+}
+impl PartialEq<Vec<u8>> for Payload {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        &**self == other.as_slice()
+    }
+}
 impl Payload {
     /// Outgoing buffers have offset zero, so returning them to the producer
     /// preserves their allocation. A forwarded received frame is compacted.
@@ -137,6 +169,25 @@ impl Payload {
         }
         self.storage.len = self.range.len();
         self.storage.into_vec()
+    }
+
+    /// Return the backing `Vec` when this payload owns an unpooled offset-zero
+    /// allocation (locally read file bytes). A frame-sliced payload is dropped
+    /// instead so its allocation returns straight to its `FramePool` without
+    /// compacting bytes via `copy_within`.
+    pub(crate) fn into_recyclable_vec(self) -> Option<Vec<u8>> {
+        if self.range.start != 0 || self.storage.returned.strong_count() > 0 {
+            return None;
+        }
+        Some(self.into_vec())
+    }
+
+    /// Shorten the visible payload slice in place without reallocating or
+    /// detaching a pooled frame buffer.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if len < self.range.len() {
+            self.range.end = self.range.start + len;
+        }
     }
 }
 impl serde_bytes::Serialize for Payload {
@@ -150,12 +201,12 @@ impl<'de> serde_bytes::Deserialize<'de> for Payload {
     }
 }
 
-/// The postcard tag of a request variant, derived from the same enum the
-/// writer uses: there is no second wire schema.
-fn tag_of(request: &WireRequest<&[u8]>) -> u32 {
-    let encoded = postcard::to_stdvec(request).expect("serialize request tag");
+/// The postcard tag of a wire variant, derived from the same enum the writer
+/// uses: there is no second wire schema.
+fn tag_of<T: serde::Serialize>(message: &T) -> u32 {
+    let encoded = postcard::to_stdvec(message).expect("serialize wire tag");
     postcard::take_from_bytes::<u32>(&encoded)
-        .expect("decode request tag")
+        .expect("decode wire tag")
         .0
 }
 
@@ -184,6 +235,30 @@ fn patch_data_tag() -> u32 {
     })
 }
 
+fn block_tag() -> u32 {
+    static TAG: OnceLock<u32> = OnceLock::new();
+    *TAG.get_or_init(|| {
+        tag_of(&WireResponse::Block {
+            off: 0,
+            hash: [0; 32],
+            data: &[] as &[u8],
+        })
+    })
+}
+
+// Postcard borrows the payload from frame. Store a checked offset, never a
+// pointer or a reference to storage that the reader may reuse.
+fn locate_in_frame(frame: &FrameBuffer, data: &[u8]) -> io::Result<Range<usize>> {
+    let start = (data.as_ptr() as usize)
+        .checked_sub(frame.as_ptr() as usize)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "payload outside frame"))?;
+    let end = start
+        .checked_add(data.len())
+        .filter(|end| *end <= frame.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "payload outside frame"))?;
+    Ok(start..end)
+}
+
 pub(super) fn decode_request(mut frame: FrameBuffer) -> io::Result<Budgeted<Request>> {
     let tag = postcard::take_from_bytes::<u32>(&frame).map(|(tag, _)| tag);
     if tag != Ok(write_range_tag()) && tag != Ok(patch_data_tag()) {
@@ -199,18 +274,6 @@ pub(super) fn decode_request(mut frame: FrameBuffer) -> io::Result<Budgeted<Requ
     hold.grow(
         std::mem::size_of::<Request>().saturating_sub(std::mem::size_of::<WireRequest<&[u8]>>()),
     )?;
-    // Postcard borrows the payload from frame. Store a checked offset, never
-    // a pointer or a reference to storage that the reader may reuse.
-    let located = |data: &[u8]| -> io::Result<Range<usize>> {
-        let start = (data.as_ptr() as usize)
-            .checked_sub(frame.as_ptr() as usize)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "payload outside frame"))?;
-        let end = start
-            .checked_add(data.len())
-            .filter(|end| *end <= frame.len())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "payload outside frame"))?;
-        Ok(start..end)
-    };
     let value = match request {
         WireRequest::WriteRange {
             path,
@@ -221,7 +284,7 @@ pub(super) fn decode_request(mut frame: FrameBuffer) -> io::Result<Budgeted<Requ
             hash,
             data,
         } => {
-            let range = located(data)?;
+            let range = locate_in_frame(&frame, data)?;
             Request::WriteRange {
                 path,
                 inplace,
@@ -236,7 +299,7 @@ pub(super) fn decode_request(mut frame: FrameBuffer) -> io::Result<Budgeted<Requ
             }
         }
         WireRequest::PatchData { data, hash } => {
-            let range = located(data)?;
+            let range = locate_in_frame(&frame, data)?;
             Request::PatchData {
                 data: Payload {
                     storage: frame,
@@ -249,6 +312,40 @@ pub(super) fn decode_request(mut frame: FrameBuffer) -> io::Result<Budgeted<Requ
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "expected file data",
+            ))
+        }
+    };
+    Ok(Budgeted { value, hold })
+}
+
+pub(super) fn decode_response(mut frame: FrameBuffer) -> io::Result<Budgeted<Response>> {
+    let tag = postcard::take_from_bytes::<u32>(&frame).map(|(tag, _)| tag);
+    if tag != Ok(block_tag()) {
+        // Only raw file block payloads return buffers to the pool.
+        frame.returned = Weak::new();
+        return wire_budget::decode(&frame);
+    }
+    let decoded = wire_budget::decode::<WireResponse<&[u8]>>(&frame)?;
+    let (response, mut hold) = decoded.into_parts();
+    hold.grow(
+        std::mem::size_of::<Response>().saturating_sub(std::mem::size_of::<WireResponse<&[u8]>>()),
+    )?;
+    let value = match response {
+        WireResponse::Block { off, hash, data } => {
+            let range = locate_in_frame(&frame, data)?;
+            Response::Block {
+                off,
+                hash,
+                data: Payload {
+                    storage: frame,
+                    range,
+                },
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected block data",
             ))
         }
     };
@@ -578,5 +675,177 @@ mod tests {
         assert!(reader.read_budgeted::<Request>().is_err());
         let mut reader = FrameReader::new(&wire[..wire.len() - 1]);
         assert!(reader.read_budgeted::<Request>().is_err());
+    }
+
+    #[test]
+    fn block_responses_keep_their_frames_and_recycle_without_copying() {
+        let bytes = vec![0x5c; 256 << 10];
+        let encoded = postcard::to_stdvec(&Response::Block {
+            off: 4096,
+            hash: [0x3a; 32],
+            data: bytes.clone().into(),
+        })
+        .unwrap();
+        let frame = encoded.clone();
+        let ptr = frame.as_ptr();
+        let decoded = decode_response(frame.into()).unwrap();
+        let Response::Block {
+            off,
+            hash,
+            mut data,
+        } = decoded.value
+        else {
+            panic!("not a block");
+        };
+        assert_eq!((off, hash), (4096, [0x3a; 32]));
+        assert_eq!(data.storage.as_ptr(), ptr);
+        assert!(data.range.start > 0);
+        assert_eq!(data, bytes);
+        data.truncate(128);
+        assert_eq!(data.len(), 128);
+        assert_eq!(data.storage.as_ptr(), ptr);
+        assert_eq!(&*data, &bytes[..128]);
+        assert!(data.into_recyclable_vec().is_none());
+
+        // FrameReader recycles Response::Block buffers when dropped via
+        // into_recyclable_vec() and releases them on non-Block responses.
+        let mut wire = Vec::new();
+        {
+            let mut writer = FrameWriter::new(&mut wire, false);
+            for i in [1u8, 2u8] {
+                writer
+                    .write_msg(&Response::Block {
+                        off: u64::from(i) * (256 << 10),
+                        hash: [i; 32],
+                        data: vec![i; 256 << 10].into(),
+                    })
+                    .unwrap();
+            }
+            writer
+                .write_msg(&Response::Hashes(vec![[9; 32]; 4096]))
+                .unwrap();
+        }
+        let mut reader = FrameReader::new(wire.as_slice());
+        let first = reader.read_budgeted::<Response>().unwrap();
+        let Response::Block { data, .. } = first.value else {
+            panic!("not a block");
+        };
+        let pooled_ptr = data.storage.bytes.as_ptr() as usize;
+        assert!(data.into_recyclable_vec().is_none());
+        let second = reader.read_budgeted::<Response>().unwrap();
+        let Response::Block { data, .. } = second.value else {
+            panic!("not a block");
+        };
+        assert_eq!(data.storage.bytes.as_ptr() as usize, pooled_ptr);
+        assert_eq!(data, vec![2u8; 256 << 10]);
+        drop(data);
+        // Large non-Block response must not return its frame to the pool.
+        let hashes = reader.read_budgeted::<Response>().unwrap();
+        assert!(matches!(hashes.value, Response::Hashes(v) if v.len() == 4096));
+        assert!(reader
+            .pool
+            .returned
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_none());
+
+        // Truncated Response::Block frames are rejected.
+        let small = postcard::to_stdvec(&Response::Block {
+            off: 0,
+            hash: [1; 32],
+            data: vec![7; 64].into(),
+        })
+        .unwrap();
+        for end in 0..small.len() {
+            assert!(decode_response(small[..end].to_vec().into()).is_err());
+        }
+        // Frame limit enforcement still applies to Response::Block.
+        let mut limited = Vec::new();
+        FrameWriter::new(&mut limited, false)
+            .write_msg(&Response::Block {
+                off: 0,
+                hash: [0; 32],
+                data: vec![0; 1024].into(),
+            })
+            .unwrap();
+        let mut reader = FrameReader::new(limited.as_slice());
+        reader.set_limit(1024);
+        assert!(reader.read_budgeted::<Response>().is_err());
+    }
+
+    #[test]
+    fn sparse_extent_validation_and_expansion() {
+        use crate::proto::{expand_sparse, validate_sparse_extents, SparseExtent, MAX_READ_BYTES};
+        validate_sparse_extents(0, &[]).unwrap();
+        validate_sparse_extents(8192, &[]).unwrap();
+        let valid = vec![
+            SparseExtent {
+                off: 10,
+                data: vec![1, 2, 3],
+            },
+            SparseExtent {
+                off: 13,
+                data: vec![4, 5],
+            },
+            SparseExtent {
+                off: 20,
+                data: vec![6],
+            },
+        ];
+        validate_sparse_extents(24, &valid).unwrap();
+        let expanded = expand_sparse(24, valid);
+        let mut expected = vec![0u8; 24];
+        expected[10..15].copy_from_slice(&[1, 2, 3, 4, 5]);
+        expected[20] = 6;
+        assert_eq!(expanded, expected);
+
+        // Reject > MAX_READ_BYTES, empty extent, overlap, unsorted, out-of-bounds.
+        assert!(validate_sparse_extents(MAX_READ_BYTES as u32 + 1, &[]).is_err());
+        assert!(validate_sparse_extents(
+            16,
+            &[SparseExtent {
+                off: 0,
+                data: Vec::new()
+            }]
+        )
+        .is_err());
+        assert!(validate_sparse_extents(
+            16,
+            &[
+                SparseExtent {
+                    off: 4,
+                    data: vec![1, 2, 3]
+                },
+                SparseExtent {
+                    off: 6,
+                    data: vec![4]
+                }
+            ]
+        )
+        .is_err());
+        assert!(validate_sparse_extents(
+            16,
+            &[
+                SparseExtent {
+                    off: 8,
+                    data: vec![1]
+                },
+                SparseExtent {
+                    off: 2,
+                    data: vec![2]
+                }
+            ]
+        )
+        .is_err());
+        assert!(validate_sparse_extents(
+            16,
+            &[SparseExtent {
+                off: 14,
+                data: vec![1, 2, 3]
+            }]
+        )
+        .is_err());
     }
 }

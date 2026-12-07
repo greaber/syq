@@ -2352,7 +2352,10 @@ impl FsOps {
                 } else {
                     self.read_range(read.path(), read.source(), read.attempt(), 0, read.len())
                         .and_then(|response| match response {
-                            Response::Block { data, hash, .. } => Ok((data, hash)),
+                            Response::Block { data, hash, .. } => Ok((data.into_vec(), hash)),
+                            Response::SparseBlock {
+                                len, hash, extents, ..
+                            } => Ok((crate::proto::expand_sparse(len, extents), hash)),
                             other => bail!("unexpected response {other:?}"),
                         })
                 };
@@ -2800,6 +2803,31 @@ impl FsOps {
         if u64::from(len) > MAX_READ_BYTES {
             bail!("read length {len} exceeds the {MAX_READ_BYTES}-byte protocol limit");
         }
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_FAIL_READ_RANGE").is_some()
+            || std::env::var_os("SYQ_TEST_FAIL_READ_RANGE_NAME")
+                .is_some_and(|name| resolve(path).file_name() == Some(name.as_os_str()))
+        {
+            bail!("test read-range failure");
+        }
+        if let Some(extents) = self.try_read_sparse_range(path, source, attempt, off, len)? {
+            let hash = if self.hash_policy.transfer_integrity {
+                let _hash = self
+                    .operation
+                    .span(crate::transfer_observations::Stage::Hashing);
+                self.hash_policy
+                    .payload_algorithm()
+                    .hash_sparse(u64::from(len), &extents)
+            } else {
+                [0; 32]
+            };
+            return Ok(Response::SparseBlock {
+                off,
+                len,
+                hash,
+                extents,
+            });
+        }
         let len = len as usize;
         let mut data = match self.read_buffer.take() {
             Some(mut data) => {
@@ -2822,7 +2850,80 @@ impl FsOps {
         } else {
             [0; 32]
         };
-        Ok(Response::Block { off, hash, data })
+        Ok(Response::Block {
+            off,
+            hash,
+            data: data.into(),
+        })
+    }
+
+    fn try_read_sparse_range(
+        &mut self,
+        path: &[u8],
+        source: Option<&RegisteredPath>,
+        attempt: u32,
+        off: u64,
+        len: u32,
+    ) -> Result<Option<Vec<crate::proto::SparseExtent>>> {
+        let len_u64 = u64::from(len);
+        if len_u64 < crate::sparse::MIN_SPARSE_PROBE_BYTES {
+            return Ok(None);
+        }
+        let Some(end) = off
+            .checked_add(len_u64)
+            .filter(|end| *end <= i64::MAX as u64)
+        else {
+            return Ok(None);
+        };
+        let operation = self.operation.clone();
+        let target = self.source_content_target(source)?;
+        let p = resolve(path);
+        let cached = if let Some((root_id, target)) = target {
+            let relative_bytes = source
+                .expect("rooted source target requires a registered reference")
+                .relative();
+            self.cached_source_read(root_id, relative_bytes, &target, attempt)?
+        } else {
+            self.cached(&p, attempt)?
+        };
+        if !cached.extent_supported() {
+            return Ok(None);
+        }
+        let f = cached.file();
+        let ranges = match crate::sparse::collect_data_extents(
+            f,
+            off,
+            end,
+            crate::sparse::MAX_SPARSE_EXTENTS,
+        )
+        .with_context(|| format!("read {} @{off}+{len}", p.display()))?
+        {
+            crate::sparse::ExtentScan::Dense => return Ok(None),
+            crate::sparse::ExtentScan::Unsupported => {
+                cached.disable_extent_probe();
+                return Ok(None);
+            }
+            crate::sparse::ExtentScan::Sparse(ranges) => ranges,
+        };
+        let mut extents = Vec::with_capacity(ranges.len());
+        for (start, stop) in ranges {
+            let extent_len = (stop - start) as usize;
+            let mut data = vec![0u8; extent_len];
+            let reading = operation.span(crate::transfer_observations::Stage::SourceRead);
+            f.read_exact_at(&mut data, start)
+                .with_context(|| format!("read {} @{off}+{len}", p.display()))?;
+            reading.bytes(extent_len as u64);
+            extents.push(crate::proto::SparseExtent {
+                off: (start - off) as u32,
+                data,
+            });
+        }
+        #[cfg(debug_assertions)]
+        record_test_event(
+            "SYQ_TEST_SOURCE_READ_EVENTS",
+            format_args!("read {off} {len}"),
+        )?;
+        Ok(Some(extents))
     }
 
     /// Keep a `read_range` buffer whose bytes were sent, so the next range
@@ -2867,6 +2968,7 @@ impl FsOps {
                     .expect("rooted source target requires a registered reference")
                     .relative();
                 self.cached_source_read(root_id, relative_bytes, &target, attempt)?
+                    .file()
             } else {
                 // This is either a pre-registration test/control operation or the
                 // explicit rsync --insecure-links compatibility path.
@@ -2917,6 +3019,37 @@ impl FsOps {
         self.write_range_bytes(target, inplace, attempt, off, data, self.sparse)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_sparse_range(
+        &mut self,
+        target: PartialTarget<'_>,
+        inplace: bool,
+        attempt: u32,
+        off: u64,
+        len: u32,
+        hash: ContentDigest,
+        extents: &[crate::proto::SparseExtent],
+    ) -> Result<()> {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_FAIL_WRITE_RANGE_NAME")
+            .is_some_and(|name| resolve(target.path).file_name() == Some(name.as_os_str()))
+        {
+            bail!("test range write failure");
+        }
+        crate::proto::validate_sparse_extents(len, extents)?;
+        let len = u64::from(len);
+        anyhow::ensure!(
+            off.checked_add(len)
+                .is_some_and(|end| end <= i64::MAX as u64),
+            "sparse write offset overflow"
+        );
+        self.check_sparse_payload(len, extents, hash)?;
+        let sparse = self.sparse;
+        self.write_held_range(target, inplace, attempt, off, len, |file| {
+            file.write_sparse_range_at(off, len, extents, sparse)
+        })
+    }
+
     fn write_range_bytes(
         &mut self,
         target: PartialTarget<'_>,
@@ -2925,6 +3058,20 @@ impl FsOps {
         off: u64,
         data: &[u8],
         sparse: bool,
+    ) -> Result<()> {
+        self.write_held_range(target, inplace, attempt, off, data.len() as u64, |file| {
+            file.write_range_at(data, off, sparse)
+        })
+    }
+
+    fn write_held_range(
+        &mut self,
+        target: PartialTarget<'_>,
+        inplace: bool,
+        attempt: u32,
+        off: u64,
+        len: u64,
+        apply: impl Fn(&CachedFile) -> io::Result<()>,
     ) -> Result<()> {
         let operation = self.operation.clone();
         let rooted = self.destination_mutation_target(target.path)?;
@@ -2948,10 +3095,9 @@ impl FsOps {
             let (file, _) = self.cached_held(label, held, relative, attempt)?;
             // No write goes past the size declared for the file.
             if crate::checks::enabled(crate::checks::Check::BoundedWrites)
-                && file.declared().is_some_and(|declared| {
-                    off.checked_add(data.len() as u64)
-                        .is_none_or(|end| end > declared)
-                })
+                && file
+                    .declared()
+                    .is_some_and(|declared| off.checked_add(len).is_none_or(|end| end > declared))
             {
                 return Ok(Err(anyhow!(
                     "write {} @{off} extends past the size declared for it",
@@ -2962,11 +3108,11 @@ impl FsOps {
             #[cfg(debug_assertions)]
             record_test_event(
                 "SYQ_TEST_DESTINATION_WRITES",
-                format_args!("write {off} {}", data.len()),
+                format_args!("write {off} {len}"),
             )?;
-            let result = file.write_range_at(data, off, sparse);
+            let result = apply(file);
             if result.is_ok() {
-                writing.bytes(data.len() as u64);
+                writing.bytes(len);
             }
             // Keep a write error inside the successful access result: only
             // opening the name may trigger the filename-limit retry.
@@ -3871,6 +4017,33 @@ impl FsOps {
                                 Response::Block { off, hash, data }
                             }
                         }
+                        Response::SparseBlock {
+                            off,
+                            len,
+                            hash,
+                            extents,
+                        } => {
+                            let comparison = if self.hash_policy.transfer_integrity
+                                && self.hash_policy.payload_algorithm()
+                                    == self.hash_policy.algorithm
+                            {
+                                hash
+                            } else {
+                                self.hash_policy
+                                    .algorithm
+                                    .hash_sparse(u64::from(len), &extents)
+                            };
+                            if comparison == *expected {
+                                Response::RangeMatched { off, len }
+                            } else {
+                                Response::SparseBlock {
+                                    off,
+                                    len,
+                                    hash,
+                                    extents,
+                                }
+                            }
+                        }
                         other => other,
                     })
             })(),
@@ -4009,6 +4182,26 @@ impl FsOps {
                     *off,
                     *hash,
                     data,
+                )
+                .map(|_| Response::Ok),
+            Request::WriteSparseRange {
+                path,
+                inplace,
+                copy_id,
+                attempt,
+                off,
+                len,
+                hash,
+                extents,
+            } => self
+                .write_sparse_range(
+                    PartialTarget { path, id: copy_id },
+                    *inplace,
+                    *attempt,
+                    *off,
+                    *len,
+                    *hash,
+                    extents,
                 )
                 .map(|_| Response::Ok),
             Request::Finalize {

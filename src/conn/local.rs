@@ -119,7 +119,11 @@ impl Conn for LocalConn {
     fn send_recycling(&mut self, mut req: Request) -> Result<Option<Vec<u8>>> {
         let _wait = self.rpc_observation.as_ref().map(|o| o.span(true));
         anyhow::ensure!(
-            self.write_stream.is_none() || matches!(req, Request::WriteRange { .. }),
+            self.write_stream.is_none()
+                || matches!(
+                    req,
+                    Request::WriteRange { .. } | Request::WriteSparseRange { .. }
+                ),
             "only range writes are valid during streaming writes"
         );
         anyhow::ensure!(
@@ -188,7 +192,7 @@ impl Conn for LocalConn {
             self.pending.push_back(resp);
         }
         Ok(match req {
-            Request::WriteRange { data, .. } => Some(data.into_vec()),
+            Request::WriteRange { data, .. } => data.into_recyclable_vec(),
             _ => None,
         })
     }
@@ -204,11 +208,13 @@ impl Conn for LocalConn {
             if let Some(stream) = &mut self.read_stream {
                 if stream.off < self.read_stream_limit {
                     let response = self.ops.handle_in_place(&mut stream.next_request());
-                    if let Response::Block { data, .. } = &response {
-                        stream.off += data.len() as u64;
-                    } else {
-                        stream.off = stream.end;
-                        self.ops.end_source_range();
+                    match &response {
+                        Response::Block { data, .. } => stream.off += data.len() as u64,
+                        Response::SparseBlock { len, .. } => stream.off += u64::from(*len),
+                        _ => {
+                            stream.off = stream.end;
+                            self.ops.end_source_range();
+                        }
                     }
                     return Ok(response);
                 }

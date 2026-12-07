@@ -23,6 +23,9 @@ pub(super) fn file_bytes(response: &crate::proto::Response) -> usize {
     use crate::proto::Response;
     match response {
         Response::Block { data, .. } => data.len(),
+        Response::SparseBlock { extents, .. } => {
+            extents.iter().map(|extent| extent.data.len()).sum()
+        }
         Response::SmallBlocks(blocks) => {
             blocks.iter().flatten().map(|block| block.data.len()).sum()
         }

@@ -61,6 +61,7 @@ pub(crate) fn drain_reads(
         match receive()? {
             Response::ReadStreamDone => return error.map_or(Ok(discarded), Err),
             Response::Block { data, .. } => discarded += data.len() as u64,
+            Response::SparseBlock { len, .. } => discarded += u64::from(len),
             Response::EndpointError(e) => {
                 error.get_or_insert_with(|| crate::conn::endpoint_error(e));
             }
@@ -79,7 +80,7 @@ pub(crate) fn claim_block(
     range: &crate::sched::RangeHandle,
     off: u64,
     hash: &mut crate::proto::ContentDigest,
-    data: &mut Vec<u8>,
+    data: &mut crate::proto::Payload,
 ) -> anyhow::Result<u64> {
     claim_block_with_digest(range, off, hash, data, crate::fsops::content_digest)
 }
@@ -88,7 +89,7 @@ pub(crate) fn claim_block_with_digest(
     range: &crate::sched::RangeHandle,
     off: u64,
     hash: &mut crate::proto::ContentDigest,
-    data: &mut Vec<u8>,
+    data: &mut crate::proto::Payload,
     mut digest: impl FnMut(&[u8]) -> crate::proto::ContentDigest,
 ) -> anyhow::Result<u64> {
     let mut assigned = range.lock().unwrap();
@@ -129,6 +130,66 @@ pub(crate) fn claim_block_with_digest(
         assigned.pos += claimed;
         drop(assigned);
         data.truncate(claimed as usize);
+        *hash = prefix_hash;
+        return Ok(claimed);
+    }
+}
+
+/// As `claim_block_with_digest`, but for a `Response::SparseBlock` encoded as
+/// allocated data extents over an implicit zero range.
+pub(crate) fn claim_sparse_block_with_digest(
+    range: &crate::sched::RangeHandle,
+    off: u64,
+    len: &mut u32,
+    hash: &mut crate::proto::ContentDigest,
+    extents: &mut Vec<crate::proto::SparseExtent>,
+    mut digest_prefix: impl FnMut(u64, &[crate::proto::SparseExtent]) -> crate::proto::ContentDigest,
+) -> anyhow::Result<u64> {
+    let full_len = u64::from(*len);
+    let mut assigned = range.lock().unwrap();
+    let mut verified = false;
+    loop {
+        anyhow::ensure!(
+            assigned.pos == off,
+            "streamed block does not match the scheduler position"
+        );
+        let claimed = full_len.min(assigned.end - assigned.pos);
+        if claimed == 0 || claimed == full_len {
+            assigned.pos += claimed;
+            return Ok(claimed);
+        }
+
+        drop(assigned);
+        if !verified {
+            anyhow::ensure!(
+                digest_prefix(full_len, extents) == *hash,
+                "streamed block hash mismatch before splitting"
+            );
+            verified = true;
+        }
+        let prefix_hash = digest_prefix(claimed, extents);
+        assigned = range.lock().unwrap();
+        anyhow::ensure!(
+            assigned.pos == off,
+            "streamed block does not match the scheduler position"
+        );
+        if claimed != full_len.min(assigned.end - assigned.pos) {
+            continue;
+        }
+        assigned.pos += claimed;
+        drop(assigned);
+        let claimed_u32 = claimed as u32;
+        extents.retain_mut(|extent| {
+            if extent.off >= claimed_u32 {
+                return false;
+            }
+            let max_data = (claimed_u32 - extent.off) as usize;
+            if extent.data.len() > max_data {
+                extent.data.truncate(max_data);
+            }
+            true
+        });
+        *len = claimed_u32;
         *hash = prefix_hash;
         return Ok(claimed);
     }

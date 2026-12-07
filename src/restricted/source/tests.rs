@@ -845,7 +845,7 @@ fn a_linked_home_reads_relative_sources_without_following_links() {
         let request = read(Some(roots[0].selection.clone()), 8);
         worker.authorize(&request).unwrap();
         match ops.handle(&request) {
-            Response::Block { data, .. } => Some(data),
+            Response::Block { data, .. } => Some(data.into_vec()),
             _ => None,
         }
     };
