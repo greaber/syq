@@ -184,7 +184,7 @@ with pathlib.Path(os.environ["FIXTURE_LOG"]).open("a") as log:
         sys.exit(int(os.environ.get("FIXTURE_FETCH_STATUS", "0")))
     log.write(json.dumps({{"cwd": os.getcwd(), "env": {{
         key: value for key, value in os.environ.items()
-        if key.endswith(("apple-darwin", "apple_darwin"))}}}}) + "\\n")
+        if key == "CC_KNOWN_WRAPPER_CUSTOM" or key.endswith(("apple-darwin", "apple_darwin"))}}}}) + "\\n")
 sys.exit(int(os.environ.get("FIXTURE_CARGO_STATUS", "0")))
 '''
 
@@ -234,10 +234,13 @@ class MacosLintTests(unittest.TestCase):
         # Every spelling cc-rs checks first, so a caller's compiler cannot win.
         stubs = {f"{variable}_{target}" for variable in ("CC", "CXX", "AR")
                  for target in ("aarch64-apple-darwin", "aarch64_apple_darwin")}
+        self.assertEqual(cargo["env"].pop("CC_KNOWN_WRAPPER_CUSTOM"), "true")
         self.assertEqual(set(cargo["env"]), stubs)
-        for path in cargo["env"].values():
-            self.assertEqual(subprocess.run([path]).returncode, 0)
-            self.assertEqual(Path(path).name, "true")
+        for name, value in cargo["env"].items():
+            command = [value] if name.startswith("AR_") else value.split()
+            self.assertEqual([Path(arg).name for arg in command],
+                             ["true"] if name.startswith("AR_") else ["true", "true"])
+            self.assertEqual(subprocess.run(command).returncode, 0)
 
     def test_installed_components_are_not_added_again(self):
         result, calls = self.lint(FIXTURE_INSTALLED="clippy-x86_64-unknown-linux-gnu "

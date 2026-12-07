@@ -53,9 +53,12 @@ def main():
     # Build scripts compile C for the target, which needs Apple's SDK. Checking
     # never links those objects, so a compiler that writes nothing suffices.
     environment = dict(os.environ)
-    for variable in ("CC", "CXX", "AR"):
+    # Give cc-rs an explicit no-op wrapper for the target compilers. Otherwise
+    # it also wraps them in Cargo's sccache, which cannot identify true as a compiler.
+    environment["CC_KNOWN_WRAPPER_CUSTOM"] = "true"
+    for variable, command in (("CC", "true true"), ("CXX", "true true"), ("AR", shutil.which("true"))):
         for suffix in (TARGET, TARGET.replace("-", "_")):
-            environment[f"{variable}_{suffix}"] = shutil.which("true")
+            environment[f"{variable}_{suffix}"] = command
     print(f"Linting every Rust target for {TARGET}", file=sys.stderr, flush=True)
     status, _ = children.run("cargo", "clippy", "--locked", "--all-targets", "--all-features",
                              "--target", TARGET, "--", "-D", "warnings", env=environment)
