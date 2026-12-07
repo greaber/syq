@@ -1381,10 +1381,8 @@ impl Engine {
             // A check is a request like any other: the request limit bounds
             // it, and its completion counts as progress. Ask for full-object
             // provider checksums only when a matching-size file could be compared.
-            let ask_checksums = self.authorization.is_none()
+            let ask_checksums = self.uses_provider_checksums()
                 && source.kind() == ObjectKind::File
-                && !self.args.ignore_existing
-                && self.args.if_exists != Some(crate::cli::IfExists::Error)
                 && match listed {
                     Listed::Unknown => true,
                     Listed::Absent => false,
@@ -2283,9 +2281,7 @@ impl Engine {
                         copy_source = self.copy_head(source_bucket, &selector.0, false).await?;
                         exact = copy_source.as_ref().map(|(object, _)| object.clone());
                     } else {
-                        let ask_checksums = self.authorization.is_none()
-                            && !self.args.ignore_existing
-                            && self.args.if_exists != Some(crate::cli::IfExists::Error);
+                        let ask_checksums = self.uses_provider_checksums();
                         let _slot = self.tuning.requests.acquire().await;
                         exact = client::head_with_checksums(
                             &self.client,
@@ -2912,9 +2908,7 @@ impl Engine {
         } else {
             // The check is a request like any other, within the same limit;
             // its slot is free again before a transfer takes one.
-            let ask_checksums = self.authorization.is_none()
-                && !self.args.ignore_existing
-                && self.args.if_exists != Some(crate::cli::IfExists::Error)
+            let ask_checksums = self.uses_provider_checksums()
                 && existing.is_some_and(|m| m.is_file() && m.len == job.size);
             let _slot = self.tuning.requests.acquire().await;
             client::head_with_checksums(
@@ -3083,12 +3077,16 @@ impl Engine {
             unchanged = !self.args.checksum
                 && explicit.mtime.is_none()
                 && (m.mtime, m.mtime_nsec) == source_time;
-            if !unchanged
-                && (self.args.checksum
-                    || self.args.protects_existing_contents()
-                    || self.stored_comparison_hash(&object).is_some())
-            {
-                checked = self.verify_download(root, &path, &object).await?;
+            let requested = self.args.checksum || self.args.protects_existing_contents();
+            if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
+                checked = match self.verify_download(root, &path, &object).await {
+                    Ok(checked) => checked,
+                    // An automatic check only saves a download: a file it
+                    // cannot read, such as one without read permission, is
+                    // replaced instead.
+                    Err(_) if !requested => None,
+                    Err(e) => return Err(e),
+                };
                 unchanged = checked.is_some();
             }
         }
@@ -3995,13 +3993,24 @@ impl Engine {
         Ok(LocalReplacement::Done(object.size))
     }
 
+    /// Whether comparisons may use a full-object checksum S3 reports for an
+    /// object without a stored syq hash. S3-compatible services need not check
+    /// such a checksum against the bytes they store, so only the default
+    /// quick-check, which already trusts size and timestamp, relies on one.
+    /// `--hash` and `--if-exists=error-if-different` read the object instead.
+    fn uses_provider_checksums(&self) -> bool {
+        self.authorization.is_none()
+            && !self.args.ignore_existing
+            && !self.args.checksum
+            && !self.args.protects_existing_contents()
+    }
+
     fn stored_comparison_hash<'a>(
         &self,
         object: &'a Object,
     ) -> Option<(ComparisonAlgorithm, &'a str)> {
-        // Explicit --hash / compare selects the comparison algorithm for syq's
-        // stored user metadata. Automatic comparisons can reuse any stored
-        // whole-file hash.
+        // Explicit --hash selects the comparison algorithm. Automatic comparisons
+        // can reuse any supported stored whole-file hash.
         if let Some(metadata) = object.metadata.as_ref() {
             if let Some(hash) = metadata.hash.as_deref() {
                 if !self.args.checksum || metadata.hash_algorithm == self.args.hash_algorithm {
@@ -4009,31 +4018,20 @@ impl Engine {
                 }
             }
         }
-        // Full-object provider SHA-256 is cryptographic and service-validated,
-        // so use it for automatic checks, error-if-different, plain --hash, and
-        // explicit compare=sha256, while honoring any other explicit compare=.
-        let explicit_compare = self
-            .args
-            .integrity_checking
-            .and_then(|checks| checks.compare)
-            .flatten();
-        let allow_provider_sha256 = !self.args.checksum
-            || explicit_compare.is_none()
-            || explicit_compare == Some(HashAlgorithm::Sha256);
-        if allow_provider_sha256 {
-            if let Some(sha256) = object.checksums.sha256.as_deref() {
-                return Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), sha256));
-            }
+        if !self.uses_provider_checksums() {
+            return None;
         }
-        // Full-object CRC64NVME is non-cryptographic (64-bit), so restrict it
-        // to default timestamp-mismatch quick-checks; never use it for --hash
-        // or --if-exists=error-if-different.
-        if !self.args.checksum && !self.args.protects_existing_contents() {
-            if let Some(crc64) = object.checksums.crc64_nvme.as_deref() {
-                return Some((ComparisonAlgorithm::Crc64Nvme, crc64));
-            }
-        }
-        None
+        let checksums = &object.checksums;
+        checksums
+            .sha256
+            .as_deref()
+            .map(|sha256| (ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), sha256))
+            .or_else(|| {
+                checksums
+                    .crc64_nvme
+                    .as_deref()
+                    .map(|crc64| (ComparisonAlgorithm::Crc64Nvme, crc64))
+            })
     }
     async fn remote_hash_as(&self, object: &Object, algorithm: HashAlgorithm) -> Result<String> {
         let mut slot = self.tuning.requests.acquire().await;
@@ -4687,55 +4685,35 @@ mod tests {
         let compare_blake3 = engine_with(&["--integrity-checking=compare=blake3"]);
         let compare_sha256 = engine_with(&["--integrity-checking=compare=sha256"]);
 
-        // Syq metadata wins over provider checksums when allowed.
+        let strict = [&error_if_diff, &hash, &compare_blake3, &compare_sha256];
+
+        // A stored syq hash wins over provider checksums; --hash still needs
+        // the algorithm it compares with.
         let both = make_object(
             Some((HashAlgorithm::Blake3, "b3")),
             Some("s256"),
             Some("c64"),
         );
-        assert_eq!(
-            default.stored_comparison_hash(&both),
-            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Blake3), "b3"))
-        );
-        assert_eq!(
-            hash.stored_comparison_hash(&both),
-            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Blake3), "b3"))
-        );
-        assert_eq!(
-            compare_sha256.stored_comparison_hash(&both),
-            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), "s256"))
-        );
+        let blake3 = Some((ComparisonAlgorithm::Hash(HashAlgorithm::Blake3), "b3"));
+        for engine in [&default, &error_if_diff, &hash, &compare_blake3] {
+            assert_eq!(engine.stored_comparison_hash(&both), blake3);
+        }
+        assert_eq!(compare_sha256.stored_comparison_hash(&both), None);
 
-        // External object with full-object SHA-256 and CRC64NVME: SHA-256 wins and works for --hash.
+        // Only the default quick-check trusts provider checksums: SHA-256 first.
         let sha_and_crc = make_object(None, Some("s256"), Some("c64"));
         assert_eq!(
             default.stored_comparison_hash(&sha_and_crc),
             Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), "s256"))
         );
-        assert_eq!(
-            error_if_diff.stored_comparison_hash(&sha_and_crc),
-            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), "s256"))
-        );
-        assert_eq!(
-            hash.stored_comparison_hash(&sha_and_crc),
-            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), "s256"))
-        );
-        assert_eq!(
-            compare_sha256.stored_comparison_hash(&sha_and_crc),
-            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), "s256"))
-        );
-        // Explicit compare=blake3 still requires BLAKE3.
-        assert_eq!(compare_blake3.stored_comparison_hash(&sha_and_crc), None);
-
-        // External object with only CRC64NVME: only default timestamp-mismatch quick-checks use it.
         let crc_only = make_object(None, None, Some("c64"));
         assert_eq!(
             default.stored_comparison_hash(&crc_only),
             Some((ComparisonAlgorithm::Crc64Nvme, "c64"))
         );
-        assert_eq!(error_if_diff.stored_comparison_hash(&crc_only), None);
-        assert_eq!(hash.stored_comparison_hash(&crc_only), None);
-        assert_eq!(compare_blake3.stored_comparison_hash(&crc_only), None);
-        assert_eq!(compare_sha256.stored_comparison_hash(&crc_only), None);
+        for engine in strict {
+            assert_eq!(engine.stored_comparison_hash(&sha_and_crc), None);
+            assert_eq!(engine.stored_comparison_hash(&crc_only), None);
+        }
     }
 }

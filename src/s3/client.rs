@@ -809,17 +809,24 @@ pub(super) async fn head_with_checksums(
         .transpose()
 }
 
-/// Read metadata, optionally probing checksum support for comparisons.
-/// Admission is controlled by the caller so ordinary HEAD behavior is unchanged.
+/// Read metadata, optionally asking for full-object checksums for comparisons.
+/// Only a service that answers NotImplemented (501) is asked again without
+/// them, and not asked again in this run: a refused or throttled HEAD stays
+/// final, as it is without checksums. Admission is controlled by the caller so
+/// ordinary HEAD behavior is unchanged.
 pub(super) async fn head_output(
     client: &Client,
     bucket: &str,
     key: &str,
     unsupported: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
-    head_output_labeled(client, bucket, key, unsupported, "S3 HEAD").await
+    head_output_labeled(client, bucket, key, unsupported, "S3 HEAD", &[501]).await
 }
 
+/// Read a server copy's source or destination metadata, optionally probing
+/// checksum support. A checksum-mode HEAD that S3 rejects as a bad request or
+/// denies, as it can for an object encrypted with a KMS key the caller cannot
+/// use to decrypt, is asked again without checksums.
 pub(super) async fn copy_head_output(
     client: &Client,
     bucket: &str,
@@ -831,7 +838,15 @@ pub(super) async fn copy_head_output(
     } else {
         "S3 HEAD"
     };
-    head_output_labeled(client, bucket, key, unsupported, operation).await
+    head_output_labeled(
+        client,
+        bucket,
+        key,
+        unsupported,
+        operation,
+        &[400, 403, 501],
+    )
+    .await
 }
 
 async fn head_output_labeled(
@@ -840,6 +855,7 @@ async fn head_output_labeled(
     key: &str,
     unsupported: Option<&std::sync::atomic::AtomicBool>,
     operation: &str,
+    retry_without_checksums: &[u16],
 ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
     use aws_sdk_s3::types::ChecksumMode;
     use std::sync::atomic::Ordering::Relaxed;
@@ -858,7 +874,7 @@ async fn head_output_labeled(
         Err(e)
             if checksums
                 && e.raw_response()
-                    .is_some_and(|r| matches!(r.status().as_u16(), 400 | 403 | 501)) =>
+                    .is_some_and(|r| retry_without_checksums.contains(&r.status().as_u16())) =>
         {
             // Only NotImplemented establishes an unsupported capability. Generic
             // bad requests and access denials can depend on the object or request.

@@ -396,8 +396,10 @@ impl AlignedPool {
         self.idle.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn take(&'static self) -> Result<Aligned> {
-        // Release the lock before allocating a new buffer.
-        let raw = match self.idle().pop() {
+        // A scrutinee's guard would live through the match: release the lock
+        // before allocating and zeroing a new buffer.
+        let popped = self.idle().pop();
+        let raw = match popped {
             Some(raw) => raw,
             None => RawAligned::new(DIRECT_CHUNK)?,
         };

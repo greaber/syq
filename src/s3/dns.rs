@@ -20,29 +20,46 @@ const CACHE_CAPACITY: usize = 64;
 // The system resolver does not expose record TTLs.
 const CACHE_TTL: Duration = Duration::from_secs(5);
 
+/// One answer, handed out with each address family's addresses in turn, so
+/// connections spread over a service's addresses. Each position keeps the
+/// family the resolver gave it: the connector prefers the first address's
+/// family (Happy Eyeballs), which rotation must not change.
 #[derive(Debug)]
 struct Resolved {
     addresses: Vec<IpAddr>,
+    v4: Vec<IpAddr>,
+    v6: Vec<IpAddr>,
     next: AtomicUsize,
 }
 
 impl Resolved {
     fn new(addresses: Vec<IpAddr>) -> Self {
+        let (v4, v6) = addresses.iter().partition(|ip| ip.is_ipv4());
         Self {
             addresses,
+            v4,
+            v6,
             next: AtomicUsize::new(0),
         }
     }
 
     fn rotated(&self) -> Vec<IpAddr> {
-        if self.addresses.len() <= 1 {
+        if self.v4.len() <= 1 && self.v6.len() <= 1 {
             return self.addresses.clone();
         }
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.addresses.len();
-        let mut rotated = Vec::with_capacity(self.addresses.len());
-        rotated.extend_from_slice(&self.addresses[start..]);
-        rotated.extend_from_slice(&self.addresses[..start]);
-        rotated
+        fn rotate(family: &[IpAddr], turn: usize) -> impl Iterator<Item = IpAddr> + '_ {
+            let (front, back) = family.split_at(turn % family.len().max(1));
+            back.iter().chain(front).copied()
+        }
+        let turn = self.next.fetch_add(1, Ordering::Relaxed);
+        let (mut v4, mut v6) = (rotate(&self.v4, turn), rotate(&self.v6, turn));
+        self.addresses
+            .iter()
+            .map(|ip| {
+                let family = if ip.is_ipv4() { &mut v4 } else { &mut v6 };
+                family.next().expect("one address per position")
+            })
+            .collect()
     }
 }
 
@@ -417,6 +434,73 @@ mod tests {
             vec![ips[0], ips[1], ips[2]]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn mixed_family_answers_rotate_within_each_family_in_place() {
+        let ips =
+            |list: &[&str]| -> Vec<IpAddr> { list.iter().map(|ip| ip.parse().unwrap()).collect() };
+        // IPv6 first, as getaddrinfo commonly sorts them: the first address
+        // stays IPv6 and each family's addresses take turns at its positions.
+        let resolved = Resolved::new(ips(&[
+            "2001:db8::1",
+            "2001:db8::2",
+            "10.0.0.1",
+            "10.0.0.2",
+            "10.0.0.3",
+        ]));
+        let turns: Vec<_> = (0..6).map(|_| resolved.rotated()).collect();
+        assert_eq!(turns[0], resolved.addresses);
+        assert_eq!(
+            turns[1],
+            ips(&[
+                "2001:db8::2",
+                "2001:db8::1",
+                "10.0.0.2",
+                "10.0.0.3",
+                "10.0.0.1"
+            ])
+        );
+        assert_eq!(
+            turns[2],
+            ips(&[
+                "2001:db8::1",
+                "2001:db8::2",
+                "10.0.0.3",
+                "10.0.0.1",
+                "10.0.0.2"
+            ])
+        );
+        let mut first_v6 = HashMap::new();
+        let mut first_v4 = HashMap::new();
+        for turn in &turns {
+            let mut sorted = turn.clone();
+            sorted.sort();
+            let mut all = resolved.addresses.clone();
+            all.sort();
+            assert_eq!(sorted, all);
+            for (ip, original) in turn.iter().zip(&resolved.addresses) {
+                assert_eq!(ip.is_ipv4(), original.is_ipv4());
+            }
+            *first_v6.entry(turn[0]).or_insert(0) += 1;
+            *first_v4.entry(turn[2]).or_insert(0) += 1;
+        }
+        assert!(first_v6.values().all(|&n| n == 3), "{first_v6:?}");
+        assert!(first_v4.values().all(|&n| n == 2), "{first_v4:?}");
+
+        // Interleaved families and one IPv4 first keep that pattern too.
+        let resolved = Resolved::new(ips(&["10.0.0.1", "2001:db8::1", "10.0.0.2", "2001:db8::2"]));
+        assert_eq!(resolved.rotated(), resolved.addresses);
+        assert_eq!(
+            resolved.rotated(),
+            ips(&["10.0.0.2", "2001:db8::2", "10.0.0.1", "2001:db8::1"])
+        );
+
+        // One address per family has nothing to rotate.
+        let resolved = Resolved::new(ips(&["2001:db8::1", "10.0.0.1"]));
+        for _ in 0..3 {
+            assert_eq!(resolved.rotated(), resolved.addresses);
+        }
     }
 
     #[tokio::test(start_paused = true)]

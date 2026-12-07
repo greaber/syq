@@ -879,17 +879,15 @@ fn previews_create_nothing_to_learn_file_owners() {
 }
 
 #[test]
-fn provider_full_object_sha256_avoids_reading_or_rewriting_external_objects() {
+fn provider_full_object_sha256_only_decides_default_quick_checks() {
     for direction in ["download", "upload"] {
+        // --hash and --if-exists=error-if-different read the object rather
+        // than trust a checksum the service may never have validated.
         for (extra, expect_get_on_match, expect_get_on_diff) in [
             (&[][..], false, direction == "download"),
-            (&["--if-exists=error-if-different"][..], false, false),
-            (&["--hash"][..], false, direction == "download"),
-            (
-                &["--integrity-checking=compare=sha256"][..],
-                false,
-                direction == "download",
-            ),
+            (&["--if-exists=error-if-different"][..], true, true),
+            (&["--hash"][..], true, true),
+            (&["--integrity-checking=compare=sha256"][..], true, true),
             (&["--integrity-checking=compare=blake3"][..], true, true),
         ] {
             for different in [false, true] {
@@ -995,6 +993,32 @@ fn provider_full_object_crc64nvme_only_decides_default_timestamp_mismatch() {
             server.gate.0.load(Ordering::Relaxed),
             "{direction} must ignore COMPOSITE checksums"
         );
+    }
+}
+
+#[test]
+fn automatic_download_check_replaces_an_unreadable_file() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root can read anything
+    }
+    // A stored syq hash and a provider checksum each start an automatic check.
+    for fault in [
+        "existing-policy-hash-blake3",
+        "existing-policy-provider-sha256",
+    ] {
+        let temp = test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        let local = temp.path().join("local");
+        file(&local, b"change", 20);
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o200)).unwrap();
+        let output = server.cp(
+            temp.path(),
+            &["--from", "s3://bucket", "object", "--as", "local"],
+        );
+        assert!(output.status.success(), "{fault}: {}", output_text(&output));
+        assert!(server.gate.0.load(Ordering::Relaxed), "{fault}");
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&local).unwrap(), b"stored", "{fault}");
     }
 }
 
