@@ -42,11 +42,11 @@ source = "https://github.com/RsyncProject/rsync/security/advisories/GHSA-phxh-hj
 title = "Raced ACL/xattr application could modify an inode outside the destination"
 priority = "critical"
 impact = "security"
-status = "not-applicable"
-claim = "Metadata application must remain bound to the intended destination inode."
+status = "covered"
+claim = "A destination symlink must not redirect ACL or xattr changes outside the destination tree."
 compat_tests = []
-local_tests = []
-note = "SYQ does not implement ACL or xattr preservation, the vulnerable metadata classes. This entry prevents that exclusion from being mistaken for an unreviewed gap if those features are added later."
+local_tests = ["xattr_repair_refuses_a_destination_replaced_with_a_symlink", "acl_and_xattr_repair_refuse_raced_file_and_parent_symlinks", "directory_acl_and_xattr_refuse_raced_symlink_and_parent_swap", "symlink_and_fifo_acl_and_xattr_never_reach_outside_target", "acl_and_xattr_repair_replace_planted_hardlink_without_touching_outside", "inplace_and_staged_acl_xattr_stay_confined_on_symlink_swap", "macos_acl_and_xattr_repair_refuse_raced_file_and_parent_symlinks", "macos_directory_acl_and_xattr_refuse_raced_symlink_and_parent_swap", "macos_symlink_and_fifo_acl_and_xattr_never_reach_outside_target", "macos_acl_and_xattr_repair_replace_planted_hardlink_without_touching_outside", "macos_inplace_and_staged_acl_xattr_stay_confined_on_symlink_swap"]
+note = "SYQ preserves ACLs and xattrs on Linux and macOS strictly through descriptors resolved beneath the retained destination root without following descendant symlinks: /proc/thread-self/fd/<fd> on Linux (including O_PATH|O_NOFOLLOW handles) and f*xattr/acl_*_fd_np/fchmodx_np on macOS (O_EVTONLY|O_SYMLINK for symlinks). Existing regular files are modified in place only when fsops::vouch accepts them (nlink == 1 on trusted-link-count filesystems), otherwise replaced via staging; symlinks and special nodes are recreated for ACL or xattr changes at a temporary name inside the pinned parent. Upstream acl-symlink-race requires rsync daemon mode and copy-xattrs-symlink-race requires --copy-dest, so executable coverage lives in deterministic Linux and macOS local tests."
 
 [[regressions]]
 id = "rsync-source-change-size-continues"
