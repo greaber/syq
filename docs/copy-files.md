@@ -30,7 +30,9 @@ HTTP(S) redirects and refuses a redirect from HTTPS to HTTP. It checks the
 advertised length before publishing the file. When the server supplies a strong
 ETag or a Last-Modified time on HEAD, syq uses it to request the same
 representation on GET. A Last-Modified time on GET becomes the file's timestamp.
-HTTP URLs are read-only.
+A file the download replaces keeps its permissions, except set-ID bits.
+HTTP URLs are read-only. To copy a local path that starts with `http://` or
+`https://`, write it as `./http://…` or `./https://…`.
 
 ## See where files go
 

@@ -319,11 +319,8 @@ impl Engine {
                             if retryable(&e) {
                                 retry_delay = Some(crate::s3::retry::error_delay(attempt, &e));
                                 anyhow::Error::new(e.into_service_error())
-                            } else if e
-                                .as_service_error()
-                                .is_some_and(|e| e.is_invalid_object_state())
-                            {
-                                Permanent(client::get_error(e).to_string()).into()
+                            } else if client::archived(&e) {
+                                client::Archived.into()
                             } else if crate::s3::retry::permanent(&e) {
                                 // Fail with the message a retried failure ends with.
                                 unanswerable = true;
@@ -336,10 +333,9 @@ impl Engine {
                                 .into()
                             }
                         })?;
-                    client::check_get(
-                        &object.key,
+                    client::check_version(
                         self.options.source_version.as_deref(),
-                        &response,
+                        response.version_id(),
                     )
                     .map_err(|error| Permanent(error.to_string()))?;
                     answered = true;
@@ -509,11 +505,7 @@ impl Engine {
                     self.outage.responded();
                     return Ok(hash);
                 }
-                Err(e)
-                    if attempt < self.options.retries
-                        && !unanswerable
-                        && e.downcast_ref::<Permanent>().is_none() =>
-                {
+                Err(e) if attempt < self.options.retries && !unanswerable && !permanent(&e) => {
                     output.flush().await?;
                     self.check_cancelled()?;
                     if e.downcast_ref::<SlowRead>().is_none() {
@@ -539,14 +531,19 @@ impl Engine {
                     // A permanent GET error is still an answer from the service;
                     // a GET that never reached it says nothing about it.
                     if !unanswerable {
-                        self.outage
-                            .failed(!answered && e.downcast_ref::<Permanent>().is_none());
+                        self.outage.failed(!answered && !permanent(&e));
                     }
                     return Err(e);
                 }
             }
         }
     }
+}
+
+/// A GET error that no resend can fix, although the service answered.
+fn permanent(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Permanent>().is_some()
+        || error.downcast_ref::<client::Archived>().is_some()
 }
 
 fn flush_fragments(batch: &mut Vec<bytes::Bytes>, fragments: &mut bytes::BytesMut) {

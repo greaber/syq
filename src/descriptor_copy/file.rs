@@ -594,7 +594,14 @@ pub(crate) fn write_local_stream(
     {
         return Ok(None);
     }
-    let size = write(&mut slot.as_mut().context("missing local download stage")?.file)?;
+    let stage = slot.as_mut().context("missing local download stage")?;
+    // The replacement is a new file owned by this process. An existing
+    // file's set-ID bits would make a downloaded program run as its owner.
+    if let Some(destination) = &mut stage.destination {
+        destination.mode &= !0o6000;
+        destination.replaced = None;
+    }
+    let size = write(&mut stage.file)?;
     FileSession::handle(
         &mut slot,
         &Operation::Finish { entry: 0, size },

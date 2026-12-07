@@ -691,6 +691,35 @@ fn native_rm_named_paths_use_existing_file_selector_and_preserve_s3_marker_keys(
 }
 
 #[test]
+fn pinned_s3_copy_source_keeps_its_exact_key() {
+    // Copy selectors drop a trailing slash; a pinned marker key must not
+    // silently become another object's key.
+    for placement in [["--as", "out"], ["--as-fd", "1"]] {
+        let mut argv = vec!["--from=s3://bucket", "reports/", "--s3-version-id=v"];
+        argv.extend(placement);
+        let error = parse_native_copy(
+            &argv
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("trailing /"), "{error}");
+    }
+    let argv = [
+        "--from=s3://bucket",
+        "reports",
+        "--s3-version-id=v",
+        "--as",
+        "out",
+    ]
+    .map(std::ffi::OsString::from);
+    let args = parse_native_copy(&argv).unwrap();
+    assert_eq!(args.locations[0].path, b"reports");
+}
+
+#[test]
 fn native_rm_lowers_remote_helper_selection() {
     let argv = ["--on=backup", "--syq-path=/opt/syq", "old"].map(std::ffi::OsString::from);
     let args = parse_native_rm(&argv).unwrap();

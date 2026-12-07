@@ -1,7 +1,12 @@
 //! Download one HTTP resource into a staged local file.
+use crate::process::signals;
 use crate::{cli::Args, descriptor_copy::StreamPlacement};
 use anyhow::{bail, ensure, Context, Result};
 use http::{header, HeaderName, HeaderValue, Response, StatusCode};
+use std::sync::{
+    atomic::{AtomicBool, Ordering::Relaxed},
+    Arc,
+};
 use std::time::Duration;
 use url::Url;
 
@@ -36,23 +41,23 @@ fn redirect(from: &Url, location: &str) -> Result<Url> {
     Ok(next)
 }
 
-/// Conditional headers identify the representation inspected at this URL.
-/// A redirect starts a request for a different resource.
+/// Follow redirects from `url`. `condition` identifies the representation a
+/// HEAD inspected at one URL, so it goes only to a request for that URL.
 fn request(
     agent: &ureq::Agent,
     url: &mut Url,
     head: bool,
-    mut condition: Option<(HeaderName, HeaderValue)>,
-    redirects: &mut usize,
+    condition: Option<(&Url, &(HeaderName, HeaderValue))>,
 ) -> Result<Response<ureq::Body>> {
+    let mut redirects = 0;
     loop {
         let mut req = if head {
             agent.head(url.as_str())
         } else {
             agent.get(url.as_str())
         };
-        if let Some((name, value)) = condition.take() {
-            req = req.header(name, value);
+        if let Some((_, (name, value))) = condition.filter(|(target, _)| *target == url) {
+            req = req.header(name.clone(), value.clone());
         }
         let response = req
             .header(header::ACCEPT_ENCODING, "identity")
@@ -61,8 +66,8 @@ fn request(
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             return Ok(response);
         }
-        ensure!(*redirects < 10, "HTTP source exceeded 10 redirects");
-        *redirects += 1;
+        ensure!(redirects < 10, "HTTP source exceeded 10 redirects");
+        redirects += 1;
         *url = redirect(
             url,
             response
@@ -72,6 +77,22 @@ fn request(
                 .to_str()?,
         )?;
     }
+}
+
+/// The condition that asks GET for the representation HEAD inspected: a
+/// strong ETag, or else a valid Last-Modified time.
+fn validator(headers: &http::HeaderMap) -> Option<(HeaderName, HeaderValue)> {
+    if let Some(tag) = headers
+        .get(header::ETAG)
+        .filter(|tag| tag.as_bytes().starts_with(b"\""))
+    {
+        return Some((header::IF_MATCH, tag.clone()));
+    }
+    last_modified(headers)?;
+    Some((
+        header::IF_UNMODIFIED_SINCE,
+        headers[header::LAST_MODIFIED].clone(),
+    ))
 }
 
 fn last_modified(headers: &http::HeaderMap) -> Option<i64> {
@@ -110,50 +131,43 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
         .timeout_per_read(Some(Duration::from_secs(60)))
         .build()
         .new_agent();
-    let mut url = plan.url;
-    let mut redirects = 0;
-    let head = request(&agent, &mut url, true, None, &mut redirects)?;
+    let mut inspected_url = plan.url.clone();
+    let head = request(&agent, &mut inspected_url, true, None)?;
     // GET-only signed URLs can reject HEAD with 403, even when GET is
     // permitted. The GET response is authoritative if HEAD was unavailable.
     let inspected = (head.status() == StatusCode::OK).then_some(head);
     let mut inspected_length = None;
-    let mut response = match inspected {
+    let response = match inspected {
         Some(head) if args.dry_run => head,
         inspected => {
-            let condition = inspected.as_ref().and_then(|response| {
-                let headers = response.headers();
-                if let Some(tag) = headers
-                    .get(header::ETAG)
-                    .filter(|tag| tag.as_bytes().starts_with(b"\""))
-                {
-                    Some((header::IF_MATCH, tag.clone()))
-                } else {
-                    last_modified(headers)?;
-                    Some((
-                        header::IF_UNMODIFIED_SINCE,
-                        headers[header::LAST_MODIFIED].clone(),
-                    ))
-                }
-            });
-            let inspected_url = url.clone();
-            let get = request(&agent, &mut url, false, condition.clone(), &mut redirects)?;
+            let condition = inspected.as_ref().and_then(|r| validator(r.headers()));
+            // GET starts at the URL the user named. When its redirects reach
+            // another resource than HEAD's did, what HEAD reported describes
+            // that other resource and does not apply.
+            let mut url = plan.url.clone();
+            let get = request(
+                &agent,
+                &mut url,
+                false,
+                condition.as_ref().map(|c| (&inspected_url, c)),
+            )?;
             if get.status() == StatusCode::PRECONDITION_FAILED {
                 bail!("HTTP source changed between HEAD and GET; retry the copy");
             }
             complete(get.status())?;
-            if let Some((head, (name, value))) =
-                inspected.zip(condition).filter(|_| inspected_url == url)
-            {
+            if let Some(head) = inspected.filter(|_| url == inspected_url) {
                 inspected_length = content_length(head.headers())?;
-                let header = if name == header::IF_MATCH {
-                    header::ETAG
-                } else {
-                    header::LAST_MODIFIED
-                };
-                ensure!(
-                    get.headers().get(header).is_none_or(|v| v == value),
-                    "HTTP source changed between HEAD and GET; retry the copy"
-                );
+                if let Some((name, value)) = &condition {
+                    let header = if name == header::IF_MATCH {
+                        header::ETAG
+                    } else {
+                        header::LAST_MODIFIED
+                    };
+                    ensure!(
+                        get.headers().get(header).is_none_or(|v| v == value),
+                        "HTTP source changed between HEAD and GET; retry the copy"
+                    );
+                }
             }
             get
         }
@@ -184,14 +198,18 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
         mtime,
         mtime_nsec: 0,
     });
+    // From here a private stage can exist. A signal ends the download through
+    // the error path, which removes it.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _signals = cancel_on_signals(&cancelled)?;
+    let body = response.into_body();
     let copied = crate::descriptor_copy::write_local_stream(
         args,
         &plan.destination,
         &plan.placement,
         metadata,
         |stage| {
-            let bytes = std::io::copy(&mut response.body_mut().as_reader(), stage)
-                .context("HTTP download did not complete")?;
+            let bytes = copy_body(body, stage, &cancelled)?;
             ensure!(
                 length.is_none_or(|size| bytes == size),
                 "HTTP download length differs from Content-Length"
@@ -209,6 +227,83 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn cancel_on_signals(
+    cancelled: &Arc<AtomicBool>,
+) -> std::io::Result<signals::Owned<signals::Registrations>> {
+    let mut handled = Vec::new();
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // An inherited ignored signal (nohup) stays ignored.
+        if !signals::inherited_is_ignored(signal)? {
+            handled.push(signal);
+        }
+    }
+    signals::owned(&handled, || {
+        let mut registrations = signals::Registrations::default();
+        for signal in &handled {
+            registrations.push(signal_hook::flag::register(*signal, cancelled.clone())?);
+        }
+        Ok(registrations)
+    })
+}
+
+/// Reads go in 256 KiB chunks.
+const CHUNK: usize = 256 * 1024;
+
+/// Copy the body into the stage. A reader thread does the network reads, so
+/// a signal during a stalled read still ends the download promptly; the
+/// thread ends with the process.
+fn copy_body(body: ureq::Body, stage: &mut std::fs::File, cancelled: &AtomicBool) -> Result<u64> {
+    use std::io::{ErrorKind, Read, Write};
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    let (sender, chunks) = sync_channel::<std::io::Result<Vec<u8>>>(2);
+    std::thread::Builder::new()
+        .name("http-download".into())
+        .spawn(move || {
+            let mut reader = body.into_reader();
+            loop {
+                let mut chunk = vec![0; CHUNK];
+                let mut filled = 0;
+                let result = loop {
+                    match reader.read(&mut chunk[filled..]) {
+                        Ok(0) => break Ok(()),
+                        Ok(read) => {
+                            filled += read;
+                            if filled == CHUNK {
+                                break Ok(());
+                            }
+                        }
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        Err(error) => break Err(error),
+                    }
+                };
+                chunk.truncate(filled);
+                let end = filled < CHUNK || result.is_err();
+                if filled > 0 && sender.send(Ok(chunk)).is_err() {
+                    return;
+                }
+                if let Err(error) = result {
+                    let _ = sender.send(Err(error));
+                }
+                if end {
+                    return;
+                }
+            }
+        })?;
+    let mut copied = 0;
+    loop {
+        ensure!(!cancelled.load(Relaxed), "HTTP download cancelled");
+        match chunks.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(chunk)) => {
+                stage.write_all(&chunk)?;
+                copied += chunk.len() as u64;
+            }
+            Ok(Err(error)) => return Err(error).context("HTTP download did not complete"),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(copied),
+        }
+    }
 }
 
 #[cfg(test)]

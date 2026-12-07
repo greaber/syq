@@ -607,6 +607,8 @@ signs nothing else:
 
 - **The bucket** the command names.
 - **The paths.** A download covers each source path and everything under it.
+  With `--s3-version-id`, it covers only that exact key at that version, and
+  so does the source side of a copy between two buckets.
   An upload whose sources the command names covers each source's own name
   inside the destination and everything under it: `syq cp project --to
   s3://bucket --into backups` covers `backups/project`, not the rest of

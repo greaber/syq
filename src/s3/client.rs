@@ -913,9 +913,13 @@ pub(super) async fn version_head_output(
     }
 }
 
+/// MinIO omits `x-amz-version-id` when it answers for the literal `null`
+/// version. Do not relax the match for any other version.
 pub(super) fn check_version(expected: Option<&str>, received: Option<&str>) -> Result<()> {
     anyhow::ensure!(
-        expected.is_none() || expected == received,
+        expected.is_none()
+            || expected == received
+            || (expected == Some("null") && received.is_none()),
         "S3 did not confirm the requested object version"
     );
     Ok(())
@@ -961,39 +965,93 @@ fn restore_status(header: Option<&str>, now: i64) -> RestoreStatus {
     }
 }
 
-pub(super) fn check_archive(
+/// S3 refused to read an archived object's content (GET, CopyObject or
+/// UploadPartCopy). [`archive_error`] explains it from the object's HEAD.
+#[derive(Debug)]
+pub(super) struct Archived;
+
+impl std::fmt::Display for Archived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("S3 object is archived. Request a restore if none is in progress, and retry after it completes")
+    }
+}
+
+impl std::error::Error for Archived {}
+
+/// Whether S3 refused a read because the object's content is archived.
+pub(super) fn archived<E: aws_sdk_s3::error::ProvideErrorMetadata, R>(
+    error: &aws_sdk_s3::error::SdkError<E, R>,
+) -> bool {
+    error
+        .as_service_error()
+        .and_then(|e| e.code())
+        .is_some_and(|code| matches!(code, "InvalidObjectState" | "ObjectNotInActiveTierError"))
+}
+
+/// Explain an archived read from the object's `x-amz-restore` status.
+fn archive_message(
     key: &str,
     class: Option<&aws_sdk_s3::types::StorageClass>,
     restore: Option<&str>,
-) -> Result<()> {
-    if let Some(class @ ("GLACIER" | "DEEP_ARCHIVE")) = class.map(|c| c.as_str()) {
-        match restore_status(restore, time::OffsetDateTime::now_utc().unix_timestamp()) {
-            RestoreStatus::Unavailable => bail!("S3 object {key:?} is in {class} storage. Request a restore and retry after it completes"),
-            RestoreStatus::InProgress => bail!("S3 object {key:?} is in {class} storage. A restore is in progress; retry after it completes"),
-            RestoreStatus::Restored => {}
-        }
+) -> anyhow::Error {
+    let class = class.map_or("archive", |c| c.as_str());
+    match restore_status(restore, time::OffsetDateTime::now_utc().unix_timestamp()) {
+        RestoreStatus::InProgress => anyhow::anyhow!(
+            "S3 object {key:?} is in {class} storage. A restore is in progress; retry after it completes"
+        ),
+        // A restore that reports complete but cannot be read has just expired.
+        RestoreStatus::Unavailable | RestoreStatus::Restored => anyhow::anyhow!(
+            "S3 object {key:?} is in {class} storage. Request a restore and retry after it completes"
+        ),
     }
-    Ok(())
 }
 
-pub(super) fn check_get(
+/// Replace an [`Archived`] refusal with what the object's HEAD says about its
+/// restore. Other errors pass through. Without `client` (requests signed
+/// elsewhere, which cannot sign an extra HEAD), the generic advice stays.
+pub(super) async fn archive_error(
+    error: anyhow::Error,
+    client: Option<&Client>,
+    bucket: &str,
     key: &str,
     version: Option<&str>,
-    output: &aws_sdk_s3::operation::get_object::GetObjectOutput,
-) -> Result<()> {
-    check_version(version, output.version_id())?;
-    check_archive(key, output.storage_class(), output.restore())
+) -> anyhow::Error {
+    if !error.chain().any(|cause| cause.is::<Archived>()) {
+        return error;
+    }
+    let Some(client) = client else {
+        return error;
+    };
+    match client
+        .head_object()
+        .bucket(bucket)
+        .key(key)
+        .set_version_id(version.map(str::to_owned))
+        .send()
+        .await
+    {
+        // A copy that updates only metadata reads the destination instead,
+        // so explain only an object that looks archived.
+        Ok(head)
+            if head.archive_status().is_some()
+                || head.restore().is_some()
+                || head
+                    .storage_class()
+                    .is_some_and(|c| matches!(c.as_str(), "GLACIER" | "DEEP_ARCHIVE")) =>
+        {
+            archive_message(key, head.storage_class(), head.restore())
+        }
+        _ => error,
+    }
 }
 
 pub(super) fn get_error(
     error: aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::get_object::GetObjectError>,
 ) -> anyhow::Error {
-    let service = error.into_service_error();
-    if service.is_invalid_object_state() {
-        anyhow::anyhow!("S3 object is archived. Check its restore status, request a restore if needed, and retry after it completes")
-    } else {
-        anyhow::Error::new(service).context("S3 GET failed")
+    if archived(&error) {
+        return Archived.into();
     }
+    anyhow::Error::new(error.into_service_error()).context("S3 GET failed")
 }
 
 pub(super) fn from_head(
@@ -1546,7 +1604,7 @@ fn merge_metadata_encryption(
 mod tests {
     #[test]
     fn archived_source_restore_status() {
-        use super::{check_archive, restore_status, RestoreStatus};
+        use super::{archive_message, restore_status, RestoreStatus};
         use aws_sdk_s3::types::StorageClass;
         for (header, expected) in [
             (None, RestoreStatus::Unavailable),
@@ -1561,14 +1619,25 @@ mod tests {
             ),
         ] {
             assert_eq!(restore_status(header, 1_700_000_000), expected);
-            for class in [StorageClass::Glacier, StorageClass::DeepArchive] {
-                assert_eq!(
-                    check_archive("key", Some(&class), header).is_ok(),
-                    expected == RestoreStatus::Restored
-                );
-            }
-            assert!(check_archive("key", Some(&StorageClass::GlacierIr), header).is_ok());
+            let message = archive_message("key", Some(&StorageClass::Glacier), header).to_string();
+            assert!(message.contains("GLACIER"), "{message}");
+            assert_eq!(
+                message.contains("A restore is in progress"),
+                expected == RestoreStatus::InProgress,
+                "{message}"
+            );
         }
+    }
+
+    #[test]
+    fn null_version_may_be_omitted_but_others_must_match() {
+        use super::check_version;
+        assert!(check_version(None, None).is_ok());
+        assert!(check_version(Some("null"), None).is_ok());
+        assert!(check_version(Some("null"), Some("null")).is_ok());
+        assert!(check_version(Some("v1"), Some("v1")).is_ok());
+        assert!(check_version(Some("v1"), None).is_err());
+        assert!(check_version(Some("null"), Some("v1")).is_err());
     }
 
     #[test]

@@ -249,11 +249,32 @@ impl Engine {
         )
         .await?;
         output
-            .map(|output| {
-                client::check_archive(key, output.storage_class(), output.restore())?;
+            .map(|mut output| {
+                // MinIO omits the header for the literal null version; later
+                // reads and signed requests still name the pinned version.
+                if let Some(version) = &self.options.source_version {
+                    output.version_id = Some(version.clone());
+                }
                 Ok((client::from_head(key, &output)?, output))
             })
             .transpose()
+    }
+
+    /// Explain a refused read of an archived source from its restore status.
+    pub(super) async fn archive_error(&self, key: &str, error: anyhow::Error) -> anyhow::Error {
+        let bucket = self
+            .options
+            .route
+            .source_bucket()
+            .unwrap_or(&self.options.bucket);
+        client::archive_error(
+            error,
+            self.authorization.is_none().then_some(&self.client),
+            bucket,
+            key,
+            self.options.source_version.as_deref(),
+        )
+        .await
     }
 
     pub(super) async fn server_copy(self: Arc<Self>) -> Result<()> {
@@ -324,10 +345,12 @@ impl Engine {
             parallel(prepared, workers, |(job, work)| {
                 let engine = self.clone();
                 async move {
-                    let result = engine
-                        .execute_copy(work)
-                        .await
-                        .map_err(|e| engine.copy_error(e));
+                    let result = match engine.execute_copy(work).await {
+                        Err(error) => {
+                            Err(engine.copy_error(engine.archive_error(&job.key, error).await))
+                        }
+                        result => result,
+                    };
                     engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
                     Ok(())
                 }
@@ -346,10 +369,12 @@ impl Engine {
                     // cancellation by one listing request.
                     let listed = listed.await;
                     engine.check_cancelled()?;
-                    let result = engine
-                        .copy_object(&mut job, listed)
-                        .await
-                        .map_err(|error| engine.copy_error(error));
+                    let result = match engine.copy_object(&mut job, listed).await {
+                        Err(error) => {
+                            Err(engine.copy_error(engine.archive_error(&job.key, error).await))
+                        }
+                        result => result,
+                    };
                     engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
                     Ok(())
                 }

@@ -392,7 +392,8 @@ fn copy_heading(id: &str) -> (&'static str, usize) {
         | "s3_header"
         | "s3_write_header"
         | "s3_directory_markers"
-        | "s3_retries" => ("S3 connection settings", 6),
+        | "s3_retries"
+        | "s3_version_id" => ("S3 connection settings", 6),
         "performance_tuning" | "resource_limits_arg" | "transfer_strategy" => {
             ("Performance and resource limits", 7)
         }

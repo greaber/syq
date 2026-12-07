@@ -1809,7 +1809,7 @@ impl NativeSourceArgs {
 
 #[derive(clap::Args, Debug)]
 struct NativeSelectionArgs {
-    /// Source endpoint ([USER@]HOST[:PORT], receiving name (@NAME), or s3://BUCKET); omitted means local
+    /// Source endpoint ([USER@]HOST[:PORT], receiving name (@NAME), s3://BUCKET, or an http(s):// URL to download); omitted means local
     #[arg(long, value_name = "ENDPOINT")]
     from: Option<String>,
     #[command(flatten)]
@@ -3067,6 +3067,24 @@ fn parse_native_copy_with_env(
     })?;
     validate_native_copy_argument_order(&matches)?;
     let parsed = NativeCopyCommand::from_arg_matches(&matches)?;
+    // Copy selectors drop a trailing slash, which would turn the marker key
+    // `reports/` into the object `reports` under the pinned version.
+    if matches.value_source("s3_version_id") == Some(clap::parser::ValueSource::CommandLine) {
+        if let Some(path) = parsed
+            .copy
+            .selection
+            .source
+            .selectors()
+            .into_iter()
+            .flatten()
+            .find(|path| path.as_bytes().ends_with(b"/"))
+        {
+            bail!(
+                "--s3-version-id selects one object key; remove the trailing / from {:?}",
+                path
+            );
+        }
+    }
     if let Some(url) = http_source_url(&parsed.copy)? {
         return parse_http_copy(parsed, &matches, url);
     }

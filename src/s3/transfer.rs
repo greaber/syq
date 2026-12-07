@@ -626,7 +626,12 @@ impl Engine {
                     async move {
                         engine.check_cancelled()?;
                         let result = match prepared {
-                            Ok(()) => engine.download(&mut job, &dst, dirs, service_time).await,
+                            Ok(()) => {
+                                match engine.download(&mut job, &dst, dirs, service_time).await {
+                                    Err(error) => Err(engine.archive_error(&job.key, error).await),
+                                    result => result,
+                                }
+                            }
                             Err(error) => Err(error),
                         }
                         .map_err(|error| {
@@ -2910,7 +2915,7 @@ impl Engine {
             None
         };
         let object = if let Some(output) = &initial {
-            client::check_get(&job.key, self.options.source_version.as_deref(), output)?;
+            client::check_version(self.options.source_version.as_deref(), output.version_id())?;
             let object = client::from_get(&job.key, job.size, part_size, output)?;
             if let Some(known) = job.source_object.as_deref() {
                 anyhow::ensure!(
@@ -3831,10 +3836,9 @@ impl Engine {
                     .send()
                     .await
                     .map_err(client::get_error)?;
-                client::check_get(
-                    &object.key,
+                client::check_version(
                     self.options.source_version.as_deref(),
-                    &response,
+                    response.version_id(),
                 )?;
                 response.body
             }
@@ -4062,7 +4066,7 @@ impl Engine {
             .send()
             .await
             .map_err(client::get_error)?;
-        client::check_get(&object.key, self.options.source_version.as_deref(), &output)?;
+        client::check_version(self.options.source_version.as_deref(), output.version_id())?;
         let mut body = output.body.into_async_read();
         let mut buffer = super::file_body::scratch();
         let mut hash = algorithm.hasher();
