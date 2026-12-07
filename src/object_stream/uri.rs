@@ -34,7 +34,7 @@ impl Object {
             .split_once('/')
             .context("object URI requires an exact key")?;
         let (store, key) = match scheme {
-            "gcs" => {
+            "gs" => {
                 ensure!(
                     (3..=222).contains(&name.len())
                         && bounded_name(name, b"-._")
@@ -82,8 +82,8 @@ impl Object {
                 );
                 (Store::S3(name.to_owned()), key)
             }
-            "gs" => bail!("use gcs://BUCKET/OBJECT for Google Cloud Storage"),
-            _ => bail!("expected a gcs://, az:// or s3:// object URI"),
+            "gcs" => bail!("use gs://BUCKET/OBJECT for Google Cloud Storage"),
+            _ => bail!("expected a gs://, az:// or s3:// object URI"),
         };
         let mut segments = Vec::new();
         for segment in key.split('/') {

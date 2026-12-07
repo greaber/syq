@@ -1,5 +1,5 @@
-use super::{environment, express, uri::service_url, Input, CHUNK, REQUEST_TIMEOUT};
-use anyhow::{anyhow, ensure, Context, Result};
+use super::{environment, express, uri::service_url, Input, REQUEST_TIMEOUT};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use aws_config::{profile::ProfileFileCredentialsProvider, provider_config::ProviderConfig};
 use aws_sdk_s3::{
     config::{
@@ -8,9 +8,13 @@ use aws_sdk_s3::{
     },
     error::{ProvideErrorMetadata, SdkError},
     primitives::ByteStream,
-    types::{BucketLocationConstraint, CompletedMultipartUpload, CompletedPart, SessionMode},
+    types::{
+        BucketLocationConstraint, ChecksumAlgorithm, ChecksumType, CompletedMultipartUpload,
+        CompletedPart, SessionMode,
+    },
     Client,
 };
+use aws_smithy_checksums::http::HttpChecksum;
 use aws_smithy_runtime_api::client::{
     interceptors::{context::BeforeDeserializationInterceptorContextRef, Intercept},
     orchestrator::HttpResponse,
@@ -85,19 +89,14 @@ impl S3Object {
             .region()
             .cloned()
             .unwrap_or_else(|| Region::new("us-east-1"));
-        let mut config = aws_sdk_s3::config::Builder::from(&shared)
+        let mut config = settings(aws_sdk_s3::config::Builder::from(&shared))
             .region(region.clone())
-            .retry_config(RetryConfig::disabled())
             .timeout_config(
                 TimeoutConfig::builder()
                     .connect_timeout(Duration::from_secs(15))
                     .operation_timeout(REQUEST_TIMEOUT)
                     .build(),
-            )
-            // The SDK's default fails a transfer after 20 s without progress.
-            // Input allows READ_TIMEOUT for each read and send instead.
-            .stalled_stream_protection(StalledStreamProtectionConfig::disabled())
-            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired);
+            );
         if let Some(profile) = profile {
             // Use this profile even when AWS_* keys are set, and assume its
             // role through STS in this side's region, as AWS_PROFILE does.
@@ -126,13 +125,12 @@ impl S3Object {
         })
     }
 
-    pub async fn get(&self, etag: Option<String>) -> Result<Input> {
+    pub async fn get(&self) -> Result<Input> {
         let response = self
             .client
             .get_object()
             .bucket(&self.bucket)
             .key(&self.key)
-            .set_if_match(etag)
             .customize()
             .interceptor(WholeObject)
             .send()
@@ -149,76 +147,79 @@ impl S3Object {
         Ok(Input::new(length, response.body.into_async_read()))
     }
 
-    pub async fn put_verified(&self, input: Input, unfinished: &Unfinished) -> Result<()> {
+    pub async fn put(&self, input: Input, unfinished: &Unfinished) -> Result<()> {
         self.put_with_limit(input, SINGLE_PUT_LIMIT, MIN_PART, unfinished)
             .await
     }
 
+    /// S3 checks each request's trailing checksum against the bytes it
+    /// received, and returns the checksum it stored. Syq compares that with
+    /// its own checksum of the source bytes, so a destination that ignores
+    /// the checksum cannot report success. Nothing is read back.
     async fn put_with_limit(
         &self,
-        input: Input,
+        mut input: Input,
         single_limit: u64,
         min_part: u64,
         unfinished: &Unfinished,
     ) -> Result<()> {
-        let input = input.with_digest();
+        let native = Native::for_bucket(&self.bucket);
         let length = input.length;
-        // No request names a checksum algorithm: with checksums calculated
-        // only when required, the SDK would send the algorithm header without
-        // a checksum, which S3 rejects. The read-back digest covers the data.
-        let (source, etag) = if length <= single_limit {
-            input
+        if length <= single_limit {
+            input.checksums = Some(Checksums::new(native, false));
+            let (source, response) = input
                 .send(length, |body| async move {
                     self.client
                         .put_object()
                         .bucket(&self.bucket)
                         .key(&self.key)
                         .content_length(length as i64)
+                        .checksum_algorithm(native.algorithm())
                         .body(ByteStream::new(body))
                         .customize()
                         .disable_payload_signing()
                         .send()
                         .await
-                        .map(|r| r.e_tag)
                         .map_err(|e| status_error("PUT", e))
                 })
-                .await?
-        } else {
-            let part_size = min_part.max(length.div_ceil(10_000));
-            ensure!(
-                part_size <= 5 << 30,
-                "object exceeds the S3 multipart size limit"
+                .await?;
+            let sent = source.checksums.expect("single PUT checksum").object();
+            return native.confirm(
+                "PUT",
+                &sent,
+                response.checksum_crc64_nvme(),
+                response.checksum_crc32(),
             );
-            let id = self
-                .client
-                .create_multipart_upload()
-                .bucket(&self.bucket)
-                .key(&self.key)
-                .send()
-                .await
-                .map_err(|e| status_error("CreateMultipartUpload", e))?
-                .upload_id
-                .context("missing S3 upload ID")?;
-            unfinished.start(self, &id);
-            match self.upload_parts(input, &id, part_size).await {
-                Ok(uploaded) => {
-                    unfinished.finish();
-                    uploaded
-                }
-                Err(failure) => return Err(unfinished.abort(failure).await),
+        }
+        let part_size = min_part.max(length.div_ceil(10_000));
+        ensure!(
+            part_size <= 5 << 30,
+            "object exceeds the S3 multipart size limit"
+        );
+        let mut create = self
+            .client
+            .create_multipart_upload()
+            .bucket(&self.bucket)
+            .key(&self.key)
+            .checksum_algorithm(native.algorithm());
+        if native == Native::Crc64Nvme {
+            create = create.checksum_type(ChecksumType::FullObject);
+        }
+        let id = create
+            .send()
+            .await
+            .map_err(|e| status_error("CreateMultipartUpload", e))?
+            .upload_id
+            .context("missing S3 upload ID")?;
+        unfinished.start(self, &id);
+        input.checksums = Some(Checksums::new(native, true));
+        match self.upload_parts(input, &id, part_size, native).await {
+            Ok(()) => {
+                unfinished.finish();
+                Ok(())
             }
-        };
-        let mut stored = self.get(etag).await?.with_digest();
-        ensure!(
-            stored.length == length,
-            "destination S3 Content-Length differs from source"
-        );
-        while stored.chunk(CHUNK).await?.is_some() {}
-        ensure!(
-            stored.digest() == source.digest(),
-            "destination S3 digest differs from source"
-        );
-        Ok(())
+            Err(failure) => Err(unfinished.abort(failure).await),
+        }
     }
 
     /// Abort a failed multipart upload, adding any abort failure to `failure`.
@@ -243,7 +244,8 @@ impl S3Object {
         mut source: Input,
         id: &str,
         part_size: u64,
-    ) -> Result<(Input, Option<String>)> {
+        native: Native,
+    ) -> Result<()> {
         let mut parts = Vec::new();
         while source.remaining > 0 {
             let n = parts.len() as i32 + 1;
@@ -255,8 +257,9 @@ impl S3Object {
                 .key(&self.key)
                 .upload_id(id)
                 .part_number(n)
-                .content_length(len as i64);
-            let (next, response) = source
+                .content_length(len as i64)
+                .checksum_algorithm(native.algorithm());
+            let (mut next, response) = source
                 .send(len, |body| async move {
                     request
                         .body(ByteStream::new(body))
@@ -267,16 +270,28 @@ impl S3Object {
                         .map_err(|e| status_error("UploadPart", e))
                 })
                 .await?;
+            let sent = next.checksums.as_mut().expect("multipart checksums").part();
+            native.confirm(
+                "UploadPart",
+                &sent,
+                response.checksum_crc64_nvme(),
+                response.checksum_crc32(),
+            )?;
+            let part = CompletedPart::builder()
+                .part_number(n)
+                .e_tag(response.e_tag.context("missing S3 part ETag")?);
             parts.push(
-                CompletedPart::builder()
-                    .part_number(n)
-                    .e_tag(response.e_tag.context("missing S3 part ETag")?)
-                    .build(),
+                match native {
+                    Native::Crc64Nvme => part.checksum_crc64_nvme(sent),
+                    Native::Crc32 => part.checksum_crc32(sent),
+                }
+                .build(),
             );
             source = next;
         }
         source.check_unchanged()?;
-        let response = self
+        let object = source.checksums.expect("multipart checksums").object();
+        let mut complete = self
             .client
             .complete_multipart_upload()
             .bucket(&self.bucket)
@@ -286,12 +301,138 @@ impl S3Object {
                 CompletedMultipartUpload::builder()
                     .set_parts(Some(parts))
                     .build(),
-            )
+            );
+        // S3 checks a full-object CRC64NVME against the assembled parts. A
+        // directory bucket's CRC32 is composite: S3 checked each part above,
+        // and completion matches each part's checksum.
+        if native == Native::Crc64Nvme {
+            complete = complete
+                .checksum_type(ChecksumType::FullObject)
+                .checksum_crc64_nvme(&object);
+        }
+        let response = complete
             .send()
             .await
             .map_err(|e| status_error("CompleteMultipartUpload", e))?;
-        Ok((source, response.e_tag))
+        if native == Native::Crc64Nvme {
+            native.confirm(
+                "CompleteMultipartUpload",
+                &object,
+                response.checksum_crc64_nvme(),
+                None,
+            )?;
+        }
+        Ok(())
     }
+}
+
+/// Client settings that the tests share.
+fn settings(config: aws_sdk_s3::config::Builder) -> aws_sdk_s3::config::Builder {
+    config
+        .retry_config(RetryConfig::disabled())
+        // The SDK's default fails a transfer after 20 s without progress.
+        // Input allows READ_TIMEOUT for each read and send instead.
+        .stalled_stream_protection(StalledStreamProtectionConfig::disabled())
+        // Compute the checksum that each write names. With WhenRequired, the
+        // SDK sends a PutObject or UploadPart algorithm header but computes
+        // no checksum, because the S3 model does not require one there, and
+        // S3 Express rejects the header without its checksum.
+        .request_checksum_calculation(RequestChecksumCalculation::WhenSupported)
+}
+
+/// The checksum that S3 verifies on each write. The SDK computes it while
+/// the body streams and sends it as an aws-chunked trailer. General purpose
+/// buckets use CRC64NVME, S3's default, which also covers a whole multipart
+/// object. Directory buckets support CRC32 but not CRC64NVME.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Native {
+    Crc64Nvme,
+    Crc32,
+}
+
+impl Native {
+    fn for_bucket(bucket: &str) -> Self {
+        if express::directory_bucket(bucket) {
+            Self::Crc32
+        } else {
+            Self::Crc64Nvme
+        }
+    }
+
+    fn algorithm(self) -> ChecksumAlgorithm {
+        match self {
+            Self::Crc64Nvme => ChecksumAlgorithm::Crc64Nvme,
+            Self::Crc32 => ChecksumAlgorithm::Crc32,
+        }
+    }
+
+    fn hasher(self) -> Box<dyn HttpChecksum> {
+        match self {
+            Self::Crc64Nvme => aws_smithy_checksums::ChecksumAlgorithm::Crc64Nvme,
+            Self::Crc32 => aws_smithy_checksums::ChecksumAlgorithm::Crc32,
+        }
+        .into_impl()
+    }
+
+    /// Require the destination to return the checksum of the source bytes.
+    fn confirm(
+        self,
+        operation: &str,
+        sent: &str,
+        crc64nvme: Option<&str>,
+        crc32: Option<&str>,
+    ) -> Result<()> {
+        let (name, stored) = match self {
+            Self::Crc64Nvme => ("CRC64NVME", crc64nvme),
+            Self::Crc32 => ("CRC32", crc32),
+        };
+        match stored {
+            Some(stored) if stored == sent => Ok(()),
+            Some(_) => bail!("destination S3 {operation} checksum differs from source"),
+            None => bail!(
+                "destination S3 {operation} returned no {name} checksum; it may not support upload checksums"
+            ),
+        }
+    }
+}
+
+/// Checksums of the source bytes released to an S3 upload, for the whole
+/// object and for the current multipart part.
+pub(super) struct Checksums {
+    native: Native,
+    object: Box<dyn HttpChecksum>,
+    part: Option<Box<dyn HttpChecksum>>,
+}
+
+impl Checksums {
+    fn new(native: Native, multipart: bool) -> Self {
+        Self {
+            native,
+            object: native.hasher(),
+            part: multipart.then(|| native.hasher()),
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.object.update(bytes);
+        if let Some(part) = &mut self.part {
+            part.update(bytes);
+        }
+    }
+
+    /// The finished part's checksum, starting the next part's.
+    fn part(&mut self) -> String {
+        let next = self.native.hasher();
+        encoded(self.part.replace(next).expect("multipart checksum"))
+    }
+
+    fn object(self) -> String {
+        encoded(self.object)
+    }
+}
+
+fn encoded(checksum: Box<dyn HttpChecksum>) -> String {
+    aws_smithy_types::base64::encode(checksum.finalize())
 }
 
 /// Only a complete object may be streamed. S3 GET has no Range, so any
@@ -343,6 +484,7 @@ const S3_ERROR_CODES: &[&str] = &[
     "ServiceUnavailable",
     "SignatureDoesNotMatch",
     "SlowDown",
+    "XAmzContentChecksumMismatch",
 ];
 
 fn status_error<E: ProvideErrorMetadata>(
@@ -378,15 +520,36 @@ mod tests {
     };
     use aws_smithy_types::body::SdkBody;
     use http_body_util::BodyExt;
-    use std::sync::{Arc, Mutex};
+    use std::{
+        str::FromStr,
+        sync::{Arc, Mutex},
+    };
     use tokio::{io::AsyncWriteExt, sync::oneshot};
+
+    /// How the fixture mishandles object bytes.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    enum Fault {
+        #[default]
+        None,
+        /// The bytes change in transit; the service checks them, as S3 does.
+        Corrupt,
+        /// The service checks nothing and stores changed bytes.
+        Unchecked,
+        /// The service stores the bytes but returns no checksum.
+        Silent,
+    }
+
+    // Method, path and query, and lowercase header names and values.
+    type Request = (String, String, Vec<(String, String)>);
 
     #[derive(Debug, Default)]
     struct Upload {
         parts: Vec<Vec<u8>>,
-        // Method, path and query, and lowercase header names of each request.
-        requests: Vec<(String, String, Vec<String>)>,
+        requests: Vec<Request>,
+        // Without a status, a GET of the object is denied, as in a
+        // write-only bucket.
         get_status: Option<u16>,
+        fault: Fault,
         completed: bool,
         aborted: bool,
         hold_response: Option<(&'static str, oneshot::Sender<()>, oneshot::Receiver<()>)>,
@@ -404,6 +567,38 @@ mod tests {
             self.0.lock().unwrap().hold_response = Some((method, started, wait));
             (request, resume)
         }
+
+        fn object_reads(&self) -> usize {
+            let upload = self.0.lock().unwrap();
+            upload
+                .requests
+                .iter()
+                .filter(|(method, uri, _)| method == "GET" && !uri.contains("?session"))
+                .count()
+        }
+    }
+
+    fn checksum(name: &str, data: &[u8]) -> String {
+        let algorithm = name.strip_prefix("x-amz-checksum-").unwrap();
+        let mut checksum = aws_smithy_checksums::ChecksumAlgorithm::from_str(algorithm)
+            .unwrap()
+            .into_impl();
+        checksum.update(data);
+        encoded(checksum)
+    }
+
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn bad_digest() -> (u16, SdkBody) {
+        (
+            400,
+            SdkBody::from("<Error><Code>BadDigest</Code><Message>checksum</Message></Error>"),
+        )
     }
 
     impl HttpConnector for Service {
@@ -412,10 +607,10 @@ mod tests {
             HttpConnectorFuture::new(async move {
                 let method = request.method().to_owned();
                 let uri = request.uri().to_owned();
-                let names = request
+                let headers: Vec<_> = request
                     .headers()
                     .iter()
-                    .map(|(name, _)| name.to_ascii_lowercase())
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()))
                     .collect();
                 let bytes = request.into_body().collect().await;
                 let hold = uploads
@@ -428,32 +623,87 @@ mod tests {
                     wait.await.unwrap();
                 }
                 let mut upload = uploads.lock().unwrap();
-                upload.requests.push((method.clone(), uri.clone(), names));
+                upload
+                    .requests
+                    .push((method.clone(), uri.clone(), headers.clone()));
+                let fault = upload.fault;
                 let mut status = 200;
+                let mut echo = None;
                 let body = match method.as_str() {
                     "GET" if uri.contains("?session") => SdkBody::from("<CreateSessionResult><Credentials><AccessKeyId>session</AccessKeyId><SecretAccessKey>secret</SecretAccessKey><SessionToken>token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></CreateSessionResult>"),
                     "POST" if uri.contains("uploads") => SdkBody::from("<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>"),
-                    "PUT" => {
-                        if let Ok(bytes) = bytes {
-                            upload.parts.push(bytes.to_bytes().to_vec());
-                        } else {
-                            status = 400;
+                    "PUT" => match bytes {
+                        Ok(bytes) => {
+                            let bytes = bytes.to_bytes();
+                            let chunked = header(&headers, "content-encoding")
+                                .is_some_and(|value| value.contains("aws-chunked"));
+                            let (mut data, mut sent) = if chunked {
+                                crate::test_support::aws_chunked::decode(&bytes)
+                            } else {
+                                (bytes.to_vec(), Vec::new())
+                            };
+                            sent.extend(
+                                headers
+                                    .iter()
+                                    .filter(|(name, _)| name.starts_with("x-amz-checksum-"))
+                                    .cloned(),
+                            );
+                            if fault != Fault::None && !data.is_empty() {
+                                data[0] ^= 1;
+                            }
+                            let [(name, value)] = sent.as_slice() else {
+                                panic!("{method} {uri} sent checksums {sent:?}");
+                            };
+                            let stored = checksum(name, &data);
+                            if fault == Fault::Corrupt && *value != stored {
+                                let (code, body) = bad_digest();
+                                status = code;
+                                body
+                            } else {
+                                upload.parts.push(data);
+                                echo = Some((name.clone(), stored));
+                                SdkBody::empty()
+                            }
                         }
-                        SdkBody::empty()
-                    }
+                        Err(_) => {
+                            status = 400;
+                            SdkBody::empty()
+                        }
+                    },
                     "POST" => {
-                        upload.completed = true;
-                        SdkBody::from("<CompleteMultipartUploadResult><ETag>object</ETag></CompleteMultipartUploadResult>")
+                        let object = upload.parts.concat();
+                        let sent = header(&headers, "x-amz-checksum-crc64nvme");
+                        let stored = checksum("x-amz-checksum-crc64nvme", &object);
+                        if sent.is_some_and(|sent| sent != stored) && fault != Fault::Unchecked {
+                            let (code, body) = bad_digest();
+                            status = code;
+                            body
+                        } else {
+                            upload.completed = true;
+                            let checksum = match (sent, fault) {
+                                (Some(_), Fault::None | Fault::Unchecked) => {
+                                    format!("<ChecksumCRC64NVME>{stored}</ChecksumCRC64NVME>")
+                                }
+                                _ => String::new(),
+                            };
+                            SdkBody::from(format!("<CompleteMultipartUploadResult><ETag>object</ETag>{checksum}</CompleteMultipartUploadResult>"))
+                        }
                     }
                     "DELETE" => {
                         upload.aborted = true;
                         status = 204;
                         SdkBody::empty()
                     }
-                    "GET" => {
-                        status = upload.get_status.unwrap_or(200);
-                        SdkBody::from(upload.parts.concat())
-                    }
+                    "GET" => match upload.get_status {
+                        Some(get) => {
+                            status = get;
+                            SdkBody::from(upload.parts.concat())
+                        }
+                        None => {
+                            status = 403;
+                            SdkBody::from("<Error><Code>AccessDenied</Code></Error>")
+                        }
+                    },
                     _ => panic!("unexpected operation"),
                 };
                 let len = body.content_length().unwrap();
@@ -462,6 +712,9 @@ mod tests {
                     .headers_mut()
                     .insert("content-length", len.to_string());
                 response.headers_mut().insert("etag", "fixture");
+                if let Some((name, value)) = echo.filter(|_| fault != Fault::Silent) {
+                    response.headers_mut().insert(name, value);
+                }
                 Ok(response)
             })
         }
@@ -469,15 +722,12 @@ mod tests {
 
     fn object(service: &Service, bucket: &str) -> S3Object {
         let http = service.clone();
-        let config = aws_sdk_s3::config::Builder::new()
+        let config = settings(aws_sdk_s3::config::Builder::new())
             .behavior_version_latest()
             .region(Region::new("us-west-2"))
             .credentials_provider(aws_credential_types::Credentials::new(
                 "id", "secret", None, None, "fixture",
             ))
-            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-            .stalled_stream_protection(StalledStreamProtectionConfig::disabled())
-            .retry_config(RetryConfig::disabled())
             .http_client(http_client_fn(move |_, _| {
                 SharedHttpConnector::new(http.clone())
             }));
@@ -489,7 +739,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multipart_verifies_complete_data_and_aborts_on_truncation() {
+    async fn multipart_sends_whole_object_checksum_and_aborts_on_truncation() {
         for truncated in [false, true] {
             let service = Service::default();
             let dest = object(&service, "bucket");
@@ -498,15 +748,130 @@ mod tests {
                 .put_with_limit(input, 3, 4, &Unfinished::default())
                 .await;
             assert_eq!(result.is_err(), truncated, "{result:?}");
+            assert_eq!(service.object_reads(), 0);
             let upload = service.0.lock().unwrap();
             assert_eq!(upload.aborted, truncated);
             assert_eq!(upload.completed, !truncated);
+            let create = &upload.requests[0].2;
+            assert_eq!(
+                header(create, "x-amz-checksum-algorithm"),
+                Some("CRC64NVME")
+            );
+            assert_eq!(header(create, "x-amz-checksum-type"), Some("FULL_OBJECT"));
             if !truncated {
                 assert_eq!(
                     upload.parts,
                     [b"0123".to_vec(), b"4567".to_vec(), b"89".to_vec()]
                 );
+                let (method, _, complete) = upload.requests.last().unwrap();
+                assert_eq!(method, "POST");
+                assert_eq!(
+                    header(complete, "x-amz-checksum-crc64nvme"),
+                    Some(checksum("x-amz-checksum-crc64nvme", b"0123456789").as_str())
+                );
             }
+        }
+    }
+
+    // A write-only bucket: GET is denied, and nothing is read back.
+    #[tokio::test]
+    async fn writes_send_trailing_checksums_and_read_nothing_back() {
+        for (bucket, trailer, algorithm) in [
+            ("bucket", "x-amz-checksum-crc64nvme", "CRC64NVME"),
+            ("data--usw2-az1--x-s3", "x-amz-checksum-crc32", "CRC32"),
+        ] {
+            for single_limit in [16, 3] {
+                let service = Service::default();
+                let dest = object(&service, bucket);
+                dest.put_with_limit(
+                    Input::new(10, &b"0123456789"[..]),
+                    single_limit,
+                    4,
+                    &Unfinished::default(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(service.object_reads(), 0);
+                let upload = service.0.lock().unwrap();
+                assert_eq!(upload.parts.concat(), b"0123456789");
+                let writes: Vec<_> = upload
+                    .requests
+                    .iter()
+                    .filter(|(method, uri, _)| !uri.contains("?session") && method != "GET")
+                    .collect();
+                assert_eq!(writes.len(), if single_limit == 16 { 1 } else { 5 });
+                for (method, uri, headers) in writes {
+                    if bucket != "bucket" {
+                        assert!(header(headers, "x-amz-s3session-token").is_some());
+                    }
+                    if method == "PUT" {
+                        assert_eq!(header(headers, "x-amz-trailer"), Some(trailer));
+                        assert_eq!(
+                            header(headers, "x-amz-sdk-checksum-algorithm"),
+                            Some(algorithm)
+                        );
+                        assert_eq!(header(headers, "content-encoding"), Some("aws-chunked"));
+                        assert!(header(headers, "x-amz-decoded-content-length").is_some());
+                    } else {
+                        // Never an algorithm header without its checksum.
+                        assert!(
+                            header(headers, "x-amz-sdk-checksum-algorithm").is_none(),
+                            "{method} {uri}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_or_unconfirmed_uploads_fail() {
+        for (fault, single, expected) in [
+            (Fault::Corrupt, true, "S3 PUT failed (HTTP 400, BadDigest)"),
+            (
+                Fault::Corrupt,
+                false,
+                "S3 UploadPart failed (HTTP 400, BadDigest)",
+            ),
+            (
+                Fault::Unchecked,
+                true,
+                "destination S3 PUT checksum differs from source",
+            ),
+            (
+                Fault::Unchecked,
+                false,
+                "destination S3 UploadPart checksum differs from source",
+            ),
+            (
+                Fault::Silent,
+                true,
+                "destination S3 PUT returned no CRC64NVME checksum",
+            ),
+            (
+                Fault::Silent,
+                false,
+                "destination S3 UploadPart returned no CRC64NVME checksum",
+            ),
+        ] {
+            let service = Service::default();
+            service.0.lock().unwrap().fault = fault;
+            let failure = object(&service, "bucket")
+                .put_with_limit(
+                    Input::new(10, &b"0123456789"[..]),
+                    if single { 16 } else { 3 },
+                    4,
+                    &Unfinished::default(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{failure:#}").starts_with(expected),
+                "{fault:?}: {failure:#}"
+            );
+            let upload = service.0.lock().unwrap();
+            assert!(!upload.completed);
+            assert_eq!(upload.aborted, !single);
         }
     }
 
@@ -588,48 +953,12 @@ mod tests {
         }
     }
 
-    // Directory buckets reject an algorithm header without its checksum.
-    #[tokio::test]
-    async fn express_writes_carry_no_partial_checksum_headers() {
-        for single_limit in [16, 3] {
-            let service = Service::default();
-            let dest = object(&service, "data--usw2-az1--x-s3");
-            dest.put_with_limit(
-                Input::new(10, &b"0123456789"[..]),
-                single_limit,
-                4,
-                &Unfinished::default(),
-            )
-            .await
-            .unwrap();
-            let upload = service.0.lock().unwrap();
-            let writes: Vec<_> = upload
-                .requests
-                .iter()
-                .filter(|(method, _, _)| method != "GET")
-                .collect();
-            assert_eq!(writes.len(), if single_limit == 16 { 1 } else { 5 });
-            for (method, uri, names) in writes {
-                assert!(names.iter().any(|name| name == "x-amz-s3session-token"));
-                for name in names {
-                    assert!(
-                        !name.starts_with("x-amz-checksum")
-                            && !name.starts_with("x-amz-sdk-checksum")
-                            && name != "x-amz-trailer"
-                            && name != "content-encoding",
-                        "{method} {uri} sent {name}"
-                    );
-                }
-            }
-        }
-    }
-
     #[tokio::test]
     async fn get_refuses_any_status_but_200() {
         let service = Service::default();
         service.0.lock().unwrap().parts.push(b"partial".to_vec());
         service.0.lock().unwrap().get_status = Some(206);
-        let failure = object(&service, "bucket").get(None).await.err().unwrap();
+        let failure = object(&service, "bucket").get().await.err().unwrap();
         assert!(format!("{failure:#}").contains("HTTP 206"), "{failure:#}");
     }
 

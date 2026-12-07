@@ -7,6 +7,8 @@ pub(crate) use temporary::{short_tempdir, temp_dir, tempdir, SharedDirectoryLink
 #[path = "../tests/support/executable.rs"]
 mod executable;
 pub(crate) use executable::write_executable;
+#[path = "../tests/support/aws_chunked.rs"]
+pub(crate) mod aws_chunked;
 
 /// Run a unit test in a separate process whose stderr reader has gone away.
 /// Keep stdout available for the test harness and assertion diagnostics.

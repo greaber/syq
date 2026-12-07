@@ -54,6 +54,7 @@ impl Plan {
         let from = text("from");
         let to = text("to");
         let explicit = matches.get_flag("object_stream");
+        // gcs:// reaches the object parser only to name gs:// instead.
         let new_provider = |uri: &str| {
             uri.split_once("://").is_some_and(|(scheme, _)| {
                 ["gcs", "gs", "az"]
@@ -182,7 +183,7 @@ impl Plan {
                 Store::S3(bucket) => {
                     s3::S3Object::connect(bucket, &object.key, self.source_endpoint, false)
                         .await?
-                        .get(None)
+                        .get()
                         .await?
                 }
                 _ => {
@@ -209,7 +210,7 @@ impl Plan {
                 Store::S3(bucket) => {
                     s3::S3Object::connect(bucket, &object.key, self.dest_endpoint, true)
                         .await?
-                        .put_verified(input, unfinished)
+                        .put(input, unfinished)
                         .await
                 }
                 _ => {
@@ -237,8 +238,8 @@ struct Input {
     length: u64,
     remaining: u64,
     checked_end: bool,
-    // Only a destination that reads the object back compares a digest.
-    hash: Option<blake3::Hasher>,
+    // Checksums of the bytes sent to an S3 destination.
+    checksums: Option<s3::Checksums>,
     // Runs before the last frame is released.
     unchanged: Option<Check>,
 }
@@ -259,7 +260,7 @@ impl Input {
             length,
             remaining: length,
             checked_end: false,
-            hash: None,
+            checksums: None,
             unchanged: None,
         }
     }
@@ -274,15 +275,6 @@ impl Input {
             crate::descriptor_copy::source_unchanged(&probe, &original, "object stream")
         }));
         Ok(input)
-    }
-
-    fn with_digest(mut self) -> Self {
-        self.hash = Some(blake3::Hasher::new());
-        self
-    }
-
-    fn digest(&self) -> Option<blake3::Hash> {
-        self.hash.as_ref().map(blake3::Hasher::finalize)
     }
 
     fn check_unchanged(&self) -> Result<()> {
@@ -309,8 +301,8 @@ impl Input {
             ensure!(count > 0, "source ended before Content-Length");
             self.remaining -= count as u64;
             buf.truncate(count);
-            if let Some(hash) = &mut self.hash {
-                hash.update(&buf);
+            if let Some(checksums) = &mut self.checksums {
+                checksums.update(&buf);
             }
         }
         if self.remaining == 0 && !self.checked_end {

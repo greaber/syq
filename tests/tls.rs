@@ -9,6 +9,8 @@ use process::CommandExt as _;
 #[path = "support/temp.rs"]
 mod test_support;
 
+#[path = "support/aws_chunked.rs"]
+mod aws_chunked;
 #[allow(dead_code)]
 #[path = "support/https.rs"]
 mod https;
@@ -204,9 +206,47 @@ fn s3_upload_and_download_share_system_trust() {
 }
 
 fn object_response(status: u16, body: &[u8]) -> Vec<u8> {
-    let mut response = format!("HTTP/1.1 {status} mock\r\nContent-Length: {}\r\nETag: \"test\"\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+    object_response_with(status, "", body)
+}
+
+fn object_response_with(status: u16, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut response = format!("HTTP/1.1 {status} mock\r\nContent-Length: {}\r\nETag: \"test\"\r\n{headers}Connection: close\r\n\r\n", body.len()).into_bytes();
     response.extend_from_slice(body);
     response
+}
+
+fn crc64nvme(data: &[u8]) -> String {
+    let mut checksum = aws_smithy_checksums::ChecksumAlgorithm::Crc64Nvme.into_impl();
+    checksum.update(data);
+    aws_smithy_types::base64::encode(checksum.finalize())
+}
+
+/// Store an S3 PUT body as S3 does: decode it, check its trailing CRC64NVME
+/// unless `unchecked`, and return the checksum of the stored bytes. `change`
+/// alters the bytes after the client sent them.
+fn s3_put(headers: &str, body: &[u8], change: bool, unchecked: bool) -> (Vec<u8>, Vec<u8>) {
+    let lower = headers.to_ascii_lowercase();
+    assert!(
+        lower.contains("content-encoding: aws-chunked")
+            && lower.contains("x-amz-trailer: x-amz-checksum-crc64nvme"),
+        "{headers}"
+    );
+    let (mut data, trailers) = aws_chunked::decode(body);
+    let sent = trailers
+        .iter()
+        .find(|(name, _)| name == "x-amz-checksum-crc64nvme")
+        .map(|(_, value)| value.clone())
+        .unwrap();
+    if change {
+        data[0] ^= 1;
+    }
+    let stored = crc64nvme(&data);
+    let response = if sent != stored && !unchecked {
+        object_response(400, b"<Error><Code>BadDigest</Code></Error>")
+    } else {
+        object_response_with(200, &format!("x-amz-checksum-crc64nvme: {stored}\r\n"), b"")
+    };
+    (data, response)
 }
 
 #[test]
@@ -242,7 +282,7 @@ fn object_stream_gcs_and_azure_upload_and_download() {
         let uri = if azure {
             "az://account/container/dir/object%20name"
         } else {
-            "gcs://bucket/dir/object%20name"
+            "gs://bucket/dir/object%20name"
         };
         for args in [
             vec!["source", "--to", uri],
@@ -292,9 +332,16 @@ fn object_stream_refuses_truncation_partial_responses_and_https_downgrades() {
     }
 }
 
+// A write-only destination: every GET is denied, and syq reads nothing back.
 #[test]
-fn object_stream_s3_uses_independent_clients_and_verifies_stored_digest() {
-    for corrupt in [false, true] {
+fn object_stream_s3_uses_independent_clients_and_checks_upload_checksums() {
+    // Changed in transit, the destination refuses the bytes as S3 does. A
+    // destination that checks nothing returns the checksum of what it stored.
+    for (change, unchecked, expected) in [
+        (false, false, ""),
+        (true, false, "BadDigest"),
+        (true, true, "PUT checksum differs from source"),
+    ] {
         let temp = test_support::tempdir().unwrap();
         let data = vec![0x5a; 200_002];
         let served = data.clone();
@@ -308,27 +355,14 @@ fn object_stream_s3_uses_independent_clients_and_verifies_stored_digest() {
                 object_response(403, b"")
             }
         });
-        let stored = std::sync::Mutex::new(Vec::new());
         let dest = Server::responding(move |headers, body| {
-            if !headers.contains(" /dest/object")
-                || !headers.contains("dest-key/")
-                || !headers.contains("/us-west-2/s3/")
+            if headers.starts_with("PUT /dest/object")
+                && headers.contains("dest-key/")
+                && headers.contains("/us-west-2/s3/")
             {
-                return object_response(403, b"");
-            }
-            let mut stored = stored.lock().unwrap();
-            if headers.starts_with("PUT ") {
-                *stored = body.to_vec();
-                if corrupt {
-                    stored[100] ^= 1;
-                }
-                object_response(200, b"")
-            } else if headers.starts_with("GET ")
-                && headers.to_ascii_lowercase().contains("if-match: \"test\"")
-            {
-                object_response(200, &stored)
+                s3_put(headers, body, change, unchecked).1
             } else {
-                object_response(400, b"")
+                object_response(403, b"")
             }
         });
         let certificates = temp.path().join("ca.pem");
@@ -361,16 +395,15 @@ fn object_stream_s3_uses_independent_clients_and_verifies_stored_digest() {
             ])
             .capture_output()
             .unwrap();
-        assert_eq!(output.status.success(), !corrupt, "{output:?}");
-        if corrupt {
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("digest differs"),
-                "{output:?}"
-            );
-        }
+        assert_eq!(output.status.success(), !change, "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{output:?}"
+        );
         let requests = dest.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].1, data);
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].0.starts_with("PUT "));
+        assert_eq!(aws_chunked::decode(&requests[0].1).0, data);
     }
 }
 
@@ -408,7 +441,7 @@ fn object_stream_relays_empty_and_nonempty_gcs_objects_to_azure() {
                 "cp",
                 "--object-stream",
                 "--from",
-                "gcs://bucket/source",
+                "gs://bucket/source",
                 "--to",
                 "az://account/container/dest",
             ])
@@ -432,7 +465,8 @@ fn object_stream_per_side_profile_assumes_its_role_in_that_region() {
             object_response(403, b"")
         }
     });
-    let stored = std::sync::Mutex::new(Vec::new());
+    let stored_bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stored = stored_bytes.clone();
     let dest = Server::responding(move |headers, body| {
         let lower = headers.to_ascii_lowercase();
         if !headers.contains(" /dest/object")
@@ -442,11 +476,12 @@ fn object_stream_per_side_profile_assumes_its_role_in_that_region() {
         {
             return object_response(403, b"");
         }
-        let mut stored = stored.lock().unwrap();
-        if headers.starts_with("PUT ") {
-            *stored = body.to_vec();
+        if !headers.starts_with("PUT ") {
+            return object_response(403, b"");
         }
-        object_response(200, &stored)
+        let (data, response) = s3_put(headers, body, false, false);
+        *stored.lock().unwrap() = data;
+        response
     });
     let temp = test_support::tempdir().unwrap();
     let path = temp.path();
@@ -479,7 +514,8 @@ fn object_stream_per_side_profile_assumes_its_role_in_that_region() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(sts.requests.lock().unwrap().len(), 1);
-    assert_eq!(dest.requests.lock().unwrap()[0].1, b"assumed role upload");
+    assert_eq!(dest.requests.lock().unwrap().len(), 1);
+    assert_eq!(*stored_bytes.lock().unwrap(), b"assumed role upload");
 }
 
 #[test]

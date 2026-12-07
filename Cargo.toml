@@ -109,6 +109,7 @@ aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc"] }
 aws-smithy-runtime = { version = "1", default-features = false, features = ["client"] }
 aws-smithy-runtime-api = { version = "1.19.0", features = ["client"] }
 aws-smithy-types = "1"
+aws-smithy-checksums = "0.65"
 aws-smithy-xml = "0.64.1"
 aws-types = "1"
 aws-credential-types = "1"

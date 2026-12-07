@@ -353,6 +353,25 @@ fn native_option_looking_values_are_completed_as_options_unless_attached() {
 }
 
 #[test]
+fn object_storage_uris_complete_no_paths() {
+    // Neither side may be taken for an SSH host such as `gs`.
+    for uri in [
+        "s3://bucket",
+        "gs://bucket/key",
+        "az://account/container/blob",
+    ] {
+        let to = [b"--to".to_vec(), uri.as_bytes().to_vec()];
+        assert!(complete_path_for("cp", &to, b"x", false, false)
+            .unwrap()
+            .is_empty());
+        let from = [b"--from".to_vec(), uri.as_bytes().to_vec()];
+        assert!(complete_path_for("cp", &from, b"x", true, false)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
 fn native_copy_stops_completing_sources_after_the_destination_starts() {
     let args = [b"source".to_vec(), b"--into".to_vec(), b"target".to_vec()];
     assert!(filesystem_command_candidates("cp", &args, b"")

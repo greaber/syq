@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn object_uri_decodes_exactly_once_and_validates_components() {
     assert_eq!(
-        Object::parse("gcs://a.bucket/dir/caf%C3%A9%23%3F%252f")
+        Object::parse("gs://a.bucket/dir/caf%C3%A9%23%3F%252f")
             .unwrap()
             .key,
         "dir/café#?%2f"
@@ -22,25 +22,26 @@ fn object_uri_decodes_exactly_once_and_validates_components() {
         }
     );
     for invalid in [
-        "gcs://bucket/a[b]",
-        "gs://bucket/key",
-        "gcs://bucket",
-        "gcs://bucket/",
-        "gcs://bucket/../k",
-        "gcs://bucket/a/%2E%2e/k",
-        "gcs://bucket/a%2Fb",
-        "gcs://bucket/a%5cb",
-        "gcs://bucket/a//b",
-        "gcs://bucket/a?sig=private",
-        "gcs://bucket/k#frag",
-        "gcs://user@bucket/k",
-        "gcs://bucket/k%0",
-        "gcs://bucket/%GG",
-        "gcs://bucket/%FF",
-        "gcs://bucket/x%00",
-        "gcs://bucket/a b",
-        "gcs://127.0.0.1/x",
-        "gcs://ab/x",
+        "gs://bucket/a[b]",
+        "gcs://bucket/key",
+        "GS://bucket/key",
+        "gs://bucket",
+        "gs://bucket/",
+        "gs://bucket/../k",
+        "gs://bucket/a/%2E%2e/k",
+        "gs://bucket/a%2Fb",
+        "gs://bucket/a%5cb",
+        "gs://bucket/a//b",
+        "gs://bucket/a?sig=private",
+        "gs://bucket/k#frag",
+        "gs://user@bucket/k",
+        "gs://bucket/k%0",
+        "gs://bucket/%GG",
+        "gs://bucket/%FF",
+        "gs://bucket/x%00",
+        "gs://bucket/a b",
+        "gs://127.0.0.1/x",
+        "gs://ab/x",
         "az://a/cnt/key",
         "az://account/a--b/key",
         "az://Account/abc/key",
@@ -56,6 +57,23 @@ fn object_uri_decodes_exactly_once_and_validates_components() {
 }
 
 #[test]
+fn gcs_alias_names_the_standard_scheme() {
+    for argv in [
+        vec!["cp", "file", "--to", "gcs://bucket/key"],
+        vec!["cp", "--from", "gcs://bucket/key", "--as", "out"],
+    ] {
+        let failure =
+            crate::cli::Args::parse_args(&argv.into_iter().map(Into::into).collect::<Vec<_>>())
+                .err()
+                .unwrap();
+        assert_eq!(
+            format!("{failure:#}"),
+            "use gs://BUCKET/OBJECT for Google Cloud Storage"
+        );
+    }
+}
+
+#[test]
 fn stream_cli_refuses_implicit_relay_and_file_policies() {
     for argv in [
         vec![
@@ -63,9 +81,9 @@ fn stream_cli_refuses_implicit_relay_and_file_policies() {
             "--from",
             "az://account/container/a",
             "--to",
-            "gcs://bucket/b",
+            "gs://bucket/b",
         ],
-        vec!["cp", "--dry-run", "file", "--to", "gcs://bucket/key"],
+        vec!["cp", "--dry-run", "file", "--to", "gs://bucket/key"],
         vec![
             "cp",
             "--object-stream",
@@ -79,7 +97,7 @@ fn stream_cli_refuses_implicit_relay_and_file_policies() {
             "--auth-from",
             "@laptop",
             "--from",
-            "gcs://bucket/key",
+            "gs://bucket/key",
             "--as",
             "out",
         ],
@@ -88,7 +106,7 @@ fn stream_cli_refuses_implicit_relay_and_file_policies() {
             "--source-endpoint",
             "https://example.org",
             "--from",
-            "gcs://bucket/key",
+            "gs://bucket/key",
             "--as",
             "out",
         ],
@@ -104,7 +122,7 @@ fn stream_cli_refuses_implicit_relay_and_file_policies() {
 async fn credentials_never_appear_in_display_or_debug_errors() {
     for (uri, name, token, code, show_code) in [
         (
-            "gcs://bucket/key",
+            "gs://bucket/key",
             "SYQ_GCS_ACCESS_TOKEN",
             "test-bearer",
             "BlobNotFound",
@@ -325,7 +343,7 @@ async fn destination_that_never_reads_the_body_fails_within_a_minute() {
 
 #[tokio::test]
 async fn empty_put_bounds_tls_setup_and_allows_a_slow_connected_response() {
-    for uri in ["gcs://bucket/key", "az://account/container/key"] {
+    for uri in ["gs://bucket/key", "az://account/container/key"] {
         for stall_tls in [true, false] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let scheme = if stall_tls { "https" } else { "http" };
