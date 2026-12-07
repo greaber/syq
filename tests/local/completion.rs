@@ -236,6 +236,8 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
             "rm",
             "find",
             "ls",
+            "diff",
+            "verify",
             "map",
             "rsync",
             "persist",
