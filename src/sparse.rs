@@ -62,7 +62,8 @@ pub(crate) fn reliable_extent_map(_file: &File, _metadata: &std::fs::Metadata) -
     }
     #[cfg(target_os = "linux")]
     {
-        crate::fsops::file_system_of(_file).is_ok_and(|fs| !crate::fsops::is_ntfs(fs.magic()))
+        crate::fsops::file_system_of(_file)
+            .is_ok_and(|fs| !crate::fsops::is_ntfs(fs.magic()) && fs.magic() != 0x794c_7630)
     }
 }
 

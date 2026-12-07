@@ -4999,6 +4999,8 @@ pub(crate) fn can_allocate_zero_range(file: &File) -> bool {
     opened_file_system(file).is_ok_and(|(_, traits)| {
         traits.file_system_type != 0
             && !is_ntfs(traits.file_system_type)
+            && traits.file_system_type != 0x2fc1_2fc1 // ZFS_SUPER_MAGIC: ZERO_RANGE punches holes on OpenZFS
+            && traits.file_system_type != 0x794c_7630 // OVERLAYFS_SUPER_MAGIC: backing FS may be ZFS/NTFS
             && !traits.skip_nfs_preallocation()
             && !traits.uses_btrfs_compression(file)
     })
