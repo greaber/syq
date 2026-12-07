@@ -234,6 +234,11 @@ fn the_socket_is_private_and_answers_only_its_own_user() {
     // The kernel reports this test's own user for the client; a daemon
     // running as anyone else turns it away unanswered.
     let mut stranger = UnixStream::connect(&path).unwrap();
+    // Before the refusal: macOS rejects socket options on a disconnected
+    // socket.
+    stranger
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let wait = |listener: &Listener| {
         crate::sys::wait_readable(listener.listener.as_raw_fd(), Duration::from_secs(10))
     };
@@ -242,9 +247,6 @@ fn the_socket_is_private_and_answers_only_its_own_user() {
         .accept_from(user.wrapping_add(1))
         .unwrap()
         .is_none());
-    stranger
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
     assert_eq!(
         stranger.read(&mut [0; 1]).unwrap(),
         0,
