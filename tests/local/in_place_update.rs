@@ -204,17 +204,6 @@ fn syq_cp_in_place_update_keeps_the_inode_and_new_replaces_it() {
     }
 }
 
-/// A supplementary group of this process's, other than its own group.
-fn another_group() -> Option<u32> {
-    let mut groups = vec![0 as libc::gid_t; 256];
-    let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
-    let own = unsafe { libc::getegid() };
-    groups
-        .into_iter()
-        .take(count.max(0) as usize)
-        .find(|group| *group != own)
-}
-
 /// Each file syq cannot vouch for is replaced, and the rest updated in
 /// place: one with another name, one more widely readable than the copy's
 /// mode, one with a set-ID bit, one its owner cannot write, and, where this

@@ -474,7 +474,7 @@ impl FsOps {
         )?;
         let stage = stream
             .stage
-            .as_ref()
+            .as_mut()
             .context("streamed patch has no stage")?;
         ensure_copy_length(&stage.file, stream.patch.len)?;
         check_written_file(
@@ -488,7 +488,7 @@ impl FsOps {
             Some(old) => ScannedDestination::File(old.metadata()?.mode() & 0o7777),
             None => ScannedDestination::Unknown,
         };
-        self.resolve_publication(
+        stage.replaced = self.resolve_publication(
             &stage.target,
             &mut stream.put.meta,
             &mut stream.put.flags,
@@ -500,6 +500,7 @@ impl FsOps {
             &stream.put.meta,
             stream.put.flags,
             &stage.created,
+            stage.replaced,
         )
         .with_context(|| format!("set metadata {}", stage.label.display()))?;
         #[cfg(debug_assertions)]

@@ -113,6 +113,9 @@ pub(super) struct SmallStage {
     /// from the create's reply; it decides the metadata step and gives the
     /// published identity, which a rename does not change.
     created: fs::Metadata,
+    /// The file whose mode it takes, when it may keep set-ID bits of that
+    /// file's (`FsOps::resolve_publication`).
+    pub(super) replaced: Option<Replaced>,
 }
 
 impl SmallStage {
@@ -123,8 +126,14 @@ impl SmallStage {
             &self.file,
             &self.label,
         )?;
-        set_meta_written_file_for_publication(&self.file, meta, flags, &self.created)
-            .with_context(|| format!("set metadata {}", self.label.display()))?;
+        set_meta_written_file_for_publication(
+            &self.file,
+            meta,
+            flags,
+            &self.created,
+            self.replaced,
+        )
+        .with_context(|| format!("set metadata {}", self.label.display()))?;
         #[cfg(any(test, debug_assertions))]
         fail_put_small_before_rename_for_test(&self.target.label)?;
         Ok(())
@@ -153,10 +162,20 @@ impl SmallStage {
         flags: u8,
         published: PublishedStage,
     ) -> Result<Option<(u64, u64)>> {
+        let post_mode = if cfg!(target_os = "macos")
+            && meta
+                .inode_metadata
+                .as_deref()
+                .is_some_and(|m| m.macos_acl.is_some())
+        {
+            with_kept_set_id(&self.file, meta.mode, self.replaced)?
+        } else {
+            meta.mode
+        };
         crate::inode_metadata::finish_publication(
             &self.file,
             meta.inode_metadata.as_deref(),
-            meta.mode,
+            post_mode,
         )?;
         let identity = known_identity(&self.created, flags);
         drop(self);
@@ -1690,6 +1709,9 @@ impl FsOps {
         let mut next = 0;
         // The directory of the last name whose mode this receiver chose.
         let mut held = None;
+        // By put, the file whose set-ID bits it may keep, up to the last
+        // put that has one (`resolve_publication`).
+        let mut replaced: Vec<Option<Replaced>> = Vec::new();
         while next < puts.len() || carried.is_some() {
             if carried.is_none() && puts[next].inplace {
                 results[next] = self
@@ -1718,14 +1740,17 @@ impl FsOps {
                 };
                 let put = &mut puts[index];
                 let target = target.and_then(|target| {
-                    self.resolve_publication(
+                    if let Some(file) = self.resolve_publication(
                         &target,
                         &mut put.meta,
                         &mut put.flags,
                         &mut held,
                         put.scanned,
-                    )
-                    .map(|()| target)
+                    )? {
+                        replaced.resize(index + 1, None);
+                        replaced[index] = Some(file);
+                    }
+                    Ok(target)
                 });
                 let target = match target {
                     Ok(target) => target,
@@ -1749,7 +1774,7 @@ impl FsOps {
                 }
                 run.push((index, target));
             }
-            self.put_small_run(&*puts, sources, built, run, &mut results);
+            self.put_small_run(&*puts, (sources, &replaced), built, run, &mut results);
         }
         results
     }
@@ -1759,10 +1784,12 @@ impl FsOps {
         self.destination_mutation_target(&put.path)
     }
 
+    /// Publish the puts of `run`, with, by put, their patch sources and the
+    /// files whose set-ID bits they may keep (`resolve_publication`).
     fn put_small_run(
         &mut self,
         puts: &[SmallPut],
-        sources: &[Option<PatchSource<'_>>],
+        (sources, replaced): (&[Option<PatchSource<'_>>], &[Option<Replaced>]),
         built: bool,
         run: Vec<(usize, RootedTarget)>,
         results: &mut [SmallOutcome],
@@ -1770,6 +1797,7 @@ impl FsOps {
         let Some((_, first)) = run.first() else {
             return;
         };
+        let replaced = |index: usize| replaced.get(index).copied().flatten();
         let Some(burst) = STAGING_ADMISSION.enter() else {
             for (index, _) in run {
                 results[index] = self
@@ -1777,6 +1805,7 @@ impl FsOps {
                         &puts[index],
                         sources.get(index).and_then(Option::as_ref),
                         built,
+                        replaced(index),
                     )
                     .map_err(|error| wire_error(&error));
             }
@@ -1804,6 +1833,10 @@ impl FsOps {
                 } else {
                     let mode = staged_file_mode(&puts[index].meta, puts[index].flags);
                     self.create_stage(&puts[index], source(index), target, mode, false)
+                        .map(|mut stage| {
+                            stage.replaced = replaced(index);
+                            stage
+                        })
                 };
                 match created {
                     Ok(stage) => stages.push((index, stage)),
@@ -1937,6 +1970,7 @@ impl FsOps {
                     &puts[index],
                     sources.get(index).and_then(Option::as_ref),
                     built,
+                    replaced(index),
                 )
                 .map_err(|error| wire_error(&error));
         }
@@ -1946,13 +1980,16 @@ impl FsOps {
     // The one-file fallback must keep that basis and its validation intact.
     // A put `built` from a patch, whose data was checked as it arrived, has
     // no payload hash to check, whether or not it keeps a basis.
+    // A put whose mode its batch resolved may keep the set-ID bits of the
+    // file `replaced`.
     fn put_small_with_source(
         &mut self,
         put: &SmallPut,
         source: Option<&PatchSource<'_>>,
         built: bool,
+        replaced: Option<Replaced>,
     ) -> Result<Option<(u64, u64)>> {
-        if source.is_none() && !built {
+        if source.is_none() && !built && replaced.is_none() {
             return self.put_small(put);
         }
         let target = if built {
@@ -1961,7 +1998,8 @@ impl FsOps {
             self.small_target(put)?
         };
         let mode = staged_file_mode(&put.meta, put.flags);
-        let stage = self.create_stage(put, source, target, mode, false)?;
+        let mut stage = self.create_stage(put, source, target, mode, false)?;
+        stage.replaced = replaced;
         self.write_small_stage(put, source, &stage, None)?;
         let published = self.publish_small_stage(put, &stage)?;
         self.finish_small_stage(put, stage, published)
@@ -2003,6 +2041,7 @@ impl FsOps {
                     file,
                     cloned: true,
                     created,
+                    replaced: None,
                 };
                 stage.register(creation);
                 return Ok(stage);
@@ -2041,6 +2080,7 @@ impl FsOps {
             file: stage.file,
             cloned: false,
             created,
+            replaced: None,
         })
     }
 

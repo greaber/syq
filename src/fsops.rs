@@ -37,6 +37,7 @@ mod basis_copy;
 pub(crate) use fs_caps::distrust_owners_for_test;
 pub(crate) use fs_caps::file_system_of;
 pub(crate) use fs_caps::fixed_owners_and_modes;
+pub(crate) use fs_caps::reports_owners_for_set_id;
 #[cfg(target_os = "linux")]
 pub(crate) use fs_caps::{is_ntfs, FUSE_SUPER_MAGIC};
 pub(crate) use partial::SeedAccess;
@@ -115,6 +116,7 @@ pub(crate) use limits::*;
 pub(crate) use operator::*;
 pub(crate) use partial::*;
 pub(crate) use paths::*;
+pub(crate) use receiver_mode::{with_kept_set_id, Replaced};
 use sidecars::Sidecar;
 pub(crate) use sidecars::{
     forget as forget_sidecar, sweep as sweep_sidecars, track as track_sidecars, Swept,
@@ -1786,11 +1788,13 @@ impl FsOps {
         let rooted = self
             .rooted_destination_target(&path)?
             .context("small copy requires the destination root")?;
-        self.resolve_publication(&rooted, &mut meta, &mut flags, &mut None, replaced)?;
+        let set_id =
+            self.resolve_publication(&rooted, &mut meta, &mut flags, &mut None, replaced)?;
         // Control offers always stage exclusively. Keep their batch-level
         // publication barrier while using the worker's write and metadata path.
         let policy = StagePolicy::new(Sidecar::Stage).mode(staged_file_mode(&meta, flags));
-        let stage = self.open_small_stage(rooted, copy_id, policy)?;
+        let mut stage = self.open_small_stage(rooted, copy_id, policy)?;
+        stage.replaced = set_id;
         self.write_small_contents(&stage, data, None)?;
         stage.prepare_publication(&meta, flags)?;
         Ok((stage, meta))

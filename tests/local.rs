@@ -1120,6 +1120,17 @@ fn listing(root: &Path) -> Vec<String> {
     out
 }
 
+/// A supplementary group of this process's, other than its own group.
+fn another_group() -> Option<u32> {
+    let mut groups = vec![0 as libc::gid_t; 256];
+    let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+    let own = unsafe { libc::getegid() };
+    groups
+        .into_iter()
+        .take(count.max(0) as usize)
+        .find(|group| *group != own)
+}
+
 fn stderr_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }

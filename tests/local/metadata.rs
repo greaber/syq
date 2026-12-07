@@ -244,6 +244,134 @@ fn in_place_updates_keep_existing_set_id_bits() {
     }
 }
 
+/// A copy without -p that replaces a file with set-ID bits gives the new
+/// file that file's mode, keeping each set-ID bit only with the owner or
+/// group it is for. The new file is this process's, in its group, so it
+/// keeps the setuid bit of a file of its own and loses the setgid bit of
+/// one in another of its groups: through `syq cp`, `syq rsync`,
+/// `--in-place=update`, which replaces such a file, and a stream
+/// (`--src-fd`).
+#[test]
+fn replacements_keep_set_id_bits_only_with_their_owner_and_group() {
+    let Some(group) = another_group() else {
+        eprintln!("skipped: this process has no second group");
+        return;
+    };
+    let t = Tmp::new();
+    for (name, size) in [("small", 100), ("large", 3 << 20), ("ours", 100)] {
+        write(&t.path("src").join(name), &prng(size, 1));
+        fs::set_permissions(t.path("src").join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let src = t.s("src");
+    // name, group, mode, mode after the copy; a stream writes only "stream"
+    let files = [
+        ("small", Some(group), 0o6755, 0o4755),
+        ("large", Some(group), 0o6755, 0o4755),
+        ("stream", Some(group), 0o6755, 0o4755),
+        ("ours", None, 0o6755, 0o6755),
+    ];
+    for variant in ["cp", "rsync", "in-place-update", "stream"] {
+        let dst = t.path(variant);
+        fs::create_dir(&dst).unwrap();
+        // New files take this process's group here.
+        std::os::unix::fs::chown(&dst, None, Some(unsafe { libc::getegid() })).unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+        let compared = files
+            .into_iter()
+            .filter(|(name, ..)| (variant == "stream") == (*name == "stream"));
+        for (name, group, mode, _) in compared.clone() {
+            let size = if name == "large" { 3 << 20 } else { 100 };
+            write(&dst.join(name), &prng(size, 2));
+            std::os::unix::fs::chown(dst.join(name), None, group).unwrap();
+            fs::set_permissions(dst.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let dst_s = dst.to_str().unwrap();
+        let output = match variant {
+            "cp" => {
+                native_copy_with_umask(0o022, &["cp", "-q", "--srcs-in", &src, "--into", dst_s])
+            }
+            "rsync" => syq(&["-r", &format!("{src}/"), &format!("{dst_s}/")]),
+            "in-place-update" => native_copy_with_umask(
+                0o022,
+                &[
+                    "cp",
+                    "-q",
+                    "--in-place=update",
+                    "--srcs-in",
+                    &src,
+                    "--into",
+                    dst_s,
+                ],
+            ),
+            _ => syq_cp_in(
+                &dst,
+                &["-q", "--src-fd", "0", "--as", "stream"],
+                Some(&prng(100, 4)),
+            ),
+        };
+        assert_output_ok(&output);
+        for (name, _, _, expected) in compared {
+            assert_eq!(
+                permission_bits(&dst.join(name)),
+                expected,
+                "{variant} {name}"
+            );
+        }
+    }
+}
+
+/// On Linux a new file takes this process's group, not that of a
+/// directory that is not setgid: replacing a file of this process's group
+/// in a directory of another group keeps its setgid bit, small or large.
+#[cfg(target_os = "linux")]
+#[test]
+fn replacements_in_another_groups_directory_keep_setgid_for_their_own_group() {
+    let Some(group) = another_group() else {
+        eprintln!("skipped: this process has no second group");
+        return;
+    };
+    let t = Tmp::new();
+    let dst = t.path("dst");
+    fs::create_dir(&dst).unwrap();
+    std::os::unix::fs::chown(&dst, None, Some(group)).unwrap();
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+    let own_group = unsafe { libc::getegid() };
+    // Check whether this filesystem uses BSD/grpid group inheritance (ext4
+    // `-o grpid`), in which case newly created files inherit `dst`'s `group`
+    // rather than `own_group` and a replacement drops `setgid`.
+    let probe = dst.join(".group-probe");
+    write(&probe, b"");
+    let expected_mode = if fs::metadata(&probe).unwrap().gid() == own_group {
+        0o6755
+    } else {
+        0o4755
+    };
+    fs::remove_file(&probe).unwrap();
+    for (name, size) in [("small", 100), ("large", 3 << 20)] {
+        write(&t.path("src").join(name), &prng(size, 1));
+        write(&dst.join(name), &prng(size, 2));
+        std::os::unix::fs::chown(dst.join(name), None, Some(own_group)).unwrap();
+        fs::set_permissions(dst.join(name), fs::Permissions::from_mode(0o6755)).unwrap();
+        set_mtime(&dst.join(name), 1_600_000_000);
+    }
+    let output = native_copy_with_umask(
+        0o022,
+        &[
+            "cp",
+            "-q",
+            "--srcs-in",
+            &t.s("src"),
+            "--into",
+            dst.to_str().unwrap(),
+        ],
+    );
+    assert_output_ok(&output);
+    for name in ["small", "large"] {
+        assert_eq!(read(&dst.join(name)), read(&t.path("src").join(name)));
+        assert_eq!(permission_bits(&dst.join(name)), expected_mode, "{name}");
+    }
+}
+
 /// The default ACL of `directory`, as the kernel stores one: (tag,
 /// permissions, id) entries.
 #[cfg(target_os = "linux")]

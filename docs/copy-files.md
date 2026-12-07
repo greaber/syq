@@ -371,9 +371,20 @@ writes with other policies.
 By default, new and updated files get the source's modification time. New
 files also get the source's read, write and execute permissions, limited by
 the umask or the directory's default ACL; existing files and directories keep
-theirs. Files whose contents already match keep all their metadata, so if
-their times differ, they can be read again on every run; add
-`--copy-metadata=mtime` (alias `times`) to make the times match.
+theirs. The exception is the setuid and setgid bits of a file syq replaces, as
+it does by default when it updates one, which are checked separately: the new
+file keeps the setuid bit only if it ends with the same owner, and the setgid
+bit only if it ends with the same group. When root updates another account's
+file, for example, the file becomes root's and loses its setuid bit. Either bit
+is kept only on ext2, ext3, ext4, XFS, Btrfs, tmpfs, overlayfs, ZFS and F2FS on
+Linux, and on APFS and HFS+ volumes on macOS that are not set to ignore
+ownership. On NFS, FUSE, SMB and other filesystems a replaced file loses both
+bits, because the owners syq sees there may not be the real ones. Inside a
+Linux user namespace, an owner or group the namespace does not map, shown as
+`nobody` (usually ID 65534), never counts as the same. Files whose contents
+already match keep all their metadata, so if their times differ, they can be
+read again on every run; add `--copy-metadata=mtime` (alias `times`) to make
+the times match.
 
 To preserve more, choose what to copy, as with rsync's options:
 

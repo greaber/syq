@@ -66,9 +66,21 @@ struct Destination {
     temporary: RelativePath,
     identity: (u64, u64),
     mode: u32,
+    /// The file the stage replaces, read when the copy began, when the
+    /// stage takes its mode.
+    replaced: Option<crate::fsops::Replaced>,
     source_meta: Option<crate::proto::Meta>,
     metadata: super::metadata::Policy,
     existed: bool,
+}
+impl Destination {
+    /// The file whose mode the stage takes, keeping the set-ID bits its
+    /// final owner and group allow (`fsops::with_kept_set_id`), unless a
+    /// mapping entry gives it a mode of its own.
+    fn replaced(&self) -> Option<crate::fsops::Replaced> {
+        self.replaced
+            .filter(|_| self.metadata.overrides.is_none_or(|o| o.mode.is_none()))
+    }
 }
 impl Drop for Destination {
     fn drop(&mut self) {
@@ -193,9 +205,11 @@ impl FileSession {
     ) -> Result<Self> {
         let existed = !matches!(&selected, PinnedPath::Missing(_));
         let (file, destination, original) = if write {
-            // An existing file keeps its mode; None gives a new one its
-            // source's permissions, limited as creating it would limit them.
-            let (root, target, existing_mode) = match selected {
+            // An existing file keeps its mode, with its set-ID bits as its
+            // owner and group allow (`Destination::replaced` and
+            // `fsops::with_kept_set_id`); None gives a new one its source's
+            // permissions, limited as creating it would limit them.
+            let (root, target, replaced) = match selected {
                 PinnedPath::Leaf(leaf) => {
                     if !leaf.metadata().is_file() && !leaf.metadata().is_symlink() {
                         bail!("stream destination must be a regular file or an absent path");
@@ -204,7 +218,7 @@ impl FileSession {
                     (
                         Root::from_directory(parent)?,
                         RelativePath::new(name.to_bytes())?,
-                        meta.is_file().then_some(meta.mode & 0o7777),
+                        meta.is_file().then(|| crate::fsops::Replaced::from(&meta)),
                     )
                 }
                 PinnedPath::Missing(missing) => {
@@ -219,8 +233,8 @@ impl FileSession {
                 _ => bail!("stream destination must be a regular file or an absent path"),
             };
             root.create_missing_parents(&target, 0o777)?;
-            let mode = match existing_mode {
-                Some(mode) => mode,
+            let mode = match replaced {
+                Some(replaced) => replaced.mode & 0o7777,
                 None => {
                     source_meta.as_ref().map_or(0o666, |m| m.mode & 0o777)
                         & root.creation_permissions(&target)?
@@ -230,6 +244,7 @@ impl FileSession {
             // that directory is a mount point beneath the selected root.
             let root = std::sync::Arc::new(root);
             let (temporary, file, created) = ops.open_descriptor_stage(&root, &target)?;
+            let preserved = metadata.preserve & crate::proto::flags::MODE != 0;
             (
                 file,
                 Some(Destination {
@@ -237,7 +252,7 @@ impl FileSession {
                     target,
                     temporary,
                     identity: (created.dev(), created.ino()),
-                    mode: if metadata.preserve & crate::proto::flags::MODE != 0 {
+                    mode: if preserved {
                         source_meta
                             .as_ref()
                             .context("missing source permissions")?
@@ -245,6 +260,7 @@ impl FileSession {
                     } else {
                         mode
                     },
+                    replaced: replaced.filter(|_| !preserved),
                     source_meta,
                     metadata,
                     existed,
@@ -445,12 +461,17 @@ impl FileSession {
                                 // The receiver changes no metadata in place
                                 // on a file it cannot vouch for: the stage,
                                 // which holds the same contents, replaces
-                                // that file, and only that one.
+                                // that file, and only that one. Taking that
+                                // file's mode, it keeps the set-ID bits its
+                                // owner and group allow.
                                 stream.file.sync_all()?;
-                                crate::fsops::set_meta_file(
+                                let replaced = (flags & crate::proto::flags::MODE == 0)
+                                    .then(|| crate::fsops::Replaced::from(&current));
+                                crate::fsops::set_replacement_meta_file(
                                     &stream.file,
                                     &overlaid(&current, &meta, flags),
                                     crate::proto::flags::MODE | crate::proto::flags::TIMES | flags,
+                                    replaced,
                                 )?;
                                 destination.root.replace_regular_if_same(
                                     &destination.temporary,
@@ -483,13 +504,19 @@ impl FileSession {
                         None => None,
                     };
                     match with_overrides(&stream.file, base, destination.metadata.overrides)? {
-                        Some((meta, flags)) => {
-                            crate::fsops::set_meta_file(&stream.file, &meta, flags)?
-                        }
+                        Some((meta, flags)) => crate::fsops::set_replacement_meta_file(
+                            &stream.file,
+                            &meta,
+                            flags,
+                            destination.replaced(),
+                        )?,
                         None => {
-                            stream
-                                .file
-                                .set_permissions(Permissions::from_mode(destination.mode))?;
+                            let mode = crate::fsops::with_kept_set_id(
+                                &stream.file,
+                                destination.mode,
+                                destination.replaced(),
+                            )?;
+                            stream.file.set_permissions(Permissions::from_mode(mode))?;
                             crate::fsops::access_changed(&stream.file);
                         }
                     }
