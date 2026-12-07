@@ -209,7 +209,8 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
         Some(_) => {
             // Toward a bucket, --auth-from @NAME authorizes only the
             // bucket: the copy reaches the server with this machine's own
-            // SSH access, and so does the removal.
+            // SSH access, and so must the removal (ignoring SYQ_AUTH_FROM or
+            // a saved SSH account preference).
             if request.copy.s3.is_none() {
                 ids.push(("auth_from", "auth-from"));
             }
@@ -222,6 +223,13 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
         None => {}
     }
     let mut forwarded = vec![OsString::from("--any-kind")];
+    if request
+        .from()
+        .is_some_and(|from| !from.starts_with("s3://"))
+        && request.copy.s3.is_some()
+    {
+        forwarded.push(OsString::from("--auth-from=ssh"));
+    }
     forwarded.extend(super::forward_options(
         &request.command,
         &request.matches,
@@ -278,12 +286,30 @@ mod tests {
             "@laptop",
         ]);
         assert!(
-            !to_bucket
-                .iter()
-                .any(|argument| argument.starts_with("--auth-from")),
+            to_bucket.contains(&"--auth-from=ssh".to_owned()),
+            "{to_bucket:?}"
+        );
+        assert!(
+            !to_bucket.contains(&"--auth-from=@laptop".to_owned()),
             "{to_bucket:?}"
         );
         assert!(to_bucket.contains(&"--on=nas".to_owned()), "{to_bucket:?}");
+        let to_bucket_default = removal(&[
+            "--from",
+            "nas",
+            "--src-dir",
+            "tree",
+            "--to",
+            "s3://bucket",
+            "--s3-region",
+            "us-east-1",
+            "--into",
+            "dest",
+        ]);
+        assert!(
+            to_bucket_default.contains(&"--auth-from=ssh".to_owned()),
+            "{to_bucket_default:?}"
+        );
     }
 
     /// Sources in a bucket would need the receiving machine's approval three

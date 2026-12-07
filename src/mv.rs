@@ -994,6 +994,48 @@ fn copy_then_remove(argv: &[OsString], request: &Request) -> Result<i32> {
     result
 }
 
+/// Owns the pre-copy listing/removal child alongside our end of its control
+/// socket, guaranteeing the socket closes before waiting on the child on every
+/// exit path (including errors from `copy()`).
+struct ListedRemover {
+    control: Option<UnixStream>,
+    child: signals::Running,
+}
+
+impl ListedRemover {
+    fn read_ready(&mut self) -> bool {
+        let mut word = [0u8; 1];
+        let Some(control) = self.control.as_mut() else {
+            return false;
+        };
+        matches!(read_word(control, &mut word), Ok(1) if word == *b"L")
+    }
+
+    fn cancel(mut self) -> io::Result<std::process::ExitStatus> {
+        // Closing the socket tells the waiting removal child to remove nothing.
+        self.control.take();
+        self.child.wait()
+    }
+
+    fn commit(mut self) -> (io::Result<()>, io::Result<std::process::ExitStatus>) {
+        let sent = match self.control.as_mut() {
+            Some(control) => control.write_all(b"R"),
+            None => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "removal control socket closed",
+            )),
+        };
+        self.control.take();
+        (sent, self.child.wait())
+    }
+}
+
+impl Drop for ListedRemover {
+    fn drop(&mut self) {
+        self.control.take();
+    }
+}
+
 fn run_children(argv: &[OsString], request: &Request) -> Result<i32> {
     if request.copy.dry_run {
         if let Some(code) = copy(argv, request)? {
@@ -1004,32 +1046,31 @@ fn run_children(argv: &[OsString], request: &Request) -> Result<i32> {
     }
     // List the sources before the copy starts, so that the removal takes
     // only what existed then, all of which the copy sees.
-    let (mut ours, theirs) = crate::process::with_inheritance_guard(UnixStream::pair)?;
-    let mut remover = removal(request, Some(theirs.as_raw_fd()))?;
+    let (ours, theirs) = crate::process::with_inheritance_guard(UnixStream::pair)?;
+    let child = removal(request, Some(theirs.as_raw_fd()))?;
     drop(theirs);
-    let mut word = [0u8; 1];
-    if !matches!(read_word(&mut ours, &mut word), Ok(1) if word == *b"L") {
-        let status = remover.wait()?;
+    let mut remover = ListedRemover {
+        control: Some(ours),
+        child,
+    };
+    if !remover.read_ready() {
+        let status = remover.cancel()?;
         crate::output::diagnostic!(
             "syq mv: could not list the sources, so nothing was copied or removed"
         );
         return Ok(status.code().filter(|code| *code != 0).unwrap_or(1));
     }
     if let Some(code) = copy(argv, request)? {
-        // Closing the socket tells the removal to remove nothing.
-        drop(ours);
-        let _ = remover.wait();
+        let _ = remover.cancel();
         return Ok(code);
     }
     if signals::received().is_some() {
-        drop(ours);
-        let _ = remover.wait();
+        let _ = remover.cancel();
         crate::output::diagnostic!("syq mv: interrupted after the copy, so no source was removed");
         return Ok(1);
     }
-    let sent = ours.write_all(b"R");
-    drop(ours);
-    let status = remover.wait()?;
+    let (sent, status) = remover.commit();
+    let status = status?;
     if sent.is_err() || !status.success() {
         crate::output::diagnostic!(
             "syq mv: everything was copied, but removing the sources failed; the copies are complete, and the sources that remain can be removed with syq rm"
@@ -1328,5 +1369,23 @@ mod tests {
             &format!("fe80::1%{loopback}"),
             &format!("fe80::1%{}", index + 1)
         ));
+    }
+
+    /// Dropping `ListedRemover` (as on an early error from `copy()`) must close
+    /// the control socket before waiting on the child, or both would deadlock.
+    #[test]
+    fn dropping_listed_remover_closes_control_socket_before_waiting() {
+        let (ours, theirs) = crate::process::with_inheritance_guard(UnixStream::pair).unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "cat >/dev/null"]);
+        command.stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+            theirs,
+        )));
+        let child = signals::Running::start(&mut command, signals::REMOVAL).unwrap();
+        let remover = ListedRemover {
+            control: Some(ours),
+            child,
+        };
+        drop(remover);
     }
 }
