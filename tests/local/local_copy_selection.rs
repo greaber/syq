@@ -1362,10 +1362,14 @@ fn many_named_sources_with_several_workers_claim_every_source() {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "../support/io_uring.rs"]
+mod opcode_probe;
+
+#[cfg(target_os = "linux")]
 #[test]
 fn io_uring_copies_local_files_and_replaces_longer_destinations() {
     use linux_raw_sys::io_uring::io_uring_params;
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let t = Tmp::new();
     let run = |inplace| {
         let mut command = compat_command();
@@ -1403,13 +1407,20 @@ fn io_uring_copies_local_files_and_replaces_longer_destinations() {
         assert_eq!(read(&t.path("dst/file")), b"old");
         return;
     }
-    drop(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+    let probe = unsafe { OwnedFd::from_raw_fd(fd as i32) };
     let sizes = [0, 1, 65539, (5 << 20) + 71];
     for (i, size) in sizes.into_iter().enumerate() {
         write(&t.path(&format!("src/{i}")), &prng(size, i as u64));
         write(&t.path(&format!("dst/{i}")), &prng(size + 77, 42));
     }
     let out = run(false);
+    if !out.status.success()
+        && stderr_of(&out).contains("io_uring copy")
+        && stderr_of(&out).contains("os error 22")
+        && opcode_probe::lacks_read_write(probe.as_raw_fd())
+    {
+        return;
+    }
     assert_output_ok(&out);
     assert_eq!(tuning_observed(&out)["local_whole_files"], 3);
     for i in 0..sizes.len() {

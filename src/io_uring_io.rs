@@ -1,7 +1,7 @@
 //! Buffered, positioned I/O on already-authorized local file descriptors.
 //! One worker owns a ring for one file. It is the only submitter and reaper;
 //! no SQ polling, multishot requests, linked requests or shared ring fds.
-use anyhow::{Context, Result};
+use anyhow::Result;
 use linux_raw_sys::io_uring::*;
 use std::fs::File;
 use std::io;
@@ -19,11 +19,8 @@ pub(crate) fn enable_local_receiver() {
     LOCAL_RECEIVER.store(true, Ordering::Relaxed);
 }
 
-pub(crate) fn local_ring(size: u64) -> Result<Option<Ring>> {
-    (size != 0 && LOCAL_RECEIVER.load(Ordering::Relaxed))
-        .then(Ring::new)
-        .transpose()
-        .context("create ring for copy-path=io-uring")
+pub(crate) fn local_ring_enabled(size: u64) -> bool {
+    size != 0 && LOCAL_RECEIVER.load(Ordering::Relaxed)
 }
 
 struct Mapping {
@@ -100,7 +97,7 @@ impl Ring {
         }
     }
 
-    fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         let (fd, p) = match Self::setup(IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN) {
             Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Self::setup(0)?,
             result => result?,
@@ -205,11 +202,24 @@ impl Ring {
         };
         if rc < 0 {
             let error = io::Error::last_os_error();
-            if !matches!(error.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) {
+            if error.kind() != io::ErrorKind::Interrupted {
                 return Err(error);
             }
         }
         Ok(())
+    }
+
+    // One CQE per consumed SQE, with no background SQ polling.
+    fn has_in_flight(&self) -> bool {
+        unsafe {
+            self.sq
+                .counter(self.params.sq_off.head)
+                .load(Ordering::Acquire)
+                != self
+                    .cq()
+                    .counter(self.params.cq_off.head)
+                    .load(Ordering::Relaxed)
+        }
     }
 
     pub(crate) fn copy(
@@ -230,6 +240,7 @@ impl Ring {
             .collect();
         let mut ready: Vec<_> = (0..slots.len()).collect();
         let mut written = 0;
+        let mut retries = EagainRetries::default();
         while written < size {
             for id in ready.drain(..) {
                 let op = &slots[id];
@@ -255,9 +266,23 @@ impl Ring {
                     .load(Ordering::Relaxed)
                     .wrapping_sub(ring.sq.counter(offsets.head).load(Ordering::Acquire))
             };
-            ring.enter(pending)?;
+            // After a stalled round, wait for a consumed SQE to complete
+            // before retrying submissions. With none in flight we must submit.
+            let submit = if retries.0 != 0 && ring.has_in_flight() {
+                0
+            } else {
+                pending
+            };
+            let mut would_block = match ring.enter(submit) {
+                Ok(()) => false,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => true,
+                Err(error) => return Err(error.into()),
+            };
+            let mut advanced = false;
             let previous = written;
             while let Some((id, result)) = ring.pop() {
+                advanced |= result > 0;
+                would_block |= result == -libc::EAGAIN;
                 let slot = &mut slots[id];
                 if slot.complete(result)? {
                     written += u64::from(slot.len);
@@ -268,6 +293,7 @@ impl Ring {
                 }
                 ready.push(id);
             }
+            retries.observe(advanced, would_block)?;
             if written != previous {
                 progress(written)?;
             }
@@ -282,17 +308,7 @@ impl Drop for Ring {
         // user buffers, reap all SQEs consumed by the kernel, even after a
         // CQE or progress callback failed. With no SQPOLL, unsubmitted SQEs
         // cannot start here. Both counters count exactly one entry per I/O.
-        let submitted = unsafe {
-            self.sq
-                .counter(self.params.sq_off.head)
-                .load(Ordering::Acquire)
-        };
-        while unsafe {
-            self.cq()
-                .counter(self.params.cq_off.head)
-                .load(Ordering::Relaxed)
-        } != submitted
-        {
+        while self.has_in_flight() {
             if self.pop().is_none() && self.enter(0).is_err() {
                 // enter may be denied after partial submission. The ring fd
                 // also becomes readable on completion. Never free a live
@@ -306,14 +322,31 @@ impl Drop for Ring {
                 if (n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted)
                     || pfd.revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0
                 {
-                    crate::output::exit_on_error(
-                        &anyhow::anyhow!("could not drain outstanding io_uring requests"),
-                        1,
-                        "syq local receiver",
-                    );
+                    // Diagnostics may allocate or panic on a poisoned lock.
+                    // Outstanding requests still own the caller's buffers.
+                    unsafe { libc::_exit(1) };
                 }
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct EagainRetries(u8);
+
+impl EagainRetries {
+    const LIMIT: u8 = 8;
+
+    fn observe(&mut self, advanced: bool, would_block: bool) -> io::Result<()> {
+        if advanced {
+            self.0 = 0;
+        } else if would_block {
+            self.0 += 1;
+            if self.0 >= Self::LIMIT {
+                return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -373,9 +406,30 @@ impl Slot {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/io_uring.rs"]
+mod opcode_probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn bounded_eagain_retries_reset_only_on_byte_progress() {
+        let mut retries = EagainRetries::default();
+        for _ in 1..EagainRetries::LIMIT {
+            retries.observe(false, true).unwrap();
+        }
+        retries.observe(true, true).unwrap();
+        for _ in 1..EagainRetries::LIMIT {
+            retries.observe(false, true).unwrap();
+        }
+        retries.observe(false, false).unwrap();
+        assert_eq!(
+            retries.observe(false, true).unwrap_err().raw_os_error(),
+            Some(libc::EAGAIN)
+        );
+    }
 
     #[test]
     fn short_completions_resume_each_half_at_the_first_missing_byte() {
@@ -406,8 +460,8 @@ mod tests {
 
     #[test]
     fn io_uring_reports_kernel_read_and_write_failures() {
-        match Ring::new() {
-            Ok(_) => (),
+        let probe = match Ring::new() {
+            Ok(ring) => ring,
             // Restricted CI hosts exercise the setup error through the CLI test.
             Err(e)
                 if matches!(
@@ -418,12 +472,24 @@ mod tests {
                 return
             }
             Err(e) => panic!("create io_uring: {e}"),
-        }
+        };
         let root = crate::test_support::tempdir().unwrap();
         let path = root.path().join("source");
         fs::write(&path, vec![7; CHUNK * 2]).unwrap();
         let source = File::open(&path).unwrap();
         let output = File::create(root.path().join("output")).unwrap();
+        let trial = Ring::new().unwrap().copy(&source, &output, 1, |_| Ok(()));
+        if let Err(error) = &trial {
+            if error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+                == Some(libc::EINVAL)
+                && opcode_probe::lacks_read_write(probe.fd.as_raw_fd())
+            {
+                return;
+            }
+        }
+        trial.unwrap();
         let full = File::options().write(true).open("/dev/full").unwrap();
         let fail = |src: &File, dst: &File, size| {
             Ring::new()

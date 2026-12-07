@@ -1762,8 +1762,14 @@ impl FsOps {
                 && !destination_fs.is_nfs
                 && !destination_fs.synchronous);
         let copy_pair = (source_key, destination_key);
-        let ring = crate::io_uring_io::local_ring(size)?;
-        let copy_pair_unsupported = ring.is_none()
+        let use_ring = crate::io_uring_io::local_ring_enabled(size);
+        let setup_ring = || {
+            use_ring
+                .then(crate::io_uring_io::Ring::new)
+                .transpose()
+                .context("create ring for copy-path=io-uring")
+        };
+        let copy_pair_unsupported = !use_ring
             && unsupported_copy_pairs()
                 .lock()
                 .unwrap()
@@ -1790,7 +1796,8 @@ impl FsOps {
         // Whether this copy created the file it writes in place, rather
         // than updating an existing one (`--in-place=update`).
         let mut created_inplace = true;
-        let d = if inplace {
+        let (d, ring) = if inplace {
+            let ring = setup_ring()?;
             // A retry writes the file this copy already holds, and
             // `--in-place=update` an existing one it can vouch for. The
             // coordinator sends the in-place creation mode
@@ -1838,7 +1845,7 @@ impl FsOps {
                 }
                 old_len = metadata.len().min(size);
             }
-            file
+            (file, ring)
         } else {
             // A later copy on this machine copies the file whole again,
             // into a partial of its own, so this one is never resumed:
@@ -1855,16 +1862,17 @@ impl FsOps {
             )?;
             target_relative = relative;
             target_label = label;
-            if opened.basis_size().is_some() {
-                if !replace_partial {
-                    // Preserve resumable data unless the coordinator chose
-                    // whole-file copying for a source-change retry.
-                    return Ok(CopyLocalOutcome::Unsupported);
-                }
+            let reused = opened.basis_size().is_some();
+            if reused && !replace_partial {
+                // Preserve resumable data without requiring a working ring.
+                return Ok(CopyLocalOutcome::Unsupported);
+            }
+            let ring = setup_ring()?;
+            if reused {
                 d.set_len(0)
                     .context("truncate partial for local-copy retry")?;
             }
-            d
+            (d, ring)
         };
         let mut userspace_fallback = copy_pair_unsupported && use_userspace_fallback;
         #[cfg(debug_assertions)]
@@ -1908,7 +1916,8 @@ impl FsOps {
                         target_label.display()
                     )
                 })?;
-            self.set_copy_length(&d, size)?;
+            // Positioned writes cover the exact length. A longer in-place
+            // destination was shortened before copying.
             true
         } else {
             false
