@@ -51,6 +51,8 @@ fn request(
 ) -> Result<Response<ureq::Body>> {
     let mut redirects = 0;
     loop {
+        // Fragments identify positions within the same HTTP resource.
+        url.set_fragment(None);
         let mut req = if head {
             agent.head(url.as_str())
         } else {
@@ -208,6 +210,7 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
         &plan.destination,
         &plan.placement,
         metadata,
+        || check_cancelled(&cancelled),
         |stage| {
             let bytes = copy_body(body, stage, &cancelled)?;
             ensure!(
@@ -246,6 +249,11 @@ fn cancel_on_signals(
         }
         Ok(registrations)
     })
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    ensure!(!cancelled.load(Relaxed), "HTTP download cancelled");
+    Ok(())
 }
 
 /// Reads go in 256 KiB chunks.
@@ -293,7 +301,7 @@ fn copy_body(body: ureq::Body, stage: &mut std::fs::File, cancelled: &AtomicBool
         })?;
     let mut copied = 0;
     loop {
-        ensure!(!cancelled.load(Relaxed), "HTTP download cancelled");
+        check_cancelled(cancelled)?;
         match chunks.recv_timeout(Duration::from_millis(100)) {
             Ok(Ok(chunk)) => {
                 stage.write_all(&chunk)?;
@@ -309,6 +317,39 @@ fn copy_body(body: ureq::Body, stage: &mut std::fs::File, cancelled: &AtomicBool
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_after_the_last_write_keeps_the_destination() {
+        use std::{ffi::OsString, io::Write};
+        let dir = crate::test_support::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"existing").unwrap();
+        let args = Args::parse_args(&[
+            OsString::from("cp"),
+            "https://example.test/data".into(),
+            "--as".into(),
+            target.clone().into_os_string(),
+        ])
+        .unwrap();
+        let plan = args.http_source.as_ref().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let error = crate::descriptor_copy::write_local_stream(
+            &args,
+            &plan.destination,
+            &plan.placement,
+            None,
+            || check_cancelled(&cancelled),
+            |stage| {
+                stage.write_all(b"new")?;
+                cancelled.store(true, Relaxed);
+                Ok(3)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "HTTP download cancelled");
+        assert_eq!(std::fs::read(target).unwrap(), b"existing");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn rejects_downgrades_and_non_http_redirects() {
         let url = Url::parse("https://example.test/a").unwrap();

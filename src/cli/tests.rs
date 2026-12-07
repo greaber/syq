@@ -720,6 +720,25 @@ fn pinned_s3_copy_source_keeps_its_exact_key() {
 }
 
 #[test]
+fn pinned_s3_copy_checks_decoded_delegated_keys() {
+    // "ab?" encodes to "YWI/", while "ab/" encodes to "YWIv".
+    let parse = |encoded: &str| {
+        let argv = [
+            "--delegated-operands-b64",
+            "--from=s3://bucket",
+            "--s3-version-id=v",
+            encoded,
+            "--as=b3V0",
+        ]
+        .map(std::ffi::OsString::from);
+        parse_native_copy(&argv)
+    };
+    assert_eq!(parse("YWI/").unwrap().locations[0].path, b"ab?");
+    let error = parse("YWIv").unwrap_err().to_string();
+    assert!(error.contains("trailing /"), "{error}");
+}
+
+#[test]
 fn native_rm_lowers_remote_helper_selection() {
     let argv = ["--on=backup", "--syq-path=/opt/syq", "old"].map(std::ffi::OsString::from);
     let args = parse_native_rm(&argv).unwrap();

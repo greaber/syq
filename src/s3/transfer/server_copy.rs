@@ -345,12 +345,10 @@ impl Engine {
             parallel(prepared, workers, |(job, work)| {
                 let engine = self.clone();
                 async move {
-                    let result = match engine.execute_copy(work).await {
-                        Err(error) => {
-                            Err(engine.copy_error(engine.archive_error(&job.key, error).await))
-                        }
-                        result => result,
-                    };
+                    let result = engine
+                        .execute_copy(&job, work)
+                        .await
+                        .map_err(|e| engine.copy_error(e));
                     engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
                     Ok(())
                 }
@@ -369,12 +367,10 @@ impl Engine {
                     // cancellation by one listing request.
                     let listed = listed.await;
                     engine.check_cancelled()?;
-                    let result = match engine.copy_object(&mut job, listed).await {
-                        Err(error) => {
-                            Err(engine.copy_error(engine.archive_error(&job.key, error).await))
-                        }
-                        result => result,
-                    };
+                    let result = engine
+                        .copy_object(&mut job, listed)
+                        .await
+                        .map_err(|e| engine.copy_error(e));
                     engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
                     Ok(())
                 }
@@ -755,10 +751,10 @@ impl Engine {
 
     async fn copy_object(&self, job: &mut Download, listed: Listed) -> Result<Option<u64>> {
         let work = self.prepare_copy(job, listed).await?;
-        self.execute_copy(work).await
+        self.execute_copy(job, work).await
     }
 
-    async fn execute_copy(&self, work: CopyPreparation) -> Result<Option<u64>> {
+    async fn execute_copy(&self, job: &Download, work: CopyPreparation) -> Result<Option<u64>> {
         let work = match work {
             CopyPreparation::Skipped => return Ok(None),
             CopyPreparation::Preview(size) => return Ok(Some(size)),
@@ -784,7 +780,7 @@ impl Engine {
                 return Ok(Some(0));
             }
             CopyPreparation::Metadata(update) => {
-                update
+                if let Err(error) = update
                     .execute_counted(
                         &self.client,
                         &self.options.bucket,
@@ -797,7 +793,18 @@ impl Engine {
                         || async {},
                         |slot: &mut super::super::tuning::Permit, bytes| slot.completed(bytes),
                     )
-                    .await?;
+                    .await
+                {
+                    // A metadata-only copy reads the current destination object.
+                    return Err(client::archive_error(
+                        error,
+                        self.authorization.is_none().then_some(&self.client),
+                        &self.options.bucket,
+                        &copy_destination_key(job),
+                        None,
+                    )
+                    .await);
+                }
                 self.progress
                     .bytes_unchanged
                     .fetch_add(update.size, Relaxed);
@@ -809,22 +816,26 @@ impl Engine {
             return Err(error);
         }
         let _interval = self.progress.copying_interval();
-        work.execute_counted(
-            &self.client,
-            &self.options.bucket,
-            self.part_workers(),
-            || async {
-                let slot = self.tuning.requests.acquire().await;
-                self.check_cancelled()?;
-                Ok(slot)
-            },
-            || self.tuning.requests.acquire(),
-            |slot: &mut super::super::tuning::Permit, bytes| {
-                slot.completed(bytes);
-                self.progress.add_bytes(bytes);
-            },
-        )
-        .await?;
+        if let Err(error) = work
+            .execute_counted(
+                &self.client,
+                &self.options.bucket,
+                self.part_workers(),
+                || async {
+                    let slot = self.tuning.requests.acquire().await;
+                    self.check_cancelled()?;
+                    Ok(slot)
+                },
+                || self.tuning.requests.acquire(),
+                |slot: &mut super::super::tuning::Permit, bytes| {
+                    slot.completed(bytes);
+                    self.progress.add_bytes(bytes);
+                },
+            )
+            .await
+        {
+            return Err(self.archive_error(&job.key, error).await);
+        }
         Ok(Some(work.size))
     }
 

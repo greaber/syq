@@ -19,6 +19,7 @@ KEY = 'folder/snap +%.txt'
 ARCHIVED = (b'<Error><Code>InvalidObjectState</Code><Message>The operation is not valid'
             b" for the object's storage class</Message></Error>")
 SLOW = 4 << 20
+NULL_BODY = b'x' * (5 << 20) + b'last range\n'
 
 
 class Source(Handler):
@@ -35,6 +36,10 @@ class Source(Handler):
             return self.reply(412)
         if name == '/start':
             return self.reply(307, headers={'Location': '/plain'})
+        if name == '/fragments':
+            return self.reply(302, headers={'Location': '/fragment-target#' + self.command})
+        if name == '/fragment-target' and self.command == 'GET':
+            return self.unsized(PAYLOAD[:-2])
         if name == '/truncated' and self.command == 'GET':
             return self.reply(200, PAYLOAD[:-2], headers, length=len(PAYLOAD))
         if name == '/no-validator':
@@ -65,16 +70,31 @@ class Source(Handler):
                 return self.reply(403, ARCHIVED)
             return self.reply(200, b'<CopyObjectResult><ETag>"archive"</ETag></CopyObjectResult>')
         version = parse_qs(path.query).get('versionId')
+        if name == '/bucket2/frozen':
+            if self.command == 'PUT':
+                return self.reply(403, ARCHIVED)
+            return self.reply(200, headers={**headers, 'Content-Type': 'application/octet-stream',
+                'x-amz-storage-class': 'GLACIER', 'x-amz-restore': 'ongoing-request="true"'},
+                length=len(PAYLOAD))
         if name in ('/bucket/' + KEY, '/bucket/reports', '/bucket/reports/'):
             if version != [VERSION]:
                 return self.reply(404)
             body = PAYLOAD if name == '/bucket/' + KEY else name.encode()
-            return self.reply(200, body, {**headers, 'x-amz-version-id': VERSION, 'x-amz-tagging-count': '0'})
+            return self.reply(200, body, {**headers, 'x-amz-version-id': VERSION, 'x-amz-tagging-count': '0', 'Content-Type': 'text/plain'})
         if name == '/bucket/unversioned':
             # MinIO answers for the literal null version without naming it.
             if version not in (None, ['null']):
                 return self.reply(404)
             return self.reply(200, PAYLOAD, headers)
+        if name == '/bucket/null-multipart':
+            if version != ['null']:
+                return self.reply(404)
+            if self.command == 'HEAD':
+                return self.reply(200, headers=headers, length=len(NULL_BODY))
+            span = self.headers['Range'].removeprefix('bytes=')
+            start, end = map(int, span.split('-'))
+            return self.reply(206, NULL_BODY[start:end + 1],
+                              {**headers, 'Content-Range': f'bytes {span}/{len(NULL_BODY)}'})
         archived = {'/bucket/cold': ('DEEP_ARCHIVE', 'ongoing-request="true"'), '/bucket/frozen': ('GLACIER', None)}
         if name in archived:
             # S3 describes an archived object but refuses its content.
@@ -117,6 +137,12 @@ def check(binary, directory, server, case):
             assert error in completed.stderr, completed
 
     target = directory / 'out'
+    if case == 'http-close':
+        env['SYQ_TEST_FAIL_WRITER_CLOSE'] = str(target)
+        target.write_bytes(b'original')
+        cp(url + '/plain', '--as', target, error='check destination writes')
+        assert target.read_bytes() == b'original' and not list(directory.glob('.*syq-tmp*'))
+        return
     if case == 'http':
         cp(url + '/start', '--as', target)
         assert target.read_bytes() == PAYLOAD and int(target.stat().st_mtime) == 1_600_000_000
@@ -136,6 +162,10 @@ def check(binary, directory, server, case):
         # A HEAD length still bounds a GET that has none.
         target.write_bytes(b'keep this file')
         cp(url + '/no-validator', '--as', target, error='length differs')
+        assert target.read_bytes() == b'keep this file'
+        # Different redirect fragments name the same resource for validators and length.
+        cp(url + '/fragments', '--as', target, error='length differs')
+        assert server.requests[-1][2]['If-Match'] == '"archive"'
         assert target.read_bytes() == b'keep this file'
         # GET starts at the named URL; HEAD's other resource does not apply.
         count = len(server.requests)
@@ -172,6 +202,17 @@ def check(binary, directory, server, case):
         assert (directory / 'reports').read_bytes() == b'/bucket/reports'
         cp('--from', 's3://bucket', '--s3-version-id', 'null', 'unversioned', '--as', 'null')
         assert (directory / 'null').read_bytes() == PAYLOAD
+        cp('--from', 's3://bucket', '--s3-version-id=null', 'null-multipart',
+           '--performance-tuning=s3-part-size=5M', '--as', 'multipart')
+        assert (directory / 'multipart').read_bytes() == NULL_BODY
+        ranges = [headers['Range'] for method, path, headers in server.requests
+                  if method == 'GET' and path.path == '/bucket/null-multipart']
+        assert len(ranges) == 2 and all(ranges), ranges
+        # A metadata-only copy reads the destination, without the source version pin.
+        cp(*source, KEY, '--to', 's3://bucket2', '--as', 'frozen', '--copy-metadata=content-type',
+           error='restore is in progress')
+        method, path, _ = server.requests[-1]
+        assert method == 'HEAD' and path.path == '/bucket2/frozen' and 'versionId' not in parse_qs(path.query)
         # Archived content is refused when it must be read, and explained.
         cp('--from', 's3://bucket', 'cold', '--as', 'cold', error='restore is in progress')
         cp('--from', 's3://bucket', 'frozen', '--as', 'frozen', error='Request a restore')

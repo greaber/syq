@@ -2915,8 +2915,13 @@ impl Engine {
             None
         };
         let object = if let Some(output) = &initial {
-            client::check_version(self.options.source_version.as_deref(), output.version_id())?;
-            let object = client::from_get(&job.key, job.size, part_size, output)?;
+            let object = client::from_get(
+                &job.key,
+                job.size,
+                part_size,
+                self.options.source_version.as_deref(),
+                output,
+            )?;
             if let Some(known) = job.source_object.as_deref() {
                 anyhow::ensure!(
                     object.etag == known.etag && object.size == known.size,

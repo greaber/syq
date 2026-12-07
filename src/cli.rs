@@ -3066,7 +3066,13 @@ fn parse_native_copy_with_env(
         error
     })?;
     validate_native_copy_argument_order(&matches)?;
-    let parsed = NativeCopyCommand::from_arg_matches(&matches)?;
+    let mut parsed = NativeCopyCommand::from_arg_matches(&matches)?;
+    if let Some(url) = http_source_url(&parsed.copy)? {
+        return parse_http_copy(parsed, &matches, url);
+    }
+    if parsed.copy.delegated_operands_b64 {
+        decode_delegated_operands(&mut parsed.copy)?;
+    }
     // Copy selectors drop a trailing slash, which would turn the marker key
     // `reports/` into the object `reports` under the pinned version.
     if matches.value_source("s3_version_id") == Some(clap::parser::ValueSource::CommandLine) {
@@ -3085,9 +3091,6 @@ fn parse_native_copy_with_env(
             );
         }
     }
-    if let Some(url) = http_source_url(&parsed.copy)? {
-        return parse_http_copy(parsed, &matches, url);
-    }
     let stream = selected_stream_source(&parsed.copy, sources)?;
     if parsed.copy.src_fd.is_some() || parsed.copy.as_fd.is_some() || stream.is_some() {
         return parse_descriptor_copy(parsed, &matches, stream);
@@ -3103,9 +3106,6 @@ fn parse_native_copy_with_env(
         prune_before,
         max_delete,
     } = parsed;
-    if copy.delegated_operands_b64 {
-        decode_delegated_operands(&mut copy)?;
-    }
     let s3_from = copy
         .selection
         .from

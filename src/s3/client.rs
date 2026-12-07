@@ -999,8 +999,10 @@ fn archive_message(
         RestoreStatus::InProgress => anyhow::anyhow!(
             "S3 object {key:?} is in {class} storage. A restore is in progress; retry after it completes"
         ),
-        // A restore that reports complete but cannot be read has just expired.
-        RestoreStatus::Unavailable | RestoreStatus::Restored => anyhow::anyhow!(
+        RestoreStatus::Restored => anyhow::anyhow!(
+            "S3 reports the restore of {key:?} in {class} storage is complete, but refused the read. Retry the copy"
+        ),
+        RestoreStatus::Unavailable => anyhow::anyhow!(
             "S3 object {key:?} is in {class} storage. Request a restore and retry after it completes"
         ),
     }
@@ -1030,8 +1032,6 @@ pub(super) async fn archive_error(
         .send()
         .await
     {
-        // A copy that updates only metadata reads the destination instead,
-        // so explain only an object that looks archived.
         Ok(head)
             if head.archive_status().is_some()
                 || head.restore().is_some()
@@ -1462,8 +1462,10 @@ pub(super) fn from_get(
     key: &str,
     size: u64,
     part_size: u64,
+    requested_version: Option<&str>,
     output: &aws_sdk_s3::operation::get_object::GetObjectOutput,
 ) -> Result<Object> {
+    check_version(requested_version, output.version_id())?;
     let range = (size > part_size).then(|| format!("bytes 0-{}/{}", part_size - 1, size));
     if output.content_length() != Some(size.min(part_size) as i64)
         || output.content_range() != range.as_deref()
@@ -1474,7 +1476,7 @@ pub(super) fn from_get(
         key: key.into(),
         size,
         etag: output.e_tag().context("S3 GET omitted ETag")?.into(),
-        version: output.version_id().map(str::to_owned),
+        version: requested_version.or(output.version_id()).map(str::to_owned),
         metadata: Metadata::decode(output.metadata())?,
         checksums: Default::default(),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
@@ -1621,9 +1623,12 @@ mod tests {
             assert_eq!(restore_status(header, 1_700_000_000), expected);
             let message = archive_message("key", Some(&StorageClass::Glacier), header).to_string();
             assert!(message.contains("GLACIER"), "{message}");
-            assert_eq!(
-                message.contains("A restore is in progress"),
-                expected == RestoreStatus::InProgress,
+            assert!(
+                message.contains(match expected {
+                    RestoreStatus::Unavailable => "Request a restore",
+                    RestoreStatus::InProgress => "A restore is in progress",
+                    RestoreStatus::Restored => "is complete, but refused the read",
+                }),
                 "{message}"
             );
         }

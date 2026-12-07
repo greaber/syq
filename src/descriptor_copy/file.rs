@@ -35,7 +35,7 @@ impl Session {
             Operation::Finish { entry, .. } | Operation::Abort { entry } => *entry,
         };
         let mut file = slot.entries.remove(&entry);
-        let result = FileSession::handle(&mut file, operation, Some(descriptors), ops);
+        let result = FileSession::handle(&mut file, operation, Some(descriptors), ops, || Ok(()));
         if let Some(file) = file {
             slot.entries.insert(entry, file);
         }
@@ -302,6 +302,7 @@ impl FileSession {
         operation: &Operation,
         descriptors: Option<&crate::descriptor_broker::DescriptorSessionSlot>,
         ops: &mut crate::fsops::FsOps,
+        check_cancelled: impl Fn() -> Result<()>,
     ) -> Result<Response> {
         let result = (|| match operation {
             Operation::Open {
@@ -454,6 +455,7 @@ impl FileSession {
                                 recheck_any: false,
                                 setting: None,
                             };
+                            check_cancelled()?;
                             let kept = keep::keep_existing(
                                 place,
                                 &existing,
@@ -478,6 +480,7 @@ impl FileSession {
                                     crate::proto::flags::MODE | crate::proto::flags::TIMES | flags,
                                     replaced,
                                 )?;
+                                check_cancelled()?;
                                 destination.root.replace_regular_if_same(
                                     &destination.temporary,
                                     &destination.target,
@@ -526,6 +529,7 @@ impl FileSession {
                         }
                     }
                     stream.file.sync_all()?;
+                    check_cancelled()?;
                     if protected {
                         destination.root.publish_new_regular(
                             &destination.temporary,
@@ -564,6 +568,7 @@ pub(crate) fn write_local_stream(
     path: &[u8],
     placement: &StreamPlacement,
     source_meta: Option<crate::proto::Meta>,
+    check_cancelled: impl Fn() -> Result<()>,
     write: impl FnOnce(&mut File) -> Result<u64>,
 ) -> Result<Option<u64>> {
     let mut slot = None;
@@ -590,7 +595,7 @@ pub(crate) fn write_local_stream(
         source_meta,
     };
     if let Response::DescriptorInspected { .. } =
-        FileSession::handle(&mut slot, &open, None, &mut ops)?
+        FileSession::handle(&mut slot, &open, None, &mut ops, &check_cancelled)?
     {
         return Ok(None);
     }
@@ -602,11 +607,14 @@ pub(crate) fn write_local_stream(
         destination.replaced = None;
     }
     let size = write(&mut stage.file)?;
+    let label = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
+    crate::fsops::check_destination_writes(&stage.file, label)?;
     FileSession::handle(
         &mut slot,
         &Operation::Finish { entry: 0, size },
         None,
         &mut ops,
+        check_cancelled,
     )?;
     Ok(Some(size))
 }

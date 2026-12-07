@@ -2189,6 +2189,12 @@ fn http_source_atomic_download_and_redirects() {
     loopback_download("http");
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn http_source_refuses_to_publish_after_a_writeback_error() {
+    loopback_download("http-close");
+}
+
 #[test]
 fn s3_exact_version_and_restored_downloads() {
     loopback_download("s3");
