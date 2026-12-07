@@ -462,6 +462,17 @@ pub(super) async fn connect_local(
     Ok((client, credentials))
 }
 
+/// The credentials provider that this machine's configuration gives a
+/// client, for requests sent outside the SDK (`direct_http`). The SDK's
+/// client does not expose its own provider, so this loads the configuration
+/// again; a provider that fetches credentials, such as SSO or instance
+/// metadata, fetches them once more for these requests.
+pub(super) async fn local_credentials(
+    options: &Options,
+) -> Option<aws_credential_types::provider::SharedCredentialsProvider> {
+    local_config(options).await.credentials_provider()
+}
+
 async fn local_config(options: &Options) -> aws_types::SdkConfig {
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
     if let Some(profile) = &options.profile {

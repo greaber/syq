@@ -36,6 +36,59 @@ impl std::fmt::Display for CopyPath {
     }
 }
 
+/// Which code sends S3 object bodies: the AWS SDK, or the opt-in direct
+/// data plane (`s3::direct_http`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum S3DataPlane {
+    Sdk,
+    Direct,
+}
+
+impl std::fmt::Display for S3DataPlane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Sdk => "sdk",
+            Self::Direct => "direct",
+        })
+    }
+}
+
+/// An on/off tuning value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Switch {
+    Off,
+    On,
+}
+
+impl std::fmt::Display for Switch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::On => "on",
+        })
+    }
+}
+
+/// The checksum the direct data plane computes while sending a single-request
+/// upload and sends after its body, in an aws-chunked trailer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TrailerChecksum {
+    None,
+    Crc32,
+}
+
+impl std::fmt::Display for TrailerChecksum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::Crc32 => "crc32",
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct TransferTuning {
     pub workers: Option<usize>,
@@ -50,9 +103,20 @@ pub(crate) struct TransferTuning {
     pub batch_files: Option<usize>,
     pub batch_bytes: Option<u64>,
     pub split_min_size: Option<u64>,
+    pub s3_data_plane: Option<S3DataPlane>,
+    pub s3_http2: Option<Switch>,
+    pub s3_trailer_checksum: Option<TrailerChecksum>,
 }
 
 impl TransferTuning {
+    /// Whether object bodies go through the direct data plane.
+    pub fn direct_s3(self) -> bool {
+        self.s3_data_plane == Some(S3DataPlane::Direct)
+    }
+    /// Whether a key that only the direct data plane uses is set.
+    pub fn has_direct_s3_controls(self) -> bool {
+        self.s3_http2.is_some() || self.s3_trailer_checksum.is_some()
+    }
     pub fn has_s3_controls(self) -> bool {
         self.s3_requests.is_some()
             || self.s3_object_workers.is_some()
@@ -280,6 +344,30 @@ macro_rules! key {
     };
 }
 
+fn s3_data_plane(value: &str, _key: &str) -> Result<S3DataPlane> {
+    Ok(match value {
+        "sdk" => S3DataPlane::Sdk,
+        "direct" => S3DataPlane::Direct,
+        _ => bail!("s3-data-plane must be sdk or direct"),
+    })
+}
+
+fn switch(value: &str, key: &str) -> Result<Switch> {
+    Ok(match value {
+        "off" => Switch::Off,
+        "on" => Switch::On,
+        _ => bail!("{key} must be on or off"),
+    })
+}
+
+fn trailer_checksum(value: &str, _key: &str) -> Result<TrailerChecksum> {
+    Ok(match value {
+        "none" => TrailerChecksum::None,
+        "crc32" => TrailerChecksum::Crc32,
+        _ => bail!("s3-trailer-checksum must be none or crc32"),
+    })
+}
+
 fn copy_path(value: &str, _key: &str) -> Result<CopyPath> {
     Ok(match value {
         "auto" => CopyPath::Auto,
@@ -305,6 +393,9 @@ const KEYS: &[Key] = &[
     key!("batch-files", COPY, batch_files, |v, k| count(v, k, 4096)),
     key!("batch-bytes", COPY, batch_bytes, |v, k| size(v, Some(k), 512, 64 << 20)),
     key!("split-min-size", COPY, split_min_size, |v, k| size(v, Some(k), 1, 1 << 30)),
+    key!("s3-data-plane", S3_COPY, s3_data_plane, s3_data_plane),
+    key!("s3-http2", S3_COPY, s3_http2, switch),
+    key!("s3-trailer-checksum", S3_COPY, s3_trailer_checksum, trailer_checksum),
 ];
 
 /// `--performance-tuning` help listing the keys a copy can use: every
@@ -454,6 +545,9 @@ mod tests {
             ("batch-files", "2"),
             ("batch-bytes", "1M"),
             ("split-min-size", "1M"),
+            ("s3-data-plane", "direct"),
+            ("s3-http2", "on"),
+            ("s3-trailer-checksum", "crc32"),
         ];
         assert_eq!(values.len(), KEYS.len());
         for (key, value) in values {
@@ -479,12 +573,43 @@ mod tests {
         }
         assert_eq!(
             help(false),
-            "Fix settings syq normally chooses itself, as comma-separated KEY=VALUE pairs, for troubleshooting and benchmarks. Keys: workers, s3-requests, s3-objects, s3-parts-per-object, s3-part-size, comparison-block-size, request-size, pipeline-depth, copy-path, batch-files, batch-bytes, split-min-size. See the performance tuning reference."
+            "Fix settings syq normally chooses itself, as comma-separated KEY=VALUE pairs, for troubleshooting and benchmarks. Keys: workers, s3-requests, s3-objects, s3-parts-per-object, s3-part-size, comparison-block-size, request-size, pipeline-depth, copy-path, batch-files, batch-bytes, split-min-size, s3-data-plane, s3-http2, s3-trailer-checksum. See the performance tuning reference."
         );
         assert_eq!(
             help(true),
             "Fix settings syq normally chooses itself, as comma-separated KEY=VALUE pairs, for troubleshooting and benchmarks. Keys: workers, comparison-block-size, request-size, pipeline-depth, copy-path, batch-files, batch-bytes, split-min-size. See the performance tuning reference."
         );
+    }
+
+    /// The direct S3 data plane's keys take only their listed values and
+    /// survive forwarding.
+    #[test]
+    fn direct_s3_keys_parse_and_display() {
+        let tuning: TransferTuning = "s3-data-plane=direct,s3-http2=on,s3-trailer-checksum=crc32"
+            .parse()
+            .unwrap();
+        assert!(tuning.direct_s3() && tuning.has_direct_s3_controls());
+        assert_eq!(
+            tuning.to_string(),
+            "s3-data-plane=direct,s3-http2=on,s3-trailer-checksum=crc32"
+        );
+        assert_eq!(
+            tuning.to_string().parse::<TransferTuning>().unwrap(),
+            tuning
+        );
+        let sdk: TransferTuning = "s3-data-plane=sdk,s3-http2=off".parse().unwrap();
+        assert!(!sdk.direct_s3() && sdk.has_direct_s3_controls());
+        for (value, error) in [
+            ("s3-data-plane=hyper", "s3-data-plane must be sdk or direct"),
+            ("s3-http2=yes", "s3-http2 must be on or off"),
+            (
+                "s3-trailer-checksum=sha256",
+                "s3-trailer-checksum must be none or crc32",
+            ),
+        ] {
+            let message = format!("{:#}", value.parse::<TransferTuning>().unwrap_err());
+            assert!(message.contains(error), "{message}");
+        }
     }
 
     #[test]

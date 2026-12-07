@@ -103,6 +103,8 @@ pub(super) struct Engine {
     args: Arc<Args>,
     options: Options,
     client: Client,
+    /// Sends object bodies when the copy selected the direct data plane.
+    direct: Option<Arc<super::direct_http::Client>>,
     discovered_region: Option<client::DiscoveredRegion>,
     progress: Arc<Progress>,
     bandwidth: Option<crate::bwlimit::BandwidthLimit>,
@@ -337,6 +339,16 @@ impl Engine {
         if let Some(note) = note.filter(|_| args.verbose > 0) {
             progress.println(&note);
         }
+        let direct = super::direct_http::Client::for_copy(
+            &args,
+            &options,
+            &client,
+            authorization.is_some(),
+            discovered_region.clone(),
+            uploads.clone(),
+            outage.clone(),
+        )
+        .await?;
         super::diagnostics::elapsed(setup, "client_setup", 0);
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
         Ok(Arc::new(Self {
@@ -350,6 +362,7 @@ impl Engine {
             args,
             options,
             client,
+            direct,
             discovered_region,
             progress,
             upload_keys: OnceLock::new(),
@@ -1726,6 +1739,21 @@ impl Engine {
                             let payload = request_payload(payload.as_ref(), source).await?;
                             let body = upload_body(&payload, 0, size);
                             self.pace(size).await?;
+                            if let Some(direct) = &self.direct {
+                                return Ok(direct
+                                    .put_object(super::direct_http::Put {
+                                        key: &source.key,
+                                        body: body.into_inner(),
+                                        length: size,
+                                        content_md5,
+                                        checksum_sha256: algorithm
+                                            .header(Algorithm::Sha256, checksum),
+                                        metadata: Some(metadata.encode()),
+                                        if_none_match: must_be_new,
+                                        part: None,
+                                    })
+                                    .await);
+                            }
                             let result = self
                                 .client
                                 .put_object()
@@ -1849,6 +1877,21 @@ impl Engine {
                                         self.check_cancelled()?;
                                         let body = upload_body(payload, offset, length);
                                         self.pace(length).await?;
+                                        if let Some(direct) = &self.direct {
+                                            return Ok(direct
+                                                .upload_part(super::direct_http::Put {
+                                                    key: &source.key,
+                                                    body: body.into_inner(),
+                                                    length,
+                                                    content_md5,
+                                                    checksum_sha256: algorithm
+                                                        .header(Algorithm::Sha256, checksum),
+                                                    metadata: None,
+                                                    if_none_match: false,
+                                                    part: Some((&upload.upload_id, number)),
+                                                })
+                                                .await);
+                                        }
                                         let result = self
                                             .client
                                             .upload_part()
@@ -2841,20 +2884,39 @@ impl Engine {
         let mut initial_slot = None;
         let initial = if get_first {
             initial_slot = Some(self.tuning.requests.acquire().await);
-            Some(
-                self.client
-                    .get_object()
-                    .bucket(&self.options.bucket)
-                    .key(&job.key)
-                    .set_if_match(job.source_object.as_ref().map(|object| object.etag.clone()))
-                    .set_version_id(
-                        job.source_object
-                            .as_ref()
-                            .and_then(|object| object.version.clone()),
+            let if_match = job.source_object.as_ref().map(|object| object.etag.clone());
+            let version = job
+                .source_object
+                .as_ref()
+                .and_then(|object| object.version.clone());
+            let range = (job.size > part_size).then(|| format!("bytes=0-{}", part_size - 1));
+            let response = match &self.direct {
+                Some(direct) => {
+                    self.direct_get(
+                        direct,
+                        super::direct_http::Get {
+                            key: &job.key,
+                            range,
+                            if_match,
+                            version_id: version,
+                        },
                     )
-                    .set_range((job.size > part_size).then(|| format!("bytes=0-{}", part_size - 1)))
-                    .send()
                     .await
+                }
+                None => {
+                    self.client
+                        .get_object()
+                        .bucket(&self.options.bucket)
+                        .key(&job.key)
+                        .set_if_match(if_match)
+                        .set_version_id(version)
+                        .set_range(range)
+                        .send()
+                        .await
+                }
+            };
+            Some(
+                response
                     .map_err(|e| e.into_service_error())
                     .context("S3 GET failed")?,
             )
@@ -3740,6 +3802,48 @@ impl Engine {
         }
         Ok((record, file))
     }
+    /// A direct GetObject retried as the SDK retries the GETs this replaces,
+    /// with the same budget, and reported to the outage stop as the SDK's
+    /// own requests are (`client::ObserveOutage`).
+    async fn direct_get(
+        &self,
+        direct: &super::direct_http::Client,
+        get: super::direct_http::Get<'_>,
+    ) -> Result<
+        aws_sdk_s3::operation::get_object::GetObjectOutput,
+        aws_sdk_s3::error::SdkError<
+            aws_sdk_s3::operation::get_object::GetObjectError,
+            aws_smithy_runtime_api::client::orchestrator::HttpResponse,
+        >,
+    > {
+        let mut attempt = 0;
+        loop {
+            let result = direct
+                .get_object(super::direct_http::Get {
+                    key: get.key,
+                    range: get.range.clone(),
+                    if_match: get.if_match.clone(),
+                    version_id: get.version_id.clone(),
+                })
+                .await;
+            match result {
+                Ok(output) => {
+                    self.outage.responded();
+                    return Ok(output);
+                }
+                Err(e) if attempt < self.options.retries && retryable(&e) => {
+                    super::retry::after_error(attempt, &e).await;
+                    attempt += 1;
+                }
+                Err(e) => {
+                    if !super::retry::permanent(&e) {
+                        self.outage.failed(retryable(&e));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
     async fn get_small(
         &self,
         object: &Object,
@@ -3750,9 +3854,23 @@ impl Engine {
             Some(slot) => slot,
             None => self.tuning.requests.acquire().await,
         };
-        let body = match initial {
-            Some(body) => body,
-            None => {
+        let body = match (initial, &self.direct) {
+            (Some(body), _) => body,
+            (None, Some(direct)) => {
+                self.direct_get(
+                    direct,
+                    super::direct_http::Get {
+                        key: &object.key,
+                        range: None,
+                        if_match: Some(object.etag.clone()),
+                        version_id: object.version.clone(),
+                    },
+                )
+                .await
+                .map_err(|e| e.into_service_error())?
+                .body
+            }
+            (None, None) => {
                 self.client
                     .get_object()
                     .bucket(&self.options.bucket)
@@ -4400,6 +4518,7 @@ mod tests {
             options,
             tuning,
             client: Client::from_conf(config),
+            direct: None,
             discovered_region: None,
             progress: Progress::new(false, false, None),
             bandwidth: None,

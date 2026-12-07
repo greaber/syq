@@ -7,6 +7,7 @@ mod checksum;
 mod client;
 mod delete;
 mod diagnostics;
+mod direct_http;
 mod dns;
 #[cfg(test)]
 mod dst;

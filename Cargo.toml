@@ -42,6 +42,13 @@ aws-smithy-xml = "0.64.1"
 aws-types = "1"
 aws-credential-types = "1"
 aws-sigv4 = { version = "1", default-features = false, features = ["sign-http", "http1"] }
+# The opt-in direct S3 data plane (`src/s3/direct_http.rs`). The SDK's own
+# HTTP client already brings these crates and features in.
+aws-smithy-checksums = "0.65"
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "http2", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
+tower-service = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time", "signal", "macros"] }
 futures-util = "0.3"
 http = "1"
@@ -152,6 +159,8 @@ tokio = { version = "1", features = ["test-util"] }
 libc = "0.2"
 serde_json = "1"
 jsonschema = { version = "0.63", default-features = false }
+# An HTTP/2 server for the direct S3 data plane's loopback tests.
+h2 = "0.4"
 
 # BLAKE3 uses C/NEON on ARM, unlike the x86 assembly backend. Keep it
 # optimized in debug/test builds so hashing does not dominate race-test waits.

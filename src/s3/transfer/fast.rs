@@ -303,34 +303,48 @@ impl Engine {
                     body
                 } else {
                     let end = offset + length.saturating_sub(1);
-                    let response = self
-                        .client
-                        .get_object()
-                        .bucket(&self.options.bucket)
-                        .key(&object.key)
-                        .set_range((length > 0).then(|| format!("bytes={attempt_offset}-{end}")))
-                        .if_match(&object.etag)
-                        .set_version_id(object.version.clone())
-                        .customize()
-                        .config_override(crate::s3::client::without_sdk_retries())
-                        .send()
-                        .await
-                        .map_err(|e| {
-                            if retryable(&e) {
-                                retry_delay = Some(crate::s3::retry::error_delay(attempt, &e));
-                                anyhow::Error::new(e.into_service_error())
-                            } else if crate::s3::retry::permanent(&e) {
-                                // Fail with the message a retried failure ends with.
-                                unanswerable = true;
-                                anyhow::Error::new(e.into_service_error())
-                            } else {
-                                Permanent(format!(
-                                    "S3 GET failed: {}",
-                                    aws_smithy_types::error::display::DisplayErrorContext(&e)
-                                ))
-                                .into()
-                            }
-                        })?;
+                    let range = (length > 0).then(|| format!("bytes={attempt_offset}-{end}"));
+                    let response = match &self.direct {
+                        Some(direct) => {
+                            direct
+                                .get_object(crate::s3::direct_http::Get {
+                                    key: &object.key,
+                                    range,
+                                    if_match: Some(object.etag.clone()),
+                                    version_id: object.version.clone(),
+                                })
+                                .await
+                        }
+                        None => {
+                            self.client
+                                .get_object()
+                                .bucket(&self.options.bucket)
+                                .key(&object.key)
+                                .set_range(range)
+                                .if_match(&object.etag)
+                                .set_version_id(object.version.clone())
+                                .customize()
+                                .config_override(crate::s3::client::without_sdk_retries())
+                                .send()
+                                .await
+                        }
+                    };
+                    let response = response.map_err(|e| {
+                        if retryable(&e) {
+                            retry_delay = Some(crate::s3::retry::error_delay(attempt, &e));
+                            anyhow::Error::new(e.into_service_error())
+                        } else if crate::s3::retry::permanent(&e) {
+                            // Fail with the message a retried failure ends with.
+                            unanswerable = true;
+                            anyhow::Error::new(e.into_service_error())
+                        } else {
+                            Permanent(format!(
+                                "S3 GET failed: {}",
+                                aws_smithy_types::error::display::DisplayErrorContext(&e)
+                            ))
+                            .into()
+                        }
+                    })?;
                     answered = true;
                     if response.content_length() != Some(attempt_length as i64)
                         || response.e_tag() != Some(object.etag.as_str())

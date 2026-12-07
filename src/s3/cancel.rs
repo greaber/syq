@@ -43,7 +43,7 @@ pub(in crate::s3) struct Cancellation {
     changed: Arc<Notify>,
 }
 
-fn interrupted() -> io::Error {
+pub(in crate::s3) fn interrupted() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "S3 copy cancelled")
 }
 
@@ -75,6 +75,13 @@ impl Cancellation {
         }
     }
 
+    /// What stops a request sent outside the SDK, by the direct data plane:
+    /// it completes at cancellation. Keep it for the response body with
+    /// [`guard_body`].
+    pub(in crate::s3) fn stop(self: &Arc<Self>) -> Stop {
+        Box::pin(self.clone().stopped(None))
+    }
+
     fn wrap(
         self: &Arc<Self>,
         request: HttpRequest,
@@ -101,7 +108,19 @@ impl Cancellation {
     }
 }
 
-type Stop = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
+pub(in crate::s3) type Stop = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
+
+/// Keeps `stop` active on a response body read outside the SDK, as for the
+/// SDK's own responses.
+pub(in crate::s3) fn guard_body(
+    body: aws_smithy_types::body::SdkBody,
+    stop: Stop,
+) -> aws_smithy_types::body::SdkBody {
+    aws_smithy_types::body::SdkBody::from_body_1_x(ResponseBody {
+        body,
+        stop: Some(stop),
+    })
+}
 
 /// Wraps `transport` so that `cancellation` stops each of its requests and
 /// response bodies.

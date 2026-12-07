@@ -72,6 +72,17 @@ ceilings, pass the same keys to `--resource-limits` instead. Part size grows
 when needed to stay within S3's limit of 10,000 parts per upload. For retries,
 see [`--s3-retries`](object-storage.md#retries).
 
+Three more keys select how file uploads and downloads send object data:
+
+| Key | Default | Accepted values / meaning |
+|---|---|---|
+| `s3-data-plane` | `sdk` | `sdk` or `direct`. `direct` sends object uploads, upload parts and downloads with syq's own HTTP client instead of the AWS SDK; listings, checks and every other request still use the SDK, which also decides the endpoint and signing region |
+| `s3-http2` | `off` | `on` or `off`, with `s3-data-plane=direct`. `on` offers HTTP/2 over HTTPS and uses it where the service agrees; over plain `http://` endpoints it speaks HTTP/2 from the start, which only servers that accept that can answer |
+| `s3-trailer-checksum` | `none` | `none` or `crc32`, with `s3-data-plane=direct`. `crc32` computes a CRC32 of each single-request upload while sending it and sends it after the data for the service to check; uploads in parts send none. Some S3-compatible services do not accept this encoding |
+
+`s3-data-plane=direct` does not support copies that another machine
+authorizes, copies between buckets, S3 streams, or S3 directory buckets.
+
 Unless you fix it, syq adjusts S3 concurrency automatically within any
 `--resource-limits` ceiling and what memory and the open-file limit allow,
 backing off when the service throttles requests (HTTP 429 or 503). Checking

@@ -16,6 +16,9 @@ pub(crate) fn validate_controls(args: &mut Args) -> Result<()> {
     if !s3 {
         tuning.check_route(crate::transfer_tuning::TuningRoute::Stream)?;
     }
+    if s3 && (tuning.direct_s3() || tuning.has_direct_s3_controls()) {
+        bail!("--performance-tuning s3-data-plane, s3-http2 and s3-trailer-checksum apply only to S3 file copies, not streams");
+    }
     if let Some(checks) = args.integrity_checking {
         if checks.compare.is_some() {
             bail!("descriptor copies always transfer the selected bytes; content comparison is not supported");
