@@ -32,6 +32,7 @@ class S3ListingServer:
 
     def __init__(self, objects: dict[str, bytes]) -> None:
         self.objects = dict(objects)
+        self.page_size = 1000
         self.requests: list[tuple[str, str, dict[str, str]]] = []
         owner = self
 
@@ -95,7 +96,8 @@ class S3ListingServer:
                     return
                 prefix = query.get("prefix", [""])[0]
                 delimiter = query.get("delimiter", [None])[0]
-                max_keys = int(query.get("max-keys", ["1000"])[0])
+                max_keys = min(owner.page_size, int(query.get("max-keys", ["1000"])[0]))
+                start = int(query.get("continuation-token", ["0"])[0])
                 matching = sorted(
                     key for key in owner.objects if key.startswith(prefix)
                 )
@@ -115,8 +117,9 @@ class S3ListingServer:
                     else:
                         items.append(("key", key))
                 items.sort(key=lambda item: item[1])
-                truncated = len(items) > max_keys
-                for kind, value in items[:max_keys]:
+                end = start + max_keys
+                truncated = len(items) > end
+                for kind, value in items[start:end]:
                     if kind == "prefix":
                         prefixes.append(value)
                     else:
@@ -128,7 +131,7 @@ class S3ListingServer:
                     f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>",
                 ]
                 if truncated:
-                    body_parts.append("<NextContinuationToken>next</NextContinuationToken>")
+                    body_parts.append(f"<NextContinuationToken>{end}</NextContinuationToken>")
                 for key in contents:
                     size = len(owner.objects[key])
                     quoted = urllib.parse.quote(key, safe="")
@@ -840,6 +843,15 @@ class CandidateFindTests(unittest.TestCase):
                         self.assertEqual([entry.path for entry in found], ["photos/a.jpg"])
                     self.assertEqual(sum(m == "HEAD" for m, _, _ in server.requests), expected_heads)
                     self.assertEqual(sum("tagging" in path for _, path, _ in server.requests), expected_tags)
+
+            server.page_size = 1
+            server.requests.clear()
+            with s3_client.find(on="s3://bucket", s3_endpoint=server.endpoint,
+                                s3_region="us-east-1", where="size > 0B", limit=1,
+                                performance_tuning="s3-requests=1") as found:
+                self.assertEqual([entry.path for entry in found], ["photos/2026/b.jpg"])
+            self.assertEqual(len(server.requests), 1, server.requests)
+            server.page_size = 1000
 
             server.requests.clear()
 
