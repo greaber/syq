@@ -732,8 +732,15 @@ impl EnvironmentOptions {
         )
     }
 
-    /// Insert the arguments for `argv[1]`'s command, if any were set.
+    /// Insert the arguments for `argv[1]`'s command, if any were set. The
+    /// coordinator another syq starts on a server for a copy between
+    /// servers gets none: the command that started it has applied its own,
+    /// and ones from the server's login environment, such as `--dry-run`,
+    /// would change that copy without its starter knowing.
     pub fn insert(&self, argv: &mut Vec<OsString>) -> Result<()> {
+        if crate::remote_to_remote::is_delegated_coordinator(argv) {
+            return Ok(());
+        }
         let Some(command) = argv.get(1).and_then(|arg| arg.to_str()) else {
             return Ok(());
         };
@@ -857,18 +864,29 @@ impl Args {
         !self.pending_ignore_inputs.is_empty()
     }
 
-    /// The `--ignore-from` files not yet read.
-    pub(crate) fn pending_ignore_files(&self) -> impl Iterator<Item = &OsStr> {
-        self.pending_ignore_inputs
-            .iter()
-            .filter_map(|input| match input {
-                IgnoreInput::File(path) => Some(path.as_os_str()),
-                IgnoreInput::Pattern(_) => None,
-            })
+    /// Read the `--ignore-from` files now, once each and as
+    /// `read_copy_inputs` would, leaving every pattern in `ignore_lines`.
+    /// Returns each file's patterns, in command-line order.
+    pub(crate) fn read_ignore_files(&mut self) -> Result<Vec<Vec<String>>> {
+        let (policy, option) = self.copy_input_policy();
+        let mut files = Vec::new();
+        let mut lines = Vec::new();
+        for input in std::mem::take(&mut self.pending_ignore_inputs) {
+            let file = matches!(input, IgnoreInput::File(_));
+            let read = read_ignore_inputs(vec![input], policy, option)?;
+            if file {
+                files.push(read.clone());
+            }
+            lines.extend(read);
+        }
+        self.ignore_lines = lines;
+        Ok(files)
     }
 
-    pub(crate) fn read_copy_inputs(&mut self) -> Result<()> {
-        let (policy, option) = if self.interface == Interface::Rsync {
+    /// How `--ignore-from` and `--files-from` paths are opened, and the
+    /// option that names them in errors.
+    fn copy_input_policy(&self) -> (OperatorSymlinkPolicy, &'static str) {
+        if self.interface == Interface::Rsync {
             (
                 rsync_operator_symlink_policy(self.insecure_links),
                 "--syq-ignore-from",
@@ -882,7 +900,11 @@ impl Args {
                 },
                 "--ignore-from",
             )
-        };
+        }
+    }
+
+    pub(crate) fn read_copy_inputs(&mut self) -> Result<()> {
+        let (policy, option) = self.copy_input_policy();
         if !self.pending_ignore_inputs.is_empty() {
             self.ignore_lines = read_ignore_inputs(
                 std::mem::take(&mut self.pending_ignore_inputs),

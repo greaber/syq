@@ -319,6 +319,8 @@ fn target_lists_refuse_empty_and_repeated_targets() {
         ("@laptop,b", "receiving machine @laptop"),
         ("s3://bucket,b", "SSH servers only"),
         ("a,bad host", "invalid host"),
+        // One login, spelled two ways.
+        ("h:22,h:022", "names one server twice, as h:22 and h:022"),
     ] {
         let error = request(&["cp", file, "--to", targets, "--into", "/data"])
             .unwrap_err()
@@ -387,14 +389,82 @@ fn copies_that_could_forward_other_entries_or_select_some_are_refused() {
         (
             vec![
                 "cp",
+                "--from",
+                "src",
+                "--peer-auth",
+                "broker",
+                "f",
+                "--to",
+                "a,b",
+                "--into",
+                "/d",
+            ],
+            "--peer-auth broker and --peer-auth full-agent",
+        ),
+        (
+            vec![
+                "cp",
+                "--from",
+                "src",
+                "--peer-auth=full-agent",
+                "f",
+                "--to",
+                "a,b",
+                "--into",
+                "/d",
+            ],
+            "--peer-auth broker and --peer-auth full-agent",
+        ),
+        (
+            vec![
+                "cp",
+                "--src-non-dir",
                 file,
                 "--to",
                 "a,b",
                 "--into",
                 "/d",
-                "--ignore-from=/dev/stdin",
+                "--follow-dst",
             ],
-            "--ignore-from /dev/stdin must be a regular file",
+            "--follow-dst with --src-non-dir",
+        ),
+        // Anchored rules match from each source's own top.
+        (
+            vec![
+                "cp",
+                "--srcs-in",
+                tree,
+                "--src",
+                file,
+                "--to",
+                "a,b",
+                "--into-new",
+                "/d",
+                "--ignore",
+                "/x",
+            ],
+            "when --srcs-in is combined with named sources",
+        ),
+        // A forwarded copy cannot match a renamed file by its source name.
+        (
+            vec![
+                "cp", "--from", "src", "--src", "r", "--to", "a,b", "--as", "/d/r.tmp", "--ignore",
+                "*.tmp",
+            ],
+            "name a source you rename with --src-non-dir or --src-dir",
+        ),
+        (
+            vec![
+                "cp",
+                file,
+                "--to",
+                "a,b",
+                "--into-new",
+                "/d",
+                "--ignore",
+                "file",
+            ],
+            "the ignore rules skip every source",
         ),
         (
             vec!["cp", file, "--to", "a,b", "--into", "/d", "--results", "/r"],
@@ -455,6 +525,48 @@ fn copies_that_could_forward_other_entries_or_select_some_are_refused() {
             "/d",
             "--if-exists=error",
         ],
+        vec![
+            "cp",
+            "--from",
+            "src",
+            "--peer-auth=own-credentials",
+            "f",
+            "--to",
+            "a,b",
+            "--into-new",
+            "/d",
+        ],
+        vec![
+            "cp",
+            "--src-non-dir",
+            file,
+            "--to",
+            "a,b",
+            "--into",
+            "/d",
+            "--follow",
+        ],
+        vec![
+            "cp",
+            "--src-dir",
+            tree,
+            "--to",
+            "a,b",
+            "--into-new",
+            "/d",
+            "--follow-dst",
+        ],
+        vec![
+            "cp",
+            "--srcs-in",
+            tree,
+            "--to",
+            "a,b",
+            "--into-new",
+            "/d",
+            "--ignore",
+            "/x",
+        ],
     ] {
         request(&argv).unwrap_or_else(|error| panic!("{argv:?}: {error:#}"));
     }
@@ -485,7 +597,6 @@ fn copies_from_the_source_change_only_the_destination() {
             base,
             "file",
             "--to=b",
-            "--progress",
             "--into",
             "/data",
             "-v",
@@ -536,10 +647,15 @@ fn copies_between_targets_repeat_the_options_and_name_what_the_first_copy_wrote(
             "--prune",
             "--max-delete=5",
             "--rsh=fake --opt",
+            // Pruning keeps partial files and recovery entries.
+            "--ignore=.*.syq-tmp.*",
+            "--ignore=.syq-tmp.*",
+            "--ignore=.syq-s3-*.partial",
+            "--ignore=.syq-swap-*",
             "--from=a",
             "--cwd=dest dir",
-            "--src=tree",
-            // A local non-directory is named as one.
+            // Each local source is named as the kind it is.
+            "--src-dir=tree",
             "--src-non-dir=file",
             "--src-non-dir=link",
             "--to=user@c:2222",
@@ -579,7 +695,13 @@ fn copies_between_targets_name_directory_contents_and_exact_paths() {
         words(&contents.hop_arguments(hop(1, 1, 2))),
         [
             "--prune",
-            "--follow",
+            "--ignore=.*.syq-tmp.*",
+            "--ignore=.syq-tmp.*",
+            "--ignore=.syq-s3-*.partial",
+            "--ignore=.syq-swap-*",
+            // Not --follow, which would follow --ignore-from paths too.
+            "--follow-src",
+            "--follow-dst",
             "--from=a",
             "--srcs-in=/d",
             "--to=b",
@@ -721,4 +843,313 @@ fn a_copy_that_cannot_start_fails_alone() {
         .unwrap_err()
         .starts_with("could not start the copy"));
     assert_eq!(results[1], Ok(()));
+}
+
+#[test]
+fn every_copy_shows_no_progress_once_whatever_the_user_chose() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let file = directory.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let file = file.to_str().unwrap();
+    for argv in [
+        vec!["cp", file, "--no-progress", "--to", "a,b,c", "--into", "/d"],
+        vec![
+            "cp",
+            "--progress",
+            file,
+            "--to",
+            "a,b,c",
+            "--no-progress",
+            "--into",
+            "/d",
+        ],
+        vec![
+            "cp",
+            "--no-progress",
+            file,
+            "--to",
+            "a,b,c",
+            "--progress",
+            "--into",
+            "/d",
+        ],
+    ] {
+        let (_, request) = request(&argv).unwrap_or_else(|error| panic!("{argv:?}: {error:#}"));
+        for hop in plan(3) {
+            let arguments = request.hop_arguments(hop);
+            let words = words(&arguments);
+            assert_eq!(
+                words.iter().filter(|word| *word == "--no-progress").count(),
+                1,
+                "{words:?}"
+            );
+            assert!(!words.contains(&"--progress".to_owned()), "{words:?}");
+            // The copy each hop starts parses.
+            crate::cli::parse_native_copy_with(&arguments, crate::cli::SourceProbe::Filesystem)
+                .unwrap_or_else(|error| panic!("{words:?}: {error:#}"));
+        }
+    }
+}
+
+#[test]
+fn a_coordinator_started_elsewhere_never_copies_to_several_targets() {
+    use base64::Engine as _;
+    let encode = |value: &str| base64::engine::general_purpose::STANDARD_NO_PAD.encode(value);
+    let argv: Vec<OsString> = [
+        "cp".to_owned(),
+        "--delegated-operands-b64".to_owned(),
+        "--src".to_owned(),
+        encode("file"),
+        "--to".to_owned(),
+        "a,b".to_owned(),
+        "--into".to_owned(),
+        encode("/d"),
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    assert_eq!(several_targets(&argv[1..]), None);
+    let error = crate::cli::Args::parse_args(&argv).unwrap_err().to_string();
+    assert!(
+        error.contains("accepted only by syq cp on the command line"),
+        "{error}"
+    );
+}
+
+#[test]
+fn ignore_files_are_read_once_and_passed_on_as_their_patterns() {
+    let directory = crate::test_support::tempdir().unwrap();
+    std::fs::write(directory.path().join("file"), b"x").unwrap();
+    let rules = directory.path().join("rules");
+    std::fs::write(&rules, "*.log\n\n# note\n!keep.log\n").unwrap();
+    // A pipe gives its patterns to one reader: a second read would wait
+    // for a writer forever.
+    let pipe = directory.path().join("pipe");
+    let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let writer = {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || std::fs::write(pipe, b"*.tmp\r\n").unwrap())
+    };
+    let base = directory.path().to_str().unwrap();
+    let rules_option = format!("--ignore-from={}", rules.display());
+    let (args, request) = request(&[
+        "cp",
+        "--ignore",
+        "first",
+        &rules_option,
+        "-C",
+        base,
+        "file",
+        "--ignore-from",
+        pipe.to_str().unwrap(),
+        "--to",
+        "a,b,c",
+        "--ignore=last",
+        "--into-new",
+        "/d",
+    ])
+    .unwrap();
+    writer.join().unwrap();
+    assert_eq!(
+        args.ignore_lines,
+        ["first", "*.log", "", "# note", "!keep.log", "*.tmp", "last"]
+    );
+    // Replacing the files changes no copy.
+    std::fs::write(&rules, "other\n").unwrap();
+    for hop in plan(3) {
+        let arguments = request.hop_arguments(hop);
+        let words = words(&arguments);
+        assert!(
+            words.iter().all(|word| !word.starts_with("--ignore-from")),
+            "{words:?}"
+        );
+        let mut copy =
+            crate::cli::parse_native_copy_with(&arguments, crate::cli::SourceProbe::Filesystem)
+                .unwrap();
+        assert!(copy.read_ignore_files().unwrap().is_empty());
+        assert_eq!(copy.ignore_lines, args.ignore_lines, "{words:?}");
+    }
+}
+
+#[test]
+fn a_renamed_file_is_forwarded_without_the_ignore_rules_it_was_checked_by() {
+    let directory = crate::test_support::tempdir().unwrap();
+    for name in ["report", "file", "debug.log"] {
+        std::fs::write(directory.path().join(name), b"x").unwrap();
+    }
+    let base = directory.path().to_str().unwrap();
+    let (_, renamed) = request(&[
+        "cp",
+        "-C",
+        base,
+        "report",
+        "--to",
+        "a,b,c",
+        "--as",
+        "/d/report.tmp",
+        "--ignore=*.tmp",
+    ])
+    .unwrap();
+    assert!(words(&renamed.hop_arguments(hop(0, SOURCE, 1))).contains(&"--ignore=*.tmp".to_owned()));
+    assert_eq!(
+        words(&renamed.hop_arguments(hop(1, 1, 3))),
+        [
+            "--from=a",
+            "--src-non-dir=/d/report.tmp",
+            "--to=c",
+            "--as=/d/report.tmp",
+            "--no-progress"
+        ]
+    );
+    // A named file the rules skip is not copied, so no target has it to
+    // send on.
+    let (_, skipped) = request(&[
+        "cp",
+        "-C",
+        base,
+        "file",
+        "debug.log",
+        "--to",
+        "a,b,c",
+        "--into-new",
+        "/d",
+        "--ignore=*.log",
+    ])
+    .unwrap();
+    assert_eq!(
+        words(&skipped.hop_arguments(hop(1, 1, 3))),
+        [
+            "--ignore=*.log",
+            "--from=a",
+            "--cwd=/d",
+            "--src-non-dir=file",
+            "--to=c",
+            "--into-new=/d",
+            "--no-progress"
+        ]
+    );
+}
+
+#[test]
+fn a_name_starting_with_a_tilde_stays_in_the_destination() {
+    let directory = crate::test_support::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("~")).unwrap();
+    let base = directory.path().to_str().unwrap();
+    let (_, request) =
+        request(&["cp", "-C", base, "./~", "--to", "a,b,c", "--into-new", "/d"]).unwrap();
+    assert_eq!(
+        words(&request.hop_arguments(hop(1, 1, 3))),
+        [
+            "--from=a",
+            "--cwd=/d",
+            "--src-dir=./~",
+            "--to=c",
+            "--into-new=/d",
+            "--no-progress"
+        ]
+    );
+}
+
+#[test]
+fn a_copy_that_leaves_a_process_behind_ends_it() {
+    let (_directory, request) = file_request("a,b");
+    let cancel = Cancel::manual();
+    // The process left behind holds the copy's output open.
+    let mut runner = processes(&request, &cancel, "sleep 30 & echo started");
+    let started = Instant::now();
+    let results = runner.run(&[hop(1, 0, 1), hop(1, 0, 2)]);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(results, [Ok(()), Ok(())]);
+}
+
+#[test]
+fn an_interruption_stops_what_the_copies_started() {
+    let (_directory, request) = file_request("a,b");
+    let cancel = Cancel::manual();
+    let mut runner = processes(&request, &cancel, "sleep 30 & wait");
+    let started = Instant::now();
+    let results = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.raise(libc::SIGTERM);
+        });
+        runner.run(&[hop(1, 0, 1), hop(1, 0, 2)])
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let stopped = Err(format!("ended by signal {}", libc::SIGTERM));
+    assert_eq!(results, [stopped.clone(), stopped]);
+}
+
+/// `setsid(1)` is part of util-linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn output_held_open_from_outside_the_copy_is_not_waited_for() {
+    let (_directory, request) = file_request("a,b");
+    let cancel = Cancel::manual();
+    // A process in a session of its own outlives the copy's group.
+    let mut runner = processes(&request, &cancel, "setsid sleep 4 & echo started");
+    let started = Instant::now();
+    let results = runner.run(&[hop(0, 0, 1)]);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(results, [Ok(())]);
+}
+
+/// A `Write` whose bytes a test can read.
+#[derive(Clone, Default)]
+struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Write for Shared {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn long_lines_are_forwarded_in_parts() {
+    let long = vec![b'x'; 2 * MAX_LINE + 10];
+    let mut input = long.clone();
+    input.extend_from_slice(b"\nshort\nlast");
+    let output = Shared::default();
+    let ended = forward_lines(
+        std::io::Cursor::new(input),
+        b"[t] ".to_vec(),
+        output.clone(),
+    );
+    assert_eq!(
+        ended.recv_timeout(Duration::from_secs(10)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    let output = output.0.lock().unwrap().clone();
+    let lines: Vec<Vec<u8>> = output
+        .split_inclusive(|&byte| byte == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect();
+    let part = |bytes: &[u8]| [b"[t] ".as_slice(), bytes, b"\n"].concat();
+    assert_eq!(
+        lines,
+        [
+            part(&long[..MAX_LINE]),
+            part(&long[MAX_LINE..2 * MAX_LINE]),
+            part(&long[2 * MAX_LINE..]),
+            part(b"short"),
+            part(b"last"),
+        ]
+    );
 }

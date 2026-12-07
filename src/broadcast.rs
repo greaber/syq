@@ -19,19 +19,20 @@
 //! row end without a complete copy, the source or the network is probably
 //! at fault, and the remaining targets are not attempted.
 //!
-//! Forwarding is only correct when what a target forwards is exactly what
-//! the source holds, so `parse` refuses copies that could leave a
-//! directory with other entries (unless the destination is new or pruned)
-//! or that copy only some source entries.
+//! Forwarding is only correct when what a target forwards is what the
+//! source sent it, so `parse` refuses copies that could leave a directory
+//! with other entries (unless the destination is new or pruned), that copy
+//! only some source entries, or whose options a forwarded copy cannot apply
+//! as the first copy did.
 
-use crate::cli::{Args, Existence, IfExists, Location, Placement, SourceSelection};
+use crate::cli::{Args, Existence, IfExists, Location, PeerAuth, Placement, SourceSelection};
 use anyhow::{bail, Context, Result};
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -45,14 +46,25 @@ pub(crate) struct ToArgument {
     attached: bool,
 }
 
+/// The words before any `--`, which are options and their values.
+fn options_end(argv: &[OsString]) -> usize {
+    argv.iter()
+        .position(|word| word.as_bytes() == b"--")
+        .unwrap_or(argv.len())
+}
+
 /// The `--to` argument and its value, when the value lists several
 /// targets. Words after `--` are operands. A command with `--to` more than
-/// once is left to the parser, which refuses it.
+/// once is left to the parser, which refuses it, as is the coordinator that
+/// another syq starts for a copy between servers.
 pub(crate) fn several_targets(argv: &[OsString]) -> Option<(ToArgument, String)> {
-    let end = argv
+    let end = options_end(argv);
+    if argv[..end]
         .iter()
-        .position(|word| word.as_bytes() == b"--")
-        .unwrap_or(argv.len());
+        .any(|word| word.as_bytes() == b"--delegated-operands-b64")
+    {
+        return None;
+    }
     let mut found = None;
     for (index, word) in argv[..end].iter().enumerate() {
         let word = word.as_bytes();
@@ -91,7 +103,8 @@ pub(crate) fn split_targets(value: &str) -> Result<Vec<String>> {
 /// A checked copy to several targets.
 #[derive(Clone, Debug)]
 pub(crate) struct Request {
-    /// The command line after `cp`, as given.
+    /// The command line after `cp`, with each `--ignore-from` replaced by
+    /// the patterns read from it.
     argv: Vec<OsString>,
     to: ToArgument,
     targets: Vec<String>,
@@ -105,7 +118,8 @@ pub(crate) struct Request {
 /// What a copy from one target to another adds to the user's options.
 #[derive(Clone, Debug, Default)]
 struct Relay {
-    /// The user's options, spelled out (`cli::broadcast_relay_options`).
+    /// The user's options, spelled out (`cli::broadcast_relay_options`),
+    /// with what `parse` changes for a forwarded copy.
     options: Vec<OsString>,
     /// The source options naming what the first copy wrote on a target.
     selection: Vec<OsString>,
@@ -120,17 +134,22 @@ fn attached(option: &str, value: &[u8]) -> OsString {
     OsString::from_vec(word)
 }
 
+/// `argv`, the arguments after `cp`, with `--to` naming only `target`.
+fn with_target(argv: &[OsString], to: ToArgument, target: &str) -> Vec<OsString> {
+    let mut argv = argv.to_vec();
+    if to.attached {
+        argv[to.index] = OsString::from(format!("--to={target}"));
+    } else {
+        argv[to.index + 1] = OsString::from(target);
+    }
+    argv
+}
+
 impl Request {
     /// The arguments after `cp` of the copy from the source to `target`:
     /// the user's own, with that one destination.
     fn source_copy(&self, target: &str) -> Vec<OsString> {
-        let mut argv = self.argv.clone();
-        if self.to.attached {
-            argv[self.to.index] = OsString::from(format!("--to={target}"));
-        } else {
-            argv[self.to.index + 1] = OsString::from(target);
-        }
-        argv
+        with_target(&self.argv, self.to, target)
     }
 
     /// The arguments after `cp` of the copy from target `from` to target
@@ -154,12 +173,18 @@ impl Request {
         } else {
             self.relay_copy(&self.targets[hop.from - 1], target)
         };
-        // Before any `--`, after every option the user gave, so that it
-        // overrides a `--progress` of theirs.
-        let end = argv
-            .iter()
-            .position(|word| word.as_bytes() == b"--")
-            .unwrap_or(argv.len());
+        // Once, before any `--`, in place of the user's own choice: the
+        // option may be given only once.
+        let mut end = options_end(&argv);
+        let mut index = 0;
+        while index < end {
+            if matches!(argv[index].as_bytes(), b"--progress" | b"--no-progress") {
+                argv.remove(index);
+                end -= 1;
+            } else {
+                index += 1;
+            }
+        }
         argv.insert(end, OsString::from("--no-progress"));
         argv
     }
@@ -180,6 +205,7 @@ impl Request {
 /// that replaces it.
 pub(crate) fn parse(argv: &[OsString], to: ToArgument, value: &str) -> Result<Args> {
     let targets = split_targets(value)?;
+    let mut endpoints = Vec::with_capacity(targets.len());
     for target in &targets {
         if target.starts_with('@') {
             bail!("receiving machine {target} cannot be one of several targets; copy to it on its own");
@@ -187,33 +213,53 @@ pub(crate) fn parse(argv: &[OsString], to: ToArgument, value: &str) -> Result<Ar
         if target.starts_with("s3://") {
             bail!("{target} cannot be one of several targets; --to lists SSH servers only");
         }
-        crate::cli::parse_native_endpoint(Some(target))?;
+        let endpoint =
+            crate::cli::parse_native_endpoint(Some(target))?.context("target has no endpoint")?;
+        // Only the same spelling of a login is found: SSH aliases, or a
+        // user or port left to the SSH configuration, can still name one
+        // server twice.
+        if let Some(seen) = endpoints.iter().position(|seen| *seen == endpoint) {
+            bail!(
+                "--to names one server twice, as {} and {target}",
+                targets[seen]
+            );
+        }
+        endpoints.push(endpoint);
     }
-    let mut request = Request {
-        argv: argv.to_vec(),
-        to,
-        targets,
-        source: String::new(),
-        relay: Relay::default(),
-        dry_run: false,
-        quiet: false,
-    };
     let mut args = crate::cli::parse_native_copy_with(
-        &request.source_copy(&request.targets[0]),
+        &with_target(argv, to, &targets[0]),
         crate::cli::SourceProbe::Filesystem,
     )?;
-    let destination = args.locations.last().context("copy has no destination")?;
-    let first = crate::cli::parse_native_endpoint(Some(&request.targets[0]))?
-        .context("first target has no endpoint")?;
-    if destination.host.as_deref() != Some(first.host.as_str())
-        || destination.user != first.user
-        || destination.port != first.port
+    let destination = args
+        .locations
+        .last()
+        .context("copy has no destination")?
+        .clone();
+    if destination.host.as_deref() != Some(endpoints[0].host.as_str())
+        || destination.user != endpoints[0].user
+        || destination.port != endpoints[0].port
     {
         bail!("internal error: could not find --to on the command line");
     }
     refuse_unsupported(&args)?;
-    let (selection, exact) = relay_selection(&args)?;
-    if !exact && args.target_existence != Existence::New && !args.delete {
+    // Every copy uses the patterns read here, once: reading the file again
+    // in each copy could give later copies other patterns, or none from a
+    // pipe.
+    let ignore_files = args.read_ignore_files()?;
+    let argv = replace_ignore_files(argv, &ignore_files)?;
+    let to = several_targets(&argv)
+        .context("internal error: could not find --to on the command line")?
+        .0;
+    let mut check = crate::cli::parse_native_copy_with(
+        &with_target(&argv, to, &targets[0]),
+        crate::cli::SourceProbe::Filesystem,
+    )?;
+    if !check.read_ignore_files()?.is_empty() || check.ignore_lines != args.ignore_lines {
+        bail!("internal error: could not pass on the --ignore-from patterns");
+    }
+    let ignore = crate::scan::build_ignore(&args.ignore_lines)?;
+    let selection = relay_selection(&args, ignore.as_ref())?;
+    if !selection.exact && args.target_existence != Existence::New && !args.delete {
         let fix = match args.placement {
             Placement::As => "add --prune, or use --as-new so it starts out empty",
             // Pruning a home or current directory would remove everything
@@ -225,39 +271,112 @@ pub(crate) fn parse(argv: &[OsString], to: ToArgument, value: &str) -> Result<Ar
             "with several targets, each target that finishes sends its copy on, so the destination must hold exactly what the source does: {fix}"
         );
     }
-    request.relay = Relay {
-        options: crate::cli::broadcast_relay_options(argv)?,
-        selection,
-        placement: attached(
-            crate::remote_to_remote::native_placement_arg(&args)?,
-            &destination.path,
-        ),
-    };
+    let mut options = crate::cli::broadcast_relay_options(&argv)?;
+    if !selection.keeps_ignore_rules {
+        options.retain(|word| !word.as_bytes().starts_with(b"--ignore="));
+    }
+    if !selection.exact && args.target_existence != Existence::New {
+        // A pruned destination keeps syq's partial files and recovery
+        // entries, which the source did not send.
+        options.extend(
+            LEFT_BY_SYQ
+                .iter()
+                .map(|pattern| attached("--ignore", pattern.as_bytes())),
+        );
+    }
     if args.follows_native_destination_paths() {
         // What the first copy wrote is the source of the next, at the same
-        // path: follow symlinks in it there too.
-        request.relay.options.push(OsString::from("--follow"));
+        // path: follow symlinks in that path there too, but not
+        // `--ignore-from` paths here, as `--follow` would.
+        options.extend(["--follow-src", "--follow-dst"].map(OsString::from));
     }
-    request.source = source_label(args.locations.first());
-    request.dry_run = args.dry_run;
-    request.quiet = args.quiet;
+    let request = Request {
+        relay: Relay {
+            options,
+            selection: selection.words,
+            placement: attached(
+                crate::remote_to_remote::native_placement_arg(&args)?,
+                &destination.path,
+            ),
+        },
+        source: source_label(args.locations.first()),
+        dry_run: args.dry_run,
+        quiet: args.quiet,
+        argv,
+        to,
+        targets,
+    };
     // Every copy the plan can start parses, whichever node it comes from.
     for (index, target) in request.targets.iter().enumerate() {
-        let other = &request.targets[usize::from(index == 0)];
-        for copy in [
-            request.source_copy(target),
-            request.relay_copy(other, target),
-        ] {
-            crate::cli::parse_native_copy_with(&copy, crate::cli::SourceProbe::Filesystem)
-                .with_context(|| format!("checking the copy to {target}"))?;
+        let other = usize::from(index == 0) + 1;
+        for from in [SOURCE, other] {
+            let hop = Hop {
+                round: 0,
+                from,
+                to: index + 1,
+            };
+            crate::cli::parse_native_copy_with(
+                &request.hop_arguments(hop),
+                crate::cli::SourceProbe::Filesystem,
+            )
+            .with_context(|| format!("checking the copy to {target}"))?;
         }
     }
     args.broadcast = Some(Box::new(request));
     Ok(args)
 }
 
+/// Patterns for the names that syq gives partial files and recovery
+/// entries (`clean-partials`), which pruning keeps.
+const LEFT_BY_SYQ: [&str; 4] = [
+    ".*.syq-tmp.*",
+    ".syq-tmp.*",
+    ".syq-s3-*.partial",
+    ".syq-swap-*",
+];
+
+/// `argv` with each `--ignore-from FILE` replaced by an `--ignore=PATTERN`
+/// for each of `files`' patterns, the file's in command-line order.
+fn replace_ignore_files(argv: &[OsString], files: &[Vec<String>]) -> Result<Vec<OsString>> {
+    let end = options_end(argv);
+    let mut files = files.iter();
+    let mut replaced = Vec::with_capacity(argv.len());
+    let mut index = 0;
+    while index < argv.len() {
+        let word = argv[index].as_bytes();
+        let words = if index >= end {
+            0
+        } else if word == b"--ignore-from" {
+            2
+        } else if word.starts_with(b"--ignore-from=") {
+            1
+        } else {
+            0
+        };
+        if words == 0 {
+            replaced.push(argv[index].clone());
+            index += 1;
+            continue;
+        }
+        let patterns = files
+            .next()
+            .context("internal error: could not find --ignore-from on the command line")?;
+        replaced.extend(
+            patterns
+                .iter()
+                .map(|pattern| attached("--ignore", pattern.as_bytes())),
+        );
+        index += words;
+    }
+    if files.next().is_some() {
+        bail!("internal error: could not find --ignore-from on the command line");
+    }
+    Ok(replaced)
+}
+
 /// Refuse what a copy to several targets cannot do.
 fn refuse_unsupported(args: &Args) -> Result<()> {
+    let sources = args.locations.split_last().map_or(&[][..], |(_, s)| s);
     let refused = if args.descriptor_copy.is_some() {
         Some("a stream source or destination")
     } else if args.native_mapping.is_some() {
@@ -276,30 +395,47 @@ fn refuse_unsupported(args: &Args) -> Result<()> {
     ) {
         // A target could keep its own version and send that on.
         Some("--if-exists=keep and --if-exists=update-if-older")
+    } else if matches!(args.peer_auth, PeerAuth::Broker | PeerAuth::FullAgent) {
+        // Every target that passes its copy on would get this access to
+        // the user's agent, not only the server they named with --from.
+        Some("--peer-auth broker and --peer-auth full-agent")
+    } else if args.follows_native_destination_paths()
+        && !args.follows_native_source_paths()
+        && sources
+            .iter()
+            .any(|source| source.selection == SourceSelection::File)
+    {
+        // A symlink named with --src-non-dir is copied as a link; the
+        // forwarded copy, which follows symlinks in the path the first copy
+        // wrote, would follow it and send what it points to instead.
+        Some("--follow-dst with --src-non-dir")
     } else {
         None
     };
     if let Some(refused) = refused {
         bail!("{refused} cannot be used with several targets in --to");
     }
-    // Every copy reads the file itself; a pipe, as from `<(...)`, would
-    // give its patterns to the first alone.
-    for file in args.pending_ignore_files() {
-        if !std::fs::metadata(file).is_ok_and(|metadata| metadata.is_file()) {
-            bail!(
-                "--ignore-from {} must be a regular file with several targets in --to",
-                std::path::Path::new(file).display()
-            );
-        }
-    }
     Ok(())
 }
 
-/// The source options a copy from one target to another uses to name what
-/// the first copy wrote there, and whether that is exactly what the source
-/// holds whatever the destination held before: it is when every source is
-/// a non-directory, which leaves no room for other entries.
-fn relay_selection(args: &Args) -> Result<(Vec<OsString>, bool)> {
+/// What a copy from one target to another names as its source.
+struct Selection {
+    /// The source options naming what the first copy wrote there.
+    words: Vec<OsString>,
+    /// Whether that is exactly what the source holds whatever the
+    /// destination held before: it is when every source is a
+    /// non-directory, which leaves no room for other entries.
+    exact: bool,
+    /// Whether the forwarded copy applies the ignore rules. A copy matches
+    /// them against a named non-directory's own name, which a forwarded
+    /// copy of a renamed one does not have.
+    keeps_ignore_rules: bool,
+}
+
+fn relay_selection(
+    args: &Args,
+    ignore: Option<&ignore::gitignore::Gitignore>,
+) -> Result<Selection> {
     let (destination, sources) = args
         .locations
         .split_last()
@@ -307,49 +443,122 @@ fn relay_selection(args: &Args) -> Result<(Vec<OsString>, bool)> {
     let target = &destination.path;
     match args.placement {
         Placement::Into if sources.iter().any(Location::copies_contents) => {
-            Ok((vec![attached("--srcs-in", target)], false))
+            // Rules starting with or holding a `/` match from each source's
+            // own top, which a forwarded copy of all of them at once has
+            // only for directory contents.
+            if ignore.is_some() && !sources.iter().all(Location::copies_contents) {
+                bail!("--ignore and --ignore-from cannot be used with several targets in --to when --srcs-in is combined with named sources");
+            }
+            Ok(Selection {
+                words: vec![attached("--srcs-in", target)],
+                exact: false,
+                keeps_ignore_rules: true,
+            })
         }
         Placement::Into => {
             let mut words = vec![attached("--cwd", target)];
             let mut exact = true;
             for source in sources {
+                let kind = relay_kind(args, source);
+                if kind == Kind::NonDirectory
+                    && crate::scan::selected_file_is_ignored(ignore, &source.path)
+                {
+                    // The first copy skips it, so there is nothing to send.
+                    continue;
+                }
                 let name = crate::cli::native_basename(&source.path)
                     .context("named source has no target basename")?;
-                let (option, non_directory) = relay_selector(args, source);
-                exact &= non_directory;
-                words.push(attached(option, name));
+                exact &= kind == Kind::NonDirectory;
+                words.push(attached(kind.option(), &relative(name)));
             }
-            Ok((words, exact))
+            if words.len() == 1 {
+                bail!("the ignore rules skip every source");
+            }
+            Ok(Selection {
+                words,
+                exact,
+                keeps_ignore_rules: true,
+            })
         }
         Placement::As => {
             let [source] = sources else {
                 bail!("--as requires exactly one source");
             };
-            let (option, non_directory) = relay_selector(args, source);
-            Ok((vec![attached(option, target)], non_directory))
+            let kind = relay_kind(args, source);
+            let renamed =
+                crate::cli::native_basename(&source.path) != crate::cli::native_basename(target);
+            match kind {
+                Kind::NonDirectory if crate::scan::selected_file_is_ignored(ignore, &source.path) => {
+                    bail!("the ignore rules skip the source")
+                }
+                Kind::Unknown if ignore.is_some() && renamed => bail!(
+                    "with several targets and ignore rules, name a source you rename with --src-non-dir or --src-dir"
+                ),
+                _ => {}
+            }
+            Ok(Selection {
+                words: vec![attached(kind.option(), target)],
+                exact: kind == Kind::NonDirectory,
+                // The source is not ignored, and a non-directory has no
+                // entries that the rules could match.
+                keeps_ignore_rules: kind != Kind::NonDirectory,
+            })
         }
         Placement::Rsync => bail!("copy has no placement"),
     }
 }
 
-/// The selector that names a source's copy on a target, and whether that
-/// copy is a non-directory. A local source named without a kind is checked
-/// here; its copy is then named as a non-directory, so that if the source
-/// changes into a directory before the copy, the forwarding fails rather
-/// than sending entries the destination already had.
-fn relay_selector(args: &Args, source: &Location) -> (&'static str, bool) {
-    match source.selection {
-        SourceSelection::File => ("--src-non-dir", true),
-        SourceSelection::Directory => ("--src-dir", false),
-        _ if local_non_directory(args, source) => ("--src-non-dir", true),
-        _ => ("--src", false),
+/// `name`, a name in a directory, as a path that leaves it there: a
+/// leading `~` would name a home directory.
+fn relative(name: &[u8]) -> Vec<u8> {
+    if name.starts_with(b"~") {
+        [b"./", name].concat()
+    } else {
+        name.to_vec()
     }
 }
 
-/// Whether a local named source is a non-directory now.
-fn local_non_directory(args: &Args, source: &Location) -> bool {
+/// What a named source's copy on a target is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    NonDirectory,
+    Directory,
+    /// A remote source named without a kind.
+    Unknown,
+}
+
+impl Kind {
+    /// The source option that names the copy as this kind, so that a
+    /// forwarded copy fails rather than sending another kind.
+    fn option(self) -> &'static str {
+        match self {
+            Kind::NonDirectory => "--src-non-dir",
+            Kind::Directory => "--src-dir",
+            Kind::Unknown => "--src",
+        }
+    }
+}
+
+/// The kind of a source's copy on a target. A local source named without
+/// a kind is checked here; its copy is then named as that kind, so that if
+/// the source changes kind before the copy, the forwarding fails rather
+/// than sending entries the destination already had.
+fn relay_kind(args: &Args, source: &Location) -> Kind {
+    match source.selection {
+        SourceSelection::File => Kind::NonDirectory,
+        SourceSelection::Directory => Kind::Directory,
+        _ => match local_is_directory(args, source) {
+            Some(true) => Kind::Directory,
+            Some(false) => Kind::NonDirectory,
+            None => Kind::Unknown,
+        },
+    }
+}
+
+/// Whether a local named source is a directory now, when it can be checked.
+fn local_is_directory(args: &Args, source: &Location) -> Option<bool> {
     if source.is_remote() || args.native_source_root.is_some() {
-        return false;
+        return None;
     }
     let mut path = Vec::new();
     if !source.path.starts_with(b"/") {
@@ -365,7 +574,7 @@ fn local_non_directory(args: &Args, source: &Location) -> bool {
     } else {
         std::fs::symlink_metadata(path)
     };
-    metadata.is_ok_and(|metadata| !metadata.is_dir())
+    metadata.ok().map(|metadata| metadata.is_dir())
 }
 
 fn source_label(source: Option<&Location>) -> String {
@@ -669,10 +878,30 @@ pub(crate) struct Processes<'a> {
 /// killed. A syq copy ends within a second.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
+/// How long a copy's output may stay open after the copy and everything
+/// else in its process group have ended, held by a process that left the
+/// group. Output already written is read at once.
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
+
+/// The longest output line forwarded whole; a longer one is forwarded in
+/// parts of this size, each on a line of its own.
+const MAX_LINE: usize = 64 * 1024;
+
 struct Running {
-    child: Child,
-    output: Vec<std::thread::JoinHandle<()>>,
+    group: crate::process::group::ProcessGroup,
+    /// For each output reader, a channel that closes when it ends.
+    output: Vec<mpsc::Receiver<()>>,
     status: Option<ExitStatus>,
+}
+
+impl Running {
+    /// Signal the copy and whatever it started. Its leader is not reaped
+    /// before the status is known, so the group is still its own.
+    fn signal(&self, signal: libc::c_int) {
+        if let Ok(pid) = libc::pid_t::try_from(self.group.child.id()) {
+            unsafe { libc::kill(-pid, signal) };
+        }
+    }
 }
 
 impl Processes<'_> {
@@ -683,17 +912,24 @@ impl Processes<'_> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn_guarded()?;
+        // Each copy runs in a session of its own, without this terminal:
+        // copies running at once cannot share it, and one that read it
+        // while another had it would stop until someone noticed. SSH then
+        // fails at once rather than asking for a new host key or a
+        // passphrase. Whatever the copy starts stays in its group, which
+        // ending the copy ends.
+        let child = crate::process::new_session(&mut command).spawn_guarded()?;
+        let mut group = crate::process::group::ProcessGroup::leading(child);
         let prefix = format!("[{}] ", self.request.label(hop.to)).into_bytes();
         let mut output = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            output.push(forward_lines(stdout, prefix.clone(), Stream::Stdout));
+        if let Some(stdout) = group.child.stdout.take() {
+            output.push(forward_lines(stdout, prefix.clone(), std::io::stdout()));
         }
-        if let Some(stderr) = child.stderr.take() {
-            output.push(forward_lines(stderr, prefix, Stream::Stderr));
+        if let Some(stderr) = group.child.stderr.take() {
+            output.push(forward_lines(stderr, prefix, std::io::stderr()));
         }
         Ok(Running {
-            child,
+            group,
             output,
             status: None,
         })
@@ -715,12 +951,17 @@ impl Runner for Processes<'_> {
             let mut waiting = false;
             for process in running.iter_mut().flatten() {
                 if process.status.is_none() {
-                    match process.child.try_wait() {
+                    // Once the copy has ended, this also kills whatever it
+                    // left in its group.
+                    match process.group.poll() {
                         Ok(Some(status)) => process.status = Some(status),
                         Ok(None) => waiting = true,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                            waiting = true;
+                        }
                         // Unreachable for a child this process started;
-                        // `wait` below reports it.
-                        Err(_) => process.status = process.child.wait().ok(),
+                        // `close` reports it.
+                        Err(_) => process.status = process.group.close().ok(),
                     }
                 }
             }
@@ -728,13 +969,9 @@ impl Runner for Processes<'_> {
                 break;
             }
             if self.cancel.signal().is_some() && stopped_at.is_none() {
-                // An interrupt from the terminal has reached the copies
-                // already; a second signal changes nothing for them.
-                for process in running.iter_mut().flatten() {
+                for process in running.iter().flatten() {
                     if process.status.is_none() {
-                        if let Ok(pid) = libc::pid_t::try_from(process.child.id()) {
-                            unsafe { libc::kill(pid, libc::SIGTERM) };
-                        }
+                        process.signal(libc::SIGTERM);
                     }
                 }
                 stopped_at = Some(Instant::now());
@@ -742,22 +979,21 @@ impl Runner for Processes<'_> {
             if !killed && stopped_at.is_some_and(|at| at.elapsed() > STOP_GRACE) {
                 for process in running.iter_mut().flatten() {
                     if process.status.is_none() {
-                        let _ = process.child.kill();
+                        process.status = process.group.close().ok();
                     }
                 }
                 killed = true;
             }
             std::thread::sleep(self.poll);
         }
+        let drained_by = Instant::now() + OUTPUT_GRACE;
         hops.iter()
             .zip(running)
             .map(|(&hop, process)| {
                 let result = match process {
                     Err(error) => Err(format!("could not start the copy: {error}")),
                     Ok(process) => {
-                        for thread in process.output {
-                            let _ = thread.join();
-                        }
+                        wait_for_output(&process.output, drained_by);
                         match process.status {
                             Some(status) if status.success() => Ok(()),
                             Some(status) => Err(describe_status(status)),
@@ -783,6 +1019,14 @@ impl Runner for Processes<'_> {
     }
 }
 
+/// Wait until every reader of `output` has ended, or until `deadline`;
+/// a reader still running then is left to end on its own.
+fn wait_for_output(output: &[mpsc::Receiver<()>], deadline: Instant) {
+    for ended in output {
+        let _ = ended.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
 fn describe_status(status: ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt as _;
     match (status.code(), status.signal()) {
@@ -792,49 +1036,61 @@ fn describe_status(status: ExitStatus) -> String {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Stream {
-    Stdout,
-    Stderr,
-}
-
-/// Copy lines from a copy's output to this process's, each after `prefix`.
-/// After a write fails, keep reading, so the copy never blocks on its
-/// output.
+/// Copy lines from a copy's output to `output`, each after `prefix` and in
+/// one write, on a thread of its own. After a write fails, keep reading, so
+/// the copy never blocks on its output. The returned channel closes when
+/// the input does.
 fn forward_lines(
     input: impl std::io::Read + Send + 'static,
     prefix: Vec<u8>,
-    stream: Stream,
-) -> std::thread::JoinHandle<()> {
+    mut output: impl Write + Send + 'static,
+) -> mpsc::Receiver<()> {
+    let (ended, ended_receiver) = mpsc::channel::<()>();
     std::thread::spawn(move || {
+        let _ended = ended;
         let mut input = std::io::BufReader::new(input);
         let mut line = Vec::new();
         let mut failed = false;
-        loop {
+        let mut write = |line: &mut Vec<u8>| {
+            if !failed && !line.is_empty() {
+                if !line.ends_with(b"\n") {
+                    line.push(b'\n');
+                }
+                let mut prefixed = prefix.clone();
+                prefixed.extend_from_slice(line);
+                failed = output
+                    .write_all(&prefixed)
+                    .and_then(|()| output.flush())
+                    .is_err();
+            }
             line.clear();
-            match input.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
-            }
-            if failed {
-                continue;
-            }
-            if !line.ends_with(b"\n") {
-                line.push(b'\n');
-            }
-            let mut prefixed = prefix.clone();
-            prefixed.extend_from_slice(&line);
-            failed = match stream {
-                Stream::Stdout => {
-                    let mut out = std::io::stdout().lock();
-                    out.write_all(&prefixed).and_then(|()| out.flush())
+        };
+        loop {
+            let (used, complete) = match input.fill_buf() {
+                Ok([]) => break,
+                Ok(available) => {
+                    let room = MAX_LINE - line.len();
+                    match available.iter().position(|&byte| byte == b'\n') {
+                        Some(at) if at < room => {
+                            line.extend_from_slice(&available[..=at]);
+                            (at + 1, true)
+                        }
+                        _ => {
+                            let used = available.len().min(room);
+                            line.extend_from_slice(&available[..used]);
+                            (used, line.len() == MAX_LINE)
+                        }
+                    }
                 }
-                Stream::Stderr => {
-                    let mut out = std::io::stderr().lock();
-                    out.write_all(&prefixed).and_then(|()| out.flush())
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            input.consume(used);
+            if complete {
+                write(&mut line);
             }
-            .is_err();
         }
-    })
+        write(&mut line);
+    });
+    ended_receiver
 }

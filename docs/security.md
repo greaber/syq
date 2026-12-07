@@ -358,7 +358,10 @@ a server passes on is an ordinary copy between two servers, with that server
 as its source. A compromised server can do what a compromised hostA can do
 above, so it can give false contents to every server that receives a copy
 from it, directly or through others. Copy to the servers separately when they
-should not depend on each other.
+should not depend on each other. A copy to several servers refuses
+`--peer-auth broker` and `full-agent`, which would give every server that
+passes a copy on access to your agent, not only the server you named with
+`--from`.
 
 <a id="file-contents"></a>
 <a id="expected-contents-and-corruption-checks"></a>

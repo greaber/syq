@@ -123,9 +123,19 @@ Each round starts when every copy of the round before has ended. `--dry-run`
 lists the copies without contacting any server. With `--from`, that server
 takes this machine's place. A copy from one server to another runs and is
 authorized as in [Copy between servers](remote-to-remote.md), with the file
-data going directly between them, so each server must be able to reach the
-servers after it in the list. Each copy's own messages appear with the
-receiving server's name in brackets.
+data going directly between them (through this machine with
+`--coordinate-at local`). Each copy's own messages appear with the receiving
+server's name in brackets.
+
+Each server that receives a copy from another one needs what the destination
+of a copy between servers needs: an SSH-key login other than root, and a
+direct connection from the servers before it in the list. The copies run
+without the terminal, so SSH cannot ask for a passphrase or to accept a new
+host key, and a copy that would ask fails instead. Before copying to new
+servers, connect to each once to accept its host key, keep your key in an SSH
+agent, and run `syq receiver enroll SERVER` for each one. Syq refuses a server
+listed twice, but cannot tell when two names, such as SSH aliases, lead to the
+same server.
 
 A server sends its copy on only after its own copy has finished without
 error. A server whose copy fails sends nothing on, and servers with a
@@ -134,15 +144,27 @@ a row end without a complete copy, syq stops and does not attempt the rest.
 At the end, syq lists each server's result when any did not get a complete
 copy, and exits with status 1 unless every server has one.
 
-Because servers pass on what they received, every destination must hold
-exactly what the source does. Use a new destination (`--into-new` or
-`--as-new`) or `--prune`; files, rather than directories, need neither when
-they are on this machine or named with `--src-non-dir`. With several
-servers, syq refuses `--where`, `--copy-if`, `--only-existing`,
+Because servers pass on what they hold, every destination must hold exactly
+what the source does. Use a new destination (`--into-new` or `--as-new`) or
+`--prune`; files, rather than directories, need neither when they are on this
+machine or named with `--src-non-dir`. A server passes on its copy as it is:
+with `--prune`, it leaves out its partial files and
+[recovery entries](commands/clean-partials.md#which-files-are-removed), but
+files that already existed there keep their permissions, as in any copy (see
+[Copy metadata](#copy-metadata)), and the servers after it get those. Add
+`--copy-metadata=permissions` to give every server the source's. Likewise,
+without `--hash`, a file whose size and time already matched is passed on
+unread.
+
+With several servers, syq refuses `--where`, `--copy-if`, `--only-existing`,
 `--if-exists=keep`, `--if-exists=update-if-older`, `--mapping`, `--results`,
-`--detach`, and streams; copy to each server separately for those.
-Receiving machines (`@NAME`) and S3 buckets cannot be in the list. A server
-that passes a copy on decides what the servers after it receive; see
+`--detach`, streams, and `--peer-auth broker` or `full-agent`, which would
+give every server that passes a copy on access to your agent. It also refuses
+the few combinations of options that a server passing a copy on could not
+repeat as the first copy did, such as `--follow-dst` with `--src-non-dir`;
+copy to each server separately for those. Receiving machines (`@NAME`) and S3
+buckets cannot be in the list. A server that passes a copy on decides what
+the servers after it receive; see
 [A server that passes copies on](security.md#a-server-that-passes-copies-on).
 
 <a id="output-and-diagnostics"></a>

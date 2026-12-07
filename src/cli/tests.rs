@@ -67,6 +67,30 @@ fn environment_options_keep_quoting_and_reject_unbalanced_quotes() {
     );
 }
 
+/// A copy between servers starts this coordinator on the source server; a
+/// `--dry-run` from that server's login environment would turn the copy
+/// into a preview that reports success.
+#[test]
+fn environment_options_skip_the_coordinator_another_syq_starts() {
+    let options = EnvironmentOptions(vec![("cp", OsString::from("--dry-run"))]);
+    let coordinator = argv(&["syq", "cp", "--delegated-operands-b64", "--to=b"]);
+    let mut started = coordinator.clone();
+    options.insert(&mut started).unwrap();
+    assert_eq!(started, coordinator);
+    let mut typed = argv(&["syq", "cp", "--to=b", "--delegated-operands-b64"]);
+    options.insert(&mut typed).unwrap();
+    assert_eq!(
+        typed,
+        argv(&[
+            "syq",
+            "cp",
+            "--dry-run",
+            "--to=b",
+            "--delegated-operands-b64"
+        ])
+    );
+}
+
 fn read_files_from_buffered_reference(raw: &[u8], nul: bool) -> Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     let items: Vec<&[u8]> = if nul {

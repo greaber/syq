@@ -7,7 +7,9 @@ const HOSTS: [&str; 4] = ["a", "b", "c", "d"];
 /// `$FAKE_HOMES` and starts there, as ssh does, so that relative paths on
 /// different hosts are different directories. It logs the caller's home
 /// directory name and the host, so a test can tell which machine connected
-/// to which. `$FAKE_DOWN` names a host that refuses connections.
+/// to which. `$FAKE_DOWN` names a host that refuses connections, and
+/// `$FAKE_REMOTE_CP_OPTIONS` sets `SYQ_CP_OPTIONS` in every host's login
+/// environment.
 fn per_host_rsh(t: &Tmp) -> PathBuf {
     let path = t.path("per-host-rsh");
     executable(
@@ -24,6 +26,10 @@ HOME="$FAKE_HOMES/$host"
 PATH=/usr/bin:/bin
 export HOME PATH
 unset SSH_CONNECTION SYQ_TEST_PLATFORM
+if [ -n "${FAKE_REMOTE_CP_OPTIONS:-}" ]; then
+    SYQ_CP_OPTIONS=$FAKE_REMOTE_CP_OPTIONS
+    export SYQ_CP_OPTIONS
+fi
 cd "$HOME" || exit 255
 exec /bin/sh -c "$1"
 "#,
@@ -246,4 +252,126 @@ fn one_target_is_still_one_ordinary_copy() {
     assert_same_tree(&source, &t.path("homes/b/backup/project"));
     assert!(!stderr_of(&out).contains("round"), "{}", stderr_of(&out));
     assert!(connections(&t).iter().all(|line| line == "home b"));
+}
+
+/// Copy the source tree to `a`, `b` and `c`, so that `c`'s copy comes from
+/// `a`, with `arguments` after the source, and check that it did.
+fn copy_to_three(t: &Tmp, command: &mut Command) -> std::process::Output {
+    let out = command.run().unwrap();
+    assert_output_ok(&out);
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains("round 2: a -> c: complete"), "{stderr}");
+    assert!(
+        connections(t).contains(&"a c".to_owned()),
+        "{:?}",
+        connections(t)
+    );
+    out
+}
+
+#[test]
+fn a_dry_run_in_a_servers_login_environment_does_not_turn_forwarding_into_a_preview() {
+    let t = Tmp::new();
+    let source = source_tree(&t);
+    let mut command = broadcast_command(
+        &t,
+        &[
+            "-C",
+            &t.s("src"),
+            "project",
+            "--to",
+            "a,b,c",
+            "--into-new",
+            "backup",
+        ],
+    );
+    command.env("FAKE_REMOTE_CP_OPTIONS", "--dry-run");
+    copy_to_three(&t, &mut command);
+    for host in ["a", "b", "c"] {
+        assert_same_tree(&source, &t.path(&format!("homes/{host}/backup/project")));
+    }
+}
+
+#[test]
+fn a_file_renamed_to_a_name_the_rules_ignore_reaches_every_target() {
+    let t = Tmp::new();
+    write(&t.path("src/report"), b"quarterly\n");
+    let mut command = broadcast_command(
+        &t,
+        &[
+            "--no-progress",
+            "-C",
+            &t.s("src"),
+            "report",
+            "--to",
+            "a,b,c",
+            "--as",
+            "report.tmp",
+            "--ignore=*.tmp",
+        ],
+    );
+    copy_to_three(&t, &mut command);
+    for host in ["a", "b", "c"] {
+        assert_eq!(
+            fs::read(t.path(&format!("homes/{host}/report.tmp"))).unwrap(),
+            b"quarterly\n",
+            "{host}"
+        );
+    }
+}
+
+#[test]
+fn a_directory_named_tilde_is_forwarded_as_itself() {
+    let t = Tmp::new();
+    let source = t.path("src/~");
+    write(&source.join("notes.txt"), b"not a home directory\n");
+    let mut command = broadcast_command(
+        &t,
+        &[
+            "-C",
+            &t.s("src"),
+            "./~",
+            "--to",
+            "a,b,c",
+            "--into-new",
+            "backup",
+        ],
+    );
+    copy_to_three(&t, &mut command);
+    for host in ["a", "b", "c"] {
+        let backup = t.path(&format!("homes/{host}/backup"));
+        assert_same_tree(&source, &backup.join("~"));
+        assert_eq!(fs::read_dir(&backup).unwrap().count(), 1, "{host}");
+    }
+}
+
+#[test]
+fn followed_destination_symlinks_are_followed_by_forwarded_copies_too() {
+    let t = Tmp::new();
+    let source = source_tree(&t);
+    let mut command = broadcast_command(
+        &t,
+        &[
+            "-C",
+            &t.s("src"),
+            "project",
+            "--to",
+            "a,b,c",
+            "--into-new",
+            "link/backup",
+            "--follow-dst",
+        ],
+    );
+    for host in ["a", "b", "c"] {
+        fs::create_dir(t.path(&format!("homes/{host}/real"))).unwrap();
+        std::os::unix::fs::symlink("real", t.path(&format!("homes/{host}/link"))).unwrap();
+    }
+    copy_to_three(&t, &mut command);
+    for host in ["a", "b", "c"] {
+        // The tree's own symlink stays a link.
+        assert_same_tree(
+            &source,
+            &t.path(&format!("homes/{host}/real/backup/project")),
+        );
+    }
 }

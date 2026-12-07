@@ -17,7 +17,9 @@ SYQ_CP_OPTIONS='--resource-limits bandwidth=10M' ./nightly-backup.sh
 ```
 
 The value is split with shell-style quoting and inserted before the command's
-other arguments.
+other arguments. The syq that a [copy between servers](remote-to-remote.md)
+starts on a server ignores these variables there: the command you started
+applies its own.
 
 <a id="choose-authorization-through-the-environment"></a>
 

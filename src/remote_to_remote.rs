@@ -1533,12 +1533,17 @@ fn parse_input_sources(input: &[u8]) -> Result<Vec<OsString>> {
 /// its input because its command line could not hold them, in place of the
 /// word that stands for them in `argv`, before anything parses it or reads
 /// its input.
-pub(crate) fn take_sources_from_input(argv: &mut Vec<OsString>) -> Result<()> {
-    let delegated = argv.get(1).is_some_and(|arg| arg == "cp")
+/// Whether `argv` (with the program name) starts the coordinator that
+/// `coordinator_arguments` describes.
+pub(crate) fn is_delegated_coordinator(argv: &[OsString]) -> bool {
+    argv.get(1).is_some_and(|arg| arg == "cp")
         && argv
             .get(2)
-            .is_some_and(|arg| arg == "--delegated-operands-b64");
-    if !delegated {
+            .is_some_and(|arg| arg == "--delegated-operands-b64")
+}
+
+pub(crate) fn take_sources_from_input(argv: &mut Vec<OsString>) -> Result<()> {
+    if !is_delegated_coordinator(argv) {
         return Ok(());
     }
     let prefix = format!("{SOURCES_ON_INPUT}=");
