@@ -3,6 +3,7 @@
 use super::*;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::mpsc;
@@ -29,7 +30,12 @@ fn daemon_command(dir: &Path, args: &[&str]) -> Command {
 /// Run a daemon on stdin and stdout over `input`, then end its input, and
 /// return its replies.
 fn stdio_session(dir: &Path, args: &[&str], input: Vec<u8>) -> (Vec<Value>, Output) {
-    let mut child = daemon_command(dir, args).start().unwrap();
+    session(daemon_command(dir, args), input)
+}
+
+/// [`stdio_session`] for a daemon started by `command`.
+fn session(mut command: Command, input: Vec<u8>) -> (Vec<Value>, Output) {
+    let mut child = command.start().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     // The daemon may stop reading early, as after `shutdown`.
     let writer = std::thread::spawn(move || {
@@ -241,6 +247,76 @@ fn shutdown_and_limits_end_the_daemon_cleanly() {
     assert!(started.elapsed() >= Duration::from_secs(1));
 }
 
+/// A supervisor may start the daemon with SIGCHLD blocked; the daemon
+/// still sees each command end.
+#[test]
+fn a_daemon_started_with_sigchld_blocked_still_answers() {
+    let t = Tmp::new();
+    write(&t.path("src/a.txt"), b"alpha");
+    let mut command = daemon_command(&t.0, &[]);
+    // SAFETY: the hook only changes the new process's signal mask.
+    unsafe {
+        command.pre_exec(|| {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGCHLD);
+            match libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) {
+                0 => Ok(()),
+                error => Err(std::io::Error::from_raw_os_error(error)),
+            }
+        });
+    }
+    let input = [
+        request(json!(1), "ls", &["src"]),
+        request(json!(2), "find", &["src"]),
+    ]
+    .concat();
+    let (replies, output) = session(command, input.into_bytes());
+    assert_output_ok(&output);
+    let (stdout, _, result) = answer(&replies, &json!(1));
+    assert_ok(&result);
+    assert_eq!(stdout, "src/a.txt\n");
+    assert_ok(&answer(&replies, &json!(2)).2);
+}
+
+/// A daemon whose replies cannot be written stops. A reader that closed
+/// its end has what it wanted, as for any command's output; any other
+/// failure, such as a full disk, fails the daemon.
+#[test]
+fn a_daemon_whose_stdout_fails_stops() {
+    let t = Tmp::new();
+    let input = request(json!(1), "ping", &[]).repeat(3);
+    let mut child = daemon_command(&t.0, &[]).start().unwrap();
+    drop(child.stdout.take());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = wait_for_child_output(child, DEADLINE);
+    assert_output_ok(&output);
+
+    #[cfg(target_os = "linux")]
+    {
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let mut child = daemon_command(&t.0, &[]).stdout(full).start().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = wait_for_child_output(child, DEADLINE);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot write to stdout"), "{stderr}");
+    }
+}
+
 /// A command cannot reach the descriptors the daemon holds, such as its
 /// own replies, so it cannot write into another request's answers.
 #[test]
@@ -392,7 +468,7 @@ fn a_socket_daemon_refuses_shared_directories_and_existing_files() {
     let existing = private.path().join("file");
     fs::write(&existing, b"keep").unwrap();
     for (path, message) in [
-        (shared.join("s"), "no one else can access"),
+        (shared.join("s"), "only you can access"),
         (existing.clone(), "already exists"),
     ] {
         let output = daemon_command(&t.0, &["--socket", path.to_str().unwrap()])
@@ -443,4 +519,122 @@ fn sigterm_ends_the_running_command_and_then_the_daemon() {
     assert_eq!(output.status.signal(), Some(libc::SIGTERM), "{output:?}");
     assert!(!socket.exists(), "the daemon removes its socket");
     assert!(!t.path("out").exists());
+}
+
+fn make_fifo(path: &Path) {
+    let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: name is a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+/// A client's pipelined requests take turns with other clients' requests
+/// rather than all going first.
+#[test]
+fn clients_take_turns_even_with_pipelined_requests() {
+    let t = Tmp::new();
+    let (first_fifo, second_fifo) = (t.path("fifo1"), t.path("fifo2"));
+    make_fifo(&first_fifo);
+    make_fifo(&second_fifo);
+    let private = private_directory();
+    let socket = private.path().join("syq.sock");
+    let mut daemon = daemon_command(&t.0, &["--socket", socket.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .start()
+        .unwrap();
+    wait_for_socket(&mut daemon, &socket);
+    let mut other = UnixStream::connect(&socket).unwrap();
+    let other_replies = replies_of(&other);
+    other
+        .write_all(request(json!("hello"), "ping", &[]).as_bytes())
+        .unwrap();
+    assert_ok(&until_result(&other_replies, &json!("hello"))[0]);
+
+    // Three requests in one write: the first and last wait on a FIFO.
+    let mut busy = UnixStream::connect(&socket).unwrap();
+    let busy_replies = replies_of(&busy);
+    let requests = [
+        request(json!(1), "cp", &["-q", "fifo1", "--as", "out1"]),
+        request(json!(2), "ping", &[]),
+        request(json!(3), "cp", &["-q", "fifo2", "--as", "out2"]),
+    ]
+    .concat();
+    busy.write_all(requests.as_bytes()).unwrap();
+    // Opening a FIFO to write waits until the command opens it to read.
+    let writer = fs::OpenOptions::new()
+        .write(true)
+        .open(&first_fifo)
+        .unwrap();
+    other
+        .write_all(request(json!("turn"), "ping", &[]).as_bytes())
+        .unwrap();
+    drop(writer);
+    // This answer comes before the third request, which waits until the
+    // test opens the second FIFO.
+    let turn = other_replies.recv_timeout(DEADLINE);
+    drop(
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&second_fifo)
+            .unwrap(),
+    );
+    let Ok(turn) = turn else {
+        let _ = daemon.kill();
+        panic!("the other client's request waited for the busy client's");
+    };
+    assert_eq!(turn["id"], "turn", "{turn}");
+    assert_ok(&turn);
+    for id in [json!(1), json!(2), json!(3)] {
+        until_result(&busy_replies, &id);
+    }
+
+    other
+        .write_all(request(json!("stop"), "shutdown", &[]).as_bytes())
+        .unwrap();
+    assert_ok(&until_result(&other_replies, &json!("stop"))[0]);
+    assert_output_ok(&wait_for_child_output(daemon, DEADLINE));
+}
+
+/// A client that stops reading holds up its own command, but a signal
+/// still ends the command and then the daemon, which drops the replies the
+/// client has not read rather than wait for it.
+#[test]
+fn sigterm_ends_a_daemon_whose_client_stopped_reading() {
+    let t = Tmp::new();
+    // Far more output than the pipes and the socket hold.
+    let long = "n".repeat(200);
+    for n in 0..4000 {
+        write(&t.path(&format!("tree/{n}-{long}")), b"");
+    }
+    let private = private_directory();
+    let socket = private.path().join("syq.sock");
+    let mut daemon = daemon_command(&t.0, &["--socket", socket.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .start()
+        .unwrap();
+    wait_for_socket(&mut daemon, &socket);
+    let mut client = UnixStream::connect(&socket).unwrap();
+    client
+        .write_all(request(json!("big"), "find", &["tree"]).as_bytes())
+        .unwrap();
+    // Replies have started to arrive; leave them unread until the daemon
+    // has filled the socket.
+    let mut ready = libc::pollfd {
+        fd: client.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = DEADLINE.as_millis() as libc::c_int;
+    assert_eq!(
+        unsafe { libc::poll(&mut ready, 1, millis) },
+        1,
+        "no replies"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let output = wait_for_child_output(daemon, DEADLINE);
+    assert_eq!(output.status.signal(), Some(libc::SIGTERM), "{output:?}");
+    assert!(!socket.exists(), "the daemon removes its socket");
 }

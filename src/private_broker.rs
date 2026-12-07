@@ -321,7 +321,7 @@ fn check_base(path: &Path, create: bool) -> Result<(), BaseError> {
 
 /// The longest socket path this system's `sockaddr_un` holds, without its
 /// terminating NUL.
-fn max_socket_path() -> usize {
+pub(crate) fn max_socket_path() -> usize {
     // SAFETY: an all-zero sockaddr_un is a valid value.
     let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_path.len() - 1

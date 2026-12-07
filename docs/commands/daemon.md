@@ -18,7 +18,10 @@ printf '%s\n' \
 ```
 
 The daemon answers requests one at a time, in order, and exits at the end of
-its input.
+its input. A program should read replies while it writes requests, for
+example on another thread: the daemon reads no further requests while
+earlier replies wait to be read, so a program that writes many requests
+before reading any can wait forever.
 
 <!-- CLI: daemon -->
 ```text
@@ -53,9 +56,11 @@ Each request is a JSON object on one line of at most 1 MiB:
 | `args` | For `ls`, `find`, `cp`, and `rm`, an optional array of the command's arguments |
 
 Arguments are passed as they are, without a shell, so there is no quoting,
-globbing, or `~` expansion. An argument that is not valid UTF-8, such as an
-unusual file name, can be written as `{"encoding": "base64", "value": "..."}`
-with the standard base64 of its bytes.
+globbing, or `~` expansion, and they can't contain NUL bytes. An argument can
+also be written as `{"encoding": "utf-8", "value": "..."}`, the form syq's
+JSON output gives paths in, and one that is not valid UTF-8, such as an
+unusual file name, as `{"encoding": "base64", "value": "..."}` with the
+standard base64 of its bytes.
 
 Each command runs in the daemon's working directory and environment, with
 empty input. It gets only its own output streams, so descriptor options such
@@ -67,7 +72,8 @@ further requests.
 
 ## Replies
 
-Every reply is a JSON object on one line with the request's `id` and a `type`:
+Every reply is a JSON object on one line with the request's `id` and a `type`.
+Ignore fields you don't know; later versions may add some.
 
 - **`event`**: one line of the command's output, newline included, in `data`.
   `stream` is `stdout` or `stderr`, and `encoding` is `utf-8`, or `base64` when
@@ -89,8 +95,19 @@ to the next line. Blank lines are ignored.
 
 The daemon exits with status 0 at the end of its input, after `shutdown`,
 after `--max-requests` requests, or after `--idle-timeout` seconds without a
-request. SIGINT, SIGTERM, or SIGHUP also stops it: the daemon sends the same
-signal to a running command, answers for it, and then ends by that signal.
+request, once its clients have read their replies. If it can't write replies
+to stdout, it stops: with status 0 when the reader has closed its end, and
+otherwise with status 1.
+
+SIGINT, SIGTERM, or SIGHUP also stops it: the daemon sends the same signal to
+a running command's own process, not to processes that command started,
+answers for it, and then ends by that signal. Replies that a client isn't
+reading at that point are dropped.
+
+Each command runs the version of syq the daemon started with. After
+upgrading syq, restart the daemon; on macOS, until then, a command that
+starts syq again, as a copy over SSH can, fails because the installed syq is
+a different version.
 
 ## Listening on a socket
 
@@ -101,14 +118,18 @@ stdin and stdout, so that several programs can share it:
 syq daemon --socket "$XDG_RUNTIME_DIR/syq.sock" &
 ```
 
-The socket's directory must be yours and closed to everyone else (mode 700),
-as `$XDG_RUNTIME_DIR` is. The daemon creates the socket with mode 600 and
-disconnects any client running as another user. It never replaces anything
-already at `PATH`, not even a socket left by a daemon that crashed; remove
-that yourself. The socket appears once the daemon accepts connections, and
-the daemon removes it when it exits.
+The socket's directory must be yours, closed to everyone else (mode 700), and
+not a symbolic link, as `$XDG_RUNTIME_DIR` is. On macOS, where
+`$XDG_RUNTIME_DIR` is usually unset, `$TMPDIR` is such a directory. `PATH`
+must fit in a Unix socket address, about 100 bytes. The daemon creates the
+socket with mode 600 and disconnects any client running as another user. It
+never replaces anything already at `PATH`, not even a socket left by a daemon
+that crashed; remove that yourself. The socket appears once the daemon
+accepts connections, and the daemon removes it when it exits.
 
 Each connection carries requests and replies as described above. The daemon
-still runs one request at a time, taking connections in turn, and waits while
-a client is not reading its replies. Closing a connection does not stop the
-daemon.
+still runs one request at a time, taking connections in turn. While a client
+isn't reading its replies, the daemon takes no more of its requests, and a
+command running for it waits, which holds up the other clients too. Closing
+a connection doesn't stop the daemon, and a request already running for it
+runs to completion.

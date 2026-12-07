@@ -12,18 +12,23 @@
 //! never starts one. It also leaves untouched the process-wide state that
 //! commands initialize on first use (`crate::output`'s stdout flags, signal
 //! listeners, caches), so each child finds that state as a new process does.
+//!
+//! The daemon never blocks on a client: replies a client is not reading
+//! wait in memory, and the daemon reads nothing more for that client, from
+//! its requests or its command's output, until it reads them. So a signal
+//! always reaches the daemon, and a client that stops reading holds up only
+//! its own command.
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine as _;
 use clap::{Arg, Command};
 use serde::Serialize;
 use serde_json::Value;
-use std::ffi::OsString;
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -36,6 +41,10 @@ const MAX_LINE: usize = 1 << 20;
 const READ_CHUNK: usize = 64 << 10;
 /// The longest piece of a command's output line that one event carries.
 const MAX_EVENT: usize = 64 << 10;
+/// How much of a command's output the daemon encodes as events before it
+/// writes them to the client. Each event repeats the request's id, which
+/// may be long, so this bounds the events rather than the output.
+const EVENT_BATCH: usize = 64 << 10;
 /// Clients connected at once; others wait in the listen backlog.
 const MAX_CONNECTIONS: usize = 64;
 /// The exit status of a request the daemon rejected as malformed, as for a
@@ -108,13 +117,21 @@ pub(crate) fn run(argv: &[OsString], environment: &crate::cli::EnvironmentOption
         answered: 0,
         last_request: Instant::now(),
         stop: None,
+        stdout_error: None,
     };
     let stop = daemon.serve()?;
-    // Removes the socket before a signal ends the process.
+    // Gives stdout back as the daemon found it and removes the socket,
+    // before a signal ends the process.
+    daemon.connections.clear();
     drop(daemon.listener.take());
     if let Stop::Signal(signal) = stop {
         daemon.signals.end_by(signal);
         return Ok(128 + signal);
+    }
+    if let Some(error) = &daemon.stdout_error {
+        // The daemon then exits with status 1, as a command does whose
+        // output could not all be written.
+        crate::output::command_stdout_failed(error);
     }
     Ok(0)
 }
@@ -156,6 +173,18 @@ fn require_single_thread() -> Result<()> {
             .count();
         ensure!(threads == 1, "syq daemon started with {threads} threads");
     }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn pthread_is_threaded_np() -> libc::c_int;
+        }
+        // SAFETY: it only reports whether this process has ever started a
+        // thread, which is stricter than whether one runs now.
+        ensure!(
+            unsafe { pthread_is_threaded_np() } == 0,
+            "syq daemon started after starting a thread"
+        );
+    }
     Ok(())
 }
 
@@ -182,7 +211,11 @@ struct Daemon<'a> {
     max_requests: Option<u64>,
     answered: u64,
     last_request: Instant,
+    /// Set once the daemon is to stop; it then writes the replies its
+    /// clients have not read yet, and takes no more requests.
     stop: Option<Stop>,
+    /// Why writing replies to stdout failed, unless its reader closed it.
+    stdout_error: Option<io::Error>,
 }
 
 impl Daemon<'_> {
@@ -191,11 +224,13 @@ impl Daemon<'_> {
             if let Some(signal) = self.signals.termination() {
                 return Ok(Stop::Signal(signal));
             }
+            self.note_stdout_failure();
             if let Some(stop) = self.stop {
-                return Ok(stop);
-            }
-            if let Some((index, line)) = self.next_line() {
-                self.answer(index, line);
+                if !self.connections.iter().any(Connection::blocked) {
+                    return Ok(stop);
+                }
+            } else if let Some(index) = self.next_request() {
+                self.answer(index);
                 self.last_request = Instant::now();
                 if self
                     .max_requests
@@ -203,73 +238,106 @@ impl Daemon<'_> {
                 {
                     self.stop.get_or_insert(Stop::Finished);
                 }
+                // Take requests that other clients sent meanwhile, so that
+                // they get their turns before this client's next one.
+                self.wait(Some(Duration::ZERO))?;
                 continue;
             }
             self.connections.retain(|connection| !connection.finished());
-            if self.listener.is_none() && self.connections.is_empty() {
-                return Ok(Stop::Finished);
-            }
-            let timeout = match self.idle_timeout {
-                Some(limit) => match limit.checked_sub(self.last_request.elapsed()) {
+            let timeout = match (self.stop, self.idle_timeout) {
+                (Some(_), _) => None,
+                (None, _) if self.listener.is_none() && self.connections.is_empty() => {
+                    return Ok(Stop::Finished)
+                }
+                (None, Some(limit)) => match limit.checked_sub(self.last_request.elapsed()) {
                     Some(left) if !left.is_zero() => Some(left),
-                    _ => return Ok(Stop::Finished),
+                    _ => {
+                        self.stop = Some(Stop::Finished);
+                        continue;
+                    }
                 },
-                None => None,
+                (None, None) => None,
             };
             self.wait(timeout)?;
         }
     }
 
-    /// The next request line, taking clients in turn. Blank lines are
-    /// skipped.
-    fn next_line(&mut self) -> Option<(usize, Line)> {
+    /// Nobody reads a daemon whose stdout failed, so it stops. A failure
+    /// other than a closed reader is kept for the daemon's exit status.
+    fn note_stdout_failure(&mut self) {
+        if self.listener.is_some() {
+            return;
+        }
+        let Some(connection) = self.connections.first_mut() else {
+            return;
+        };
+        if connection.output_failed {
+            self.stop.get_or_insert(Stop::Finished);
+            if let Some(error) = connection.error.take() {
+                self.stdout_error = Some(error);
+            }
+        }
+    }
+
+    /// The connection whose request is answered next, taking clients in
+    /// turn. A client that has not read its earlier replies waits.
+    fn next_request(&mut self) -> Option<usize> {
         let count = self.connections.len();
         for offset in 0..count {
             let index = (self.next + offset) % count;
-            while let Some(line) = self.connections[index].take_line() {
-                if matches!(&line, Line::Request(bytes) if bytes.iter().all(u8::is_ascii_whitespace))
-                {
-                    continue;
-                }
+            let connection = &mut self.connections[index];
+            if !connection.output_failed && !connection.blocked() && connection.has_request() {
                 self.next = index + 1;
-                return Some((index, line));
+                return Some(index);
             }
         }
         None
     }
 
-    /// Wait for a client, a client's input, or a signal, then take what
-    /// arrived.
+    /// Wait for a client, a client's input or readiness for its replies, or
+    /// a signal, for at most `timeout`, then take what arrived.
     fn wait(&mut self, timeout: Option<Duration>) -> Result<()> {
         let mut descriptors = vec![readable(self.signals.wake.as_raw_fd())];
         let listening = self
             .listener
             .as_ref()
-            .filter(|_| self.connections.len() < MAX_CONNECTIONS);
+            .filter(|_| self.stop.is_none() && self.connections.len() < MAX_CONNECTIONS);
         if let Some(listener) = listening {
             descriptors.push(readable(listener.listener.as_raw_fd()));
         }
+        let listening = listening.is_some();
         let first_connection = descriptors.len();
-        let waiting: Vec<usize> = (0..self.connections.len())
-            .filter(|&index| !self.connections[index].input_ended)
-            .collect();
-        descriptors.extend(
-            waiting
-                .iter()
-                .map(|&index| readable(self.connections[index].input.as_raw_fd())),
-        );
+        let mut watched = Vec::new();
+        for (index, connection) in self.connections.iter_mut().enumerate() {
+            let descriptor = if connection.blocked() {
+                writable(connection.output.as_raw_fd())
+            } else if self.stop.is_none() && connection.wants_input() {
+                readable(connection.input.as_raw_fd())
+            } else {
+                continue;
+            };
+            watched.push(index);
+            descriptors.push(descriptor);
+        }
         if !poll(&mut descriptors, timeout)? {
             return Ok(());
         }
         if descriptors[0].revents != 0 {
             self.signals.drain();
         }
-        if listening.is_some() && descriptors[1].revents != 0 {
+        if listening && descriptors[1].revents != 0 {
             self.accept()?;
         }
-        for (position, &index) in waiting.iter().enumerate() {
-            if descriptors[first_connection + position].revents != 0 {
-                self.connections[index].fill();
+        for (position, &index) in watched.iter().enumerate() {
+            let descriptor = descriptors[first_connection + position];
+            if descriptor.revents == 0 {
+                continue;
+            }
+            let connection = &mut self.connections[index];
+            if descriptor.events == libc::POLLOUT {
+                connection.flush();
+            } else {
+                connection.fill();
             }
         }
         Ok(())
@@ -288,8 +356,13 @@ impl Daemon<'_> {
         Ok(())
     }
 
-    fn answer(&mut self, index: usize, line: Line) {
+    /// Answer the request that `next_request` found for connection `index`.
+    fn answer(&mut self, index: usize) {
         self.answered += 1;
+        let line = self.connections[index]
+            .ready
+            .take()
+            .expect("the connection has a request");
         let request = match line {
             Line::TooLong => Err(Rejected::new(
                 Value::Null,
@@ -320,10 +393,6 @@ impl Daemon<'_> {
                 self.connections[index].send_line(&outcome);
             }
         }
-        // Nobody reads a daemon whose stdout failed.
-        if self.listener.is_none() && self.connections[index].output_failed {
-            self.stop.get_or_insert(Stop::Finished);
-        }
     }
 
     /// Run `syq <name> <args>` in a child and pass its output on as events.
@@ -346,46 +415,74 @@ impl Daemon<'_> {
         };
         let connection = &mut self.connections[index];
         let mut forwarded = false;
+        let mut exited = None;
         let status = loop {
-            if let Some(signal) = self.signals.termination() {
-                if !forwarded {
-                    // The command ends as it would for this signal; the
-                    // daemon then stops after answering.
-                    // SAFETY: kill only sends a signal to the unreaped child.
-                    unsafe { libc::kill(child.pid, signal) };
-                    forwarded = true;
+            let stopping = self.signals.termination();
+            if let (Some(signal), false, None) = (stopping, forwarded, exited) {
+                // The command ends as it would for this signal; the daemon
+                // then stops after answering.
+                // SAFETY: kill only sends a signal to the unreaped child.
+                unsafe { libc::kill(child.pid, signal) };
+                forwarded = true;
+            }
+            if exited.is_none() && self.signals.take_child_exit() {
+                exited = child.try_wait();
+                if exited.is_some() {
+                    child.limit_to_queued();
                 }
             }
-            if self.signals.take_child_exit() {
-                if let Some(status) = child.try_wait() {
-                    child.drain(id, connection);
-                    break status;
+            child.forward(id, connection);
+            if stopping.is_some() && connection.blocked() {
+                // A stopping daemon waits for no client: one that is not
+                // reading gets no more replies.
+                connection.abandon();
+                child.forward(id, connection);
+            }
+            let waiting_for_client = connection.blocked();
+            if !waiting_for_client {
+                if let Some(status) = exited {
+                    if child.finished() {
+                        break status;
+                    }
+                    // What the command left queued is there to read.
+                    child.read_queued();
+                    continue;
                 }
             }
             let mut descriptors = vec![readable(self.signals.wake.as_raw_fd())];
-            let streams: Vec<usize> = (0..2).filter(|&n| child.streams[n].is_some()).collect();
-            descriptors.extend(
-                streams
-                    .iter()
-                    .map(|&n| readable(child.streams[n].as_ref().unwrap().pipe.as_raw_fd())),
-            );
-            match poll(&mut descriptors, None) {
-                Ok(_) => {}
-                Err(error) => {
+            let mut streams = Vec::new();
+            if waiting_for_client {
+                descriptors.push(writable(connection.output.as_raw_fd()));
+            } else {
+                for (n, stream) in child.streams.iter().enumerate() {
+                    if let Some(pipe) = &stream.pipe {
+                        streams.push(n);
+                        descriptors.push(readable(pipe.as_raw_fd()));
+                    }
+                }
+            }
+            if let Err(error) = poll(&mut descriptors, None) {
+                if exited.is_none() {
                     // Without poll the command's output cannot be taken;
                     // end it rather than leave it blocked on a full pipe.
                     // SAFETY: as above.
                     unsafe { libc::kill(child.pid, libc::SIGKILL) };
                     let _ = child.wait();
-                    return Outcome::failed(id, 1, format!("wait for syq {name}: {error:#}"));
                 }
+                return Outcome::failed(id, 1, format!("wait for syq {name}: {error:#}"));
             }
             if descriptors[0].revents != 0 {
                 self.signals.drain();
             }
+            if waiting_for_client {
+                if descriptors[1].revents != 0 {
+                    connection.flush();
+                }
+                continue;
+            }
             for (position, &n) in streams.iter().enumerate() {
                 if descriptors[position + 1].revents != 0 {
-                    child.read(n, id, connection, false);
+                    child.streams[n].read_once();
                 }
             }
         };
@@ -411,13 +508,17 @@ impl Daemon<'_> {
         require_single_thread().map_err(io::Error::other)?;
         let (stdout, stdout_write) = pipe()?;
         let (stderr, stderr_write) = pipe()?;
+        // Before the fork, so that nothing can fail once a child runs.
+        for pipe in [&stdout, &stderr] {
+            set_nonblocking(pipe.as_raw_fd())?;
+        }
         let blocked = self.signals.block()?;
         // SAFETY: this process has one thread (`require_single_thread`), so
         // no lock is held across the fork. The child resets what it inherits
         // and runs the command without returning here.
         let pid = unsafe { libc::fork() };
         if pid == 0 {
-            self.signals.restore_in_child(&blocked);
+            self.signals.restore_in_child();
             self.enter_child(argv, &stdout_write, &stderr_write);
         }
         let forked = io::Error::last_os_error();
@@ -425,16 +526,9 @@ impl Daemon<'_> {
         if pid < 0 {
             return Err(forked);
         }
-        drop((stdout_write, stderr_write));
-        for pipe in [&stdout, &stderr] {
-            set_nonblocking(pipe.as_raw_fd())?;
-        }
         Ok(Running {
             pid,
-            streams: [
-                Some(Stream::new("stdout", stdout)),
-                Some(Stream::new("stderr", stderr)),
-            ],
+            streams: [Stream::new("stdout", stdout), Stream::new("stderr", stderr)],
         })
     }
 
@@ -471,6 +565,14 @@ fn readable(fd: RawFd) -> libc::pollfd {
     libc::pollfd {
         fd,
         events: libc::POLLIN,
+        revents: 0,
+    }
+}
+
+fn writable(fd: RawFd) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
         revents: 0,
     }
 }
@@ -524,13 +626,14 @@ fn set_cloexec(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+/// Make `fd` non-blocking, and return the status flags it had.
+fn set_nonblocking(fd: RawFd) -> io::Result<libc::c_int> {
     // SAFETY: fcntl only reads and changes a descriptor's status flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
+    Ok(flags)
 }
 
 /// A copy of `fd` above the standard streams, closed on exec.
@@ -569,10 +672,16 @@ fn close_from(first: RawFd) -> io::Result<()> {
     } else {
         "/dev/fd"
     };
-    let open: Vec<RawFd> = fs::read_dir(listing)?
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|&fd| fd >= first)
-        .collect();
+    // A listing that fails part way could leave a descriptor open.
+    let mut open = Vec::new();
+    for entry in fs::read_dir(listing)? {
+        let name = entry?.file_name();
+        if let Some(fd) = name.to_str().and_then(|name| name.parse::<RawFd>().ok()) {
+            if fd >= first {
+                open.push(fd);
+            }
+        }
+    }
     for fd in open {
         // SAFETY: as above; the listing's own descriptor is already closed.
         unsafe { libc::close(fd) };
@@ -590,6 +699,8 @@ enum Line {
 /// A client: the daemon's stdin and stdout, or one socket connection.
 struct Connection {
     input: File,
+    /// Non-blocking, so that a client that is not reading cannot stop the
+    /// daemon.
     output: File,
     /// Input not yet taken as lines. At most one line longer than
     /// `MAX_LINE` plus one read is held.
@@ -600,7 +711,19 @@ struct Connection {
     /// long.
     skipping: bool,
     input_ended: bool,
+    /// The next request, taken from `buffer` but not yet answered. Input is
+    /// read only while there is none, so a client sending faster than the
+    /// daemon answers waits rather than filling the daemon's memory.
+    ready: Option<Line>,
+    /// Replies the client has not read yet.
+    pending: Vec<u8>,
     output_failed: bool,
+    /// Why writing failed, unless the client had closed its end.
+    error: Option<io::Error>,
+    /// The status flags `output` had before it was made non-blocking, put
+    /// back when the daemon is done with it: the daemon's stdout may be
+    /// shared with other processes, such as a shell on the same terminal.
+    restore_flags: Option<libc::c_int>,
 }
 
 impl Connection {
@@ -616,10 +739,18 @@ impl Connection {
                 return Err(io::Error::last_os_error()).context("move the standard streams");
             }
         }
-        Ok(Self::new(File::from(input), File::from(output)))
+        let flags = set_nonblocking(output.as_raw_fd()).context("set up stdout")?;
+        let mut connection = Self::new(File::from(input), File::from(output));
+        connection.restore_flags = Some(flags);
+        Ok(connection)
     }
 
     fn socket(stream: UnixStream) -> Result<Self> {
+        // Input is read only when poll reports it, but a socket's input and
+        // output share this mode.
+        stream
+            .set_nonblocking(true)
+            .context("set up a client's socket")?;
         let output = stream.try_clone().context("copy a client's socket")?;
         Ok(Self::new(
             File::from(OwnedFd::from(stream)),
@@ -635,17 +766,48 @@ impl Connection {
             scanned: 0,
             skipping: false,
             input_ended: false,
+            ready: None,
+            pending: Vec::new(),
             output_failed: false,
+            error: None,
+            restore_flags: None,
         }
     }
 
     /// Whether this client has nothing more to send or to receive.
     fn finished(&self) -> bool {
-        self.output_failed || (self.input_ended && self.buffer.is_empty())
+        self.output_failed
+            || (self.input_ended
+                && self.buffer.is_empty()
+                && self.ready.is_none()
+                && self.pending.is_empty())
     }
 
-    /// Take one read of input. Called after poll reports it ready, so the
-    /// read does not block.
+    /// Whether replies wait for the client to read them.
+    fn blocked(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Whether a request is ready to answer, taking the next one from the
+    /// input read so far. Blank lines are skipped.
+    fn has_request(&mut self) -> bool {
+        while self.ready.is_none() {
+            match self.take_line() {
+                Some(Line::Request(bytes)) if bytes.iter().all(u8::is_ascii_whitespace) => {}
+                line @ Some(_) => self.ready = line,
+                None => break,
+            }
+        }
+        self.ready.is_some()
+    }
+
+    /// Whether to read more input: only once every request read so far is
+    /// answered and its replies are read.
+    fn wants_input(&mut self) -> bool {
+        !self.input_ended && !self.output_failed && !self.blocked() && !self.has_request()
+    }
+
+    /// Take one read of input. Called after poll reports it ready.
     fn fill(&mut self) {
         let start = self.buffer.len();
         self.buffer.resize(start + READ_CHUNK, 0);
@@ -660,9 +822,9 @@ impl Connection {
                 self.buffer.truncate(start + count);
                 self.input_ended = count == 0;
             }
-            Err(_) => {
+            Err(error) => {
                 self.buffer.truncate(start);
-                self.input_ended = true;
+                self.input_ended = error.kind() != io::ErrorKind::WouldBlock;
             }
         }
     }
@@ -705,21 +867,59 @@ impl Connection {
         }
     }
 
-    /// Write `lines`, which end with newlines. After a failure, as when the
-    /// client has gone, further replies to it are dropped.
-    fn send(&mut self, lines: &[u8]) {
-        if self.output_failed || lines.is_empty() {
+    fn send_line(&mut self, reply: &impl Serialize) {
+        if self.output_failed {
             return;
         }
-        if self.output.write_all(lines).is_err() {
-            self.output_failed = true;
-        }
+        serde_json::to_writer(&mut self.pending, reply).expect("replies serialize");
+        self.pending.push(b'\n');
+        self.flush();
     }
 
-    fn send_line(&mut self, reply: &impl Serialize) {
-        let mut line = serde_json::to_vec(reply).expect("replies serialize");
-        line.push(b'\n');
-        self.send(&line);
+    /// Write as much of the pending replies as the client takes without
+    /// waiting. After a failure, as when the client has gone, further
+    /// replies to it are dropped.
+    fn flush(&mut self) {
+        let mut written = 0;
+        while written < self.pending.len() {
+            match self.output.write(&self.pending[written..]) {
+                Ok(0) => {
+                    self.fail(io::ErrorKind::WriteZero.into());
+                    return;
+                }
+                Ok(count) => written += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    self.fail(error);
+                    return;
+                }
+            }
+        }
+        self.pending.drain(..written);
+    }
+
+    fn fail(&mut self, error: io::Error) {
+        if error.kind() != io::ErrorKind::BrokenPipe {
+            self.error = Some(error);
+        }
+        self.abandon();
+    }
+
+    /// Drop the replies the client has not read, and any later ones.
+    fn abandon(&mut self) {
+        self.output_failed = true;
+        self.pending = Vec::new();
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some(flags) = self.restore_flags {
+            // SAFETY: fcntl only sets the status flags of a descriptor this
+            // connection owns.
+            unsafe { libc::fcntl(self.output.as_raw_fd(), libc::F_SETFL, flags) };
+        }
     }
 }
 
@@ -728,34 +928,51 @@ impl Connection {
 struct Listener {
     listener: UnixListener,
     path: PathBuf,
+    /// The directory that was checked, held open so that the socket is
+    /// created, checked and removed there even if the directory's path
+    /// comes to name another.
+    directory: File,
+    name: CString,
     identity: (u64, u64),
 }
 
 impl Listener {
     /// Listen on a new socket at `path`, never replacing anything there.
     /// The socket's directory must be accessible only to this user, so no
-    /// one else can reach the socket even before its mode is set.
+    /// one else can reach the socket.
     fn bind(path: &Path) -> Result<Self> {
-        let directory = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
+        let (directory_path, name) = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) if parent.as_os_str().is_empty() => (Path::new("."), name),
+            (Some(parent), Some(name)) => (parent, name),
+            _ => bail!("{} does not name a file for the socket", path.display()),
         };
-        let metadata = fs::metadata(directory)
-            .with_context(|| format!("inspect the socket's directory {}", directory.display()))?;
-        // SAFETY: geteuid has no preconditions.
-        let user = unsafe { libc::geteuid() };
+        // Clients connect by the path, which a socket address limits.
+        let longest = crate::private_broker::max_socket_path();
         ensure!(
-            metadata.is_dir() && metadata.uid() == user && metadata.mode() & 0o077 == 0,
-            "{} must be a directory that you own and that no one else can access \
-             (mode 700), such as $XDG_RUNTIME_DIR",
-            directory.display()
+            path.as_os_str().len() <= longest,
+            "the socket path {} is longer than this system allows ({longest} bytes)",
+            path.display()
         );
-        // SAFETY: umask only swaps the process's creation mask; this process
-        // has one thread, so nothing else creates files meanwhile.
-        let previous = unsafe { libc::umask(0o177) };
-        let bound = UnixListener::bind(path);
-        unsafe { libc::umask(previous) };
-        let listener = match bound {
+        let directory = match crate::state_file::open_private_dir(
+            directory_path,
+            "the socket's directory",
+            false,
+            crate::state_file::DirRule::NoGroupOther,
+        ) {
+            Ok(Some(directory)) => directory,
+            Ok(None) => bail!(
+                "the socket's directory {} does not exist",
+                directory_path.display()
+            ),
+            Err(error) => {
+                return Err(error.context(
+                    "the socket needs a directory that only you can access, such as \
+                     $XDG_RUNTIME_DIR, or $TMPDIR on macOS",
+                ))
+            }
+        };
+        let name = CString::new(name.as_bytes()).context("the socket path contains a NUL byte")?;
+        let listener = match bind_in(&directory, &name) {
             Ok(listener) => listener,
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => bail!(
                 "{} already exists; remove it if no syq daemon is using it",
@@ -765,15 +982,33 @@ impl Listener {
                 return Err(error).with_context(|| format!("listen on {}", path.display()))
             }
         };
-        let created = fs::symlink_metadata(path)
-            .with_context(|| format!("inspect the new socket {}", path.display()))?;
+        let created = match stat_at(&directory, &name) {
+            Ok(created) => created,
+            Err(error) => {
+                // Nothing else can have replaced it in a private directory.
+                let _ = unlink_at(&directory, &name);
+                return Err(error)
+                    .with_context(|| format!("inspect the new socket {}", path.display()));
+            }
+        };
         let listener = Self {
             listener,
             path: path.to_path_buf(),
-            identity: (created.dev(), created.ino()),
+            directory,
+            name,
+            identity: (crate::sys::stat_dev(&created), created.st_ino),
         };
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("restrict {}", path.display()))?;
+        let mode = crate::sys::stat_mode(&created);
+        // SAFETY: geteuid has no preconditions.
+        let user = unsafe { libc::geteuid() };
+        ensure!(
+            mode & crate::sys::MODE_TYPE_MASK == crate::sys::MODE_SOCKET
+                && created.st_uid == user
+                && mode & 0o077 == 0,
+            "the new socket {} is not private to you (mode {:o})",
+            path.display(),
+            mode & 0o777
+        );
         listener.listener.set_nonblocking(true)?;
         Ok(listener)
     }
@@ -790,11 +1025,7 @@ impl Listener {
         loop {
             match self.listener.accept() {
                 Ok((stream, _)) => match crate::sys::peer_uid(&stream) {
-                    Ok(peer) if peer == user => {
-                        // BSD sockets inherit the listener's non-blocking mode.
-                        stream.set_nonblocking(false)?;
-                        return Ok(Some(stream));
-                    }
+                    Ok(peer) if peer == user => return Ok(Some(stream)),
                     Ok(peer) => crate::output::diagnostic!(
                         "syq daemon: refused a connection from user ID {peer}"
                     ),
@@ -817,12 +1048,64 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        let ours = fs::symlink_metadata(&self.path)
-            .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.identity);
+        let ours = stat_at(&self.directory, &self.name)
+            .is_ok_and(|stat| (crate::sys::stat_dev(&stat), stat.st_ino) == self.identity);
         if ours {
-            let _ = fs::remove_file(&self.path);
+            let _ = unlink_at(&self.directory, &self.name);
         }
     }
+}
+
+/// Bind a new socket `name` in `directory`. Binding takes a path, so the
+/// daemon works in the directory for that moment. The socket gets mode 600
+/// from the creation mask, not from a change by path afterwards.
+fn bind_in(directory: &File, name: &CStr) -> io::Result<UnixListener> {
+    // Only to come back to: Linux needs no permission to open it so.
+    #[cfg(target_os = "linux")]
+    const WORKING: libc::c_int = libc::O_PATH;
+    #[cfg(not(target_os = "linux"))]
+    const WORKING: libc::c_int = libc::O_RDONLY;
+    let working = crate::sys::open_at(
+        libc::AT_FDCWD,
+        c".",
+        WORKING | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        0,
+    )?;
+    // SAFETY: fchdir only changes this process's working directory, which
+    // nothing else uses meanwhile in a single thread.
+    crate::sys::retry_zero(|| unsafe { libc::fchdir(directory.as_raw_fd()) })?;
+    // SAFETY: umask only swaps the creation mask; as above.
+    let previous = unsafe { libc::umask(0o177) };
+    let bound = UnixListener::bind(OsStr::from_bytes(name.to_bytes()));
+    unsafe { libc::umask(previous) };
+    // SAFETY: as above.
+    if let Err(error) = crate::sys::retry_zero(|| unsafe { libc::fchdir(working.as_raw_fd()) }) {
+        if bound.is_ok() {
+            let _ = unlink_at(directory, name);
+        }
+        return Err(error);
+    }
+    bound
+}
+
+fn stat_at(directory: &File, name: &CStr) -> io::Result<libc::stat> {
+    // SAFETY: an all-zero stat is a valid value for fstatat to fill.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: name is NUL-terminated and stat is live.
+    crate::sys::retry_zero(|| unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })?;
+    Ok(stat)
+}
+
+fn unlink_at(directory: &File, name: &CStr) -> io::Result<()> {
+    // SAFETY: name is NUL-terminated; unlinkat removes only that entry.
+    crate::sys::retry_zero(|| unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) })
 }
 
 /// The signal that ended the daemon's wait, kept until it is handled.
@@ -846,12 +1129,14 @@ extern "C" fn on_signal(signal: libc::c_int) {
     crate::sys::set_errno(errno);
 }
 
-/// The daemon's signal handlers, with the dispositions they replaced so
-/// that each command starts with the ones the daemon inherited.
+/// The daemon's signal handlers, with the dispositions they replaced and
+/// the signal mask it started with, so that each command starts with the
+/// ones the daemon inherited.
 struct Signals {
     wake: OwnedFd,
     _wake_write: OwnedFd,
     previous: Vec<(libc::c_int, libc::sigaction)>,
+    inherited_mask: libc::sigset_t,
 }
 
 impl Signals {
@@ -887,10 +1172,25 @@ impl Signals {
             }
             previous.push((signal, current));
         }
+        // The daemon learns from SIGCHLD that a command ended, so it must
+        // not stay blocked, as a supervisor may start the daemon with it.
+        // SAFETY: both sets are initialized before use.
+        let inherited_mask = unsafe {
+            let mut child: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut child);
+            libc::sigaddset(&mut child, libc::SIGCHLD);
+            let mut inherited: libc::sigset_t = std::mem::zeroed();
+            let result = libc::pthread_sigmask(libc::SIG_UNBLOCK, &child, &mut inherited);
+            if result != 0 {
+                return Err(io::Error::from_raw_os_error(result)).context("unblock SIGCHLD");
+            }
+            inherited
+        };
         Ok(Self {
             wake,
             _wake_write: wake_write,
             previous,
+            inherited_mask,
         })
     }
 
@@ -928,19 +1228,19 @@ impl Signals {
     }
 
     fn unblock(&self, old: &libc::sigset_t) {
-        // SAFETY: old is the mask `block` saved.
+        // SAFETY: old is a mask `block` or `install` saved.
         unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
     }
 
     /// In a forked child: give back the actions the daemon replaced, then
-    /// the signal mask.
-    fn restore_in_child(&self, old: &libc::sigset_t) {
+    /// the signal mask the daemon started with.
+    fn restore_in_child(&self) {
         WAKE.store(-1, Ordering::SeqCst);
         for (signal, action) in &self.previous {
             // SAFETY: action is the one sigaction reported for this signal.
             unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) };
         }
-        self.unblock(old);
+        self.unblock(&self.inherited_mask);
     }
 
     /// End the process by `signal`, as it would have ended without the
@@ -971,58 +1271,85 @@ enum Exited {
 /// One of a running command's output streams.
 struct Stream {
     name: &'static str,
-    pipe: File,
-    /// Output after the last complete line.
+    /// The pipe, until the stream ends or, once the command has exited,
+    /// until what it left queued is read. A process it started may still
+    /// write there; that output is not part of the request.
+    pipe: Option<File>,
+    /// Output read but not yet passed on.
     partial: Vec<u8>,
-}
-
-/// What one read from a command's output found.
-#[derive(PartialEq)]
-enum Took {
-    Data,
-    /// Nothing waiting now.
-    Empty,
-    /// The end of the stream, or an error that ends it.
-    End,
+    /// Once the command has exited: how much of its queued output is left.
+    queued: Option<usize>,
 }
 
 impl Stream {
     fn new(name: &'static str, pipe: OwnedFd) -> Self {
         Self {
             name,
-            pipe: File::from(pipe),
+            pipe: Some(File::from(pipe)),
             partial: Vec::new(),
+            queued: None,
         }
     }
 
-    fn read_once(&mut self) -> Took {
+    /// Take one read of the pipe into `partial`. The stream ends at the
+    /// pipe's end, on an error, or once the queued output is read.
+    fn read_once(&mut self) {
+        let Some(pipe) = &mut self.pipe else {
+            return;
+        };
+        let want = self.queued.map_or(READ_CHUNK, |left| left.min(READ_CHUNK));
         let start = self.partial.len();
-        self.partial.resize(start + READ_CHUNK, 0);
-        loop {
-            match self.pipe.read(&mut self.partial[start..]) {
-                Ok(count) => {
-                    self.partial.truncate(start + count);
-                    return if count == 0 { Took::End } else { Took::Data };
-                }
+        self.partial.resize(start + want, 0);
+        let read = loop {
+            match pipe.read(&mut self.partial[start..]) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    self.partial.truncate(start);
-                    return if error.kind() == io::ErrorKind::WouldBlock {
-                        Took::Empty
-                    } else {
-                        Took::End
-                    };
-                }
+                other => break other,
             }
+        };
+        let count = match read {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && self.queued.is_none() => {
+                self.partial.truncate(start);
+                return;
+            }
+            Err(_) => 0,
+        };
+        self.partial.truncate(start + count);
+        if let Some(left) = &mut self.queued {
+            *left -= count;
+        }
+        if count == 0 || self.queued == Some(0) {
+            self.pipe = None;
         }
     }
 
-    /// Append an event for each complete line, keeping a last partial line
-    /// unless `end` says no more output follows. A line longer than
-    /// `MAX_EVENT` goes in pieces.
-    fn take_events(&mut self, id: &Value, end: bool, events: &mut Vec<u8>) {
+    /// Once the command has exited: read only what is already queued.
+    fn limit_to_queued(&mut self) {
+        if let Some(pipe) = &self.pipe {
+            let mut count: libc::c_int = 0;
+            // SAFETY: FIONREAD stores the pipe's queued byte count in an int.
+            // It does not fail on a pipe this process holds open.
+            let result = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut count) };
+            self.queued = Some(if result < 0 {
+                0
+            } else {
+                usize::try_from(count).unwrap_or(0)
+            });
+        }
+    }
+
+    /// Append an event to `events` for each complete line, and for what is
+    /// left once `end` says no more output follows, until `events` holds
+    /// `limit` bytes. A line longer than `MAX_EVENT` goes in pieces. True
+    /// when it stopped at the limit with output left.
+    fn take_events(&mut self, id: &Value, end: bool, events: &mut Vec<u8>, limit: usize) -> bool {
         let mut start = 0;
+        let mut full = false;
         while start < self.partial.len() {
+            if events.len() >= limit {
+                full = true;
+                break;
+            }
             let rest = &self.partial[start..];
             let piece = match rest.iter().position(|&byte| byte == b'\n') {
                 Some(newline) if newline < MAX_EVENT => newline + 1,
@@ -1034,48 +1361,57 @@ impl Stream {
             start += piece;
         }
         self.partial.drain(..start);
+        full
     }
 }
 
 /// A forked command and its output pipes.
 struct Running {
     pid: libc::pid_t,
-    /// stdout and stderr, each until its end.
-    streams: [Option<Stream>; 2],
+    /// stdout and stderr.
+    streams: [Stream; 2],
 }
 
 impl Running {
-    /// Read stream `n` once and send its complete lines as events. With
-    /// `until_empty`, read until nothing more is waiting, then send what is
-    /// left of a last line and close the stream.
-    fn read(&mut self, n: usize, id: &Value, connection: &mut Connection, until_empty: bool) {
-        let Some(stream) = &mut self.streams[n] else {
-            return;
-        };
-        let end = loop {
-            let read = stream.read_once();
-            let end = read == Took::End || (until_empty && read == Took::Empty);
-            // Pass output on as it arrives, so that a client that reads
-            // slowly holds the command back instead of filling the daemon.
-            let mut events = Vec::new();
-            stream.take_events(id, end, &mut events);
-            connection.send(&events);
-            if end || !until_empty {
-                break end;
+    /// Pass the output read so far to the client as events, as far as it
+    /// takes them without waiting. Output nobody can receive is dropped.
+    fn forward(&mut self, id: &Value, connection: &mut Connection) {
+        for stream in &mut self.streams {
+            loop {
+                if connection.output_failed {
+                    stream.partial.clear();
+                    break;
+                }
+                let end = stream.pipe.is_none();
+                let more = stream.take_events(id, end, &mut connection.pending, EVENT_BATCH);
+                connection.flush();
+                if !more || connection.blocked() {
+                    break;
+                }
             }
-        };
-        if end {
-            self.streams[n] = None;
+            if connection.blocked() {
+                return;
+            }
         }
     }
 
-    /// After the command exited: send what remains in both pipes. A process
-    /// it left behind may still hold them open; its later output is not
-    /// part of the request.
-    fn drain(&mut self, id: &Value, connection: &mut Connection) {
-        for n in 0..2 {
-            self.read(n, id, connection, true);
+    fn limit_to_queued(&mut self) {
+        for stream in &mut self.streams {
+            stream.limit_to_queued();
         }
+    }
+
+    fn read_queued(&mut self) {
+        for stream in &mut self.streams {
+            stream.read_once();
+        }
+    }
+
+    /// Whether all output that belongs to the request is passed on.
+    fn finished(&self) -> bool {
+        self.streams
+            .iter()
+            .all(|stream| stream.pipe.is_none() && stream.partial.is_empty())
     }
 
     fn try_wait(&mut self) -> Option<Exited> {
@@ -1272,29 +1608,37 @@ impl Request {
     }
 }
 
-/// One command-line argument: a string, or `{"encoding": "base64",
-/// "value": ...}` for bytes that are not UTF-8, as in a file name.
+/// One command-line argument: a string, or `{"encoding": "utf-8" or
+/// "base64", "value": ...}`, the form syq's JSON output gives paths, with
+/// base64 for bytes that are not UTF-8, as in a file name.
 fn argument(value: Value) -> Result<OsString, String> {
-    const EXPECTED: &str =
-        "each of \"args\" must be a string or {\"encoding\": \"base64\", \"value\": \"...\"}";
-    match value {
-        Value::String(text) => Ok(OsString::from(text)),
-        Value::Object(fields) => {
-            let (Some(Value::String(encoding)), Some(Value::String(value)), 2) =
-                (fields.get("encoding"), fields.get("value"), fields.len())
+    const EXPECTED: &str = "each of \"args\" must be a string or \
+         {\"encoding\": \"utf-8\" or \"base64\", \"value\": \"...\"}";
+    let bytes = match value {
+        Value::String(text) => text.into_bytes(),
+        Value::Object(mut fields) => {
+            let encoding = fields.remove("encoding");
+            let value = fields.remove("value");
+            let (Some(Value::String(encoding)), Some(Value::String(value)), true) =
+                (encoding, value, fields.is_empty())
             else {
                 return Err(EXPECTED.to_owned());
             };
-            if encoding != "base64" {
-                return Err(EXPECTED.to_owned());
+            match encoding.as_str() {
+                "utf-8" => value.into_bytes(),
+                "base64" => base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .map_err(|error| format!("an argument is not valid base64: {error}"))?,
+                _ => return Err(EXPECTED.to_owned()),
             }
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(value)
-                .map_err(|error| format!("an argument is not valid base64: {error}"))?;
-            Ok(OsString::from_vec(bytes))
         }
-        _ => Err(EXPECTED.to_owned()),
+        _ => return Err(EXPECTED.to_owned()),
+    };
+    // No command-line argument can hold one.
+    if bytes.contains(&0) {
+        return Err("an argument contains a NUL byte".to_owned());
     }
+    Ok(OsString::from_vec(bytes))
 }
 
 #[cfg(test)]

@@ -188,9 +188,11 @@ fn replaced(path: &std::path::Path) -> std::io::Error {
 }
 
 /// A receiving connection (`--receive-service`): the server it serves, and
-/// its persistence domain's explicit path. Of syq's long-lived processes,
-/// only it starts syq processes of its own, the return helpers each request
-/// runs, so only it is restarted rather than rerun.
+/// its persistence domain's explicit path. Of syq's long-lived processes
+/// that start syq processes of their own, only it restarts itself, so only
+/// it is restarted rather than rerun. A command that `syq daemon` runs gets
+/// the message for a command; the daemon's documentation says to restart
+/// it after an upgrade.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Receiving {
