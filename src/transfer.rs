@@ -5905,8 +5905,12 @@ fn mkdir_apply_result(errors: Vec<Option<WireError>>) -> Result<()> {
 /// Lexically canonical spelling of a root path: `.` components and duplicate
 /// or trailing slashes dropped (`dst/.` -> `dst`, `dst//x` -> `dst/x`), the
 /// leading `/` or `~` kept, a path that is nothing but dots left as `.`.
+/// A `~` that only dropping a leading `.` would bring to the front keeps a
+/// `./` before it (`./~/x` -> `./~/x`), so it still names a directory called
+/// `~` rather than the home directory.
 /// Trailing-slash semantics are read off the Location before this runs.
 fn clean_root(p: &[u8]) -> PathBytes {
+    let names_home = |path: &[u8]| path == b"~" || path.starts_with(b"~/");
     let absolute = p.starts_with(b"/");
     let mut out: PathBytes = if absolute { b"/".to_vec() } else { Vec::new() };
     for comp in p.split(|&b| b == b'/') {
@@ -5920,6 +5924,9 @@ fn clean_root(p: &[u8]) -> PathBytes {
     }
     if out.is_empty() {
         out.extend_from_slice(if absolute { b"/" } else { b"." });
+    }
+    if names_home(&out) && !names_home(p) {
+        out.splice(0..0, *b"./");
     }
     out
 }

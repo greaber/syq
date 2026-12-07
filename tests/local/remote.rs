@@ -3384,6 +3384,50 @@ fn native_remote_exact_bare_home_expands_before_identity_check() {
 }
 
 #[test]
+fn native_remote_dot_tilde_destination_stays_literal() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    // The fake remote shell starts where this command runs, as ssh starts
+    // in the home directory; `~` below is a literal directory in it.
+    fs::create_dir_all(t.path("remote-home/~")).unwrap();
+    write(&t.path("src/file"), b"literal tilde");
+
+    for (placement, destination) in [("--into", "./~/into"), ("--as", "./~")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--rsh"])
+            .arg(&rsh)
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args([
+                "--no-tcp",
+                "--performance-tuning",
+                "workers=1",
+                "--src",
+                &t.s("src"),
+                "--to",
+                "fake",
+                placement,
+                destination,
+                "-q",
+            ])
+            .current_dir(t.path("remote-home"))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .run()
+            .expect("copy to a remote ./~ destination");
+        assert_output_ok(&out);
+    }
+
+    assert_eq!(
+        read(&t.path("remote-home/~/into/src/file")),
+        b"literal tilde"
+    );
+    assert_eq!(read(&t.path("remote-home/~/file")), b"literal tilde");
+    assert!(!t.path("remote-home/into").exists());
+    assert!(!t.path("remote-home/file").exists());
+}
+
+#[test]
 fn explicit_pscope_stays_local_to_direct_remote_coordinators() {
     for coordinator in ["src", "dst"] {
         let t = Tmp::new();
