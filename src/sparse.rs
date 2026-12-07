@@ -539,16 +539,20 @@ mod tests {
                 file.set_len(8 << 20).unwrap();
             }
             file.sync_all().unwrap();
+            let metadata = file.metadata().unwrap();
+            let fully_allocated = metadata.blocks() * 512 >= metadata.len();
             let mut extents = SourceExtents::default();
             file.seek(SeekFrom::Start(123)).unwrap();
             assert_eq!(extents.scan(&file, 0, 8192).unwrap(), ExtentScan::Dense);
-            let metadata = file.metadata().unwrap();
-            if metadata.blocks() * 512 < metadata.len() {
-                // Even dense files can report fewer blocks on compressed filesystems.
+            if fully_allocated {
+                assert_eq!(file.stream_position().unwrap(), 123);
+            }
+            if sparse {
                 // A short request discovers the whole data extent.
                 assert!(extents.data.end >= 16384);
-                file.seek(SeekFrom::Start(123)).unwrap();
             }
+            // Compression can trigger an initial probe even for the dense fixture.
+            file.seek(SeekFrom::Start(123)).unwrap();
             assert_eq!(extents.scan(&file, 8192, 16384).unwrap(), ExtentScan::Dense);
             assert_eq!(file.stream_position().unwrap(), 123);
         }
