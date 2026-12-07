@@ -350,6 +350,16 @@ report accurately. HostB's reports describe what hostB did; they cannot prove
 that hostA supplied the right files, and can accurately report, for example,
 that hostB wrote false contents hostA provided.
 
+### A server that passes copies on
+
+When you copy to several servers at once (`--to a,b,c`; see
+[Copy to several servers](copy-files.md#copy-to-several-servers)), each copy
+a server passes on is an ordinary copy between two servers, with that server
+as its source. A compromised server can do what a compromised hostA can do
+above, so it can give false contents to every server that receives a copy
+from it, directly or through others. Copy to the servers separately when they
+should not depend on each other.
+
 <a id="file-contents"></a>
 <a id="expected-contents-and-corruption-checks"></a>
 <a id="consistency-and-durability"></a>

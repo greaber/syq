@@ -2002,6 +2002,7 @@ mod coordinator_argv_roundtrip {
             relay,
             detach,
             peer_auth,
+            broadcast,
             help,
             self_update,
             register_standalone_install,
@@ -2299,6 +2300,8 @@ mod coordinator_argv_roundtrip {
         assert!(!*relay);
         assert!(!*detach);
         assert_eq!(*peer_auth, PeerAuth::Restricted);
+        // A coordinator copies to one target.
+        assert!(broadcast.is_none());
         assert!(help.is_none());
         assert!(!*self_update);
         assert!(!*register_standalone_install);

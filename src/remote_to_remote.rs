@@ -1578,7 +1578,7 @@ fn endpoint_display(location: &Location) -> String {
     endpoint_arg(location, None, None)
 }
 
-fn native_placement_arg(args: &Args) -> Result<&'static str> {
+pub(crate) fn native_placement_arg(args: &Args) -> Result<&'static str> {
     Ok(match (args.placement, args.target_existence) {
         (Placement::Into, Existence::Any) => "--into",
         (Placement::Into, Existence::New) => "--into-new",

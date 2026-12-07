@@ -90,11 +90,60 @@ Other routes use the same options:
   [Use S3 storage](object-storage.md).
 - `--from` and `--to` with two servers copy directly between them. See
   [Copy between servers](remote-to-remote.md).
+- `--to` with several servers, separated by commas, copies to all of them,
+  with servers passing copies on to each other. See
+  [Copy to several servers](#copy-to-several-servers).
 
 <a id="transport-compression"></a>
 
 Copies to and from servers compress data in transit. Use `--no-compress` to
 compare its effect on CPU use and copy speed.
+
+## Copy to several servers
+
+List several SSH servers after `--to`, separated by commas, to copy to each
+of them:
+
+```sh
+syq cp --srcs-in dataset --to node1,node2,node3,node4 --into-new /data/dataset
+```
+
+Syq copies to the first server. Then, in each round, every server that has a
+complete copy sends it on to a server still waiting, while this machine sends
+to another, so the number of servers with a copy about doubles each round.
+Four servers take three rounds:
+
+| Round | Copies |
+|---|---|
+| 1 | this machine → node1 |
+| 2 | this machine → node2, node1 → node3 |
+| 3 | this machine → node4 |
+
+Each round starts when every copy of the round before has ended. `--dry-run`
+lists the copies without contacting any server. With `--from`, that server
+takes this machine's place. A copy from one server to another runs and is
+authorized as in [Copy between servers](remote-to-remote.md), with the file
+data going directly between them, so each server must be able to reach the
+servers after it in the list. Each copy's own messages appear with the
+receiving server's name in brackets.
+
+A server sends its copy on only after its own copy has finished without
+error. A server whose copy fails sends nothing on, and servers with a
+complete copy take over its share in the following rounds. When two rounds in
+a row end without a complete copy, syq stops and does not attempt the rest.
+At the end, syq lists each server's result when any did not get a complete
+copy, and exits with status 1 unless every server has one.
+
+Because servers pass on what they received, every destination must hold
+exactly what the source does. Use a new destination (`--into-new` or
+`--as-new`) or `--prune`; files, rather than directories, need neither when
+they are on this machine or named with `--src-non-dir`. With several
+servers, syq refuses `--where`, `--copy-if`, `--only-existing`,
+`--if-exists=keep`, `--if-exists=update-if-older`, `--mapping`, `--results`,
+`--detach`, and streams; copy to each server separately for those.
+Receiving machines (`@NAME`) and S3 buckets cannot be in the list. A server
+that passes a copy on decides what the servers after it receive; see
+[A server that passes copies on](security.md#a-server-that-passes-copies-on).
 
 <a id="output-and-diagnostics"></a>
 <a id="performance-and-time-limits"></a>

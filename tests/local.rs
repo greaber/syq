@@ -1245,6 +1245,8 @@ fn assert_automation_stream(validator: &jsonschema::Validator, content: &str, co
 
 #[path = "local/bootstrap.rs"]
 mod bootstrap;
+#[path = "local/broadcast.rs"]
+mod broadcast;
 #[path = "local/capacity.rs"]
 mod capacity;
 #[path = "local/cli.rs"]

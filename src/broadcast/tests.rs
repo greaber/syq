@@ -1,0 +1,724 @@
+use super::*;
+use std::collections::BTreeSet;
+
+const SIZES: [usize; 9] = [1, 2, 3, 4, 7, 8, 15, 16, 100];
+
+fn hop(round: usize, from: usize, to: usize) -> Hop {
+    Hop { round, from, to }
+}
+
+#[test]
+fn rounds_are_the_ceiling_of_log2_of_the_nodes() {
+    for (targets, expected) in [
+        (1, 1),
+        (2, 2),
+        (3, 2),
+        (4, 3),
+        (7, 3),
+        (8, 4),
+        (15, 4),
+        (16, 5),
+        (100, 7),
+    ] {
+        assert_eq!(rounds(targets), expected, "{targets} targets");
+        assert_eq!(
+            rounds(targets),
+            ((targets + 1) as f64).log2().ceil() as usize,
+            "{targets} targets"
+        );
+    }
+}
+
+#[test]
+fn the_plan_is_a_binomial_tree_that_reaches_every_target_once() {
+    for targets in SIZES {
+        let hops = plan(targets);
+        assert_eq!(hops, plan(targets), "the plan is deterministic");
+        assert_eq!(hops.len(), targets, "one copy per target");
+        let mut received = vec![None; targets + 1];
+        received[SOURCE] = Some(None);
+        for (position, hop) in hops.iter().enumerate() {
+            assert!(
+                position == 0 || hops[position - 1].round <= hop.round,
+                "{targets}: rounds in order: {hops:?}"
+            );
+            // In round r, node i below 2^r sends to node i + 2^r.
+            assert!(hop.from < 1 << hop.round, "{targets}: {hop:?}");
+            assert_eq!(hop.to, hop.from + (1 << hop.round), "{targets}: {hop:?}");
+            // The sender holds a copy from a strictly earlier round.
+            match received[hop.from] {
+                Some(None) => assert_eq!(hop.from, SOURCE),
+                Some(Some(round)) => assert!(round < hop.round, "{targets}: {hop:?}"),
+                None => panic!("{targets}: {hop:?} sends before it received"),
+            }
+            assert!(
+                received[hop.to].is_none(),
+                "{targets}: {hop:?} received twice"
+            );
+            received[hop.to] = Some(Some(hop.round));
+        }
+        assert!(received.iter().all(Option::is_some), "{targets}: {hops:?}");
+        let used: BTreeSet<usize> = hops.iter().map(|hop| hop.round).collect();
+        assert_eq!(used, (0..rounds(targets)).collect(), "{targets} targets");
+        for round in 0..rounds(targets) {
+            let senders: Vec<usize> = hops
+                .iter()
+                .filter(|hop| hop.round == round)
+                .map(|hop| hop.from)
+                .collect();
+            let distinct: BTreeSet<usize> = senders.iter().copied().collect();
+            assert_eq!(distinct.len(), senders.len(), "one copy per sender a round");
+        }
+    }
+}
+
+/// Records each round it is given and fails the copies to `failing`.
+struct Fake {
+    rounds: Vec<Vec<Hop>>,
+    failing: BTreeSet<usize>,
+    cancel_after: Option<usize>,
+}
+
+impl Fake {
+    fn new(failing: &[usize]) -> Self {
+        Self {
+            rounds: Vec::new(),
+            failing: failing.iter().copied().collect(),
+            cancel_after: None,
+        }
+    }
+}
+
+impl Runner for Fake {
+    fn run(&mut self, hops: &[Hop]) -> Vec<Result<(), String>> {
+        self.rounds.push(hops.to_vec());
+        hops.iter()
+            .map(|hop| {
+                if self.failing.contains(&hop.to) {
+                    Err("exit status 1".to_owned())
+                } else {
+                    Ok(())
+                }
+            })
+            .collect()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel_after
+            .is_some_and(|rounds| self.rounds.len() >= rounds)
+    }
+}
+
+#[test]
+fn every_copy_of_a_round_starts_together_and_follows_the_plan() {
+    for targets in SIZES {
+        let mut runner = Fake::new(&[]);
+        let statuses = execute(targets, &mut runner);
+        assert_eq!(runner.rounds.len(), rounds(targets));
+        assert_eq!(runner.rounds.concat(), plan(targets));
+        assert!(statuses
+            .iter()
+            .all(|status| matches!(status, Status::Succeeded(_))));
+    }
+    let mut runner = Fake::new(&[]);
+    execute(7, &mut runner);
+    assert_eq!(
+        runner.rounds,
+        [
+            vec![hop(0, 0, 1)],
+            vec![hop(1, 0, 2), hop(1, 1, 3)],
+            vec![hop(2, 0, 4), hop(2, 1, 5), hop(2, 2, 6), hop(2, 3, 7)],
+        ]
+    );
+}
+
+#[test]
+fn a_failed_target_sends_nothing_and_finished_targets_take_over_its_part() {
+    let mut runner = Fake::new(&[2]);
+    let statuses = execute(7, &mut runner);
+    assert_eq!(
+        runner.rounds,
+        [
+            vec![hop(0, 0, 1)],
+            vec![hop(1, 0, 2), hop(1, 1, 3)],
+            // 2 failed: 4, 5 and 6 come from the nodes that hold a copy.
+            vec![hop(2, 0, 4), hop(2, 1, 5), hop(2, 3, 6)],
+            vec![hop(3, 0, 7)],
+        ]
+    );
+    assert!(runner.rounds.concat().iter().all(|hop| hop.from != 2));
+    assert_eq!(
+        statuses[1],
+        Status::Failed(hop(1, 0, 2), "exit status 1".to_owned())
+    );
+    for (index, status) in statuses.iter().enumerate() {
+        if index != 1 {
+            assert!(matches!(status, Status::Succeeded(_)), "{status:?}");
+        }
+    }
+}
+
+#[test]
+fn one_round_without_a_copy_is_retried_with_the_next_targets() {
+    let mut runner = Fake::new(&[1]);
+    let statuses = execute(3, &mut runner);
+    assert_eq!(
+        runner.rounds,
+        [vec![hop(0, 0, 1)], vec![hop(1, 0, 2)], vec![hop(2, 0, 3)],]
+    );
+    assert!(matches!(statuses[0], Status::Failed(..)));
+    assert_eq!(statuses[1], Status::Succeeded(hop(1, 0, 2)));
+    // 2 holds a copy now, but 3 is the only target left.
+    assert_eq!(statuses[2], Status::Succeeded(hop(2, 0, 3)));
+}
+
+#[test]
+fn two_rounds_in_a_row_without_a_copy_stop_the_rest() {
+    let mut runner = Fake::new(&[1, 2, 3, 4]);
+    let statuses = execute(4, &mut runner);
+    assert_eq!(runner.rounds, [vec![hop(0, 0, 1)], vec![hop(1, 0, 2)]]);
+    assert!(matches!(statuses[0], Status::Failed(..)));
+    assert!(matches!(statuses[1], Status::Failed(..)));
+    let reason = "two rounds in a row ended without a complete copy".to_owned();
+    assert_eq!(statuses[2], Status::NotAttempted(reason.clone()));
+    assert_eq!(statuses[3], Status::NotAttempted(reason));
+}
+
+#[test]
+fn the_last_round_failing_leaves_nothing_not_attempted() {
+    let mut runner = Fake::new(&[2, 3]);
+    let statuses = execute(3, &mut runner);
+    assert_eq!(runner.rounds.len(), 2);
+    assert!(matches!(statuses[0], Status::Succeeded(_)));
+    assert!(matches!(statuses[1], Status::Failed(..)));
+    assert!(matches!(statuses[2], Status::Failed(..)));
+}
+
+#[test]
+fn an_interruption_starts_no_further_round() {
+    let mut runner = Fake::new(&[]);
+    runner.cancel_after = Some(2);
+    let statuses = execute(7, &mut runner);
+    assert_eq!(runner.rounds.len(), 2);
+    let interrupted = Status::NotAttempted("the copy was interrupted".to_owned());
+    assert_eq!(
+        statuses[..3].iter().filter(|s| **s == interrupted).count(),
+        0
+    );
+    assert!(statuses[3..].iter().all(|status| *status == interrupted));
+}
+
+fn request(argv: &[&str]) -> Result<(Args, Request)> {
+    let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+    let mut args = crate::cli::Args::parse_args(&argv)?;
+    let request = *args
+        .broadcast
+        .take()
+        .context("not a copy to several targets")?;
+    Ok((args, request))
+}
+
+fn words(argv: &[OsString]) -> Vec<String> {
+    argv.iter()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn the_summary_lists_each_target_when_one_did_not_succeed() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let file = directory.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let file = file.to_str().unwrap();
+    let (_, request) = request(&["cp", file, "--to", "a,b,c,d", "--into", "/data"]).unwrap();
+    let mut runner = Fake::new(&[]);
+    assert_eq!(
+        summary(&request, &execute(4, &mut runner)),
+        ["all 4 targets have a complete copy, after 3 rounds"]
+    );
+    let mut runner = Fake::new(&[2]);
+    let statuses = execute(4, &mut runner);
+    assert_eq!(
+        summary(&request, &statuses),
+        [
+            "3 of 4 targets have a complete copy; 1 failed, 0 not attempted",
+            "  a: succeeded (round 1, from local)",
+            "  b: failed (round 2, from local): exit status 1",
+            "  c: succeeded (round 2, from a)",
+            "  d: succeeded (round 3, from local)",
+        ]
+    );
+    let statuses = vec![
+        Status::Failed(hop(0, 0, 1), "exit status 1".to_owned()),
+        Status::Failed(hop(1, 0, 2), "exit status 1".to_owned()),
+        Status::NotAttempted("two rounds in a row ended without a complete copy".to_owned()),
+        Status::NotAttempted("two rounds in a row ended without a complete copy".to_owned()),
+    ];
+    assert_eq!(
+        summary(&request, &statuses)[0],
+        "0 of 4 targets have a complete copy; 2 failed, 2 not attempted"
+    );
+    assert_eq!(
+        summary(&request, &statuses)[3],
+        "  c: not attempted: two rounds in a row ended without a complete copy"
+    );
+}
+
+#[test]
+fn several_targets_needs_a_comma_before_any_double_dash() {
+    let argv = |words: &[&str]| -> Vec<OsString> { words.iter().map(OsString::from).collect() };
+    assert_eq!(several_targets(&argv(&["x", "--to", "a"])), None);
+    assert_eq!(
+        several_targets(&argv(&["x", "--to", "a,b"])),
+        Some((
+            ToArgument {
+                index: 1,
+                attached: false
+            },
+            "a,b".to_owned()
+        ))
+    );
+    assert_eq!(
+        several_targets(&argv(&["x", "--to=a,b", "--into", "d"])),
+        Some((
+            ToArgument {
+                index: 1,
+                attached: true
+            },
+            "a,b".to_owned()
+        ))
+    );
+    assert_eq!(several_targets(&argv(&["--", "--to", "a,b"])), None);
+    assert_eq!(several_targets(&argv(&["x", "--to"])), None);
+    // The parser refuses a repeated --to.
+    assert_eq!(
+        several_targets(&argv(&["x", "--to", "a,b", "--to", "c"])),
+        None
+    );
+}
+
+#[test]
+fn target_lists_refuse_empty_and_repeated_targets() {
+    assert_eq!(split_targets("a,b").unwrap(), ["a", "b"]);
+    for (value, message) in [
+        ("a,,b", "empty target"),
+        ("a,", "empty target"),
+        (",a", "empty target"),
+        ("a,b,a", "names a more than once"),
+    ] {
+        let error = split_targets(value).unwrap_err().to_string();
+        assert!(error.contains(message), "{value}: {error}");
+    }
+    let directory = crate::test_support::tempdir().unwrap();
+    let file = directory.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let file = file.to_str().unwrap();
+    for (targets, message) in [
+        ("a,b,a", "names a more than once"),
+        ("a,,b", "empty target"),
+        ("@laptop,b", "receiving machine @laptop"),
+        ("s3://bucket,b", "SSH servers only"),
+        ("a,bad host", "invalid host"),
+    ] {
+        let error = request(&["cp", file, "--to", targets, "--into", "/data"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(message), "{targets}: {error}");
+    }
+}
+
+#[test]
+fn one_target_is_an_ordinary_copy() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let file = directory.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let argv: Vec<OsString> = ["cp", file.to_str().unwrap(), "--to", "a", "--into", "/data"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    let args = crate::cli::Args::parse_args(&argv).unwrap();
+    assert!(args.broadcast.is_none());
+    assert_eq!(args.locations.last().unwrap().host.as_deref(), Some("a"));
+}
+
+#[test]
+fn other_parses_refuse_a_target_list() {
+    let argv: Vec<OsString> = ["cp", "file", "--to", "a,b", "--into", "/data"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    let error =
+        crate::cli::Args::parse_requesting_command(&argv, crate::cli::SourceProbe::AssumeFiles)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        error.contains("accepted only by syq cp on the command line"),
+        "{error}"
+    );
+}
+
+#[test]
+fn copies_that_could_forward_other_entries_or_select_some_are_refused() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let tree = directory.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let file = directory.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let (tree, file) = (tree.to_str().unwrap(), file.to_str().unwrap());
+    for (argv, message) in [
+        (
+            vec!["cp", tree, "--to", "a,b", "--into", "/d"],
+            "add --prune, or use --into-new",
+        ),
+        (
+            vec!["cp", "--srcs-in", tree, "--to", "a,b", "--into", "/d"],
+            "--into-new",
+        ),
+        (vec!["cp", tree, "--to", "a,b", "--as", "/d/t"], "--as-new"),
+        (
+            vec!["cp", "--src-dir", tree, "--to", "a,b", "--into", "/d"],
+            "--prune",
+        ),
+        // Pruning the home directory would remove everything else in it.
+        (
+            vec!["cp", "--srcs-in", tree, "--to", "a,b"],
+            "name a new destination with --into-new DIR",
+        ),
+        (
+            vec![
+                "cp",
+                file,
+                "--to",
+                "a,b",
+                "--into",
+                "/d",
+                "--ignore-from=/dev/stdin",
+            ],
+            "--ignore-from /dev/stdin must be a regular file",
+        ),
+        (
+            vec!["cp", file, "--to", "a,b", "--into", "/d", "--results", "/r"],
+            "--results",
+        ),
+        (
+            vec!["cp", file, "--to", "a,b", "--into", "/d", "--detach"],
+            "--detach",
+        ),
+        (
+            vec![
+                "cp", file, "--to", "a,b", "--into", "/d", "--where", "size > 1",
+            ],
+            "--where",
+        ),
+        (
+            vec![
+                "cp",
+                file,
+                "--to",
+                "a,b",
+                "--into",
+                "/d",
+                "--if-exists=keep",
+            ],
+            "--if-exists=keep",
+        ),
+        (
+            vec!["cp", "--mapping", file, "--to", "a,b", "--into", "/d"],
+            "--mapping",
+        ),
+    ] {
+        let error = format!("{:#}", request(&argv).unwrap_err());
+        assert!(error.contains(message), "{argv:?}: {error}");
+    }
+    for argv in [
+        vec!["cp", file, "--to", "a,b", "--into", "/d"],
+        vec!["cp", file, "--to", "a,b", "--as", "/d/f"],
+        vec!["cp", tree, "--to", "a,b", "--into", "/d", "--prune"],
+        vec!["cp", tree, "--to", "a,b", "--into-new", "/d"],
+        vec![
+            "cp",
+            "--srcs-in",
+            tree,
+            "--to",
+            "a,b",
+            "--into",
+            "/d",
+            "--prune-before",
+        ],
+        vec!["cp", tree, "--to", "a,b", "--as-new", "/d/t"],
+        vec![
+            "cp",
+            file,
+            "--to",
+            "a,b",
+            "--into",
+            "/d",
+            "--if-exists=error",
+        ],
+    ] {
+        request(&argv).unwrap_or_else(|error| panic!("{argv:?}: {error:#}"));
+    }
+}
+
+#[test]
+fn copies_from_the_source_change_only_the_destination() {
+    let directory = crate::test_support::tempdir().unwrap();
+    std::fs::write(directory.path().join("file"), b"x").unwrap();
+    let base = directory.path().to_str().unwrap();
+    let (args, request) = request(&[
+        "cp",
+        "-C",
+        base,
+        "file",
+        "--to=a,b",
+        "--progress",
+        "--into",
+        "/data",
+        "-v",
+    ])
+    .unwrap();
+    assert_eq!(args.locations.last().unwrap().host.as_deref(), Some("a"));
+    assert_eq!(
+        words(&request.hop_arguments(hop(0, SOURCE, 2))),
+        [
+            "-C",
+            base,
+            "file",
+            "--to=b",
+            "--progress",
+            "--into",
+            "/data",
+            "-v",
+            "--no-progress"
+        ]
+    );
+}
+
+#[test]
+fn copies_between_targets_repeat_the_options_and_name_what_the_first_copy_wrote() {
+    let directory = crate::test_support::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("tree")).unwrap();
+    std::fs::write(directory.path().join("file"), b"x").unwrap();
+    std::os::unix::fs::symlink("file", directory.path().join("link")).unwrap();
+    let base = directory.path().to_str().unwrap();
+    let (_, request) = request(&[
+        "cp",
+        "-vv",
+        "--copy-metadata=permissions,xattrs",
+        "--ignore",
+        "*.tmp",
+        "-C",
+        base,
+        "--follow-src",
+        "tree",
+        "--src",
+        "file",
+        "--src-non-dir",
+        "link",
+        "--to",
+        "a,b,user@c:2222",
+        "--prune",
+        "--max-delete",
+        "5",
+        "--into",
+        "dest dir",
+        "--rsh",
+        "fake --opt",
+    ])
+    .unwrap();
+    assert_eq!(
+        words(&request.hop_arguments(hop(1, 1, 3))),
+        [
+            "--verbose",
+            "--verbose",
+            "--copy-metadata=permissions,xattrs",
+            "--ignore=*.tmp",
+            "--prune",
+            "--max-delete=5",
+            "--rsh=fake --opt",
+            "--from=a",
+            "--cwd=dest dir",
+            "--src=tree",
+            // A local non-directory is named as one.
+            "--src-non-dir=file",
+            "--src-non-dir=link",
+            "--to=user@c:2222",
+            "--into=dest dir",
+            "--no-progress",
+        ]
+    );
+    // Every copy the plan can start parses.
+    for hop in plan(3) {
+        crate::cli::parse_native_copy_with(
+            &request.hop_arguments(hop),
+            crate::cli::SourceProbe::Filesystem,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn copies_between_targets_name_directory_contents_and_exact_paths() {
+    let directory = crate::test_support::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("tree")).unwrap();
+    let tree = directory.path().join("tree");
+    let tree = tree.to_str().unwrap();
+    let (_, contents) = request(&[
+        "cp",
+        "--srcs-in",
+        tree,
+        "--to",
+        "a,b",
+        "--into-existing",
+        "/d",
+        "--prune",
+        "--follow-dst",
+    ])
+    .unwrap();
+    assert_eq!(
+        words(&contents.hop_arguments(hop(1, 1, 2))),
+        [
+            "--prune",
+            "--follow",
+            "--from=a",
+            "--srcs-in=/d",
+            "--to=b",
+            "--into-existing=/d",
+            "--no-progress"
+        ]
+    );
+    let (_, exact) = request(&[
+        "cp", "--from", "src", tree, "--to", "a,b", "--as-new", "/d/t",
+    ])
+    .unwrap();
+    assert_eq!(exact.source, "src");
+    assert_eq!(
+        words(&exact.hop_arguments(hop(1, 1, 2))),
+        [
+            "--from=a",
+            "--src=/d/t",
+            "--to=b",
+            "--as-new=/d/t",
+            "--no-progress"
+        ]
+    );
+}
+
+#[test]
+fn a_dry_run_is_noted_for_listing_the_plan() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let file = directory.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let (_, request) = request(&[
+        "cp",
+        "--dry-run",
+        file.to_str().unwrap(),
+        "--to",
+        "a,b,c",
+        "--into",
+        "/d",
+    ])
+    .unwrap();
+    assert!(request.dry_run);
+    assert_eq!(describe(&request, hop(1, 1, 3)), "round 2: a -> c");
+    assert_eq!(describe(&request, hop(0, 0, 1)), "round 1: local -> a");
+}
+
+/// A request whose copies run `sh -c SCRIPT` with the target's name as `$0`.
+fn processes<'a>(request: &'a Request, cancel: &'a Cancel, script: &'a str) -> Processes<'a> {
+    Processes {
+        request,
+        cancel,
+        command: Box::new(move |hop: Hop| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script, &request.targets[hop.to - 1]]);
+            Ok(command)
+        }),
+        poll: Duration::from_millis(10),
+    }
+}
+
+fn file_request(targets: &str) -> (tempfile::TempDir, Request) {
+    let directory = crate::test_support::tempdir().unwrap();
+    let file = directory.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let (_, request) = request(&[
+        "cp",
+        "-q",
+        file.to_str().unwrap(),
+        "--to",
+        targets,
+        "--into",
+        "/d",
+    ])
+    .unwrap();
+    (directory, request)
+}
+
+#[test]
+fn processes_of_a_round_run_at_once_and_report_each_exit() {
+    let (_directory, request) = file_request("a,b,c");
+    let cancel = Cancel::manual();
+    let mut runner = processes(
+        &request,
+        &cancel,
+        "sleep 0.5; echo \"copied to $0\"; [ \"$0\" != b ] || exit 3",
+    );
+    let started = Instant::now();
+    let results = runner.run(&[hop(1, 0, 1), hop(1, 0, 2), hop(1, 0, 3)]);
+    assert!(
+        started.elapsed() < Duration::from_millis(1400),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(results, [Ok(()), Err("exit status 3".to_owned()), Ok(())]);
+    assert!(!runner.cancelled());
+}
+
+#[test]
+fn an_interruption_stops_the_running_processes() {
+    let (_directory, request) = file_request("a,b");
+    let cancel = Cancel::manual();
+    let mut runner = processes(&request, &cancel, "exec sleep 30");
+    let started = Instant::now();
+    let results = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.raise(libc::SIGTERM);
+        });
+        runner.run(&[hop(1, 0, 1), hop(1, 0, 2)])
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let stopped = Err(format!("ended by signal {}", libc::SIGTERM));
+    assert_eq!(results, [stopped.clone(), stopped]);
+    assert!(runner.cancelled());
+    assert_eq!(cancel.signal(), Some(libc::SIGTERM));
+}
+
+#[test]
+fn a_copy_that_cannot_start_fails_alone() {
+    let (_directory, request) = file_request("a,b");
+    let cancel = Cancel::manual();
+    let mut runner = Processes {
+        request: &request,
+        cancel: &cancel,
+        command: Box::new(|hop: Hop| {
+            if hop.to == 1 {
+                Ok(Command::new("/nonexistent/syq-test"))
+            } else {
+                Ok(Command::new("/bin/true"))
+            }
+        }),
+        poll: Duration::from_millis(10),
+    };
+    let results = runner.run(&[hop(1, 0, 1), hop(1, 0, 2)]);
+    assert!(results[0]
+        .as_ref()
+        .unwrap_err()
+        .starts_with("could not start the copy"));
+    assert_eq!(results[1], Ok(()));
+}

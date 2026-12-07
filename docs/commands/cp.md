@@ -47,7 +47,7 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 | Argument / option | Meaning |
 |---|---|
 | `--as-fd <FD>` | Write raw bytes to an inherited local descriptor (1 for stdout), instead of a destination path |
-| `--to <ENDPOINT>` | Destination SSH endpoint, receiving name (@NAME), or s3://BUCKET; without a placement option, copy into its starting directory (--into .) |
+| `--to <ENDPOINT>` | Destination SSH endpoint, receiving name (@NAME), s3://BUCKET, or several SSH servers separated by commas; without a placement option, copy into its starting directory (--into .) |
 | `--into <DIR>` | Put selected names inside DIR, creating it if necessary |
 | `--into-new <DIR>` | Put selected names inside DIR, which must not exist |
 | `--into-existing <DIR>` | Put selected names inside an existing directory |

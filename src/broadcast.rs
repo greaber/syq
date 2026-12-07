@@ -1,0 +1,840 @@
+//! A copy to several SSH servers: `syq cp SOURCE --to a,b,c --into DIR`.
+//!
+//! The copies run in rounds that form a binomial tree. The source is node 0
+//! and the targets are nodes 1 to N, in the order given. In round `r`
+//! (counting from 0), each node `i` below `2^r` that holds a complete copy
+//! sends it to node `i + 2^r`, so every target has one after
+//! `ceil(log2(N + 1))` rounds. Each copy is an ordinary `syq cp` with one
+//! destination, started as a process of its own: from the source, the
+//! user's command with that target; from a target, a copy between two
+//! servers of what the first copy wrote there, with the user's options. A
+//! target sends its copy on only after its own copy has finished without
+//! error, and the next round starts when every copy of the round before has
+//! ended.
+//!
+//! A target whose copy fails sends nothing on. The targets it would have
+//! served wait for the next round, which pairs every node holding a
+//! complete copy (in node order) with the targets still waiting; without
+//! failures this pairing is exactly the binomial tree. When two rounds in a
+//! row end without a complete copy, the source or the network is probably
+//! at fault, and the remaining targets are not attempted.
+//!
+//! Forwarding is only correct when what a target forwards is exactly what
+//! the source holds, so `parse` refuses copies that could leave a
+//! directory with other entries (unless the destination is new or pruned)
+//! or that copy only some source entries.
+
+use crate::cli::{Args, Existence, IfExists, Location, Placement, SourceSelection};
+use anyhow::{bail, Context, Result};
+use std::ffi::OsString;
+use std::io::{BufRead, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod tests;
+
+/// Where `--to` appears among the arguments after `cp`: the word that is
+/// `--to` or `--to=VALUE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToArgument {
+    index: usize,
+    attached: bool,
+}
+
+/// The `--to` argument and its value, when the value lists several
+/// targets. Words after `--` are operands. A command with `--to` more than
+/// once is left to the parser, which refuses it.
+pub(crate) fn several_targets(argv: &[OsString]) -> Option<(ToArgument, String)> {
+    let end = argv
+        .iter()
+        .position(|word| word.as_bytes() == b"--")
+        .unwrap_or(argv.len());
+    let mut found = None;
+    for (index, word) in argv[..end].iter().enumerate() {
+        let word = word.as_bytes();
+        let (attached, value) = if word == b"--to" {
+            (false, argv[..end].get(index + 1)?.as_bytes())
+        } else if let Some(value) = word.strip_prefix(b"--to=") {
+            (true, value)
+        } else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        found = Some((ToArgument { index, attached }, value));
+    }
+    let (to, value) = found?;
+    let value = std::str::from_utf8(value).ok()?;
+    value.contains(',').then(|| (to, value.to_owned()))
+}
+
+/// The targets a `--to` list names, refusing empty and repeated entries.
+pub(crate) fn split_targets(value: &str) -> Result<Vec<String>> {
+    let mut targets: Vec<String> = Vec::new();
+    for target in value.split(',') {
+        if target.is_empty() {
+            bail!("--to {value:?} has an empty target; separate SSH servers with single commas");
+        }
+        if targets.iter().any(|seen| seen == target) {
+            bail!("--to names {target} more than once");
+        }
+        targets.push(target.to_owned());
+    }
+    Ok(targets)
+}
+
+/// A checked copy to several targets.
+#[derive(Clone, Debug)]
+pub(crate) struct Request {
+    /// The command line after `cp`, as given.
+    argv: Vec<OsString>,
+    to: ToArgument,
+    targets: Vec<String>,
+    /// How hop descriptions name the source.
+    source: String,
+    relay: Relay,
+    dry_run: bool,
+    quiet: bool,
+}
+
+/// What a copy from one target to another adds to the user's options.
+#[derive(Clone, Debug, Default)]
+struct Relay {
+    /// The user's options, spelled out (`cli::broadcast_relay_options`).
+    options: Vec<OsString>,
+    /// The source options naming what the first copy wrote on a target.
+    selection: Vec<OsString>,
+    /// The user's placement option and its path.
+    placement: OsString,
+}
+
+/// `--option=VALUE` for a path value of any bytes.
+fn attached(option: &str, value: &[u8]) -> OsString {
+    let mut word = format!("{option}=").into_bytes();
+    word.extend_from_slice(value);
+    OsString::from_vec(word)
+}
+
+impl Request {
+    /// The arguments after `cp` of the copy from the source to `target`:
+    /// the user's own, with that one destination.
+    fn source_copy(&self, target: &str) -> Vec<OsString> {
+        let mut argv = self.argv.clone();
+        if self.to.attached {
+            argv[self.to.index] = OsString::from(format!("--to={target}"));
+        } else {
+            argv[self.to.index + 1] = OsString::from(target);
+        }
+        argv
+    }
+
+    /// The arguments after `cp` of the copy from target `from` to target
+    /// `to`: the user's options, then what the first copy wrote on `from`
+    /// as the source, and the same placement on `to`.
+    fn relay_copy(&self, from: &str, to: &str) -> Vec<OsString> {
+        let mut argv = self.relay.options.clone();
+        argv.push(OsString::from(format!("--from={from}")));
+        argv.extend(self.relay.selection.iter().cloned());
+        argv.push(OsString::from(format!("--to={to}")));
+        argv.push(self.relay.placement.clone());
+        argv
+    }
+
+    /// The arguments after `cp` of `hop`'s copy, which shows no progress
+    /// display: several run at once with their output prefixed.
+    pub(crate) fn hop_arguments(&self, hop: Hop) -> Vec<OsString> {
+        let target = &self.targets[hop.to - 1];
+        let mut argv = if hop.from == SOURCE {
+            self.source_copy(target)
+        } else {
+            self.relay_copy(&self.targets[hop.from - 1], target)
+        };
+        // Before any `--`, after every option the user gave, so that it
+        // overrides a `--progress` of theirs.
+        let end = argv
+            .iter()
+            .position(|word| word.as_bytes() == b"--")
+            .unwrap_or(argv.len());
+        argv.insert(end, OsString::from("--no-progress"));
+        argv
+    }
+
+    /// How hop descriptions name `node`.
+    fn label(&self, node: usize) -> &str {
+        if node == SOURCE {
+            &self.source
+        } else {
+            &self.targets[node - 1]
+        }
+    }
+}
+
+/// Parse a `syq cp` command line whose `--to` lists several targets, and
+/// check every copy it can start before starting any. The returned
+/// arguments are those of the copy to the first target, with the request
+/// that replaces it.
+pub(crate) fn parse(argv: &[OsString], to: ToArgument, value: &str) -> Result<Args> {
+    let targets = split_targets(value)?;
+    for target in &targets {
+        if target.starts_with('@') {
+            bail!("receiving machine {target} cannot be one of several targets; copy to it on its own");
+        }
+        if target.starts_with("s3://") {
+            bail!("{target} cannot be one of several targets; --to lists SSH servers only");
+        }
+        crate::cli::parse_native_endpoint(Some(target))?;
+    }
+    let mut request = Request {
+        argv: argv.to_vec(),
+        to,
+        targets,
+        source: String::new(),
+        relay: Relay::default(),
+        dry_run: false,
+        quiet: false,
+    };
+    let mut args = crate::cli::parse_native_copy_with(
+        &request.source_copy(&request.targets[0]),
+        crate::cli::SourceProbe::Filesystem,
+    )?;
+    let destination = args.locations.last().context("copy has no destination")?;
+    let first = crate::cli::parse_native_endpoint(Some(&request.targets[0]))?
+        .context("first target has no endpoint")?;
+    if destination.host.as_deref() != Some(first.host.as_str())
+        || destination.user != first.user
+        || destination.port != first.port
+    {
+        bail!("internal error: could not find --to on the command line");
+    }
+    refuse_unsupported(&args)?;
+    let (selection, exact) = relay_selection(&args)?;
+    if !exact && args.target_existence != Existence::New && !args.delete {
+        let fix = match args.placement {
+            Placement::As => "add --prune, or use --as-new so it starts out empty",
+            // Pruning a home or current directory would remove everything
+            // else in it.
+            _ if destination.path == b"." => "name a new destination with --into-new DIR",
+            _ => "add --prune, or use --into-new so it starts out empty",
+        };
+        bail!(
+            "with several targets, each target that finishes sends its copy on, so the destination must hold exactly what the source does: {fix}"
+        );
+    }
+    request.relay = Relay {
+        options: crate::cli::broadcast_relay_options(argv)?,
+        selection,
+        placement: attached(
+            crate::remote_to_remote::native_placement_arg(&args)?,
+            &destination.path,
+        ),
+    };
+    if args.follows_native_destination_paths() {
+        // What the first copy wrote is the source of the next, at the same
+        // path: follow symlinks in it there too.
+        request.relay.options.push(OsString::from("--follow"));
+    }
+    request.source = source_label(args.locations.first());
+    request.dry_run = args.dry_run;
+    request.quiet = args.quiet;
+    // Every copy the plan can start parses, whichever node it comes from.
+    for (index, target) in request.targets.iter().enumerate() {
+        let other = &request.targets[usize::from(index == 0)];
+        for copy in [
+            request.source_copy(target),
+            request.relay_copy(other, target),
+        ] {
+            crate::cli::parse_native_copy_with(&copy, crate::cli::SourceProbe::Filesystem)
+                .with_context(|| format!("checking the copy to {target}"))?;
+        }
+    }
+    args.broadcast = Some(Box::new(request));
+    Ok(args)
+}
+
+/// Refuse what a copy to several targets cannot do.
+fn refuse_unsupported(args: &Args) -> Result<()> {
+    let refused = if args.descriptor_copy.is_some() {
+        Some("a stream source or destination")
+    } else if args.native_mapping.is_some() {
+        Some("--mapping")
+    } else if args.native_results.is_some() || args.native_results_fd.is_some() {
+        Some("--results and --results-fd")
+    } else if args.detach {
+        Some("--detach")
+    } else if args.where_expression.is_some() || args.copy_if.is_some() || args.existing {
+        // A forwarded copy would select from what the first copy wrote,
+        // not from the source.
+        Some("--where, --copy-if and --only-existing")
+    } else if matches!(
+        args.if_exists,
+        Some(IfExists::Keep | IfExists::UpdateIfOlder)
+    ) {
+        // A target could keep its own version and send that on.
+        Some("--if-exists=keep and --if-exists=update-if-older")
+    } else {
+        None
+    };
+    if let Some(refused) = refused {
+        bail!("{refused} cannot be used with several targets in --to");
+    }
+    // Every copy reads the file itself; a pipe, as from `<(...)`, would
+    // give its patterns to the first alone.
+    for file in args.pending_ignore_files() {
+        if !std::fs::metadata(file).is_ok_and(|metadata| metadata.is_file()) {
+            bail!(
+                "--ignore-from {} must be a regular file with several targets in --to",
+                std::path::Path::new(file).display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The source options a copy from one target to another uses to name what
+/// the first copy wrote there, and whether that is exactly what the source
+/// holds whatever the destination held before: it is when every source is
+/// a non-directory, which leaves no room for other entries.
+fn relay_selection(args: &Args) -> Result<(Vec<OsString>, bool)> {
+    let (destination, sources) = args
+        .locations
+        .split_last()
+        .context("copy has no destination")?;
+    let target = &destination.path;
+    match args.placement {
+        Placement::Into if sources.iter().any(Location::copies_contents) => {
+            Ok((vec![attached("--srcs-in", target)], false))
+        }
+        Placement::Into => {
+            let mut words = vec![attached("--cwd", target)];
+            let mut exact = true;
+            for source in sources {
+                let name = crate::cli::native_basename(&source.path)
+                    .context("named source has no target basename")?;
+                let (option, non_directory) = relay_selector(args, source);
+                exact &= non_directory;
+                words.push(attached(option, name));
+            }
+            Ok((words, exact))
+        }
+        Placement::As => {
+            let [source] = sources else {
+                bail!("--as requires exactly one source");
+            };
+            let (option, non_directory) = relay_selector(args, source);
+            Ok((vec![attached(option, target)], non_directory))
+        }
+        Placement::Rsync => bail!("copy has no placement"),
+    }
+}
+
+/// The selector that names a source's copy on a target, and whether that
+/// copy is a non-directory. A local source named without a kind is checked
+/// here; its copy is then named as a non-directory, so that if the source
+/// changes into a directory before the copy, the forwarding fails rather
+/// than sending entries the destination already had.
+fn relay_selector(args: &Args, source: &Location) -> (&'static str, bool) {
+    match source.selection {
+        SourceSelection::File => ("--src-non-dir", true),
+        SourceSelection::Directory => ("--src-dir", false),
+        _ if local_non_directory(args, source) => ("--src-non-dir", true),
+        _ => ("--src", false),
+    }
+}
+
+/// Whether a local named source is a non-directory now.
+fn local_non_directory(args: &Args, source: &Location) -> bool {
+    if source.is_remote() || args.native_source_root.is_some() {
+        return false;
+    }
+    let mut path = Vec::new();
+    if !source.path.starts_with(b"/") {
+        if let Some(cwd) = &args.native_source_cwd {
+            path.extend_from_slice(cwd);
+            path.push(b'/');
+        }
+    }
+    path.extend_from_slice(&source.path);
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&path));
+    let metadata = if args.follows_native_source_paths() {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    };
+    metadata.is_ok_and(|metadata| !metadata.is_dir())
+}
+
+fn source_label(source: Option<&Location>) -> String {
+    match source.and_then(|source| source.host.as_deref().map(|host| (source, host))) {
+        Some((source, host)) if source.is_ssh_server() => {
+            crate::cli::endpoint_label(source.user.as_deref(), host, source.port)
+        }
+        Some((_, host)) => host.to_owned(),
+        None => "local".to_owned(),
+    }
+}
+
+/// The source's node.
+pub(crate) const SOURCE: usize = 0;
+
+/// One copy: node `from` sends to target node `to` in round `round`, all
+/// counted from 0. Node 0 is the source; target `t` is node `t + 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hop {
+    pub(crate) round: usize,
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+}
+
+/// The rounds a binomial tree takes to reach `targets` targets:
+/// `ceil(log2(targets + 1))`.
+pub(crate) fn rounds(targets: usize) -> usize {
+    (usize::BITS - targets.leading_zeros()) as usize
+}
+
+/// One round's copies: each node holding a complete copy, in node order,
+/// sends to the next target still waiting.
+fn round_hops(round: usize, holders: &[usize], waiting: &[usize]) -> Vec<Hop> {
+    holders
+        .iter()
+        .zip(waiting)
+        .map(|(&from, &to)| Hop { round, from, to })
+        .collect()
+}
+
+/// Every copy to `targets` targets when all succeed, by round.
+pub(crate) fn plan(targets: usize) -> Vec<Hop> {
+    let mut holders = vec![SOURCE];
+    let mut waiting: Vec<usize> = (1..=targets).collect();
+    let mut hops = Vec::new();
+    let mut round = 0;
+    while !waiting.is_empty() {
+        let next = round_hops(round, &holders, &waiting);
+        waiting.drain(..next.len());
+        holders.extend(next.iter().map(|hop| hop.to));
+        holders.sort_unstable();
+        hops.extend(next);
+        round += 1;
+    }
+    hops
+}
+
+/// What happened to one target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    /// Its copy finished without error.
+    Succeeded(Hop),
+    /// Its copy failed, was interrupted, or could not start.
+    Failed(Hop, String),
+    /// No copy to it started.
+    NotAttempted(String),
+}
+
+/// Runs one round's copies.
+pub(crate) trait Runner {
+    /// Run `hops` at the same time and return each one's result, in order.
+    fn run(&mut self, hops: &[Hop]) -> Vec<Result<(), String>>;
+    /// Whether the copy was interrupted: start no more rounds.
+    fn cancelled(&self) -> bool;
+}
+
+/// Each target's status, in order, after running the copies round by round.
+pub(crate) fn execute(targets: usize, runner: &mut dyn Runner) -> Vec<Status> {
+    let mut statuses: Vec<Option<Status>> = vec![None; targets];
+    let mut holders = vec![SOURCE];
+    let mut waiting: Vec<usize> = (1..=targets).collect();
+    let mut rounds_without_copy = 0;
+    let mut round = 0;
+    let mut stopped = None;
+    while !waiting.is_empty() {
+        if runner.cancelled() {
+            stopped = Some("the copy was interrupted".to_owned());
+            break;
+        }
+        let hops = round_hops(round, &holders, &waiting);
+        waiting.drain(..hops.len());
+        let results = runner.run(&hops);
+        assert_eq!(results.len(), hops.len(), "a result for every copy");
+        let mut completed = 0;
+        for (hop, result) in hops.iter().zip(results) {
+            statuses[hop.to - 1] = Some(match result {
+                Ok(()) => {
+                    holders.push(hop.to);
+                    completed += 1;
+                    Status::Succeeded(*hop)
+                }
+                Err(reason) => Status::Failed(*hop, reason),
+            });
+        }
+        holders.sort_unstable();
+        rounds_without_copy = if completed == 0 {
+            rounds_without_copy + 1
+        } else {
+            0
+        };
+        round += 1;
+        if rounds_without_copy == 2 && !waiting.is_empty() {
+            stopped = Some("two rounds in a row ended without a complete copy".to_owned());
+            break;
+        }
+    }
+    for target in waiting {
+        statuses[target - 1] = Some(Status::NotAttempted(stopped.clone().unwrap_or_default()));
+    }
+    statuses
+        .into_iter()
+        .map(|status| status.expect("every target has a status"))
+        .collect()
+}
+
+/// The final report, one line per target after a headline; only the
+/// headline when every target succeeded.
+pub(crate) fn summary(request: &Request, statuses: &[Status]) -> Vec<String> {
+    let succeeded = statuses
+        .iter()
+        .filter(|status| matches!(status, Status::Succeeded(_)))
+        .count();
+    let failed = statuses
+        .iter()
+        .filter(|status| matches!(status, Status::Failed(..)))
+        .count();
+    let not_attempted = statuses.len() - succeeded - failed;
+    if succeeded == statuses.len() {
+        let rounds = statuses
+            .iter()
+            .map(|status| match status {
+                Status::Succeeded(hop) => hop.round + 1,
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        return vec![format!(
+            "all {succeeded} targets have a complete copy, after {rounds} round{}",
+            if rounds == 1 { "" } else { "s" }
+        )];
+    }
+    let mut lines = vec![format!(
+        "{succeeded} of {} targets have a complete copy; {failed} failed, {not_attempted} not attempted",
+        statuses.len()
+    )];
+    for (index, status) in statuses.iter().enumerate() {
+        let target = &request.targets[index];
+        lines.push(match status {
+            Status::Succeeded(hop) => format!(
+                "  {target}: succeeded (round {}, from {})",
+                hop.round + 1,
+                request.label(hop.from)
+            ),
+            Status::Failed(hop, reason) => format!(
+                "  {target}: failed (round {}, from {}): {reason}",
+                hop.round + 1,
+                request.label(hop.from)
+            ),
+            Status::NotAttempted(reason) => format!("  {target}: not attempted: {reason}"),
+        });
+    }
+    lines
+}
+
+fn describe(request: &Request, hop: Hop) -> String {
+    format!(
+        "round {}: {} -> {}",
+        hop.round + 1,
+        request.label(hop.from),
+        request.label(hop.to)
+    )
+}
+
+/// Run the copies, or with `--dry-run` list them, and return the exit
+/// status: 0 when every target has a complete copy.
+pub(crate) fn run(request: &Request) -> Result<i32> {
+    let targets = request.targets.len();
+    if request.dry_run {
+        for hop in plan(targets) {
+            crate::output::command_println!("{}", describe(request, hop));
+        }
+        if !request.quiet {
+            crate::output::diagnostic!(
+                "syq: dry run: no copy started; each round starts when the one before it has ended, and a target whose copy fails sends nothing on"
+            );
+        }
+        return Ok(0);
+    }
+    if !request.quiet {
+        crate::output::diagnostic!(
+            "syq: copying to {targets} targets in {} rounds; each target that finishes sends its copy on to another",
+            rounds(targets)
+        );
+    }
+    let cancel = Cancel::listen().context("listen for interruption")?;
+    let mut runner = Processes {
+        request,
+        cancel: &cancel,
+        command: Box::new(|hop: Hop| {
+            let mut command = crate::process::self_command()?;
+            command.arg("cp").args(request.hop_arguments(hop));
+            Ok(command)
+        }),
+        poll: Duration::from_millis(20),
+    };
+    let statuses = execute(targets, &mut runner);
+    let complete = statuses
+        .iter()
+        .all(|status| matches!(status, Status::Succeeded(_)));
+    if !complete || !request.quiet {
+        for line in summary(request, &statuses) {
+            crate::output::diagnostic!("syq: {line}");
+        }
+    }
+    Ok(match cancel.signal() {
+        Some(signal) => 128 + signal,
+        None if complete => 0,
+        None => 1,
+    })
+}
+
+/// The termination signal this process received, if any.
+pub(crate) struct Cancel {
+    received: Arc<AtomicUsize>,
+    _listeners: Option<crate::process::signals::Owned<crate::process::signals::Registrations>>,
+}
+
+impl Cancel {
+    /// Note SIGINT, SIGTERM and SIGHUP instead of ending at once, except
+    /// those inherited as ignored.
+    fn listen() -> std::io::Result<Self> {
+        use crate::process::signals;
+        let received = Arc::new(AtomicUsize::new(0));
+        let mut wanted = Vec::new();
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            if !signals::inherited_is_ignored(signal)? {
+                wanted.push(signal);
+            }
+        }
+        let listeners = signals::owned(&wanted, || {
+            let mut registrations = signals::Registrations::default();
+            for &signal in &wanted {
+                registrations.push(signal_hook::flag::register_usize(
+                    signal,
+                    Arc::clone(&received),
+                    signal as usize,
+                )?);
+            }
+            Ok(registrations)
+        })?;
+        Ok(Self {
+            received,
+            _listeners: Some(listeners),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn manual() -> Self {
+        Self {
+            received: Arc::new(AtomicUsize::new(0)),
+            _listeners: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raise(&self, signal: i32) {
+        self.received.store(signal as usize, Ordering::SeqCst);
+    }
+
+    pub(crate) fn signal(&self) -> Option<i32> {
+        match self.received.load(Ordering::SeqCst) {
+            0 => None,
+            signal => Some(signal as i32),
+        }
+    }
+}
+
+/// A builder of one hop's process.
+type HopCommand<'a> = Box<dyn Fn(Hop) -> std::io::Result<Command> + 'a>;
+
+/// Runs each copy as a process, with its output lines prefixed with
+/// `[TARGET] `.
+pub(crate) struct Processes<'a> {
+    pub(crate) request: &'a Request,
+    pub(crate) cancel: &'a Cancel,
+    pub(crate) command: HopCommand<'a>,
+    pub(crate) poll: Duration,
+}
+
+/// How long a copy may take to end after it was told to stop before it is
+/// killed. A syq copy ends within a second.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
+struct Running {
+    child: Child,
+    output: Vec<std::thread::JoinHandle<()>>,
+    status: Option<ExitStatus>,
+}
+
+impl Processes<'_> {
+    fn start(&self, hop: Hop) -> std::io::Result<Running> {
+        use crate::process::CommandExt as _;
+        let mut command = (self.command)(hop)?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn_guarded()?;
+        let prefix = format!("[{}] ", self.request.label(hop.to)).into_bytes();
+        let mut output = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            output.push(forward_lines(stdout, prefix.clone(), Stream::Stdout));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            output.push(forward_lines(stderr, prefix, Stream::Stderr));
+        }
+        Ok(Running {
+            child,
+            output,
+            status: None,
+        })
+    }
+}
+
+impl Runner for Processes<'_> {
+    fn run(&mut self, hops: &[Hop]) -> Vec<Result<(), String>> {
+        if !self.request.quiet {
+            for &hop in hops {
+                crate::output::diagnostic!("syq: {}", describe(self.request, hop));
+            }
+        }
+        let mut running: Vec<std::io::Result<Running>> =
+            hops.iter().map(|&hop| self.start(hop)).collect();
+        let mut stopped_at: Option<Instant> = None;
+        let mut killed = false;
+        loop {
+            let mut waiting = false;
+            for process in running.iter_mut().flatten() {
+                if process.status.is_none() {
+                    match process.child.try_wait() {
+                        Ok(Some(status)) => process.status = Some(status),
+                        Ok(None) => waiting = true,
+                        // Unreachable for a child this process started;
+                        // `wait` below reports it.
+                        Err(_) => process.status = process.child.wait().ok(),
+                    }
+                }
+            }
+            if !waiting {
+                break;
+            }
+            if self.cancel.signal().is_some() && stopped_at.is_none() {
+                // An interrupt from the terminal has reached the copies
+                // already; a second signal changes nothing for them.
+                for process in running.iter_mut().flatten() {
+                    if process.status.is_none() {
+                        if let Ok(pid) = libc::pid_t::try_from(process.child.id()) {
+                            unsafe { libc::kill(pid, libc::SIGTERM) };
+                        }
+                    }
+                }
+                stopped_at = Some(Instant::now());
+            }
+            if !killed && stopped_at.is_some_and(|at| at.elapsed() > STOP_GRACE) {
+                for process in running.iter_mut().flatten() {
+                    if process.status.is_none() {
+                        let _ = process.child.kill();
+                    }
+                }
+                killed = true;
+            }
+            std::thread::sleep(self.poll);
+        }
+        hops.iter()
+            .zip(running)
+            .map(|(&hop, process)| {
+                let result = match process {
+                    Err(error) => Err(format!("could not start the copy: {error}")),
+                    Ok(process) => {
+                        for thread in process.output {
+                            let _ = thread.join();
+                        }
+                        match process.status {
+                            Some(status) if status.success() => Ok(()),
+                            Some(status) => Err(describe_status(status)),
+                            None => Err("could not wait for the copy".to_owned()),
+                        }
+                    }
+                };
+                if let Err(reason) = &result {
+                    crate::output::diagnostic!(
+                        "syq: {}: failed: {reason}",
+                        describe(self.request, hop)
+                    );
+                } else if !self.request.quiet {
+                    crate::output::diagnostic!("syq: {}: complete", describe(self.request, hop));
+                }
+                result
+            })
+            .collect()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.signal().is_some()
+    }
+}
+
+fn describe_status(status: ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt as _;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("exit status {code}"),
+        (None, Some(signal)) => format!("ended by signal {signal}"),
+        (None, None) => format!("{status}"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// Copy lines from a copy's output to this process's, each after `prefix`.
+/// After a write fails, keep reading, so the copy never blocks on its
+/// output.
+fn forward_lines(
+    input: impl std::io::Read + Send + 'static,
+    prefix: Vec<u8>,
+    stream: Stream,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut input = std::io::BufReader::new(input);
+        let mut line = Vec::new();
+        let mut failed = false;
+        loop {
+            line.clear();
+            match input.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            if failed {
+                continue;
+            }
+            if !line.ends_with(b"\n") {
+                line.push(b'\n');
+            }
+            let mut prefixed = prefix.clone();
+            prefixed.extend_from_slice(&line);
+            failed = match stream {
+                Stream::Stdout => {
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(&prefixed).and_then(|()| out.flush())
+                }
+                Stream::Stderr => {
+                    let mut out = std::io::stderr().lock();
+                    out.write_all(&prefixed).and_then(|()| out.flush())
+                }
+            }
+            .is_err();
+        }
+    })
+}

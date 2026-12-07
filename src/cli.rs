@@ -332,6 +332,10 @@ pub struct Args {
     /// How a native remote coordinator authenticates to the peer.
     #[arg(skip)]
     pub peer_auth: PeerAuth,
+    /// A copy to several targets (`--to a,b,c`), which runs one copy per
+    /// target instead of this one (`crate::broadcast`).
+    #[arg(skip)]
+    pub(crate) broadcast: Option<Box<crate::broadcast::Request>>,
 
     /// Print help
     #[arg(long, action = clap::ArgAction::Help)]
@@ -851,6 +855,16 @@ impl Args {
 
     pub(crate) fn has_pending_ignore_inputs(&self) -> bool {
         !self.pending_ignore_inputs.is_empty()
+    }
+
+    /// The `--ignore-from` files not yet read.
+    pub(crate) fn pending_ignore_files(&self) -> impl Iterator<Item = &OsStr> {
+        self.pending_ignore_inputs
+            .iter()
+            .filter_map(|input| match input {
+                IgnoreInput::File(path) => Some(path.as_os_str()),
+                IgnoreInput::Pattern(_) => None,
+            })
     }
 
     pub(crate) fn read_copy_inputs(&mut self) -> Result<()> {
@@ -1784,7 +1798,7 @@ struct NativeCopyFields {
     relay_results: bool,
     #[command(flatten)]
     selection: NativeSelectionArgs,
-    /// Destination SSH endpoint, receiving name (@NAME), or s3://BUCKET; without a placement option, copy into its starting directory (--into .)
+    /// Destination SSH endpoint, receiving name (@NAME), s3://BUCKET, or several SSH servers separated by commas; without a placement option, copy into its starting directory (--into .)
     #[arg(long, value_name = "ENDPOINT")]
     to: Option<String>,
     /// Follow symlinks in the destination paths you give
@@ -1882,6 +1896,118 @@ struct NativeCopyCommand {
     /// With --prune or --prune-before, refuse all removals if more than N are planned
     #[arg(long, value_name = "N", requires = "pruning")]
     max_delete: Option<u64>,
+}
+
+/// Arguments of `syq cp` that a copy one target forwards to another does not
+/// repeat: it names its own source and destination, and the forwarding
+/// starts no progress display, results stream or detached copy of its own.
+/// `S3` options (`s3_options`) do not apply between two servers.
+fn relay_omits(id: &str, s3_options: &[String]) -> bool {
+    const OMITTED: &[&str] = &[
+        "from",
+        "cwd",
+        "root",
+        "follow",
+        "follow_src",
+        "follow_dst",
+        "src_fd",
+        "as_fd",
+        "to",
+        "mapping",
+        "stream_mapping_fd",
+        "stream_concurrency",
+        "stream_commit_fd",
+        "delegated_operands_b64",
+        "suppress_summary",
+        "relay_results",
+        "results",
+        "results_fd",
+        "dry_run",
+        "progress",
+        "no_progress",
+        "detach",
+    ];
+    OMITTED.contains(&id)
+        || source_selector(id).is_some()
+        || placement_option(id).is_some()
+        || s3_options.iter().any(|option| option == id)
+}
+
+/// The options of a `syq cp` command line (after `cp`) that a copy between
+/// two of its targets repeats, in command-line order, each spelled out on
+/// its own as `--long=VALUE` or `--long`: everything but the source, the
+/// destination, and what `relay_omits` names. Spelling them out rather than
+/// listing the options a forwarded copy takes keeps every option the user
+/// gave, including ones added later, on every copy.
+pub(crate) fn broadcast_relay_options(argv: &[OsString]) -> Result<Vec<OsString>> {
+    use clap::parser::ValueSource;
+    let mut full_argv = vec![OsString::from("syq cp")];
+    full_argv.extend_from_slice(argv);
+    let command = crate::help::filesystem(NativeCopyCommand::command());
+    let matches = command.clone().try_get_matches_from(full_argv)?;
+    let s3_options: Vec<String> = <crate::s3::WriteFlags as clap::Args>::augment_args(
+        <crate::s3::Flags as clap::Args>::augment_args(clap::Command::new("s3")),
+    )
+    .get_arguments()
+    .map(|argument| argument.get_id().to_string())
+    .collect();
+    let mut words: Vec<(usize, OsString)> = Vec::new();
+    for argument in command.get_arguments() {
+        let id = argument.get_id().as_str();
+        if relay_omits(id, &s3_options)
+            || matches.value_source(id) != Some(ValueSource::CommandLine)
+        {
+            continue;
+        }
+        let Some(long) = argument.get_long() else {
+            bail!("internal error: option {id} has no long name to forward");
+        };
+        let option = format!("--{long}");
+        let mut indices = matches.indices_of(id).into_iter().flatten();
+        match argument.get_action() {
+            clap::ArgAction::SetTrue | clap::ArgAction::SetFalse => {
+                for index in indices {
+                    words.push((index, OsString::from(&option)));
+                }
+            }
+            // `-vv` is one word with one index.
+            clap::ArgAction::Count => {
+                let index = indices.next().unwrap_or(usize::MAX);
+                for _ in 0..matches.get_count(id) {
+                    words.push((index, OsString::from(&option)));
+                }
+            }
+            clap::ArgAction::Set | clap::ArgAction::Append => {
+                for occurrence in matches.get_raw_occurrences(id).into_iter().flatten() {
+                    let values: Vec<&OsStr> = occurrence.collect();
+                    let index = indices.next().unwrap_or(usize::MAX);
+                    for _ in 1..values.len() {
+                        indices.next();
+                    }
+                    let value = match (values.as_slice(), argument.get_value_delimiter()) {
+                        ([value], _) => (*value).to_os_string(),
+                        (values, Some(delimiter)) => {
+                            let mut joined = OsString::new();
+                            for (position, value) in values.iter().enumerate() {
+                                if position > 0 {
+                                    joined.push(delimiter.to_string());
+                                }
+                                joined.push(value);
+                            }
+                            joined
+                        }
+                        _ => bail!("internal error: cannot forward several values of {option}"),
+                    };
+                    let mut word = OsString::from(format!("{option}="));
+                    word.push(value);
+                    words.push((index, word));
+                }
+            }
+            _ => bail!("internal error: cannot forward {option}"),
+        }
+    }
+    words.sort_by_key(|(index, _)| *index);
+    Ok(words.into_iter().map(|(_, word)| word).collect())
 }
 
 fn validate_native_copy_argument_order(matches: &clap::ArgMatches) -> Result<()> {
@@ -2572,10 +2698,13 @@ fn parse_descriptor_copy(
 }
 
 fn parse_native_copy(argv: &[OsString]) -> Result<Args> {
+    if let Some((to, targets)) = crate::broadcast::several_targets(argv) {
+        return crate::broadcast::parse(argv, to, &targets);
+    }
     parse_native_copy_with(argv, SourceProbe::Filesystem)
 }
 
-fn parse_native_copy_with(argv: &[OsString], sources: SourceProbe) -> Result<Args> {
+pub(crate) fn parse_native_copy_with(argv: &[OsString], sources: SourceProbe) -> Result<Args> {
     parse_native_copy_with_env(argv, sources, &|name| std::env::var_os(name))
 }
 
@@ -2634,6 +2763,11 @@ fn parse_native_copy_with_env(
     } = parsed;
     if copy.delegated_operands_b64 {
         decode_delegated_operands(&mut copy)?;
+    }
+    if copy.to.as_deref().is_some_and(|to| to.contains(',')) {
+        // Only the command line starts a copy to several targets, as one
+        // copy per target; nothing approves or delegates the list itself.
+        bail!("--to names one endpoint here; a comma-separated list of targets is accepted only by syq cp on the command line");
     }
     let s3_from = copy
         .selection

@@ -11,6 +11,7 @@ mod agent_broker;
 mod agent_socket;
 mod approval_command;
 mod auth_from;
+mod broadcast;
 mod bwlimit;
 mod checks;
 mod cli;
@@ -443,6 +444,19 @@ fn run() {
             crate::output::exit_on_error(&e, 2, "syq");
         }
     };
+    // A copy to several targets runs one copy per target, each a process
+    // of its own that does everything below for itself.
+    if let Some(request) = args.broadcast.take() {
+        match broadcast::run(&request) {
+            Ok(code) => {
+                if code == 0 {
+                    update::after_success(args.quiet);
+                }
+                crate::output::exit(code)
+            }
+            Err(error) => crate::output::exit_on_error(&error, 1, "syq"),
+        }
+    }
     if reaches_ssh(&args) {
         agent_socket::repair_from_tmux();
     }
