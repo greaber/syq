@@ -467,3 +467,64 @@ fn xattrs_read_the_selected_inode_and_preserve_binary_values() {
         Some("not has_xattr('user.syq-test') and s3_tag('a') is null and etag is null".into());
     assert_eq!(lines(&opts), ["link"]);
 }
+
+/// Set `user.syq-test` on `path`, or return false where the filesystem
+/// keeps no extended attributes.
+#[cfg(target_os = "linux")]
+fn set_test_xattr(path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(path).unwrap();
+    let name = c"user.syq-test";
+    let status =
+        unsafe { libc::fsetxattr(file.as_raw_fd(), name.as_ptr(), b"x".as_ptr().cast(), 1, 0) };
+    if status < 0 {
+        let error = std::io::Error::last_os_error();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTSUP), "{error}");
+        return false;
+    }
+    true
+}
+
+/// An entry whose attributes cannot be read is reported and skipped, and
+/// the walk goes on. Linux refuses to read the user attributes of a file
+/// that its owner cannot read.
+#[cfg(target_os = "linux")]
+#[test]
+fn unreadable_xattrs_are_reported_and_the_walk_goes_on() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temp = crate::test_support::tempdir().unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(temp.path().join(name), "").unwrap();
+        if !set_test_xattr(&temp.path().join(name)) {
+            return;
+        }
+    }
+    let locked = temp.path().join("a");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let mut opts = options(temp.path());
+    opts.where_expression = Some("has_xattr('user.syq-test')".into());
+    let result = list(&opts);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (out, skipped) = result.unwrap();
+    assert_eq!(out, "b\n");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(
+        skipped[0].starts_with("cannot read extended attributes of a:"),
+        "{skipped:?}"
+    );
+}
+
+/// A socket's attributes read as absent on every platform, though macOS
+/// cannot open one to read them.
+#[test]
+fn a_socket_has_no_attributes() {
+    let temp = crate::test_support::short_tempdir().unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(temp.path().join("s")).unwrap();
+    let mut opts = options(temp.path());
+    opts.where_expression =
+        Some("not has_xattr('user.syq-test') and xattr('user.syq-test') is null".into());
+    assert_eq!(lines(&opts), ["s"]);
+}

@@ -29,6 +29,24 @@ pub fn read_xattr(file: &std::fs::File, name: &[u8]) -> anyhow::Result<Option<Ve
     }
 }
 
+/// Whether one named attribute exists, without reading its value.
+pub fn has_xattr(file: &std::fs::File, name: &[u8]) -> anyhow::Result<bool> {
+    // Linux limits a value to 64 KiB, which the reader accepts.
+    #[cfg(target_os = "linux")]
+    {
+        Ok(platform::get(file, name)?.is_some())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_xattrs::exists(file, name)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (file, name);
+        anyhow::bail!("extended attributes require Linux or macOS")
+    }
+}
+
 /// Whether `acl_lets_others_change` counts access given to a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AclGroups {

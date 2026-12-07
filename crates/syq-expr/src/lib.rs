@@ -4,7 +4,7 @@
 
 mod listing;
 use listing::Attribute;
-pub use listing::{ListingFields, Need, Requirements};
+pub use listing::{ListingFields, Need, Requirements, Xattrs};
 mod parser;
 mod pushdown;
 #[cfg(test)]

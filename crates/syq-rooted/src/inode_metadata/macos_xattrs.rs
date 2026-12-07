@@ -49,8 +49,8 @@ fn names(file: &File) -> Result<Vec<Vec<u8>>> {
     names.sort_unstable();
     Ok(names)
 }
-pub(super) fn get(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
-    let name = CString::new(name)?;
+/// The size of an attribute's value, or `None` if it does not exist.
+fn size(file: &File, name: &CString) -> Result<Option<usize>> {
     let count = unsafe {
         libc::fgetxattr(
             file.as_raw_fd(),
@@ -68,11 +68,22 @@ pub(super) fn get(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
         }
         return Err(error).with_context(|| format!("size attribute {name:?}"));
     }
+    Ok(Some(count as usize))
+}
+/// Whether an attribute exists, whatever the size of its value.
+pub(super) fn exists(file: &File, name: &[u8]) -> Result<bool> {
+    Ok(size(file, &CString::new(name)?)?.is_some())
+}
+pub(super) fn get(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
+    let name = CString::new(name)?;
+    let Some(count) = size(file, &name)? else {
+        return Ok(None);
+    };
     ensure!(
-        count as usize <= MAX_INODE_METADATA,
+        count <= MAX_INODE_METADATA,
         "inode metadata exceeds the 4 MiB transfer limit"
     );
-    let mut value = vec![0; count as usize];
+    let mut value = vec![0; count];
     if count != 0 {
         let read = unsafe {
             libc::fgetxattr(
@@ -88,7 +99,7 @@ pub(super) fn get(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
             return Err(io::Error::last_os_error())
                 .with_context(|| format!("read attribute {name:?}"));
         }
-        ensure!(read == count, "attribute changed while reading it");
+        ensure!(read as usize == count, "attribute changed while reading it");
     }
     Ok(Some(value))
 }

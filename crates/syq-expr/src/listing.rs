@@ -44,7 +44,18 @@ impl Attribute {
 pub enum Need {
     Head,
     Tags,
+    /// The value of a filesystem extended attribute.
     Xattr(Vec<u8>),
+    /// Only whether a filesystem extended attribute exists.
+    HasXattr(Vec<u8>),
+}
+
+/// The extended attributes of one filesystem entry read so far.
+#[derive(Default)]
+pub struct Xattrs {
+    pub values: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Whether attributes exist, for names whose values were not read.
+    pub present: HashMap<Vec<u8>, bool>,
 }
 
 impl std::fmt::Display for Need {
@@ -57,7 +68,7 @@ impl std::error::Error for Need {}
 #[derive(Clone, Copy)]
 pub enum ListingFields<'a> {
     Absent,
-    Local(&'a HashMap<Vec<u8>, Option<Vec<u8>>>),
+    Local(&'a Xattrs),
     S3 {
         etag: Option<&'a str>,
         storage_class: Option<&'a str>,
@@ -69,10 +80,14 @@ pub enum ListingFields<'a> {
 impl<'a> ListingFields<'a> {
     pub(super) fn value(self, attr: &Attribute) -> Result<Value<&'a [u8]>> {
         let value = match (self, attr) {
-            (Self::Local(values), Attribute::Xattr(key, _)) => values
-                .get(key)
-                .ok_or_else(|| Need::Xattr(key.clone()))?
-                .as_deref(),
+            (Self::Local(xattrs), Attribute::Xattr(key, presence)) => {
+                match (xattrs.values.get(key), xattrs.present.get(key)) {
+                    (Some(value), _) => value.as_deref(),
+                    (None, Some(&present)) if *presence => return Ok(Value::Bool(present)),
+                    (None, _) if *presence => return Err(Need::HasXattr(key.clone()).into()),
+                    (None, _) => return Err(Need::Xattr(key.clone()).into()),
+                }
+            }
             (Self::S3 { etag, .. }, Attribute::Etag) => etag.map(str::as_bytes),
             (Self::S3 { storage_class, .. }, Attribute::StorageClass) => {
                 storage_class.map(str::as_bytes)

@@ -299,3 +299,29 @@ fn find_orders_and_limits_across_paths() {
         );
     }
 }
+
+/// Under a streaming limit, partly inspected directories wait on a stack;
+/// only some keep a descriptor, so a deep tree still finds its match under
+/// a low descriptor limit. Each level holds more names than one batch.
+#[test]
+fn a_limit_finds_a_deep_match_with_few_descriptors() {
+    let t = Tmp::new();
+    let mut directory = t.path("tree");
+    for _ in 0..45 {
+        for index in 0..34 {
+            write(&directory.join(format!("f{index:02}")), b"");
+        }
+        directory.push("0");
+    }
+    write(&directory.join("match"), b"");
+    let args = ["find", "--where", "name = 'match'"];
+    let unlimited = lines(&find_in(&t.path("tree"), &args));
+    assert_eq!(unlimited.len(), 1);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args(args)
+        .args(["--limit", "1"])
+        .current_dir(t.path("tree"));
+    set_child_nofile_limit(&mut command, 32);
+    assert_eq!(lines(&command.run().unwrap()), unlimited);
+}

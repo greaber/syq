@@ -109,11 +109,14 @@ impl Matches {
         self.remaining == Some(0)
     }
 
+    /// Print or keep `record`. `size` and `time` are its sort keys, which do
+    /// not depend on the fields the output shows.
     pub(crate) fn push(
         &mut self,
         out: &mut impl Write,
         record: &Record,
         depth: impl FnOnce() -> usize,
+        size: Option<u64>,
         time: Option<(i64, u32)>,
     ) -> Result<()> {
         if self.full() {
@@ -127,7 +130,7 @@ impl Matches {
             return Ok(());
         };
         let number = match sort.field {
-            Field::Size => record.size.map(i128::from),
+            Field::Size => size.map(i128::from),
             Field::Mtime => time.map(|(s, n)| i128::from(s) * 1_000_000_000 + i128::from(n)),
             Field::Depth => Some(depth() as i128),
             _ => None,

@@ -2,8 +2,9 @@ use super::*;
 use std::{collections::BTreeMap, sync::Mutex};
 
 /// A bucket served from memory, under any name: ListObjectsV2 with
-/// prefixes, the delimiter `/` and pages of up to `max-keys`, and HEAD with
-/// syq metadata. Every request is logged. A directory bucket's name, ending
+/// prefixes, the delimiter `/` and pages of up to `max-keys`, HEAD with
+/// syq metadata, and GetObjectTagging after a short delay, giving every
+/// object the tag `Project=archive`. Every request is logged. A directory bucket's name, ending
 /// in `--x-s3` or `--xa-s3`, also gets the session its client asks for
 /// first, and refuses a prefix that is neither empty nor ends with `/`.
 struct Bucket {
@@ -16,7 +17,9 @@ struct Bucket {
 /// How the bucket fails: `only` lists only that prefix, refusing others;
 /// `partial` refuses the second page of every listing; `list_only` refuses
 /// every HEAD request; `deny_head` refuses HEAD for one key; `omit_list_time`
-/// leaves LastModified out of listings.
+/// leaves LastModified out of listings; `missing_bucket` answers every
+/// listing with NoSuchBucket; `tagging_error` answers every tagging request
+/// with HTTP 404 and that code; `page` lists at most that many keys a page.
 #[derive(Clone, Copy, Default)]
 struct Faults {
     only: Option<&'static str>,
@@ -25,6 +28,9 @@ struct Faults {
     list_only: bool,
     deny_head: Option<&'static str>,
     omit_list_time: bool,
+    missing_bucket: bool,
+    tagging_error: Option<&'static str>,
+    page: Option<usize>,
 }
 
 impl Bucket {
@@ -165,8 +171,13 @@ fn serve_bucket(
                 "Thu, 01 Jan 2026 00:00:00 GMT".into(),
             ),
         ];
-        // Objects whose name holds `meta` carry syq metadata.
-        if key.contains("meta") {
+        // Objects whose name holds `rawmeta` carry user metadata, and syq
+        // metadata of a format this syq cannot read; others whose name holds
+        // `meta` carry syq metadata.
+        if key.contains("rawmeta") {
+            fields.push(("x-amz-meta-project".into(), "archive".into()));
+            fields.push(("x-amz-meta-syq-format".into(), "3".into()));
+        } else if key.contains("meta") {
             for (name, value) in [
                 ("format", "1"),
                 (
@@ -190,6 +201,19 @@ fn serve_bucket(
         return;
     }
     assert_eq!(method, "GET", "{request}");
+    if query.contains_key("tagging") {
+        observed.lock().unwrap().push(format!("TAGS {key}"));
+        // Slow enough that a listing not waiting for it would read ahead.
+        thread::sleep(Duration::from_millis(200));
+        if let Some(code) = faults.tagging_error {
+            let body = format!("<Error><Code>{code}</Code></Error>");
+            reply(&mut socket, 404, &[], body.as_bytes(), false);
+            return;
+        }
+        let body = "<Tagging><TagSet><Tag><Key>Project</Key><Value>archive</Value></Tag></TagSet></Tagging>";
+        reply(&mut socket, 200, &[], body.as_bytes(), false);
+        return;
+    }
     assert_eq!(key, "", "{request}");
     assert_eq!(query.get("list-type").map(String::as_str), Some("2"));
     let prefix = query.get("prefix").cloned().unwrap_or_default();
@@ -209,6 +233,16 @@ fn serve_bucket(
         );
         return;
     }
+    if faults.missing_bucket {
+        reply(
+            &mut socket,
+            404,
+            &[],
+            b"<Error><Code>NoSuchBucket</Code></Error>",
+            false,
+        );
+        return;
+    }
     if faults.only.is_some_and(|only| only != prefix) || (faults.partial && token.is_some()) {
         reply(
             &mut socket,
@@ -220,6 +254,7 @@ fn serve_bucket(
         return;
     }
     let max: usize = query.get("max-keys").map_or(1000, |n| n.parse().unwrap());
+    let max = faults.page.map_or(max, |page| page.min(max));
     let mut items: Vec<(String, bool)> = Vec::new();
     for key in keys.keys().filter(|key| key.starts_with(&prefix)) {
         match delimiter.then(|| key[prefix.len()..].find('/')).flatten() {
@@ -1276,4 +1311,163 @@ fn null_comparisons_do_not_fail_and_skip_s3_directories_when_possible() {
             "LIST logs/2026/ /",
         ]
     );
+}
+
+fn count(requests: &[String], kind: &str) -> usize {
+    requests.iter().filter(|r| r.starts_with(kind)).count()
+}
+
+/// Asking for the kind sends a HEAD request, which finds that `meta/link`
+/// is a symlink; it still sorts by its listed size.
+#[test]
+fn sorting_by_size_keeps_the_listed_size_when_output_needs_a_head_request() {
+    let temp = test_support::tempdir().unwrap();
+    let bucket = Bucket::start(BUCKET, Faults::default());
+    let find = |extra: &[&str]| {
+        let mut args = vec![
+            "find",
+            "--on",
+            "s3://bucket",
+            "meta",
+            "--sort",
+            "size:desc",
+            "--limit",
+            "1",
+        ];
+        args.extend(extra);
+        printed(&bucket.find(temp.path(), &args))
+    };
+    assert_eq!(find(&[]), ["meta/link"]);
+    assert_eq!(
+        find(&["--json", "--include", "kind"]),
+        [r#"{"path":"meta/link","kind":"symlink"}"#]
+    );
+}
+
+/// Tag conditions need one tagging request an object. A key removed since
+/// it was listed is skipped; a missing bucket fails the listing.
+#[test]
+fn tag_lookups_skip_removed_objects_and_fail_on_a_missing_bucket() {
+    let temp = test_support::tempdir().unwrap();
+    let args = [
+        "find",
+        "--on",
+        "s3://bucket",
+        "logs",
+        "--where",
+        "s3_tag('Project') = 'archive'",
+    ];
+    let bucket = Bucket::start(BUCKET, Faults::default());
+    assert_eq!(
+        sorted(&bucket.find(temp.path(), &args)),
+        ["logs/2025/c.json", "logs/2026/a.json", "logs/2026/b.log"]
+    );
+    assert_eq!(count(&bucket.take(), "TAGS"), 3);
+
+    let removed = Bucket::start(
+        BUCKET,
+        Faults {
+            tagging_error: Some("NoSuchKey"),
+            ..Faults::default()
+        },
+    );
+    assert!(printed(&removed.find(temp.path(), &args)).is_empty());
+
+    let missing = Bucket::start(
+        BUCKET,
+        Faults {
+            tagging_error: Some("NoSuchBucket"),
+            ..Faults::default()
+        },
+    );
+    let output = missing.find(temp.path(), &args);
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("GetObjectTagging"),
+        "{}",
+        output_text(&output)
+    );
+}
+
+/// Without a PATH nothing else checks the bucket, so `--limit 0` lists one key.
+#[test]
+fn a_zero_limit_checks_the_bucket() {
+    let temp = test_support::tempdir().unwrap();
+    let bucket = Bucket::start(BUCKET, Faults::default());
+    let args = ["find", "--on", "s3://bucket", "--limit", "0"];
+    assert!(printed(&bucket.find(temp.path(), &args)).is_empty());
+    assert_eq!(bucket.take(), ["LIST "]);
+
+    let missing = Bucket::start(
+        BUCKET,
+        Faults {
+            missing_bucket: true,
+            ..Faults::default()
+        },
+    );
+    let output = missing.find(temp.path(), &args);
+    assert!(!output.status.success(), "{}", output_text(&output));
+}
+
+/// `s3_meta` reads the user metadata a HEAD request returns without
+/// decoding syq's own metadata, which here has an unknown format; a stored
+/// Unix field still needs it.
+#[test]
+fn user_metadata_does_not_need_readable_syq_metadata() {
+    let temp = test_support::tempdir().unwrap();
+    let bucket = Bucket::start(&[("rawmeta/a", "a"), ("rawmeta/b", "b")], Faults::default());
+    let output = bucket.find(
+        temp.path(),
+        &[
+            "find",
+            "--on",
+            "s3://bucket",
+            "--where",
+            "s3_meta('Project') = 'archive' and name = 'a'",
+        ],
+    );
+    assert_eq!(printed(&output), ["rawmeta/a"]);
+    let output = bucket.find(
+        temp.path(),
+        &["find", "--on", "s3://bucket", "--where", "mode = 0o644"],
+    );
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("metadata version 3"),
+        "{}",
+        output_text(&output)
+    );
+}
+
+/// With a slow lookup pending that could reach the limit, listing waits for
+/// it instead of reading more pages.
+#[test]
+fn a_limit_stops_listing_while_lookups_are_pending() {
+    let temp = test_support::tempdir().unwrap();
+    let keys: Vec<(String, &str)> = (0..20).map(|i| (format!("k/{i:02}"), "x")).collect();
+    let keys: Vec<(&str, &str)> = keys.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let bucket = Bucket::start(
+        &keys,
+        Faults {
+            page: Some(1),
+            ..Faults::default()
+        },
+    );
+    let output = bucket.find(
+        temp.path(),
+        &[
+            "find",
+            "--on",
+            "s3://bucket",
+            "--where",
+            "has_s3_tag('Project')",
+            "--limit",
+            "1",
+            "--performance-tuning",
+            "s3-requests=1",
+        ],
+    );
+    assert_eq!(printed(&output), ["k/00"]);
+    let requests = bucket.take();
+    assert_eq!(requests, ["LIST ", "TAGS k/00"], "{requests:?}");
 }
