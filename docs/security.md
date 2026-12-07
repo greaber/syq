@@ -378,6 +378,13 @@ receiving profiles, and remembered account permissions, but share your
 account's SSH configuration, keys, agents, and receiver identity. They are not
 a security boundary between processes running as that account.
 
+## Daemon sockets
+
+`syq daemon --socket` accepts connections only from processes running as your
+local user, and only in a directory closed to everyone else. Any of those
+processes can have it run `ls`, `find`, `cp`, and `rm` as you, as they could by
+running syq themselves.
+
 ## Receivers
 
 With receiving on, servers you have persistent connections to can make these

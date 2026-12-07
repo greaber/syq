@@ -1255,6 +1255,8 @@ mod completion;
 mod confinement;
 #[path = "local/copy.rs"]
 mod copy;
+#[path = "local/daemon.rs"]
+mod daemon;
 #[path = "local/data_safety.rs"]
 mod data_safety;
 #[path = "local/differential.rs"]

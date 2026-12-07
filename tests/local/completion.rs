@@ -241,6 +241,7 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
             "persist",
             "completion",
             "tuning-cache",
+            "daemon",
             "clean-partials",
             "receiver",
             "--self-update",

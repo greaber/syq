@@ -32,6 +32,7 @@ syq --self-update
 | [`persist`](persist.md) | Keep SSH connections open, and receive files and requests from connected servers |
 | [`completion`](completion.md) | Generate shell completion and manage cached endpoint suggestions |
 | [`tuning-cache`](tuning-cache.md) | Inspect and clear local transfer tuning history |
+| [`daemon`](daemon.md) | Run ls, find, cp and rm requests sent as JSON lines, starting syq only once |
 | [`receiver`](receiver.md) | Manage restricted copying on server accounts |
 | [`help`](#syq-help) | Show help for any command or nested command |
 

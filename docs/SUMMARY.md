@@ -39,6 +39,7 @@
   - [receiver](commands/receiver.md)
   - [completion](commands/completion.md)
   - [tuning-cache](commands/tuning-cache.md)
+  - [daemon](commands/daemon.md)
 - [Performance tuning](tuning.md)
 - [Resource limits](resource-limits.md)
 - [Integrity checking](integrity-checking.md)

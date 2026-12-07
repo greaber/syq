@@ -54,6 +54,10 @@ fn configure_at(mut command: Command, path: &str) -> Command {
                 || matches!(arg.get_id().as_str(), "help" | "version" | "self_update")
                 || match path {
                     "syq exec" => matches!(arg.get_id().as_str(), "on" | "cwd"),
+                    "syq daemon" => matches!(
+                        arg.get_id().as_str(),
+                        "socket" | "idle_timeout" | "max_requests"
+                    ),
                     "syq persist connect" => arg.get_id() == "timeout",
                     "syq persist auth-from" => matches!(arg.get_id().as_str(), "host" | "reset"),
                     "syq persist receive on" => matches!(
@@ -427,13 +431,16 @@ pub(crate) fn root() -> Command {
         .subcommand(Command::new("persist").about("Keep SSH connections open, and receive files and requests from connected servers"))
         .subcommand(Command::new("completion").about("Generate shell completion and manage cached endpoint suggestions"))
         .subcommand(Command::new("tuning-cache").about("Inspect and clear local transfer tuning history"))
+        .subcommand(Command::new("daemon").about("Run ls, find, cp and rm requests sent as JSON lines, starting syq only once"))
         .subcommand(Command::new("receiver").about("Set up, list, or revoke restricted copying on server accounts"))
         .subcommand(Command::new("help").about("Show help for a command, e.g. syq help cp")))
 }
 
 /// Keep inspection commands out of common help without hiding completion.
 pub(crate) fn root_for_help(full: bool) -> Command {
-    root().mut_subcommand("tuning-cache", |command| command.hide(!full))
+    root()
+        .mut_subcommand("tuning-cache", |command| command.hide(!full))
+        .mut_subcommand("daemon", |command| command.hide(!full))
 }
 
 pub(crate) fn lifecycle() -> Command {
@@ -511,6 +518,7 @@ pub(crate) fn show_topic(topics: &[std::ffi::OsString]) -> anyhow::Result<()> {
         Some("completion") => crate::completion::command_for_help(),
         Some("receiver") => receiver(),
         Some("tuning-cache") => crate::tune::history::command_for_help(),
+        Some("daemon") => crate::daemon::command_for_help(),
         Some("--self-update") => lifecycle(),
         Some(name) => crate::cli::command_for_completion(name)
             .ok_or_else(|| anyhow::anyhow!("unknown help topic {name:?}"))?,

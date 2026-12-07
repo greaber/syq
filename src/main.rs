@@ -19,6 +19,7 @@ mod completion_details;
 mod compression;
 mod conn;
 mod copy_policy;
+mod daemon;
 mod delegation;
 mod deletion;
 #[cfg_attr(all(target_os = "macos", not(test)), deny(clippy::disallowed_methods))]
@@ -214,7 +215,7 @@ fn run() {
     tune_allocator();
     raise_nofile();
     fsops::capture_process_umask();
-    let mut argv = match destination::handoff::enter(argv) {
+    let argv = match destination::handoff::enter(argv) {
         Ok(argv) => argv,
         Err(error) => {
             crate::output::exit_on_error(&error, 1, "syq");
@@ -335,6 +336,24 @@ fn run() {
         }
         return;
     }
+    if argv.get(1).and_then(|arg| arg.to_str()) == Some("daemon") {
+        match daemon::run(&argv, &environment_options) {
+            Ok(code) => crate::output::exit(code),
+            Err(error) => {
+                if let Some(error) = error.downcast_ref::<clap::Error>() {
+                    crate::output::exit_with(error);
+                }
+                crate::output::exit_on_error(&error, 1, "syq daemon");
+            }
+        }
+    }
+    run_command(argv, &environment_options);
+}
+
+/// Run a public command, `argv[1]` onward, as a newly started syq does
+/// after its startup. `syq daemon` runs each request here, in a child
+/// forked for it.
+fn run_command(mut argv: Vec<std::ffi::OsString>, environment_options: &cli::EnvironmentOptions) {
     // A coordinator that another syq started may get its named sources at
     // the start of its input, which nothing else has read yet.
     if let Err(error) = remote_to_remote::take_sources_from_input(&mut argv) {
