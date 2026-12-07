@@ -141,7 +141,7 @@ impl Source {
 
 pub(super) fn hash_file_as(
     mut file: File,
-    algorithm: crate::hashing::HashAlgorithm,
+    algorithm: super::checksum::ComparisonAlgorithm,
 ) -> Result<String> {
     let mut hasher = algorithm.hasher();
     let mut buffer = super::file_body::scratch();
@@ -157,7 +157,7 @@ pub(super) fn hash_file_as(
     #[cfg(debug_assertions)]
     crate::fsops::record_test_event("SYQ_TEST_LOCAL_HASHES", format_args!("hash {total}"))?;
     let _ = total;
-    Ok(crate::hashing::Digest::from_hash(algorithm, &hasher.finalize()).value)
+    Ok(hasher.finish())
 }
 
 pub(super) fn key_path(bytes: &[u8]) -> Result<String> {

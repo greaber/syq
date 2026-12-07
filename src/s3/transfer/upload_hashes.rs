@@ -1,5 +1,5 @@
 //! Whole-object identities, and any provider part checksums, from one file read.
-use super::{Algorithm, Digest, HashAlgorithm, Result};
+use super::{Algorithm, ComparisonAlgorithm, Digest, HashAlgorithm, Result};
 use rayon::prelude::*;
 
 pub(super) struct Hashes {
@@ -22,12 +22,12 @@ pub(super) fn bytes<'a>(
     chunks: impl IntoIterator<Item = &'a [u8]>,
     native: Algorithm,
     whole: HashAlgorithm,
-    comparison: Option<HashAlgorithm>,
+    comparison: Option<ComparisonAlgorithm>,
 ) -> Hashes {
     let mut whole_hash = whole.hasher();
     let mut comparison_hash = comparison
-        .filter(|&algorithm| algorithm != whole)
-        .map(HashAlgorithm::hasher);
+        .filter(|&algorithm| algorithm != ComparisonAlgorithm::Hash(whole))
+        .map(ComparisonAlgorithm::hasher);
     let mut native_hash = native.hasher();
     for chunk in chunks {
         whole_hash.update(chunk);
@@ -39,8 +39,8 @@ pub(super) fn bytes<'a>(
         }
     }
     let whole_digest = Digest::from_hash(whole, &whole_hash.finalize()).value;
-    let comparison = comparison.map(|algorithm| match comparison_hash.take() {
-        Some(hash) => Digest::from_hash(algorithm, &hash.finalize()).value,
+    let comparison = comparison.map(|_| match comparison_hash.take() {
+        Some(hash) => hash.finish(),
         None => whole_digest.clone(),
     });
     Hashes {
@@ -64,19 +64,21 @@ pub(super) fn ranges<R>(
     part_size: u64,
     native: Algorithm,
     whole: HashAlgorithm,
-    comparison: Option<HashAlgorithm>,
+    comparison: Option<ComparisonAlgorithm>,
     open: impl Fn(u64) -> Result<R> + Sync,
 ) -> Result<Hashes>
 where
     R: FnMut(&mut [u8], u64) -> Result<()>,
 {
+    let blake3_cmp = ComparisonAlgorithm::Hash(HashAlgorithm::Blake3);
+    let whole_cmp = ComparisonAlgorithm::Hash(whole);
     let tree = size > part_size
         && part_size.is_multiple_of(blake3::CHUNK_LEN as u64)
-        && (whole == HashAlgorithm::Blake3 || comparison == Some(HashAlgorithm::Blake3));
+        && (whole == HashAlgorithm::Blake3 || comparison == Some(blake3_cmp));
     let parallel =
         size >= 32 * 1024 * 1024 && size > part_size && (native != Algorithm::None || tree);
-    let reusable = |algorithm| parallel && tree && algorithm == HashAlgorithm::Blake3;
-    let mut whole_hashes: Vec<_> = [Some(whole), comparison]
+    let reusable = |algorithm| parallel && tree && algorithm == blake3_cmp;
+    let mut whole_hashes: Vec<_> = [Some(whole_cmp), comparison]
         .into_iter()
         .flatten()
         .filter(|&algorithm| !reusable(algorithm))
@@ -147,23 +149,23 @@ where
     };
     let digests: Vec<_> = whole_hashes
         .into_iter()
-        .map(|(algorithm, hash)| Digest::from_hash(algorithm, &hash.finalize()))
+        .map(|(algorithm, hash)| (algorithm, hash.finish()))
         .collect();
     let digest = |algorithm| {
-        if let Some(hash) = blake3.filter(|_| algorithm == HashAlgorithm::Blake3) {
-            Digest::from_hash(algorithm, &hash).value
+        if let Some(hash) = blake3.filter(|_| algorithm == blake3_cmp) {
+            Digest::from_hash(HashAlgorithm::Blake3, &hash).value
         } else {
             digests
                 .iter()
-                .find(|digest| digest.algorithm == algorithm)
+                .find(|(candidate, _)| *candidate == algorithm)
                 .unwrap()
-                .value
+                .1
                 .clone()
         }
     };
     Ok(Hashes {
         concurrent: parallel,
-        whole: digest(whole),
+        whole: digest(whole_cmp),
         comparison: comparison.map(digest),
         checksums,
     })
@@ -326,7 +328,7 @@ mod tests {
                             part_size,
                             native,
                             whole,
-                            Some(HashAlgorithm::Sha256),
+                            Some(ComparisonAlgorithm::Hash(HashAlgorithm::Sha256)),
                             |_| {
                                 opens.fetch_add(1, Ordering::Relaxed);
                                 Ok(|buffer: &mut [u8], offset| {
@@ -377,13 +379,19 @@ mod tests {
                 (
                     16 * 1024 * 1024,
                     HashAlgorithm::Blake3,
-                    Some(HashAlgorithm::Sha256),
+                    Some(ComparisonAlgorithm::Hash(HashAlgorithm::Sha256)),
+                    2,
+                ),
+                (
+                    16 * 1024 * 1024,
+                    HashAlgorithm::Blake3,
+                    Some(ComparisonAlgorithm::Crc64Nvme),
                     2,
                 ),
                 (
                     16 * 1024 * 1024,
                     HashAlgorithm::Sha256,
-                    Some(HashAlgorithm::Blake3),
+                    Some(ComparisonAlgorithm::Hash(HashAlgorithm::Blake3)),
                     2,
                 ),
             ] {
@@ -427,7 +435,7 @@ mod tests {
                 assert_eq!(result.whole, Digest::hash_bytes(whole, &bytes).value);
                 assert_eq!(
                     result.comparison,
-                    comparison.map(|a| Digest::hash_bytes(a, &bytes).value)
+                    comparison.map(|a| a.digest_bytes(&bytes))
                 );
                 assert_eq!(
                     result.checksums,
@@ -454,14 +462,21 @@ mod tests {
             for native in [Algorithm::None, Algorithm::Sha256, Algorithm::Md5] {
                 for (whole, comparison) in [
                     (HashAlgorithm::Blake3, None),
-                    (HashAlgorithm::Blake3, Some(HashAlgorithm::Blake3)),
-                    (HashAlgorithm::Sha256, Some(HashAlgorithm::Xxh3)),
+                    (
+                        HashAlgorithm::Blake3,
+                        Some(ComparisonAlgorithm::Hash(HashAlgorithm::Blake3)),
+                    ),
+                    (
+                        HashAlgorithm::Sha256,
+                        Some(ComparisonAlgorithm::Hash(HashAlgorithm::Xxh3)),
+                    ),
+                    (HashAlgorithm::Blake3, Some(ComparisonAlgorithm::Crc64Nvme)),
                 ] {
                     let result = bytes_hashes(chunks.iter().copied(), native, whole, comparison);
                     assert_eq!(result.whole, Digest::hash_bytes(whole, content).value);
                     assert_eq!(
                         result.comparison,
-                        comparison.map(|a| Digest::hash_bytes(a, content).value)
+                        comparison.map(|a| a.digest_bytes(content))
                     );
                     assert_eq!(
                         result.checksums,

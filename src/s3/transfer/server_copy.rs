@@ -208,11 +208,11 @@ impl Engine {
         checksums: bool,
     ) -> Result<Option<(Object, HeadObjectOutput)>> {
         let _slot = self.tuning.requests.acquire().await;
-        let Some(output) = client::head_output(
+        let Some(output) = client::copy_head_output(
             &self.client,
             bucket,
             key,
-            checksums.then_some(&self.copy_checksum_unsupported),
+            checksums.then_some(&self.checksum_unsupported),
         )
         .await?
         else {
@@ -441,7 +441,7 @@ impl Engine {
             // the outcome. A lookup that fails, or finds the source changed,
             // decides nothing: compare without it.
             let rechecked = if planned
-                && !self.copy_checksum_unsupported.load(Relaxed)
+                && !self.checksum_unsupported.load(Relaxed)
                 && checksums_could_decide(&source, old)
                 && full_object_checksums(old_head).iter().any(Option::is_some)
             {
@@ -915,6 +915,7 @@ mod tests {
                 hash: Some(hash.into()),
                 hash_algorithm: algorithm,
             }),
+            checksums: Default::default(),
             mtime: 10,
         };
         let blake3 = |hash| Some((hash, HashAlgorithm::Blake3));

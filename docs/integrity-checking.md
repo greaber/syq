@@ -32,9 +32,12 @@ size and timestamp, but can rewrite files that already match; see
 
 Syq stores a hash with each object it uploads. In copies between local files
 and S3, when sizes match but timestamps differ, syq compares the local file
-with that hash, if the object has one, instead of copying it. With `--hash`, it
-compares every file whose size matches, reading any object that has no stored
-BLAKE3 hash.
+with that hash, if the object has one, instead of copying it. For an object
+without a stored syq hash, syq uses the service's full-object SHA-256 checksum
+when available, or its full-object CRC64NVME checksum on default
+timestamp-mismatch checks (not under `--if-exists=error-if-different`). With
+`--hash`, it compares every file whose size matches using a stored BLAKE3 hash
+or a full-object SHA-256 checksum, reading any object that has neither.
 
 ## Payload checks
 

@@ -10,7 +10,7 @@ mod upload_hashes;
 
 use super::{
     admission::parallel,
-    checksum::Algorithm,
+    checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
     local::{self, Destination, Source},
     state::State,
@@ -114,7 +114,7 @@ pub(super) struct Engine {
     empty_destination: OnceLock<String>,
     /// And the planned keys the destination listing has reached.
     discovery: OnceLock<Discovery>,
-    copy_checksum_unsupported: std::sync::atomic::AtomicBool,
+    checksum_unsupported: std::sync::atomic::AtomicBool,
     copy_tagging_unsupported: std::sync::atomic::AtomicBool,
     tuning: super::tuning::Tuning,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
@@ -355,7 +355,7 @@ impl Engine {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
-            copy_checksum_unsupported: Default::default(),
+            checksum_unsupported: Default::default(),
             content_md5: content_md5.into(),
             file_permissions: Default::default(),
             metadata_replacements: Default::default(),
@@ -1379,9 +1379,25 @@ impl Engine {
             None
         } else {
             // A check is a request like any other: the request limit bounds
-            // it, and its completion counts as progress.
+            // it, and its completion counts as progress. Ask for full-object
+            // provider checksums only when a matching-size file could be compared.
+            let ask_checksums = self.authorization.is_none()
+                && source.kind() == ObjectKind::File
+                && !self.args.ignore_existing
+                && self.args.if_exists != Some(crate::cli::IfExists::Error)
+                && match listed {
+                    Listed::Unknown => true,
+                    Listed::Absent => false,
+                    Listed::Present(listed_size) => listed_size == source.meta.len,
+                };
             let _permit = self.tuning.requests.acquire().await;
-            client::head_output(&self.client, &self.options.bucket, &source.key, None).await?
+            client::head_output(
+                &self.client,
+                &self.options.bucket,
+                &source.key,
+                ask_checksums.then_some(&self.checksum_unsupported),
+            )
+            .await?
         };
         let existing = head
             .as_ref()
@@ -1479,7 +1495,12 @@ impl Engine {
         let comparison_algorithm = (source.kind() != ObjectKind::Dir
             && comparable.is_some()
             && (self.args.checksum || protected_existing || stored_hash.is_some()))
-        .then(|| stored_hash.map_or(self.args.hash_algorithm, |(algorithm, _)| algorithm));
+        .then(|| {
+            stored_hash.map_or(
+                ComparisonAlgorithm::Hash(self.args.hash_algorithm),
+                |(algorithm, _)| algorithm,
+            )
+        });
         let part_size = self.part_size(size);
         if part_size > 5 * 1024 * 1024 * 1024 {
             bail!("file exceeds the S3 multipart size limit");
@@ -1610,7 +1631,14 @@ impl Engine {
             {
                 let destination_hash = match stored_hash {
                     Some((_, hash)) => hash.to_owned(),
-                    None => self.remote_hash_as(object, algorithm).await?,
+                    None => match algorithm {
+                        ComparisonAlgorithm::Hash(algorithm) => {
+                            self.remote_hash_as(object, algorithm).await?
+                        }
+                        ComparisonAlgorithm::Crc64Nvme => {
+                            unreachable!("CRC64NVME is only chosen from a provider checksum")
+                        }
+                    },
                 };
                 same_contents = source_hash.eq_ignore_ascii_case(&destination_hash);
             }
@@ -2255,8 +2283,17 @@ impl Engine {
                         copy_source = self.copy_head(source_bucket, &selector.0, false).await?;
                         exact = copy_source.as_ref().map(|(object, _)| object.clone());
                     } else {
+                        let ask_checksums = self.authorization.is_none()
+                            && !self.args.ignore_existing
+                            && self.args.if_exists != Some(crate::cli::IfExists::Error);
                         let _slot = self.tuning.requests.acquire().await;
-                        exact = client::head(&self.client, source_bucket, &selector.0).await?;
+                        exact = client::head_with_checksums(
+                            &self.client,
+                            source_bucket,
+                            &selector.0,
+                            ask_checksums.then_some(&self.checksum_unsupported),
+                        )
+                        .await?;
                     }
                     if exact.is_none() && self.args.native_mapping.is_some() {
                         let marker = format!("{}/", selector.0);
@@ -2875,10 +2912,19 @@ impl Engine {
         } else {
             // The check is a request like any other, within the same limit;
             // its slot is free again before a transfer takes one.
+            let ask_checksums = self.authorization.is_none()
+                && !self.args.ignore_existing
+                && self.args.if_exists != Some(crate::cli::IfExists::Error)
+                && existing.is_some_and(|m| m.is_file() && m.len == job.size);
             let _slot = self.tuning.requests.acquire().await;
-            client::head(&self.client, &self.options.bucket, &job.key)
-                .await?
-                .context("S3 source disappeared after listing")?
+            client::head_with_checksums(
+                &self.client,
+                &self.options.bucket,
+                &job.key,
+                ask_checksums.then_some(&self.checksum_unsupported),
+            )
+            .await?
+            .context("S3 source disappeared after listing")?
         };
         job.kind = object.kind();
         if self.args.expressions.active() {
@@ -3512,7 +3558,7 @@ impl Engine {
         tokio::task::spawn_blocking(move || expected.verify_reader(&mut file)).await??;
         Ok(Some(Hashed {
             state,
-            digests: vec![digest],
+            digests: vec![ComparisonDigest::from(digest)],
         }))
     }
     /// Publish the downloaded `partial` at `path`: replacing exactly the
@@ -3800,16 +3846,26 @@ impl Engine {
         let file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
         let stored = self.stored_comparison_hash(object);
-        let algorithm = stored.map_or(self.args.hash_algorithm, |(algorithm, _)| algorithm);
+        let algorithm = stored.map_or(
+            ComparisonAlgorithm::Hash(self.args.hash_algorithm),
+            |(algorithm, _)| algorithm,
+        );
         let expected =
             tokio::task::spawn_blocking(move || local::hash_file_as(file, algorithm)).await??;
         let actual = match stored {
             Some((_, hash)) => hash.to_owned(),
-            None => self.remote_hash_as(object, algorithm).await?,
+            None => match algorithm {
+                ComparisonAlgorithm::Hash(algorithm) => {
+                    self.remote_hash_as(object, algorithm).await?
+                }
+                ComparisonAlgorithm::Crc64Nvme => {
+                    unreachable!("CRC64NVME is only chosen from a provider checksum")
+                }
+            },
         };
         Ok(actual.eq_ignore_ascii_case(&expected).then(|| Hashed {
             state,
-            digests: vec![Digest {
+            digests: vec![ComparisonDigest {
                 algorithm,
                 value: expected.to_ascii_lowercase(),
             }],
@@ -3839,17 +3895,21 @@ impl Engine {
         let existing = Arc::new(root.open_regular_read(path)?);
         let before = existing.metadata()?;
         let target = String::from_utf8_lossy(&path.to_bytes()).into_owned();
-        let mut digests: Vec<Digest> = checked
+        let mut digests: Vec<ComparisonDigest> = checked
             .as_ref()
             .map(|checked| checked.digests.clone())
             .unwrap_or_default();
         if let Some((algorithm, value)) = self.stored_comparison_hash(object) {
-            digests.push(Digest {
+            digests.push(ComparisonDigest {
                 algorithm,
                 value: value.to_ascii_lowercase(),
             });
         }
-        digests.extend(self.download_digests(metadata, expected_hash));
+        digests.extend(
+            self.download_digests(metadata, expected_hash)
+                .into_iter()
+                .map(ComparisonDigest::from),
+        );
         digests.dedup();
         if let Some(checked) = checked.filter(|checked| checked.state == FileState::of(&before)) {
             digests.retain(|digest| !checked.covers(digest));
@@ -3935,14 +3995,45 @@ impl Engine {
         Ok(LocalReplacement::Done(object.size))
     }
 
-    fn stored_comparison_hash<'a>(&self, object: &'a Object) -> Option<(HashAlgorithm, &'a str)> {
-        let metadata = object.metadata.as_ref()?;
-        // Explicit --hash selects the comparison algorithm. Automatic comparisons
-        // can reuse any supported stored whole-file hash.
-        if self.args.checksum && metadata.hash_algorithm != self.args.hash_algorithm {
-            return None;
+    fn stored_comparison_hash<'a>(
+        &self,
+        object: &'a Object,
+    ) -> Option<(ComparisonAlgorithm, &'a str)> {
+        // Explicit --hash / compare selects the comparison algorithm for syq's
+        // stored user metadata. Automatic comparisons can reuse any stored
+        // whole-file hash.
+        if let Some(metadata) = object.metadata.as_ref() {
+            if let Some(hash) = metadata.hash.as_deref() {
+                if !self.args.checksum || metadata.hash_algorithm == self.args.hash_algorithm {
+                    return Some((ComparisonAlgorithm::Hash(metadata.hash_algorithm), hash));
+                }
+            }
         }
-        Some((metadata.hash_algorithm, metadata.hash.as_deref()?))
+        // Full-object provider SHA-256 is cryptographic and service-validated,
+        // so use it for automatic checks, error-if-different, plain --hash, and
+        // explicit compare=sha256, while honoring any other explicit compare=.
+        let explicit_compare = self
+            .args
+            .integrity_checking
+            .and_then(|checks| checks.compare)
+            .flatten();
+        let allow_provider_sha256 = !self.args.checksum
+            || explicit_compare.is_none()
+            || explicit_compare == Some(HashAlgorithm::Sha256);
+        if allow_provider_sha256 {
+            if let Some(sha256) = object.checksums.sha256.as_deref() {
+                return Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), sha256));
+            }
+        }
+        // Full-object CRC64NVME is non-cryptographic (64-bit), so restrict it
+        // to default timestamp-mismatch quick-checks; never use it for --hash
+        // or --if-exists=error-if-different.
+        if !self.args.checksum && !self.args.protects_existing_contents() {
+            if let Some(crc64) = object.checksums.crc64_nvme.as_deref() {
+                return Some((ComparisonAlgorithm::Crc64Nvme, crc64));
+            }
+        }
+        None
     }
     async fn remote_hash_as(&self, object: &Object, algorithm: HashAlgorithm) -> Result<String> {
         let mut slot = self.tuning.requests.acquire().await;
@@ -4224,8 +4315,8 @@ fn remove_partial(root: &Root, record: &DownloadState) -> Result<()> {
 
 /// Whether `file` holds contents with every one of `digests`, hashed in
 /// one read however many there are.
-fn holds_digests(file: &std::fs::File, digests: &[Digest]) -> Result<bool> {
-    let mut algorithms: Vec<HashAlgorithm> = Vec::new();
+fn holds_digests(file: &std::fs::File, digests: &[ComparisonDigest]) -> Result<bool> {
+    let mut algorithms: Vec<ComparisonAlgorithm> = Vec::new();
     for digest in digests {
         if !algorithms.contains(&digest.algorithm) {
             algorithms.push(digest.algorithm);
@@ -4248,10 +4339,13 @@ fn holds_digests(file: &std::fs::File, digests: &[Digest]) -> Result<bool> {
     }
     #[cfg(debug_assertions)]
     crate::fsops::record_test_event("SYQ_TEST_LOCAL_HASHES", format_args!("hash {offset}"))?;
-    let computed: Vec<Digest> = algorithms
+    let computed: Vec<ComparisonDigest> = algorithms
         .iter()
         .zip(hashers)
-        .map(|(algorithm, hasher)| Digest::from_hash(*algorithm, &hasher.finalize()))
+        .map(|(&algorithm, hasher)| ComparisonDigest {
+            algorithm,
+            value: hasher.finish(),
+        })
         .collect();
     Ok(digests.iter().all(|digest| {
         computed.iter().any(|actual| {
@@ -4307,7 +4401,7 @@ impl FileState {
 #[derive(Clone, Debug)]
 struct Hashed {
     state: FileState,
-    digests: Vec<Digest>,
+    digests: Vec<ComparisonDigest>,
 }
 
 impl Hashed {
@@ -4320,7 +4414,7 @@ impl Hashed {
         }
     }
 
-    fn covers(&self, digest: &Digest) -> bool {
+    fn covers(&self, digest: &ComparisonDigest) -> bool {
         self.digests.iter().any(|checked| {
             checked.algorithm == digest.algorithm
                 && checked.value.eq_ignore_ascii_case(&digest.value)
@@ -4423,7 +4517,7 @@ mod tests {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             authorization: None,
-            copy_checksum_unsupported: Default::default(),
+            checksum_unsupported: Default::default(),
             content_md5: Default::default(),
             file_permissions: Default::default(),
             metadata_replacements: Default::default(),
@@ -4554,5 +4648,94 @@ mod tests {
             assert!(!record.acknowledged_part(1, "opaque-etag", "changed", 42));
             assert!(!record.acknowledged_part(1, "opaque-etag", checksum, 41));
         }
+    }
+
+    #[test]
+    fn stored_comparison_hash_follows_priority_and_policy_rules() {
+        let make_object =
+            |meta: Option<(HashAlgorithm, &str)>, sha256: Option<&str>, crc64: Option<&str>| {
+                Object {
+                    key: "object".into(),
+                    size: 6,
+                    etag: "\"e\"".into(),
+                    version: None,
+                    metadata: meta.map(|(algorithm, hash)| Metadata {
+                        kind: ObjectKind::File,
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        mtime: 10,
+                        nsec: 0,
+                        hash: Some(hash.into()),
+                        hash_algorithm: algorithm,
+                    }),
+                    checksums: crate::s3::checksum::ProviderChecksums {
+                        sha256: sha256.map(str::to_owned),
+                        crc64_nvme: crc64.map(str::to_owned),
+                    },
+                    mtime: 10,
+                }
+            };
+        let engine_with = |extra: &[&str]| {
+            let mut argv = vec!["cp", "--from", "s3://bucket", "object", "--as", "local"];
+            argv.extend_from_slice(extra);
+            engine(&argv)
+        };
+        let default = engine_with(&[]);
+        let error_if_diff = engine_with(&["--if-exists=error-if-different"]);
+        let hash = engine_with(&["--hash"]);
+        let compare_blake3 = engine_with(&["--integrity-checking=compare=blake3"]);
+        let compare_sha256 = engine_with(&["--integrity-checking=compare=sha256"]);
+
+        // Syq metadata wins over provider checksums when allowed.
+        let both = make_object(
+            Some((HashAlgorithm::Blake3, "b3")),
+            Some("s256"),
+            Some("c64"),
+        );
+        assert_eq!(
+            default.stored_comparison_hash(&both),
+            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Blake3), "b3"))
+        );
+        assert_eq!(
+            hash.stored_comparison_hash(&both),
+            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Blake3), "b3"))
+        );
+        assert_eq!(
+            compare_sha256.stored_comparison_hash(&both),
+            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), "s256"))
+        );
+
+        // External object with full-object SHA-256 and CRC64NVME: SHA-256 wins and works for --hash.
+        let sha_and_crc = make_object(None, Some("s256"), Some("c64"));
+        assert_eq!(
+            default.stored_comparison_hash(&sha_and_crc),
+            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), "s256"))
+        );
+        assert_eq!(
+            error_if_diff.stored_comparison_hash(&sha_and_crc),
+            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), "s256"))
+        );
+        assert_eq!(
+            hash.stored_comparison_hash(&sha_and_crc),
+            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), "s256"))
+        );
+        assert_eq!(
+            compare_sha256.stored_comparison_hash(&sha_and_crc),
+            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), "s256"))
+        );
+        // Explicit compare=blake3 still requires BLAKE3.
+        assert_eq!(compare_blake3.stored_comparison_hash(&sha_and_crc), None);
+
+        // External object with only CRC64NVME: only default timestamp-mismatch quick-checks use it.
+        let crc_only = make_object(None, None, Some("c64"));
+        assert_eq!(
+            default.stored_comparison_hash(&crc_only),
+            Some((ComparisonAlgorithm::Crc64Nvme, "c64"))
+        );
+        assert_eq!(error_if_diff.stored_comparison_hash(&crc_only), None);
+        assert_eq!(hash.stored_comparison_hash(&crc_only), None);
+        assert_eq!(compare_blake3.stored_comparison_hash(&crc_only), None);
+        assert_eq!(compare_sha256.stored_comparison_hash(&crc_only), None);
     }
 }

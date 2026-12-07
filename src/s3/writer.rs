@@ -350,31 +350,105 @@ fn probe_alignment(file: &File, output: &File) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) struct Aligned {
+pub(super) const DIRECT_CHUNK: usize = 1024 * 1024;
+
+/// Idle 1 MiB direct-I/O buffers kept for reuse: one per request at the default
+/// ceiling of 256 requests in flight. Idle buffers were all in use at once at
+/// some point, so the cap only limits what a burst above it leaves behind.
+static DIRECT_POOL: AlignedPool = AlignedPool::new(256);
+
+struct RawAligned {
     pointer: std::ptr::NonNull<u8>,
     size: usize,
 }
 // Sole owner; mutable access requires &mut, and no references escape that borrow.
-unsafe impl Send for Aligned {}
-impl Aligned {
-    pub fn new(size: usize) -> Result<Self> {
+unsafe impl Send for RawAligned {}
+impl RawAligned {
+    fn new(size: usize) -> Result<Self> {
         let mut pointer = std::ptr::null_mut();
         let rc = unsafe { libc::posix_memalign(&mut pointer, 4096, size) };
         anyhow::ensure!(rc == 0, "aligned download buffer allocation failed: {rc}");
         let pointer = std::ptr::NonNull::new(pointer.cast()).context("null download buffer")?;
+        // Initialize newly allocated memory so `&mut [u8]` borrows stay valid.
         unsafe { std::ptr::write_bytes(pointer.as_ptr(), 0, size) };
         Ok(Self { pointer, size })
     }
+}
+impl Drop for RawAligned {
+    fn drop(&mut self) {
+        unsafe { libc::free(self.pointer.as_ptr().cast()) };
+    }
+}
+
+struct AlignedPool {
+    idle: std::sync::Mutex<Vec<RawAligned>>,
+    max_idle: usize,
+}
+impl AlignedPool {
+    const fn new(max_idle: usize) -> Self {
+        Self {
+            idle: std::sync::Mutex::new(Vec::new()),
+            max_idle,
+        }
+    }
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<RawAligned>> {
+        // A buffer holds no invariant a panic could break.
+        self.idle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn take(&'static self) -> Result<Aligned> {
+        // Release the lock before allocating a new buffer.
+        let raw = match self.idle().pop() {
+            Some(raw) => raw,
+            None => RawAligned::new(DIRECT_CHUNK)?,
+        };
+        Ok(Aligned {
+            raw: Some(raw),
+            pool: Some(self),
+        })
+    }
+}
+
+pub(super) struct Aligned {
+    raw: Option<RawAligned>,
+    pool: Option<&'static AlignedPool>,
+}
+impl Aligned {
+    #[cfg(any(target_os = "linux", test))]
+    pub fn new(size: usize) -> Result<Self> {
+        Ok(Self {
+            raw: Some(RawAligned::new(size)?),
+            pool: None,
+        })
+    }
+    /// Take a 1 MiB 4096-byte-aligned buffer from the process-wide pool.
+    ///
+    /// Newly allocated buffers are zero-filled; reused buffers stay initialized
+    /// but may retain bytes from earlier downloads, so callers must overwrite
+    /// or zero every byte they write (including trailing partial-block padding).
+    pub fn pooled() -> Result<Self> {
+        DIRECT_POOL.take()
+    }
     pub fn bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.pointer.as_ptr(), self.size) }
+        let raw = self.raw.as_ref().expect("aligned buffer dropped");
+        unsafe { std::slice::from_raw_parts(raw.pointer.as_ptr(), raw.size) }
     }
     pub fn bytes_mut(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.pointer.as_ptr(), self.size) }
+        let raw = self.raw.as_mut().expect("aligned buffer dropped");
+        unsafe { std::slice::from_raw_parts_mut(raw.pointer.as_ptr(), raw.size) }
     }
 }
 impl Drop for Aligned {
     fn drop(&mut self) {
-        unsafe { libc::free(self.pointer.as_ptr().cast()) };
+        if let Some(pool) = self.pool {
+            let mut idle = pool.idle();
+            if idle.len() < pool.max_idle {
+                if let Some(raw) = self.raw.take() {
+                    debug_assert_eq!(raw.size, DIRECT_CHUNK);
+                    idle.push(raw);
+                }
+            }
+            // Drop the lock before any overflow `self.raw` is freed.
+        }
     }
 }
 
@@ -554,5 +628,58 @@ mod tests {
         }
         write_chunks(&file, &chunks).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn aligned_pool_reuses_buffers_bounds_idle_and_recovers_from_poison() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Aligned>();
+
+        static POOL: AlignedPool = AlignedPool::new(2);
+
+        let mut first = POOL.take().unwrap();
+        assert_eq!(first.bytes().len(), DIRECT_CHUNK);
+        assert_eq!((first.bytes().as_ptr() as usize) % 4096, 0);
+        assert!(first.bytes().iter().all(|&b| b == 0));
+        let first_ptr = first.bytes().as_ptr() as usize;
+        first.bytes_mut()[0] = 0x5a;
+        first.bytes_mut()[5000] = 0xa5;
+        drop(first);
+
+        // Reuse returns the same aligned allocation without re-zeroing all 1 MiB.
+        let mut reused = POOL.take().unwrap();
+        assert_eq!(reused.bytes().as_ptr() as usize, first_ptr);
+        assert_eq!(reused.bytes()[0], 0x5a);
+        assert_eq!(reused.bytes()[5000], 0xa5);
+        // Callers zero only the trailing partial-block padding before O_DIRECT write.
+        let want: usize = 4097;
+        let padded = want.next_multiple_of(4096);
+        reused.bytes_mut()[want..padded].fill(0);
+        assert!(reused.bytes()[want..padded].iter().all(|&b| b == 0));
+
+        // Holding three buffers and dropping all three keeps only `max_idle = 2`.
+        let second = POOL.take().unwrap();
+        let third = POOL.take().unwrap();
+        drop(reused);
+        drop(second);
+        drop(third);
+        assert_eq!(POOL.idle().len(), 2);
+
+        // Unpooled buffers stay zeroed, 4096-byte aligned, and separate from the pool.
+        let unpooled = Aligned::new(4096).unwrap();
+        assert_eq!(unpooled.bytes().len(), 4096);
+        assert_eq!((unpooled.bytes().as_ptr() as usize) % 4096, 0);
+        assert!(unpooled.bytes().iter().all(|&b| b == 0));
+        drop(unpooled);
+        assert_eq!(POOL.idle().len(), 2);
+
+        // A poisoned pool mutex still yields and reclaims buffers.
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = POOL.idle.lock().unwrap();
+            panic!("poison pool");
+        });
+        let recovered = POOL.take().unwrap();
+        drop(recovered);
+        assert_eq!(POOL.idle().len(), 2);
     }
 }

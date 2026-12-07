@@ -2,6 +2,104 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_hex<const N: usize>(value: &str) -> Option<String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .ok()?;
+    (bytes.len() == N).then(|| to_hex(&bytes))
+}
+
+/// Whole-object checksums reported by S3 with `ChecksumType::FullObject`,
+/// decoded to lowercase hexadecimal. Malformed or composite values are ignored
+/// so comparisons fall back cleanly.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct ProviderChecksums {
+    pub sha256: Option<String>,
+    pub crc64_nvme: Option<String>,
+}
+
+impl ProviderChecksums {
+    pub fn from_head(head: &aws_sdk_s3::operation::head_object::HeadObjectOutput) -> Self {
+        if head.checksum_type() != Some(&aws_sdk_s3::types::ChecksumType::FullObject) {
+            return Self::default();
+        }
+        Self {
+            sha256: head.checksum_sha256().and_then(decode_hex::<32>),
+            crc64_nvme: head.checksum_crc64_nvme().and_then(decode_hex::<8>),
+        }
+    }
+}
+
+/// Algorithm used to compare a local file against an S3 object's stored syq
+/// hash or full-object provider checksum. Kept separate from
+/// [`crate::hashing::HashAlgorithm`] so `CRC64NVME` does not enter helper
+/// protocols, signed grants, CLI flags, or syq object metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ComparisonAlgorithm {
+    Hash(crate::hashing::HashAlgorithm),
+    Crc64Nvme,
+}
+
+impl ComparisonAlgorithm {
+    pub fn hasher(self) -> ComparisonHasher {
+        match self {
+            Self::Hash(algorithm) => ComparisonHasher::Hash(algorithm, algorithm.hasher()),
+            Self::Crc64Nvme => ComparisonHasher::Crc64Nvme(
+                aws_smithy_checksums::ChecksumAlgorithm::Crc64Nvme.into_impl(),
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn digest_bytes(self, bytes: &[u8]) -> String {
+        let mut hasher = self.hasher();
+        hasher.update(bytes);
+        hasher.finish()
+    }
+}
+
+pub(super) enum ComparisonHasher {
+    Hash(crate::hashing::HashAlgorithm, crate::hashing::Hasher),
+    Crc64Nvme(Box<dyn aws_smithy_checksums::http::HttpChecksum>),
+}
+
+impl ComparisonHasher {
+    pub fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Hash(_, hasher) => hasher.update(bytes),
+            Self::Crc64Nvme(checksum) => checksum.update(bytes),
+        }
+    }
+
+    pub fn finish(self) -> String {
+        match self {
+            Self::Hash(algorithm, hasher) => {
+                crate::hashing::Digest::from_hash(algorithm, &hasher.finalize()).value
+            }
+            Self::Crc64Nvme(checksum) => to_hex(&checksum.finalize()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ComparisonDigest {
+    pub algorithm: ComparisonAlgorithm,
+    pub value: String,
+}
+
+impl From<crate::hashing::Digest> for ComparisonDigest {
+    fn from(digest: crate::hashing::Digest) -> Self {
+        Self {
+            algorithm: ComparisonAlgorithm::Hash(digest.algorithm),
+            value: digest.value,
+        }
+    }
+}
+
 /// Reuse the native single-PUT checksum in SigV4's payload field. Some services
 /// store the additional SHA256 checksum without validating it on PutObject, but
 /// validate the signed payload hash. This only converts the existing digest;
@@ -19,7 +117,7 @@ pub(super) fn single_put_payload(
     };
     let bytes = base64::engine::general_purpose::STANDARD.decode(checksum)?;
     anyhow::ensure!(bytes.len() == 32, "invalid SHA256 upload checksum length");
-    Ok(Some(bytes.iter().map(|b| format!("{b:02x}")).collect()))
+    Ok(Some(to_hex(&bytes)))
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -229,5 +327,63 @@ mod tests {
             Algorithm::Md5.digest(b"abc").unwrap(),
             "kAFQmDzST7DWlj99KOF/cg=="
         );
+    }
+
+    #[test]
+    fn provider_checksums_decode_only_valid_full_object_sha256_and_crc64nvme() {
+        use aws_sdk_s3::{operation::head_object::HeadObjectOutput, types::ChecksumType};
+        let sha256_b64 = Algorithm::Sha256.digest(b"abc").unwrap();
+        let full = HeadObjectOutput::builder()
+            .checksum_type(ChecksumType::FullObject)
+            .checksum_sha256(&sha256_b64)
+            .checksum_crc64_nvme("rosUhgp5mIg=")
+            .build();
+        let parsed = ProviderChecksums::from_head(&full);
+        assert_eq!(
+            parsed.sha256.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(parsed.crc64_nvme.as_deref(), Some("ae8b14860a799888"));
+
+        // Composite or absent checksum types are ignored.
+        for kind in [Some(ChecksumType::Composite), None] {
+            let head = HeadObjectOutput::builder()
+                .set_checksum_type(kind)
+                .checksum_sha256(&sha256_b64)
+                .checksum_crc64_nvme("rosUhgp5mIg=")
+                .build();
+            assert_eq!(ProviderChecksums::from_head(&head), Default::default());
+        }
+
+        // Malformed base64, composite suffixes, and wrong widths yield None.
+        let malformed = HeadObjectOutput::builder()
+            .checksum_type(ChecksumType::FullObject)
+            .checksum_sha256(format!("{sha256_b64}-3"))
+            .checksum_crc64_nvme("AAAA")
+            .build();
+        assert_eq!(ProviderChecksums::from_head(&malformed), Default::default());
+
+        let wrong_sha = HeadObjectOutput::builder()
+            .checksum_type(ChecksumType::FullObject)
+            .checksum_sha256("kAFQmDzST7DWlj99KOF/cg==")
+            .checksum_crc64_nvme("not base64!")
+            .build();
+        assert_eq!(ProviderChecksums::from_head(&wrong_sha), Default::default());
+    }
+
+    #[test]
+    fn comparison_crc64nvme_matches_nvme_check_vector_and_streaming() {
+        assert_eq!(
+            ComparisonAlgorithm::Crc64Nvme.digest_bytes(b""),
+            "0000000000000000"
+        );
+        assert_eq!(
+            ComparisonAlgorithm::Crc64Nvme.digest_bytes(b"123456789"),
+            "ae8b14860a799888"
+        );
+        let mut streamed = ComparisonAlgorithm::Crc64Nvme.hasher();
+        streamed.update(b"1234");
+        streamed.update(b"56789");
+        assert_eq!(streamed.finish(), "ae8b14860a799888");
     }
 }

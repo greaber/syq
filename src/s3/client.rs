@@ -741,6 +741,7 @@ pub(super) struct Object {
     pub etag: String,
     pub version: Option<String>,
     pub metadata: Option<Metadata>,
+    pub checksums: super::checksum::ProviderChecksums,
     pub mtime: i64,
 }
 pub(super) fn is_directory_marker(key: &str, size: u64) -> bool {
@@ -793,19 +794,52 @@ impl Object {
 }
 
 pub(super) async fn head(client: &Client, bucket: &str, key: &str) -> Result<Option<Object>> {
-    head_output(client, bucket, key, None)
+    head_with_checksums(client, bucket, key, None).await
+}
+
+pub(super) async fn head_with_checksums(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    unsupported: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Option<Object>> {
+    head_output(client, bucket, key, unsupported)
         .await?
         .map(|output| from_head(key, &output))
         .transpose()
 }
 
-/// Read metadata, optionally probing checksum support for server-copy comparisons.
+/// Read metadata, optionally probing checksum support for comparisons.
 /// Admission is controlled by the caller so ordinary HEAD behavior is unchanged.
 pub(super) async fn head_output(
     client: &Client,
     bucket: &str,
     key: &str,
     unsupported: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
+    head_output_labeled(client, bucket, key, unsupported, "S3 HEAD").await
+}
+
+pub(super) async fn copy_head_output(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    unsupported: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
+    let operation = if unsupported.is_some() {
+        "S3 copy HEAD"
+    } else {
+        "S3 HEAD"
+    };
+    head_output_labeled(client, bucket, key, unsupported, operation).await
+}
+
+async fn head_output_labeled(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    unsupported: Option<&std::sync::atomic::AtomicBool>,
+    operation: &str,
 ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
     use aws_sdk_s3::types::ChecksumMode;
     use std::sync::atomic::Ordering::Relaxed;
@@ -841,11 +875,6 @@ pub(super) async fn head_output(
         Ok(output) => Ok(Some(output)),
         Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 404) => Ok(None),
         Err(e) => {
-            let operation = if unsupported.is_some() {
-                "S3 copy HEAD"
-            } else {
-                "S3 HEAD"
-            };
             let detail = failure(operation, &e);
             Err(anyhow::Error::new(e.into_service_error()).context(detail))
         }
@@ -870,6 +899,7 @@ pub(super) fn from_head(
         etag,
         version: output.version_id().map(str::to_owned),
         metadata,
+        checksums: super::checksum::ProviderChecksums::from_head(output),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
     })
 }
@@ -1273,6 +1303,7 @@ pub(super) fn from_get(
         etag: output.e_tag().context("S3 GET omitted ETag")?.into(),
         version: output.version_id().map(str::to_owned),
         metadata: Metadata::decode(output.metadata())?,
+        checksums: Default::default(),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
     };
     check_marker_kind(key, size, object.metadata.as_ref())?;

@@ -57,19 +57,71 @@ pub(super) fn serve(
             fields.push(("x-amz-meta-syq-hash".into(), hash));
         }
     }
-    let foreign = fault == "existing-policy-foreign";
+    let foreign =
+        fault == "existing-policy-foreign" || fault.starts_with("existing-policy-provider-");
     if foreign {
         fields.retain(|(name, _): &(String, String)| !name.starts_with("x-amz-meta-syq-"));
     }
+    if let Some(kind) = fault.strip_prefix("existing-policy-provider-") {
+        let path = target.split('?').next().unwrap_or(target);
+        if method == "HEAD" && kind == "501" && path == "/bucket/dir" {
+            reply(socket, 404, &[], b"", true);
+            return;
+        }
+        let asked = headers
+            .get("x-amz-checksum-mode")
+            .is_some_and(|v| v.eq_ignore_ascii_case("ENABLED"));
+        if method == "HEAD" && kind == "501" && asked {
+            assert!(
+                !gate.0.swap(true, Ordering::SeqCst),
+                "checksum mode was retried after HTTP 501"
+            );
+            reply(
+                socket,
+                501,
+                &[],
+                b"<Error><Code>NotImplemented</Code></Error>",
+                true,
+            );
+            return;
+        }
+        if method == "HEAD" && asked {
+            use base64::Engine as _;
+            use sha2::Digest as _;
+            let sha256 =
+                base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(b"stored"));
+            let mut crc = aws_smithy_checksums::ChecksumAlgorithm::Crc64Nvme.into_impl();
+            crc.update(b"stored");
+            let crc64 = base64::engine::general_purpose::STANDARD.encode(crc.finalize());
+            match kind {
+                "sha256" => {
+                    fields.push(("x-amz-checksum-type".into(), "FULL_OBJECT".into()));
+                    fields.push(("x-amz-checksum-sha256".into(), sha256));
+                }
+                "crc64" => {
+                    fields.push(("x-amz-checksum-type".into(), "FULL_OBJECT".into()));
+                    fields.push(("x-amz-checksum-crc64nvme".into(), crc64));
+                }
+                "composite" => {
+                    fields.push(("x-amz-checksum-type".into(), "COMPOSITE".into()));
+                    fields.push(("x-amz-checksum-sha256".into(), sha256));
+                    fields.push(("x-amz-checksum-crc64nvme".into(), crc64));
+                }
+                "501" => {}
+                _ => panic!("unknown provider checksum fixture {kind}"),
+            }
+        }
+    }
     match method {
         "HEAD" => reply(socket, 200, &fields, b"stored", true),
-        "GET" if target.contains("list-type=") => reply(
-            socket,
-            200,
-            &[],
-            b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
-            false,
-        ),
+        "GET" if target.contains("list-type=") => {
+            let body = if fault == "existing-policy-provider-501" {
+                b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>dir/a</Key><Size>6</Size></Contents><Contents><Key>dir/b</Key><Size>6</Size></Contents></ListBucketResult>".as_slice()
+            } else {
+                b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".as_slice()
+            };
+            reply(socket, 200, &[], body, false)
+        }
         "GET" => {
             let already_read = gate.0.swap(true, Ordering::Relaxed);
             if fault.starts_with("existing-policy-hash-") || fault == "existing-policy-nohash-once"
@@ -824,4 +876,171 @@ fn previews_create_nothing_to_learn_file_owners() {
         std::fs::read_to_string(&probes).unwrap_or_default()
     );
     assert_eq!(std::fs::metadata(&dest).unwrap().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn provider_full_object_sha256_avoids_reading_or_rewriting_external_objects() {
+    for direction in ["download", "upload"] {
+        for (extra, expect_get_on_match, expect_get_on_diff) in [
+            (&[][..], false, direction == "download"),
+            (&["--if-exists=error-if-different"][..], false, false),
+            (&["--hash"][..], false, direction == "download"),
+            (
+                &["--integrity-checking=compare=sha256"][..],
+                false,
+                direction == "download",
+            ),
+            (&["--integrity-checking=compare=blake3"][..], true, true),
+        ] {
+            for different in [false, true] {
+                let temp = test_support::tempdir().unwrap();
+                let server = Server::start("existing-policy-provider-sha256");
+                let local = temp.path().join("local");
+                let contents = if different { b"change" } else { b"stored" };
+                file(&local, contents, 20);
+                let mut args = if direction == "download" {
+                    vec!["--from", "s3://bucket", "object", "--as", "local"]
+                } else {
+                    vec!["local", "--to", "s3://bucket", "--as", "object"]
+                };
+                args.extend_from_slice(extra);
+                let output = server.cp(temp.path(), &args);
+                let protects = extra.contains(&"--if-exists=error-if-different");
+                assert_eq!(
+                    output.status.success(),
+                    !(protects && different),
+                    "{direction} {extra:?} diff={different}: {}",
+                    output_text(&output)
+                );
+                assert_eq!(
+                    server.gate.0.load(Ordering::Relaxed),
+                    if different {
+                        expect_get_on_diff
+                    } else {
+                        expect_get_on_match
+                    },
+                    "unexpected GET for {direction} {extra:?} diff={different}"
+                );
+                assert_eq!(
+                    server.gate.1.load(Ordering::Relaxed),
+                    direction == "upload" && different && !protects,
+                    "unexpected PUT for {direction} {extra:?} diff={different}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn provider_full_object_crc64nvme_only_decides_default_timestamp_mismatch() {
+    for direction in ["download", "upload"] {
+        // Default copy with mismatched timestamp reuses CRC64NVME to skip matching objects.
+        for different in [false, true] {
+            let temp = test_support::tempdir().unwrap();
+            let server = Server::start("existing-policy-provider-crc64");
+            let local = temp.path().join("local");
+            file(&local, if different { b"change" } else { b"stored" }, 20);
+            let args = if direction == "download" {
+                vec!["--from", "s3://bucket", "object", "--as", "local"]
+            } else {
+                vec!["local", "--to", "s3://bucket", "--as", "object"]
+            };
+            let output = server.cp(temp.path(), &args);
+            assert!(output.status.success(), "{}", output_text(&output));
+            assert_eq!(
+                server.gate.0.load(Ordering::Relaxed),
+                direction == "download" && different,
+                "{direction} diff={different}"
+            );
+            assert_eq!(
+                server.gate.1.load(Ordering::Relaxed),
+                direction == "upload" && different,
+                "{direction} diff={different}"
+            );
+        }
+
+        // Neither --hash nor --if-exists=error-if-different trusts non-cryptographic CRC64NVME.
+        for flag in ["--hash", "--if-exists=error-if-different"] {
+            let temp = test_support::tempdir().unwrap();
+            let server = Server::start("existing-policy-provider-crc64");
+            let local = temp.path().join("local");
+            file(&local, b"stored", 20);
+            let args = if direction == "download" {
+                vec!["--from", "s3://bucket", "object", "--as", "local", flag]
+            } else {
+                vec!["local", "--to", "s3://bucket", "--as", "object", flag]
+            };
+            let output = server.cp(temp.path(), &args);
+            assert!(output.status.success(), "{}", output_text(&output));
+            assert!(
+                server.gate.0.load(Ordering::Relaxed),
+                "{direction} {flag} must download body instead of trusting CRC64NVME"
+            );
+            assert!(!server.gate.1.load(Ordering::Relaxed));
+        }
+
+        // Composite checksums never satisfy --hash or default timestamp-mismatch checks.
+        let temp = test_support::tempdir().unwrap();
+        let server = Server::start("existing-policy-provider-composite");
+        let local = temp.path().join("local");
+        file(&local, b"stored", 20);
+        let args = if direction == "download" {
+            vec!["--from", "s3://bucket", "object", "--as", "local", "--hash"]
+        } else {
+            vec!["local", "--to", "s3://bucket", "--as", "object", "--hash"]
+        };
+        let output = server.cp(temp.path(), &args);
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert!(
+            server.gate.0.load(Ordering::Relaxed),
+            "{direction} must ignore COMPOSITE checksums"
+        );
+    }
+}
+
+#[test]
+fn provider_checksum_mode_latches_off_on_http_501() {
+    for direction in ["download", "upload"] {
+        let temp = test_support::tempdir().unwrap();
+        let dir = temp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["a", "b"] {
+            file(&dir.join(name), b"stored", 1_600_000_000);
+        }
+        let server = Server::start("existing-policy-provider-501");
+        let args = if direction == "download" {
+            vec![
+                "--from",
+                "s3://bucket",
+                "--srcs-in",
+                "dir",
+                "--into",
+                "dir",
+                "--performance-tuning",
+                "s3-objects=1,s3-requests=1",
+            ]
+        } else {
+            vec![
+                "--srcs-in",
+                "dir",
+                "--to",
+                "s3://bucket",
+                "--into",
+                "dir",
+                "--performance-tuning",
+                "s3-objects=1,s3-requests=1",
+                "--dry-run",
+            ]
+        };
+        let output = server.cp(temp.path(), &args);
+        assert!(
+            output.status.success(),
+            "{direction}: {}",
+            output_text(&output)
+        );
+        assert!(
+            server.gate.0.load(Ordering::SeqCst),
+            "{direction} never probed checksum mode"
+        );
+    }
 }

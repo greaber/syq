@@ -358,6 +358,7 @@ async fn fragmented_downloads_release_receive_buffers_and_preserve_bytes() {
         etag: "fixture".into(),
         version: None,
         metadata: None,
+        checksums: Default::default(),
         mtime: 0,
     };
     let engine = planning_engine(&["--s3-retries", "0"]);
@@ -507,6 +508,7 @@ fn completed_download_releases_blocking_capacity_for_secondary_hash() {
                     etag: "fixture".into(),
                     version: None,
                     metadata: None,
+                    checksums: Default::default(),
                     mtime: metadata.mtime,
                 };
                 tokio::time::timeout(
