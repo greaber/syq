@@ -64,7 +64,7 @@ class NetemTests(unittest.TestCase):
                     lab, "loopback_bytes", side_effect=[0, 2 << 20, 2 << 20]):
                 result = lab.attempt([sys.executable, "-c", "import time; time.sleep(30)"],
                                      os.environ, self.root / "log", interrupt,
-                                     time.monotonic() + 0.1)
+                                     time.monotonic() + (5.0 if interrupt else 0.1))
                 self.assertEqual(result["exit_status"], -signal.SIGKILL)
                 self.assertEqual(result["interrupted"], interrupt)
                 self.assertEqual(result["timed_out"], not interrupt)

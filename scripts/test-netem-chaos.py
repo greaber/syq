@@ -2,7 +2,7 @@
 """Exercise syq's TCP data path in a private Linux network namespace.
 
 Run manually with --bin /path/to/syq --scenario all. Requires unprivileged user
-namespaces, util-linux unshare, ip and a tc/kernel supporting seeded netem.
+namespaces, util-linux unshare, ip and tc netem. Older tc versions use unseeded impairments.
 The SSH-shaped local launcher starts the receiver without keys or an sshd.
 Loopback byte counters show that the random file actually crossed TCP.
 """
@@ -27,9 +27,11 @@ PROFILES = {
     "clean": "",
     "wan-loss": "delay 20ms 5ms distribution normal loss 0.5%",
     "reorder": "delay 15ms 5ms reorder 10% 50%",
+    # TCP checksum validation drops corrupted loopback packets before payload delivery.
     "corrupt-dup": "delay 10ms duplicate 2% corrupt 0.1%",
     "rate-cap": "delay 25ms rate 40mbit",
-    "blackout-resume": "delay 25ms rate 40mbit",
+    "blackout": "delay 25ms rate 40mbit",
+    "kill-retry": "delay 25ms rate 40mbit",
 }
 MEDIUM = 8 << 20
 
@@ -73,9 +75,10 @@ def kill_group(process):
         os.killpg(process.pid, signal.SIGKILL)
 
 
-def attempt(command, env, log, interrupt, deadline):
+def attempt(command, env, log, interrupt, deadline, blackout=None):
     initial = loopback_bytes()
     start = time.monotonic()
+    blackout_drops = None
     interrupted = False
     timed_out = False
     peak = None
@@ -98,29 +101,38 @@ def attempt(command, env, log, interrupt, deadline):
                 elif interrupt and not interrupted and loopback_bytes() - initial >= 1 << 20:
                     kill_group(process)
                     interrupted = True
+                elif blackout and blackout_drops is None and loopback_bytes() - initial >= 1 << 20:
+                    blackout_drops = blackout()
                 time.sleep(0.01)
         finally:
             kill_group(process)
             process.wait()
     # As namespace init, we also inherit helpers the coordinator did not reap.
     user, system = usage.ru_utime, usage.ru_stime
+    max_rss = usage.ru_maxrss
     while True:
         try:
             _, _, helper = os.wait4(-process.pid, 0)
         except ChildProcessError:
             break
+        max_rss = max(max_rss, helper.ru_maxrss)
         user += helper.ru_utime
         system += helper.ru_stime
     return dict(exit_status=process.returncode, elapsed_s=time.monotonic() - start,
                 user_us=round(user * 1e6), sys_us=round(system * 1e6),
                 coordinator_vm_hwm_kib=peak, loopback_tx_bytes=loopback_bytes() - initial,
-                interrupted=interrupted, timed_out=timed_out)
+                max_rss_kib=max_rss, blackout_drops=blackout_drops, interrupted=interrupted, timed_out=timed_out)
 
 
 def configure(command):
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode:
         raise ToolError(f"{shlex.join(command)}: {result.stderr.strip()}", 2)
+    return result.stdout
+
+
+def qdisc_stats():
+    return json.loads(configure(["tc", "-j", "-s", "qdisc", "show", "dev", "lo"]))[0]
 
 
 def worker(args, root):
@@ -128,9 +140,31 @@ def worker(args, root):
     if os.getpid() != 1 or os.stat("/proc/self/ns/net").st_ino == args.parent_net:
         raise ToolError("worker requires a private network and PID namespace", 2)
     configure(["ip", "link", "set", "lo", "up"])
+    configure(["ip", "link", "set", "lo", "mtu", "1500"])
+    configure(["ip", "link", "set", "lo", "gso_max_size", "1500", "gso_max_segs", "1"])
     qdisc = ["tc", "qdisc", "add", "dev", "lo", "root", "netem",
-             *PROFILES[args.scenario].split(), "seed", str(args.seed)]
-    configure(qdisc)
+             *PROFILES[args.scenario].split()]
+    seeded = True
+    try:
+        configure([*qdisc, "seed", str(args.seed)])
+    except ToolError as error:
+        if 'What is "seed"?' not in str(error):
+            raise
+        seeded = False
+        configure(qdisc)
+    if seeded:
+        qdisc.extend(["seed", str(args.seed)])
+
+    def blackout():
+        change = ["tc", "qdisc", "change", "dev", "lo", "root", "netem"]
+        before = qdisc_stats()["drops"]
+        configure([*change, "loss", "100%"])
+        try:
+            time.sleep(1.6)
+            return qdisc_stats()["drops"] - before
+        finally:
+            configure([*change, *qdisc[7:]])
+
     src, dst = root / "source", root / "dest"
     fixture(src, args.seed)
     expected = manifest(src)
@@ -145,16 +179,18 @@ def worker(args, root):
                shlex.quote(str(launcher)), "--syq-path", str(args.bin),
                "--performance-tuning", "workers=2", "--srcs-in", str(src), "--to",
                "127.0.0.1", "--into", str(dst)]
-    report = dict(scenario=args.scenario, seed=args.seed, qdisc=qdisc, attempts=[])
+    report = dict(scenario=args.scenario, seed=args.seed, seeded=seeded, qdisc=qdisc, attempts=[])
     start = time.monotonic()
     log = root / "copy.log"
     try:
-        blackout = args.scenario == "blackout-resume"
-        for interrupt in ([True, False] if blackout else [False]):
-            result = attempt(command, env, log, interrupt, start + args.timeout)
+        for interrupt in ([True, False] if args.scenario == "kill-retry" else [False]):
+            result = attempt(command, env, log, interrupt, start + args.timeout,
+                             blackout if args.scenario == "blackout" else None)
             report["attempts"].append(result)
             if result["timed_out"]:
                 raise ToolError("copy exceeded scenario timeout")
+            if args.scenario == "blackout" and not result["blackout_drops"]:
+                raise ToolError("no packets dropped during blackout")
             if result["exit_status"] == 0:
                 verify(expected, dst)
             if interrupt:
@@ -167,6 +203,7 @@ def worker(args, root):
         report["sha256"] = {name: digest for name, digest in expected.items() if digest}
     except ToolError as error:
         report["error"] = str(error)
+    report["qdisc_stats"] = qdisc_stats()
     report["elapsed_s"] = time.monotonic() - start
     report["user_us"] = sum(a["user_us"] for a in report["attempts"])
     report["sys_us"] = sum(a["sys_us"] for a in report["attempts"])
@@ -192,7 +229,7 @@ def run_scenario(args, name):
             proc.wait()
         path = root / "result.json"
         if not path.exists():
-            raise ToolError(f"{name}: namespace worker exited {status}; check unshare, ip and seeded tc netem", 2)
+            raise ToolError(f"{name}: namespace worker exited {status}; check unshare, ip and tc netem", 2)
         return json.loads(path.read_text())
 
 
@@ -200,7 +237,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True)
     parser.add_argument("--scenario", choices=[*PROFILES, "all"], default="all")
-    parser.add_argument("--seed", type=int, default=27)
+    parser.add_argument("--seed", type=int, default=27, help="fixture seed and netem seed when tc supports it")
     parser.add_argument("--json-out", type=Path)
     parser.add_argument("--scratch", type=Path, help="existing parent for disposable scenario directories")
     parser.add_argument("--timeout", type=float, default=120, help="seconds per scenario")
