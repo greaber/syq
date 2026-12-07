@@ -79,6 +79,7 @@ impl Store for Bucket {
                 size: *size,
                 last_modified: None,
                 etag: None,
+                storage_class: None,
             })
             .collect();
         let next = matching.next().map(|_| entries.last().unwrap().key.clone());
@@ -94,6 +95,7 @@ impl Store for Bucket {
                     size: self.objects[key],
                     last_modified: None,
                     etag: None,
+                    storage_class: None,
                 },
             );
         }
@@ -1229,6 +1231,7 @@ impl Store for R2Order {
                 size: *size,
                 last_modified: None,
                 etag: None,
+                storage_class: None,
             })
             .collect();
         let next = matching.next().map(|_| entries.last().unwrap().key.clone());
