@@ -45,18 +45,21 @@ const LEAF_BATCH_FILES: usize = 64;
 const LEAF_BATCH_BYTES: u64 = 128 << 10;
 
 /// The entries a removal may take, listed before something else ran (for
-/// `syq mv`, before its copy): any other entry was created since and is
-/// kept, and so is every directory that then still holds something. Each
-/// entry is a `listed_key` of its path as the removal spells it.
+/// `syq mv`, before its copy): any other entry was created or replaced
+/// since and is kept, and so is every directory that then still holds
+/// something. Each entry is the `listed_key` a dry run reported for it.
 #[derive(Debug, Default)]
 pub(crate) struct Listed(std::collections::HashSet<[u8; 16]>);
 
 /// An entry's key in a `Listed`: a hash of its path, as removal outcomes
-/// spell it, and of whether it is a directory, so that an entry replaced
-/// by one of the other kind counts as new.
-pub(crate) fn listed_key(directory: bool, path: &[u8]) -> [u8; 16] {
+/// spell it, and of the device, inode and file type it had. A file edited
+/// in place keeps its key; an entry replaced by another, such as a symlink
+/// by a file or a directory by a new directory, counts as new.
+fn listed_key(identity: Identity, path: &[u8]) -> [u8; 16] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&[u8::from(directory)]);
+    hasher.update(&identity.dev.to_le_bytes());
+    hasher.update(&identity.ino.to_le_bytes());
+    hasher.update(&identity.file_type.to_le_bytes());
     hasher.update(path);
     let mut key = [0; 16];
     key.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
@@ -72,8 +75,8 @@ impl Listed {
         self.0.iter()
     }
 
-    fn holds(&self, directory: bool, path: &[u8]) -> bool {
-        self.0.contains(&listed_key(directory, path))
+    fn holds(&self, identity: Identity, path: &[u8]) -> bool {
+        self.0.contains(&listed_key(identity, path))
     }
 }
 
@@ -478,6 +481,7 @@ fn failed_outcome(
         disposition: NativeRemoveDisposition::Failed,
         attempts: Some(attempts),
         failure: Some(removal_failure(error)),
+        listed_key: None,
     }
 }
 
@@ -493,6 +497,7 @@ fn kept_outcome(selector: u64, path: PathBytes, kind: Kind) -> NativeRemoveOutco
         disposition: NativeRemoveDisposition::Kept,
         attempts: None,
         failure: None,
+        listed_key: None,
     }
 }
 
@@ -510,6 +515,23 @@ fn removal_outcome(
         disposition,
         attempts,
         failure: None,
+        listed_key: None,
+    }
+}
+
+/// A dry run's outcome for `identity` at `path`, with the key that limits a
+/// later removal to that same entry.
+fn would_remove(selector: u64, path: PathBytes, identity: Identity) -> NativeRemoveOutcome {
+    let listed_key = Some(listed_key(identity, &path));
+    NativeRemoveOutcome {
+        listed_key,
+        ..removal_outcome(
+            selector,
+            path,
+            identity.kind(),
+            NativeRemoveDisposition::WouldRemove,
+            None,
+        )
     }
 }
 
@@ -584,6 +606,7 @@ pub(crate) fn remove_listed(
                 disposition: NativeRemoveDisposition::Missing,
                 attempts: None,
                 failure: None,
+                listed_key: None,
             }),
             selected => {
                 let kind = match &selected {
@@ -598,6 +621,7 @@ pub(crate) fn remove_listed(
                     disposition: NativeRemoveDisposition::Resolved,
                     attempts: None,
                     failure: None,
+                    listed_key: None,
                 });
                 resolved.push(selected);
             }
@@ -609,24 +633,26 @@ pub(crate) fn remove_listed(
     sink(selection_outcomes)?;
 
     // A named entry or directory that the listing does not hold was created
-    // since: keep it whole. A `--srcs-in` directory stays anyway; what it
-    // holds is checked as it is scanned.
+    // or replaced since: keep it whole. A `--srcs-in` directory stays
+    // anyway; what it holds is checked as it is scanned.
     if let Some(listed) = &listed {
         let mut kept = Vec::new();
         resolved.retain(|selected| {
-            let (selector, label, kind) = match selected {
-                ResolvedSelection::Leaf(leaf) => {
-                    (leaf.selector, &leaf.label, leaf.name.identity.kind())
-                }
-                ResolvedSelection::Directory(directory) if directory.remove_selected_directory => {
-                    (directory.selector, &directory.label, Kind::Dir)
-                }
+            let (selector, label, identity) = match selected {
+                ResolvedSelection::Leaf(leaf) => (leaf.selector, &leaf.label, leaf.name.identity),
+                ResolvedSelection::Directory(PinnedDirectory {
+                    selector,
+                    label,
+                    name: Some(name),
+                    remove_selected_directory: true,
+                    ..
+                }) => (*selector, label, name.identity),
                 _ => return true,
             };
-            if listed.holds(kind == Kind::Dir, label) {
+            if listed.holds(identity, label) {
                 return true;
             }
-            kept.push(kept_outcome(selector, label.clone(), kind));
+            kept.push(kept_outcome(selector, label.clone(), identity.kind()));
             false
         });
         if !kept.is_empty() {
@@ -731,13 +757,7 @@ fn process_leaf(pool: &Pool, leaf: PinnedLeaf) -> bool {
     } = leaf;
     let kind = name.identity.kind();
     let outcome = if pool.dry_run {
-        removal_outcome(
-            selector,
-            label,
-            kind,
-            NativeRemoveDisposition::WouldRemove,
-            None,
-        )
+        would_remove(selector, label, name.identity)
     } else {
         match remove_pinned(&name, None) {
             Ok(RemovePinnedOutcome::Removed) => removal_outcome(
@@ -836,7 +856,7 @@ fn scan_directory(pool: &Arc<Pool>, job: Arc<DirectoryJob>) {
         }
         if let Some(listed) = &job.listed {
             let label = join_label(&job.label, &component);
-            if !listed.holds(identity.is_dir(), &label) {
+            if !listed.holds(identity, &label) {
                 job.descendant_kept.store(true, Ordering::SeqCst);
                 pool.outcome(kept_outcome(job.selector, label, identity.kind()));
                 continue;
@@ -954,21 +974,25 @@ fn finish_directory(pool: &Arc<Pool>, job: Arc<DirectoryJob>) {
         remove_pinned(removal, Some(&job.directory))
     };
     match result {
+        Ok(_) if pool.dry_run => {
+            pool.outcome(would_remove(
+                job.selector,
+                job.label.clone(),
+                removal.identity,
+            ));
+            finish_parent(pool, &job, job.descendant_failed.load(Ordering::SeqCst));
+        }
         Ok(outcome) => {
-            let disposition = if pool.dry_run {
-                NativeRemoveDisposition::WouldRemove
-            } else {
-                match outcome {
-                    RemovePinnedOutcome::Removed => NativeRemoveDisposition::Removed,
-                    RemovePinnedOutcome::AlreadyAbsent => NativeRemoveDisposition::AlreadyAbsent,
-                }
+            let disposition = match outcome {
+                RemovePinnedOutcome::Removed => NativeRemoveDisposition::Removed,
+                RemovePinnedOutcome::AlreadyAbsent => NativeRemoveDisposition::AlreadyAbsent,
             };
             pool.outcome(removal_outcome(
                 job.selector,
                 job.label.clone(),
                 Kind::Dir,
                 disposition,
-                (!pool.dry_run).then(|| job.retries.load(Ordering::SeqCst) as u64 + 1),
+                Some(job.retries.load(Ordering::SeqCst) as u64 + 1),
             ));
             finish_parent(pool, &job, job.descendant_failed.load(Ordering::SeqCst));
         }

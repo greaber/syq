@@ -18,6 +18,9 @@
 //! sources meanwhile, which the copy may not have seen, stay, and so do the
 //! directories that hold them. A failed or partial copy removes nothing, and
 //! a preview only previews the removal.
+//!
+//! SIGINT, SIGTERM and SIGHUP pass on to the `syq rm` and `syq cp` it runs;
+//! once they have ended, so does `syq mv`, by the same signal.
 use crate::cli::mv::Request;
 use crate::cli::{Args, Existence, Location, Placement, SourceSelection};
 use crate::proto::OperatorSymlinkPolicy;
@@ -139,9 +142,9 @@ fn check_same_endpoint(copy: &Args) -> Result<()> {
 /// address's zone (`fe80::1%eth0`) tells two servers apart only when both
 /// name one and they differ.
 fn same_server(a: &str, b: &str) -> bool {
-    fn address(host: &str) -> Option<(std::net::IpAddr, Option<&str>)> {
+    fn address(host: &str) -> Option<(std::net::IpAddr, Option<Zone>)> {
         let (address, zone) = match host.split_once('%') {
-            Some((address, zone)) => (address, Some(zone)),
+            Some((address, zone)) => (address, Some(Zone::new(zone))),
             None => (host, None),
         };
         let address = address.parse::<std::net::IpAddr>().ok()?.to_canonical();
@@ -151,11 +154,35 @@ fn same_server(a: &str, b: &str) -> bool {
         (Some((a, a_zone)), Some((b, b_zone))) => {
             a == b
                 && match (a_zone, b_zone) {
-                    (Some(a_zone), Some(b_zone)) => a_zone.eq_ignore_ascii_case(b_zone),
+                    (Some(a_zone), Some(b_zone)) => a_zone == b_zone,
                     _ => true,
                 }
         }
         _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
+/// A link-local address's zone: an interface of this machine, by index,
+/// whether named or numbered, so that `%lo`, `%1` and `%01` are one zone
+/// where `lo` is interface 1; otherwise a name, in any case.
+#[derive(Debug, PartialEq)]
+enum Zone {
+    Index(u32),
+    Name(String),
+}
+
+impl Zone {
+    fn new(zone: &str) -> Self {
+        // SAFETY: the name is a NUL-terminated string that outlives the call.
+        let index =
+            CString::new(zone).map_or(0, |name| unsafe { libc::if_nametoindex(name.as_ptr()) });
+        if index != 0 {
+            return Self::Index(index);
+        }
+        match zone.parse() {
+            Ok(index) => Self::Index(index),
+            Err(_) => Self::Name(zone.to_ascii_lowercase()),
+        }
     }
 }
 
@@ -957,6 +984,17 @@ impl Outcome {
 }
 
 fn copy_then_remove(argv: &[OsString], request: &Request) -> Result<i32> {
+    let forwarding = signals::forward()?;
+    let result = run_children(argv, request);
+    // Every child has ended and been reaped.
+    if let Some(signal) = signals::received() {
+        drop(forwarding);
+        signals::end_by(signal);
+    }
+    result
+}
+
+fn run_children(argv: &[OsString], request: &Request) -> Result<i32> {
     if request.copy.dry_run {
         if let Some(code) = copy(argv, request)? {
             return Ok(code);
@@ -983,6 +1021,12 @@ fn copy_then_remove(argv: &[OsString], request: &Request) -> Result<i32> {
         let _ = remover.wait();
         return Ok(code);
     }
+    if signals::received().is_some() {
+        drop(ours);
+        let _ = remover.wait();
+        crate::output::diagnostic!("syq mv: interrupted after the copy, so no source was removed");
+        return Ok(1);
+    }
     let sent = ours.write_all(b"R");
     drop(ours);
     let status = remover.wait()?;
@@ -1006,14 +1050,14 @@ fn read_word(socket: &mut UnixStream, word: &mut [u8; 1]) -> io::Result<usize> {
 
 /// Start the `syq rm` that removes the sources: with `socket`, one that
 /// lists them first and then waits there for the copy (`rm --move-fd`).
-fn removal(request: &Request, socket: Option<RawFd>) -> Result<std::process::Child> {
+fn removal(request: &Request, socket: Option<RawFd>) -> Result<signals::Running> {
     let mut arguments = vec![OsString::from("rm")];
     if let Some(fd) = socket {
         arguments.push(OsString::from(format!("--move-fd={fd}")));
     }
     arguments.extend(crate::cli::mv::removal_arguments(request));
     let mut command = child(arguments, socket.into_iter().collect())?;
-    crate::process::with_inheritance_guard(|| command.spawn()).context("start syq rm")
+    signals::Running::start(&mut command, signals::REMOVAL).context("start syq rm")
 }
 
 /// Run the copy. None when it took every source; otherwise the status for
@@ -1035,7 +1079,7 @@ fn copy(argv: &[OsString], request: &Request) -> Result<Option<i32>> {
     arguments.extend(argv.iter().cloned());
     let mut command = child(arguments, vec![writer.as_raw_fd()])?;
     let mut process =
-        crate::process::with_inheritance_guard(|| command.spawn()).context("start syq cp")?;
+        signals::Running::start(&mut command, signals::COPY).context("start syq cp")?;
     drop(writer);
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1057,6 +1101,135 @@ fn copy(argv: &[OsString], request: &Request) -> Result<Option<i32>> {
         return Ok(Some(1));
     }
     Ok(None)
+}
+
+/// What `syq mv` does with SIGINT, SIGTERM and SIGHUP while its children
+/// run: pass each one on to them, so that none outlives it. The children
+/// share its process group, as ssh shares `syq cp`'s, so that they can ask
+/// for a password on the terminal; a signal from the terminal reaches them
+/// directly too, and they end their own helpers as they would anyway.
+mod signals {
+    use std::io;
+    use std::process::{Child, Command, ExitStatus};
+    use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+
+    /// The removal's slot in `CHILDREN`.
+    pub(super) const REMOVAL: usize = 0;
+    /// The copy's slot in `CHILDREN`.
+    pub(super) const COPY: usize = 1;
+
+    /// The first of these signals received, or 0.
+    static RECEIVED: AtomicI32 = AtomicI32::new(0);
+    /// The running children's process IDs, or 0.
+    static CHILDREN: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+
+    /// Passing the signals on, until dropped. A signal this process
+    /// inherited as ignored stays ignored, for it and its children.
+    pub(super) struct Forwarding {
+        _listeners: crate::process::signals::Owned<crate::process::signals::Registrations>,
+    }
+
+    pub(super) fn forward() -> io::Result<Forwarding> {
+        let mut signals = Vec::new();
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            if !crate::process::signals::inherited_is_ignored(signal)? {
+                signals.push(signal);
+            }
+        }
+        crate::process::signals::owned(&signals, || {
+            let mut registrations = crate::process::signals::Registrations::default();
+            for &signal in &signals {
+                // Only atomics and kill(2) run here.
+                let action = move || {
+                    let _ = RECEIVED.compare_exchange(0, signal, SeqCst, SeqCst);
+                    for child in &CHILDREN {
+                        let pid = child.load(SeqCst);
+                        if pid > 0 {
+                            unsafe { libc::kill(pid, signal) };
+                        }
+                    }
+                };
+                registrations.push(unsafe { signal_hook::low_level::register(signal, action) }?);
+            }
+            Ok(registrations)
+        })
+        .map(|listeners| Forwarding {
+            _listeners: listeners,
+        })
+    }
+
+    pub(super) fn received() -> Option<i32> {
+        Some(RECEIVED.load(SeqCst)).filter(|signal| *signal != 0)
+    }
+
+    /// End this process by `signal`, as it would have ended without
+    /// passing it on.
+    pub(super) fn end_by(signal: i32) -> ! {
+        let _ = signal_hook::low_level::emulate_default_handler(signal);
+        // Not reached: each of these signals ends a process by default.
+        unsafe { libc::_exit(128 + signal) }
+    }
+
+    /// A child that the signals pass on to until it is reaped, which
+    /// dropping it does too.
+    pub(super) struct Running {
+        slot: usize,
+        child: Child,
+        status: Option<ExitStatus>,
+    }
+
+    impl Running {
+        pub(super) fn start(command: &mut Command, slot: usize) -> io::Result<Self> {
+            let child = crate::process::with_inheritance_guard(|| command.spawn())?;
+            let pid = child.id() as i32;
+            CHILDREN[slot].store(pid, SeqCst);
+            // A signal that came before the child was listed.
+            if let Some(signal) = received() {
+                unsafe { libc::kill(pid, signal) };
+            }
+            Ok(Self {
+                slot,
+                child,
+                status: None,
+            })
+        }
+
+        pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
+            if let Some(status) = self.status {
+                return Ok(status);
+            }
+            // Unlisted once it has exited, but before it is reaped: until
+            // then its process ID cannot name another process.
+            loop {
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let waited = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        self.child.id() as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if waited == 0 {
+                    break;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            CHILDREN[self.slot].store(0, SeqCst);
+            let status = self.child.wait()?;
+            self.status = Some(status);
+            Ok(status)
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.wait();
+        }
+    }
 }
 
 fn read_outcome(reader: io::PipeReader) -> Outcome {
@@ -1114,12 +1287,46 @@ mod tests {
         assert!(same_server("127.0.0.1", "127.0.0.1"));
         assert!(same_server("::ffff:127.0.0.1", "127.0.0.1"));
         assert!(same_server("::FFFF:7f00:1", "127.0.0.1"));
-        assert!(same_server("fe80::1%eth0", "fe80:0:0:0:0:0:0:1%ETH0"));
+        assert!(same_server(
+            "fe80::1%syq-none0",
+            "fe80:0:0:0:0:0:0:1%SYQ-NONE0"
+        ));
         assert!(same_server("fe80::1%eth0", "fe80::1"));
         assert!(same_server("Nas", "nas"));
         assert!(!same_server("::1", "::2"));
         assert!(!same_server("fe80::1%eth0", "fe80::1%eth1"));
+        assert!(!same_server("fe80::1%syq-none0", "fe80::1%syq-none1"));
         assert!(!same_server("::ffff:127.0.0.1", "127.0.0.2"));
         assert!(!same_server("nas", "nas2"));
+    }
+
+    /// A zone names one interface by its name or its number, with or
+    /// without leading zeros.
+    #[test]
+    fn a_zone_names_an_interface_by_name_or_number() {
+        let loopback = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let name = CString::new(loopback).unwrap();
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        assert_ne!(index, 0, "{loopback}");
+        assert_eq!(Zone::new(loopback), Zone::Index(index));
+        for spelling in [
+            format!("{index}"),
+            format!("0{index}"),
+            format!("00{index}"),
+        ] {
+            assert_eq!(Zone::new(&spelling), Zone::Index(index), "{spelling}");
+            assert!(same_server(
+                &format!("fe80::1%{loopback}"),
+                &format!("fe80::1%{spelling}")
+            ));
+        }
+        assert!(!same_server(
+            &format!("fe80::1%{loopback}"),
+            &format!("fe80::1%{}", index + 1)
+        ));
     }
 }

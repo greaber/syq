@@ -1313,7 +1313,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         .as_ref()
         .map(|authority| crate::restricted::PatchStreamGate::new(authority.clone()));
     let (mut blocks, mut bytes) = (0u64, 0u64);
-    // What `NativeRemoveListed` requests have named for the next removal.
+    // What `NativeRemoveListing` requests have named for the next
+    // `NativeRemoveListed`.
     let mut removal_listing = crate::native_rm::Listed::default();
     loop {
         let waiting = server_actor.span(crate::transfer_observations::Stage::RequestWait);
@@ -1660,7 +1661,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     Err(error) => w.write_msg(&Response::Err(format!("{error:#}")))?,
                 }
             }
-            Request::NativeRemoveListed(entries) => {
+            Request::NativeRemoveListing(entries) => {
                 for entry in entries {
                     removal_listing.insert(entry);
                 }
@@ -1673,43 +1674,32 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 follow_symlinks,
                 dry_run,
                 workers,
-                listed,
+            } => w.native_remove(
+                cwd.as_deref(),
+                root.as_deref(),
+                &selections,
+                follow_symlinks,
+                dry_run,
+                workers,
+                None,
+            )?,
+            Request::NativeRemoveListed {
+                cwd,
+                root,
+                selections,
+                follow_symlinks,
+                workers,
             } => {
                 let listing = std::mem::take(&mut removal_listing);
-                let wref = std::cell::RefCell::new(&mut w);
-                let result = crate::native_rm::remove_listed(
+                w.native_remove(
                     cwd.as_deref(),
                     root.as_deref(),
                     &selections,
                     follow_symlinks,
-                    dry_run,
+                    false,
                     workers,
-                    listed.then(|| std::sync::Arc::new(listing)),
-                    &mut |messages| {
-                        for part in crate::proto::native_remove_messages(messages, |m| m.len() + 8)
-                        {
-                            wref.borrow_mut()
-                                .write_msg(&Response::NativeRemoveTrace(part))?;
-                        }
-                        Ok(())
-                    },
-                    &mut |outcomes| {
-                        for part in crate::proto::native_remove_messages(
-                            outcomes,
-                            crate::proto::NativeRemoveOutcome::size_hint,
-                        ) {
-                            wref.borrow_mut()
-                                .write_msg(&Response::NativeRemoveBatch(part))?;
-                        }
-                        Ok(())
-                    },
-                );
-                match result {
-                    Ok(()) => wref.borrow_mut().write_msg(&Response::NativeRemoveDone)?,
-                    Err(error) => wref
-                        .borrow_mut()
-                        .write_msg(&Response::EndpointError(crate::fsops::wire_error(&error)))?,
-                }
+                    Some(std::sync::Arc::new(listing)),
+                )?
             }
             Request::Scan {
                 root,
@@ -2382,6 +2372,53 @@ struct ObservedWriter<W: Write> {
     destination_results: Option<Arc<crate::restricted::RestrictedAuthority>>,
 }
 impl<W: Write> ObservedWriter<W> {
+    /// Run a native removal, limited to `listed` when given, and send its
+    /// traces, outcomes and end.
+    #[allow(clippy::too_many_arguments)]
+    fn native_remove(
+        &mut self,
+        cwd: Option<&[u8]>,
+        root: Option<&[u8]>,
+        selections: &[crate::proto::NativeRemoveSelection],
+        follow_symlinks: bool,
+        dry_run: bool,
+        workers: usize,
+        listed: Option<std::sync::Arc<crate::native_rm::Listed>>,
+    ) -> std::io::Result<()> {
+        let wref = std::cell::RefCell::new(self);
+        let result = crate::native_rm::remove_listed(
+            cwd,
+            root,
+            selections,
+            follow_symlinks,
+            dry_run,
+            workers,
+            listed,
+            &mut |messages| {
+                for part in crate::proto::native_remove_messages(messages, |m| m.len() + 8) {
+                    wref.borrow_mut()
+                        .write_msg(&Response::NativeRemoveTrace(part))?;
+                }
+                Ok(())
+            },
+            &mut |outcomes| {
+                for part in crate::proto::native_remove_messages(
+                    outcomes,
+                    crate::proto::NativeRemoveOutcome::size_hint,
+                ) {
+                    wref.borrow_mut()
+                        .write_msg(&Response::NativeRemoveBatch(part))?;
+                }
+                Ok(())
+            },
+        );
+        let w = wref.into_inner();
+        match result {
+            Ok(()) => w.write_msg(&Response::NativeRemoveDone),
+            Err(error) => w.write_msg(&Response::EndpointError(crate::fsops::wire_error(&error))),
+        }
+    }
+
     fn write_msg(&mut self, response: &Response) -> std::io::Result<()> {
         self.prepare_write(response)?;
         let _send = self

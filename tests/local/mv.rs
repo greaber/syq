@@ -469,10 +469,12 @@ fn mv_refuses_a_move_within_one_server_however_it_is_named() {
         assert!(stderr_of(&output).contains("within one server"), "{to}");
     }
 
-    // Addresses are compared as addresses, before any connection.
+    // Addresses are compared as addresses, before any connection, and
+    // zones as interfaces, named or numbered, or else as names in any case.
     for (from, to) in [
         ("[::ffff:127.0.0.1]", "127.0.0.1"),
-        ("[fe80::1%lo]", "[fe80:0:0:0:0:0:0:1%LO]:22"),
+        ("[fe80::1%1]", "[fe80:0:0:0:0:0:0:1%01]:22"),
+        ("[fe80::1%syq-none0]", "[fe80:0:0:0:0:0:0:1%SYQ-NONE0]:22"),
     ] {
         let output = verb(
             &t,
@@ -649,5 +651,189 @@ fn mv_keeps_entries_added_to_the_sources_during_the_copy() {
                 && stderr.contains("tree/later/added"),
             "remote={remote}: {stderr}"
         );
+    }
+}
+
+/// The destination server reaching the source with its own SSH access could
+/// copy from another account or server than the one the removal empties, so
+/// syq mv refuses that before connecting anywhere.
+#[test]
+fn mv_refuses_a_destination_coordinator_with_its_own_ssh_access() {
+    let t = Tmp::new();
+    write(&t.path("remote-home/tree/a"), b"a");
+    let home = t.s("remote-home");
+    let destination = t.s("remote-home/dest");
+
+    for peer_auth in ["own-credentials", "full-agent"] {
+        let output = remote_verb(
+            &t,
+            &[
+                "mv",
+                "--coordinate-at",
+                "dst",
+                "--peer-auth",
+                peer_auth,
+                "--no-tcp",
+                "--from",
+                "host-a",
+                "-C",
+                &home,
+                "tree",
+                "--to",
+                "host-b",
+                "--into",
+                &destination,
+            ],
+        )
+        .run()
+        .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{peer_auth}: {}",
+            stderr_of(&output)
+        );
+        assert!(
+            stderr_of(&output).contains(&format!(
+                "--coordinate-at dst cannot be used with --peer-auth {peer_auth}"
+            )),
+            "{peer_auth}: {}",
+            stderr_of(&output)
+        );
+    }
+
+    assert!(!t.path("rsh.log").exists(), "an SSH connection was made");
+    assert_eq!(read(&t.path("remote-home/tree/a")), b"a");
+    assert!(!t.path("remote-home/dest").exists());
+}
+
+/// A part of the sources that the removal cannot list fails the move before
+/// its copy starts, rather than staying out of the listing.
+#[test]
+fn mv_fails_before_copying_when_part_of_a_source_cannot_be_listed() {
+    if root() {
+        eprintln!("skipped: root can read an unreadable directory");
+        return;
+    }
+    let t = Tmp::new();
+    write(&t.path("tree/a"), b"a");
+    write(&t.path("tree/locked/b"), b"b");
+    // A destination that exists makes this a copy.
+    fs::create_dir_all(t.path("dest/tree")).unwrap();
+    fs::set_permissions(t.path("tree/locked"), fs::Permissions::from_mode(0o000)).unwrap();
+
+    let output = verb(&t, &["mv", "tree", "--into", "dest"]).run().unwrap();
+    fs::set_permissions(t.path("tree/locked"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stderr = stderr_of(&output);
+    assert_ne!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("tree/locked"), "{stderr}");
+    assert!(
+        stderr.contains("could not list the sources, so nothing was copied or removed"),
+        "{stderr}"
+    );
+    assert!(!t.path("dest/tree/a").exists(), "the copy ran");
+    assert_eq!(read(&t.path("tree/a")), b"a");
+    assert_eq!(read(&t.path("tree/locked/b")), b"b");
+}
+
+/// The process IDs of `parent`'s children.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn children_of(parent: u32) -> Vec<u32> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // After the command name in parentheses: the state, then the parent.
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        if fields.split_whitespace().nth(1) == Some(&parent.to_string()) {
+            children.push(pid);
+        }
+    }
+    children
+}
+
+/// A signal that syq mv receives while listing the sources, copying them,
+/// or removing them passes on to the syq rm and syq cp it runs. It waits for
+/// them, ends by that signal, and no child outlives it. Nothing is removed
+/// unless the removal had already begun.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn mv_passes_a_signal_on_and_reaps_every_child() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for (phase, signal) in [
+        ("copy", libc::SIGTERM),
+        ("listing", libc::SIGINT),
+        ("removal", libc::SIGINT),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("tree/a"), b"a");
+        write(&t.path("tree/later/b"), b"b");
+        // A destination that exists makes this a copy.
+        fs::create_dir_all(t.path("dest/tree")).unwrap();
+        let ready = t.path("ready");
+        let continuation = t.path("continue");
+        let mut command = verb(&t, &["mv", "--src-dir", "tree", "--into", "dest"]);
+        if phase == "copy" {
+            command
+                .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later")
+                .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &ready)
+                .env(
+                    "SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE",
+                    &continuation,
+                );
+        } else {
+            command
+                .env("SYQ_TEST_HOLD_MOVE_REMOVAL", phase)
+                .env("SYQ_TEST_MOVE_REMOVAL_READY_FILE", &ready)
+                .env("SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE", &continuation);
+        }
+        // Whatever the test runner ignores, these signals end processes.
+        unsafe {
+            command.pre_exec(|| {
+                for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                Ok(())
+            });
+        }
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, phase);
+        let children = children_of(child.id());
+        assert_eq!(
+            children.len(),
+            if phase == "copy" { 2 } else { 1 },
+            "{phase}: {children:?}"
+        );
+
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        let output = child.wait_with_output().unwrap();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.signal(), Some(signal), "{phase}: {stderr}");
+        for pid in children {
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "{phase}: child {pid} outlived syq mv"
+            );
+        }
+        assert_eq!(read(&t.path("tree/a")), b"a", "{phase}");
+        assert_eq!(read(&t.path("tree/later/b")), b"b", "{phase}");
+        match phase {
+            "listing" => assert!(!t.path("dest/tree/a").exists(), "{phase}: copied"),
+            "removal" => assert_eq!(read(&t.path("dest/tree/later/b")), b"b"),
+            _ => {}
+        }
     }
 }

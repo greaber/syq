@@ -310,6 +310,10 @@ pub struct NativeRemoveOutcome {
     /// and dry-run records have no attempts.
     pub attempts: Option<u64>,
     pub failure: Option<NativeRemoveFailure>,
+    /// A dry run's `WouldRemove` entry as the endpoint saw it, by
+    /// `native_rm::listed_key`, for limiting a later `NativeRemoveListed` to
+    /// that same entry.
+    pub listed_key: Option<[u8; 16]>,
 }
 
 impl NativeRemoveOutcome {
@@ -319,7 +323,7 @@ impl NativeRemoveOutcome {
                 .failure
                 .as_ref()
                 .map_or(0, |failure| failure.error.message.len())
-            + 48
+            + 64
     }
 }
 
@@ -362,7 +366,7 @@ pub enum NativeRemoveDisposition {
     AlreadyAbsent,
     Failed,
     /// Left in place because the listing a removal was limited to did not
-    /// hold it (`NativeRemove::listed`): an entry created since then.
+    /// hold it (`NativeRemoveListed`): an entry created or replaced since.
     Kept,
 }
 
@@ -1229,10 +1233,6 @@ pub enum WireRequest<Data> {
         /// Zero selects endpoint-local automatic deletion tuning. Nonzero
         /// counts remain fixed. Helpers enforce matching build identities.
         workers: usize,
-        /// Remove only the entries the `NativeRemoveListed` requests before
-        /// this one named, and directories that are empty then; keep the
-        /// rest. The connection forgets the listing afterwards.
-        listed: bool,
     },
     /// lstat each path; with `follow`, stat through symlinks instead.
     StatMany {
@@ -1713,11 +1713,24 @@ pub enum WireRequest<Data> {
         hash: ContentDigest,
         extents: Vec<SparseExtent>,
     },
-    /// Add entries to the listing that the next `NativeRemove` with
-    /// `listed` is limited to, each by `native_rm::listed_key`. A listing
-    /// larger than one request takes several. Last, so that adding it moved
-    /// no other request's tag.
-    NativeRemoveListed(Vec<[u8; 16]>),
+    /// Add entries to the listing that the next `NativeRemoveListed` is
+    /// limited to, each by the `listed_key` of a dry run's outcome. A
+    /// listing larger than one request takes several. Last, with the next
+    /// one, so that adding them moved no other request's tag.
+    NativeRemoveListing(Vec<[u8; 16]>),
+    /// `NativeRemove` without a dry run, limited to the entries that the
+    /// `NativeRemoveListing` requests before it named, as they were then,
+    /// and to directories that hold nothing else by then; the rest stays.
+    /// An empty listing removes nothing. The connection forgets the listing
+    /// afterwards. A request of its own, so that no decoder can take it for
+    /// an unlimited removal.
+    NativeRemoveListed {
+        cwd: Option<PathBytes>,
+        root: Option<PathBytes>,
+        selections: Vec<NativeRemoveSelection>,
+        follow_symlinks: bool,
+        workers: usize,
+    },
 }
 
 /// A non-fatal scan problem. `path` is where it happened, relative to the
@@ -1941,7 +1954,8 @@ impl Request {
                 | Request::NativeMap(_)
                 | Request::NativeFind(_)
                 | Request::NativeRemove { .. }
-                | Request::NativeRemoveListed(_)
+                | Request::NativeRemoveListing(_)
+                | Request::NativeRemoveListed { .. }
                 | Request::CheckOperatorDirectory { .. }
                 | Request::CheckOperatorDirectoryAncestry { .. }
                 | Request::PrepareDestinationPath { .. }
@@ -2488,14 +2502,15 @@ impl SizeHint for Request {
                     + options.target.as_ref().map_or(0, Vec::len)
                     + 128
             }
-            Request::NativeRemove { selections, .. } => {
+            Request::NativeRemove { selections, .. }
+            | Request::NativeRemoveListed { selections, .. } => {
                 selections
                     .iter()
                     .map(|selection| selection.path.len() + 8)
                     .sum::<usize>()
                     + 64
             }
-            Request::NativeRemoveListed(entries) => entries.len() * 16 + 16,
+            Request::NativeRemoveListing(entries) => entries.len() * 16 + 16,
             Request::ListDir {
                 directory,
                 confined_root,

@@ -3,7 +3,7 @@
 //! by the same parser before anything runs.
 use super::{
     parse_native_copy, reject_detached_dash_native_values, validate_native_copy_argument_order,
-    Args, IfExists, NativeCopyCommand,
+    Args, CoordinateAt, IfExists, NativeCopyCommand, PeerAuth,
 };
 use anyhow::{bail, Result};
 use clap::{parser::ValueSource, CommandFactory, ValueEnum};
@@ -126,10 +126,34 @@ pub(crate) fn parse(argv: &[OsString]) -> Result<Request> {
     if from.is_some() && given("rsh") {
         bail!("--rsh cannot be used with a source on a server, because removing the sources does not support it");
     }
-    if from.is_some_and(|from| from.starts_with("s3://")) && NAMED.iter().any(|id| given(id)) {
+    let bucket = from.is_some_and(|from| from.starts_with("s3://"));
+    if bucket && NAMED.iter().any(|id| given(id)) {
         bail!("name S3 sources with --src-dir, --src-non-dir, or --srcs-in, so that syq mv knows which keys to remove");
     }
+    // Listing the keys, copying them, and removing them would each ask the
+    // receiving machine for approval, and the copy's would say that machine
+    // may then disconnect.
+    if bucket && given("auth_from") {
+        bail!("--auth-from cannot move sources out of S3: listing, copying, and removing them would each need the receiving machine's approval; copy them with syq cp and then remove them with syq rm, or run syq mv where storage credentials are available");
+    }
     let copy = parse_native_copy(argv)?;
+    // The destination server would reach the source as its own SSH
+    // configuration says, which can be another account or server than the
+    // one this machine removes the sources from. A brokered login is bound
+    // to the account and host key this machine resolved.
+    if copy.coordinate_at == CoordinateAt::Dst
+        && matches!(
+            copy.peer_auth,
+            PeerAuth::OwnCredentials | PeerAuth::FullAgent
+        )
+    {
+        bail!(
+            "--coordinate-at dst cannot be used with --peer-auth {}: the destination server would reach the source through its own SSH configuration, possibly as another account or on another server than the one syq mv removes the sources from; use --peer-auth broker, or let the source coordinate",
+            copy.peer_auth
+                .to_possible_value()
+                .map_or_else(String::new, |value| value.get_name().to_owned())
+        );
+    }
     if copy
         .s3
         .as_ref()
@@ -176,19 +200,25 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
     // options for a local endpoint, so they go along only with a remote one.
     match request.from() {
         Some(from) if from.starts_with("s3://") => ids.extend([
-            ("auth_from", "auth-from"),
             ("s3_endpoint", "s3-endpoint"),
             ("s3_region", "s3-region"),
             ("s3_profile", "s3-profile"),
             ("s3_header", "s3-header"),
             ("s3_retries", "s3-retries"),
         ]),
-        Some(_) => ids.extend([
-            ("auth_from", "auth-from"),
-            ("syq_path", "syq-path"),
-            ("no_bootstrap", "no-bootstrap"),
-            ("pscope", "pscope"),
-        ]),
+        Some(_) => {
+            // Toward a bucket, --auth-from @NAME authorizes only the
+            // bucket: the copy reaches the server with this machine's own
+            // SSH access, and so does the removal.
+            if request.copy.s3.is_none() {
+                ids.push(("auth_from", "auth-from"));
+            }
+            ids.extend([
+                ("syq_path", "syq-path"),
+                ("no_bootstrap", "no-bootstrap"),
+                ("pscope", "pscope"),
+            ]);
+        }
         None => {}
     }
     let mut forwarded = vec![OsString::from("--any-kind")];
@@ -198,4 +228,97 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
         &ids,
     ));
     forwarded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(arguments: &[&str]) -> Result<Request> {
+        parse(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    fn removal(arguments: &[&str]) -> Vec<String> {
+        removal_arguments(&request(arguments).unwrap())
+            .into_iter()
+            .map(|argument| argument.into_string().unwrap())
+            .collect()
+    }
+
+    /// `--auth-from @NAME` names the SSH access to a server, except toward a
+    /// bucket, where it authorizes only the bucket; the removal then reaches
+    /// the server as the copy does, with this machine's own access.
+    #[test]
+    fn the_removal_takes_auth_from_only_where_it_names_ssh_access() {
+        let to_here = removal(&[
+            "--from",
+            "nas",
+            "tree",
+            "--into",
+            "dest",
+            "--auth-from",
+            "@laptop",
+        ]);
+        assert!(
+            to_here.contains(&"--auth-from=@laptop".to_owned()),
+            "{to_here:?}"
+        );
+        let to_bucket = removal(&[
+            "--from",
+            "nas",
+            "--src-dir",
+            "tree",
+            "--to",
+            "s3://bucket",
+            "--s3-region",
+            "us-east-1",
+            "--into",
+            "dest",
+            "--auth-from",
+            "@laptop",
+        ]);
+        assert!(
+            !to_bucket
+                .iter()
+                .any(|argument| argument.starts_with("--auth-from")),
+            "{to_bucket:?}"
+        );
+        assert!(to_bucket.contains(&"--on=nas".to_owned()), "{to_bucket:?}");
+    }
+
+    /// Sources in a bucket would need the receiving machine's approval three
+    /// times, and the copy's would tell it that it may disconnect.
+    #[test]
+    fn sources_in_a_bucket_cannot_move_with_auth_from() {
+        let error = request(&[
+            "--from",
+            "s3://bucket",
+            "--s3-region",
+            "us-east-1",
+            "--src-dir",
+            "tree",
+            "--into",
+            "dest",
+            "--auth-from",
+            "@laptop",
+        ])
+        .err()
+        .unwrap();
+        assert!(
+            format!("{error:#}").contains("--auth-from cannot move sources out of S3"),
+            "{error:#}"
+        );
+        // Without it, this machine's storage credentials serve every step.
+        request(&[
+            "--from",
+            "s3://bucket",
+            "--s3-region",
+            "us-east-1",
+            "--src-dir",
+            "tree",
+            "--into",
+            "dest",
+        ])
+        .unwrap();
+    }
 }

@@ -1787,7 +1787,6 @@ impl Conn for RemoteConn {
             follow_symlinks,
             dry_run,
             workers,
-            listed: false,
         })?;
         self.native_remove_outcomes(trace, sink)
     }
@@ -1807,19 +1806,17 @@ impl Conn for RemoteConn {
         let keys = listed.keys().copied().collect::<Vec<_>>();
         for chunk in keys.chunks(128 << 10) {
             self.send_expecting_ok(
-                Request::NativeRemoveListed(chunk.to_vec()),
+                Request::NativeRemoveListing(chunk.to_vec()),
                 "send the removal listing",
             )?;
         }
         drop(keys);
-        self.send(Request::NativeRemove {
+        self.send(Request::NativeRemoveListed {
             cwd: cwd.map(<[u8]>::to_vec),
             root: root.map(<[u8]>::to_vec),
             selections: selections.to_vec(),
             follow_symlinks,
-            dry_run: false,
             workers,
-            listed: true,
         })?;
         self.native_remove_outcomes(trace, sink)
     }

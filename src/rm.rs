@@ -85,18 +85,41 @@ pub(crate) fn listed_then_wait(fd: i32) -> Result<bool> {
     // SAFETY: `syq mv` passed this descriptor to this process for this
     // exchange alone; nothing else here uses or closes it.
     let mut socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    hold_move_for_test("listing")?;
     socket
         .write_all(b"L")
         .context("tell syq mv the listing is done")?;
     let mut answer = [0u8; 1];
     loop {
         match socket.read(&mut answer) {
-            Ok(1) => return Ok(answer == *b"R"),
+            Ok(1) if answer == *b"R" => {
+                hold_move_for_test("removal")?;
+                return Ok(true);
+            }
             Ok(_) => return Ok(false),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error).context("wait for syq mv's copy"),
         }
     }
+}
+
+/// Hold `rm --move-fd` before it reports its listing (`listing`) or before
+/// it removes anything (`removal`), when tests ask for that phase.
+#[cfg(debug_assertions)]
+fn hold_move_for_test(phase: &str) -> Result<()> {
+    if std::env::var_os("SYQ_TEST_HOLD_MOVE_REMOVAL").is_none_or(|held| held != phase) {
+        return Ok(());
+    }
+    crate::fsops::test_race_barrier(
+        "SYQ_TEST_MOVE_REMOVAL_READY_FILE",
+        "SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE",
+        phase,
+    )
+}
+
+#[cfg(not(debug_assertions))]
+fn hold_move_for_test(_phase: &str) -> Result<()> {
+    Ok(())
 }
 
 pub fn run(mut args: Args) -> Result<i32> {
@@ -229,9 +252,11 @@ fn print_summary(args: &Args, progress: &Progress, summary: &RemovalSummary) {
 
 /// For `rm --move-fd`: list what the selectors select now, as a dry run
 /// would remove it, then wait for `syq mv`'s copy. None when the move gave
-/// up, so nothing is to be removed.
+/// up, so nothing is to be removed. A part of the sources that cannot be
+/// listed fails the move before its copy starts.
 fn list_for_move(args: &Args, fd: i32) -> Result<Option<Arc<crate::native_rm::Listed>>> {
     let mut listed = crate::native_rm::Listed::default();
+    let mut unlisted = 0u64;
     {
         let (endpoint, selections) = endpoint_and_selections(args)?;
         let mut connection = connect_ctl(&endpoint, args)?;
@@ -245,16 +270,32 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Arc<crate::native_rm::Li
             &mut |_| Ok(()),
             &mut |outcomes| {
                 for outcome in outcomes {
-                    if outcome.disposition == NativeRemoveDisposition::WouldRemove {
-                        listed.insert(crate::native_rm::listed_key(
-                            outcome.kind == Some(Kind::Dir),
-                            &outcome.path,
-                        ));
+                    match (outcome.disposition, outcome.listed_key) {
+                        (NativeRemoveDisposition::WouldRemove, Some(key)) => listed.insert(key),
+                        (NativeRemoveDisposition::Failed, _) => {
+                            unlisted += 1;
+                            let message = outcome
+                                .failure
+                                .as_ref()
+                                .map_or("unknown error", |failure| &failure.error.message);
+                            crate::output::diagnostic!(
+                                "syq: list {:?}: {message}",
+                                String::from_utf8_lossy(&outcome.path)
+                            );
+                        }
+                        _ => {}
                     }
                 }
                 Ok(())
             },
         )?;
+    }
+    if unlisted > 0 {
+        bail!(
+            "could not list {} {} of the sources",
+            commas(unlisted),
+            if unlisted == 1 { "entry" } else { "entries" }
+        );
     }
     // The copy can take hours: wait without holding the connection.
     Ok(listed_then_wait(fd)?.then(|| Arc::new(listed)))

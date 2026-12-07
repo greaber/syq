@@ -17,13 +17,16 @@ takes no time and keeps everything about the entry, including its inode.
 
 Otherwise syq copies the sources as `syq cp` would and then removes them as
 [`syq rm`](rm.md) would. Before the copy starts, syq notes what the sources
-hold, and afterwards it removes only those entries. It removes nothing unless
-the whole copy succeeded:
+hold, and afterwards it removes only those entries; if it cannot read part of
+the sources, it stops before copying anything. It removes nothing unless the
+whole copy succeeded:
 a failed file, a refused file, or an entry the copy left out, such as a named
 pipe without `--copy-metadata=specials`, keeps every source where it was, and
 the command fails. Fix the problem and run the same command again; files that
 already reached the destination are not copied again. `--dry-run` previews the
-copy and the removal without changing anything.
+copy and the removal without changing anything. Interrupting `syq mv`, with
+Ctrl-C or a signal such as SIGTERM, stops the copy or removal it is running
+too; an interrupted copy removes nothing.
 
 The copy keeps what `syq cp` keeps: contents, modification times, and the
 permission bits of new files. Unlike GNU `mv`, it leaves out owners, extended
@@ -44,10 +47,11 @@ To move a symlink itself, name it with `--src-non-dir`; other selectors refuse
 it. With `--follow-src`, syq copies what the link names and then removes the
 link, leaving the file or directory it names where it was.
 
-Files and directories added to the sources while the copy runs stay where they
-are, and so does every directory that holds one; syq lists them when it
-finishes. The copy may or may not have taken them. A file changed during the
-copy is still removed, so don't change files while a move runs.
+Files and directories added to the sources while the copy runs, or put in
+place of ones that were there, stay where they are, and so does every directory
+that holds one; syq lists them when it finishes. The copy may or may not have
+taken them. A file changed in place during the copy is still removed, so don't
+change files while a move runs.
 
 Moving objects out of a versioned S3 bucket leaves their earlier versions in
 the bucket, where they are still stored and billed until you delete them.
@@ -189,7 +193,10 @@ link as a directory, and a destination that uses `..` after a directory that
 does not exist yet, such as `new/../file`.
 
 On S3, name each source with `--src-dir`, `--src-non-dir`, or `--srcs-in`, so
-that syq knows which keys to remove. A move within one bucket whose source and
+that syq knows which keys to remove. `--auth-from @NAME` can authorize a move
+into a bucket but not out of one, since listing, copying, and removing the
+sources would each need that machine's approval; copy them with `syq cp` and
+then remove them with `syq rm` instead. A move within one bucket whose source and
 destination overlap is refused, and so is a move within one server; run `mv`
 there instead, for example with [`syq ssh`](ssh.md). Syq counts a server named
 with another user, another port, other letter case, or another spelling of the
@@ -197,5 +204,8 @@ same address, such as `::ffff:192.0.2.1` for `192.0.2.1`, as the same server, bu
 that both ends are the same place, so don't use two names for one server in
 one move.
 
-A source on a server can't be combined with `--rsh`, and a receiving machine
-(`@NAME`) can be a destination but not a source.
+A source on a server can't be combined with `--rsh`, nor with
+`--coordinate-at dst` and `--peer-auth own-credentials` or `full-agent`: the
+destination server would then reach the source with its own SSH settings,
+possibly as another account than the one syq removes the sources from. A
+receiving machine (`@NAME`) can be a destination but not a source.

@@ -4265,7 +4265,8 @@ impl FsOps {
             | Request::NativeMap(_)
             | Request::NativeFind(_)
             | Request::NativeRemove { .. }
-            | Request::NativeRemoveListed(_)
+            | Request::NativeRemoveListing(_)
+            | Request::NativeRemoveListed { .. }
             | Request::TransportStats
             | Request::DestinationResults { .. }
             | Request::FinishDestinationResults
