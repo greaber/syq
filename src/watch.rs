@@ -3,14 +3,12 @@
 use crate::process::group::ProcessGroup;
 use crate::proto::OperatorSymlinkPolicy;
 use crate::rooted::{
-    OperatorFinalComponent, OperatorResolver, OperatorSymlinkRefused, PinnedPath, RelativePath,
-    Root, RootMetadata,
+    OperatorFinalComponent, OperatorResolver, OperatorSymlinkRefused, PinnedMissing, PinnedPath,
+    RelativePath, Root, RootMetadata,
 };
 use anyhow::{bail, ensure, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser};
-use std::collections::HashMap;
-#[cfg(target_os = "linux")]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
@@ -20,7 +18,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const ABOUT: &str = "Keep a local directory in sync as its source changes";
@@ -190,42 +190,92 @@ fn ancestry(mut directory: File) -> Result<Vec<Identity>> {
     Ok(chain)
 }
 
-/// Where a copy to the destination path writes: the directory it names, or,
-/// when it does not exist yet, the nearest existing directory above it.
+/// Existing ancestors of the directories cp would create or write into.
 struct Destination {
-    exists: bool,
-    /// That directory, then its parents (`ancestry`).
-    chain: Vec<Identity>,
+    existing: Option<Identity>,
+    ancestors: HashSet<Identity>,
 }
 
 impl Destination {
     fn resolve(path: &Path) -> Result<Self> {
-        let (directory, exists) = match OperatorResolver::resolve_process(
+        let selected = OperatorResolver::resolve_process(
             path.as_os_str().as_bytes(),
             OperatorSymlinkPolicy::Refuse,
             OperatorFinalComponent::Directory,
             true,
             &mut Vec::new(),
         )
-        .map_err(refuse_symlink)?
-        {
+        .map_err(refuse_symlink)?;
+        let mut ancestors = HashSet::new();
+        let (directory, exists) = match selected {
             PinnedPath::Directory(directory) => (directory.into_parts().0, true),
-            PinnedPath::Missing(missing) => (missing.into_parts().0, false),
+            PinnedPath::Missing(missing) => Self::resolve_missing(missing, &mut ancestors)?,
             _ => bail!("destination path is not a directory"),
         };
+        let chain = ancestry(directory)?;
+        let existing = exists.then_some(chain[0]);
+        ancestors.extend(chain);
         Ok(Self {
-            exists,
-            chain: ancestry(directory)?,
+            existing,
+            ancestors,
         })
     }
 
-    /// Whether a copy here would write inside the source tree, where
-    /// `in_source` says which directories belong to it, or replace the
-    /// source or a directory above it, which `source` lists (`ancestry`).
-    /// Each cycle would then see its own writes as changes.
-    fn overlaps(&self, source: &[Identity], in_source: impl Fn(Identity) -> bool) -> bool {
-        self.chain.iter().any(|&directory| in_source(directory))
-            || (self.exists && source.contains(&self.chain[0]))
+    fn resolve_missing(
+        missing: PinnedMissing,
+        ancestors: &mut HashSet<Identity>,
+    ) -> Result<(File, bool)> {
+        let (mut directory, components) = missing.into_parts();
+        // The resolver already found the first component missing. Model the
+        // directories cp would create until `..` reaches an existing one.
+        let mut missing_depth = 1;
+        for name in components.into_iter().skip(1) {
+            if name == b"." {
+                continue;
+            }
+            if missing_depth > 0 {
+                if name == b".." {
+                    missing_depth -= 1;
+                    if missing_depth == 0 {
+                        // cp still creates the directory it later backs out of.
+                        ancestors.extend(ancestry(directory.try_clone()?)?);
+                    }
+                } else {
+                    missing_depth += 1;
+                }
+                continue;
+            }
+            let resolver =
+                OperatorResolver::beneath(&directory, false, OperatorSymlinkPolicy::Refuse)?;
+            match resolver
+                .resolve(
+                    &name,
+                    OperatorFinalComponent::Directory,
+                    true,
+                    &mut Vec::new(),
+                )
+                .map_err(refuse_symlink)?
+            {
+                PinnedPath::Directory(child) => directory = child.into_parts().0,
+                PinnedPath::Missing(_) => missing_depth = 1,
+                _ => bail!("destination path is not a directory"),
+            }
+        }
+        Ok((directory, missing_depth == 0))
+    }
+
+    fn overlaps(&self, source: &[Identity], detector: &Detector) -> bool {
+        self.ancestors.contains(&source[0])
+            || self
+                .existing
+                .is_some_and(|directory| source.contains(&directory))
+            || match detector {
+                #[cfg(target_os = "linux")]
+                Detector::Native(native) => !native.directories.is_disjoint(&self.ancestors),
+                Detector::Poll { baseline, .. } => baseline
+                    .values()
+                    .any(|meta| meta.is_dir() && self.ancestors.contains(&(meta.dev, meta.ino))),
+            }
     }
 }
 
@@ -493,20 +543,6 @@ impl Detector {
         }
     }
 
-    /// Whether `directory` is the watched directory or one beneath it, as
-    /// last seen.
-    fn in_source(&self, root: &Root, directory: Identity) -> bool {
-        let source = root.identity();
-        directory == (source.dev, source.ino)
-            || match self {
-                #[cfg(target_os = "linux")]
-                Self::Native(native) => native.directories.contains(&directory),
-                Self::Poll { baseline, .. } => baseline
-                    .values()
-                    .any(|meta| meta.is_dir() && (meta.dev, meta.ino) == directory),
-            }
-    }
-
     fn wait(&self, timeout: Duration) -> Result<()> {
         // Bound signal latency even if the poll interval is very long.
         let timeout = timeout.min(Duration::from_millis(100));
@@ -566,8 +602,26 @@ impl Pending {
 /// another during a copy goes on to the copy, which a terminal's Ctrl-C
 /// does not reach.
 struct Stop {
-    signals: crate::process::signals::Owned<signal_hook::iterator::Signals>,
-    requested: bool,
+    requests: Arc<StopRequests>,
+    _registrations: crate::process::signals::Owned<crate::process::signals::Registrations>,
+}
+
+#[derive(Default)]
+struct StopRequests {
+    requested: AtomicBool,
+    cancel: AtomicI32,
+}
+
+impl StopRequests {
+    // Runs in the signal handler, so even two deliveries between polls
+    // request cancellation. Keep the second signal to forward to the copy.
+    fn record(&self, signal: i32) {
+        if self.requested.swap(true, Ordering::Relaxed) {
+            let _ = self
+                .cancel
+                .compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Stop {
@@ -578,35 +632,47 @@ impl Stop {
                 handled.push(signal);
             }
         }
+        let requests = Arc::new(StopRequests::default());
+        let registrations = crate::process::signals::owned(&handled, || {
+            let mut registrations = crate::process::signals::Registrations::default();
+            for &signal in &handled {
+                let requests = Arc::clone(&requests);
+                // SAFETY: the handler only performs atomic operations.
+                registrations.push(unsafe {
+                    signal_hook::low_level::register(signal, move || requests.record(signal))
+                }?);
+            }
+            Ok(registrations)
+        })?;
         Ok(Self {
-            signals: crate::process::signals::owned(&handled, || {
-                signal_hook::iterator::Signals::new(&handled)
-            })?,
-            requested: false,
+            requests,
+            _registrations: registrations,
         })
     }
 
-    fn requested(&mut self) -> bool {
-        self.requested |= self.signals.pending().next().is_some();
-        self.requested
+    fn requested(&self) -> bool {
+        self.requests.requested.load(Ordering::Relaxed)
     }
 
     /// Wait for the copy to end, passing on any stop signal after the first.
-    fn wait(&mut self, copy: &mut ProcessGroup) -> Result<std::process::ExitStatus> {
+    fn run_copy(&self, command: &mut Command) -> Result<std::process::ExitStatus> {
+        let mut copy = ProcessGroup::spawn(command)
+            .map_err(|error| fatal(format!("cannot start syq cp: {error}")))?;
+        let mut announced = false;
         loop {
             if let Some(status) = copy.poll()? {
                 return Ok(status);
             }
-            for signal in self.signals.pending() {
-                if self.requested {
-                    // The copy leads its own group and is not yet reaped.
-                    unsafe { libc::kill(-(copy.child.id() as libc::pid_t), signal) };
-                } else {
-                    self.requested = true;
-                    crate::output::diagnostic!(
-                        "syq watch: stopping after the current copy; interrupt again to cancel it"
-                    );
-                }
+            if !announced && self.requested() {
+                announced = true;
+                crate::output::diagnostic!(
+                    "syq watch: stopping after the current copy; interrupt again to cancel it"
+                );
+            }
+            let signal = self.requests.cancel.swap(0, Ordering::Relaxed);
+            if signal != 0 {
+                // The copy leads its own group and is not yet reaped.
+                unsafe { libc::kill(-(copy.child.id() as libc::pid_t), signal) };
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -624,13 +690,13 @@ impl Options {
             Err(error) => return Err(error),
         };
         let source = ancestry(root.open_directory(&RelativePath::new(b"")?)?)?;
-        if destination.overlaps(&source, |directory| detector.in_source(root, directory)) {
+        if destination.overlaps(&source, detector) {
             return Err(fatal("source and destination directories must be separate"));
         }
         Ok(())
     }
 
-    fn copy(&self, root: &Root, stop: &mut Stop) -> Result<()> {
+    fn copy(&self, root: &Root, stop: &Stop) -> Result<()> {
         // On macOS, the file syq started from may have been replaced by
         // another version, which this one cannot run.
         let mut cp = crate::process::self_command()
@@ -667,8 +733,7 @@ impl Options {
             .stdout(Stdio::null())
             .env("SYQ_TUNING_CACHE", "")
             .env("SYQ_NO_UPDATE_CHECK", "1");
-        let mut copy = ProcessGroup::spawn(&mut cp).context("run syq cp")?;
-        let status = stop.wait(&mut copy)?;
+        let status = stop.run_copy(&mut cp)?;
         ensure!(status.success(), "syq cp ended with {status}");
         Ok(())
     }
@@ -713,7 +778,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<i32> {
     let root = source_root(&options.source)
         .map_err(refuse_symlink)
         .context("open watched source")?;
-    let mut stop = Stop::new()?;
+    let stop = Stop::new()?;
     let mut detector = Detector::new(&root, options.poll_interval)?;
     options.check_destination(&root, &detector)?;
     options.event("watching", None, None)?;
@@ -767,7 +832,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<i32> {
             }
             check_source(&options.source, &root)?;
             options.check_destination(&root, &detector)?;
-            options.copy(&root, &mut stop)
+            options.copy(&root, &stop)
         });
         if let Err(error) = result {
             if is_fatal(&error) {
@@ -867,27 +932,33 @@ mod tests {
 
     #[test]
     fn destination_overlap_is_decided_by_directory_identity() {
-        let (source, above, other, sub) = ((1, 10), (1, 2), (1, 30), (1, 11));
+        let temp = crate::test_support::tempdir().unwrap();
+        let subdir = temp.path().join("sub");
+        fs::create_dir(&subdir).unwrap();
+        let sub = identity(&File::open(subdir).unwrap()).unwrap();
+        let root = source_root(temp.path()).unwrap();
+        let detector = Detector::new(&root, Some(DEFAULT_POLL)).unwrap();
+        let source = (root.identity().dev, root.identity().ino);
+        let (above, other) = ((1, 2), (1, 30));
         let source_ancestry = [source, above, (1, 1)];
-        let in_source = |directory| [source, sub].contains(&directory);
-        let at = |exists, chain: &[Identity]| Destination {
-            exists,
-            chain: chain.to_vec(),
+        let at = |exists: bool, chain: &[Identity]| Destination {
+            existing: exists.then_some(chain[0]),
+            ancestors: chain.iter().copied().collect(),
         };
         // A separate directory, existing or to be created.
-        assert!(!at(true, &[other, above, (1, 1)]).overlaps(&source_ancestry, in_source));
-        assert!(!at(false, &[other, above, (1, 1)]).overlaps(&source_ancestry, in_source));
+        assert!(!at(true, &[other, above, (1, 1)]).overlaps(&source_ancestry, &detector));
+        assert!(!at(false, &[other, above, (1, 1)]).overlaps(&source_ancestry, &detector));
         // A source directory reached through a bind mount elsewhere: its
         // parents are those of the mount point, not of the source.
-        assert!(at(true, &[sub, (2, 5), (1, 1)]).overlaps(&source_ancestry, in_source));
+        assert!(at(true, &[sub, (2, 5), (1, 1)]).overlaps(&source_ancestry, &detector));
         // A destination to be created in the source.
-        assert!(at(false, &[sub, source, above, (1, 1)]).overlaps(&source_ancestry, in_source));
+        assert!(at(false, &[sub, source, above, (1, 1)]).overlaps(&source_ancestry, &detector));
         // The source itself, or a directory above it under another name.
-        assert!(at(true, &[source, (2, 5), (1, 1)]).overlaps(&source_ancestry, in_source));
-        assert!(at(true, &[above, (2, 5), (1, 1)]).overlaps(&source_ancestry, in_source));
+        assert!(at(true, &[source, (2, 5), (1, 1)]).overlaps(&source_ancestry, &detector));
+        assert!(at(true, &[above, (2, 5), (1, 1)]).overlaps(&source_ancestry, &detector));
         // A missing destination named beside the source only shares its
         // parents, which a copy there leaves alone.
-        assert!(!at(false, &[above, (1, 1)]).overlaps(&source_ancestry, in_source));
+        assert!(!at(false, &[above, (1, 1)]).overlaps(&source_ancestry, &detector));
     }
 
     #[test]
@@ -901,21 +972,43 @@ mod tests {
         let overlaps = |path: &Path| {
             Destination::resolve(path)
                 .unwrap()
-                .overlaps(&source_ancestry, |directory| {
-                    detector.in_source(&root, directory)
-                })
+                .overlaps(&source_ancestry, &detector)
         };
         assert!(overlaps(&source.join("sub/new/deeper")));
         assert!(overlaps(&source.join("sub")));
         assert!(overlaps(temp.path()));
         assert!(!overlaps(&temp.path().join("dst")));
         let destination = Destination::resolve(&temp.path().join("dst/deeper")).unwrap();
-        assert!(!destination.exists);
-        assert_eq!(
-            destination.chain,
-            ancestry(File::open(temp.path()).unwrap()).unwrap()
-        );
-        assert_eq!(destination.chain.last(), source_ancestry.last());
+        assert_eq!(destination.existing, None);
+        let parents = ancestry(File::open(temp.path()).unwrap()).unwrap();
+        assert_eq!(destination.ancestors, parents.into_iter().collect());
+
+        assert!(overlaps(&temp.path().join("new/../src/sub/backup")));
+        assert!(overlaps(&temp.path().join("new/..")));
+        assert!(!overlaps(&temp.path().join("new/sub/../../dst")));
+        // cp would create src/sub/new before backing out to dst.
+        assert!(overlaps(&source.join("sub/new/../../../dst")));
+        assert!(!temp.path().join("new").exists());
+    }
+
+    #[test]
+    fn two_delivered_interrupts_before_a_poll_request_cancellation() {
+        let requests = StopRequests::default();
+        requests.record(libc::SIGINT);
+        assert!(requests.requested.load(Ordering::Relaxed));
+        assert_eq!(requests.cancel.load(Ordering::Relaxed), 0);
+        requests.record(libc::SIGINT);
+        requests.record(libc::SIGTERM);
+        assert_eq!(requests.cancel.load(Ordering::Relaxed), libc::SIGINT);
+    }
+
+    #[test]
+    fn failure_to_spawn_the_copy_is_fatal() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let mut command = Command::new(temp.path().join("missing-executable"));
+        let error = Stop::new().unwrap().run_copy(&mut command).unwrap_err();
+        assert!(is_fatal(&error), "{error:#}");
+        assert!(error.to_string().contains("cannot start syq cp"));
     }
 
     #[test]

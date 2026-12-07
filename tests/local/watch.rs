@@ -273,11 +273,16 @@ fn second_interrupt_cancels_the_active_copy() {
 fn replacing_an_idle_source_directory_stops_the_watcher() {
     let t = Tmp::new();
     fs::create_dir(t.path("src")).unwrap();
-    let mut watch = Watch::start(&t, &[]);
+    let mut watch = Watch::start(&t, &["--poll-interval", "1m"]);
     watch.done(1);
     fs::remove_dir(t.path("src")).unwrap();
     fs::create_dir(t.path("src")).unwrap();
     watch.exit(false);
+    assert_eq!(
+        watch.events.recv_timeout(DEADLINE),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "an idle error must not report a copy cycle"
+    );
     assert!(
         watch
             .stderr()
@@ -293,19 +298,22 @@ fn symlink_in_destination_path_stops_before_watching() {
     fs::create_dir_all(t.path("src")).unwrap();
     fs::create_dir_all(t.path("real")).unwrap();
     std::os::unix::fs::symlink("real", t.path("link")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_syq"))
-        .current_dir(&t.0)
-        .args(["watch", "src", "link/dst", "--json"])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty(), "{stderr}");
-    assert!(
-        stderr.contains("refusing to follow symlink \"link\""),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("--follow"), "{stderr}");
+    for destination in ["link/dst", "new/../link/backup", "new/../link/../dst"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&t.0)
+            .args(["watch", "src", destination, "--json", "--max-cycles", "1"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty(), "{destination}: {stderr}");
+        assert!(
+            stderr.contains("refusing to follow symlink \"link\""),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("--follow"), "{stderr}");
+        assert!(!t.path("new").exists());
+    }
 }
 
 #[test]
