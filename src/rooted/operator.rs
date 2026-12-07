@@ -623,10 +623,10 @@ impl OperatorResolver {
     ) -> Result<()> {
         let euid = unsafe { libc::geteuid() };
         match self.symlink_policy {
-            OperatorSymlinkPolicy::Refuse => bail!(
-                "refusing to follow symlink {:?} in a path you gave; {OPERATOR_SYMLINK_FOLLOW_ADVICE}",
-                String::from_utf8_lossy(component),
-            ),
+            OperatorSymlinkPolicy::Refuse => Err(OperatorSymlinkRefused {
+                component: component.to_vec(),
+            }
+            .into()),
             OperatorSymlinkPolicy::TrustedOwner
                 if !operator_symlink_owner_is_trusted(metadata.uid, euid) =>
             {

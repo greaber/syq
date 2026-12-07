@@ -69,6 +69,26 @@ const PROFILE_KNOWN: u16 = 1 << 8;
 
 pub(crate) const OPERATOR_SYMLINK_FOLLOW_ADVICE: &str = "pass --follow-src for source paths, --follow-dst for destination paths, or --follow for all the paths you give";
 
+/// A symlink in a path the operator gave, which the refusing policy does
+/// not follow. Its own type lets a command without the follow options give
+/// other advice.
+#[derive(Debug)]
+pub(crate) struct OperatorSymlinkRefused {
+    pub(crate) component: Vec<u8>,
+}
+
+impl std::fmt::Display for OperatorSymlinkRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "refusing to follow symlink {:?} in a path you gave; {OPERATOR_SYMLINK_FOLLOW_ADVICE}",
+            String::from_utf8_lossy(&self.component)
+        )
+    }
+}
+
+impl std::error::Error for OperatorSymlinkRefused {}
+
 /// Stable identity of an opened root. Independent helper processes can reopen
 /// the configured path and require this identity before serving requests.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
