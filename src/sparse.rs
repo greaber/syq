@@ -528,7 +528,9 @@ mod tests {
     fn dense_files_and_cached_data_extents_leave_the_seek_position_untouched() {
         use std::io::{Seek, SeekFrom};
         let directory = crate::test_support::tempdir().unwrap();
-        let data = vec![0x51; 64 << 10];
+        // Incompressible data keeps the dense fixture on the no-probe path.
+        let mut data = vec![0; 64 << 10];
+        blake3::Hasher::new().finalize_xof().fill(&mut data);
         for sparse in [false, true] {
             let path = directory.path().join(sparse.to_string());
             std::fs::write(&path, &data).unwrap();

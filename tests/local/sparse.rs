@@ -611,6 +611,12 @@ fn sparse_wire_holes_follow_destination_allocation_mode_without_fallocate() {
         len,
         &[(4096, b"start"), (len - 4096, b"end")],
     );
+    // Transparent compression can store even explicit zero writes as holes.
+    let control = t.path("dense-control");
+    fs::write(&control, &data).unwrap();
+    let control = fs::File::open(control).unwrap();
+    control.sync_all().unwrap();
+    let dense_writes_allocate = control.metadata().unwrap().blocks() * 512 >= len;
     for path in ["ranges", "streaming"] {
         for sparse in [false, true] {
             let destination = t.s(&format!("dest-{path}-{sparse}"));
@@ -634,10 +640,12 @@ fn sparse_wire_holes_follow_destination_allocation_mode_without_fallocate() {
                 let file = fs::File::open(dst).unwrap();
                 file.sync_all().unwrap();
                 let allocated = file.metadata().unwrap().blocks() * 512;
-                assert!(
-                    allocated >= len,
-                    "{path}: {allocated} allocated for {len} bytes"
-                );
+                if dense_writes_allocate {
+                    assert!(
+                        allocated >= len,
+                        "{path}: {allocated} allocated for {len} bytes"
+                    );
+                }
                 assert!(read(dst) == data);
             }
         }
