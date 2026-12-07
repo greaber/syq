@@ -261,6 +261,15 @@ inspect the new code independently first. Review completion does not override
 `AGENTS.md` merge rules, unresolved tradeoffs, or failed checks. These are
 workflow instructions, not a sandbox around the agents.
 
+When triage completes a review or a request reaches its round limit, the tool
+waits up to one minute for the reviewer process group to exit, then removes its
+clean, detached checkout. This also frees the checkout’s ignored `target/` and
+Python bytecode caches. External build directories and the published reports,
+logs, and dispositions stay available. If cleanup finds local work, a possible
+review stash, or a checkout it cannot identify as its own (including one
+created by an older version), `review status` gives the reason in
+`worktree_retained`.
+
 `review stop-loop REVIEW_ID --agent NAME` prevents continuation without stopping
 a running reviewer process; use `review stop` for that. A running reviewer may
 still submit its report, but the submission does not restart the loop. The
