@@ -208,17 +208,52 @@ impl Engine {
         checksums: bool,
     ) -> Result<Option<(Object, HeadObjectOutput)>> {
         let _slot = self.tuning.requests.acquire().await;
-        let Some(output) = client::copy_head_output(
+        client::copy_head_output(
             &self.client,
             bucket,
             key,
             checksums.then_some(&self.checksum_unsupported),
         )
         .await?
-        else {
-            return Ok(None);
+        .map(|output| Ok((client::from_head(key, &output)?, output)))
+        .transpose()
+    }
+
+    /// Read a source object, pinned to `--s3-version-id` when given. With
+    /// `checksums`, also ask for the provider's checksums, like
+    /// [`Self::copy_head`] in a server copy and like a download's comparison
+    /// HEAD otherwise.
+    pub(super) async fn source_head(
+        &self,
+        key: &str,
+        checksums: bool,
+    ) -> Result<Option<(Object, HeadObjectOutput)>> {
+        let _slot = self.tuning.requests.acquire().await;
+        let bucket = self
+            .options
+            .route
+            .source_bucket()
+            .unwrap_or(&self.options.bucket);
+        let purpose = if self.options.route.is_server_copy() {
+            client::HeadPurpose::ServerCopy
+        } else {
+            client::HeadPurpose::Comparison
         };
-        Ok(Some((client::from_head(key, &output)?, output)))
+        let output = client::version_head_output(
+            &self.client,
+            bucket,
+            key,
+            self.options.source_version.as_deref(),
+            checksums.then_some(&self.checksum_unsupported),
+            purpose,
+        )
+        .await?;
+        output
+            .map(|output| {
+                client::check_archive(key, output.storage_class(), output.restore())?;
+                Ok((client::from_head(key, &output)?, output))
+            })
+            .transpose()
     }
 
     pub(super) async fn server_copy(self: Arc<Self>) -> Result<()> {
@@ -352,7 +387,7 @@ impl Engine {
         let source = async {
             match job.copy_source.take() {
                 Some(source) => Ok(Some(*source)),
-                None => self.copy_head(source_bucket, &job.key, comparable).await,
+                None => self.source_head(&job.key, comparable).await,
             }
         };
         let (source, existing) = tokio::try_join!(source, destination)?;
@@ -445,7 +480,7 @@ impl Engine {
                 && checksums_could_decide(&source, old)
                 && full_object_checksums(old_head).iter().any(Option::is_some)
             {
-                match self.copy_head(source_bucket, &job.key, true).await {
+                match self.source_head(&job.key, true).await {
                     Ok(Some((now, head))) if now.etag == source.etag && now.size == source.size => {
                         Some(head)
                     }

@@ -219,7 +219,11 @@ struct BulkResponses {
 impl HttpConnector for BulkResponses {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         assert_eq!(request.method(), "POST");
+        use base64::Engine;
+        use md5::{Digest, Md5};
         let body = std::str::from_utf8(request.body().bytes().unwrap()).unwrap();
+        let md5 = base64::engine::general_purpose::STANDARD.encode(Md5::digest(body));
+        assert_eq!(request.headers().get("content-md5"), Some(md5.as_str()));
         let value = |object: &str, tag: &str| {
             object
                 .split_once(&format!("<{tag}>"))
@@ -270,7 +274,7 @@ impl HttpConnector for BulkResponses {
     }
 }
 
-fn bulk_client(transport: BulkResponses) -> Client {
+fn bulk_client(transport: impl HttpConnector + Clone + 'static) -> Client {
     Client::from_conf(
         aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
@@ -415,5 +419,113 @@ async fn bulk_retry_backoff_observes_cancellation_and_does_not_repeat_transport_
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].as_ref().unwrap_err().attempts, 1);
         task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bulk_delete_splits_2500_keys_at_the_service_limit() {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let client = bulk_client(BulkResponses {
+        calls: calls.clone(),
+        transport_failure: false,
+    });
+    let items = (0..2500).collect::<Vec<_>>();
+    let mut keys = Vec::new();
+    Deleter {
+        client: &client,
+        bucket: "bucket",
+        individual: false,
+        retries: 0,
+        concurrency: crate::deletion::Concurrency::filesystem(1),
+    }
+    .run(
+        &items,
+        identify,
+        || Ok(()),
+        |i, outcome| {
+            assert_eq!(outcome.unwrap(), 1);
+            keys.push(*i);
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(keys, items);
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        [1000, 1000, 500]
+    );
+}
+
+#[derive(Clone, Debug)]
+struct Unsupported {
+    status: u16,
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+}
+impl HttpConnector for Unsupported {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let response = if request.method() == "POST" {
+            self.requests.lock().unwrap().push("POST".into());
+            HttpResponse::new(
+                self.status.try_into().unwrap(),
+                SdkBody::from("<Error><Code>NotImplemented</Code></Error>"),
+            )
+        } else {
+            assert_eq!(request.method(), "DELETE");
+            let url = url::Url::parse(request.uri()).unwrap();
+            let version = url
+                .query_pairs()
+                .find(|(k, _)| k == "versionId")
+                .unwrap()
+                .1
+                .into_owned();
+            self.requests
+                .lock()
+                .unwrap()
+                .push(format!("{} {version}", url.path()));
+            HttpResponse::new(204.try_into().unwrap(), SdkBody::empty())
+        };
+        HttpConnectorFuture::new(async move { Ok(response) })
+    }
+}
+
+#[tokio::test]
+async fn only_http_501_falls_back_to_individual_versioned_deletes() {
+    for status in [501, 403, 500] {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client = bulk_client(Unsupported {
+            status,
+            requests: requests.clone(),
+        });
+        let mut outcomes = Vec::new();
+        Deleter {
+            client: &client,
+            bucket: "bucket",
+            individual: false,
+            retries: 0,
+            concurrency: crate::deletion::Concurrency::filesystem(1),
+        }
+        .run(
+            &[0, 1],
+            identify,
+            || Ok(()),
+            |_, outcome| outcomes.push(outcome.is_ok()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcomes, [status == 501; 2]);
+        let requests = requests.lock().unwrap();
+        if status == 501 {
+            assert_eq!(
+                &requests[..],
+                ["POST", "/bucket/key0 v0", "/bucket/key1 v1"]
+            );
+        } else {
+            assert_eq!(&requests[..], ["POST"]);
+        }
     }
 }

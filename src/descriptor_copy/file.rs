@@ -35,7 +35,7 @@ impl Session {
             Operation::Finish { entry, .. } | Operation::Abort { entry } => *entry,
         };
         let mut file = slot.entries.remove(&entry);
-        let result = FileSession::handle(&mut file, operation, descriptors, ops);
+        let result = FileSession::handle(&mut file, operation, Some(descriptors), ops);
         if let Some(file) = file {
             slot.entries.insert(entry, file);
         }
@@ -300,7 +300,7 @@ impl FileSession {
     pub(crate) fn handle(
         slot: &mut Option<Self>,
         operation: &Operation,
-        descriptors: &crate::descriptor_broker::DescriptorSessionSlot,
+        descriptors: Option<&crate::descriptor_broker::DescriptorSessionSlot>,
         ops: &mut crate::fsops::FsOps,
     ) -> Result<Response> {
         let result = (|| match operation {
@@ -396,6 +396,11 @@ impl FileSession {
                 }
                 let mut stream = Self::open(selected, *write, *metadata, source_meta.clone(), ops)?;
                 let size = (!*write).then_some(stream.original.len());
+                let Some(descriptors) = descriptors else {
+                    // In-process readers write directly into the same private stage.
+                    *slot = Some(stream);
+                    return Ok(Response::Ok);
+                };
                 let ticket = descriptors.register_stream(stream.file.try_clone()?, *write)?;
                 stream.registration = Some(Registration {
                     slot: descriptors.clone(),
@@ -550,6 +555,53 @@ impl FileSession {
         }
         result
     }
+}
+
+/// Stream directly into a local destination using the same placement checks,
+/// private stage and publication path as descriptor downloads.
+pub(crate) fn write_local_stream(
+    args: &crate::cli::Args,
+    path: &[u8],
+    placement: &StreamPlacement,
+    source_meta: Option<crate::proto::Meta>,
+    write: impl FnOnce(&mut File) -> Result<u64>,
+) -> Result<Option<u64>> {
+    let mut slot = None;
+    let mut ops = crate::fsops::FsOps::default();
+    let mut metadata = super::metadata::Policy::new(args);
+    // Keep and --as-new also protect against a file arriving during the GET.
+    if args.ignore_existing
+        || (placement.name.is_none() && placement.existence == crate::cli::Existence::New)
+    {
+        metadata.if_exists = Some(crate::cli::IfExists::Error);
+    }
+    let open = Operation::Open {
+        entry: 0,
+        dry_run: args.dry_run,
+        only_new: args.ignore_existing,
+        only_existing: args.existing,
+        path: path.into(),
+        write: true,
+        follow: args.native_follow_dst,
+        root: None,
+        placement: placement.clone(),
+        settings: Settings::default(),
+        metadata,
+        source_meta,
+    };
+    if let Response::DescriptorInspected { .. } =
+        FileSession::handle(&mut slot, &open, None, &mut ops)?
+    {
+        return Ok(None);
+    }
+    let size = write(&mut slot.as_mut().context("missing local download stage")?.file)?;
+    FileSession::handle(
+        &mut slot,
+        &Operation::Finish { entry: 0, size },
+        None,
+        &mut ops,
+    )?;
+    Ok(Some(size))
 }
 
 /// A destination's final metadata and the flags selecting it: `base`, with

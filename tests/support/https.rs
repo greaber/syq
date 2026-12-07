@@ -113,6 +113,11 @@ impl Server {
                         .lock()
                         .unwrap()
                         .push((request.clone(), body.clone()));
+                    if request.starts_with("HEAD /downgrade ") {
+                        write!(tls, "HTTP/1.1 302 Found\r\nLocation: http://{address}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        tls.flush().unwrap();
+                        break;
+                    }
                     let (status, response) = if let Some(root) = &files {
                         let path = request.split(' ').nth(1).unwrap_or_default();
                         let name = path.rsplit('/').next().unwrap_or_default();

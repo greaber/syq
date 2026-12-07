@@ -2071,6 +2071,7 @@ mod coordinator_argv_roundtrip {
             // internal launcher env, signed grant, or non-cp commands):
             // assert they stay at their defaults on the reparsed coordinator.
             descriptor_copy,
+            http_source,
             stream_mapping_fd,
             stream_concurrency,
             s3_metadata,
@@ -2336,6 +2337,7 @@ mod coordinator_argv_roundtrip {
             let new_s3 = s3.as_ref().expect("storage route must round-trip");
             assert_eq!(new_s3.bucket, orig_s3.bucket, "{}", ctx());
             assert_eq!(new_s3.route, orig_s3.route, "{}", ctx());
+            assert_eq!(new_s3.source_version, orig_s3.source_version, "{}", ctx());
             assert_eq!(new_s3.retries, orig_s3.retries, "{}", ctx());
             assert_eq!(
                 new_s3.directory_markers,
@@ -2377,6 +2379,7 @@ mod coordinator_argv_roundtrip {
 
         // 3. Out-of-band / local-only / non-cp fields stay at defaults.
         assert!(descriptor_copy.is_none());
+        assert!(http_source.is_none());
         assert!(stream_mapping_fd.is_none());
         assert_eq!(*stream_concurrency, 4);
         assert!(!s3_metadata.active());
@@ -2736,6 +2739,24 @@ mod coordinator_argv_roundtrip {
             CaseOptions {
                 coordinator_at_dst: true,
                 relay_results: true,
+                ..Default::default()
+            },
+        ));
+
+        record(round_trip_case(
+            &os(&[
+                "cp",
+                "--from",
+                "s3://bucket",
+                "dataset/object",
+                "--s3-version-id=v+1",
+                "--to",
+                "server",
+                "--into",
+                "/data",
+            ]),
+            CaseOptions {
+                coordinator_at_dst: true,
                 ..Default::default()
             },
         ));

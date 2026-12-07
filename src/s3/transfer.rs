@@ -2302,29 +2302,19 @@ impl Engine {
                 let mut copy_source = None;
                 let mut exact = None;
                 if !selector.0.is_empty() && !prefix {
-                    if self.options.route.is_server_copy() {
-                        copy_source = self.copy_head(source_bucket, &selector.0, false).await?;
-                        exact = copy_source.as_ref().map(|(object, _)| object.clone());
-                    } else {
-                        let ask_checksums = self.uses_provider_checksums();
-                        let _slot = self.tuning.requests.acquire().await;
-                        exact = client::head_with_checksums(
-                            &self.client,
-                            source_bucket,
-                            &selector.0,
-                            ask_checksums.then_some(&self.checksum_unsupported),
-                        )
-                        .await?;
+                    // A download compares the exact source with an existing
+                    // file; a server copy reads its checksums later if needed.
+                    let ask_checksums =
+                        !self.options.route.is_server_copy() && self.uses_provider_checksums();
+                    let mut source = self.source_head(&selector.0, ask_checksums).await?;
+                    if source.is_none() && self.args.native_mapping.is_some() {
+                        source = self.source_head(&format!("{}/", selector.0), false).await?;
                     }
-                    if exact.is_none() && self.args.native_mapping.is_some() {
-                        let marker = format!("{}/", selector.0);
-                        if self.options.route.is_server_copy() {
-                            copy_source = self.copy_head(source_bucket, &marker, false).await?;
-                            exact = copy_source.as_ref().map(|(object, _)| object.clone());
-                        } else {
-                            let _slot = self.tuning.requests.acquire().await;
-                            exact = client::head(&self.client, source_bucket, &marker).await?;
-                        }
+                    if self.options.route.is_server_copy() {
+                        exact = source.as_ref().map(|(object, _)| object.clone());
+                        copy_source = source;
+                    } else {
+                        exact = source.map(|(object, _)| object);
                     }
                 }
                 Ok::<_, anyhow::Error>((selector, exact, copy_source))
@@ -2409,6 +2399,9 @@ impl Engine {
                 if expected_hash.is_some() && object.kind() != ObjectKind::File {
                     bail!("an expected hash requires a regular file");
                 }
+            }
+            if self.options.source_version.is_some() && exact.is_none() {
+                bail!("--s3-version-id: the requested version of object {key:?} was not found");
             }
             let objects: Box<dyn Iterator<Item = Result<_>> + Send + '_> =
                 if let Some(exact) = exact {
@@ -2660,7 +2653,6 @@ impl Engine {
         if self.options.route.is_server_copy() {
             if track_empty_markers && undecided_where.iter().any(|&undecided| undecided) {
                 self.resolve_empty_marker_candidates(
-                    source_bucket,
                     &mut out,
                     &undecided_where,
                     &mut selected_paths,
@@ -2699,7 +2691,6 @@ impl Engine {
 
     async fn resolve_empty_marker_candidates(
         &self,
-        source_bucket: &str,
         out: &mut Vec<Download>,
         undecided_where: &[bool],
         selected_paths: &mut Vec<String>,
@@ -2759,7 +2750,7 @@ impl Engine {
                 .into_iter()
                 .map(|(idx, key, expr_path)| async move {
                     self.check_cancelled()?;
-                    let fetched = self.copy_head(source_bucket, &key, false).await?;
+                    let fetched = self.source_head(&key, false).await?;
                     let Some((source, head)) = fetched else {
                         return Ok::<_, anyhow::Error>((idx, None));
                     };
@@ -2913,13 +2904,13 @@ impl Engine {
                     .set_range((job.size > part_size).then(|| format!("bytes=0-{}", part_size - 1)))
                     .send()
                     .await
-                    .map_err(|e| e.into_service_error())
-                    .context("S3 GET failed")?,
+                    .map_err(client::get_error)?,
             )
         } else {
             None
         };
         let object = if let Some(output) = &initial {
+            client::check_get(&job.key, self.options.source_version.as_deref(), output)?;
             let object = client::from_get(&job.key, job.size, part_size, output)?;
             if let Some(known) = job.source_object.as_deref() {
                 anyhow::ensure!(
@@ -2935,15 +2926,10 @@ impl Engine {
             // its slot is free again before a transfer takes one.
             let ask_checksums = self.uses_provider_checksums()
                 && existing.is_some_and(|m| m.is_file() && m.len == job.size);
-            let _slot = self.tuning.requests.acquire().await;
-            client::head_with_checksums(
-                &self.client,
-                &self.options.bucket,
-                &job.key,
-                ask_checksums.then_some(&self.checksum_unsupported),
-            )
-            .await?
-            .context("S3 source disappeared after listing")?
+            self.source_head(&job.key, ask_checksums)
+                .await?
+                .map(|(object, _)| object)
+                .context("S3 source disappeared after listing")?
         };
         job.kind = object.kind();
         if self.args.expressions.active() {
@@ -3835,7 +3821,8 @@ impl Engine {
         let body = match initial {
             Some(body) => body,
             None => {
-                self.client
+                let response = self
+                    .client
                     .get_object()
                     .bucket(&self.options.bucket)
                     .key(&object.key)
@@ -3843,8 +3830,13 @@ impl Engine {
                     .set_version_id(object.version.clone())
                     .send()
                     .await
-                    .map_err(|e| e.into_service_error())?
-                    .body
+                    .map_err(client::get_error)?;
+                client::check_get(
+                    &object.key,
+                    self.options.source_version.as_deref(),
+                    &response,
+                )?;
+                response.body
             }
         };
         let mut bytes = Vec::new();
@@ -4069,7 +4061,8 @@ impl Engine {
             .set_version_id(object.version.clone())
             .send()
             .await
-            .map_err(|e| e.into_service_error())?;
+            .map_err(client::get_error)?;
+        client::check_get(&object.key, self.options.source_version.as_deref(), &output)?;
         let mut body = output.body.into_async_read();
         let mut buffer = super::file_body::scratch();
         let mut hash = algorithm.hasher();

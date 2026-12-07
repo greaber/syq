@@ -319,6 +319,11 @@ impl Engine {
                             if retryable(&e) {
                                 retry_delay = Some(crate::s3::retry::error_delay(attempt, &e));
                                 anyhow::Error::new(e.into_service_error())
+                            } else if e
+                                .as_service_error()
+                                .is_some_and(|e| e.is_invalid_object_state())
+                            {
+                                Permanent(client::get_error(e).to_string()).into()
                             } else if crate::s3::retry::permanent(&e) {
                                 // Fail with the message a retried failure ends with.
                                 unanswerable = true;
@@ -331,6 +336,12 @@ impl Engine {
                                 .into()
                             }
                         })?;
+                    client::check_get(
+                        &object.key,
+                        self.options.source_version.as_deref(),
+                        &response,
+                    )
+                    .map_err(|error| Permanent(error.to_string()))?;
                     answered = true;
                     if response.content_length() != Some(attempt_length as i64)
                         || response.e_tag() != Some(object.etag.as_str())

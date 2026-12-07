@@ -201,3 +201,23 @@ fn s3_upload_and_download_share_system_trust() {
         .iter()
         .any(|(request, _)| request.starts_with("GET /bucket/object")));
 }
+
+#[test]
+fn http_source_refuses_https_downgrade_before_sending_another_request() {
+    let temp = test_support::tempdir().unwrap();
+    let server = Server::start("127.0.0.1");
+    let ca = temp.path().join("ca.pem");
+    std::fs::write(&ca, &server.ca).unwrap();
+    let output = server
+        .command(temp.path(), &ca)
+        .args(["cp", &format!("{}/downgrade", server.url()), "--as", "copy"])
+        .capture_output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("HTTPS to HTTP"),
+        "{output:?}"
+    );
+    assert!(!temp.path().join("copy").exists());
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}

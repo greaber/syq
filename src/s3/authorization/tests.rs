@@ -11,6 +11,7 @@ fn approval() -> Request {
             descendants: true,
         }],
         source: None,
+        source_version: None,
         removal: None,
         acl: BTreeMap::new(),
         upload: true,
@@ -1233,4 +1234,66 @@ fn a_failed_exchange_fails_every_waiting_request() {
     assert_eq!(authorizer.join().unwrap(), [(1, 1)]);
     assert_eq!(prepared(&authorization), 0);
     assert!(authorization.finish_preparation().is_err());
+}
+
+#[test]
+fn pinned_download_and_copy_sign_only_the_selected_source_version() {
+    let parse = |argv: &[&str]| {
+        let args = crate::cli::Args::parse_args(
+            &argv
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        request_for(&args, args.s3.as_ref().unwrap()).unwrap()
+    };
+    let download = parse(&[
+        "cp",
+        "--from",
+        "s3://src",
+        "key",
+        "--as",
+        "out",
+        "--s3-version-id",
+        "v+1",
+    ]);
+    download.validate().unwrap();
+    let get = Unsigned::new("GET", "key");
+    assert!(download.permits(&get).is_err());
+    assert!(download
+        .permits(&get.clone().query("versionId", "other"))
+        .is_err());
+    download.permits(&get.query("versionId", "v+1")).unwrap();
+    assert!(download
+        .permits(&Unsigned::new("HEAD", "key/child").query("versionId", "v+1"))
+        .is_err());
+    let copy = parse(&[
+        "cp",
+        "--from",
+        "s3://src",
+        "key",
+        "--to",
+        "s3://dst",
+        "--as",
+        "out",
+        "--s3-version-id",
+        "v+1",
+    ]);
+    copy.validate().unwrap();
+    copy.permits(&Unsigned::new("HEAD", "out")).unwrap();
+    for (header, allowed) in [
+        ("src/key", false),
+        ("src/key?versionId=v%2B1", true),
+        ("src/key?versionId=v+1", false),
+        ("src/key?versionId=v%2B1&versionId=other", false),
+        ("src/key/child?versionId=v%2B1", false),
+    ] {
+        assert_eq!(
+            copy.permits(&Unsigned::new("PUT", "out").header("x-amz-copy-source", header))
+                .is_ok(),
+            allowed,
+            "{header}"
+        );
+    }
 }

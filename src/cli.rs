@@ -177,6 +177,8 @@ pub enum CoordinateAt {
 )]
 pub struct Args {
     #[arg(skip)]
+    pub(crate) http_source: Option<crate::http_source::Plan>,
+    #[arg(skip)]
     pub(crate) descriptor_copy: Option<crate::descriptor_copy::Plan>,
     #[arg(skip)]
     pub(crate) stream_mapping_fd: Option<i32>,
@@ -2653,6 +2655,7 @@ fn parse_descriptor_copy(
                 | "s3_profile"
                 | "s3_header"
                 | "s3_write_header"
+                | "s3_version_id"
                 | "s3_retries"
                 | "auth_from"
                 | "performance_tuning"
@@ -2904,6 +2907,120 @@ fn parse_descriptor_copy(
     Ok(args)
 }
 
+fn http_url(path: &OsStr) -> bool {
+    [b"http://".as_slice(), b"https://"].iter().any(|prefix| {
+        path.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    })
+}
+
+fn http_source_url(copy: &NativeCopyFields) -> Result<Option<url::Url>> {
+    if copy.to.as_ref().is_some_and(|s| http_url(s.as_ref()))
+        || (copy.to.is_none() && copy.placements().into_iter().flatten().any(|p| http_url(p)))
+    {
+        bail!("HTTP(S) URLs are read-only sources; choose a filesystem destination");
+    }
+    let selectors = copy.selection.source.selectors();
+    let count: usize = selectors.iter().map(|paths| paths.len()).sum();
+    let raw = if let Some(from) = &copy.selection.from {
+        if !http_url(from.as_ref()) {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            count == 0,
+            "an HTTP(S) URL selects one resource; omit additional source paths"
+        );
+        OsStr::new(from)
+    } else {
+        let Some((kind, raw)) = SOURCE_SELECTORS
+            .iter()
+            .zip(selectors)
+            .find_map(|(kind, paths)| paths.iter().find(|p| http_url(p)).map(|raw| (kind, raw)))
+        else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            count == 1 && kind.names_non_directory(),
+            "an HTTP(S) URL must be the only source and cannot select a directory"
+        );
+        raw.as_os_str()
+    };
+    let url = url::Url::parse(raw.to_str().context("HTTP source URL must be UTF-8")?)
+        .context("invalid HTTP source URL")?;
+    crate::http_source::validate(&url)?;
+    Ok(Some(url))
+}
+
+fn parse_http_copy(
+    parsed: NativeCopyCommand,
+    matches: &clap::ArgMatches,
+    url: url::Url,
+) -> Result<Args> {
+    for argument in NativeCopyCommand::command().get_arguments() {
+        let id = argument.get_id().as_str();
+        if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine)
+            && !matches!(
+                id,
+                "from"
+                    | "dry_run"
+                    | "quiet"
+                    | "no_progress"
+                    | "verbose"
+                    | "if_exists"
+                    | "existing"
+                    | "follow_dst"
+            )
+            && placement_option(id).is_none()
+            && source_selector(id).is_none()
+        {
+            bail!(
+                "--{} is unsupported for an HTTP(S) source; use one URL and a local destination",
+                argument.get_long().unwrap_or(id)
+            );
+        }
+    }
+    let copy = parsed.copy;
+    let (option, path) = PLACEMENT_OPTIONS
+        .iter()
+        .zip(copy.placements())
+        .find_map(|(option, path)| path.as_ref().map(|p| (option, p)))
+        .context("HTTP download requires --as FILE or --into DIR")?;
+    let name = if option.placement == Placement::Into {
+        let segment = url
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .filter(|s| !s.is_empty())
+            .context("HTTP source URL has no filename; use --as FILE")?;
+        let name: Vec<_> = percent_encoding::percent_decode_str(segment).collect();
+        anyhow::ensure!(
+            name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0),
+            "HTTP source URL has no safe filename; use --as FILE"
+        );
+        Some(name)
+    } else {
+        None
+    };
+    anyhow::ensure!(
+        !path.is_empty() && !path.as_bytes().contains(&0),
+        "invalid HTTP download destination"
+    );
+    let mut args = native_engine_defaults();
+    args.http_source = Some(crate::http_source::Plan {
+        url,
+        destination: path.as_bytes().to_vec(),
+        placement: crate::descriptor_copy::StreamPlacement {
+            name,
+            existence: option.existence,
+        },
+    });
+    args.interface = Interface::NativeCp;
+    args.native_follow_dst = copy.follow_dst;
+    apply_native_copy_operational(&mut args, copy.operational, matches)?;
+    args.times = false; // Last-Modified is optional.
+    Ok(args)
+}
+
 fn parse_native_copy(argv: &[OsString]) -> Result<Args> {
     parse_native_copy_with(argv, SourceProbe::Filesystem)
 }
@@ -2950,6 +3067,9 @@ fn parse_native_copy_with_env(
     })?;
     validate_native_copy_argument_order(&matches)?;
     let parsed = NativeCopyCommand::from_arg_matches(&matches)?;
+    if let Some(url) = http_source_url(&parsed.copy)? {
+        return parse_http_copy(parsed, &matches, url);
+    }
     let stream = selected_stream_source(&parsed.copy, sources)?;
     if parsed.copy.src_fd.is_some() || parsed.copy.as_fd.is_some() || stream.is_some() {
         return parse_descriptor_copy(parsed, &matches, stream);
@@ -3034,6 +3154,17 @@ fn parse_native_copy_with_env(
     } else {
         lower_native_selection(&copy.selection, &matches)?
     };
+
+    if s3_options
+        .as_ref()
+        .is_some_and(|s| s.source_version.is_some())
+    {
+        anyhow::ensure!(
+            mapping.is_none() && copy.stream_mapping_fd.is_none() && locations.len() == 1
+                && !matches!(locations[0].selection, SourceSelection::Contents | SourceSelection::Directory),
+            "--s3-version-id requires one exact S3 source object; prefixes, multiple keys and mappings are unsupported"
+        );
+    }
 
     let chosen = PLACEMENT_OPTIONS
         .iter()

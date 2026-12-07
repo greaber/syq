@@ -2167,3 +2167,29 @@ fn version_reports_the_build_identity() {
     assert_eq!(run["type"], "run");
     assert_eq!(run["syq_version"], version);
 }
+
+fn loopback_download(case: &str) {
+    let output = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/object-storage/version-download.py"
+        ))
+        .args([env!("CARGO_BIN_EXE_syq"), case])
+        .capture_output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn http_source_atomic_download_and_redirects() {
+    loopback_download("http");
+}
+
+#[test]
+fn s3_exact_version_and_restored_downloads() {
+    loopback_download("s3");
+}

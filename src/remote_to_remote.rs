@@ -1815,6 +1815,9 @@ pub(crate) fn coordinator_arguments(
         // profile and headers stay here: its signer applies them, and the
         // headers reach the coordinator on the signing session.
         remote.push(format!("--s3-retries={}", storage.retries));
+        if let Some(version) = &storage.source_version {
+            remote.push(format!("--s3-version-id={version}"));
+        }
         if !coordinator_at_dst && storage.directory_markers != crate::s3::DirectoryMarkers::All {
             remote.push(format!(
                 "--s3-directory-markers={}",

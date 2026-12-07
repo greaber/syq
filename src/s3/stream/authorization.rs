@@ -57,10 +57,13 @@ impl Session {
                 .head_object()
                 .bucket(&self.options.bucket)
                 .key(&plan.key)
+                .set_version_id(plan.options.source_version.clone())
                 .send()
                 .await
                 .map_err(|e| e.into_service_error())
                 .context("inspect source object")?;
+            client::check_version(plan.options.source_version.as_deref(), head.version_id())?;
+            client::check_archive(&plan.key, head.storage_class(), head.restore())?;
             let mut get = Unsigned::new("GET", &plan.key)
                 .header("if-match", head.e_tag().context("S3 HEAD omitted ETag")?);
             if let Some(version) = head.version_id() {
@@ -283,10 +286,16 @@ pub(crate) fn request(
         region: options.region.clone(),
         profile: options.profile.clone(),
         scopes: vec![Scope {
-            key: target.trim_end_matches('/').into(),
-            descendants: true,
+            key: if options.source_version.is_some() {
+                target
+            } else {
+                target.trim_end_matches('/')
+            }
+            .into(),
+            descendants: options.source_version.is_none(),
         }],
         source: None,
+        source_version: options.source_version.clone(),
         removal: None,
         acl: crate::s3::authorization::acl_headers(options),
         upload: upload && !args.dry_run,

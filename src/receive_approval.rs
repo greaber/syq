@@ -1052,6 +1052,12 @@ fn storage_request(
         ("wants to download", storage, "to", destination)
     };
     let mut notes = Vec::new();
+    if let Some(version) = &request.source_version {
+        notes.push(format!(
+            "source version {}",
+            crate::approval_command::display_arg(version.as_bytes())
+        ));
+    }
     if dry_run {
         notes.push("preview only".to_owned());
     }
@@ -3146,6 +3152,7 @@ mod tests {
                 })
                 .collect(),
             source: None,
+            source_version: None,
             removal: Some(Removal::AllVersions),
             acl: Default::default(),
             upload: false,
@@ -3197,6 +3204,7 @@ mod tests {
             profile: None,
             scopes: vec![scope("runs")],
             source: None,
+            source_version: None,
             removal: None,
             acl: Default::default(),
             upload: true,

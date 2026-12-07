@@ -7,7 +7,12 @@ use aws_sdk_s3::{
     Client,
 };
 use futures_util::{stream::FuturesUnordered, StreamExt};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
+
+type Outcome = std::result::Result<u64, Failure>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) struct Target {
@@ -72,7 +77,8 @@ fn failure_classification(
             | "ThrottlingException"
             | "RequestTimeout"
             | "InternalError"
-            | "ServiceUnavailable",
+            | "ServiceUnavailable"
+            | "503",
         ) => ("transport", "yes", None),
         _ => match status {
             Some(403) => ("io", "no", Some("permission_denied")),
@@ -99,6 +105,7 @@ impl Deleter<'_> {
     ) -> Result<()> {
         let mut tuning = crate::deletion::Control::new(self.concurrency);
         let mut batches = items.chunks(if self.individual { 1 } else { 1000 });
+        let unsupported = &AtomicBool::new(false);
         let mut pending = FuturesUnordered::new();
         let mut failure = None;
         let mut interval = tokio::time::interval(crate::deletion::SAMPLE);
@@ -117,7 +124,13 @@ impl Deleter<'_> {
                 }
                 let targets: Vec<_> = batch.iter().map(&identify).collect();
                 let prepared = generation;
-                pending.push(async move { (prepared, batch, self.batch(&targets, check).await) });
+                pending.push(async move {
+                    (
+                        prepared,
+                        batch,
+                        self.batch(&targets, check, unsupported).await,
+                    )
+                });
             }
             if pending.is_empty() {
                 break;
@@ -160,11 +173,12 @@ impl Deleter<'_> {
         &self,
         targets: &[Target],
         check: &impl Fn() -> Result<()>,
-    ) -> (
-        Vec<std::result::Result<u64, Failure>>,
-        Option<anyhow::Error>,
-    ) {
-        let mut outcomes = self.batch_once(targets).await;
+        unsupported: &AtomicBool,
+    ) -> (Vec<Outcome>, Option<anyhow::Error>) {
+        let (mut outcomes, cancelled) = self.batch_once(targets, check, unsupported).await;
+        if cancelled.is_some() {
+            return (outcomes, cancelled);
+        }
         // The SDK retries request-level failures. Errors carried inside an HTTP
         // success need their own bounded retries; never resend successful keys.
         for attempt in 2..=u64::from(self.retries) + 1 {
@@ -196,48 +210,82 @@ impl Deleter<'_> {
                 return (outcomes, Some(error));
             }
             let selected: Vec<_> = retry.iter().map(|&i| targets[i].clone()).collect();
-            for (index, result) in retry.into_iter().zip(self.batch_once(&selected).await) {
+            let (retried, cancelled) = self.batch_once(&selected, check, unsupported).await;
+            for (index, result) in retry.into_iter().zip(retried) {
                 outcomes[index] = result.map(|_| attempt).map_err(|mut error| {
                     error.attempts = attempt;
                     error
                 });
             }
+            if cancelled.is_some() {
+                return (outcomes, cancelled);
+            }
         }
         (outcomes, None)
     }
 
-    async fn batch_once(&self, targets: &[Target]) -> Vec<std::result::Result<u64, Failure>> {
+    async fn batch_once(
+        &self,
+        targets: &[Target],
+        check: &impl Fn() -> Result<()>,
+        unsupported: &AtomicBool,
+    ) -> (Vec<Outcome>, Option<anyhow::Error>) {
         if self.individual {
-            let target = &targets[0];
-            let result = self
-                .client
-                .delete_object()
-                .bucket(self.bucket)
-                .key(&target.key)
-                .set_version_id(target.version.clone())
-                .send()
-                .await;
-            return vec![match result {
-                Ok(output) => {
-                    if target.version.as_deref().is_some_and(|version| {
-                        output.version_id().is_some_and(|actual| actual != version)
-                    }) {
-                        Err(Failure::new(
-                            "S3 deletion acknowledged a different version".into(),
-                            None,
-                            None,
-                        ))
-                    } else {
-                        Ok(1)
-                    }
-                }
-                Err(error) => Err(Failure::new(
-                    format!("{}: {error}", client::failure("S3 removal", &error)),
-                    error.as_service_error().and_then(|e| e.code()),
-                    error.raw_response().map(|r| r.status().as_u16()),
-                )),
-            }];
+            return (vec![self.delete_one(&targets[0]).await], None);
         }
+        if !unsupported.load(Relaxed) {
+            if let Some(results) = self.delete_many(targets).await {
+                return (results, None);
+            }
+            if !unsupported.swap(true, Relaxed) {
+                crate::output::diagnostic!(
+                    "S3 DeleteObjects returned HTTP 501; deleting objects individually"
+                );
+            }
+        }
+        let mut results = Vec::with_capacity(targets.len());
+        for target in targets {
+            if let Err(error) = check() {
+                return (results, Some(error));
+            }
+            results.push(self.delete_one(target).await);
+        }
+        (results, None)
+    }
+
+    async fn delete_one(&self, target: &Target) -> Outcome {
+        let result = self
+            .client
+            .delete_object()
+            .bucket(self.bucket)
+            .key(&target.key)
+            .set_version_id(target.version.clone())
+            .send()
+            .await;
+        match result {
+            Ok(output) => {
+                if target.version.as_deref().is_some_and(|version| {
+                    output.version_id().is_some_and(|actual| actual != version)
+                }) {
+                    Err(Failure::new(
+                        "S3 deletion acknowledged a different version".into(),
+                        None,
+                        None,
+                    ))
+                } else {
+                    Ok(1)
+                }
+            }
+            Err(error) => Err(Failure::new(
+                format!("{}: {error}", client::failure("S3 removal", &error)),
+                error.as_service_error().and_then(|e| e.code()),
+                error.raw_response().map(|r| r.status().as_u16()),
+            )),
+        }
+    }
+
+    // None means the endpoint explicitly refused the batch operation.
+    async fn delete_many(&self, targets: &[Target]) -> Option<Vec<Outcome>> {
         let objects = targets
             .iter()
             .map(|t| {
@@ -259,9 +307,30 @@ impl Deleter<'_> {
                     .build()
                     .expect("objects provided"),
             )
+            .customize()
+            .map_request(|mut request| {
+                // Some general-purpose buckets require Content-MD5. Hash the
+                // exact XML serialized by the SDK, including key escaping.
+                let body = request
+                    .body()
+                    .bytes()
+                    .ok_or_else(|| std::io::Error::other("missing DeleteObjects XML"))?;
+                let checksum = super::checksum::Algorithm::Md5
+                    .digest(body)
+                    .expect("MD5 digest");
+                request.headers_mut().insert("content-md5", checksum);
+                Ok::<_, std::io::Error>(request)
+            })
             .send()
             .await;
-        match result {
+        Some(match result {
+            Err(error)
+                if error
+                    .raw_response()
+                    .is_some_and(|r| r.status().as_u16() == 501) =>
+            {
+                return None
+            }
             Err(error) => {
                 let message = format!("{}: {error}", client::failure("S3 removal", &error));
                 let failure = Failure::new(
@@ -272,29 +341,33 @@ impl Deleter<'_> {
                 targets.iter().map(|_| Err(failure.clone())).collect()
             }
             Ok(output) => {
-                let errors: HashMap<_, _> = output
+                let mut errors: HashMap<_, _> = output
                     .errors()
                     .iter()
                     .filter_map(|e| e.key().map(|key| ((key, e.version_id()), e)))
                     .collect();
+                let ambiguous = errors.len() != output.errors().len();
                 let deleted: HashMap<_, _> = output
                     .deleted()
                     .iter()
                     .filter_map(|d| d.key().map(|key| ((key, d.version_id()), d)))
                     .collect();
-                targets
+                let outcomes = targets
                     .iter()
                     .map(|target| {
                         let mut id = (target.key.as_str(), target.version.as_deref());
                         // MinIO omits VersionId when acknowledging the literal null
                         // version. Do not relax identity matching for other versions.
-                        if target.version.as_deref() == Some("null")
-                            && !errors.contains_key(&id)
-                            && !deleted.contains_key(&id)
-                        {
-                            id = (target.key.as_str(), None);
+                        let mut error = errors.remove(&id);
+                        if id.1 == Some("null") {
+                            if error.is_none() {
+                                error = errors.remove(&(id.0, None));
+                            }
+                            if !deleted.contains_key(&id) {
+                                id.1 = None;
+                            }
                         }
-                        if let Some(error) = errors.get(&id) {
+                        if let Some(error) = error {
                             let mut failure = Failure::new(
                                 format!(
                                     "{}: {}",
@@ -340,9 +413,15 @@ impl Deleter<'_> {
                             ))
                         }
                     })
-                    .collect()
+                    .collect();
+                if ambiguous || !errors.is_empty() {
+                    let failure = Failure::new("S3 DeleteObjects returned an error with a missing, duplicate or unrequested identity".into(), None, None);
+                    vec![Err(failure); targets.len()]
+                } else {
+                    outcomes
+                }
             }
-        }
+        })
     }
 }
 

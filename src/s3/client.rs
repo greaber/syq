@@ -818,7 +818,15 @@ pub(super) async fn head_output(
     key: &str,
     unsupported: Option<&AtomicBool>,
 ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
-    send_head(client, bucket, key, unsupported, HeadPurpose::Comparison).await
+    version_head_output(
+        client,
+        bucket,
+        key,
+        None,
+        unsupported,
+        HeadPurpose::Comparison,
+    )
+    .await
 }
 
 pub(super) async fn copy_head_output(
@@ -827,25 +835,40 @@ pub(super) async fn copy_head_output(
     key: &str,
     unsupported: Option<&AtomicBool>,
 ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
-    send_head(client, bucket, key, unsupported, HeadPurpose::ServerCopy).await
+    version_head_output(
+        client,
+        bucket,
+        key,
+        None,
+        unsupported,
+        HeadPurpose::ServerCopy,
+    )
+    .await
 }
 
-enum HeadPurpose {
+pub(super) enum HeadPurpose {
     Comparison,
     ServerCopy,
 }
 
-async fn send_head(
+/// Read metadata like [`head_output`] or [`copy_head_output`], pinned to
+/// `version` when one is given.
+pub(super) async fn version_head_output(
     client: &Client,
     bucket: &str,
     key: &str,
+    version: Option<&str>,
     unsupported: Option<&AtomicBool>,
     purpose: HeadPurpose,
 ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
     use aws_sdk_s3::types::ChecksumMode;
     use std::sync::atomic::Ordering::Relaxed;
 
-    let request = client.head_object().bucket(bucket).key(key);
+    let request = client
+        .head_object()
+        .bucket(bucket)
+        .key(key)
+        .set_version_id(version.map(str::to_owned));
     let result = if let Some(flag) = unsupported.filter(|flag| !flag.load(Relaxed)) {
         let result = request
             .clone()
@@ -873,7 +896,10 @@ async fn send_head(
         request.send().await
     };
     match result {
-        Ok(output) => Ok(Some(output)),
+        Ok(output) => {
+            check_version(version, output.version_id())?;
+            Ok(Some(output))
+        }
         Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 404) => Ok(None),
         Err(e) => {
             let operation = if unsupported.is_some() && matches!(purpose, HeadPurpose::ServerCopy) {
@@ -884,6 +910,89 @@ async fn send_head(
             let detail = failure(operation, &e);
             Err(anyhow::Error::new(e.into_service_error()).context(detail))
         }
+    }
+}
+
+pub(super) fn check_version(expected: Option<&str>, received: Option<&str>) -> Result<()> {
+    anyhow::ensure!(
+        expected.is_none() || expected == received,
+        "S3 did not confirm the requested object version"
+    );
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum RestoreStatus {
+    Unavailable,
+    InProgress,
+    Restored,
+}
+
+fn restore_status(header: Option<&str>, now: i64) -> RestoreStatus {
+    use aws_smithy_types::{date_time::Format, DateTime};
+    let mut fields = header.unwrap_or_default().trim();
+    let mut status = RestoreStatus::Unavailable;
+    let mut expiry = None;
+    while !fields.is_empty() {
+        // Field values are quoted. The expiry date itself contains a comma.
+        let Some((name, value)) = fields.split_once("=\"") else {
+            return RestoreStatus::Unavailable;
+        };
+        let Some((value, rest)) = value.split_once('"') else {
+            return RestoreStatus::Unavailable;
+        };
+        match (name.trim(), value) {
+            ("ongoing-request", "false") => status = RestoreStatus::Restored,
+            ("ongoing-request", "true") => status = RestoreStatus::InProgress,
+            ("expiry-date", value) => {
+                let Ok(date) = DateTime::from_str(value, Format::HttpDate) else {
+                    return RestoreStatus::Unavailable;
+                };
+                expiry = Some(date.secs());
+            }
+            _ => {}
+        }
+        fields = rest.trim_start_matches(',').trim();
+    }
+    if status == RestoreStatus::Restored && expiry.is_some_and(|date| date <= now) {
+        RestoreStatus::Unavailable
+    } else {
+        status
+    }
+}
+
+pub(super) fn check_archive(
+    key: &str,
+    class: Option<&aws_sdk_s3::types::StorageClass>,
+    restore: Option<&str>,
+) -> Result<()> {
+    if let Some(class @ ("GLACIER" | "DEEP_ARCHIVE")) = class.map(|c| c.as_str()) {
+        match restore_status(restore, time::OffsetDateTime::now_utc().unix_timestamp()) {
+            RestoreStatus::Unavailable => bail!("S3 object {key:?} is in {class} storage. Request a restore and retry after it completes"),
+            RestoreStatus::InProgress => bail!("S3 object {key:?} is in {class} storage. A restore is in progress; retry after it completes"),
+            RestoreStatus::Restored => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_get(
+    key: &str,
+    version: Option<&str>,
+    output: &aws_sdk_s3::operation::get_object::GetObjectOutput,
+) -> Result<()> {
+    check_version(version, output.version_id())?;
+    check_archive(key, output.storage_class(), output.restore())
+}
+
+pub(super) fn get_error(
+    error: aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::get_object::GetObjectError>,
+) -> anyhow::Error {
+    let service = error.into_service_error();
+    if service.is_invalid_object_state() {
+        anyhow::anyhow!("S3 object is archived. Check its restore status, request a restore if needed, and retry after it completes")
+    } else {
+        anyhow::Error::new(service).context("S3 GET failed")
     }
 }
 
@@ -1435,6 +1544,33 @@ fn merge_metadata_encryption(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn archived_source_restore_status() {
+        use super::{check_archive, restore_status, RestoreStatus};
+        use aws_sdk_s3::types::StorageClass;
+        for (header, expected) in [
+            (None, RestoreStatus::Unavailable),
+            (
+                Some(r#"ongoing-request="false", expiry-date="Sun, 13 Sep 2020 00:00:00 GMT""#),
+                RestoreStatus::Unavailable,
+            ),
+            (Some(r#"ongoing-request="true""#), RestoreStatus::InProgress),
+            (
+                Some(r#"ongoing-request="false", expiry-date="Fri, 31 Dec 9999 00:00:00 GMT""#),
+                RestoreStatus::Restored,
+            ),
+        ] {
+            assert_eq!(restore_status(header, 1_700_000_000), expected);
+            for class in [StorageClass::Glacier, StorageClass::DeepArchive] {
+                assert_eq!(
+                    check_archive("key", Some(&class), header).is_ok(),
+                    expected == RestoreStatus::Restored
+                );
+            }
+            assert!(check_archive("key", Some(&StorageClass::GlacierIr), header).is_ok());
+        }
+    }
+
     #[test]
     fn metadata_update_keeps_reported_storage_and_encryption_settings() {
         use aws_sdk_s3::{

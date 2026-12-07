@@ -1,7 +1,8 @@
 # Copy files
 
 `syq cp` copies files locally, to and from SSH servers, and to and from S3
-buckets. This page covers the choices you make in a copy: what to copy, where
+buckets. It can also download a single HTTP or HTTPS URL to a local file.
+This page covers the choices you make in a copy: what to copy, where
 it lands, and what happens to files already there.
 
 ```sh
@@ -17,6 +18,19 @@ are left alone.
 See [`syq cp`](commands/cp.md) for every option, or run `syq cp --help`. To
 move files instead, use [`syq mv`](commands/mv.md), which takes the same
 arguments.
+
+## Download a URL
+
+```sh
+syq cp https://example.org/data.csv --as data.csv
+```
+
+Use `--into DIR` to keep the filename from the URL. Syq follows up to ten
+HTTP(S) redirects and refuses a redirect from HTTPS to HTTP. It checks the
+advertised length before publishing the file. When the server supplies a strong
+ETag or a Last-Modified time on HEAD, syq uses it to request the same
+representation on GET. A Last-Modified time on GET becomes the file's timestamp.
+HTTP URLs are read-only.
 
 ## See where files go
 
