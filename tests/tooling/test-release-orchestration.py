@@ -263,6 +263,8 @@ class PathScopeTests(Scratch):
                              ("tests/tooling/test-try-benchmark.py", "benchmark workflows"),
                              ("scripts/benchmark-concurrency.py", "benchmark workflows"),
                              ("tests/tooling/test-benchmark-concurrency.py", "benchmark workflows"),
+                             ("scripts/check-perf-budgets.py", "benchmark workflows"),
+                             ("tests/tooling/test-perf-budgets.py", "benchmark workflows"),
                              ("tests/tooling/test-run-focused-check.py", "focused workflows"),
                              ("tests/tooling/test-branch-status.py", "branch workflows"),
                              ("scripts/setup.sh", "setup workflows"),
