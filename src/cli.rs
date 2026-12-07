@@ -649,6 +649,10 @@ pub struct Args {
     /// destination, creating the directories it names
     #[arg(short = 'R', long)]
     pub relative: bool,
+    /// The `-R` paths given with a trailing slash, which must be
+    /// directories.
+    #[arg(skip)]
+    pub(crate) relative_directories: Vec<Vec<u8>>,
     /// After each regular file is copied or found already up to date, remove it from the
     /// source (local sources only)
     #[arg(long)]
@@ -1372,7 +1376,12 @@ fn finish_rsync_options(args: &mut Args) -> Result<()> {
         if args.delete {
             bail!("-R/--relative cannot be combined with --delete");
         }
-        let (base, lines) = relative_sources(&args.paths)?;
+        // The kept paths are selected explicitly, so syq's own patterns
+        // would not apply to them.
+        if !args.ignore.is_empty() || !args.ignore_from.is_empty() {
+            bail!("-R/--relative cannot be combined with --syq-ignore or --syq-ignore-from");
+        }
+        let (base, lines, directories) = relative_sources(&args.paths)?;
         let destination = args.paths.pop().expect("a destination operand");
         args.paths = vec![base, destination];
         // The kept paths are selected as a --files-from list relative to
@@ -1380,20 +1389,25 @@ fn finish_rsync_options(args: &mut Args) -> Result<()> {
         // leading to each one with their source metadata.
         args.files_from = Some(OsString::from("-R"));
         args.files_from_lines = lines;
+        args.relative_directories = directories;
         args.pending_files_from = false;
     }
     Ok(())
 }
 
-/// For `-R`: the base directory operand the sources share and the path each
-/// keeps below it. The kept part starts after `/./` when a source has one,
-/// otherwise after the current directory (or `/` for an absolute path).
-fn relative_sources(paths: &[String]) -> Result<(String, Vec<Vec<u8>>)> {
+/// For `-R`: the base directory operand the sources share, the path each
+/// keeps below it, and those given with a trailing slash. The kept part
+/// starts after `/./` when a source has one, otherwise after the current
+/// directory (or `/` for an absolute path).
+type RelativeSources = (String, Vec<Vec<u8>>, Vec<Vec<u8>>);
+
+fn relative_sources(paths: &[String]) -> Result<RelativeSources> {
     let Some((_, sources)) = paths.split_last() else {
         bail!("-R needs at least one source");
     };
     let mut shared: Option<(String, Vec<u8>, String)> = None;
     let mut lines = Vec::new();
+    let mut directories = Vec::new();
     for source in sources {
         let location = Location::parse(source)?;
         let path = location.path.as_slice();
@@ -1419,6 +1433,9 @@ fn relative_sources(paths: &[String]) -> Result<(String, Vec<Vec<u8>>)> {
         }
         if normalized.is_empty() {
             bail!("-R: {source} keeps no path at the destination; to copy a directory's contents, leave out -R");
+        }
+        if kept.ends_with(b"/") {
+            directories.push(normalized.clone());
         }
         lines.push(normalized);
         // The operand that names the base directory, on the same machine.
@@ -1447,7 +1464,7 @@ fn relative_sources(paths: &[String]) -> Result<(String, Vec<Vec<u8>>)> {
         }
     }
     let (operand, ..) = shared.expect("at least one source");
-    Ok((operand, lines))
+    Ok((operand, lines, directories))
 }
 
 #[derive(Clone, Debug)]

@@ -1435,6 +1435,8 @@ fn rsync_relative_sources_become_a_kept_path_list() {
     let args = parse(&["-R", "a/b/", "./c//d", "dst/"]).unwrap();
     assert_eq!(args.paths, ["./", "dst/"]);
     assert_eq!(args.files_from_lines, [b"a/b".to_vec(), b"c/d".to_vec()]);
+    // `a/b/` must name a directory, not a symlink -R would copy as a link.
+    assert_eq!(args.relative_directories, [b"a/b".to_vec()]);
     assert!(args.files_from.is_some() && args.relative);
     let args = parse(&["-R", "/usr/./lib/x", "/usr/./share", "dst/"]).unwrap();
     assert_eq!(args.paths, ["/usr/", "dst/"]);
@@ -1454,6 +1456,16 @@ fn rsync_relative_sources_become_a_kept_path_list() {
         (vec!["-R", "a/./", "dst/"], "keeps no path"),
         (vec!["-R", "a", "/b", "dst/"], "same directory"),
         (vec!["-R", "host:a", "b", "dst/"], "same directory"),
+        // The kept paths are selected explicitly, so syq's own patterns
+        // would never apply to them.
+        (
+            vec!["-R", "--syq-ignore", "*.o", "a", "dst/"],
+            "--syq-ignore",
+        ),
+        (
+            vec!["-R", "--syq-ignore-from", "list", "a", "dst/"],
+            "--syq-ignore",
+        ),
     ] {
         let error = format!("{:#}", parse(&words).unwrap_err());
         assert!(error.contains(message), "{words:?}: {error}");
@@ -2128,6 +2140,7 @@ mod coordinator_argv_roundtrip {
             pending_filter_inputs,
             rsync_filter,
             relative,
+            relative_directories,
             remove_source_files,
             itemize_changes,
             delete_excluded,
@@ -2444,6 +2457,7 @@ mod coordinator_argv_roundtrip {
                 && pending_filter_inputs.is_empty()
                 && rsync_filter.is_none()
                 && !relative
+                && relative_directories.is_empty()
                 && !remove_source_files
                 && *itemize_changes == 0,
             "{}",

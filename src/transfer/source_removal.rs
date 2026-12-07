@@ -4,74 +4,176 @@
 //! as does every directory, symlink and special file. A dry run removes
 //! nothing.
 //!
-//! Each file is removed only if it is still the file the copy read: the same
-//! device, inode, size and modification time. Otherwise it stays and the
-//! copy reports an error, as rsync does for a file that changed.
+//! Each source's directory is pinned once its registration succeeds, as
+//! registration pins it, and each file is found beneath that directory
+//! without following a symlink. A file is removed only if it is still the
+//! file the copy read: the same device, inode, size and modification time.
+//! Otherwise it stays and the copy reports an error, as rsync does for a file
+//! that changed. So does a file whose destination is the source file itself,
+//! reached by another name or through another machine's view of the same
+//! storage.
 
 use super::Opts;
-use crate::proto::{Entry, Kind, PathBytes};
+use crate::cli::{Args, Location};
+use crate::descriptor_broker::RegisteredRootId;
+use crate::proto::{Entry, Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
+use crate::rooted::{RelativePath, Root};
+use anyhow::{bail, Context, Result};
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
+use std::sync::{Mutex, OnceLock};
+
+/// The source files a copy settled, and the source directories to remove
+/// them from.
+#[derive(Default)]
+pub(crate) struct SourceRemovals {
+    roots: OnceLock<Vec<PinnedRoot>>,
+    settled: Mutex<Vec<Settled>>,
+}
+
+/// A source's directory: the selected directory, or a selected file's
+/// parent.
+struct PinnedRoot {
+    id: RegisteredRootId,
+    root: Root,
+}
 
 /// A source file the copy settled, as it was when the copy read it.
 #[derive(Debug)]
-pub(crate) struct Settled {
+struct Settled {
+    /// The source path, for messages.
     path: PathBytes,
+    source: RegisteredPath,
     dev: u64,
     ino: u64,
     size: u64,
     mtime: (i64, u32),
+    /// The destination was this same file.
+    same_file: bool,
+}
+
+impl SourceRemovals {
+    /// Pin each source's directory as registration pinned it, once
+    /// `registered` holds the roots registration returned for `sources`.
+    pub(crate) fn pin(
+        &self,
+        sources: &[Location],
+        args: &Args,
+        registered: &[RegisteredSourceRoot],
+    ) -> Result<()> {
+        let (base, selections, symlink_policy) = super::source_registration(sources, args);
+        let needs_base = selections
+            .iter()
+            .any(|selection| !crate::fsops::resolve(&selection.path).is_absolute());
+        let selector = crate::fsops::SourceSelector::new(
+            "source base",
+            &base,
+            None,
+            symlink_policy,
+            needs_base,
+        )?;
+        let mut roots = Vec::with_capacity(selections.len());
+        for (selection, registered) in selections.iter().zip(registered) {
+            let path = crate::fsops::resolve(&selection.path);
+            let shown = || format!("pin source {} for removal", path.display());
+            let pinned = crate::fsops::PinnedSource::new(
+                selector.resolve(&path, selection.follow_root, shown)?,
+                false,
+            )
+            .with_context(shown)?;
+            if pinned.relative != registered.selection.relative() {
+                bail!(
+                    "source {} changed while the copy started; nothing was removed",
+                    path.display()
+                );
+            }
+            roots.push(PinnedRoot {
+                id: registered.selection.root(),
+                root: Root::from_directory(pinned.directory).with_context(shown)?,
+            });
+        }
+        if self.roots.set(roots).is_err() {
+            bail!("source directories were already pinned for removal");
+        }
+        Ok(())
+    }
 }
 
 impl Opts {
-    /// Record that the copy published `source`, read from `path`, or found
-    /// it already at the destination, whose entry before the copy was
-    /// `destination`.
+    /// `settled_source_file` for a queued file job, whose source paths are
+    /// built only when the copy removes source files.
+    pub(crate) fn settled_source_job(
+        &self,
+        job: &crate::sched::FileJobData,
+        destination: Option<&Entry>,
+    ) {
+        if self.source_removals.is_some() {
+            self.settled_source_file(&job.src(), &job.source(), &job.entry, destination);
+        }
+    }
+
+    /// Record that the copy published `source`, read from `source_path`
+    /// (`path` names it), or found it already at the destination, whose
+    /// entry before the copy was `destination`.
     pub(crate) fn settled_source_file(
         &self,
         path: &[u8],
+        source_path: &RegisteredPath,
         source: &Entry,
         destination: Option<&Entry>,
     ) {
-        let Some(settled) = &self.source_removals else {
+        let Some(removals) = &self.source_removals else {
             return;
         };
-        // A copy of a file onto itself (another name for the same inode on
-        // the same machine) must not remove what it copied to.
-        let same_file = self.same_host
-            && destination.is_some_and(|d| (d.dev, d.ino) == (source.dev, source.ino));
-        if self.dry_run || source.kind != Kind::File || same_file {
+        if self.dry_run || source.kind != Kind::File {
             return;
         }
-        settled
+        let same_file =
+            destination.is_some_and(|destination| same_file(self.same_host, source, destination));
+        removals
+            .settled
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(Settled {
                 path: path.to_vec(),
+                source: source_path.clone(),
                 dev: source.dev,
                 ino: source.ino,
                 size: source.size,
                 mtime: (source.mtime, source.mtime_nsec),
+                same_file,
             });
     }
 
     /// Remove the settled source files, reporting each one that could not
     /// be removed as an error.
     pub(crate) fn remove_settled_sources(&self, progress: &crate::progress::Progress) {
-        let Some(settled) = &self.source_removals else {
+        let Some(removals) = &self.source_removals else {
             return;
         };
         let mut settled = std::mem::take(
-            &mut *settled
+            &mut *removals
+                .settled
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
         settled.sort_by(|a, b| a.path.cmp(&b.path));
         settled.dedup_by(|later, earlier| later.path == earlier.path);
+        let roots = removals.roots.get().map(Vec::as_slice).unwrap_or_default();
         for file in settled {
-            let shown = String::from_utf8_lossy(&file.path).into_owned();
-            match remove(&file) {
+            let shown = crate::completion_details::display_bytes(&file.path);
+            let result = if file.same_file {
+                Err(Refusal::SameFile)
+            } else {
+                match roots.iter().find(|root| root.id == file.source.root()) {
+                    Some(pinned) => remove(&pinned.root, &file),
+                    None => Err(Refusal::Io(io::Error::other(
+                        "its source directory was not pinned",
+                    ))),
+                }
+            };
+            match result {
                 Ok(()) => {
                     if self.verbose > 1 {
                         progress.println(&format!("removed source {shown}"));
@@ -79,6 +181,9 @@ impl Opts {
                 }
                 Err(Refusal::Changed) => progress.error(&format!(
                     "syq: not removing source {shown}: it changed after it was copied"
+                )),
+                Err(Refusal::SameFile) => progress.error(&format!(
+                    "syq: not removing source {shown}: the destination is the same file"
                 )),
                 Err(Refusal::Io(error)) => {
                     progress.error(&format!("syq: remove source {shown}: {error}"))
@@ -88,8 +193,31 @@ impl Opts {
     }
 }
 
+/// Whether `destination`, as the destination's scan found it, is the
+/// source file itself. On one machine the device and inode say so. Through
+/// another machine, such as `localhost:` or an NFS or Lustre mount of the
+/// same storage, the device differs, but the inode, size and change time
+/// (or, where a scan reports no change time, modification time) match only
+/// for the same file.
+fn same_file(same_host: bool, source: &Entry, destination: &Entry) -> bool {
+    if destination.kind != Kind::File {
+        return false;
+    }
+    if same_host {
+        return (destination.dev, destination.ino) == (source.dev, source.ino);
+    }
+    let ctime = |entry: &Entry| (entry.ctime, entry.ctime_nsec);
+    let times_match = if ctime(source) == (0, 0) || ctime(destination) == (0, 0) {
+        (destination.mtime, destination.mtime_nsec) == (source.mtime, source.mtime_nsec)
+    } else {
+        ctime(destination) == ctime(source)
+    };
+    (destination.ino, destination.size) == (source.ino, source.size) && times_match
+}
+
 enum Refusal {
     Changed,
+    SameFile,
     Io(io::Error),
 }
 
@@ -99,27 +227,25 @@ impl From<io::Error> for Refusal {
     }
 }
 
-fn remove(file: &Settled) -> Result<(), Refusal> {
-    let (parent, name) = match file.path.iter().rposition(|byte| *byte == b'/') {
-        Some(0) => (b"/".as_slice(), &file.path[1..]),
-        Some(index) => (&file.path[..index], &file.path[index + 1..]),
-        None => (b".".as_slice(), file.path.as_slice()),
-    };
-    let parent = CString::new(parent).map_err(io::Error::from)?;
+fn remove(root: &Root, file: &Settled) -> Result<(), Refusal> {
+    let invalid = |_| io::Error::from(io::ErrorKind::InvalidInput);
+    let relative = RelativePath::new(file.source.relative()).map_err(invalid)?;
+    let (_, name) = relative.leaf().map_err(invalid)?;
     let name = CString::new(name).map_err(io::Error::from)?;
-    if name.as_bytes().is_empty() || matches!(name.as_bytes(), b"." | b"..") {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
-    }
-    let fd = unsafe {
-        libc::open(
-            parent.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let directory = unsafe { OwnedFd::from_raw_fd(fd) };
+    // The directory the file is in, beneath the pinned source directory and
+    // without following a symlink: a directory replaced by a symlink since
+    // the copy read it is a change.
+    let directory = root.parent_directory(&relative).map_err(|error| {
+        match error
+            .root_cause()
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error)
+        {
+            Some(libc::ELOOP | libc::ENOTDIR) => Refusal::Changed,
+            Some(code) => Refusal::Io(io::Error::from_raw_os_error(code)),
+            None => Refusal::Io(io::Error::other(format!("{error:#}"))),
+        }
+    })?;
     // Check and remove the entry through the same directory descriptor, so
     // only a rename within that directory can come between them.
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -142,4 +268,85 @@ fn remove(file: &Settled) -> Result<(), Refusal> {
     }
     crate::sys::retry_zero(|| unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(dev: u64, ino: u64, size: u64, ctime: (i64, u32), mtime: (i64, u32)) -> Entry {
+        Entry {
+            path: Vec::new(),
+            kind: Kind::File,
+            size,
+            mtime: mtime.0,
+            mtime_nsec: mtime.1,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            dev,
+            ino,
+            nlink: 1,
+            ctime: ctime.0,
+            ctime_nsec: ctime.1,
+            link: None,
+            atime: Default::default(),
+            inode_metadata: None,
+        }
+    }
+
+    #[test]
+    fn same_file_across_machines_needs_inode_size_and_change_time() {
+        let source = file(1, 42, 10, (100, 5), (90, 1));
+        // One machine: device and inode decide.
+        assert!(same_file(true, &source, &file(1, 42, 99, (0, 0), (0, 0))));
+        assert!(!same_file(
+            true,
+            &source,
+            &file(2, 42, 10, (100, 5), (90, 1))
+        ));
+        // Another machine's view: its device differs.
+        assert!(same_file(
+            false,
+            &source,
+            &file(7, 42, 10, (100, 5), (90, 1))
+        ));
+        assert!(!same_file(
+            false,
+            &source,
+            &file(7, 43, 10, (100, 5), (90, 1))
+        ));
+        assert!(!same_file(
+            false,
+            &source,
+            &file(7, 42, 11, (100, 5), (90, 1))
+        ));
+        assert!(!same_file(
+            false,
+            &source,
+            &file(7, 42, 10, (100, 6), (90, 1))
+        ));
+        // Without change times, the modification time stands in.
+        let untimed = file(1, 42, 10, (0, 0), (90, 1));
+        assert!(same_file(
+            false,
+            &untimed,
+            &file(7, 42, 10, (0, 0), (90, 1))
+        ));
+        assert!(same_file(
+            false,
+            &untimed,
+            &file(7, 42, 10, (100, 5), (90, 1))
+        ));
+        assert!(!same_file(
+            false,
+            &untimed,
+            &file(7, 42, 10, (0, 0), (91, 1))
+        ));
+        // A directory is never the source file.
+        let mut directory = file(1, 42, 10, (100, 5), (90, 1));
+        directory.kind = Kind::Dir;
+        assert!(!same_file(true, &source, &directory));
+    }
 }

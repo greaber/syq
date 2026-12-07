@@ -1336,8 +1336,7 @@ impl Worker {
                     message: None,
                 });
             }
-            self.opts
-                .settled_source_file(&j.src(), &j.entry, j.dst_entry.as_deref());
+            self.opts.settled_source_job(j, j.dst_entry.as_deref());
             if self.opts.itemize {
                 self.progress.println(&self.opts.itemized_job(j, false));
             } else if self.opts.verbose > 0 {
@@ -3382,8 +3381,7 @@ impl Worker {
     }
 
     pub(super) fn complete_file(&self, job: WorkerJob, matched: bool) -> Result<()> {
-        self.opts
-            .settled_source_file(&job.src(), &job.entry, job.dst_entry.as_deref());
+        self.opts.settled_source_job(&job, job.dst_entry.as_deref());
         if self.opts.itemize {
             if let Some(line) = self.opts.itemized_completion(&job, matched) {
                 self.progress.println(&line);

@@ -75,7 +75,8 @@ Syq refuses these rather than approximating them:
 - `**` inside a name (`a**b`), `**/**`, `[[:alpha:]]` and other classes
   inside a class, non-ASCII characters in a class, and patterns that are not
   UTF-8.
-- Filter rules with `--syq-ignore`, `--files-from`, or `-R`.
+- Filter rules with `--syq-ignore`, `--files-from`, or `-R`, and `-R` with
+  `--syq-ignore`.
 - Rules that mean different things for different sources, because they name
   a source given without a trailing slash. Give each source a trailing slash,
   or copy them separately.
@@ -96,8 +97,14 @@ syq rsync -aR /data/./photos/2024 backup/       # creates backup/photos/2024
 from the current directory and an absolute one from `/`. All sources must
 share that starting directory on the same machine. A kept path can't contain
 `..`; put `/./` after it instead. `-R` can't be combined with `--delete`,
-`--files-from`, or filter rules. Without `-r`, a named directory is created
-without its contents, where rsync skips it.
+`--files-from`, filter rules, or `--syq-ignore`, and syq refuses a
+destination where a kept path's copy would land inside a kept path. Without
+`-r`, a named directory is created without its contents, where rsync skips
+it.
+
+`-R` copies a kept symlink as a symlink. Rsync follows one named with a
+trailing slash (`link/`) and copies the directory it points to; syq reports
+that path as an error instead, and copies the rest.
 
 ### Remove source files
 
@@ -105,8 +112,18 @@ without its contents, where rsync skips it.
 to the destination or found already up to date there, as rsync does. Syq
 removes them once the whole copy has finished, and none if the copy stopped on
 an error. A file that was skipped, failed, or changed after the copy read it
-stays; a file syq can't remove is an error (exit 23). Directories, symlinks,
-and special files stay, and a dry run removes nothing.
+stays, as does one whose destination is the source file itself, reached
+through another name, `localhost:`, or a shared network mount; a file syq
+can't remove is an error (exit 23). A dry run removes nothing. Rsync also
+removes the symlinks and special files it copied; syq keeps them, and every
+directory.
+
+Just before removing a file, syq checks that it is still the file the copy
+read, finding it through the source directory it opened without following
+symlinks. Someone who can rename entries in that directory can still swap in
+another file between that check and the removal (see
+[Limits of path protection](security.md#limits-of-path-protection)), so use
+`--remove-source-files` on files nothing else is changing.
 
 Sources must be local: a pull with `--remove-source-files` is refused, as is
 `-H`. Like rsync without `--fsync`, syq doesn't wait for copied files to reach
@@ -133,7 +150,9 @@ attributes change, and `h` for a hard link. As in rsync, `c` in the third
 column marks a regular file only with `-c`; syq sets it only when it knows
 the contents differed. `u`, `n`, or `b` (access and creation times), `a`, and
 `x` show changes only for attributes the copy preserves. `-q` hides the list,
-and `-ii`, which also lists unchanged files, is refused.
+and `-ii`, which also lists unchanged files, is refused. A control
+character (a tab too) or a byte that isn't UTF-8 in a name is shown as `\#`
+and its octal value, rsync's escape, so a name can't start a line of its own.
 
 ### Comparison
 

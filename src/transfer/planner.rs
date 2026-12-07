@@ -687,8 +687,6 @@ impl Planner<'_> {
             sub,
         } = source;
         let dst_root = destination.path;
-        let dst_is_dir = destination.is_container;
-        let dst_existed = destination.existed;
         let mut first = true;
         let mut sub = sub.to_vec();
         let mut skip_all = false;
@@ -698,6 +696,37 @@ impl Planner<'_> {
             .active_source
             .clone()
             .context("registered source reference was not initialized")?;
+        // A source given without a trailing slash that the filter rules
+        // exclude is settled from its own entry, so nothing below it is read:
+        // an excluded tree costs no walk and reports no scan errors.
+        if let (false, Some(rules), Some(name)) = (
+            contents,
+            self.opts.rsync_filter.clone(),
+            crate::cli::native_basename(src_root),
+        ) {
+            if rules.excludes_top_level(name, true) || rules.excludes_top_level(name, false) {
+                let root = stat_many_registered(
+                    src,
+                    vec![src_root.to_vec()],
+                    Some(vec![source.clone()]),
+                    follow_root,
+                )?
+                .pop()
+                .flatten()
+                .filter(|root| rules.excludes_top_level(name, root.kind == Kind::Dir));
+                if let Some(root) = root {
+                    let (mapping, skip) = self.settle_source_root(
+                        &root,
+                        src_root,
+                        (contents, selection),
+                        &destination,
+                        &mut sub,
+                    )?;
+                    anyhow::ensure!(skip, "an excluded source root was not skipped");
+                    return Ok(mapping);
+                }
+            }
+        }
         scan_into_planner(
             self,
             src,
@@ -721,79 +750,17 @@ impl Planner<'_> {
                 if first {
                     first = false;
                     if let Some(root) = batch.first() {
-                        validate_native_source_type(src_root, selection, root.kind)?;
-                        if destination.exact && destination.entry_is_dir && root.kind != Kind::Dir {
-                            bail!(
-                            "destination {} is an existing directory; cannot replace it with non-directory source {}",
-                            pl.shown_dst_root,
-                            display(src_root)
-                        );
-                        }
-                        if pl.opts.dry_run
-                            && root.kind == Kind::Dir
-                            && !contents
-                            && pl.opts.recursive
-                            && dst_existed
-                            && !destination.entry_is_dir
-                            && !destination.exact
-                            && !pl.opts.existing
-                        {
-                            bail!(
-                            "destination {} is not a directory; cannot place directory {} inside it",
-                            pl.shown_dst_root,
-                            display(src_root)
-                        );
-                        }
-                        if root.kind != Kind::Dir && !dst_is_dir {
-                            sub.clear();
-                        }
-                        mapping = Some(DryRunMapping {
-                            target: join(dst_root, &sub),
-                            semantics: if destination.exact {
-                                "exact destination path"
-                            } else {
-                                match (root.kind, contents, dst_is_dir) {
-                                    (Kind::Dir, true, _) => "directory contents",
-                                    (Kind::Dir, false, _) => "directory as child",
-                                    (_, _, true) => "entry inside destination directory",
-                                    _ => "exact destination path",
-                                }
-                            },
-                        });
-                        // Rsync applies its filter rules to a source given
-                        // without a trailing slash too; the translated
-                        // patterns cover only what is below it.
-                        let excluded = match &pl.opts.rsync_filter {
-                            Some(rules) => {
-                                !contents
-                                    && crate::cli::native_basename(src_root).is_some_and(|name| {
-                                        rules.excludes_top_level(name, root.kind == Kind::Dir)
-                                    })
-                            }
-                            None => {
-                                root.kind != Kind::Dir && pl.selected_file_is_ignored(src_root)?
-                            }
-                        };
-                        if excluded {
-                            pl.progress.paths_ignored.fetch_add(1, Relaxed);
-                            if pl.track_claims && !pl.opts.delete_excluded {
-                                pl.dst_seen
-                                    .entry(join(dst_root, &sub))
-                                    .or_insert(Claim::Weak);
-                            }
+                        let (settled, skip) = pl.settle_source_root(
+                            root,
+                            src_root,
+                            (contents, selection),
+                            &destination,
+                            &mut sub,
+                        )?;
+                        mapping = Some(settled);
+                        if skip {
                             skip_all = true;
                             return Ok(());
-                        }
-                        if root.kind == Kind::Dir && !pl.opts.recursive {
-                            if !pl.opts.quiet {
-                                pl.progress
-                                    .eprintln(&format!("skipping directory {}", display(src_root)));
-                            }
-                            skip_all = true;
-                            return Ok(());
-                        }
-                        if root.kind == Kind::Dir {
-                            pl.delete_roots.push((join(dst_root, &sub), sub.clone()));
                         }
                     }
                 }
@@ -804,17 +771,108 @@ impl Planner<'_> {
         mapping.ok_or_else(|| anyhow::anyhow!("source scan returned no root entry"))
     }
 
+    /// Settle how a source maps from its root entry: check its type against
+    /// the destination, then decide whether anything it holds is copied.
+    /// `source` is whether its contents are copied, and how it was selected.
+    /// Returns its mapping, and whether everything below the root is
+    /// skipped.
+    fn settle_source_root(
+        &mut self,
+        root: &Entry,
+        src_root: &[u8],
+        source: (bool, crate::cli::SourceSelection),
+        destination: &DestinationRoot<'_>,
+        sub: &mut Vec<u8>,
+    ) -> Result<(DryRunMapping, bool)> {
+        let (contents, selection) = source;
+        let dst_root = destination.path;
+        let dst_is_dir = destination.is_container;
+        validate_native_source_type(src_root, selection, root.kind)?;
+        if destination.exact && destination.entry_is_dir && root.kind != Kind::Dir {
+            bail!(
+                "destination {} is an existing directory; cannot replace it with non-directory source {}",
+                self.shown_dst_root,
+                display(src_root)
+            );
+        }
+        if self.opts.dry_run
+            && root.kind == Kind::Dir
+            && !contents
+            && self.opts.recursive
+            && destination.existed
+            && !destination.entry_is_dir
+            && !destination.exact
+            && !self.opts.existing
+        {
+            bail!(
+                "destination {} is not a directory; cannot place directory {} inside it",
+                self.shown_dst_root,
+                display(src_root)
+            );
+        }
+        if root.kind != Kind::Dir && !dst_is_dir {
+            sub.clear();
+        }
+        let mapping = DryRunMapping {
+            target: join(dst_root, sub),
+            semantics: if destination.exact {
+                "exact destination path"
+            } else {
+                match (root.kind, contents, dst_is_dir) {
+                    (Kind::Dir, true, _) => "directory contents",
+                    (Kind::Dir, false, _) => "directory as child",
+                    (_, _, true) => "entry inside destination directory",
+                    _ => "exact destination path",
+                }
+            },
+        };
+        // Rsync applies its filter rules to a source given without a
+        // trailing slash too; the translated patterns cover only what is
+        // below it.
+        let excluded = match &self.opts.rsync_filter {
+            Some(rules) => {
+                !contents
+                    && crate::cli::native_basename(src_root)
+                        .is_some_and(|name| rules.excludes_top_level(name, root.kind == Kind::Dir))
+            }
+            None => root.kind != Kind::Dir && self.selected_file_is_ignored(src_root)?,
+        };
+        if excluded {
+            self.progress.paths_ignored.fetch_add(1, Relaxed);
+            if self.track_claims && !self.opts.delete_excluded {
+                self.dst_seen
+                    .entry(join(dst_root, sub))
+                    .or_insert(Claim::Weak);
+            }
+            return Ok((mapping, true));
+        }
+        if root.kind == Kind::Dir && !self.opts.recursive {
+            if !self.opts.quiet {
+                self.progress
+                    .eprintln(&format!("skipping directory {}", display(src_root)));
+            }
+            return Ok((mapping, true));
+        }
+        if root.kind == Kind::Dir {
+            self.delete_roots.push((join(dst_root, sub), sub.clone()));
+        }
+        Ok((mapping, false))
+    }
+
     /// --files-from: instead of walking the source, stat each listed path (and
     /// the directories leading to it) and feed them to the planner as if a scan
     /// had produced them. Implied parents are descriptor-relative and never
     /// traversed through symlinks, including with `--insecure-links`. Listed directories —
     /// only those, not implied parents — are walked with an explicit -r.
+    /// `directories` holds the lines `-R` was given with a trailing slash,
+    /// which must name directories: `-R` copies a named symlink as a symlink.
     pub(super) fn scan_files_from<'list>(
         &mut self,
         src: &mut dyn Conn,
         src_root: &[u8],
         dst_root: &[u8],
         lines: &'list [PathBytes],
+        directories: &'list [PathBytes],
         recurse: bool,
     ) -> Result<()> {
         use std::borrow::Cow;
@@ -836,6 +894,7 @@ impl Planner<'_> {
             source_base: RegisteredPath,
             src_root: &'s [u8],
             recurse: bool,
+            directories: HashSet<&'list [u8]>,
             leaves: HashMap<&'list [u8], Option<Kind>>,
             parents: HashMap<&'list [u8], ParentState>,
             emitted: HashMap<Cow<'list, [u8]>, Kind>,
@@ -964,6 +1023,16 @@ impl Planner<'_> {
                         ));
                         continue;
                     };
+                    if leaf_kind != Kind::Dir && self.directories.contains(line) {
+                        errors.push(if leaf_kind == Kind::Symlink {
+                            format!(
+                                "syq: -R: {shown}/ names a symlink, which -R copies as a symlink; leave out the trailing slash to copy the link, or name the directory it points to"
+                            )
+                        } else {
+                            format!("syq: -R: {shown}/: not a directory")
+                        });
+                        continue;
+                    }
                     for anc in chain {
                         let prev = std::mem::replace(
                             self.parents
@@ -1040,6 +1109,7 @@ impl Planner<'_> {
             source_base,
             src_root,
             recurse,
+            directories: directories.iter().map(Vec::as_slice).collect(),
             leaves: HashMap::new(),
             parents: HashMap::new(),
             // What the planner has been given for each path (Dir or not).
@@ -2525,7 +2595,7 @@ impl Planner<'_> {
             self.progress.files_unchanged.fetch_add(1, Relaxed);
             self.progress.bytes_unchanged.fetch_add(e.size, Relaxed);
             self.progress.add_unchanged_file_bytes(e.size);
-            opts.settled_source_file(&src_path, &e, dst_entry.as_ref());
+            opts.settled_source_file(&src_path, &source, &e, dst_entry.as_ref());
         } else if opts.dry_run
             && opts.previews_by_comparing()
             && dst_entry
@@ -3670,9 +3740,8 @@ impl Planner<'_> {
             }
             self.created_dirs.insert(self.dst_root.clone());
             self.progress.directories_created.fetch_add(1, Relaxed);
-            if opts.itemize {
-                self.progress.println(&itemize::new_directory(b""));
-            } else if opts.verbose > 0 {
+            // With -i, run_transfer listed the new root before planning.
+            if opts.verbose > 0 && !opts.itemize {
                 self.progress
                     .println(&format!("{}/", display(&self.dst_root)));
             }
@@ -3988,13 +4057,13 @@ impl Planner<'_> {
             match (error, replacement) {
                 (None, Some(replacement)) => {
                     let Replacement {
-                        source: (src_path, _),
+                        source: (src_path, source),
                         entry,
                         destination,
                         ..
                     } = *replacement;
                     self.opts
-                        .settled_source_file(&src_path, &entry, Some(&destination));
+                        .settled_source_file(&src_path, &source, &entry, Some(&destination));
                     if self.opts.itemize {
                         self.progress.println(&self.opts.itemized(
                             Update::Attributes,
@@ -5211,7 +5280,9 @@ impl Planner<'_> {
                             me.emit_trace("delete", dst_rel, kind, None, "destination_only");
                         }
                         if opts.itemize {
-                            me.progress.println(&itemize::deleting(rel));
+                            me.progress.println(&itemize::deleting(
+                                strip_dst_root(p, &me.dst_root).unwrap_or(rel.as_bytes()),
+                            ));
                         } else if opts.verbose > 0 {
                             me.progress
                                 .println(&format!("delete {rel} (destination only)"));
@@ -5242,7 +5313,9 @@ impl Planner<'_> {
                             }
                             me.progress.deletions_completed.fetch_add(1, Relaxed);
                             if opts.itemize {
-                                me.progress.println(&itemize::deleting(rel));
+                                me.progress.println(&itemize::deleting(
+                                    strip_dst_root(p, &me.dst_root).unwrap_or(rel.as_bytes()),
+                                ));
                             } else if opts.verbose > 0 {
                                 me.progress.println(&format!("deleting {rel}"));
                             }

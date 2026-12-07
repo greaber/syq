@@ -470,6 +470,14 @@ fn relative_refuses_paths_it_cannot_keep_safely() {
             vec!["-R", "--files-from", "list", "base"],
             "cannot be combined with --files-from",
         ),
+        (
+            vec!["-R", "--syq-ignore", "*.o", "base/a"],
+            "cannot be combined with --syq-ignore",
+        ),
+        (
+            vec!["-R", "--syq-ignore-from", "list", "base/a"],
+            "cannot be combined with --syq-ignore",
+        ),
     ] {
         let mut full = vec!["rsync", "-a", "--no-progress"];
         full.extend(args.iter().copied());
@@ -709,4 +717,270 @@ fn itemize_lists_each_change_in_rsync_format() {
     let out = syq(&["-a", "-ii", &t.s("src/"), &t.s("twice/")]);
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr_of(&out).contains("-ii"), "{}", stderr_of(&out));
+}
+
+#[test]
+fn filter_classes_keep_a_leading_dash_literal() {
+    let t = Tmp::new();
+    for name in ["-x", "!x", "^x", "]x", "ax", "bx"] {
+        write(&t.path("src").join(name), name.as_bytes());
+    }
+    // Rsync reads a leading `-` in a class literally, and `!` or `^` only
+    // first as negation; the translation must keep them apart.
+    for (pattern, copied) in [
+        ("[-!]*", vec!["]x", "^x", "ax", "bx"]),
+        ("[-^]*", vec!["!x", "]x", "ax", "bx"]),
+        ("[!-]*", vec!["-x"]),
+        ("[^-]*", vec!["-x"]),
+        ("[]-a]*", vec!["!x", "-x", "bx"]),
+    ] {
+        let out = run_ok(&[
+            "-a",
+            "-n",
+            "-i",
+            "--exclude",
+            pattern,
+            &t.s("src/"),
+            &t.s("dst/"),
+        ]);
+        let listed: Vec<String> = sorted(
+            out.lines()
+                .filter_map(|line| line.strip_prefix(">f+++++++++ "))
+                .map(str::to_string)
+                .collect(),
+        );
+        assert_eq!(
+            listed,
+            sorted(copied.iter().map(|s| s.to_string()).collect()),
+            "{pattern}: {out}"
+        );
+    }
+}
+
+#[test]
+fn relative_refuses_copies_into_kept_paths() {
+    let t = Tmp::new();
+    write(&t.path("base/a/a/file"), b"file");
+    write(&t.path("base/b/b/c/file"), b"directory");
+    write(&t.path("base/b/c"), b"file");
+    std::os::unix::fs::symlink("a/a", t.path("base/alias")).unwrap();
+    let run_in = |dir: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(t.path(dir))
+            .args(["rsync", "-a", "--no-progress", "-R"])
+            .args(args)
+            .run()
+            .unwrap()
+    };
+    for (dir, args) in [
+        // The destination is outside the kept path, but `a/a`'s copy,
+        // `a/a/a`, is inside it.
+        ("base", vec!["a/a", "a/"]),
+        // The same, through a symlink to the kept path.
+        ("base", vec!["a/a", "alias/x/"]),
+        // The destination contains the base: `b/c`'s copy is the kept `c`.
+        ("base/b", vec!["./b/c", "./c", ".."]),
+    ] {
+        let out = run_in(dir, &args);
+        assert!(!out.status.success(), "{args:?}: {}", stderr_of(&out));
+        assert!(
+            stderr_of(&out).contains("into itself"),
+            "{args:?}: {}",
+            stderr_of(&out)
+        );
+    }
+    assert_eq!(files(&t.path("base/a")), ["a/file"]);
+    assert_eq!(read(&t.path("base/b/c")), b"file");
+    // On a filesystem that ignores letter case, another spelling of a kept
+    // path is the same directory.
+    write(&t.path("base/photos/p.jpg"), b"photo");
+    if t.path("base/PHOTOS").exists() {
+        let out = run_in("base", &["photos", "Photos/backup/"]);
+        assert!(
+            stderr_of(&out).contains("into itself"),
+            "{}",
+            stderr_of(&out)
+        );
+        assert_eq!(files(&t.path("base/photos")), ["p.jpg"]);
+    }
+}
+
+#[test]
+fn relative_refuses_a_trailing_slash_on_a_symlink() {
+    let t = Tmp::new();
+    write(&t.path("base/target/file"), b"file");
+    std::os::unix::fs::symlink("target", t.path("base/link")).unwrap();
+    let run_in = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(t.path("base"))
+            .args(["rsync", "-a", "--no-progress", "-R"])
+            .args(args)
+            .run()
+            .unwrap()
+    };
+    // `link/` asks for the directory the link points to, which -R does not
+    // follow: refused, not copied as the link.
+    let out = run_in(&["link/", "target/file", "slash/"]);
+    assert_eq!(out.status.code(), Some(23), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("link/ names a symlink"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(fs::symlink_metadata(t.path("base/slash/link")).is_err());
+    assert_eq!(read(&t.path("base/slash/target/file")), b"file");
+    // Without the slash the link is copied as a link.
+    let out = run_in(&["link", "plain/"]);
+    assert_output_ok(&out);
+    assert_eq!(
+        fs::read_link(t.path("base/plain/link")).unwrap(),
+        Path::new("target")
+    );
+}
+
+#[test]
+fn excluded_named_sources_are_not_walked() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = Tmp::new();
+    write(&t.path("src/keep/file"), b"keep");
+    write(&t.path("src/skipped/locked/secret"), b"secret");
+    write(&t.path("dst/keep/stale"), b"stale");
+    fs::set_permissions(
+        t.path("src/skipped/locked"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    // Walking the excluded source would meet the unreadable directory, and
+    // that error would stop --delete.
+    let out = syq(&[
+        "-a",
+        "--delete",
+        "--exclude=/skipped",
+        &t.s("src/keep"),
+        &t.s("src/skipped"),
+        &t.s("dst/"),
+    ]);
+    fs::set_permissions(
+        t.path("src/skipped/locked"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(files(&t.path("dst")), ["keep/file"]);
+}
+
+#[test]
+fn remove_source_files_keeps_a_file_pushed_onto_itself() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    t.expose_remote_syq();
+    write(&t.path("src/a"), b"a");
+    write(&t.path("src/sub/b"), b"b");
+    // Through the remote helper the destination is the source itself, as
+    // with `localhost:` or a shared NFS or Lustre mount.
+    let out = remote_syq(
+        &t,
+        &rsh,
+        &[
+            "--syq-no-bootstrap",
+            "-a",
+            "--remove-source-files",
+            &t.s("src/"),
+            &format!("fake:{}/", t.s("src")),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(23), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("the destination is the same file"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(read(&t.path("src/a")), b"a");
+    assert_eq!(read(&t.path("src/sub/b")), b"b");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn remove_source_files_does_not_follow_a_swapped_in_symlink() {
+    let t = Tmp::new();
+    write(&t.path("src/sub/file"), b"file");
+    fs::create_dir(t.path("other")).unwrap();
+    // Another name for the copied file, which a removal through a symlink
+    // would find unchanged.
+    fs::hard_link(t.path("src/sub/file"), t.path("other/file")).unwrap();
+    let ready = t.path("ready");
+    let continuation = t.path("continue");
+    let child = compat_command()
+        .args([
+            "-a",
+            "--no-progress",
+            "--remove-source-files",
+            &t.s("src/"),
+            &t.s("dst/"),
+        ])
+        .env("SYQ_TEST_FINALIZATION_READY_FILE", &ready)
+        .env("SYQ_TEST_FINALIZATION_CONTINUE_FILE", &continuation)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(
+        "copy finalization",
+        std::time::Duration::from_secs(30),
+        || ready.exists(),
+    );
+    fs::rename(t.path("src/sub"), t.path("src/moved")).unwrap();
+    std::os::unix::fs::symlink("../other", t.path("src/sub")).unwrap();
+    fs::write(&continuation, b"continue").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(23), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("it changed after it was copied"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(read(&t.path("other/file")), b"file");
+    assert_eq!(read(&t.path("src/moved/file")), b"file");
+    assert_eq!(read(&t.path("dst/sub/file")), b"file");
+}
+
+#[test]
+fn itemize_escapes_names_and_names_what_it_copies() {
+    let t = Tmp::new();
+    write(&t.path("src/a\n>f+++++++++ fake"), b"x");
+    write(&t.path("src/tab\there"), b"x");
+    std::os::unix::fs::symlink("x\ry", t.path("src/link")).unwrap();
+    let lines = stdout_lines(&syq(&["-a", "-i", &t.s("src/"), &t.s("dst/")]));
+    assert!(
+        !lines.iter().any(|line| line == ">f+++++++++ fake"),
+        "{lines:?}"
+    );
+    for line in [
+        ">f+++++++++ a\\#012>f+++++++++ fake",
+        ">f+++++++++ tab\\#011here",
+        "cL+++++++++ link -> x\\#015y",
+    ] {
+        assert!(lines.contains(&line.to_string()), "{line}: {lines:?}");
+    }
+    // A destination the copy creates for a source's contents is listed
+    // first, in a preview as in the copy.
+    let preview = stdout_lines(&syq(&["-a", "-n", "-i", &t.s("src/"), &t.s("new/")]));
+    let live = stdout_lines(&syq(&["-a", "-i", &t.s("src/"), &t.s("new/")]));
+    assert_eq!(
+        preview.first().map(String::as_str),
+        Some("cd+++++++++ ./"),
+        "{preview:?}"
+    );
+    assert_eq!(
+        live.first().map(String::as_str),
+        Some("cd+++++++++ ./"),
+        "{live:?}"
+    );
+    assert_eq!(preview.iter().filter(|l| *l == "cd+++++++++ ./").count(), 1);
+    // A file copied to a name of its own is shown by its source name.
+    write(&t.path("one/file"), b"file");
+    let out = stdout_lines(&syq(&["-a", "-i", &t.s("one/file"), &t.s("renamed")]));
+    assert_eq!(out, [">f+++++++++ file"]);
 }

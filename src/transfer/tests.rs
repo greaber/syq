@@ -610,6 +610,7 @@ fn pipeline_worker(
         min_size: None,
         rsync_filter: None,
         itemize: false,
+        itemize_root_name: Vec::new(),
         source_removals: None,
         inplace_update: false,
     });

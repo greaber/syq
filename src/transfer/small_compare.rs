@@ -1447,8 +1447,7 @@ impl Worker {
         if let Err(error) = self.record_hardlink_identity(idx, job, identity) {
             return self.file_error(idx, error);
         }
-        self.opts
-            .settled_source_file(&job.src(), &job.entry, job.dst_entry.as_deref());
+        self.opts.settled_source_job(job, job.dst_entry.as_deref());
         if self.opts.itemize {
             if let Some(line) = self.opts.itemized_completion(job, true) {
                 self.progress.println(&line);

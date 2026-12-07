@@ -38,6 +38,12 @@ pub(crate) enum Input {
 /// How deep `merge` files may nest, so a file that merges itself fails.
 const MAX_MERGE_DEPTH: usize = 16;
 
+/// The most rule-file bytes read in all, counting a file each time it is
+/// merged, and the most rules, so that files merging each other many times
+/// stop with an error instead of exhausting memory.
+const MAX_RULE_BYTES: usize = 16 << 20;
+const MAX_RULES: usize = 100_000;
+
 /// The parsed rules, in rsync's order (first match wins).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Rules {
@@ -109,6 +115,9 @@ pub(crate) struct Reader<'a> {
     /// Read `-` from here instead of standard input (tests).
     stdin: Option<&'a mut dyn std::io::Read>,
     stdin_read: bool,
+    /// Rule-file bytes read so far, at most `limit`.
+    bytes_read: usize,
+    limit: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -117,28 +126,43 @@ impl<'a> Reader<'a> {
             symlink_policy,
             stdin: None,
             stdin_read: false,
+            bytes_read: 0,
+            limit: MAX_RULE_BYTES,
         }
     }
 
     fn read(&mut self, path: &OsStr, option: &str) -> Result<Vec<u8>> {
         use std::io::Read;
         let mut bytes = Vec::new();
+        // One byte past the limit shows that it was exceeded.
+        let allowed = (self.limit - self.bytes_read) as u64 + 1;
+        let shown = std::path::Path::new(path).display();
         if path.as_bytes() == b"-" {
             if std::mem::replace(&mut self.stdin_read, true) {
                 bail!("{option} -: standard input was already read by an earlier filter option");
             }
             match self.stdin.as_mut() {
-                Some(stdin) => stdin.read_to_end(&mut bytes),
-                None => std::io::stdin().lock().read_to_end(&mut bytes),
+                Some(stdin) => stdin.take(allowed).read_to_end(&mut bytes),
+                None => std::io::stdin()
+                    .lock()
+                    .take(allowed)
+                    .read_to_end(&mut bytes),
             }
             .with_context(|| format!("{option} -: read standard input"))?;
-            return Ok(bytes);
+        } else {
+            let file = crate::fsops::open_operator_file_read(path.as_bytes(), self.symlink_policy)
+                .map_err(|error| anyhow::anyhow!("{option} {shown}: {error}"))?;
+            file.take(allowed)
+                .read_to_end(&mut bytes)
+                .map_err(|error| anyhow::anyhow!("{option} {shown}: {error}"))?;
         }
-        let shown = std::path::Path::new(path).display();
-        let mut file = crate::fsops::open_operator_file_read(path.as_bytes(), self.symlink_policy)
-            .map_err(|error| anyhow::anyhow!("{option} {shown}: {error}"))?;
-        file.read_to_end(&mut bytes)
-            .map_err(|error| anyhow::anyhow!("{option} {shown}: {error}"))?;
+        self.bytes_read += bytes.len();
+        if self.bytes_read > self.limit {
+            bail!(
+                "{option} {shown}: the filter rule files add up to more than {} MiB (do merge files include each other many times?)",
+                self.limit >> 20
+            );
+        }
         Ok(bytes)
     }
 }
@@ -254,6 +278,12 @@ impl Rules {
                     format!("{}: filter pattern {pattern:?}", origin.describe())
                 })?;
                 for (anchored, dir_only, comps) in parsed {
+                    if self.rules.len() >= MAX_RULES {
+                        bail!(
+                            "{}: more than {MAX_RULES} filter rules (do merge files include each other many times?)",
+                            origin.describe()
+                        );
+                    }
                     self.rules.push(Rule {
                         include,
                         anchored,
@@ -403,32 +433,72 @@ fn emit_glob(tokens: &[Tok]) -> String {
             }
             Tok::Star => out.push(b'*'),
             Tok::Question => out.push(b'?'),
-            Tok::Class { negated, items } => {
-                out.push(b'[');
-                if *negated {
-                    out.push(b'!');
-                }
-                // `]` is literal only first, and `-` only last.
-                let mut dash = false;
-                if items.contains(&ClassItem::Byte(b']')) {
-                    out.push(b']');
-                }
-                for item in items {
-                    match item {
-                        ClassItem::Byte(b']') => {}
-                        ClassItem::Byte(b'-') => dash = true,
-                        ClassItem::Byte(byte) => out.push(*byte),
-                        ClassItem::Range(low, high) => out.extend_from_slice(&[*low, b'-', *high]),
-                    }
-                }
-                if dash {
-                    out.push(b'-');
-                }
-                out.push(b']');
-            }
+            Tok::Class { negated, items } => emit_class(&mut out, *negated, items),
         }
     }
     String::from_utf8(out).expect("patterns are UTF-8 and only ASCII escapes are added")
+}
+
+/// A character class as the gitignore matcher reads one: `]` is literal only
+/// first, `-` only first or last, `!` or `^` first negates the class, `[:`
+/// starts a POSIX class, and nothing inside is escaped. The class is written
+/// from the set of bytes it matches, ordered so that none of these applies by
+/// accident: `]` or `-` first if the class has them, otherwise a character
+/// that does not negate it, then the rest in ascending runs.
+fn emit_class(out: &mut Vec<u8>, negated: bool, items: &[ClassItem]) {
+    let mut set = [false; 128];
+    for item in items {
+        let (low, high) = match *item {
+            ClassItem::Byte(byte) => (byte, byte),
+            ClassItem::Range(low, high) => (low, high),
+        };
+        for byte in low..=high {
+            set[usize::from(byte)] = true;
+        }
+    }
+    let close = std::mem::take(&mut set[usize::from(b']')]);
+    let dash = std::mem::take(&mut set[usize::from(b'-')]);
+    out.push(b'[');
+    if negated {
+        out.push(b'!');
+    }
+    if close {
+        out.push(b']');
+    } else if dash {
+        out.push(b'-');
+    } else if !negated {
+        // A class that is not negated starts with a character other than
+        // `!` or `^` (`parse_class`), so there is one to put first. The
+        // smallest such character is never `[` followed by `:`, since `:`
+        // is smaller.
+        let first = (0..128u8)
+            .find(|byte| set[usize::from(*byte)] && !matches!(byte, b'!' | b'^'))
+            .expect("a class that is not negated has a character that does not negate it");
+        set[usize::from(first)] = false;
+        out.push(first);
+    }
+    let mut byte = 0;
+    while byte < set.len() {
+        if !set[byte] {
+            byte += 1;
+            continue;
+        }
+        let start = byte;
+        while byte + 1 < set.len() && set[byte + 1] {
+            byte += 1;
+        }
+        let (low, high) = (start as u8, byte as u8);
+        match byte - start {
+            0 => out.push(low),
+            1 => out.extend_from_slice(&[low, high]),
+            _ => out.extend_from_slice(&[low, b'-', high]),
+        }
+        byte += 1;
+    }
+    if close && dash {
+        out.push(b'-');
+    }
+    out.push(b']');
 }
 
 /// Rsync's matching of pattern components against path components. `**`
@@ -875,6 +945,52 @@ mod tests {
         }
     }
 
+    /// Classes with `-`, `]`, `!` and `^`, which the gitignore matcher reads
+    /// by position, match exactly the names rsync's matching does.
+    #[test]
+    fn character_classes_keep_their_literal_characters() {
+        let names: Vec<&[u8]> = vec![
+            b"-x", b"!x", b"^x", b"]x", b"ax", b"bx", b"zx", b"_x", b"[x", b"\\x", b":x", b"x",
+            b"-", b"!", b"^", b"]", b"a", b"`x", b"(x", b"%x",
+        ];
+        for pattern in [
+            "[-!]*",
+            "[-^]*",
+            "[!-]*",
+            "[^-]*",
+            "[]-a]*",
+            "[a!]*",
+            "[!!]*",
+            "[^^]*",
+            "[-]*",
+            "[]]*",
+            "[]!]*",
+            "[]-]*",
+            "[!]-]*",
+            "[--a]*",
+            "[a-c--z]*",
+            "[(--]*",
+            "[%!]*",
+            "[!-!]*",
+            "[A-z]*",
+            "[x!^-]*",
+        ] {
+            let rules = rules(&[exclude(pattern)]);
+            let lines = rules.gitignore_lines(None);
+            let matcher = crate::scan::build_ignore(&lines)
+                .unwrap_or_else(|error| panic!("{pattern}: {lines:?}: {error:#}"))
+                .unwrap();
+            for name in &names {
+                assert_eq!(
+                    crate::scan::path_is_ignored(&matcher, name, false),
+                    rules.first_match(&[name], false) == Some(false),
+                    "{pattern} {lines:?}: {:?}",
+                    String::from_utf8_lossy(name)
+                );
+            }
+        }
+    }
+
     #[test]
     fn first_match_wins_and_lines_are_reversed() {
         let rules = rules(&[include("keep.o"), exclude("*.o")]);
@@ -1016,6 +1132,33 @@ mod tests {
         std::fs::write(&looped, format!("merge {}\n", looped.display())).unwrap();
         let error = error(&[filter(&format!("merge {}", looped.display()))]);
         assert!(error.contains("nest more than"), "{error}");
+    }
+
+    #[test]
+    fn merge_fan_out_stops_at_a_size_limit() {
+        let dir = crate::test_support::tempdir().unwrap();
+        // Each file merges the next one twice: 2^12 copies of the last.
+        let path = |level: usize| dir.path().join(format!("level{level}"));
+        std::fs::write(path(12), "- a\n- b\n".repeat(16)).unwrap();
+        for level in 0..12 {
+            let next = path(level + 1).display().to_string();
+            std::fs::write(path(level), format!("merge {next}\nmerge {next}\n")).unwrap();
+        }
+        let mut reader = Reader::new(crate::proto::OperatorSymlinkPolicy::Refuse);
+        reader.limit = 64 << 10;
+        let fanned = Rules::parse(
+            &[filter(&format!("merge {}", path(0).display()))],
+            &mut reader,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{fanned:#}").contains("add up to more than"),
+            "{fanned:#}"
+        );
+        // The rule count is bounded too.
+        std::fs::write(path(13), "- a\n".repeat(MAX_RULES + 1)).unwrap();
+        let error = error(&[Input::ExcludeFrom(path(13).into_os_string())]);
+        assert!(error.contains("more than 100000 filter rules"), "{error}");
     }
 
     #[test]
