@@ -1252,6 +1252,11 @@ mod macos_tests {
                 assert_eq!(entry.metadata, None);
                 continue;
             }
+            if entry.name.as_slice() == b"empty" && entry.metadata.is_none() {
+                // Some Darwin kernels represent pre-epoch fractional timestamps with negative
+                // nanoseconds, in which case the parser intentionally falls back to fstatat.
+                continue;
+            }
             let md = entry
                 .metadata
                 .unwrap_or_else(|| panic!("missing bulk metadata for {:?}", entry.name));

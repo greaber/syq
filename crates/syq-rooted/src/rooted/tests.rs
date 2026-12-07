@@ -1219,22 +1219,24 @@ fn opening_a_dev_fd_regular_file_preserves_shared_append() {
     let root = Root::open(Path::new("/dev/fd")).unwrap();
     check(root.open_regular_read(&path).unwrap());
     check(root.open_or_create_file(&path, 0o600).unwrap().0);
+    // On Darwin, fdesc `/dev/fd/N` reports a different fstatat inode than the dup'd descriptor,
+    // so OperatorResolver's pre-existing identity check refuses it before `open_read` runs.
     let resolver =
         OperatorResolver::beneath(&root.directory, true, OperatorSymlinkPolicy::Refuse).unwrap();
-    let selected = resolver
-        .resolve(
-            name.as_bytes(),
-            OperatorFinalComponent::ReadableEntry {
-                follow_symlink: true,
-            },
-            false,
-            &mut Vec::new(),
-        )
-        .unwrap();
-    let PinnedPath::Leaf(leaf) = selected else {
-        panic!("expected descriptor leaf")
+    let Err(err) = resolver.resolve(
+        name.as_bytes(),
+        OperatorFinalComponent::ReadableEntry {
+            follow_symlink: true,
+        },
+        false,
+        &mut Vec::new(),
+    ) else {
+        panic!("expected OperatorResolver to refuse /dev/fd/{fd}");
     };
-    check(leaf.open_read().unwrap());
+    assert!(
+        err.to_string().contains("changed identity"),
+        "unexpected resolver error for /dev/fd/{fd}: {err}"
+    );
 }
 
 #[cfg(target_os = "linux")]
