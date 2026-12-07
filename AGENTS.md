@@ -185,9 +185,9 @@ the conversation instead.
   trust-boundary expectations, recurring CI or hosting cost, changes to
   `PRINCIPLES.md` or `AGENTS.md`, a consequential reviewer disagreement of the
   kind under "When to stop and tell the user" (not an ordinary declined
-  finding), or failed checks needing `merge-despite-failures`. An explicit request to cut a
-  release authorizes merging its preparation and necessary repair PRs into
-  `master` under the release authorization section below.
+  finding), or failed checks needing `merge-despite-failures`. An explicit
+  request to cut a release authorizes merging its preparation and necessary
+  repair PRs into `master` under the release authorization section below.
 - Do not merge any other pull request into `master`, including a dependency or
   the base of a stacked pull request, unless that pull request was explicitly
   handed to you or the user names both the pull request and `master`.
@@ -250,10 +250,11 @@ deployment, or publishing a package requires an explicit user instruction in
 the conversation. Release-related code, a merge request, and edits to the
 release skill do not authorize publication.
 
-For a full release, follow the [release skill](.agents/skills/syq-release/SKILL.md)
-through signing and verification. Each release needs its own request. For a
-one-off publication request, such as registering a new workspace crate on
-crates.io, perform only the requested action.
+For a full release, read and follow the
+[release skill](.agents/skills/syq-release/SKILL.md) directly (implicit skill
+invocation stays disabled) through signing and verification. Each release needs
+its own request. For a one-off publication request, such as registering a new
+workspace crate on crates.io, perform only the requested action.
 
 Never move or force-update a release tag, and never delete one that has
 reached any published destination. The skill holds the full tag lifecycle.

@@ -141,7 +141,7 @@ Actions, contents, and pull-request write scopes only inside this preparation
 workflow.
 
 The generated pull request does not have a pending review or cancellation
-window. The `$syq-release` flow waits for its exact-commit checks, creates the
+window. The release flow waits for its exact-commit checks, creates the
 signed annotated `sdk-python-v<version>` tag with the maintainer's forwarded
 signing agent, approves the protected `pypi` environment, and verifies PyPI.
 These are normal phases of the same release rather than a separately requested
