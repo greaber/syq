@@ -2409,6 +2409,109 @@ fn put_small_stages_with_final_mode_and_truncates_reused_sidecar() {
     assert_eq!(fs::metadata(&private).unwrap().mode() & 0o7777, 0o600);
 }
 
+/// A file published over one with set-ID bits takes its mode, keeping the
+/// setuid bit only with that file's owner and the setgid bit only with its
+/// group, whether the receiver looks the file up or the sender's scan found
+/// its mode; a bit the file no longer has when the receiver looks goes, and
+/// where the filesystem does not show owners faithfully both go.
+#[test]
+fn a_replacement_keeps_set_id_bits_only_with_the_owner_and_group_they_were_for() {
+    let dir = crate::test_support::tempdir().unwrap();
+    // The new file takes this process's group in a directory that has it.
+    let own_group = unsafe { libc::getegid() };
+    std::os::unix::fs::chown(dir.path(), None, Some(own_group)).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut rooted = FsOps::new();
+    rooted
+        .install_destination(File::open(dir.path()).unwrap(), b"logical")
+        .unwrap();
+    let other_group = {
+        let mut groups = vec![0 as libc::gid_t; 256];
+        let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        groups
+            .into_iter()
+            .take(count.max(0) as usize)
+            .find(|group| *group != own_group)
+    };
+    let put = |name: &str, scanned| SmallPut {
+        path: format!("logical/{name}").into_bytes(),
+        copy_id: [9; 16],
+        data: b"new".to_vec(),
+        hash: content_digest(b"new"),
+        meta: Meta {
+            inode_metadata: None,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            mtime_nsec: 0,
+        },
+        flags: flags::RECEIVER_MODE,
+        inplace: false,
+        condition: TargetCondition::Any,
+        replaces: false,
+        scanned,
+    };
+    let existing = |name: &str, mode: u32, group: Option<u32>| {
+        let path = dir.path().join(name);
+        fs::write(&path, b"old").unwrap();
+        std::os::unix::fs::chown(&path, None, group).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, mode);
+    };
+    let mode = |name: &str| fs::metadata(dir.path().join(name)).unwrap().mode() & 0o7777;
+    let publish = |rooted: &mut FsOps, puts: Vec<SmallPut>| {
+        let count = puts.len();
+        let response = rooted.handle(&Request::PutSmallBatch(puts));
+        assert!(
+            matches!(&response, Response::Applied(errors) if errors == &vec![None; count]),
+            "{response:?}"
+        );
+    };
+    let looked_up = ScannedDestination::Unknown;
+    let scanned = ScannedDestination::File(0o6755);
+
+    let mut cases = vec![
+        ("ours-looked-up", 0o6755, None, looked_up, 0o6755),
+        ("ours-scanned", 0o6755, None, scanned, 0o6755),
+        // The scan saw set-ID bits the file no longer has.
+        ("cleared-since-scanned", 0o755, None, scanned, 0o755),
+    ];
+    if let Some(group) = other_group {
+        cases.extend([
+            ("theirs-looked-up", 0o6755, Some(group), looked_up, 0o4755),
+            ("theirs-scanned", 0o6755, Some(group), scanned, 0o4755),
+        ]);
+    }
+    for (name, mode, group, _, _) in &cases {
+        existing(name, *mode, *group);
+    }
+    publish(
+        &mut rooted,
+        cases
+            .iter()
+            .map(|(name, _, _, scanned, _)| put(name, *scanned))
+            .collect(),
+    );
+    for (name, _, _, _, expected) in &cases {
+        assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"new", "{name}");
+        assert_eq!(mode(name), *expected, "{name}");
+    }
+
+    let _distrusted = crate::fsops::distrust_owners_for_test();
+    existing("untrusted-looked-up", 0o6755, None);
+    existing("untrusted-scanned", 0o6755, None);
+    publish(
+        &mut rooted,
+        vec![
+            put("untrusted-looked-up", looked_up),
+            put("untrusted-scanned", scanned),
+        ],
+    );
+    assert_eq!(mode("untrusted-looked-up"), 0o755);
+    assert_eq!(mode("untrusted-scanned"), 0o755);
+}
+
 #[test]
 fn staged_file_mode_withholds_bits_that_could_widen_access_before_publication() {
     let meta = |mode: u32| Meta {

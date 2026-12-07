@@ -1387,21 +1387,25 @@ impl Root {
     }
 
     /// The mode a regular file published at `path` takes when the receiver
-    /// chooses it: a regular file there keeps its mode, and a new one gets
-    /// `proposed` limited as creating it would limit it, by its directory's
-    /// default ACL or else the umask. `held` keeps the last parent open for
-    /// the next name in the same directory.
+    /// chooses it, before its set-ID bits are judged
+    /// (`fsops::receiver_mode`): a regular file there keeps its mode, and
+    /// is returned too, and a new one gets `proposed` limited as creating it
+    /// would limit it, by its directory's default ACL or else the umask.
+    /// `held` keeps the last parent open for the next name in the same
+    /// directory.
     pub fn receiver_file_mode(
         &self,
         path: &RelativePath,
         proposed: u32,
         held: &mut Option<HeldParent>,
-    ) -> Result<u32> {
+    ) -> Result<(u32, Option<RootMetadata>)> {
         let (parent, leaf) = self.hold_parent(path, held)?;
         match metadata_at(parent.directory.as_raw_fd(), &component_cstring(leaf)) {
-            Ok(metadata) if metadata.is_file() => Ok(metadata.mode & 0o7777),
-            Ok(_) => parent.creation_mode(proposed),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => parent.creation_mode(proposed),
+            Ok(metadata) if metadata.is_file() => Ok((metadata.mode & 0o7777, Some(metadata))),
+            Ok(_) => Ok((parent.creation_mode(proposed)?, None)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Ok((parent.creation_mode(proposed)?, None))
+            }
             Err(error) => {
                 Err(error).with_context(|| format!("stat confined path {}", path.label()))
             }

@@ -371,9 +371,15 @@ writes with other policies.
 By default, new and updated files get the source's modification time. New
 files also get the source's read, write and execute permissions, limited by
 the umask or the directory's default ACL; existing files and directories keep
-theirs. Files whose contents already match keep all their metadata, so if
-their times differ, they can be read again on every run; add
-`--copy-metadata=mtime` (alias `times`) to make the times match.
+theirs, except that, as with `chown`, an updated file keeps a setuid bit only
+if it ends with the same owner and a setgid bit only if it ends with the same
+group. When root updates another account's file, for example, the file becomes
+root's and loses its setuid bit. Neither bit is kept on filesystems other than
+local ones such as ext4, XFS, Btrfs, ZFS, tmpfs, APFS and HFS+, because on NFS
+and similar filesystems the owners syq sees may not be the real ones. Files
+whose contents already match keep all their metadata, so if their times
+differ, they can be read again on every run; add `--copy-metadata=mtime`
+(alias `times`) to make the times match.
 
 To preserve more, choose what to copy, as with rsync's options:
 

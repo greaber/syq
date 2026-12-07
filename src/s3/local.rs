@@ -883,50 +883,49 @@ pub(super) fn symlink_metadata(
 }
 
 // Use the file we wrote, so replacement of a temporary pathname cannot redirect
-// chmod, chown or timestamp restoration to a different inode. Without -p, a new
-// file gets its object's permission bits limited as creating it would limit
-// them, by the bits `permitted` returns: its directory's default ACL, or else
-// the umask.
+// chmod, chown or timestamp restoration to a different inode. Without -p, a
+// file that replaces `replaced` takes its mode, keeping a set-ID bit only
+// with its owner or group (`fsops::staged_inherited_mode`), and a new file
+// gets its object's permission bits limited as creating it would limit them,
+// by the bits `permitted` returns: its directory's default ACL, or else the
+// umask.
 pub(super) fn apply_file_metadata(
     file: &File,
     metadata: &Metadata,
     args: &Args,
-    existing_mode: Option<u32>,
+    replaced: Option<crate::fsops::Replaced>,
     explicit: crate::mapping::Metadata,
     permitted: impl FnOnce() -> Result<u32>,
 ) -> Result<()> {
     use crate::proto::{flags, Meta};
-    let mode = if args.perms || explicit.mode.is_some() {
-        metadata.mode
-    } else if let Some(existing) = existing_mode {
-        existing
-    } else {
-        metadata.mode & 0o777 & permitted()?
+    let flags = flags::MODE
+        | if args.times { flags::TIMES } else { 0 }
+        | explicit.apply_flags()
+        | if args.owner || explicit.uid.is_some() {
+            flags::OWNER
+        } else {
+            0
+        }
+        | if args.group || explicit.gid.is_some() {
+            flags::GROUP
+        } else {
+            0
+        };
+    let mut meta = Meta {
+        inode_metadata: None,
+        mode: metadata.mode,
+        uid: metadata.uid,
+        gid: metadata.gid,
+        mtime: metadata.mtime,
+        mtime_nsec: metadata.nsec,
     };
-    crate::fsops::set_meta_file(
-        file,
-        &Meta {
-            inode_metadata: None,
-            mode,
-            uid: metadata.uid,
-            gid: metadata.gid,
-            mtime: metadata.mtime,
-            mtime_nsec: metadata.nsec,
-        },
-        flags::MODE
-            | if args.times { flags::TIMES } else { 0 }
-            | explicit.apply_flags()
-            | if args.owner || explicit.uid.is_some() {
-                flags::OWNER
-            } else {
-                0
-            }
-            | if args.group || explicit.gid.is_some() {
-                flags::GROUP
-            } else {
-                0
-            },
-    )
+    if !args.perms && explicit.mode.is_none() {
+        meta.mode = match replaced {
+            Some(replaced) => crate::fsops::staged_inherited_mode(file, replaced, &meta, flags),
+            None => metadata.mode & 0o777 & permitted()?,
+        };
+    }
+    crate::fsops::set_meta_file(file, &meta, flags)
 }
 
 #[cfg(test)]

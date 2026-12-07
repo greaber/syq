@@ -3082,14 +3082,12 @@ impl Engine {
                 self.progress.add_bytes(object.size);
                 return Ok(Some(object.size));
             }
-            let mode = existing.map(|m| m.mode & 0o7777);
             match self
                 .replace_from_local(
                     root,
                     &path,
                     &object,
                     (&metadata, expected_hash, explicit),
-                    mode,
                     checked,
                 )
                 .await?
@@ -3150,7 +3148,9 @@ impl Engine {
                     &path,
                     (&metadata, expected_hash, explicit),
                     (
-                        existing.filter(|m| m.is_file()).map(|m| m.mode & 0o7777),
+                        existing
+                            .filter(|m| m.is_file())
+                            .map(|m| crate::fsops::Replaced::from(&m)),
                         replaces,
                     ),
                     initial,
@@ -3451,7 +3451,9 @@ impl Engine {
                 &file,
                 &metadata,
                 &self.args,
-                existing.filter(|m| m.is_file()).map(|m| m.mode & 0o7777),
+                existing
+                    .filter(|m| m.is_file())
+                    .map(|m| crate::fsops::Replaced::from(&m)),
                 explicit,
                 || local::CreationPermissions::shared_for_file(&self.file_permissions, root, &path),
             )?;
@@ -3561,7 +3563,7 @@ impl Engine {
         root: &Arc<Root>,
         path: &RelativePath,
         validation: (&Metadata, Option<&Digest>, crate::mapping::Metadata),
-        (mode, replaces): (Option<u32>, Option<MatchedFile>),
+        (replaced, replaces): (Option<crate::fsops::Replaced>, Option<MatchedFile>),
         initial: Option<ByteStream>,
         initial_slot: Option<super::tuning::Permit>,
     ) -> Result<Option<u64>> {
@@ -3630,13 +3632,20 @@ impl Engine {
                 let mut cleanup = PartialCleanup::new(&root, partial.clone(), identity);
                 super::writer::write_chunks(&file, &chunks)?;
                 crate::fsops::check_destination_writes(&file, &path_buf)?;
-                local::apply_file_metadata(&file, &metadata, &engine.args, mode, explicit, || {
-                    local::CreationPermissions::shared_for_file(
-                        &engine.file_permissions,
-                        &root,
-                        &path,
-                    )
-                })?;
+                local::apply_file_metadata(
+                    &file,
+                    &metadata,
+                    &engine.args,
+                    replaced,
+                    explicit,
+                    || {
+                        local::CreationPermissions::shared_for_file(
+                            &engine.file_permissions,
+                            &root,
+                            &path,
+                        )
+                    },
+                )?;
                 engine.check_cancelled()?;
                 engine.publish_download(&root, &partial, &path, identity, replaces)?;
                 cleanup.disarm();
@@ -3685,7 +3694,7 @@ impl Engine {
             crate::fsops::check_destination_writes(&writer, &label)
         })
         .await??;
-        local::apply_file_metadata(&file, metadata, &self.args, mode, explicit, || {
+        local::apply_file_metadata(&file, metadata, &self.args, replaced, explicit, || {
             local::CreationPermissions::shared_for_file(&self.file_permissions, root, path)
         })?;
         self.publish_download(root, &partial, path, identity, replaces)?;
@@ -3821,7 +3830,6 @@ impl Engine {
         path: &RelativePath,
         object: &Object,
         (metadata, expected_hash, explicit): (&Metadata, Option<&Digest>, crate::mapping::Metadata),
-        mode: Option<u32>,
         checked: Option<Hashed>,
     ) -> Result<LocalReplacement> {
         let existing = Arc::new(root.open_regular_read(path)?);
@@ -3902,7 +3910,10 @@ impl Engine {
             crate::fsops::check_destination_writes(&writer, &label)
         })
         .await??;
-        local::apply_file_metadata(&staged, metadata, &self.args, mode, explicit, || {
+        // The copy takes the mode of the file it replaces, as that file is
+        // when replaced: its change time is checked then.
+        let replaced = Some(crate::fsops::Replaced::from(&before));
+        local::apply_file_metadata(&staged, metadata, &self.args, replaced, explicit, || {
             local::CreationPermissions::shared_for_file(&self.file_permissions, root, path)
         })?;
         let published = staged.metadata()?;
