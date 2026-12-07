@@ -8,6 +8,8 @@ mod client;
 mod delete;
 mod diagnostics;
 mod dns;
+#[cfg(test)]
+mod dst;
 mod file_body;
 pub(crate) mod find;
 pub(crate) mod listing;
