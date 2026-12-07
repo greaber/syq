@@ -9,6 +9,7 @@ use crate::process::CommandExt as _;
 use clap::Parser;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
+mod audit;
 mod threshold;
 
 #[test]
@@ -1121,6 +1122,7 @@ fn a_lost_reply_to_a_replacement_enrollment_is_retried_not_duplicated() {
         host: "host-b".into(),
         port: None,
         target_login: "backup".into(),
+        threshold: None,
     };
     let retried = replacement_plan(
         temporary.path(),
@@ -1892,6 +1894,7 @@ fn enrollment_state_names_no_device_or_inode_and_sessions_compare_none() {
             host: "host-b".into(),
             port: Some(2222),
             target_login: account.clone(),
+            threshold: None,
         })
         .unwrap(),
         0o600,
@@ -3319,6 +3322,12 @@ fn restricted_destinations_cannot_overlap_receiver_control_paths() {
             b"/home/receiver/.local/state/syq/enrollments/enrollment".as_slice(),
             "enrollment state directory",
         ),
+        // The audit log lies in the server's enrollment state, which
+        // receivers of syq 0.11.0 refuse to write too.
+        (
+            b"/home/receiver/.local/share/syq/enrollments/audit/receiver.log".as_slice(),
+            "enrollment state directory",
+        ),
         (
             b"/home/receiver/.local/share/syq/restricted/enrollment".as_slice(),
             "released enrollment state directory",
@@ -4040,6 +4049,7 @@ fn local_records_track_pending_enrollments_and_unconfirmed_refreshes() {
         host: "host-b".into(),
         port: None,
         target_login: "backup".into(),
+        threshold: None,
     };
     let entry_key = generate_test_key("entry").unwrap();
     store_entry_key(&directory, &entry_key).unwrap();
@@ -4141,7 +4151,15 @@ fn a_record_marked_for_refresh_is_refreshed_by_the_next_copy() {
     store_entry_key(&directory, &generate_test_key("entry").unwrap()).unwrap();
     let metadata = local_record(id, "host", None);
     complete_local_enrollment(&directory, &metadata).unwrap();
-    let plan = || plan_enrollment(base, ("host", None, "backup"), Refresh::IfOutdated).unwrap();
+    let plan = || {
+        plan_enrollment(
+            base,
+            ("host", None, "backup"),
+            Refresh::IfOutdated,
+            SetThreshold::Keep,
+        )
+        .unwrap()
+    };
     assert!(matches!(plan(), Planned::Current(..)));
     // Another enrollment's mark changes nothing.
     mark_for_refresh_in(base, EnrollmentId::random()).unwrap();
@@ -4250,6 +4268,7 @@ fn an_enrollment_record_this_build_cannot_use_is_reported_and_not_enrolled_besid
             host: "host-b".into(),
             port: Some(2222),
             target_login: "backup".into(),
+            threshold: None,
         })
         .unwrap(),
         0o600,
@@ -4261,7 +4280,12 @@ fn an_enrollment_record_this_build_cannot_use_is_reported_and_not_enrolled_besid
     // Its account is not enrolled again, nor is a pending enrollment for it
     // completed; the message says how to clear it.
     let refused = |host: &str, port: Option<u16>| {
-        let Err(error) = plan_enrollment(base, (host, port, "backup"), Refresh::IfOutdated) else {
+        let Err(error) = plan_enrollment(
+            base,
+            (host, port, "backup"),
+            Refresh::IfOutdated,
+            SetThreshold::Keep,
+        ) else {
             panic!("enrolled beside a record this build cannot use");
         };
         format!("{error:#}")
@@ -4286,6 +4310,7 @@ fn an_enrollment_record_this_build_cannot_use_is_reported_and_not_enrolled_besid
             host: "host-b".into(),
             port: Some(2222),
             target_login: "backup".into(),
+            threshold: None,
         })
         .unwrap(),
         0o600,
@@ -4295,9 +4320,13 @@ fn an_enrollment_record_this_build_cannot_use_is_reported_and_not_enrolled_besid
     refused("host-b", Some(2222));
 
     // Another account enrolls as before.
-    let Planned::Session(plan) =
-        plan_enrollment(base, ("host-c", None, "backup"), Refresh::IfOutdated).unwrap()
-    else {
+    let Planned::Session(plan) = plan_enrollment(
+        base,
+        ("host-c", None, "backup"),
+        Refresh::IfOutdated,
+        SetThreshold::Keep,
+    )
+    .unwrap() else {
         panic!("no enrollment to use");
     };
     assert!(!plan.refresh && plan.entry_key.is_none());
@@ -4306,9 +4335,13 @@ fn an_enrollment_record_this_build_cannot_use_is_reported_and_not_enrolled_besid
     // makes no other line.
     let active = EnrollmentId::random();
     complete_local_enrollment(&make(active), &local_record(active, "host-b", Some(2222))).unwrap();
-    let Planned::Session(plan) =
-        plan_enrollment(base, ("host-b", Some(2222), "backup"), Refresh::Always).unwrap()
-    else {
+    let Planned::Session(plan) = plan_enrollment(
+        base,
+        ("host-b", Some(2222), "backup"),
+        Refresh::Always,
+        SetThreshold::Keep,
+    )
+    .unwrap() else {
         panic!("no refresh");
     };
     assert!(plan.refresh && plan.id == active);
@@ -4342,14 +4375,26 @@ fn an_enrollment_record_this_build_cannot_use_is_reported_and_not_enrolled_besid
             "{error}"
         );
         remove_local_enrollment(&damaged).unwrap();
-        plan_enrollment(base, ("host-c", None, "backup"), Refresh::IfOutdated).unwrap();
+        plan_enrollment(
+            base,
+            ("host-c", None, "backup"),
+            Refresh::IfOutdated,
+            SetThreshold::Keep,
+        )
+        .unwrap();
     }
     // A directory that is not private holds nothing with a line on a server
     // until it holds a record; then the message says how to repair it.
     let exposed = make(EnrollmentId::random());
     fs::set_permissions(&exposed, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(unusable_at(&exposed).is_none());
-    plan_enrollment(base, ("host-c", None, "backup"), Refresh::IfOutdated).unwrap();
+    plan_enrollment(
+        base,
+        ("host-c", None, "backup"),
+        Refresh::IfOutdated,
+        SetThreshold::Keep,
+    )
+    .unwrap();
     fs::write(exposed.join(PENDING_FILE), b"{}").unwrap();
     let record = unusable_at(&exposed).unwrap();
     assert!(record.account.is_none() && record.unread);

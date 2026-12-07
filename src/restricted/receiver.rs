@@ -603,25 +603,29 @@ pub(crate) fn admit_session(enrollment: &str, generation: &str) -> Result<Sessio
     let (state, config) = receiver_state(enrollment)?;
     // A revoked enrollment starts nothing, even while its revocation runs.
     active::require_not_revoked(&state)?;
-    // With the account's audit log on, every new copy is recorded, and one
-    // that cannot be is refused.
-    let audit = crate::audit_log::AuditLog::open(&current_account()?.1)?;
+    let (_, home) = current_account()?;
     let connection = std::env::var("SSH_CONNECTION").ok();
-    let audit = audit.map(|log| Audit {
-        log,
-        enrollment: enrollment_name,
-        account: &config.target_login,
-        source: audit_source(connection.as_deref()),
-    });
-    // Whether the session is a worker's, which joins a copy already
-    // admitted; the log records only new copies.
+    let source = audit_source(connection.as_deref());
+    let names = (
+        enrollment_name,
+        config.target_login.as_str(),
+        source.as_str(),
+    );
+    // The session's unverified slot, held until its directive verifies or
+    // its refusal is recorded, so that receivers waiting to record
+    // refusals are no more than the slots.
+    let mut slot = None;
+    // With the account's audit log on, every new copy is recorded, and one
+    // that cannot be is refused. A worker joins a copy already admitted, so
+    // its session neither reads nor writes the log.
+    let mut log = None;
     let mut worker = false;
     let admitted = (|| {
-        let slot = UnverifiedSlot::take(
+        slot = Some(UnverifiedSlot::take(
             &state,
             (UNVERIFIED_SESSIONS, UNVERIFIED_SESSIONS_PER_SOURCE),
             &session_source(connection.as_deref()),
-        )?;
+        )?);
         // Read exactly the frame from the session's input, unbuffered, so the
         // copy's own protocol after it stays where the server reads it.
         let mut input = File::from(
@@ -630,25 +634,33 @@ pub(crate) fn admit_session(enrollment: &str, generation: &str) -> Result<Sessio
                 .try_clone_to_owned()
                 .context("take the session's input")?,
         );
-        match Admission::read(&mut input, deadline)? {
-            Admission::Worker(ticket) => {
-                worker = true;
-                // A worker joins a copy that is already running, which continues
-                // whatever has changed since it started, this receiver's build
-                // included.
-                ssh::enter_state_directory(&state)?;
-                let socket = ssh::join(&ticket)?;
-                drop(slot);
-                crate::descriptor_broker::hand_over_standard_streams(socket)
-                    .context("hand the restricted SSH worker to the receiver")?;
-                Ok(Session::Worker)
-            }
+        let admission = Admission::read(&mut input, deadline)?;
+        if let Admission::Worker(ticket) = admission {
+            worker = true;
+            // A worker joins a copy that is already running, which continues
+            // whatever has changed since it started, this receiver's build
+            // included.
+            ssh::enter_state_directory(&state)?;
+            let socket = ssh::join(&ticket)?;
+            slot = None;
+            crate::descriptor_broker::hand_over_standard_streams(socket)
+                .context("hand the restricted SSH worker to the receiver")?;
+            return Ok(Session::Worker);
+        }
+        // Before the directive is recorded as used, so that a log that
+        // cannot be written leaves it for another attempt.
+        let audit = log
+            .insert(crate::audit_log::AuditLog::open(&home)?)
+            .as_ref()
+            .map(|log| Audit { log, names });
+        match admission {
+            Admission::Worker(_) => unreachable!("a worker joined above"),
             Admission::Copy(directive) => admit(
                 &state,
                 &config,
                 (generation, crate::identity::build()),
                 &directive,
-                slot,
+                &mut slot,
                 (enrollment_name, audit.as_ref()),
             ),
             Admission::Coordinate(frame) => Ok(Session::Coordinate(admit_coordinator(
@@ -656,33 +668,58 @@ pub(crate) fn admit_session(enrollment: &str, generation: &str) -> Result<Sessio
                 &config,
                 (generation, crate::identity::build()),
                 frame,
-                slot,
+                &mut slot,
                 (enrollment_name, audit.as_ref()),
             )?)),
         }
     })();
-    match (admitted, audit) {
-        (Err(error), Some(audit)) if !worker => {
-            let refused = crate::audit_log::Event::refused(
-                (audit.enrollment, audit.account, &audit.source),
-                &format!("{error:#}"),
-            );
-            match audit.log.append(&refused) {
-                Ok(()) => Err(error),
-                Err(logging) => Err(error.context(format!("{logging:#}"))),
-            }
-        }
-        (admitted, _) => admitted,
+    match admitted {
+        Err(error) if !worker => Err(record_refusal(error, log, slot, &home, names)),
+        admitted => admitted,
+    }
+}
+
+/// Record in the account's audit log, when it has one, that a new copy was
+/// refused for `error`, and return the refusal, with why it was not recorded
+/// when it was not. A session refused because the unverified slots were all
+/// taken records it only when no other receiver is writing the log, so that
+/// a flood of sessions cannot leave receivers waiting on it beyond the
+/// slots' limit; every other waits its turn, still holding its `slot` when
+/// its directive never verified.
+pub(super) fn record_refusal(
+    error: anyhow::Error,
+    log: Option<Option<crate::audit_log::AuditLog>>,
+    slot: Option<UnverifiedSlot>,
+    home: &Path,
+    names: (&str, &str, &str),
+) -> anyhow::Error {
+    use crate::audit_log::{AuditLog, Event, Wait};
+    let wait = if is_sessions_full(&error) {
+        Wait::Never
+    } else {
+        Wait::Turn
+    };
+    let recorded = log
+        .map_or_else(|| AuditLog::open(home), Ok)
+        .and_then(|log| match log {
+            Some(log) => log.append(&Event::refused(names, &format!("{error:#}")), wait),
+            None => Ok(true),
+        });
+    drop(slot);
+    match recorded {
+        Ok(true) => error,
+        Ok(false) => error.context(
+            "the refusal was not recorded in the audit log, which another receiver was writing",
+        ),
+        Err(logging) => error.context(format!("{logging:#}")),
     }
 }
 
 /// The account's audit log, with what each of this session's entries
-/// names.
-struct Audit<'a> {
-    log: crate::audit_log::AuditLog,
-    enrollment: &'a str,
-    account: &'a str,
-    source: String,
+/// names: its enrollment, account and source.
+pub(super) struct Audit<'a> {
+    pub(super) log: &'a crate::audit_log::AuditLog,
+    pub(super) names: (&'a str, &'a str, &'a str),
 }
 
 impl Audit<'_> {
@@ -690,25 +727,26 @@ impl Audit<'_> {
     /// writing at `destination`, before it starts. The directive is already
     /// recorded as used, so when this fails its copy never runs, and must
     /// be approved again.
-    fn allowed(
+    pub(super) fn allowed(
         &self,
         config: &ReceiverEnrollment,
         verified: &delegation::VerifiedDirective,
         (role, destination): (&str, Option<&[u8]>),
     ) -> Result<()> {
         let policy = config.signer_policy()?;
-        self.log.append(&crate::audit_log::Event {
-            role: Some(role.to_owned()),
-            request_id: Some(verified.request_id.hex()),
-            destination: destination.map(|path| String::from_utf8_lossy(path).into_owned()),
-            signers: verified.signers.clone(),
-            required_signers: Some(policy.required()),
-            trusted_signers: Some(policy.trusted()),
-            ..crate::audit_log::Event::new(
-                crate::audit_log::Outcome::Allowed,
-                (self.enrollment, self.account, &self.source),
-            )
-        })
+        self.log.append(
+            &crate::audit_log::Event {
+                role: Some(role.to_owned()),
+                request_id: Some(verified.request_id.hex()),
+                destination: destination.map(crate::audit_log::TaggedPath::new),
+                signers: verified.signers.clone(),
+                required_signers: Some(policy.required()),
+                trusted_signers: Some(policy.trusted()),
+                ..crate::audit_log::Event::new(crate::audit_log::Outcome::Allowed, self.names)
+            },
+            crate::audit_log::Wait::Turn,
+        )?;
+        Ok(())
     }
 }
 
@@ -732,7 +770,7 @@ fn admit_coordinator(
     config: &ReceiverEnrollment,
     receiver: (u64, &str),
     frame: Box<Coordinate>,
-    slot: UnverifiedSlot,
+    slot: &mut Option<UnverifiedSlot>,
     (enrollment, audit): (&str, Option<&Audit<'_>>),
 ) -> Result<Box<Coordinating>> {
     // A coordinating source runs the copy, so it is held to a destination's
@@ -741,7 +779,7 @@ fn admit_coordinator(
     let observed_state = fs::symlink_metadata(state).context("inspect receiver enrollment")?;
     let (_, home) = current_account()?;
     let (coordinating, verified) = verify_coordination(state, config, receiver, &frame)?;
-    drop(slot);
+    *slot = None;
     let (args, peer, caps) = coordinating;
     // Revocation and the copy's finish-by time end this receiver and the
     // coordinator it runs, which stays in its process group.
@@ -750,6 +788,7 @@ fn admit_coordinator(
         state,
         (observed_state.dev(), observed_state.ino()),
         verified.execution_deadline,
+        || require_same_signers(state, config),
     )?;
     if let Some(audit) = audit {
         audit.allowed(
@@ -833,7 +872,7 @@ fn admit(
     config: &ReceiverEnrollment,
     (generation, build): (u64, &str),
     directive: &[u8],
-    slot: UnverifiedSlot,
+    slot: &mut Option<UnverifiedSlot>,
     (enrollment, audit): (&str, Option<&Audit<'_>>),
 ) -> Result<Session> {
     let observed_state = fs::symlink_metadata(state).context("inspect receiver enrollment")?;
@@ -848,7 +887,7 @@ fn admit(
         directive,
         (&home, &canonical_home),
     )?;
-    drop(slot);
+    *slot = None;
     // Writing as root could set any owner, create device files or write
     // privileged attributes; reading as root reads only what the signed
     // command names.
@@ -874,6 +913,7 @@ fn admit(
         state,
         (observed_state.dev(), observed_state.ino()),
         verified.execution_deadline,
+        || require_same_signers(state, config),
     )?;
     if let Some(audit) = audit {
         audit.allowed(config, &verified, (scope.0, scope.1.as_deref()))?;
@@ -1015,6 +1055,28 @@ fn verify_with<T>(
     })?;
     require_current_receiver(&current, generation, build)?;
     Ok(verified)
+}
+
+/// Refuse a copy whose enrollment, read again now, trusts other keys, or
+/// needs another number of them, than the state `verified_with` that its
+/// directive was verified against: a refresh changed who signs its copies
+/// since the session read it, up to [`ADMISSION_TIMEOUT`] before. Run under
+/// the lifecycle lock, which a refresh holds while it writes the change, so
+/// none can come between this check and the copy's start.
+pub(super) fn require_same_signers(state: &Path, verified_with: &ReceiverEnrollment) -> Result<()> {
+    let current = read_receiver_config(state)?.with_context(|| {
+        format!(
+            "this server's state for enrollment {} was removed while the copy started",
+            verified_with.id
+        )
+    })?;
+    if current.signer != verified_with.signer || current.threshold != verified_with.threshold {
+        bail!(
+            "the keys that sign copies for enrollment {} changed while this copy started; run the copy again",
+            verified_with.id
+        );
+    }
+    Ok(())
 }
 
 /// Refuse a directive issued before this server recreated its record of the

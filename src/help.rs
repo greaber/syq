@@ -497,7 +497,7 @@ pub(crate) fn receiver() -> Command {
                         Arg::new("log")
                             .required(true)
                             .value_name("LOG")
-                            .help("Audit log, e.g. ~/.local/share/syq/audit/receiver.log on the server"),
+                            .help("Audit log, e.g. ~/.local/share/syq/enrollments/audit/receiver.log on the server"),
                     )
                     .arg(
                         Arg::new("public-key")

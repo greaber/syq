@@ -256,6 +256,10 @@ struct PendingEnrollment {
     #[serde(default)]
     port: Option<u16>,
     target_login: String,
+    /// The signing threshold its installation sends, so that a retry sends
+    /// it too; only in records of [`THRESHOLD_CONFIG_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    threshold: Option<delegation::Threshold>,
 }
 
 pub(crate) struct PreparedTransfer {

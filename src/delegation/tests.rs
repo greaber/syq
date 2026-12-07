@@ -1317,3 +1317,45 @@ fn a_threshold_signature_counts_only_under_the_policy_it_was_made_for() {
     )
     .unwrap();
 }
+
+#[test]
+fn one_private_key_has_one_identity_in_any_encoding() {
+    use ssh_key::public::{EcdsaPublicKey, KeyData, RsaPublicKey, SkEcdsaSha2NistP256};
+    let software = PrivateKey::random(
+        &mut ssh_key::rand_core::OsRng,
+        ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP256,
+        },
+    )
+    .unwrap();
+    let plain = software.public_key().key_data().clone();
+    let EcdsaPublicKey::NistP256(point) = *plain.ecdsa().unwrap() else {
+        unreachable!()
+    };
+    let fido = KeyData::from(SkEcdsaSha2NistP256::new(point, "ssh:"));
+    assert_eq!(key_identity(&plain).unwrap(), key_identity(&fido).unwrap());
+    // The same point compressed, which OpenSSH does not read, is refused
+    // rather than counted as another key.
+    let compressed = KeyData::Ecdsa(EcdsaPublicKey::NistP256(point.compress()));
+    let error = key_identity(&compressed).unwrap_err();
+    assert!(error.to_string().contains("uncompressed"), "{error:#}");
+    assert!(TrustedSigner::new(&ssh_key::PublicKey::new(compressed, ""), None, None).is_err());
+
+    // RSA keys with one modulus share a private key, whatever exponent.
+    let mut modulus = vec![0xc5; 256];
+    modulus[255] |= 1;
+    let rsa = |exponent: &[u8]| {
+        KeyData::Rsa(RsaPublicKey {
+            e: ssh_key::Mpint::from_positive_bytes(exponent).unwrap(),
+            n: ssh_key::Mpint::from_positive_bytes(&modulus).unwrap(),
+        })
+    };
+    assert_eq!(
+        key_identity(&rsa(&[1, 0, 1])).unwrap(),
+        key_identity(&rsa(&[3])).unwrap()
+    );
+    assert_ne!(
+        key_identity(&rsa(&[3])).unwrap(),
+        key_identity(&plain).unwrap()
+    );
+}

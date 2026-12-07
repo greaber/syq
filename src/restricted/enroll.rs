@@ -14,7 +14,10 @@ pub(super) const PENDING_FILE: &str = "pending.json";
 /// or once its receiver refused a copy for running another build than the
 /// record says. The server may have applied the refresh, as when the reply
 /// was lost, or another build may have updated it, so the next copy logs in
-/// to refresh it even if the recorded key can still sign.
+/// to refresh it even if the recorded key can still sign. Empty, except
+/// that a refresh that installs a signing threshold writes it here first
+/// (`Threshold` in JSON): the server may hold it already, so the retry
+/// installs it again rather than the record's, which may be weaker.
 pub(super) const REFRESH_FILE: &str = "refreshing";
 
 /// Whether an active enrollment must log in again before a copy uses it:
@@ -143,7 +146,7 @@ fn read_record<T: serde::de::DeserializeOwned>(
     name: &str,
     file: &str,
     label: &str,
-    version: impl Fn(&T) -> (u16, EnrollmentId),
+    version: impl Fn(&T) -> (u16, EnrollmentId, bool),
 ) -> Record<T> {
     let path = directory.join(file);
     let unusable = |account, record_id, unread, reason| {
@@ -168,11 +171,24 @@ fn read_record<T: serde::de::DeserializeOwned>(
     };
     let (record_id, reason) = match serde_json::from_slice::<T>(&encoded) {
         Ok(record) => {
-            let (record_version, id) = version(&record);
+            let (record_version, id, threshold) = version(&record);
             // Another ID than its directory's, in a record of any version.
             let record_id = (id.to_string() != name).then_some(id);
+            // A threshold only in the version that older builds refuse,
+            // and that version only with one, as on the server.
+            let expected = if threshold {
+                THRESHOLD_CONFIG_VERSION
+            } else {
+                CONFIG_VERSION
+            };
             match (record_version, record_id) {
-                (CONFIG_VERSION | THRESHOLD_CONFIG_VERSION, None) => return Record::Usable(record),
+                (version, None) if version == expected => return Record::Usable(record),
+                (CONFIG_VERSION | THRESHOLD_CONFIG_VERSION, None) => (
+                    None,
+                    format!(
+                        "it has version {record_version}, which does not match whether it has a signing threshold"
+                    ),
+                ),
                 (CONFIG_VERSION | THRESHOLD_CONFIG_VERSION, Some(id)) => (
                     record_id,
                     format!("its record names enrollment {id}, not its directory's"),
@@ -245,7 +261,9 @@ pub(super) fn load_enrollment_records_in(base: &Path) -> Result<EnrollmentRecord
                 &name,
                 PENDING_FILE,
                 "pending local enrollment",
-                |record: &PendingEnrollment| (record.version, record.id),
+                |record: &PendingEnrollment| {
+                    (record.version, record.id, record.threshold.is_some())
+                },
             )
         };
         let unusable = match read_record(
@@ -253,7 +271,7 @@ pub(super) fn load_enrollment_records_in(base: &Path) -> Result<EnrollmentRecord
             &name,
             ENROLLMENT_FILE,
             "local enrollment",
-            |record: &LocalEnrollment| (record.version, record.id),
+            |record: &LocalEnrollment| (record.version, record.id, record.threshold.is_some()),
         ) {
             // A pending record beside it is left from before the enrollment
             // completed, and changes nothing about it.
@@ -344,7 +362,7 @@ pub(super) fn complete_local_enrollment(
         &metadata.id.to_string(),
         ENROLLMENT_FILE,
         "local enrollment",
-        |record: &LocalEnrollment| (record.version, record.id),
+        |record: &LocalEnrollment| (record.version, record.id, record.threshold.is_some()),
     ) {
         for (key, value) in previous.unknown {
             metadata.unknown.entry(key).or_insert(value);
@@ -994,8 +1012,9 @@ pub(super) struct Plan {
     pub(super) entry_key: Option<PrivateKey>,
     pub(super) refresh: bool,
     pub(super) replaces: Option<ReplacedEnrollment>,
-    /// The signing threshold to install: the one this machine recorded for
-    /// the enrollment, unless [`enroll`] sets another.
+    /// The signing threshold to install: the one [`enroll`] sets, else one
+    /// an unconfirmed attempt sent, which the server may hold, else the one
+    /// this machine recorded for the enrollment.
     pub(super) threshold: Option<delegation::Threshold>,
 }
 
@@ -1049,17 +1068,18 @@ pub(super) fn enroll(
         metadata_host == host && metadata_port == port && target_login == login
     };
     let target = endpoint(login, host, port)?;
-    let mut plan = match plan_enrollment(&base, (host, port, login), refresh)? {
+    let plan = match plan_enrollment(&base, (host, port, login), refresh, threshold)? {
         Planned::Current(metadata, directory) => return Ok((metadata, directory, None)),
         Planned::Session(plan) => plan,
     };
-    if let SetThreshold::To(threshold) = threshold {
-        plan.threshold = threshold;
-    }
     if plan.refresh {
         // Until the server's reply arrives, the server may hold a newer
-        // signer and generation than this machine's record.
-        atomic_write(&plan.directory, REFRESH_FILE, b"", 0o600)?;
+        // signer, generation and threshold than this machine's record.
+        let marker = match &plan.threshold {
+            Some(threshold) => serde_json::to_vec(threshold)?,
+            None => Vec::new(),
+        };
+        atomic_write(&plan.directory, REFRESH_FILE, &marker, 0o600)?;
     }
     let lost = (
         plan.refresh,
@@ -1124,11 +1144,12 @@ pub(super) enum Planned {
 }
 
 /// What [`enroll`] does for `login@host:port`, from this machine's records
-/// below `base`, whose lock the caller holds.
+/// below `base`, whose lock the caller holds, setting `threshold`.
 pub(super) fn plan_enrollment(
     base: &Path,
     (host, port, login): (&str, Option<u16>, &str),
     refresh: Refresh,
+    threshold: SetThreshold,
 ) -> Result<Planned> {
     let account = |metadata_host: &str, metadata_port: Option<u16>, target_login: &str| {
         metadata_host == host && metadata_port == port && target_login == login
@@ -1142,13 +1163,19 @@ pub(super) fn plan_enrollment(
         if refresh == Refresh::IfOutdated && !needs_refresh(&metadata, &directory) {
             return Ok(Planned::Current(metadata, directory));
         }
+        let threshold = match threshold {
+            SetThreshold::To(threshold) => threshold,
+            // One an unconfirmed refresh installed, which the server may
+            // hold, else the recorded one.
+            SetThreshold::Keep => refreshing_threshold(&directory)?.or(metadata.threshold),
+        };
         return Ok(Planned::Session(Plan {
             id: metadata.id,
             entry_key: Some(load_entry_key(&directory)?),
             directory,
             refresh: true,
             replaces: None,
-            threshold: metadata.threshold,
+            threshold,
         }));
     }
     // Anything but a refresh of the active enrollment installs a line for
@@ -1166,11 +1193,44 @@ pub(super) fn plan_enrollment(
                 directory,
                 refresh: false,
                 replaces: None,
-                threshold: None,
+                // The server may hold the threshold the earlier attempt sent.
+                threshold: match threshold {
+                    SetThreshold::To(threshold) => threshold,
+                    SetThreshold::Keep => pending.threshold,
+                },
             },
-            None => new_plan(base, None, None),
+            None => new_plan(
+                base,
+                None,
+                match threshold {
+                    SetThreshold::To(threshold) => threshold,
+                    SetThreshold::Keep => None,
+                },
+            ),
         },
     ))
+}
+
+/// The signing threshold an unconfirmed refresh of the enrollment in
+/// `directory` installed, which its [`REFRESH_FILE`] holds.
+pub(super) fn refreshing_threshold(directory: &Path) -> Result<Option<delegation::Threshold>> {
+    let label = "record of an unconfirmed refresh";
+    match crate::state_file::read_private(
+        &directory.join(REFRESH_FILE),
+        label,
+        MAX_STATE_FILE,
+        crate::state_file::FileRule::Owned,
+    )? {
+        Some(marker) if !marker.is_empty() => {
+            serde_json::from_slice(&marker).map(Some).with_context(|| {
+                format!(
+                    "decode the {label} {}",
+                    directory.join(REFRESH_FILE).display()
+                )
+            })
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The enrollment that replaces one whose server state was lost: one whose
@@ -1345,26 +1405,33 @@ fn install_over_route(
         delegation::SignerPolicy::new(&login_key.trusted, plan.threshold.as_ref())
             .context("check the keys that sign this enrollment's copies")?;
         let offered = session.offered_build()?;
+        let pending = || {
+            serde_json::to_vec(&PendingEnrollment {
+                version: config_version(plan.threshold.as_ref()),
+                id: plan.id,
+                host: host.to_owned(),
+                port,
+                target_login: login.to_owned(),
+                threshold: plan.threshold.clone(),
+            })
+        };
         let entry_key = match &plan.entry_key {
-            Some(key) => key.clone(),
+            Some(key) => {
+                // A retry of a pending installation: its record names the
+                // threshold this attempt sends, which the server may hold
+                // once it is sent, so that the next retry sends it again.
+                if !plan.refresh && plan.threshold.is_some() {
+                    atomic_write(&plan.directory, PENDING_FILE, &pending()?, 0o600)?;
+                }
+                key.clone()
+            }
             None => {
                 let key = keys::generate_entry_key(&login_key.trusted.key()?, plan.id)?;
                 // The entry key is durable before installation starts, so a
                 // failed installation is retried, or revoked, with it.
                 ensure_directory(&plan.directory, 0o700)?;
                 keys::store_entry_key(&plan.directory, &key)?;
-                atomic_write(
-                    &plan.directory,
-                    PENDING_FILE,
-                    &serde_json::to_vec(&PendingEnrollment {
-                        version: CONFIG_VERSION,
-                        id: plan.id,
-                        host: host.to_owned(),
-                        port,
-                        target_login: login.to_owned(),
-                    })?,
-                    0o600,
-                )?;
+                atomic_write(&plan.directory, PENDING_FILE, &pending()?, 0o600)?;
                 stored_pending = true;
                 key
             }

@@ -1,12 +1,17 @@
 //! A restricted receiver's audit log: one line for each new copy the
 //! account's receivers admit or refuse, written only when the account has
-//! turned it on by creating [`DIRECTORY`].
+//! turned it on by creating [`DIRECTORY`]. It lies inside the server's
+//! enrollment state, which no restricted copy may write, so that receivers
+//! of syq 0.11.0, which know no audit log, refuse to write it too.
 //!
 //! Each entry is one canonical JSON line in `receiver.log` there. An append
 //! takes an exclusive `flock` on the log, writes the line, and `fsync`s it
-//! before the receiver goes on, so a copy is recorded before it runs. While
-//! the directory exists, a log syq cannot write refuses the copy rather
-//! than letting it run unrecorded; without it, receivers write nothing here.
+//! and the directory before the receiver goes on, so a copy is recorded
+//! before it runs. While the directory exists, a log syq cannot write
+//! refuses the copy rather than letting it run unrecorded; without it,
+//! receivers write nothing here. A later version's last entry is continued
+//! without being read beyond its version and sequence number, so receivers
+//! of different builds can share one log.
 //!
 //! Each line carries `entry_hash`, a BLAKE3 digest of its own fields, and
 //! `prev_hash`, a digest of the whole line before it ([`GENESIS`] for the
@@ -20,15 +25,17 @@
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use std::ffi::CStr;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::ffi::{CStr, CString};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-/// Where an account keeps its receiver audit log, below its home.
-pub(crate) const DIRECTORY: [&str; 4] = [".local", "share", "syq", "audit"];
+/// Where an account keeps its receiver audit log, below its home: inside
+/// the server's enrollment state, which receivers since syq 0.8.0 refuse to
+/// write.
+pub(crate) const DIRECTORY: [&str; 5] = [".local", "share", "syq", "enrollments", "audit"];
 const LOG_FILE: &CStr = c"receiver.log";
 const SIGNING_KEY_FILE: &str = "signing-key";
 /// The version of the entries this build writes and reads.
@@ -38,6 +45,10 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 /// The longest reason a refusal records.
 const MAX_REASON_BYTES: usize = 1024;
 const MAX_SIGNING_KEY_BYTES: usize = 64 * 1024;
+/// The largest public key file `verify-audit` reads.
+const MAX_PUBLIC_KEY_BYTES: usize = 1024 * 1024;
+/// The most distinct keys whose entries `verify-audit` counts.
+const MAX_SIGNERS: usize = 1024;
 /// The `prev_hash` of the first entry.
 pub(crate) const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const ENTRY_DOMAIN: &[u8] = b"syq-audit-entry@greaber.github\0";
@@ -77,7 +88,7 @@ pub(crate) struct Event {
     /// Where the copy writes, for a destination, or where the copy it
     /// coordinates writes on the other server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination: Option<String>,
+    pub destination: Option<TaggedPath>,
     /// SHA-256 fingerprints of the keys whose signatures verified.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signers: Vec<String>,
@@ -125,6 +136,38 @@ impl Event {
     }
 }
 
+/// A path's bytes as syq's JSON results name a path: as text when they are
+/// UTF-8, and otherwise in base64, so that none is lost.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TaggedPath {
+    encoding: PathEncoding,
+    value: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum PathEncoding {
+    #[serde(rename = "utf-8")]
+    Utf8,
+    #[serde(rename = "base64")]
+    Base64,
+}
+
+impl TaggedPath {
+    pub(crate) fn new(path: &[u8]) -> Self {
+        match std::str::from_utf8(path) {
+            Ok(value) => Self {
+                encoding: PathEncoding::Utf8,
+                value: value.to_owned(),
+            },
+            Err(_) => Self {
+                encoding: PathEncoding::Base64,
+                value: base64::engine::general_purpose::STANDARD.encode(path),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -165,6 +208,14 @@ impl Entry {
     }
 }
 
+/// What an append reads of the last entry, whatever its version: the
+/// fields a later version must keep.
+#[derive(Deserialize)]
+struct Header {
+    version: u32,
+    seq: u64,
+}
+
 /// BLAKE3 of `bytes` after `domain` and their length.
 fn tagged_hash(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
@@ -197,30 +248,70 @@ struct SigningKey {
     public: String,
 }
 
+/// Whether an append waits for other receivers to finish theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// For as long as they write.
+    Turn,
+    /// Not at all: when another receiver holds the log, nothing is written.
+    Never,
+}
+
+const DIRECTORY_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC;
+
 impl AuditLog {
     /// The audit log of the account whose home is `home`, when it has one:
-    /// `None` when [`DIRECTORY`] does not exist. A directory that others can
-    /// read, or a signing key syq cannot use, is an error, so a receiver
-    /// refuses copies rather than run them unrecorded.
+    /// `None` when [`DIRECTORY`] does not exist. Each directory below the
+    /// home is opened without following a symlink, so a symlink on the way,
+    /// even a broken one, is an error rather than an absent log, as are a
+    /// directory or log that others can read or change, and a signing key
+    /// syq cannot use: a receiver then refuses copies rather than run them
+    /// unrecorded.
     pub(crate) fn open(home: &Path) -> Result<Option<Self>> {
-        Self::open_directory(
-            &DIRECTORY
-                .iter()
-                .fold(home.to_path_buf(), |path, part| path.join(part)),
-        )
+        Self::open_below(home, &DIRECTORY)
     }
 
-    /// The audit log in `path`, when that directory exists.
-    pub(crate) fn open_directory(path: &Path) -> Result<Option<Self>> {
-        let Some(directory) = crate::state_file::open_private_dir(
-            path,
-            "receiver audit directory",
-            false,
-            crate::state_file::DirRule::NoGroupOther,
-        )?
-        else {
-            return Ok(None);
+    /// The audit log in the directory `parts` names below `base`.
+    fn open_below(base: &Path, parts: &[&str]) -> Result<Option<Self>> {
+        // The home directory is where the account's passwd entry says,
+        // through any symlink there.
+        let mut directory = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOCTTY | libc::O_CLOEXEC)
+            .open(base)
+        {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("open {}", base.display())),
         };
+        let mut path = base.to_path_buf();
+        for part in parts {
+            path.push(part);
+            let name = CString::new(*part).context("a NUL byte in the audit directory's name")?;
+            directory = match crate::sys::open_at(directory.as_raw_fd(), &name, DIRECTORY_FLAGS, 0)
+            {
+                Ok(directory) => directory,
+                // Absent, and not a symlink, which `O_NOFOLLOW` refuses
+                // whether or not it leads anywhere: the log is off.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "open the receiver audit directory {} (symlinks are refused)",
+                            path.display()
+                        )
+                    })
+                }
+            };
+        }
+        crate::state_file::check_private_dir(
+            &directory,
+            &path,
+            "receiver audit directory",
+            crate::state_file::DirRule::NoGroupOther,
+        )?;
+        refuse_acl(&path, "receiver audit directory")?;
         let signing = crate::state_file::read_private_at(
             &directory,
             SIGNING_KEY_FILE.as_ref(),
@@ -229,12 +320,10 @@ impl AuditLog {
             crate::state_file::FileRule::NoGroupOther,
         )?
         .map(|encoded| {
-            signing_key(&zeroize::Zeroizing::new(encoded)).with_context(|| {
-                format!(
-                    "use the audit signing key {}",
-                    path.join(SIGNING_KEY_FILE).display()
-                )
-            })
+            let key_path = path.join(SIGNING_KEY_FILE);
+            refuse_acl(&key_path, "audit signing key")?;
+            signing_key(&zeroize::Zeroizing::new(encoded))
+                .with_context(|| format!("use the audit signing key {}", key_path.display()))
         })
         .transpose()?;
         Ok(Some(Self {
@@ -244,15 +333,24 @@ impl AuditLog {
         }))
     }
 
-    /// Append `event` as the log's next entry and `fsync` it. When this
-    /// fails, nothing was recorded, and the caller must not go on as if it
-    /// had been.
-    pub(crate) fn append(&self, event: &Event) -> Result<()> {
-        self.append_at(event, crate::directive::now()?)
+    /// The audit log in the directory `path`, when it exists.
+    #[cfg(test)]
+    pub(crate) fn open_directory(path: &Path) -> Result<Option<Self>> {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap();
+        Self::open_below(path.parent().unwrap(), &[name])
+    }
+
+    /// Append `event` as the log's next entry and `fsync` it, waiting for
+    /// other receivers' appends as `wait` says. Returns whether it was
+    /// written, which it is not only when another receiver held the log
+    /// and `wait` is [`Wait::Never`]. When this fails, nothing was recorded,
+    /// and the caller must not go on as if it had been.
+    pub(crate) fn append(&self, event: &Event, wait: Wait) -> Result<bool> {
+        self.append_at(event, crate::directive::now()?, wait)
             .with_context(|| format!("record the copy in the audit log {}", self.path.display()))
     }
 
-    fn append_at(&self, event: &Event, now: i64) -> Result<()> {
+    fn append_at(&self, event: &Event, now: i64, wait: Wait) -> Result<bool> {
         let file = crate::sys::open_at(
             self.directory.as_raw_fd(),
             LOG_FILE,
@@ -274,18 +372,34 @@ impl AuditLog {
                 "it must be a regular file of this account's that no other user can read or write"
             );
         }
+        refuse_acl(&self.path, "the log")?;
         let lock = crate::lock_file::LockFile::adopt(file);
-        lock.exclusive().context("lock")?;
+        match wait {
+            Wait::Turn => lock.exclusive().context("lock")?,
+            Wait::Never => {
+                if !lock.try_exclusive().context("lock")? {
+                    return Ok(false);
+                }
+            }
+        }
         let file = lock.file();
         let (last, length) = tail(file)?;
         let (seq, prev_hash) = match last {
             None => (0, GENESIS.to_owned()),
             Some(line) => {
-                let entry = parse(&line).context("read its last entry")?;
-                if entry.body_hash()? != entry.entry_hash {
-                    bail!("its last entry was changed after it was written; check it with `syq receiver verify-audit`");
+                let header: Header = serde_json::from_slice(&line)
+                    .context("read its last entry: it is not an audit entry")?;
+                // An entry of this version must be intact. A later
+                // version's, from a newer receiver sharing the log, is
+                // continued as it is: `verify-audit` of that version
+                // checks it.
+                if header.version == FORMAT_VERSION {
+                    let entry = parse(&line).context("read its last entry")?;
+                    if entry.body_hash()? != entry.entry_hash {
+                        bail!("its last entry was changed after it was written; check it with `syq receiver verify-audit`");
+                    }
                 }
-                let seq = entry
+                let seq = header
                     .seq
                     .checked_add(1)
                     .ok_or_else(|| anyhow!("its sequence numbers are exhausted"))?;
@@ -319,17 +433,32 @@ impl AuditLog {
             .write_all(&line)
             .context("write")
             .and_then(|()| file.sync_all().context("fsync"))
-            // The first entry's file is new: make its name durable too.
-            .and_then(|()| match length {
-                0 => self.directory.sync_all().context("fsync its directory"),
-                _ => Ok(()),
-            });
+            // The log's name too, every time: a receiver that created it
+            // may have stopped before it made the name durable.
+            .and_then(|()| self.directory.sync_all().context("fsync its directory"));
         if written.is_err() {
             // Leave no part of an entry that was not recorded.
             let _ = file.set_len(length).and_then(|()| file.sync_all());
         }
-        written
+        written.map(|()| true)
     }
+}
+
+/// Refuse `path` when an ACL lets another account change it, which the mode
+/// bits checked beside this do not show on macOS.
+fn refuse_acl(path: &Path, label: &str) -> Result<()> {
+    if crate::inode_metadata::acl_lets_others_change(
+        path,
+        crate::inode_metadata::AclGroups::Untrusted,
+    )?
+    .is_some()
+    {
+        bail!(
+            "{label} {} must not have an ACL that lets other users change it",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// The Ed25519 key in an unencrypted OpenSSH private key file.
@@ -387,15 +516,17 @@ fn tail(file: &File) -> Result<(Option<Vec<u8>>, u64)> {
 
 /// One line as an entry, in its one canonical spelling.
 fn parse(line: &[u8]) -> Result<Entry> {
+    // Another version's fields may differ, so its version is read first.
+    let header: Header = serde_json::from_slice(line).context("not an audit entry")?;
+    if header.version != FORMAT_VERSION {
+        bail!(
+            "the entry has version {}, and this syq reads version {FORMAT_VERSION}",
+            header.version
+        );
+    }
     let entry: Entry = serde_json::from_slice(line).context("not an audit entry")?;
     if serde_json::to_vec(&entry)? != line {
         bail!("the entry is not in its canonical form");
-    }
-    if entry.version != FORMAT_VERSION {
-        bail!(
-            "the entry has version {}, and this syq reads version {FORMAT_VERSION}",
-            entry.version
-        );
     }
     Ok(entry)
 }
@@ -435,6 +566,8 @@ pub(crate) fn verify(reader: impl Read, pinned: Option<&ssh_key::PublicKey>) -> 
         signers: Vec::new(),
         unsigned: 0,
     };
+    // Where each signer is in `verified.signers`.
+    let mut signers = std::collections::HashMap::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -452,12 +585,16 @@ pub(crate) fn verify(reader: impl Read, pinned: Option<&ssh_key::PublicKey>) -> 
             }
             bail!("line {number} is incomplete: a write was interrupted, or the log was cut short");
         }
-        check_line(&line, &mut verified, pinned.as_deref())
+        check_line(&line, (&mut verified, &mut signers), pinned.as_deref())
             .with_context(|| format!("line {number}"))?;
     }
 }
 
-fn check_line(line: &[u8], verified: &mut Verified, pinned: Option<&str>) -> Result<()> {
+fn check_line(
+    line: &[u8],
+    (verified, signers): (&mut Verified, &mut std::collections::HashMap<String, usize>),
+    pinned: Option<&str>,
+) -> Result<()> {
     let entry = parse(line)?;
     if entry.seq != verified.entries {
         bail!(
@@ -484,13 +621,15 @@ fn check_line(line: &[u8], verified: &mut Verified, pinned: Option<&str>) -> Res
             if pinned.is_some_and(|pinned| pinned != key) {
                 bail!("it is signed by {fingerprint}, not by the key given");
             }
-            match verified
-                .signers
-                .iter_mut()
-                .find(|(seen, _)| *seen == fingerprint)
-            {
-                Some((_, count)) => *count += 1,
-                None => verified.signers.push((fingerprint, 1)),
+            match signers.get(&fingerprint) {
+                Some(&index) => verified.signers[index].1 += 1,
+                None if signers.len() >= MAX_SIGNERS => {
+                    bail!("it is signed by {fingerprint}, and entries before it by {MAX_SIGNERS} other keys already, more than syq counts")
+                }
+                None => {
+                    signers.insert(fingerprint.clone(), verified.signers.len());
+                    verified.signers.push((fingerprint, 1));
+                }
             }
         }
         _ => bail!("it carries a signature or signing key without the other"),
@@ -530,11 +669,24 @@ fn check_signature(entry_hash: &str, signature: &str, key: &str) -> Result<Strin
 pub(crate) fn verify_command(log: &Path, public_key: Option<&Path>) -> Result<i32> {
     let pinned = public_key
         .map(|path| {
-            ssh_key::PublicKey::read_openssh_file(path)
+            let mut encoded = Vec::new();
+            open_regular(path, "the public key")?
+                .take(MAX_PUBLIC_KEY_BYTES as u64 + 1)
+                .read_to_end(&mut encoded)
+                .with_context(|| format!("read the public key {}", path.display()))?;
+            if encoded.len() > MAX_PUBLIC_KEY_BYTES {
+                bail!(
+                    "the public key {} exceeds {MAX_PUBLIC_KEY_BYTES} bytes",
+                    path.display()
+                );
+            }
+            std::str::from_utf8(&encoded)
+                .map_err(anyhow::Error::from)
+                .and_then(|encoded| Ok(ssh_key::PublicKey::from_openssh(encoded)?))
                 .with_context(|| format!("read the public key {}", path.display()))
         })
         .transpose()?;
-    let file = File::open(log).with_context(|| format!("open the audit log {}", log.display()))?;
+    let file = open_regular(log, "the audit log")?;
     let verified = verify(file, pinned.as_ref())
         .with_context(|| format!("the audit log {} is not intact", log.display()))?;
     crate::output::command_println!("intact: {} entries", verified.entries);
@@ -546,6 +698,23 @@ pub(crate) fn verify_command(log: &Path, public_key: Option<&Path>) -> Result<i3
         crate::output::command_println!("unsigned: {} entries", verified.unsigned);
     }
     Ok(0)
+}
+
+/// Open `path` to read, without waiting on a FIFO or device, and only when
+/// it is a regular file.
+fn open_regular(path: &Path, label: &str) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| format!("open {label} {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspect {label} {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{label} {} must be a regular file", path.display());
+    }
+    Ok(file)
 }
 
 /// `seconds` since the Unix epoch as an RFC 3339 UTC time.

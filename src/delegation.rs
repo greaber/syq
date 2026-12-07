@@ -755,6 +755,7 @@ impl TrustedSigner {
             (false, Some(_)) => bail!("a touch and PIN policy applies only to a FIDO login key"),
             (false, None) => {}
         }
+        key_identity(key.key_data())?;
         if let Some(bits) = rsa_bits(key.key_data()) {
             if bits < MIN_RSA_BITS {
                 bail!("RSA login keys need at least {MIN_RSA_BITS} bits; this one has {bits}");
@@ -873,8 +874,8 @@ impl SignerPolicy {
     }
 
     /// Check that `required` of the distinct `signers` can sign: at least
-    /// one, no more than there are, and no key listed twice, so that one
-    /// key can never count as two.
+    /// one, no more than there are, and no private key behind two of them
+    /// ([`key_identity`]), so that one key can never count as two.
     fn validate(&self) -> Result<()> {
         let trusted = self.signers.len();
         if self.threshold && trusted < 2 {
@@ -892,15 +893,32 @@ impl SignerPolicy {
                 self.required
             );
         }
-        let mut seen = HashSet::with_capacity(trusted);
+        let mut seen = std::collections::HashMap::with_capacity(trusted);
         for signer in &self.signers {
             signer.validate()?;
             let fingerprint = signer.fingerprint()?;
-            if !seen.insert(fingerprint.clone()) {
-                bail!("the login key {fingerprint} is listed more than once among the keys this enrollment trusts");
+            if let Some(earlier) =
+                seen.insert(key_identity(signer.key()?.key_data())?, fingerprint.clone())
+            {
+                if earlier == fingerprint {
+                    bail!("the login key {fingerprint} is listed more than once among the keys this enrollment trusts");
+                }
+                bail!("the login keys {earlier} and {fingerprint} share one private key, so they cannot count as two signers");
             }
         }
         Ok(())
+    }
+
+    /// The fingerprint of a key the enrollment trusts that shares its
+    /// private key with `key` ([`key_identity`]), if any.
+    pub(crate) fn sharing_key_with(&self, key: &ssh_key::PublicKey) -> Result<Option<String>> {
+        let identity = key_identity(key.key_data())?;
+        for signer in &self.signers {
+            if key_identity(signer.key()?.key_data())? == identity {
+                return Ok(Some(signer.fingerprint()?));
+            }
+        }
+        Ok(None)
     }
 
     /// How many distinct keys must sign.
@@ -979,6 +997,9 @@ impl SignerPolicy {
         }
         let message = crate::directive::threshold_message(&self.digest()?, payload);
         let mut signed = Vec::with_capacity(signatures.len());
+        // `new` refused two trusted keys behind one private key, so one
+        // signature per trusted key is one per private key.
+        let mut identities = HashSet::with_capacity(signatures.len());
         for armored in signatures {
             let signature =
                 ssh_key::SshSig::from_pem(armored).context("parse the SSH signature")?;
@@ -994,7 +1015,7 @@ impl SignerPolicy {
                     anyhow!("the signature was made by a key this receiver does not trust")
                 })?;
             let fingerprint = signer.fingerprint()?;
-            if signed.contains(&fingerprint) {
+            if !identities.insert(key_identity(signer.key()?.key_data())?) {
                 bail!("the directive carries two signatures by the login key {fingerprint}");
             }
             signer
@@ -1024,6 +1045,53 @@ pub(crate) const MAX_RSA_BITS: usize = 16384;
 /// The smallest RSA login key a receiver trusts.
 pub(crate) const MIN_RSA_BITS: usize = 2048;
 
+/// What identifies the private key behind a login key, so that two keys
+/// that share one count as one signer: the Ed25519 point of a plain or FIDO
+/// key, the curve and point of a plain or FIDO ECDSA key, or an RSA
+/// modulus. Whoever holds such a private key can sign as either key. Also
+/// refuses an Ed25519 key of small order, whose signatures anyone can
+/// forge, and an ECDSA point in compressed form, which OpenSSH does not
+/// read, so that each point has one encoding.
+pub(crate) fn key_identity(key: &ssh_key::public::KeyData) -> Result<Vec<u8>> {
+    use ssh_key::public::KeyData;
+    let ecdsa = |curve: &str, point: &[u8]| {
+        if point.first() != Some(&0x04) {
+            bail!("syq accepts ECDSA login keys only in uncompressed form, as OpenSSH does");
+        }
+        Ok([b"ecdsa-".as_slice(), curve.as_bytes(), b"\0", point].concat())
+    };
+    match key {
+        KeyData::Ed25519(public) => ed25519_identity(&public.0),
+        KeyData::SkEd25519(public) => ed25519_identity(&public.public_key().0),
+        KeyData::Ecdsa(public) => ecdsa(public.curve().as_str(), public.as_sec1_bytes()),
+        KeyData::SkEcdsaSha2NistP256(public) => ecdsa(
+            ssh_key::EcdsaCurve::NistP256.as_str(),
+            public.ec_point().as_bytes(),
+        ),
+        KeyData::Rsa(public) => {
+            let modulus = public.n.as_positive_bytes().context("RSA modulus")?;
+            let start = modulus
+                .iter()
+                .position(|byte| *byte != 0)
+                .unwrap_or(modulus.len());
+            Ok([b"rsa\0".as_slice(), &modulus[start..]].concat())
+        }
+        _ => bail!(
+            "syq cannot check signatures made with a {} login key",
+            key.algorithm()
+        ),
+    }
+}
+
+fn ed25519_identity(point: &[u8; 32]) -> Result<Vec<u8>> {
+    let key = ed25519_dalek::VerifyingKey::from_bytes(point)
+        .map_err(|_| anyhow!("the Ed25519 login key is not a point on its curve"))?;
+    if key.is_weak() {
+        bail!("the Ed25519 login key is a weak key, whose signatures anyone can forge");
+    }
+    Ok([b"ed25519\0".as_slice(), point].concat())
+}
+
 /// The size of an RSA key's modulus in bits.
 pub(crate) fn rsa_bits(key: &ssh_key::public::KeyData) -> Option<usize> {
     let modulus = key.rsa()?.n.as_positive_bytes()?;
@@ -1035,13 +1103,45 @@ pub(crate) fn rsa_bits(key: &ssh_key::public::KeyData) -> Option<usize> {
 /// Check `signature` over `data` with `key`. RSA goes through the rsa crate
 /// directly: ssh-key 0.6.7 builds RSA public keys with
 /// `rsa::RsaPublicKey::new`, which refuses moduli over 4,096 bits, so
-/// signatures from larger login keys would never verify.
+/// signatures from larger login keys would never verify. Ed25519 goes
+/// through ed25519-dalek's strict check, which ssh-key does not use, so no
+/// signature verifies under a weak key or in a second, malleable form.
 pub(crate) fn verify_signature(
     key: &ssh_key::public::KeyData,
     data: &[u8],
     signature: &ssh_key::Signature,
 ) -> Result<()> {
     use signature::Verifier as _;
+    use ssh_key::public::KeyData;
+    match key {
+        KeyData::Ed25519(public) if signature.algorithm() == ssh_key::Algorithm::Ed25519 => {
+            return verify_ed25519(&public.0, data, signature.as_bytes());
+        }
+        KeyData::SkEd25519(public) if signature.algorithm() == ssh_key::Algorithm::SkEd25519 => {
+            // The flags byte and 4-byte counter follow the signature, and
+            // the key signed them with digests of its application and the
+            // data, as OpenSSH's `sshsk` signatures do.
+            let bytes = signature.as_bytes();
+            let split = bytes
+                .len()
+                .checked_sub(5)
+                .context("truncated FIDO signature")?;
+            let signed = [
+                Sha256::digest(public.application().as_bytes()).as_slice(),
+                &bytes[split..],
+                Sha256::digest(data).as_slice(),
+            ]
+            .concat();
+            return verify_ed25519(&public.public_key().0, &signed, &bytes[..split]);
+        }
+        KeyData::Ed25519(_) | KeyData::SkEd25519(_) => {
+            bail!(
+                "an Ed25519 key cannot have made a {} signature",
+                signature.algorithm()
+            )
+        }
+        _ => {}
+    }
     let Some(rsa_key) = key.rsa() else {
         return key
             .verify(data, signature)
@@ -1067,6 +1167,16 @@ pub(crate) fn verify_signature(
         algorithm => bail!("an RSA key cannot have made a {algorithm} signature"),
     };
     verified.map_err(|_| anyhow!("the signature does not verify"))
+}
+
+/// Check an Ed25519 `signature` over `data` by the key `point`, strictly.
+fn verify_ed25519(point: &[u8; 32], data: &[u8], signature: &[u8]) -> Result<()> {
+    ed25519_identity(point)?;
+    let signature = ed25519_dalek::Signature::from_slice(signature)
+        .map_err(|_| anyhow!("malformed Ed25519 signature"))?;
+    ed25519_dalek::VerifyingKey::from_bytes(point)
+        .and_then(|key| key.verify_strict(data, &signature))
+        .map_err(|_| anyhow!("the signature does not verify"))
 }
 
 /// The armored SSHSIG of `signature`, made by `key` over a message hashed

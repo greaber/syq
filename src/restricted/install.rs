@@ -505,21 +505,19 @@ fn install_changes(
         bail!("enrollment target login does not match the remote account");
     }
     request.signer.validate()?;
-    delegation::SignerPolicy::new(&request.signer, request.threshold.as_ref())?;
+    let policy = delegation::SignerPolicy::new(&request.signer, request.threshold.as_ref())?;
     let entry_key = EnrollmentPublicKey::parse(&request.entry_public_key)?;
-    validate_entry_public_key(&ssh_key::PublicKey::from_openssh(
-        &request.entry_public_key,
-    )?)?;
+    let entry_public_key = ssh_key::PublicKey::from_openssh(&request.entry_public_key)?;
+    validate_entry_public_key(&entry_public_key)?;
     let signer = EnrollmentPublicKey::login(&request.signer.public_key)?;
     anyhow::ensure!(
         entry_key != signer,
         "the entry key must differ from the login key"
     );
-    for co_signer in request.threshold.iter().flat_map(|t| &t.co_signers) {
-        anyhow::ensure!(
-            entry_key != EnrollmentPublicKey::login(&co_signer.public_key)?,
-            "the entry key must differ from every login key the enrollment trusts"
-        );
+    // The coordinating server holds the entry key, so no key it could sign
+    // as may count as a signer, whatever its encoding.
+    if let Some(fingerprint) = policy.sharing_key_with(&entry_public_key)? {
+        bail!("the entry key must differ from every login key the enrollment trusts, and it shares its private key with {fingerprint}");
     }
     let ssh = ensure_directory_chain(home, &[".ssh"])?;
     let directory = open_directory(&ssh)?;

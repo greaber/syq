@@ -81,7 +81,9 @@ have signed, and refuses the copy, naming the missing keys, when it cannot
 gather enough. A FIDO co-signer needs a touch for each copy. Copies and
 refreshes keep the keys you named; run `syq receiver enroll` with
 `--co-signer` or `--required-signers` to change them, or with
-`--required-signers 1` alone to go back to your login key alone.
+`--required-signers 1` alone to go back to your login key alone. When such a
+command fails partway, the next copy finishes setting the keys it named, but
+going back to your login key alone waits until the command succeeds.
 
 Each signature covers which keys the enrollment trusts and how many must sign,
 so a signature made before you change them counts under no other setting.
@@ -133,29 +135,43 @@ certificate's critical options, such as `source-address`.
 ### Receiver audit log
 
 A server account can keep a log of every new copy its receivers run or
-refuse. It is off until you create its directory on the server:
+refuse. It is off until you create its directory on the server, inside the
+enrollment state of an account that is already enrolled:
 
 ```sh
-mkdir -p -m 700 ~/.local/share/syq/audit
+mkdir -m 700 ~/.local/share/syq/enrollments/audit
 ```
 
 Each receiver then appends one JSON line to
-`~/.local/share/syq/audit/receiver.log`. A copy that runs records its
-enrollment, the session's address, which end of the copy the account is, its
-destination, the request ID, and the fingerprints of the keys that signed it,
-with how many had to; a refused one records why. The receiver writes the line
-to disk, with `fsync`, before the copy starts. While the directory exists, a
-copy whose line cannot be written, for example because the disk is full, is
-refused rather than run unrecorded. The directory and the log must belong to
-the account and be closed to other users. Without the directory, receivers
-write nothing for it. Workers joining a copy that is already running are not
-recorded.
+`~/.local/share/syq/enrollments/audit/receiver.log`. A copy that runs records
+its enrollment, the session's address, which end of the copy the account is,
+its destination, the request ID, and the fingerprints of the keys that signed
+it, with how many had to; a refused one records why. The receiver writes the
+line to disk, with `fsync`, before the copy starts. While the directory
+exists, a copy whose line cannot be written, for example because the disk is
+full, is refused rather than run unrecorded. The directory and the log must
+belong to the account and be closed to other users, and no directory between
+the home directory and them may be a symlink. Without the directory, receivers
+write nothing for it.
+
+Some sessions are not recorded:
+
+- Workers joining a copy that is already running.
+- Sessions refused before the receiver opens the log: for an enrollment that
+  was revoked, or whose state it cannot read.
+- Sessions refused because too many connections are starting copies, when
+  another receiver is writing the log at that moment.
+- Copies through an enrollment whose receiver is syq 0.11.0 or earlier, which
+  knows no audit log. To have every copy recorded, refresh each enrollment of
+  the account: run `syq receiver enroll` from the machine that made it, or copy
+  from there with a later syq, which refreshes it first. Those receivers cannot
+  write the log either, since it lies in the enrollment state they protect.
 
 Each line names the hash of the line before it. To also sign each entry,
 put an Ed25519 key without a passphrase there:
 
 ```sh
-ssh-keygen -t ed25519 -N '' -f ~/.local/share/syq/audit/signing-key
+ssh-keygen -t ed25519 -N '' -f ~/.local/share/syq/enrollments/audit/signing-key
 ```
 
 `syq receiver verify-audit LOG` checks a copy of the log anywhere: that no
@@ -166,10 +182,13 @@ be signed by that key. The command prints the number of entries and the hash
 the next entry will follow. Lines cut from the end of the log leave no trace in
 it, so to show later that none were, note that hash somewhere else.
 
-The log and its key live in the account they describe, so whoever controls the
-account can rewrite the log and sign it again. Signatures show that a copy of
-the log came from that key, not that the account was never taken over; keep
-copies, or the hashes, elsewhere for that.
+Without a signing key, anyone who can change a copy of the log can also
+rewrite it with a valid chain of hashes, so only a hash you noted elsewhere
+shows that a copy is the log the server wrote. The log and its key live in the
+account they describe, so whoever controls the account can rewrite the log and
+sign it again. Signatures show that a copy of the log came from that key, not
+that the account was never taken over; keep copies, or the hashes, elsewhere
+for that.
 
 ## Limits and unsupported options
 

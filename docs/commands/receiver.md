@@ -75,8 +75,8 @@ syq receiver list
 ## syq receiver verify-audit
 
 Checks a [receiver audit log](../remote-reference.md#receiver-audit-log), or a
-copy of one: each line's form and hash, that it follows the line before it,
-and its signature. When the log is intact, it exits with status 0 and prints
+copy of one in a regular file: each line's form and hash, that it follows the
+line before it, and its signature. When the log is intact, it exits with status 0 and prints
 `intact: N entries`, then `head: HASH`, the hash the next entry will follow,
 then `signed by FINGERPRINT: N entries` for each key that signed and
 `unsigned: N entries` when some are not signed. Otherwise it exits with status
@@ -91,7 +91,7 @@ syq receiver verify-audit [OPTIONS] <LOG>
 
 | Argument / option | Meaning |
 |---|---|
-| `<LOG>` | Audit log, e.g. ~/.local/share/syq/audit/receiver.log on the server |
+| `<LOG>` | Audit log, e.g. ~/.local/share/syq/enrollments/audit/receiver.log on the server |
 
 **Options**
 

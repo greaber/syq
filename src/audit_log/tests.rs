@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::CString;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
@@ -24,7 +25,7 @@ fn event(outcome: Outcome, request: u8) -> Event {
     if outcome == Outcome::Allowed {
         event.role = Some("destination".into());
         event.request_id = Some(format!("{request:02x}").repeat(32));
-        event.destination = Some("/srv/backup".into());
+        event.destination = Some(TaggedPath::new(b"/srv/backup"));
         event.signers = vec!["SHA256:one".into(), "SHA256:two".into()];
         event.required_signers = Some(2);
         event.trusted_signers = Some(3);
@@ -45,8 +46,9 @@ fn append(directory: &Path, count: u8) {
         } else {
             Outcome::Refused
         };
-        log.append_at(&event(outcome, index), NOW + i64::from(index))
-            .unwrap();
+        assert!(log
+            .append_at(&event(outcome, index), NOW + i64::from(index), Wait::Turn)
+            .unwrap());
     }
 }
 
@@ -273,7 +275,7 @@ fn an_append_after_a_crash_drops_the_unfinished_line_and_continues_the_chain() {
         refusal(&fs::read(directory.join("receiver.log")).unwrap(), None).contains("incomplete")
     );
     open(&directory)
-        .append_at(&event(Outcome::Allowed, 9), NOW)
+        .append_at(&event(Outcome::Allowed, 9), NOW, Wait::Turn)
         .unwrap();
     let contents = fs::read(directory.join("receiver.log")).unwrap();
     assert!(contents.starts_with(&complete));
@@ -290,7 +292,7 @@ fn an_append_refuses_to_continue_a_changed_last_entry() {
         .replace("\"refused\"", "\"allowed\"");
     fs::write(&path, &changed).unwrap();
     let error = open(&directory)
-        .append(&event(Outcome::Allowed, 3))
+        .append(&event(Outcome::Allowed, 3), Wait::Turn)
         .unwrap_err();
     assert!(
         format!("{error:#}").contains("changed after it was written"),
@@ -309,7 +311,7 @@ fn concurrent_appends_each_take_the_next_entry() {
                 // Each writer opens the log itself, as separate receivers do.
                 let log = open(&directory);
                 for index in 0..25u8 {
-                    log.append(&event(Outcome::Allowed, thread * 25 + index))
+                    log.append(&event(Outcome::Allowed, thread * 25 + index), Wait::Turn)
                         .unwrap();
                 }
             })
@@ -328,7 +330,7 @@ fn a_log_that_cannot_be_written_refuses_rather_than_skips() {
     let (_temporary, directory) = audit_directory();
     fs::create_dir(directory.join("receiver.log")).unwrap();
     let error = open(&directory)
-        .append(&event(Outcome::Allowed, 1))
+        .append(&event(Outcome::Allowed, 1), Wait::Turn)
         .unwrap_err();
     assert!(
         format!("{error:#}").contains("record the copy in the audit log"),
@@ -344,7 +346,7 @@ fn a_log_that_cannot_be_written_refuses_rather_than_skips() {
     )
     .unwrap();
     assert!(open(&directory)
-        .append(&event(Outcome::Allowed, 2))
+        .append(&event(Outcome::Allowed, 2), Wait::Turn)
         .is_err());
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(AuditLog::open_directory(&directory).is_err());
@@ -366,7 +368,7 @@ fn a_log_that_cannot_be_written_refuses_rather_than_skips() {
     if unsafe { libc::geteuid() } != 0 {
         let (_temporary, directory) = audit_directory();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
-        let result = open(&directory).append(&event(Outcome::Allowed, 3));
+        let result = open(&directory).append(&event(Outcome::Allowed, 3), Wait::Turn);
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(result.is_err());
         assert!(!directory.join("receiver.log").exists());
@@ -380,4 +382,216 @@ fn a_refusal_keeps_a_bounded_reason() {
     let reason = event.reason.unwrap();
     assert!(reason.len() <= MAX_REASON_BYTES);
     assert!(long.starts_with(&reason));
+}
+
+#[test]
+fn the_log_is_found_only_through_real_directories() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let home = temporary.path();
+    // Absent at any depth, the log is off.
+    assert!(AuditLog::open(home).unwrap().is_none());
+    let parent = DIRECTORY[..DIRECTORY.len() - 1]
+        .iter()
+        .fold(home.to_path_buf(), |path, part| path.join(part));
+    fs::create_dir_all(&parent).unwrap();
+    assert!(AuditLog::open(home).unwrap().is_none());
+    let audit = parent.join(DIRECTORY[DIRECTORY.len() - 1]);
+    fs::DirBuilder::new().mode(0o700).create(&audit).unwrap();
+    assert!(AuditLog::open(home).unwrap().is_some());
+
+    // A symlink in its place, whether or not it leads to a directory, is an
+    // error rather than an absent log; so is one in place of a directory
+    // above it.
+    let moved = home.join("moved");
+    fs::rename(&audit, &moved).unwrap();
+    for target in [moved.clone(), home.join("missing")] {
+        std::os::unix::fs::symlink(&target, &audit).unwrap();
+        let error = AuditLog::open(home).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("symlinks are refused"),
+            "{error:#}"
+        );
+        fs::remove_file(&audit).unwrap();
+    }
+    fs::rename(&moved, &audit).unwrap();
+    let syq = home.join(".local/share/syq");
+    let real = home.join("syq-real");
+    fs::rename(&syq, &real).unwrap();
+    for target in [real.clone(), home.join("syq-missing")] {
+        std::os::unix::fs::symlink(&target, &syq).unwrap();
+        assert!(AuditLog::open(home).is_err());
+        fs::remove_file(&syq).unwrap();
+    }
+    // A file where a directory belongs.
+    fs::write(&syq, b"").unwrap();
+    assert!(AuditLog::open(home).is_err());
+    fs::remove_file(&syq).unwrap();
+    fs::rename(&real, &syq).unwrap();
+    assert!(AuditLog::open(home).unwrap().is_some());
+}
+
+#[test]
+fn an_append_continues_a_later_versions_last_entry() {
+    let (_temporary, directory) = audit_directory();
+    append(&directory, 1);
+    let first = lines(&directory).remove(0);
+    // As a later version might write it, with fields this build does not
+    // know.
+    let later = format!(
+        concat!(
+            r#"{{"version":2,"seq":1,"time":"2030-03-17T17:46:41Z","prev_hash":"{}","#,
+            r#""event":{{"outcome":"allowed","added":true}},"entry_hash":"{}","added":"x"}}"#
+        ),
+        chain_hash(first.strip_suffix(b"\n").unwrap()),
+        "ab".repeat(32)
+    );
+    let path = directory.join("receiver.log");
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(format!("{later}\n").as_bytes()).unwrap();
+    drop(file);
+    assert!(open(&directory)
+        .append_at(&event(Outcome::Refused, 2), NOW + 2, Wait::Turn)
+        .unwrap());
+    let all = lines(&directory);
+    assert_eq!(all.len(), 3);
+    let last = parse(all[2].strip_suffix(b"\n").unwrap()).unwrap();
+    assert_eq!(last.seq, 2);
+    assert_eq!(last.prev_hash, chain_hash(later.as_bytes()));
+    // This build's check still names the entry it cannot read.
+    let error = refusal(&fs::read(&path).unwrap(), None);
+    assert!(
+        error.contains("line 2") && error.contains("version 2"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_append_that_must_not_wait_leaves_a_busy_log_alone() {
+    let (_temporary, directory) = audit_directory();
+    append(&directory, 1);
+    let path = directory.join("receiver.log");
+    let before = fs::read(&path).unwrap();
+    // Another receiver's append, holding the log.
+    let holder =
+        crate::lock_file::LockFile::adopt(fs::OpenOptions::new().read(true).open(&path).unwrap());
+    holder.exclusive().unwrap();
+    assert!(!open(&directory)
+        .append(&event(Outcome::Refused, 2), Wait::Never)
+        .unwrap());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    drop(holder);
+    assert!(open(&directory)
+        .append(&event(Outcome::Refused, 2), Wait::Never)
+        .unwrap());
+    assert_eq!(check(&fs::read(&path).unwrap(), None).unwrap().entries, 2);
+}
+
+#[test]
+fn a_destination_that_is_not_utf8_keeps_its_bytes() {
+    let bytes = b"/srv/\xffbackup";
+    let tagged = TaggedPath::new(bytes);
+    // As syq's JSON results name a path.
+    assert_eq!(
+        serde_json::to_value(&tagged).unwrap(),
+        crate::results::tagged(bytes)
+    );
+    assert_eq!(
+        serde_json::to_value(TaggedPath::new(b"/srv/backup")).unwrap(),
+        crate::results::tagged(b"/srv/backup")
+    );
+    let (_temporary, directory) = audit_directory();
+    let mut allowed = event(Outcome::Allowed, 1);
+    allowed.destination = Some(tagged.clone());
+    open(&directory).append(&allowed, Wait::Turn).unwrap();
+    let entry = parse(lines(&directory)[0].strip_suffix(b"\n").unwrap()).unwrap();
+    assert_eq!(entry.event.destination, Some(tagged));
+    check(&fs::read(directory.join("receiver.log")).unwrap(), None).unwrap();
+}
+
+#[test]
+fn verify_audit_reads_only_regular_files_of_bounded_size() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (_temporary, directory) = audit_directory();
+    let public = add_signing_key(&directory, 9);
+    append(&directory, 1);
+    let log = directory.join("receiver.log");
+    let key = directory.join("signing-key.pub");
+    fs::write(&key, public.to_openssh().unwrap()).unwrap();
+    assert_eq!(verify_command(&log, Some(&key)).unwrap(), 0);
+
+    // A FIFO that nothing writes is refused at once rather than waited on,
+    // as the log or as the key; so is a directory.
+    let fifo = directory.join("fifo");
+    let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    for (log, key) in [
+        (fifo.as_path(), None),
+        (log.as_path(), Some(fifo.as_path())),
+        (directory.as_path(), None),
+    ] {
+        let error = verify_command(log, key).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("must be a regular file"),
+            "{error:#}"
+        );
+    }
+    // A key file larger than any public key.
+    let large = directory.join("large.pub");
+    fs::write(&large, vec![b'a'; MAX_PUBLIC_KEY_BYTES + 1]).unwrap();
+    let error = verify_command(&log, Some(&large)).unwrap_err();
+    assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
+}
+
+#[test]
+fn verify_audit_counts_a_bounded_number_of_signers() {
+    use ed25519_dalek::Signer as _;
+    let mut contents = Vec::new();
+    let mut head = GENESIS.to_owned();
+    for seq in 0..=MAX_SIGNERS as u64 {
+        let mut seed = [7u8; 32];
+        seed[..8].copy_from_slice(&seq.to_be_bytes());
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let mut entry = Entry {
+            version: FORMAT_VERSION,
+            seq,
+            time: utc(NOW).unwrap(),
+            prev_hash: head.clone(),
+            event: event(Outcome::Refused, 0),
+            entry_hash: String::new(),
+            signature: None,
+            signer_key: None,
+        };
+        entry.entry_hash = entry.body_hash().unwrap();
+        let signature = key.sign(&signed_message(&entry.entry_hash));
+        entry.signature =
+            Some(base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()));
+        entry.signer_key = Some(
+            ssh_key::PublicKey::new(
+                ssh_key::public::KeyData::Ed25519(ssh_key::public::Ed25519PublicKey(
+                    key.verifying_key().to_bytes(),
+                )),
+                "",
+            )
+            .to_openssh()
+            .unwrap(),
+        );
+        let line = serde_json::to_vec(&entry).unwrap();
+        head = chain_hash(&line);
+        contents.extend_from_slice(&line);
+        contents.push(b'\n');
+    }
+    let error = refusal(&contents, None);
+    assert!(
+        error.contains(&format!("line {}", MAX_SIGNERS + 1))
+            && error.contains("more than syq counts"),
+        "{error}"
+    );
+    let end = contents[..contents.len() - 1]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .unwrap();
+    assert_eq!(
+        check(&contents[..=end], None).unwrap().signers.len(),
+        MAX_SIGNERS
+    );
 }

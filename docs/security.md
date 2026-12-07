@@ -261,7 +261,12 @@ An enrollment can also [require several of your keys](remote-reference.md#requir
 to sign each copy, and a server account can keep an
 [audit log](remote-reference.md#receiver-audit-log) of the copies its
 receivers run and refuse; while that log is on, a copy that cannot be
-recorded does not run.
+recorded does not run. The log has gaps to know about: receivers of syq 0.11.0
+and earlier record nothing, so every enrollment of the account needs
+refreshing first; a session refused before its receiver opens the log, as for
+a revoked enrollment, is not recorded; and an unsigned copy of the log shows
+nothing about who wrote it unless you noted the hash of its last entry
+elsewhere.
 
 An enrollment outlives removing or revoking your login key on hostB; end it with
 `syq receiver revoke`. See

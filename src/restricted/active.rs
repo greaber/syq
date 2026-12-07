@@ -53,11 +53,15 @@ pub(super) fn open_leases(state: &Path) -> Result<LockFile> {
 /// thread until process exit, including while the main thread reports a server
 /// error or any admitted worker finishes. Dropping it when `serve` returns
 /// would let revocation report success while worker threads could still write.
+/// `unchanged` runs under the lifecycle lock, which every change to the
+/// enrollment holds, once the enrollment is known to be the one verified: it
+/// refuses the session when what verified it no longer holds.
 pub(super) fn watch(
     home: &Path,
     state: &Path,
     expected: (u64, u64),
     deadline: Instant,
+    unchanged: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let lifecycle = open_directory(&home.join(".ssh"))?;
     let _lock = lock_directory(&lifecycle)?;
@@ -68,6 +72,7 @@ pub(super) fn watch(
         bail!("receiver enrollment changed during grant verification");
     }
     require_not_revoked(state)?;
+    unchanged()?;
     let lease = open_leases(state)?;
     if !lease.try_shared().context("lock active receiver leases")? {
         bail!("receiver enrollment is being revoked");
@@ -243,6 +248,7 @@ mod tests {
             state,
             expected,
             Instant::now() + Duration::from_secs(30),
+            || Ok(()),
         );
         if mode == "verification" {
             assert!(result.is_err(), "revoked verification admitted a receiver");
@@ -283,7 +289,8 @@ mod tests {
             home,
             &state,
             identity(&state),
-            Instant::now() + Duration::from_secs(30)
+            Instant::now() + Duration::from_secs(30),
+            || Ok(()),
         )
         .is_err());
         let other_leases = open_leases(&other).unwrap();

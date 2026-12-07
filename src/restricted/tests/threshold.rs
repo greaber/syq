@@ -306,3 +306,295 @@ fn enrolling_machines_read_their_threshold_records() {
         unusable.explain()
     );
 }
+
+/// A refresh can change who signs an enrollment's copies without a new
+/// generation, while a session that read the old state waits for its
+/// directive. Admission checks again under the lifecycle lock, which the
+/// refresh holds as it writes, and refuses a copy verified before it.
+#[test]
+fn a_refresh_that_changes_who_signs_stops_a_copy_verified_before_it() {
+    let (account, home) = enrollment_home();
+    let home = home.path();
+    let id = EnrollmentId::random();
+    let entry = generate_test_key("entry").unwrap();
+    let (login, second, third) = (seeded(50), seeded(51), seeded(52));
+    let two_of_three = delegation::Threshold {
+        co_signers: vec![trusted(&second), trusted(&third)],
+        required_signers: 2,
+    };
+    let mut request = install_request(&account, id, &entry, &login, false);
+    request.threshold = Some(two_of_three.clone());
+    install_for_account(&request, &account, home).unwrap();
+    let state = enrollment_state(home, id);
+    // The state as the session read it when it started.
+    let config = read_receiver_config(&state).unwrap().unwrap();
+    let digest = config.signer_policy().unwrap().digest().unwrap();
+    let directive = test_directive(id, config.generation, &account);
+    let signed = crate::directive::sign_threshold(&directive, &digest, |message| {
+        [&login, &second]
+            .iter()
+            .map(|key| {
+                keys::LoginSigner::File(Box::new((*key).clone()))
+                    .sign(crate::directive::THRESHOLD_NAMESPACE, message)
+            })
+            .collect()
+    })
+    .unwrap();
+    verify(
+        &state,
+        &config,
+        (config.generation, config.release.as_str()),
+        &signed,
+        home,
+    )
+    .unwrap();
+    require_same_signers(&state, &config).unwrap();
+
+    // The same policy sent again changes nothing.
+    let mut refresh = install_request(&account, id, &entry, &login, true);
+    refresh.threshold = Some(two_of_three.clone());
+    install_for_account(&refresh, &account, home).unwrap();
+    require_same_signers(&state, &config).unwrap();
+
+    // The second key removed, as after it was lost, before the copy starts.
+    refresh.threshold = Some(delegation::Threshold {
+        co_signers: vec![trusted(&third)],
+        required_signers: 2,
+    });
+    assert_eq!(
+        installed(install_for_account(&refresh, &account, home).unwrap()),
+        (1, true)
+    );
+    let error = require_same_signers(&state, &config).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("changed while this copy started"),
+        "{error:#}"
+    );
+}
+
+/// An enrollment session that sends a threshold records it on this machine
+/// first, so a retry after a lost reply, as the next copy makes, sends it
+/// again rather than the record's, which may trust one key alone.
+#[test]
+fn an_interrupted_threshold_enrollment_is_retried_with_its_threshold() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let base = temporary.path();
+    fs::set_permissions(base, fs::Permissions::from_mode(0o700)).unwrap();
+    let threshold = delegation::Threshold {
+        co_signers: vec![trusted(&seeded(40))],
+        required_signers: 2,
+    };
+    let plan = |host: &str, set: SetThreshold| match plan_enrollment(
+        base,
+        (host, None, "backup"),
+        Refresh::IfOutdated,
+        set,
+    )
+    .unwrap()
+    {
+        Planned::Session(plan) => plan,
+        Planned::Current(..) => panic!("{host}: the record was used as it is"),
+    };
+
+    // A new enrollment whose reply was lost: its pending record.
+    let id = EnrollmentId::random();
+    let directory = base.join(id.to_string());
+    ensure_directory(&directory, 0o700).unwrap();
+    store_entry_key(&directory, &generate_test_key("entry").unwrap()).unwrap();
+    let mut pending = PendingEnrollment {
+        version: CONFIG_VERSION,
+        id,
+        host: "host-b".into(),
+        port: None,
+        target_login: "backup".into(),
+        threshold: None,
+    };
+    // Without a threshold, exactly as syq 0.11.0 writes it.
+    assert_eq!(
+        serde_json::to_string(&pending).unwrap(),
+        format!(
+            r#"{{"version":7,"id":{},"host":"host-b","port":null,"target_login":"backup"}}"#,
+            serde_json::to_string(&id).unwrap()
+        )
+    );
+    pending.version = THRESHOLD_CONFIG_VERSION;
+    pending.threshold = Some(threshold.clone());
+    let write_pending = |pending: &PendingEnrollment| {
+        atomic_write(
+            &directory,
+            PENDING_FILE,
+            &serde_json::to_vec(pending).unwrap(),
+            0o600,
+        )
+        .unwrap()
+    };
+    write_pending(&pending);
+    let retry = plan("host-b", SetThreshold::Keep);
+    assert_eq!(
+        (retry.id, retry.refresh, retry.threshold.as_ref()),
+        (id, false, Some(&threshold))
+    );
+    // `syq receiver enroll` with the keys named again sets them.
+    assert_eq!(plan("host-b", SetThreshold::To(None)).threshold, None);
+    // A pending record whose version does not match whether it has a
+    // threshold is not used, nor is another made beside it.
+    for version in [CONFIG_VERSION, THRESHOLD_CONFIG_VERSION] {
+        let mut mismatched = pending.clone();
+        mismatched.version = version;
+        if version == THRESHOLD_CONFIG_VERSION {
+            mismatched.threshold = None;
+        }
+        write_pending(&mismatched);
+        let records = load_enrollment_records_in(base).unwrap();
+        assert!(records.pending.is_empty(), "{version}");
+        assert!(
+            plan_enrollment(
+                base,
+                ("host-b", None, "backup"),
+                Refresh::IfOutdated,
+                SetThreshold::Keep
+            )
+            .is_err(),
+            "{version}"
+        );
+    }
+    fs::remove_dir_all(&directory).unwrap();
+
+    // An active one-key enrollment whose refresh to a threshold was not
+    // confirmed: the marker holds the threshold the server may hold.
+    let id = EnrollmentId::random();
+    let directory = base.join(id.to_string());
+    ensure_directory(&directory, 0o700).unwrap();
+    store_entry_key(&directory, &generate_test_key("entry").unwrap()).unwrap();
+    complete_local_enrollment(&directory, &local_record(id, "host-c", None)).unwrap();
+    atomic_write(
+        &directory,
+        REFRESH_FILE,
+        &serde_json::to_vec(&threshold).unwrap(),
+        0o600,
+    )
+    .unwrap();
+    let retry = plan("host-c", SetThreshold::Keep);
+    assert_eq!(
+        (retry.id, retry.refresh, retry.threshold.as_ref()),
+        (id, true, Some(&threshold))
+    );
+    // A copy refused for another build marks the record again, and keeps
+    // the threshold.
+    mark_for_refresh_in(base, id).unwrap();
+    assert_eq!(
+        plan("host-c", SetThreshold::Keep).threshold,
+        Some(threshold.clone())
+    );
+    assert_eq!(plan("host-c", SetThreshold::To(None)).threshold, None);
+    // An empty marker, as syq 0.11.0 leaves one, keeps the record's.
+    atomic_write(&directory, REFRESH_FILE, b"", 0o600).unwrap();
+    assert_eq!(plan("host-c", SetThreshold::Keep).threshold, None);
+    // A marker this build cannot read stops the retry rather than drop it.
+    atomic_write(&directory, REFRESH_FILE, b"{", 0o600).unwrap();
+    assert!(plan_enrollment(
+        base,
+        ("host-c", None, "backup"),
+        Refresh::IfOutdated,
+        SetThreshold::Keep
+    )
+    .is_err());
+
+    // A local record of the threshold version without one is unusable.
+    let mut record = local_record(id, "host-c", None);
+    record.version = THRESHOLD_CONFIG_VERSION;
+    atomic_write(
+        &directory,
+        ENROLLMENT_FILE,
+        &serde_json::to_vec(&record).unwrap(),
+        0o600,
+    )
+    .unwrap();
+    let records = load_enrollment_records_in(base).unwrap();
+    assert!(records.active.is_empty());
+    let [unusable] = &records.unusable[..] else {
+        panic!("{:?}", records.unusable);
+    };
+    assert!(
+        unusable.explain().contains("signing threshold"),
+        "{}",
+        unusable.explain()
+    );
+}
+
+/// Keys that share a private key count as one signer whatever their
+/// encoding, and keys whose signatures anyone can forge are not trusted.
+#[test]
+fn keys_behind_one_private_key_count_once() {
+    use ssh_key::public::{Ed25519PublicKey, KeyData, SkEd25519};
+    let (account, home) = enrollment_home();
+    let home = home.path();
+    let entry = generate_test_key("entry").unwrap();
+    let login = seeded(60);
+    let second = seeded(61);
+    let point = second.public_key().key_data().ed25519().unwrap().0;
+    let as_fido = ssh_key::PublicKey::new(
+        KeyData::SkEd25519(SkEd25519::new(Ed25519PublicKey(point), "ssh:")),
+        "",
+    );
+    let fido =
+        delegation::TrustedSigner::new(&as_fido, Some(delegation::SK_USER_PRESENCE), None).unwrap();
+    let entry_point = entry.public_key().key_data().ed25519().unwrap().0;
+    let entry_as_fido = delegation::TrustedSigner::new(
+        &ssh_key::PublicKey::new(
+            KeyData::SkEd25519(SkEd25519::new(Ed25519PublicKey(entry_point), "ssh:")),
+            "",
+        ),
+        Some(delegation::SK_USER_PRESENCE),
+        None,
+    )
+    .unwrap();
+    for (label, co_signers) in [
+        (
+            "a key and its FIDO form",
+            vec![trusted(&second), fido.clone()],
+        ),
+        (
+            "the entry key in FIDO form",
+            vec![trusted(&second), entry_as_fido],
+        ),
+    ] {
+        let mut request = install_request(&account, EnrollmentId::random(), &entry, &login, false);
+        request.threshold = Some(delegation::Threshold {
+            co_signers,
+            required_signers: 2,
+        });
+        let response = install_for_account(&request, &account, home).unwrap();
+        assert!(
+            matches!(&response, InstallResponse::Refused { reason, .. } if reason.contains("private key")),
+            "{label}: {response:?}"
+        );
+    }
+    let duplicate = delegation::SignerPolicy::new(
+        &trusted(&login),
+        Some(&delegation::Threshold {
+            co_signers: vec![trusted(&second), fido],
+            required_signers: 2,
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        duplicate.to_string().contains("share one private key"),
+        "{duplicate:#}"
+    );
+
+    // A weak Ed25519 key, of small order, in either form: the identity.
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    for weak in [
+        KeyData::Ed25519(Ed25519PublicKey(identity)),
+        KeyData::SkEd25519(SkEd25519::new(Ed25519PublicKey(identity), "ssh:")),
+    ] {
+        let flags = matches!(weak, KeyData::SkEd25519(_)).then_some(delegation::SK_USER_PRESENCE);
+        let error = delegation::TrustedSigner::new(&ssh_key::PublicKey::new(weak, ""), flags, None)
+            .unwrap_err();
+        assert!(error.to_string().contains("weak"), "{error:#}");
+    }
+}
