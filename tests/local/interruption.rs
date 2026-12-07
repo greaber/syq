@@ -606,9 +606,19 @@ fn interrupted_cross_fs_writer_leaves_a_resumable_prefix() {
         let partials = own_sidecars(&t.path("dst"));
         assert_eq!(partials.len(), 1);
         assert_eq!(read(&partials[0]), data[..1 << 20]);
-        let out = copy().run().unwrap();
+        // Keep both files pending even if the companion completed first.
+        write(&t.path("src/many/tiny"), b"changed companion");
+        let out = copy()
+            .arg("--results")
+            .arg(t.path("results"))
+            .run()
+            .unwrap();
         assert_output_ok(&out);
         assert_eq!(read(&t.path("dst/many/file")), data);
         assert_earlier_partial_removed_where_possible(&partials[0]);
+        let records = fs::read_to_string(t.path("results")).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_str(records.lines().last().unwrap()).unwrap();
+        assert_eq!(summary["bytes_unchanged"], 1 << 20, "{summary}");
     }
 }
