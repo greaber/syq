@@ -1561,8 +1561,8 @@ impl Worker {
                     return Ok(Plan::Send(self.resume_ranges(idx, &job)?));
                 }
                 let reply = self.dst.call(Request::FastCdcLocal {
-                    source: job.source.clone(),
-                    dst: job.dst.clone(),
+                    source: job.source(),
+                    dst: job.dst(),
                     copy_id: self.copy_id(),
                     size,
                     condition: job.target_condition,
