@@ -329,9 +329,6 @@ fn produce_descriptor_scan(
 ) -> u64 {
     const DIRECTORY_WORKERS: usize = 8;
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    let pool = POOL
-        .get_or_init(|| crate::resources::optional_pool("syq-scan-directory", DIRECTORY_WORKERS))
-        .as_ref();
     let scan = DescriptorScan {
         root: &root,
         scan_root: &scan_root,
@@ -345,6 +342,17 @@ fn produce_descriptor_scan(
     let mut entries_in_chunk = 0;
     let mut retained_directories = 0;
     while !directories.is_empty() {
+        // Step a lone directory on this thread. The pool would give it a
+        // single worker anyway, and starting or waking the others only costs
+        // CPU: each idle worker spins, yielding, before it sleeps.
+        let pool = if directories.len() > 1 {
+            POOL.get_or_init(|| {
+                crate::resources::optional_pool("syq-scan-directory", DIRECTORY_WORKERS)
+            })
+            .as_ref()
+        } else {
+            None
+        };
         // Keep the dispatcher inside the pool across a few empty rounds.
         // Empty steps have no children, remainders, events or warnings, so
         // skipping the producer round trip cannot change traversal order.
