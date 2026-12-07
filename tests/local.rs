@@ -1257,6 +1257,8 @@ mod confinement;
 mod copy;
 #[path = "local/data_safety.rs"]
 mod data_safety;
+#[path = "local/differential.rs"]
+mod differential;
 #[cfg(debug_assertions)]
 #[path = "local/directory_privacy.rs"]
 mod directory_privacy;
