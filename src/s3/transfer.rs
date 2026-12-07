@@ -3148,9 +3148,11 @@ impl Engine {
                     &path,
                     (&metadata, expected_hash, explicit),
                     (
-                        existing
-                            .filter(|m| m.is_file())
-                            .map(|m| crate::fsops::Replaced::from(&m)),
+                        replaces.map(|m| m.replaced).or_else(|| {
+                            existing
+                                .filter(|m| m.is_file())
+                                .map(|m| crate::fsops::Replaced::from(&m))
+                        }),
                         replaces,
                     ),
                     initial,
@@ -3451,9 +3453,11 @@ impl Engine {
                 &file,
                 &metadata,
                 &self.args,
-                existing
-                    .filter(|m| m.is_file())
-                    .map(|m| crate::fsops::Replaced::from(&m)),
+                replaces.map(|m| m.replaced).or_else(|| {
+                    existing
+                        .filter(|m| m.is_file())
+                        .map(|m| crate::fsops::Replaced::from(&m))
+                }),
                 explicit,
                 || local::CreationPermissions::shared_for_file(&self.file_permissions, root, &path),
             )?;
@@ -3876,6 +3880,7 @@ impl Engine {
                 dev: before.dev(),
                 ino: before.ino(),
                 ctime: (before.ctime(), before.ctime_nsec() as u32),
+                replaced: crate::fsops::Replaced::from(&before),
             }));
         }
         let (donor, output, size) = (existing.clone(), staged.clone(), before.len());
@@ -4262,6 +4267,7 @@ struct MatchedFile {
     dev: u64,
     ino: u64,
     ctime: (i64, u32),
+    replaced: crate::fsops::Replaced,
 }
 
 /// What `replace_from_local` did.

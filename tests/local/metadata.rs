@@ -336,6 +336,17 @@ fn replacements_in_another_groups_directory_keep_setgid_for_their_own_group() {
     std::os::unix::fs::chown(&dst, None, Some(group)).unwrap();
     fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
     let own_group = unsafe { libc::getegid() };
+    // Check whether this filesystem uses BSD/grpid group inheritance (ext4
+    // `-o grpid`), in which case newly created files inherit `dst`'s `group`
+    // rather than `own_group` and a replacement drops `setgid`.
+    let probe = dst.join(".group-probe");
+    write(&probe, b"");
+    let expected_mode = if fs::metadata(&probe).unwrap().gid() == own_group {
+        0o6755
+    } else {
+        0o4755
+    };
+    fs::remove_file(&probe).unwrap();
     for (name, size) in [("small", 100), ("large", 3 << 20)] {
         write(&t.path("src").join(name), &prng(size, 1));
         write(&dst.join(name), &prng(size, 2));
@@ -357,7 +368,7 @@ fn replacements_in_another_groups_directory_keep_setgid_for_their_own_group() {
     assert_output_ok(&output);
     for name in ["small", "large"] {
         assert_eq!(read(&dst.join(name)), read(&t.path("src").join(name)));
-        assert_eq!(permission_bits(&dst.join(name)), 0o6755, "{name}");
+        assert_eq!(permission_bits(&dst.join(name)), expected_mode, "{name}");
     }
 }
 

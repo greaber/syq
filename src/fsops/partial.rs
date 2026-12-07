@@ -3458,10 +3458,20 @@ impl FsOps {
                 error
             }
         })?;
+        let post_mode = if cfg!(target_os = "macos")
+            && meta
+                .inode_metadata
+                .as_deref()
+                .is_some_and(|m| m.macos_acl.is_some())
+        {
+            with_kept_set_id(&file, meta.mode, replaced)?
+        } else {
+            meta.mode
+        };
         crate::inode_metadata::finish_publication(
             &file,
             meta.inode_metadata.as_deref(),
-            with_kept_set_id(&file, meta.mode, replaced)?,
+            post_mode,
         )?;
         let identity = match &created {
             Some(created) => Ok(known_identity(created, flags)),

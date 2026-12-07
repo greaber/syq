@@ -162,10 +162,20 @@ impl SmallStage {
         flags: u8,
         published: PublishedStage,
     ) -> Result<Option<(u64, u64)>> {
+        let post_mode = if cfg!(target_os = "macos")
+            && meta
+                .inode_metadata
+                .as_deref()
+                .is_some_and(|m| m.macos_acl.is_some())
+        {
+            with_kept_set_id(&self.file, meta.mode, self.replaced)?
+        } else {
+            meta.mode
+        };
         crate::inode_metadata::finish_publication(
             &self.file,
             meta.inode_metadata.as_deref(),
-            with_kept_set_id(&self.file, meta.mode, self.replaced)?,
+            post_mode,
         )?;
         let identity = known_identity(&self.created, flags);
         drop(self);

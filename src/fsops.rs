@@ -37,7 +37,7 @@ mod basis_copy;
 pub(crate) use fs_caps::distrust_owners_for_test;
 pub(crate) use fs_caps::file_system_of;
 pub(crate) use fs_caps::fixed_owners_and_modes;
-pub(crate) use fs_caps::reports_owners_faithfully;
+pub(crate) use fs_caps::reports_owners_for_set_id;
 #[cfg(target_os = "linux")]
 pub(crate) use fs_caps::{is_ntfs, FUSE_SUPER_MAGIC};
 pub(crate) use partial::SeedAccess;

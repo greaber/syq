@@ -206,9 +206,9 @@ impl FileSession {
         let existed = !matches!(&selected, PinnedPath::Missing(_));
         let (file, destination, original) = if write {
             // An existing file keeps its mode, with its set-ID bits as its
-            // owner and group allow (`Destination::final_mode`); None gives
-            // a new one its source's permissions, limited as creating it
-            // would limit them.
+            // owner and group allow (`Destination::replaced` and
+            // `fsops::with_kept_set_id`); None gives a new one its source's
+            // permissions, limited as creating it would limit them.
             let (root, target, replaced) = match selected {
                 PinnedPath::Leaf(leaf) => {
                     if !leaf.metadata().is_file() && !leaf.metadata().is_symlink() {

@@ -51,18 +51,44 @@ impl From<&fs::Metadata> for Replaced {
     }
 }
 
+/// How a user namespace's unmapped-account overflow ID is known for one axis
+/// (owner or group).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum UnmappedId {
+    /// Outside a non-identity user namespace: no ID is synthetic.
+    None,
+    /// Inside a non-identity user namespace with a known kernel overflow ID
+    /// (`/proc/sys/kernel/overflowuid` or `overflowgid`).
+    Id(u32),
+    /// Inside a non-identity user namespace, but the kernel overflow ID could
+    /// not be read: fail closed and treat no owner/group as matching.
+    Unknown,
+}
+
+impl UnmappedId {
+    fn permits(self, actual: u32) -> bool {
+        match self {
+            Self::None => true,
+            Self::Id(overflow) => actual != overflow,
+            Self::Unknown => false,
+        }
+    }
+}
+
 impl Replaced {
     /// The set-ID bits of this file that a replacement owned by `owner` and
     /// `group` keeps: setuid only with this file's owner, and setgid only
     /// with its group. The owner and group a user namespace shows for every
-    /// account it does not map (`unmapped`) match no one's.
-    fn kept_set_id(self, owner: u32, group: u32, unmapped: Option<(u32, u32)>) -> u32 {
-        let (unmapped_owner, unmapped_group) = unmapped.unzip();
+    /// account it does not map (`unmapped`) match no one's, and an unreadable
+    /// overflow ID fails closed.
+    fn kept_set_id(self, owner: u32, group: u32, unmapped: (UnmappedId, UnmappedId)) -> u32 {
+        let (unmapped_owner, unmapped_group) = unmapped;
         let mut kept = 0;
-        if owner == self.uid && Some(owner) != unmapped_owner {
+        if owner == self.uid && unmapped_owner.permits(owner) {
             kept |= self.mode & 0o4000;
         }
-        if group == self.gid && Some(group) != unmapped_group {
+        if group == self.gid && unmapped_group.permits(group) {
             kept |= self.mode & 0o2000;
         }
         kept
@@ -73,8 +99,9 @@ impl Replaced {
 /// (`FsOps::resolve_publication`) and whose owner and group are final:
 /// with only the set-ID bits of `replaced` that the owner and group `file`
 /// now shows allow (`Replaced::kept_set_id`). Only a filesystem that
-/// reports owners faithfully shows whether the two have the same owner and
-/// group: NFS that squashes users or cannot map their names shows other
+/// reports owners reliably (`reports_owners_for_set_id`) shows whether the
+/// two have the same owner and group: NFS that squashes users or cannot map
+/// their names, or macOS volumes set to ignore ownership, show other
 /// accounts' files with one owner. Elsewhere both bits go. Without set-ID
 /// bits to keep, `mode` is returned as it is, without a lookup.
 pub(crate) fn with_kept_set_id(
@@ -86,7 +113,7 @@ pub(crate) fn with_kept_set_id(
         return Ok(mode);
     };
     let mode = mode & 0o1777;
-    if !reports_owners_faithfully(file) {
+    if !reports_owners_for_set_id(file) {
         return Ok(mode);
     }
     let now = file.metadata()?;
@@ -94,65 +121,36 @@ pub(crate) fn with_kept_set_id(
 }
 
 /// Inside a Linux user namespace that does not map every account, the
-/// owner and group it shows for those it does not map
-/// (`/proc/sys/fs/overflowuid` and `overflowgid`); None elsewhere, where
-/// they are accounts of their own.
-fn unmapped_ids() -> Option<(u32, u32)> {
+/// owner and group `stat` shows for accounts it does not map
+/// (`/proc/sys/kernel/overflowuid` and `overflowgid`); `UnmappedId::None`
+/// elsewhere, where they are accounts of their own, and `UnmappedId::Unknown`
+/// when the sysctl cannot be read (failing closed).
+fn unmapped_ids() -> (UnmappedId, UnmappedId) {
     #[cfg(target_os = "linux")]
     {
-        static IDS: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+        static IDS: std::sync::OnceLock<(UnmappedId, UnmappedId)> = std::sync::OnceLock::new();
         *IDS.get_or_init(|| {
             let read = |name: &str| fs::read_to_string(format!("/proc/{name}")).ok();
             let maps_all = |name| {
                 read(name).is_some_and(|map| map.split_whitespace().eq(["0", "0", "4294967295"]))
             };
-            if maps_all("self/uid_map") && maps_all("self/gid_map") {
-                return None;
-            }
-            let overflow = |name| {
-                read(name)
-                    .and_then(|id| id.trim().parse().ok())
-                    .unwrap_or(65534)
+            let axis = |map_name, overflow_name| {
+                if maps_all(map_name) {
+                    return UnmappedId::None;
+                }
+                match read(overflow_name).and_then(|id| id.trim().parse().ok()) {
+                    Some(id) => UnmappedId::Id(id),
+                    None => UnmappedId::Unknown,
+                }
             };
-            Some((
-                overflow("sys/fs/overflowuid"),
-                overflow("sys/fs/overflowgid"),
-            ))
+            (
+                axis("self/uid_map", "sys/kernel/overflowuid"),
+                axis("self/gid_map", "sys/kernel/overflowgid"),
+            )
         })
     }
     #[cfg(not(target_os = "linux"))]
-    None
-}
-
-/// `mode`, which a file published at `target` takes from the regular file
-/// there, without set-ID bits, and that file when it has set-ID bits a new
-/// file there may keep (`with_kept_set_id`). The file is `replaced`, the
-/// stat that gave `mode`, or else, where the sender's scan gave it, a stat
-/// now, whose whole mode it takes, so that it gets back no permission that
-/// file has lost since. A file no longer regular gives none.
-fn without_set_id(
-    target: &RootedTarget,
-    mode: u32,
-    replaced: Option<RootMetadata>,
-) -> (u32, Option<Replaced>) {
-    if mode & 0o6000 == 0 {
-        return (mode, None);
-    }
-    let replaced = match replaced {
-        Some(replaced) => Some(replaced),
-        None => target
-            .root
-            .metadata_optional(&target.relative)
-            .ok()
-            .flatten(),
-    };
-    match replaced.filter(|replaced| replaced.is_file()) {
-        Some(replaced) => (
-            replaced.mode & 0o1777,
-            (replaced.mode & 0o6000 != 0).then(|| Replaced::from(&replaced)),
-        ),
-        None => (mode & 0o1777, None),
-    }
+    (UnmappedId::None, UnmappedId::None)
 }
 
 /// Directories this connection created with more access than their mode
@@ -351,15 +349,25 @@ impl FsOps {
             return Ok(None);
         }
         let (mode, replaced) = match scanned {
-            ScannedDestination::Unknown => {
-                target
-                    .root
-                    .receiver_file_mode(&target.relative, meta.mode, held)?
-            }
             ScannedDestination::Absent => (self.new_file_mode(target, meta.mode)?, None),
-            ScannedDestination::File(mode) => (mode & 0o7777, None),
+            ScannedDestination::File(mode) if mode & 0o6000 == 0 => (mode & 0o1777, None),
+            ScannedDestination::Unknown | ScannedDestination::File(_) => {
+                // When the destination is unknown, or the sender's scan
+                // reported set-ID bits, look up the live entry in one
+                // non-following stat: lookup errors propagate, a vanished or
+                // non-regular entry falls back to `creation_mode` rather than
+                // stale scanned permissions, and a live regular file gives
+                // its fresh mode together with its owner and group.
+                let (mode, replaced) =
+                    target
+                        .root
+                        .receiver_file_mode(&target.relative, meta.mode, held)?;
+                let kept_source = replaced
+                    .filter(|r| r.mode & 0o6000 != 0)
+                    .map(|r| Replaced::from(&r));
+                (mode & 0o1777, kept_source)
+            }
         };
-        let (mode, replaced) = without_set_id(target, mode, replaced);
         meta.mode = mode;
         *flags = (*flags & !flags::RECEIVER_MODE) | flags::MODE;
         Ok(replaced)
@@ -456,6 +464,7 @@ mod tests {
             uid: OWNER,
             gid: GROUP,
         };
+        let none = (UnmappedId::None, UnmappedId::None);
         for (owner, group, kept) in [
             (OWNER, GROUP, 0o6000),
             (OWNER + 1, GROUP, 0o2000),
@@ -463,29 +472,83 @@ mod tests {
             (OWNER + 1, GROUP + 1, 0),
         ] {
             assert_eq!(
-                replaced(0o106755).kept_set_id(owner, group, None),
+                replaced(0o106755).kept_set_id(owner, group, none),
                 kept,
                 "{owner} {group}"
             );
         }
         // Only the bits the file has are kept.
-        assert_eq!(replaced(0o4755).kept_set_id(OWNER, GROUP, None), 0o4000);
-        assert_eq!(replaced(0o1755).kept_set_id(OWNER, GROUP, None), 0);
+        assert_eq!(replaced(0o4755).kept_set_id(OWNER, GROUP, none), 0o4000);
+        assert_eq!(replaced(0o1755).kept_set_id(OWNER, GROUP, none), 0);
         // In a user namespace, the owner and group of every account it does
         // not map are no one's: two files showing them may have different
-        // ones.
+        // ones. An unreadable overflow ID fails closed for that axis.
         let unmapped = Replaced {
             mode: 0o6755,
             uid: 65534,
             gid: 65534,
         };
-        assert_eq!(unmapped.kept_set_id(65534, 65534, None), 0o6000);
-        assert_eq!(unmapped.kept_set_id(65534, 65534, Some((65534, 1))), 0o2000);
-        assert_eq!(unmapped.kept_set_id(65534, 65534, Some((1, 65534))), 0o4000);
+        assert_eq!(unmapped.kept_set_id(65534, 65534, none), 0o6000);
         assert_eq!(
-            replaced(0o6755).kept_set_id(OWNER, GROUP, Some((65534, 65534))),
+            unmapped.kept_set_id(65534, 65534, (UnmappedId::Id(65534), UnmappedId::Id(1))),
+            0o2000
+        );
+        assert_eq!(
+            unmapped.kept_set_id(65534, 65534, (UnmappedId::Id(1), UnmappedId::Id(65534))),
+            0o4000
+        );
+        assert_eq!(
+            replaced(0o6755).kept_set_id(
+                OWNER,
+                GROUP,
+                (UnmappedId::Id(65534), UnmappedId::Id(65534))
+            ),
             0o6000
         );
+        assert_eq!(
+            replaced(0o6755).kept_set_id(OWNER, GROUP, (UnmappedId::Unknown, UnmappedId::None)),
+            0o2000
+        );
+        assert_eq!(
+            replaced(0o6755).kept_set_id(OWNER, GROUP, (UnmappedId::None, UnmappedId::Unknown)),
+            0o4000
+        );
+        assert_eq!(
+            replaced(0o6755).kept_set_id(OWNER, GROUP, (UnmappedId::Unknown, UnmappedId::Unknown)),
+            0
+        );
+    }
+
+    #[test]
+    fn vanished_scanned_set_id_file_uses_creation_mode_not_stale_permissions() {
+        let directory = crate::test_support::tempdir().unwrap();
+        let ops = FsOps::new();
+        let root = Arc::new(crate::rooted::Root::open(directory.path()).unwrap());
+        let target = RootedTarget {
+            root,
+            relative: crate::rooted::RelativePath::new(b"vanished").unwrap(),
+            label: directory.path().join("vanished"),
+            create_missing_parents: false,
+        };
+        let mut meta = Meta {
+            mode: 0o600,
+            ..Meta::default()
+        };
+        let mut flags = flags::RECEIVER_MODE;
+        let replaced = ops
+            .resolve_publication(
+                &target,
+                &mut meta,
+                &mut flags,
+                &mut None,
+                ScannedDestination::File(0o4755),
+            )
+            .unwrap();
+        assert_eq!(replaced, None);
+        assert_eq!(flags & flags::RECEIVER_MODE, 0);
+        assert_ne!(flags & flags::MODE, 0);
+        // Must not keep stale 0755 from the vanished 04755 scan.
+        assert_eq!(meta.mode & !0o600, 0, "unexpected mode {:o}", meta.mode);
     }
 
     /// This process's groups.
@@ -532,7 +595,7 @@ mod tests {
             with_kept_set_id(&stage, 0o1640, Some(plain)).unwrap(),
             0o1640
         );
-        if reports_owners_faithfully(&stage) {
+        if reports_owners_for_set_id(&stage) {
             assert_eq!(publish(ours, &unchanged, 0), 0o6755);
             let other_owner = Replaced {
                 uid: ours.uid.wrapping_add(1),
