@@ -9,6 +9,18 @@ const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 /// (`vouch::replace_required`).
 const UPDATE_IN_PLACE: &str = "update it in place";
 
+/// A cold, large file can use several range readers. Between ZFS and XFS,
+/// reserve the sequential fallback for the measured multi-file workload.
+#[cfg(target_os = "linux")]
+pub(super) fn cross_fs_userspace_copy(source: u32, destination: u32, size: u64) -> bool {
+    use fs_caps::{XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC};
+    size <= 2 << 20
+        && matches!(
+            (source, destination),
+            (XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC) | (ZFS_SUPER_MAGIC, XFS_SUPER_MAGIC)
+        )
+}
+
 /// A single resolved source and this worker's reusable read state.
 struct SourceReader<'a> {
     cached: &'a mut CachedFile,
@@ -1804,6 +1816,17 @@ impl FsOps {
                 };
                 (local, local)
             }
+            Ok("zfs-xfs") => (
+                FileSystemTraits {
+                    file_system_type: fs_caps::ZFS_SUPER_MAGIC,
+                    ..FileSystemTraits::default()
+                },
+                FileSystemTraits {
+                    file_system_type: fs_caps::XFS_SUPER_MAGIC,
+                    local_userspace_copy: true,
+                    ..FileSystemTraits::default()
+                },
+            ),
             Ok("unsupported") => (FileSystemTraits::default(), FileSystemTraits::default()),
             Ok(value) => panic!("unknown SYQ_TEST_COPY_LOCAL_FS value: {value}"),
             Err(_) => (source_fs, destination_fs),
@@ -1835,7 +1858,17 @@ impl FsOps {
         // Local files keep parallelism across files without paying transport
         // and per-range hashing costs. Explicit sparse mode also needs a buffered
         // writer when cloning cannot preserve its allocation.
-        let use_userspace_fallback = self.sparse
+        let cross_fs = allow_sequential_local_fallback
+            && !self.sparse
+            && !destination_fs.synchronous
+            && cross_fs_userspace_copy(
+                source_fs.file_system_type,
+                destination_fs.file_system_type,
+                size,
+            )
+            && (inplace || replace_partial || self.candidate_partials(&target).is_empty());
+        let use_userspace_fallback = cross_fs
+            || self.sparse
             || use_sequential_nfs_fallback
             || (allow_sequential_local_fallback
                 && source_fs.local_userspace_copy
@@ -1920,9 +1953,13 @@ impl FsOps {
             }
             file
         } else {
-            // A later copy on this machine copies the file whole again,
-            // into a partial of its own, so this one is never resumed:
-            // an interrupted copy removes it whatever its length.
+            // On the cross-filesystem fallback, a rerun with a partial uses
+            // ranges to reuse it. Other whole-file copies restart from zero.
+            let kind = if cross_fs {
+                Sidecar::Partial
+            } else {
+                Sidecar::Stage
+            };
             let Stage {
                 relative,
                 label,
@@ -1931,7 +1968,7 @@ impl FsOps {
             } = self.open_stage(
                 &target,
                 copy_id,
-                StagePolicy::new(Sidecar::Stage).resume(Some(PRIVATE_PARTIAL_MODE)),
+                StagePolicy::new(kind).resume(Some(PRIVATE_PARTIAL_MODE)),
             )?;
             target_relative = relative;
             target_label = label;
