@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+type Handler = Box<dyn Fn(&str, &[u8]) -> Vec<u8> + Send>;
+
 type Requests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 pub struct Server {
@@ -28,17 +30,28 @@ pub struct Server {
 
 impl Server {
     pub fn start(hostname: &str) -> Self {
-        Self::spawn(hostname, None)
+        Self::spawn(hostname, None, None)
     }
 
     /// Serve the files in `root`, each by the last segment of the request
     /// path, or 404, keeping each connection open for further requests as
     /// release download hosts do.
     pub fn serving(hostname: &str, root: PathBuf) -> Self {
-        Self::spawn(hostname, Some(root))
+        Self::spawn(hostname, Some(root), None)
     }
 
-    fn spawn(hostname: &str, files: Option<PathBuf>) -> Self {
+    /// Serve an exact HTTP response, including headers and framing.
+    pub fn responding(handler: impl Fn(&str, &[u8]) -> Vec<u8> + Send + 'static) -> Self {
+        Self::spawn("127.0.0.1", None, Some((Box::new(handler), false)))
+    }
+
+    /// Like `responding`, then keep the connection open until the client
+    /// closes it, so a response shorter than its framing stalls the client.
+    pub fn stalling(handler: impl Fn(&str, &[u8]) -> Vec<u8> + Send + 'static) -> Self {
+        Self::spawn("127.0.0.1", None, Some((Box::new(handler), true)))
+    }
+
+    fn spawn(hostname: &str, files: Option<PathBuf>, handler: Option<(Handler, bool)>) -> Self {
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -113,6 +126,27 @@ impl Server {
                         .lock()
                         .unwrap()
                         .push((request.clone(), body.clone()));
+                    if let Some((handler, stall)) = &handler {
+                        tls.write_all(&handler(&headers, &body)).unwrap();
+                        tls.flush().unwrap();
+                        let mut byte = [0];
+                        while *stall && !stopping.load(Ordering::Relaxed) {
+                            match tls.read(&mut byte) {
+                                Ok(0) => break,
+                                Err(error)
+                                    if !matches!(
+                                        error.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    break
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
                     let (status, response) = if let Some(root) = &files {
                         let path = request.split(' ').nth(1).unwrap_or_default();
                         let name = path.rsplit('/').next().unwrap_or_default();

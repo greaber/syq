@@ -7,7 +7,7 @@
 - [Install and setup](install.md)
 - [Copy files](copy-files.md)
   - [Select entries with expressions](expressions.md)
-- [Use S3 storage](object-storage.md)
+- [Use object storage](object-storage.md)
 - [Remove files](remove.md)
 - [Copy between servers](remote-to-remote.md)
 - [Keep connections open](persistence.md)

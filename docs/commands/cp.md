@@ -25,7 +25,7 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 | Argument / option | Meaning |
 |---|---|
 | `--src-fd <FD>` | Read raw bytes from an inherited local descriptor (0 for stdin), instead of a source path |
-| `--from <ENDPOINT>` | Source endpoint ([USER@]HOST[:PORT], receiving name (@NAME), or s3://BUCKET); omitted means local |
+| `--from <ENDPOINT>` | Source SSH endpoint, receiving name (@NAME), S3 bucket, or exact object URI; omitted means local |
 | `-C, --cwd <DIR>` | Resolve relative source paths from DIR |
 | `--root <DIR>` | Resolve source paths inside DIR and refuse any that lead outside it |
 | `--src <PATH>` | Select a named source object (repeatable) |
@@ -47,7 +47,7 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 | Argument / option | Meaning |
 |---|---|
 | `--as-fd <FD>` | Write raw bytes to an inherited local descriptor (1 for stdout), instead of a destination path |
-| `--to <ENDPOINT>` | Destination SSH endpoint, receiving name (@NAME), or s3://BUCKET; without a placement option, copy into its starting directory (--into .) |
+| `--to <ENDPOINT>` | Destination SSH endpoint, receiving name (@NAME), S3 bucket, or exact object URI (a bucket or server defaults to --into .) |
 | `--into <DIR>` | Put selected names inside DIR, creating it if necessary |
 | `--into-new <DIR>` | Put selected names inside DIR, which must not exist |
 | `--into-existing <DIR>` | Put selected names inside an existing directory |
@@ -114,6 +114,14 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 | `--detach` | Return as soon as the copy starts on the server that runs it |
 | `--peer-auth <MODE>` | How the server running the copy logs in to the other server; --rsh takes over this choice<br><br>Possible values:<br>- restricted: Let the other server accept only this copy, through restricted copying (see syq receiver); forwards no agent<br>- broker: Let it use your agent for that host and user, with full access to that account<br>- own-credentials: Forward nothing; it must have its own credentials for the other server<br>- full-agent: Forward your whole SSH agent, as ssh -A does<br><br>[default: restricted] |
 | `--pscope <PATH>` | Use the scope that `syq persist on --ephemeral` created at PATH, with its own connections and settings |
+
+## Object streams
+
+| Argument / option | Meaning |
+|---|---|
+| `--object-stream` | Stream one exact object through this machine, copying only its bytes |
+| `--source-endpoint <URL>` | S3 endpoint URL for the source of an object stream |
+| `--dest-endpoint <URL>` | S3 endpoint URL for the destination of an object stream |
 
 ## S3 connection settings
 

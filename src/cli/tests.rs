@@ -1966,6 +1966,7 @@ mod coordinator_argv_roundtrip {
             // internal launcher env, signed grant, or non-cp commands):
             // assert they stay at their defaults on the reparsed coordinator.
             descriptor_copy,
+            object_stream,
             stream_mapping_fd,
             stream_concurrency,
             s3_metadata,
@@ -2258,6 +2259,7 @@ mod coordinator_argv_roundtrip {
 
         // 3. Out-of-band / local-only / non-cp fields stay at defaults.
         assert!(descriptor_copy.is_none());
+        assert!(object_stream.is_none());
         assert!(stream_mapping_fd.is_none());
         assert_eq!(*stream_concurrency, 4);
         assert!(!s3_metadata.active());
@@ -2680,6 +2682,10 @@ mod coordinator_argv_roundtrip {
             "results-fd",
             "receiver-max-entries",
             "receiver-max-bytes",
+            // Exact object streams run on the invoking machine.
+            "object-stream",
+            "source-endpoint",
+            "dest-endpoint",
             // Local descriptor/stream copies never run remote-to-remote.
             "src-fd",
             "as-fd",

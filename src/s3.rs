@@ -5,6 +5,7 @@ pub(crate) mod authorization;
 mod cancel;
 mod checksum;
 mod client;
+pub(crate) use client::configured_endpoint;
 mod delete;
 mod diagnostics;
 mod dns;

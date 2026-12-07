@@ -2,7 +2,9 @@
 
 <a id="s3-options-and-behavior"></a>
 
-# Use S3 storage
+<a id="use-s3-storage"></a>
+
+# Use object storage
 
 [`syq cp`](commands/cp.md) copies files to, from and between S3-compatible
 buckets, [`syq rm`](commands/rm.md) removes objects, and
@@ -10,6 +12,61 @@ buckets, [`syq rm`](commands/rm.md) removes objects, and
 the bucket with `--from s3://BUCKET`, `--to s3://BUCKET`, or
 `--on s3://BUCKET`; source names and placement options then name keys within
 it. The bucket must already exist.
+
+## Stream a single object
+
+Use `gcs://BUCKET/OBJECT` for Google Cloud Storage and
+`az://ACCOUNT/CONTAINER/BLOB` for Azure block blobs. Syq rejects the `gs://`
+alias. A local upload takes one regular file. A download uses `--as FILE`.
+
+```sh
+syq cp report.csv --to gcs://reports-bucket/weekly/report.csv
+syq cp --from az://teamarchive/reports/weekly/report.csv --as report.csv
+```
+
+For two object URIs, add `--object-stream` to relay the bytes through the
+machine running syq. Each S3 side can use its own endpoint and credentials.
+
+```sh
+syq cp --object-stream --from gcs://reports-bucket/weekly/report.csv \
+  --to az://teamarchive/reports/report.csv
+
+syq cp --object-stream --from s3://source-bucket/report.csv \
+  --source-endpoint https://source.example.org \
+  --to s3://archive-bucket/report.csv --dest-endpoint https://archive.example.org
+```
+
+| Service | Credentials and endpoints |
+|---|---|
+| GCS | Set `SYQ_GCS_ACCESS_TOKEN` or `GOOGLE_OAUTH_ACCESS_TOKEN` to an OAuth bearer token. `SYQ_GCS_ENDPOINT` overrides `https://storage.googleapis.com`. |
+| Azure | Set `SYQ_AZURE_STORAGE_TOKEN` to a bearer token, or `AZURE_STORAGE_SAS_TOKEN` to the SAS query string with an optional leading `?`. `SYQ_AZURE_ENDPOINT` selects a service with paths of the form `/ACCOUNT/CONTAINER/BLOB`, such as Azurite. |
+| S3 | Each side uses its configured AWS region, defaulting to `us-east-1`. Override the source with `SYQ_SOURCE_S3_PROFILE` and `SYQ_SOURCE_S3_REGION`, and the destination with `SYQ_DEST_S3_PROFILE` and `SYQ_DEST_S3_REGION`. A profile that assumes a role calls STS in that side's region. For an Express One Zone directory bucket or its access point alias, grant `s3express:CreateSession`. The source requests a read-only session and the destination requests read-write access. |
+
+Set tokens in the environment. The first token listed for each service takes
+precedence. Endpoints require HTTPS except for a numeric loopback address, and
+syq refuses redirects from GCS and Azure. Percent-encode spaces, `?`, `#`, and
+literal `%` in object names. A slash separates components. Empty components,
+`.`, `..`, and encoded slashes are invalid.
+
+Object streams replace one exact destination and copy only its contents.
+Local downloads publish the file after the full response arrives. A local
+upload fails if the file changes while syq reads it. S3 writes larger than
+64 MiB use a multipart upload with 16 MiB parts. Syq increases the part size
+when it would need more than 10,000 parts. The last part can be smaller.
+Syq checks the local source again before completing a multipart upload.
+S3 writes also read the destination back and
+compare the byte count and BLAKE3 digest, so the destination needs read
+permission and incurs a GET. A failed verification leaves the uploaded object
+in place. GCS and Azure use one PUT and require the object to fit the
+service's single-upload limit. Syq waits up to one minute for the next source
+bytes and for the destination to accept more of an upload. It waits up to one
+hour for a GCS or Azure response after sending the last bytes, and up to one
+hour for each S3 request, including the time spent sending it.
+
+Interrupting a stream with Ctrl-C or SIGTERM removes a partial download and
+aborts an unfinished S3 multipart upload. Rerun an interrupted stream from the
+beginning. Directory copies, metadata, file-copy policies, delegated
+credentials and dry runs require other copy modes.
 
 <a id="credentials-and-providers"></a>
 <a id="parallelism"></a>
@@ -158,7 +215,7 @@ also asks AWS where the bucket is, with one HEAD request for the bucket itself.
 
 ## Copies between S3 buckets
 
-Copies between buckets run inside the service, so both buckets must use the
+Copies with bucket-only endpoints run inside the service, so both buckets must use the
 same endpoint, region, and credentials. New or changed copies keep the
 source's user metadata, content headers, and tags. To update these on objects
 whose contents already match, select them with `--copy-metadata`, along with

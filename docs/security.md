@@ -187,10 +187,10 @@ servers. See [Install](install.md) for the installation methods.
 
 ## HTTPS certificates
 
-Release downloads and S3 connections trust your operating system's root
-certificates; syq bundles none and does not check revocation online. Keep the
-system trust store up to date; minimal Linux installations may need the
-`ca-certificates` package before HTTPS works.
+Release downloads, S3 connections, and GCS and Azure object streams trust
+your operating system's root certificates; syq bundles none and does not check
+revocation online. Keep the system trust store up to date; minimal Linux
+installations may need the `ca-certificates` package before HTTPS works.
 
 To use a private CA or a restricted trust store, set `SSL_CERT_FILE` to a PEM
 bundle or `SSL_CERT_DIR` to a colon-separated list of directories of PEM

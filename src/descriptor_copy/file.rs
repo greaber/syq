@@ -81,7 +81,60 @@ impl Destination {
         self.replaced
             .filter(|_| self.metadata.overrides.is_none_or(|o| o.mode.is_none()))
     }
+    fn publish(&self, file: &File, protected: bool) -> Result<()> {
+        file.sync_all()?;
+        if protected {
+            self.root
+                .publish_new_regular(&self.temporary, &self.target, self.identity)
+        } else {
+            self.root
+                .rename_regular_if_same(&self.temporary, &self.target, self.identity)
+        }
+    }
 }
+
+/// Fails when an open source no longer has the size and timestamps it had
+/// when opened, as after an in-place write of the same length.
+pub(crate) fn source_unchanged(file: &File, original: &Metadata, operation: &str) -> Result<()> {
+    let now = file.metadata()?;
+    anyhow::ensure!(
+        now.len() == original.len()
+            && now.mtime() == original.mtime()
+            && now.mtime_nsec() == original.mtime_nsec()
+            && now.ctime() == original.ctime()
+            && now.ctime_nsec() == original.ctime_nsec(),
+        "source file changed during {operation}"
+    );
+    Ok(())
+}
+
+/// A regular-file download uses the same pinned paths and private stage as a
+/// descriptor copy. Dropping the handle before publication removes its stage.
+pub(crate) struct ObjectDownload(FileSession);
+
+impl ObjectDownload {
+    pub(crate) fn stage(path: &[u8]) -> Result<(Self, File)> {
+        let selected = resolve_destination(path, false, &StreamPlacement::default(), true)?;
+        let session = FileSession::open(
+            selected,
+            true,
+            Default::default(),
+            None,
+            &mut Default::default(),
+        )?;
+        let file = session.file.try_clone()?;
+        Ok((Self(session), file))
+    }
+
+    pub(crate) fn publish(self) -> Result<()> {
+        let destination = self.0.destination.as_ref().expect("download has a stage");
+        self.0
+            .file
+            .set_permissions(Permissions::from_mode(destination.mode & 0o777))?;
+        destination.publish(&self.0.file, false)
+    }
+}
+
 impl Drop for Destination {
     fn drop(&mut self) {
         let _ = self.root.unlink(&self.temporary);
@@ -286,16 +339,7 @@ impl FileSession {
         })
     }
     fn unchanged(&self) -> Result<()> {
-        let now = self.file.metadata()?;
-        anyhow::ensure!(
-            now.len() == self.original.len()
-                && now.mtime() == self.original.mtime()
-                && now.mtime_nsec() == self.original.mtime_nsec()
-                && now.ctime() == self.original.ctime()
-                && now.ctime_nsec() == self.original.ctime_nsec(),
-            "source file changed during descriptor copy"
-        );
-        Ok(())
+        source_unchanged(&self.file, &self.original, "descriptor copy")
     }
     pub(crate) fn handle(
         slot: &mut Option<Self>,
@@ -520,20 +564,7 @@ impl FileSession {
                             crate::fsops::access_changed(&stream.file);
                         }
                     }
-                    stream.file.sync_all()?;
-                    if protected {
-                        destination.root.publish_new_regular(
-                            &destination.temporary,
-                            &destination.target,
-                            (stream.original.dev(), stream.original.ino()),
-                        )?;
-                    } else {
-                        destination.root.rename_regular_if_same(
-                            &destination.temporary,
-                            &destination.target,
-                            (stream.original.dev(), stream.original.ino()),
-                        )?;
-                    }
+                    destination.publish(&stream.file, protected)?;
                 } else {
                     stream.unchanged()?;
                 }

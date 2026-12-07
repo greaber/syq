@@ -383,6 +383,7 @@ fn copy_heading(id: &str) -> (&'static str, usize) {
         | "peer_auth"
         | "receiver_max_entries"
         | "receiver_max_bytes" => ("Connections and remote execution", 5),
+        "object_stream" | "source_endpoint" | "dest_endpoint" => ("Object streams", 6),
         "s3_endpoint"
         | "s3_region"
         | "s3_profile"

@@ -523,15 +523,26 @@ async fn connect_with(
         config = config.interceptor(ObserveOutage(outage));
     }
 
-    let endpoint = options
-        .endpoint
-        .clone()
+    let endpoint = configured_endpoint(&shared, options.endpoint.clone());
+    options.endpoint = endpoint.clone();
+    if let Some(endpoint) = endpoint {
+        super::validate_endpoint(&endpoint)?;
+        config = config.endpoint_url(endpoint).force_path_style(true);
+    }
+    Ok(connect_region(config, options, shared.region(), fixed_region).await)
+}
+
+pub(crate) fn configured_endpoint(
+    shared: &aws_types::SdkConfig,
+    explicit: Option<String>,
+) -> Option<String> {
+    let endpoint = explicit
         .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
         .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
     // Resolve service-profile endpoints before the profile-wide fallback, just
     // as the SDK does. The recovery identity must name the same provider that
     // receives requests, including when two profiles use the same bucket/key.
-    let endpoint = endpoint
+    endpoint
         .or_else(|| {
             shared.service_config().and_then(|service| {
                 service.load_config(
@@ -544,13 +555,7 @@ async fn connect_with(
                 )
             })
         })
-        .or_else(|| shared.endpoint_url().map(str::to_owned));
-    options.endpoint = endpoint.clone();
-    if let Some(endpoint) = endpoint {
-        super::validate_endpoint(&endpoint)?;
-        config = config.endpoint_url(endpoint).force_path_style(true);
-    }
-    Ok(connect_region(config, options, shared.region(), fixed_region).await)
+        .or_else(|| shared.endpoint_url().map(str::to_owned))
 }
 
 async fn connect_region(

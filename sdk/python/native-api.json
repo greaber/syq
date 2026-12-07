@@ -81,6 +81,9 @@
         "src-dirs": "src-dir"
       },
       "raw_only": [
+        "object-stream",
+        "source-endpoint",
+        "dest-endpoint",
         "verbose",
         "quiet",
         "progress",

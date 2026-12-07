@@ -87,7 +87,10 @@ Other routes use the same options:
   server. See [Use your laptop from a server](receive.md).
 - `--from s3://BUCKET` and `--to s3://BUCKET` copy to and from S3, including
   directly between a server and a bucket. See
-  [Use S3 storage](object-storage.md).
+  [Use object storage](object-storage.md).
+- For a single GCS object or Azure blob, use an exact object URI. To relay one
+  object between storage providers, add `--object-stream`. See
+  [Stream a single object](object-storage.md#stream-a-single-object).
 - `--from` and `--to` with two servers copy directly between them. See
   [Copy between servers](remote-to-remote.md).
 

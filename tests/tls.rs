@@ -15,7 +15,8 @@ mod https;
 use https::Server;
 use std::{
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 impl Server {
@@ -200,4 +201,331 @@ fn s3_upload_and_download_share_system_trust() {
     assert!(requests
         .iter()
         .any(|(request, _)| request.starts_with("GET /bucket/object")));
+}
+
+fn object_response(status: u16, body: &[u8]) -> Vec<u8> {
+    let mut response = format!("HTTP/1.1 {status} mock\r\nContent-Length: {}\r\nETag: \"test\"\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
+#[test]
+fn object_stream_gcs_and_azure_upload_and_download() {
+    for azure in [false, true] {
+        let temp = test_support::tempdir().unwrap();
+        let data = vec![b'X'; 200_001];
+        let served = data.clone();
+        let server = Server::responding(move |headers, body| {
+            let lower = headers.to_ascii_lowercase();
+            let put = headers.starts_with("PUT ");
+            let valid = if azure {
+                headers.contains(" /account/container/dir/object%20name?sv=1&sig=secret%2Btest ")
+                    && lower.contains("x-ms-version:")
+                    && (!put || lower.contains("x-ms-blob-type: blockblob"))
+            } else {
+                headers.contains(" /bucket/dir/object%20name ")
+                    && lower.contains("authorization: bearer test-token")
+            };
+            if !valid || (put && body != served) {
+                return object_response(403, b"");
+            }
+            if put {
+                object_response(if azure { 201 } else { 200 }, b"")
+            } else {
+                object_response(200, &served)
+            }
+        });
+        let path = temp.path();
+        let certificates = path.join("ca.pem");
+        std::fs::write(&certificates, &server.ca).unwrap();
+        std::fs::write(path.join("source"), &data).unwrap();
+        let uri = if azure {
+            "az://account/container/dir/object%20name"
+        } else {
+            "gcs://bucket/dir/object%20name"
+        };
+        for args in [
+            vec!["source", "--to", uri],
+            vec!["--from", uri, "--as", "out"],
+        ] {
+            let output = server
+                .command(path, &certificates)
+                .env("SYQ_GCS_ENDPOINT", server.url())
+                .env("SYQ_GCS_ACCESS_TOKEN", "test-token")
+                .env("SYQ_AZURE_ENDPOINT", server.url())
+                .env_remove("SYQ_AZURE_STORAGE_TOKEN")
+                .env("AZURE_STORAGE_SAS_TOKEN", "?sv=1&sig=secret%2Btest")
+                .arg("cp")
+                .args(args)
+                .capture_output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        assert_eq!(std::fs::read(path.join("out")).unwrap(), data);
+    }
+}
+
+#[test]
+fn object_stream_refuses_truncation_partial_responses_and_https_downgrades() {
+    for (response, expected) in [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 8192\r\n\r\nx", "object body"),
+        ("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nx", "Content-Length"),
+        ("HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\n\r\nx", "206"),
+        ("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/leaked?sig=secret\r\nContent-Length: 0\r\n\r\n", "redirect refused"),
+    ] {
+        let server = Server::responding(move |_, _| response.as_bytes().into());
+        let temp = test_support::tempdir().unwrap();
+        let certificates = temp.path().join("ca.pem");
+        std::fs::write(&certificates, &server.ca).unwrap();
+        let dest = temp.path().join("out");
+        std::fs::write(&dest, b"previous").unwrap();
+        let output = server.command(temp.path(), &certificates)
+            .env("SYQ_AZURE_ENDPOINT", server.url()).env_remove("SYQ_AZURE_STORAGE_TOKEN")
+            .env("AZURE_STORAGE_SAS_TOKEN", "sv=1&sig=hidden-value")
+            .args(["cp", "--from", "az://account/container/data", "--as", "out"])
+            .capture_output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && error.contains(expected), "{output:?}");
+        assert!(!error.contains("sig=") && !error.contains("hidden-value"));
+        assert_eq!(std::fs::read(dest).unwrap(), b"previous");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn object_stream_s3_uses_independent_clients_and_verifies_stored_digest() {
+    for corrupt in [false, true] {
+        let temp = test_support::tempdir().unwrap();
+        let data = vec![0x5a; 200_002];
+        let served = data.clone();
+        let source = Server::responding(move |headers, _| {
+            if headers.starts_with("GET /source/object")
+                && headers.contains("source-key/")
+                && headers.contains("/us-east-1/s3/")
+            {
+                object_response(200, &served)
+            } else {
+                object_response(403, b"")
+            }
+        });
+        let stored = std::sync::Mutex::new(Vec::new());
+        let dest = Server::responding(move |headers, body| {
+            if !headers.contains(" /dest/object")
+                || !headers.contains("dest-key/")
+                || !headers.contains("/us-west-2/s3/")
+            {
+                return object_response(403, b"");
+            }
+            let mut stored = stored.lock().unwrap();
+            if headers.starts_with("PUT ") {
+                *stored = body.to_vec();
+                if corrupt {
+                    stored[100] ^= 1;
+                }
+                object_response(200, b"")
+            } else if headers.starts_with("GET ")
+                && headers.to_ascii_lowercase().contains("if-match: \"test\"")
+            {
+                object_response(200, &stored)
+            } else {
+                object_response(400, b"")
+            }
+        });
+        let certificates = temp.path().join("ca.pem");
+        std::fs::write(&certificates, format!("{}{}", source.ca, dest.ca)).unwrap();
+        let credentials = temp.path().join("profiles");
+        std::fs::write(&credentials, "[from]\naws_access_key_id=source-key\naws_secret_access_key=test\n[to]\naws_access_key_id=dest-key\naws_secret_access_key=test\n").unwrap();
+        let output = source
+            .command(temp.path(), &certificates)
+            .env("AWS_ACCESS_KEY_ID", "unselected")
+            .env("AWS_SECRET_ACCESS_KEY", "unselected")
+            .env_remove("AWS_SESSION_TOKEN")
+            .env("AWS_CONFIG_FILE", temp.path().join("no-config"))
+            .env("AWS_SHARED_CREDENTIALS_FILE", credentials)
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("SYQ_SOURCE_S3_PROFILE", "from")
+            .env("SYQ_DEST_S3_PROFILE", "to")
+            .env("SYQ_SOURCE_S3_REGION", "us-east-1")
+            .env("SYQ_DEST_S3_REGION", "us-west-2")
+            .args([
+                "cp",
+                "--object-stream",
+                "--source-endpoint",
+                &source.url(),
+                "--dest-endpoint",
+                &dest.url(),
+                "--from",
+                "s3://source/object",
+                "--to",
+                "s3://dest/object",
+            ])
+            .capture_output()
+            .unwrap();
+        assert_eq!(output.status.success(), !corrupt, "{output:?}");
+        if corrupt {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("digest differs"),
+                "{output:?}"
+            );
+        }
+        let requests = dest.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1, data);
+    }
+}
+
+#[test]
+fn object_stream_relays_empty_and_nonempty_gcs_objects_to_azure() {
+    for data in [Vec::new(), vec![b'Q'; 167_000]] {
+        let payload = data.clone();
+        let gcs = Server::responding(move |headers, _| {
+            if headers.starts_with("GET /bucket/source ") && headers.contains("Bearer gcs-token") {
+                object_response(200, &payload)
+            } else {
+                object_response(403, b"")
+            }
+        });
+        let azure = Server::responding(|headers, _| {
+            if headers.starts_with("PUT /account/container/dest ")
+                && headers.contains("Bearer azure-token")
+            {
+                object_response(201, b"")
+            } else {
+                object_response(403, b"")
+            }
+        });
+        let temp = test_support::tempdir().unwrap();
+        let certificates = temp.path().join("ca.pem");
+        std::fs::write(&certificates, format!("{}{}", gcs.ca, azure.ca)).unwrap();
+        let output = gcs
+            .command(temp.path(), &certificates)
+            .env("SYQ_GCS_ENDPOINT", gcs.url())
+            .env_remove("SYQ_GCS_ACCESS_TOKEN")
+            .env("GOOGLE_OAUTH_ACCESS_TOKEN", "gcs-token")
+            .env("SYQ_AZURE_ENDPOINT", azure.url())
+            .env("SYQ_AZURE_STORAGE_TOKEN", "azure-token")
+            .args([
+                "cp",
+                "--object-stream",
+                "--from",
+                "gcs://bucket/source",
+                "--to",
+                "az://account/container/dest",
+            ])
+            .capture_output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(azure.requests.lock().unwrap()[0].1, data);
+    }
+}
+
+#[test]
+fn object_stream_per_side_profile_assumes_its_role_in_that_region() {
+    let sts = Server::responding(|headers, body| {
+        if headers.starts_with("POST ")
+            && headers.contains("Credential=base-key/")
+            && headers.contains("/us-west-2/sts/")
+            && String::from_utf8_lossy(body).contains("Action=AssumeRole")
+        {
+            object_response(200, b"<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>role-key</AccessKeyId><SecretAccessKey>role-secret</SecretAccessKey><SessionToken>role-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>AROA:syq</AssumedRoleId><Arn>arn:aws:sts::123456789012:assumed-role/dest/syq</Arn></AssumedRoleUser></AssumeRoleResult></AssumeRoleResponse>")
+        } else {
+            object_response(403, b"")
+        }
+    });
+    let stored = std::sync::Mutex::new(Vec::new());
+    let dest = Server::responding(move |headers, body| {
+        let lower = headers.to_ascii_lowercase();
+        if !headers.contains(" /dest/object")
+            || !headers.contains("Credential=role-key/")
+            || !headers.contains("/us-west-2/s3/")
+            || !lower.contains("x-amz-security-token: role-token")
+        {
+            return object_response(403, b"");
+        }
+        let mut stored = stored.lock().unwrap();
+        if headers.starts_with("PUT ") {
+            *stored = body.to_vec();
+        }
+        object_response(200, &stored)
+    });
+    let temp = test_support::tempdir().unwrap();
+    let path = temp.path();
+    let certificates = path.join("ca.pem");
+    std::fs::write(&certificates, format!("{}{}", sts.ca, dest.ca)).unwrap();
+    std::fs::write(path.join("source"), b"assumed role upload").unwrap();
+    std::fs::write(path.join("config"), "[profile base]\n[profile writer]\nrole_arn = arn:aws:iam::123456789012:role/dest\nsource_profile = base\n").unwrap();
+    std::fs::write(
+        path.join("credentials"),
+        "[base]\naws_access_key_id = base-key\naws_secret_access_key = test\n",
+    )
+    .unwrap();
+    let output = dest
+        .command(path, &certificates)
+        .env("AWS_ACCESS_KEY_ID", "unselected")
+        .env("AWS_SECRET_ACCESS_KEY", "unselected")
+        .env_remove("AWS_SESSION_TOKEN")
+        .env_remove("AWS_PROFILE")
+        .env_remove("AWS_REGION")
+        .env_remove("AWS_DEFAULT_REGION")
+        .env("AWS_CONFIG_FILE", path.join("config"))
+        .env("AWS_SHARED_CREDENTIALS_FILE", path.join("credentials"))
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("AWS_ENDPOINT_URL_STS", sts.url())
+        .env("SYQ_DEST_S3_PROFILE", "writer")
+        .env("SYQ_DEST_S3_REGION", "us-west-2")
+        .args(["cp", "source", "--to", "s3://dest/object"])
+        .args(["--dest-endpoint", &dest.url()])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(sts.requests.lock().unwrap().len(), 1);
+    assert_eq!(dest.requests.lock().unwrap()[0].1, b"assumed role upload");
+}
+
+#[test]
+fn object_stream_signal_removes_partial_download() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let server = Server::stalling(|_, _| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\npartial".to_vec()
+        });
+        let temp = test_support::tempdir().unwrap();
+        let certificates = temp.path().join("ca.pem");
+        std::fs::write(&certificates, &server.ca).unwrap();
+        std::fs::write(temp.path().join("out"), b"previous").unwrap();
+        let mut child = server
+            .command(temp.path(), &certificates)
+            .env("SYQ_AZURE_ENDPOINT", server.url())
+            .env_remove("SYQ_AZURE_STORAGE_TOKEN")
+            .env("AZURE_STORAGE_SAS_TOKEN", "sv=1&sig=hidden-value")
+            .args(["cp", "--from", "az://account/container/data", "--as", "out"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn_guarded()
+            .unwrap();
+        let staged = || {
+            std::fs::read_dir(temp.path())
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().contains(".syq-tmp.")
+                })
+                .count()
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while staged() == 0 {
+            assert!(child.try_wait().unwrap().is_none(), "copy ended unstaged");
+            assert!(Instant::now() < deadline, "no download stage appeared");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        let output = child.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains("cancelled"),
+            "{output:?}"
+        );
+        assert_eq!(staged(), 0);
+        assert_eq!(std::fs::read(temp.path().join("out")).unwrap(), b"previous");
+    }
 }

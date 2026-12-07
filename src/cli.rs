@@ -179,6 +179,8 @@ pub struct Args {
     #[arg(skip)]
     pub(crate) descriptor_copy: Option<crate::descriptor_copy::Plan>,
     #[arg(skip)]
+    pub(crate) object_stream: Option<Box<crate::object_stream::Plan>>,
+    #[arg(skip)]
     pub(crate) stream_mapping_fd: Option<i32>,
     #[arg(skip)]
     pub(crate) stream_concurrency: usize,
@@ -1491,7 +1493,7 @@ impl NativeSourceArgs {
 
 #[derive(clap::Args, Debug)]
 struct NativeSelectionArgs {
-    /// Source endpoint ([USER@]HOST[:PORT], receiving name (@NAME), or s3://BUCKET); omitted means local
+    /// Source SSH endpoint, receiving name (@NAME), S3 bucket, or exact object URI; omitted means local
     #[arg(long, value_name = "ENDPOINT")]
     from: Option<String>,
     #[command(flatten)]
@@ -1784,7 +1786,7 @@ struct NativeCopyFields {
     relay_results: bool,
     #[command(flatten)]
     selection: NativeSelectionArgs,
-    /// Destination SSH endpoint, receiving name (@NAME), or s3://BUCKET; without a placement option, copy into its starting directory (--into .)
+    /// Destination SSH endpoint, receiving name (@NAME), S3 bucket, or exact object URI (a bucket or server defaults to --into .)
     #[arg(long, value_name = "ENDPOINT")]
     to: Option<String>,
     /// Follow symlinks in the destination paths you give
@@ -1860,6 +1862,8 @@ impl NativeCopyFields {
 )]
 #[command(group(clap::ArgGroup::new("pruning").args(["prune", "prune_before"]).multiple(true)))]
 struct NativeCopyCommand {
+    #[command(flatten)]
+    object: crate::object_stream::ObjectStreamFlags,
     #[command(flatten)]
     s3: crate::s3::Flags,
     #[command(flatten)]
@@ -2616,12 +2620,23 @@ fn parse_native_copy_with_env(
         error
     })?;
     validate_native_copy_argument_order(&matches)?;
+    if let Some(plan) = crate::object_stream::Plan::parse(&command, &matches)? {
+        anyhow::ensure!(
+            sources == SourceProbe::Filesystem,
+            "object streams run only on the invoking machine"
+        );
+        let mut args = native_engine_defaults();
+        args.interface = Interface::NativeCp;
+        args.object_stream = Some(Box::new(plan));
+        return Ok(args);
+    }
     let parsed = NativeCopyCommand::from_arg_matches(&matches)?;
     let stream = selected_stream_source(&parsed.copy, sources)?;
     if parsed.copy.src_fd.is_some() || parsed.copy.as_fd.is_some() || stream.is_some() {
         return parse_descriptor_copy(parsed, &matches, stream);
     }
     let NativeCopyCommand {
+        object: _,
         s3,
         // Options::parse reads the object-writing headers from the matches.
         s3_write: _,

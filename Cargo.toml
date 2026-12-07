@@ -97,6 +97,9 @@ syq-rooted.workspace = true
 syq-tune.workspace = true
 
 bytes.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "http1", "tls12", "aws-lc-rs"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body = "1"
 http-body-util = "0.1"
 aws-config = { version = "1.13.0", default-features = false, features = ["rt-tokio", "default-https-client", "credentials-process", "sso"] }

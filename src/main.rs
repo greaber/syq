@@ -45,6 +45,7 @@ mod mapping;
 mod native_find;
 mod native_map;
 mod native_rm;
+mod object_stream;
 mod output;
 mod persistence;
 #[cfg_attr(all(target_os = "macos", not(test)), deny(clippy::disallowed_methods))]
@@ -488,7 +489,9 @@ fn run() {
     // enrollment out of date and the next copy updates the receiver.
     let reports_other_build = args.delegated
         && std::env::var_os(remote_to_remote::REPORT_OTHER_BUILD).is_some_and(|value| value == "1");
-    let result = if args.stream_mapping_fd.is_some() {
+    let result = if let Some(plan) = args.object_stream.take() {
+        plan.run()
+    } else if args.stream_mapping_fd.is_some() {
         stream_mapping::run(args)
     } else if args.descriptor_copy.is_some() {
         descriptor_copy::run(args)
