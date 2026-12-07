@@ -744,6 +744,10 @@ fn read_directory_step(
             break read as usize;
         }
         let error = io::Error::last_os_error();
+        // Like readdir(3), finish the listing if this open directory was removed.
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(false);
+        }
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
@@ -923,6 +927,34 @@ mod tests {
     }
 
     #[test]
+    fn removing_an_open_directory_ends_the_listing() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let path = tree.path().join("directory");
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("last");
+        File::create(&file).unwrap();
+        let opened = File::open(&path).unwrap();
+        let mut names = Vec::new();
+        read_directory_in_steps(&opened, DIRECTORY_READ_BUFFER, |name, _| {
+            names.push(name.to_vec());
+            std::fs::remove_file(&file).unwrap();
+            std::fs::remove_dir(&path).unwrap();
+            true
+        })
+        .unwrap();
+        assert_eq!(names, [b"last"]);
+
+        let regular = tree.path().join("file");
+        std::fs::write(&regular, b"").unwrap();
+        assert_eq!(
+            directory_entries(File::open(regular).unwrap())
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+    }
+
+    #[test]
     fn directory_entries_preserve_d_type_and_map_unknown_to_none() {
         assert_eq!(dirent_file_type(libc::DT_UNKNOWN), None);
         assert_eq!(dirent_file_type(libc::DT_REG), Some(MODE_REGULAR));
@@ -973,6 +1005,7 @@ mod macos_tests {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
 
+    #[allow(clippy::too_many_arguments)]
     fn pack_record(
         common: u32,
         vol: u32,
@@ -1168,7 +1201,18 @@ mod macos_tests {
     #[test]
     fn getattrlistbulk_matches_fstatat_on_live_directory() {
         let dir = crate::test_support::tempdir().unwrap();
-        std::fs::write(dir.path().join("empty"), b"").unwrap();
+        let opened = File::open(dir.path()).unwrap();
+        if !crate::rooted::filesystem_is(&opened, b"apfs").unwrap() {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "CI requires APFS"
+            );
+            return;
+        }
+        let empty = File::create(dir.path().join("empty")).unwrap();
+        empty
+            .set_modified(std::time::UNIX_EPOCH - std::time::Duration::from_millis(250))
+            .unwrap();
         std::fs::write(dir.path().join("regular"), b"payload bytes").unwrap();
         std::fs::set_permissions(
             dir.path().join("regular"),
@@ -1186,10 +1230,9 @@ mod macos_tests {
             std::fs::write(dir.path().join(format!("bulk-{index:04}")), b"ok").unwrap();
         }
 
-        let opened = File::open(dir.path()).unwrap();
-        let Some(entries) = read_directory_bulk(&opened).unwrap() else {
-            return;
-        };
+        let entries = read_directory_bulk(&opened)
+            .unwrap()
+            .expect("APFS bulk listing");
         assert_eq!(entries.len(), 607);
         for entry in entries {
             let cname = CString::new(entry.name.as_slice()).unwrap();
@@ -1209,9 +1252,9 @@ mod macos_tests {
                 assert_eq!(entry.metadata, None);
                 continue;
             }
-            let Some(md) = entry.metadata else {
-                continue;
-            };
+            let md = entry
+                .metadata
+                .unwrap_or_else(|| panic!("missing bulk metadata for {:?}", entry.name));
             assert_eq!(md.dev, stat_dev(&st), "{:?}", entry.name);
             assert_eq!(md.ino, st.st_ino, "{:?}", entry.name);
             assert_eq!(md.mode, stat_mode(&st), "{:?}", entry.name);

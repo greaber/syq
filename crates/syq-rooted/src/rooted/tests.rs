@@ -274,6 +274,23 @@ fn apfs_clone_staging_cache_reuses_evicts_validates_and_sweeps() {
     fs::rename(&parked[0].0, &moved).unwrap();
     fs::create_dir(&parked[0].0).unwrap();
     let replacement_ino = fs::symlink_metadata(&parked[0].0).unwrap().ino();
+    let clone_in_b = |name| {
+        root.clone_file_open_cached(
+            &source,
+            &source_meta,
+            &relative(name),
+            7,
+            Some(cache.cache()),
+        )
+        .unwrap()
+        .is_some()
+    };
+    assert!(clone_in_b(b"b/after-rename"));
+    // Both the replacement and a freshly parked directory must exist before
+    // flush. Reusing the moved directory would leave only the replacement.
+    let current = swap_dirs(&t.path().join("b"));
+    assert_eq!(current.len(), 2);
+    assert!(current.iter().all(|(_, ino)| *ino != parked[0].1));
     cache.flush().unwrap();
     assert_eq!(
         fs::symlink_metadata(&parked[0].0).unwrap().ino(),
@@ -281,6 +298,37 @@ fn apfs_clone_staging_cache_reuses_evicts_validates_and_sweeps() {
     );
     fs::remove_dir(&parked[0].0).unwrap();
     fs::remove_dir(&moved).unwrap();
+
+    // Even a non-inheritable ACL on the staging directory can grant access.
+    assert!(clone_in_b(b"b/before-acl"));
+    let parked = swap_dirs(&t.path().join("b"));
+    assert!(Command::new("/bin/chmod")
+        .args(["+a", "everyone allow list,search"])
+        .arg(&parked[0].0)
+        .status_guarded()
+        .unwrap()
+        .success());
+    assert!(!clone_in_b(b"b/changed-acl"));
+    assert!(swap_dirs(&t.path().join("b")).is_empty());
+
+    // Changing the destination parent's group must not reuse the old group.
+    let group = fs::metadata(t.path().join("b")).unwrap().gid();
+    let groups = Command::new("/usr/bin/id")
+        .arg("-G")
+        .capture_output()
+        .unwrap();
+    assert!(groups.status.success());
+    let groups = String::from_utf8(groups.stdout).unwrap();
+    if let Some(other) = groups
+        .split_whitespace()
+        .map(|g| g.parse::<u32>().unwrap())
+        .find(|g| *g != group)
+    {
+        assert!(clone_in_b(b"b/before-group"));
+        std::os::unix::fs::chown(t.path().join("b"), None, Some(other)).unwrap();
+        assert!(!clone_in_b(b"b/changed-group"));
+        assert!(swap_dirs(&t.path().join("b")).is_empty());
+    }
 
     // Closing via sweep removes parked directories and prevents re-parking.
     assert!(root
@@ -1145,6 +1193,48 @@ fn selected_regular_file_restores_blocking_io() {
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
     assert_ne!(flags, -1);
     assert_eq!(flags & libc::O_NONBLOCK, 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn opening_a_dev_fd_regular_file_preserves_shared_append() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .append(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(tree.path().join("file"))
+        .unwrap();
+    let fd = file.as_raw_fd();
+    let name = fd.to_string();
+    let path = relative(name.as_bytes());
+    let check = |opened: File| {
+        for descriptor in [fd, opened.as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+            assert_ne!(flags, -1);
+            assert_eq!(flags & (libc::O_APPEND | libc::O_NONBLOCK), libc::O_APPEND);
+        }
+    };
+    let root = Root::open(Path::new("/dev/fd")).unwrap();
+    check(root.open_regular_read(&path).unwrap());
+    check(root.open_or_create_file(&path, 0o600).unwrap().0);
+    let resolver =
+        OperatorResolver::beneath(&root.directory, true, OperatorSymlinkPolicy::Refuse).unwrap();
+    let selected = resolver
+        .resolve(
+            name.as_bytes(),
+            OperatorFinalComponent::ReadableEntry {
+                follow_symlink: true,
+            },
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    let PinnedPath::Leaf(leaf) = selected else {
+        panic!("expected descriptor leaf")
+    };
+    check(leaf.open_read().unwrap());
 }
 
 #[cfg(target_os = "linux")]

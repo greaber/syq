@@ -941,10 +941,8 @@ impl Root {
         }
         // Keep O_NONBLOCK cleared even after verifying S_ISREG: filesystems
         // such as Lustre (HSM restore) and FUSE can honor O_NONBLOCK on
-        // regular files, and rooted paths can cross mounts onto them. We just
-        // opened this private file description with only `access | O_NONBLOCK`,
-        // so F_SETFL does not need a preceding F_GETFL.
-        clear_nonblocking_after_open(&file, access)
+        // regular files, and rooted paths can cross mounts onto them.
+        clear_nonblocking_after_open(&file, access, &path.bytes)
             .with_context(|| format!("normalize confined file flags for {}", path.label()))?;
         Ok((file, metadata))
     }
@@ -1009,9 +1007,7 @@ impl Root {
         #[cfg(any(target_os = "linux", test))]
         drop(permit);
         let metadata = file.metadata()?;
-        // Clear O_NONBLOCK on the newly opened private file description using
-        // a single F_SETFL (`access` carries no other F_SETFL-mutable flags).
-        clear_nonblocking_after_open(&file, access)
+        clear_nonblocking_after_open(&file, access, &path.bytes)
             .with_context(|| format!("normalize confined file flags for {}", path.label()))?;
         Ok((file, metadata))
     }
@@ -1262,26 +1258,26 @@ impl Root {
                 remove_verified_clone_staging_dir(&stale)?;
             }
             if let Some(slot) = matched {
-                match slot.directory.metadata() {
-                    Ok(meta)
-                        if meta.is_dir()
-                            && meta.dev() == slot.dev
-                            && meta.ino() == slot.ino
-                            && meta.uid() == euid
-                            && meta.mode() & 0o7777 == slot.private_mode
-                            && meta.nlink() >= 2 =>
-                    {
+                // The descriptor pins the inode, but it may have been renamed
+                // out of this parent. Check the name before using the descriptor.
+                match metadata_at(parent.directory.as_raw_fd(), &slot.name) {
+                    Ok(meta) if (meta.dev, meta.ino) == (slot.dev, slot.ino) => {
+                        if !meta.is_dir()
+                            || meta.uid != euid
+                            || meta.gid != parent_metadata.gid()
+                            || meta.mode & 0o7777 != slot.private_mode
+                            || meta.nlink < 2
+                            || !crate::inode_metadata::staging_acl_is_empty(&slot.directory)
+                                .unwrap_or(false)
+                        {
+                            remove_verified_clone_staging_dir(&slot)?;
+                            return Ok(None);
+                        }
                         reused = Some(slot);
                     }
-                    Ok(meta) if meta.nlink() < 2 => {
-                        // Concurrently unlinked; drop and allocate a fresh one.
-                    }
-                    Ok(_) => {
-                        // Owner or permissions changed while parked; never
-                        // clone into a directory whose privacy was altered.
-                        remove_verified_clone_staging_dir(&slot)?;
-                        return Ok(None);
-                    }
+                    // Replaced or already gone. Allocate a fresh directory.
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => {
                         remove_verified_clone_staging_dir(&slot)?;
                         return fallback(
@@ -4071,11 +4067,18 @@ fn open_readable_directory_at(parent: &File, component: &[u8]) -> io::Result<Fil
     )
 }
 
-fn clear_nonblocking_after_open(file: &File, access: libc::c_int) -> io::Result<()> {
+fn clear_nonblocking_after_open(file: &File, access: libc::c_int, _path: &[u8]) -> io::Result<()> {
     debug_assert!(matches!(
         access,
         libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR
     ));
+    // Darwin opens a numeric /dev/fd leaf by duplicating its description.
+    // The pinned parent can itself be /dev/fd, so only the leaf spelling is
+    // known. All callers open it with O_NOFOLLOW.
+    #[cfg(target_os = "macos")]
+    if split_leaf(_path).1.iter().all(u8::is_ascii_digit) {
+        return clear_nonblocking(file);
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         // On freshly opened descriptors carrying no other F_SETFL-mutable
@@ -4091,7 +4094,7 @@ fn clear_nonblocking_after_open(file: &File, access: libc::c_int) -> io::Result<
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 fn clear_nonblocking(file: &File) -> io::Result<()> {
     let flags = loop {
         let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
