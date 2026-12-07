@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real process-group teardown checks; no syq executable or container needed."""
+"""S3 runner and container teardown checks; no syq executable or container needed."""
 import importlib.util
 import os
 from pathlib import Path
@@ -14,6 +14,56 @@ from unittest import mock
 spec = importlib.util.spec_from_file_location('runner', Path(__file__).with_name('run.py'))
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
+
+scripts = Path(__file__).resolve().parents[2] / 'scripts'
+sys.path.insert(0, str(scripts))
+spec = importlib.util.spec_from_file_location('test_s3', scripts / 'test-s3.py')
+test_s3 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(test_s3)
+
+
+class ContainerTests(unittest.TestCase):
+    def test_run_labels_the_fixture(self):
+        with (mock.patch.object(sys, 'argv', ['test-s3.py', 'syq']),
+              mock.patch.object(test_s3, 'pid_scope', return_value='local'),
+              mock.patch.dict(os.environ), mock.patch.object(os, 'chdir'),
+              mock.patch.object(time, 'time', return_value=12345),
+              mock.patch.object(test_s3, 'ForwardSignals') as children):
+            # Stop after docker run, before connecting to an S3 endpoint.
+            children.return_value.run.return_value = (1, '')
+            self.assertEqual(test_s3.main(), 1)
+        command = children.return_value.run.call_args.args
+        docker_args = command[:command.index(test_s3.IMAGE)]
+        labels = {docker_args[i + 1] for i, arg in enumerate(docker_args) if arg == '--label'}
+        self.assertEqual(labels, {'syq.ephemeral=true', 'syq.script=test-s3.py',
+                                  'syq.pid_scope=local', f'syq.pid={os.getpid()}',
+                                  'syq.created_at=12345'})
+
+    def test_cleanup_removes_only_a_confirmed_dead_owner(self):
+        dead, live, inaccessible, malformed = (c * 64 for c in 'abcd')
+        rows = [f'{dead} "123"', f'{live} "124"', f'{inaccessible} "125"']
+        rows += [f'{malformed} "{pid}"' for pid in ('', '0', '-1', 'invalid', '9' * 100)]
+        with (mock.patch.object(sys, 'argv', ['test-s3.py', '--cleanup-stale']),
+              mock.patch.object(test_s3, 'pid_scope', return_value='local'),
+              mock.patch.object(subprocess, 'check_output', return_value='\n'.join(rows)) as ps,
+              mock.patch.object(os, 'kill', side_effect=[ProcessLookupError, None, PermissionError]) as probe,
+              mock.patch.object(subprocess, 'run') as remove):
+            test_s3.main()
+        cmd = ps.call_args.args[0]
+        self.assertEqual(cmd[:4], ['docker', 'ps', '-a', '--no-trunc'])
+        self.assertEqual({cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--filter'},
+                         {'label=syq.ephemeral=true', 'label=syq.script=test-s3.py',
+                          'label=syq.pid_scope=local'})
+        self.assertEqual(probe.call_args_list, [mock.call(pid, 0) for pid in (123, 124, 125)])
+        remove.assert_called_once_with(['docker', 'rm', '-f', dead], check=True)
+
+    def test_cleanup_requires_a_known_pid_scope(self):
+        with (mock.patch.object(sys, 'argv', ['test-s3.py', '--cleanup-stale']),
+              mock.patch.object(test_s3, 'pid_scope', return_value=None),
+              mock.patch.object(subprocess, 'check_output') as ps,
+              self.assertRaisesRegex(SystemExit, 'PID namespace')):
+            test_s3.main()
+        ps.assert_not_called()
 
 
 class CleanupTests(unittest.TestCase):
