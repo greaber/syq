@@ -47,10 +47,14 @@ fn tree() -> tempfile::TempDir {
 struct Captured {
     out: Vec<u8>,
     skipped: Vec<String>,
+    remove_on_first_write: Vec<std::path::PathBuf>,
 }
 
 impl Write for Captured {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        for path in self.remove_on_first_write.drain(..) {
+            std::fs::remove_file(path)?;
+        }
         self.out.write(data)
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -328,6 +332,34 @@ fn names_that_are_not_utf8_print_raw_but_not_as_json() {
     options.format = Format::Json;
     let error = captured(&options).err().unwrap();
     assert!(format!("{error:#}").contains("--null"), "{error:#}");
+}
+
+/// Remove two names after enumeration but before the next batch is inspected.
+/// The error before the last match counts, and the one after it does not.
+#[test]
+fn a_limit_reports_only_inspection_errors_reached_in_walk_order() {
+    let temp = crate::test_support::tempdir().unwrap();
+    for index in 0..LIMIT_BATCH {
+        std::fs::write(temp.path().join(format!("a{index:02}")), "").unwrap();
+    }
+    for name in ["b", "c", "d"] {
+        std::fs::write(temp.path().join(name), "").unwrap();
+    }
+    let mut opts = options(temp.path());
+    opts.limit = Some(2);
+    opts.where_expression = Some("name = 'a00' or name = 'c'".into());
+    let mut sink = Captured {
+        remove_on_first_write: vec![temp.path().join("b"), temp.path().join("d")],
+        ..Captured::default()
+    };
+    assert_eq!(write_local(&opts, &mut sink).unwrap(), 1);
+    assert_eq!(sink.out, b"a00\nc\n");
+    assert_eq!(sink.skipped.len(), 1);
+    assert!(
+        sink.skipped[0].starts_with("cannot read b:"),
+        "{:?}",
+        sink.skipped
+    );
 }
 
 #[test]

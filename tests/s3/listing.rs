@@ -1389,15 +1389,12 @@ fn tag_lookups_skip_removed_objects_and_fail_on_a_missing_bucket() {
     );
 }
 
-/// Without a PATH nothing else checks the bucket, so `--limit 0` lists one key.
+/// The implicit base, `.` and `./` all validate the same bucket with one LIST.
 #[test]
 fn a_zero_limit_checks_the_bucket() {
     let temp = test_support::tempdir().unwrap();
     let bucket = Bucket::start(BUCKET, Faults::default());
     let args = ["find", "--on", "s3://bucket", "--limit", "0"];
-    assert!(printed(&bucket.find(temp.path(), &args)).is_empty());
-    assert_eq!(bucket.take(), ["LIST "]);
-
     let missing = Bucket::start(
         BUCKET,
         Faults {
@@ -1405,8 +1402,33 @@ fn a_zero_limit_checks_the_bucket() {
             ..Faults::default()
         },
     );
-    let output = missing.find(temp.path(), &args);
+    for paths in [&[][..], &["."], &["./"], &[".", "./"]] {
+        let args = [&args[..], paths].concat();
+        assert!(printed(&bucket.find(temp.path(), &args)).is_empty());
+        assert_eq!(bucket.take(), ["LIST "]);
+
+        let output = missing.find(temp.path(), &args);
+        assert!(!output.status.success(), "{}", output_text(&output));
+        assert!(output.stdout.is_empty());
+        assert_eq!(missing.take(), ["LIST "]);
+    }
+
+    // Permission for a named prefix validates only that root.
+    let restricted = Bucket::start(
+        BUCKET,
+        Faults {
+            only: Some("logs/"),
+            ..Faults::default()
+        },
+    );
+    let named = [&args[..], &["logs/"]].concat();
+    assert!(printed(&restricted.find(temp.path(), &named)).is_empty());
+    assert_eq!(restricted.take(), ["LIST logs/"]);
+    let both = [&named[..], &["."]].concat();
+    let output = restricted.find(temp.path(), &both);
     assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(output.stdout.is_empty());
+    assert_eq!(restricted.take(), ["LIST logs/", "LIST "]);
 }
 
 /// `s3_meta` reads the user metadata a HEAD request returns without

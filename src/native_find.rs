@@ -428,6 +428,8 @@ struct Walk<'a, W> {
     skipped: usize,
     /// Pending `Children` that hold their directory open.
     retained: usize,
+    /// Computed only when a batch first leaves more children to inspect.
+    retain_limit: Option<usize>,
     /// When output was last flushed, and whether any was written since.
     flushed: Instant,
     unflushed: bool,
@@ -436,6 +438,7 @@ struct Walk<'a, W> {
 enum Work {
     Entry(Pending),
     Children(Children),
+    Unreadable(String),
 }
 
 /// Uninspected siblings left when a streaming limit may stop this directory.
@@ -492,6 +495,7 @@ pub fn write_local(options: &Options, out: &mut impl Sink) -> Result<usize> {
         depth: options.depth,
         skipped: 0,
         retained: 0,
+        retain_limit: None,
         flushed: Instant::now(),
         unflushed: false,
     };
@@ -585,6 +589,10 @@ impl<W: Sink> Walk<'_, W> {
         while let Some(work) = pending.pop() {
             let item = match work {
                 Work::Entry(item) => item,
+                Work::Unreadable(message) => {
+                    self.report_unreadable(message)?;
+                    continue;
+                }
                 Work::Children(mut children) => {
                     let directory = match children.directory.take() {
                         Some(directory) => {
@@ -601,14 +609,13 @@ impl<W: Sink> Walk<'_, W> {
                             match reopened {
                                 Ok(directory) => directory,
                                 Err(error) => {
-                                    self.out.unreadable(format!(
+                                    self.report_unreadable(format!(
                                         "cannot read directory {}: {error:#}",
                                         display(&join(
                                             &selection.display,
                                             &children.output_relative
                                         ))
                                     ))?;
-                                    self.skipped += 1;
                                     continue;
                                 }
                             }
@@ -682,11 +689,10 @@ impl<W: Sink> Walk<'_, W> {
         let (directory, mut entries) = match entries {
             Ok(found) => found,
             Err(error) if depth > 0 => {
-                self.out.unreadable(format!(
+                self.report_unreadable(format!(
                     "cannot read directory {}: {error:#}",
                     shown(output_relative)
                 ))?;
-                self.skipped += 1;
                 return Ok(());
             }
             Err(error) => {
@@ -758,11 +764,16 @@ impl<W: Sink> Walk<'_, W> {
                 let (entry, metadata) = match inspected {
                     Ok(inspected) => inspected,
                     Err(error) => {
-                        self.out.unreadable(format!(
+                        let message = format!(
                             "cannot read {}: {error:#}",
                             display(&join(shown_root, &relative))
-                        ))?;
-                        self.skipped += 1;
+                        );
+                        if self.matches.streaming_limit().is_some() {
+                            // The walk may reach its last match before this name.
+                            pending.push(Work::Unreadable(message));
+                        } else {
+                            self.report_unreadable(message)?;
+                        }
                         continue;
                     }
                 };
@@ -786,13 +797,29 @@ impl<W: Sink> Walk<'_, W> {
         }
         if count < children.entries.len() {
             children.entries.nth(count - 1);
-            if self.retained < RETAINED_DIRECTORIES {
+            let limit = self.retain_limit.get_or_insert_with(|| {
+                // Leave headroom for root-relative opens, readdir and attribute
+                // reads, accounting for descriptors inherited by the process.
+                crate::resources::Descriptors::current().map_or(0, |fds| {
+                    fds.limit
+                        .saturating_sub(fds.open)
+                        .saturating_sub(8)
+                        .min(RETAINED_DIRECTORIES as u64) as usize
+                })
+            });
+            if self.retained < *limit {
                 self.retained += 1;
                 children.directory = Some(directory);
             }
             pending.push(Work::Children(children));
         }
         pending[start..].reverse();
+        Ok(())
+    }
+
+    fn report_unreadable(&mut self, message: String) -> Result<()> {
+        self.out.unreadable(message)?;
+        self.skipped += 1;
         Ok(())
     }
 
@@ -863,11 +890,10 @@ impl<W: Sink> Walk<'_, W> {
                 Ok::<_, anyhow::Error>(())
             })();
             if let Err(error) = read {
-                self.out.unreadable(format!(
+                self.report_unreadable(format!(
                     "cannot read extended attributes of {}: {error:#}",
                     display(path)
                 ))?;
-                self.skipped += 1;
                 return Ok(None);
             }
         }

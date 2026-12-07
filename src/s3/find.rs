@@ -100,8 +100,13 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
             for path in &options.paths {
                 roots.push(resolve(&store, &base, path).await?);
             }
-            if options.paths.is_empty() && options.limit == Some(0) {
-                // Nothing will be listed, so check that the bucket can be.
+            // Resolving the base (implicit or ".") needs no request. Check
+            // its listing permission once when the walk will skip it.
+            if options.limit == Some(0)
+                && roots.iter().any(
+                    |root| matches!(root, Root::Directory { display, .. } if display.is_empty()),
+                )
+            {
                 store.first_key(&directory_prefix(&base)).await?;
             }
             let finder = Finder {

@@ -314,14 +314,15 @@ fn a_limit_finds_a_deep_match_with_few_descriptors() {
         directory.push("0");
     }
     write(&directory.join("match"), b"");
+    write(&t.path("tree/z/match"), b"");
     let args = ["find", "--where", "name = 'match'"];
     let unlimited = lines(&find_in(&t.path("tree"), &args));
-    assert_eq!(unlimited.len(), 1);
+    assert_eq!(unlimited.len(), 2);
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command
         .args(args)
-        .args(["--limit", "1"])
+        .args(["--limit", "2"])
         .current_dir(t.path("tree"));
-    set_child_nofile_limit(&mut command, 32);
+    set_child_nofile_limit(&mut command, 16);
     assert_eq!(lines(&command.run().unwrap()), unlimited);
 }
