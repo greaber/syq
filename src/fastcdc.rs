@@ -145,13 +145,14 @@ impl Basis {
         let mut chunks = Chunks::new(reader, SIZES);
         let mut index = HashMap::new();
         let mut offset = 0u64;
-        while let Some(data) = chunks.next_chunk()? {
+        while index.len() < limit {
+            let Some(data) = chunks.next_chunk()? else {
+                break;
+            };
             let len = data.len() as u64;
-            if index.len() < limit {
-                index
-                    .entry(*blake3::hash(data).as_bytes())
-                    .or_insert(BasisChunk { offset, len });
-            }
+            index
+                .entry(*blake3::hash(data).as_bytes())
+                .or_insert(BasisChunk { offset, len });
             offset = offset.checked_add(len).context("basis length overflow")?;
         }
         Ok(Self { index })
@@ -400,7 +401,12 @@ mod tests {
         let (_, literal) = exercise(&zero, &zero);
         assert_eq!(literal, 0);
         let old = data(3 << 20);
-        let basis = Basis::index(&old[..], 2).unwrap();
+        let mut unread = &old[..];
+        let basis = Basis::index(&mut unread, 2).unwrap();
+        assert!(
+            !unread.is_empty(),
+            "continued reading after the index filled"
+        );
         assert_eq!(basis.index.len(), 2);
         let plan = basis.plan(&old[..], old.len() as u64).unwrap();
         assert!(matches!(

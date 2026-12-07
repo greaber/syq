@@ -1182,6 +1182,7 @@ impl FsOps {
             | Request::FinishBasis {
                 path, condition, ..
             } => observe(path, condition),
+            Request::FastCdcLocal { dst, condition, .. } => observe(dst, condition),
             // A put renames over whatever its name holds
             // (`publish_partial_rooted`): its condition is not looked at.
             Request::PatchSmallBatch(patches) => {

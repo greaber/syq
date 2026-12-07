@@ -2078,6 +2078,71 @@ fn fastcdc_reuses_shifted_bytes_and_publishes_a_separate_inode() {
     assert_eq!(fs::metadata(t.path("dst")).unwrap().ino(), inode);
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn fastcdc_in_place_new_retries_changed_source_into_the_published_file() {
+    let t = Tmp::new();
+    let src = t.path("src");
+    let dst = t.path("dst");
+    write(&src, &vec![b'a'; 1 << 20]);
+    set_mtime(&src, 1_600_000_000);
+    let ready = t.path("ready");
+    let continuation = t.path("continue");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--transfer-strategy", "fastcdc", "--in-place=new"])
+        .arg(&src)
+        .arg("--as")
+        .arg(&dst)
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &continuation)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "source recheck");
+    let source = fs::OpenOptions::new().write(true).open(&src).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&source, b"b", 0).unwrap();
+    set_mtime(&src, 1_600_000_001);
+    release_confinement_barrier(&continuation);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert!(read(&dst) == read(&src), "destination kept stale bytes");
+}
+
+#[test]
+fn fastcdc_keeps_an_identical_destination_with_a_different_mtime() {
+    let t = Tmp::new();
+    let src = t.path("src");
+    let dst = t.path("dst");
+    let contents = prng(1 << 20, 1474);
+    write(&src, &contents);
+    write(&dst, &contents);
+    set_mtime(&src, 1_600_000_001);
+    set_mtime(&dst, 1_600_000_000);
+    let inode = fs::metadata(&dst).unwrap().ino();
+    let out = syq_cp_in(
+        &t.0,
+        &[
+            "--transfer-strategy",
+            "fastcdc",
+            "--results",
+            "results.jsonl",
+            "src",
+            "--as",
+            "dst",
+        ],
+        None,
+    );
+    assert_output_ok(&out);
+    let after = fs::metadata(&dst).unwrap();
+    assert_eq!(after.ino(), inode);
+    assert_eq!(after.mtime(), 1_600_000_000);
+    assert!(read(&dst) == contents);
+    let records = fs::read_to_string(t.path("results.jsonl")).unwrap();
+    let summary: serde_json::Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();
+    assert_eq!(summary["files_unchanged"], 1);
+    assert_eq!(summary["bytes_transferred"], 0);
+}
+
 #[test]
 fn fastcdc_refuses_remote_and_in_place_updates_before_copying() {
     let t = Tmp::new();

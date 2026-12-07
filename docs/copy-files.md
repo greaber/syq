@@ -197,6 +197,11 @@ This strategy requires enough space for the staged file. It cannot be combined
 with `--in-place=update`, a bandwidth limit, or `copy-path=ranges`. New files
 and resumable partials use the usual copy and resume paths.
 
+To bound memory use, syq indexes up to 57,344 distinct chunks from the start
+of the old destination, typically covering about 4.3 GiB. Coverage varies
+with chunk sizes and repetition. Larger files still copy in full. Syq reads
+chunks it cannot reuse from the source.
+
 In `syq rsync`, `-W` (`--whole-file`) selects `whole-file` and `--no-W`
 selects `aligned-block`. S3 and descriptor copies don't accept the option. See
 [comparison tuning](tuning.md#compare-block-reuse-with-full-replacement) for

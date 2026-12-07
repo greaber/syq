@@ -7245,6 +7245,38 @@ fn destination_worker_rejects_source_only_content_requests() {
     }
 }
 
+#[test]
+fn fastcdc_only_existing_accepts_a_renumbered_destination_on_untrusted_filesystems() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let dst = dir.path().join("dst");
+    fs::write(&source, b"data").unwrap();
+    fs::write(&dst, b"data").unwrap();
+    let found = fs::metadata(&dst).unwrap();
+    let root = Root::open(dir.path()).unwrap();
+    root.assume_profile_for_test(Profile {
+        link_counts_trusted: false,
+        ..Profile::LOCAL
+    });
+    let (mut worker, sources, _control) = registered_source_worker(&[&source]);
+    worker.destination_root = Some(Arc::new(root));
+    let response = worker.handle(&Request::FastCdcLocal {
+        source: sources[0].clone(),
+        dst: b"dst".to_vec(),
+        copy_id: [57; 16],
+        size: 4,
+        condition: TargetCondition::Matches {
+            dev: found.dev(),
+            ino: found.ino().wrapping_add(1),
+        },
+        replace: false,
+    });
+    assert!(
+        matches!(response, Response::FastCdcLocal(None)),
+        "{response:?}"
+    );
+}
+
 /// A session no destination root was installed on, such as a control
 /// connection before it anchored a destination, refuses the requests that
 /// read a destination's sidecars and bases instead of following pathnames.

@@ -1553,6 +1553,7 @@ impl Worker {
                 .as_deref()
                 .filter(|entry| entry.kind == Kind::File);
             if self.opts.transfer_strategy == crate::cli::TransferStrategy::FastCdc
+                && !inplace
                 && final_file.is_some()
             {
                 let prepared = self.prepare_file(idx, &job, false)?;

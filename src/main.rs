@@ -31,8 +31,8 @@ mod directive;
 mod dst;
 pub mod enrollment;
 mod expression;
-#[cfg_attr(all(target_os = "macos", not(test)), deny(clippy::disallowed_methods))]
 mod fastcdc;
+#[cfg_attr(all(target_os = "macos", not(test)), deny(clippy::disallowed_methods))]
 mod fsops;
 mod hashing;
 mod help;
