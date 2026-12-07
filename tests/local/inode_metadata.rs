@@ -70,6 +70,38 @@ fn acl(named_permissions: u16, mask: u16) -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn manifest_output_inherits_the_destination_default_acl() {
+    let t = Tmp::new();
+    write(&t.path("file"), b"content");
+    for (name, acl_mask, umask, mode) in [("private", 0, 0o022, 0o600), ("shared", 7, 0o077, 0o660)]
+    {
+        let directory = t.path(name);
+        fs::create_dir(&directory).unwrap();
+        set_attr(&directory, "system.posix_acl_default", &acl(7, acl_mask));
+        let reference = directory.join("reference");
+        File::create(&reference).unwrap();
+        let manifest = directory.join("manifest");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["verify", "--write"])
+            .arg(&manifest)
+            .arg(t.path("file"));
+        unsafe {
+            command.pre_exec(move || {
+                libc::umask(umask);
+                Ok(())
+            });
+        }
+        assert_output_ok(&command.run().unwrap());
+        assert_eq!(fs::metadata(&manifest).unwrap().mode() & 0o777, mode);
+        assert_eq!(
+            attr(&manifest, "system.posix_acl_access"),
+            attr(&reference, "system.posix_acl_access")
+        );
+    }
+}
+
 fn verify_metadata(source: &Path, destination: &Path) {
     for name in ["user.binary", "user.empty", "system.posix_acl_access"] {
         assert_eq!(

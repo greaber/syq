@@ -580,7 +580,7 @@ fn write_manifest(options: &Verify) -> Result<()> {
     let published = state_file::write_atomic_at_with(
         &directory,
         name,
-        0o666 & !crate::fsops::process_umask(),
+        0o666 & crate::inode_metadata::default_permissions(&directory)?,
         Publish::NoClobber,
         Durability::RenameOnly,
         |output| -> Result<()> {
@@ -653,6 +653,15 @@ fn trusted_key(value: &OsStr) -> Result<PublicKey> {
     Ok(key)
 }
 
+fn parse_manifest_signature(pem: &str) -> Result<SshSig> {
+    let signature = SshSig::from_pem(pem).context("parse manifest signature")?;
+    ensure!(
+        signature.to_pem(LineEnding::LF)? == pem,
+        "noncanonical manifest signature"
+    );
+    Ok(signature)
+}
+
 fn authenticated_payload(bytes: &[u8], key: Option<PublicKey>) -> Result<&[u8]> {
     let end = bytes
         .iter()
@@ -663,11 +672,7 @@ fn authenticated_payload(bytes: &[u8], key: Option<PublicKey>) -> Result<&[u8]> 
         return Ok(bytes);
     };
     crate::delegation::validate_canonical_sshsig(record.signature.as_bytes())?;
-    let signature = SshSig::from_pem(&record.signature).context("parse manifest signature")?;
-    ensure!(
-        signature.to_pem(LineEnding::LF)? == record.signature,
-        "noncanonical manifest signature"
-    );
+    let signature = parse_manifest_signature(&record.signature)?;
     ensure!(
         signature.algorithm() == Algorithm::Ed25519,
         "manifest requires an Ed25519 signature"
@@ -766,6 +771,22 @@ mod tests {
             json_line(&mut bytes, entry).unwrap();
         }
         bytes
+    }
+
+    #[test]
+    fn manifest_signature_parser_requires_canonical_lf_pem() {
+        let payload = manifest(&[dir("")]);
+        let key = PrivateKey::random(&mut ssh_key::rand_core::OsRng, Algorithm::Ed25519).unwrap();
+        let signature = key.sign(NAMESPACE, HashAlg::Sha512, &payload).unwrap();
+        let lf = signature.to_pem(LineEnding::LF).unwrap();
+        let crlf = signature.to_pem(LineEnding::CRLF).unwrap();
+
+        assert_eq!(parse_manifest_signature(&lf).unwrap(), signature);
+        assert_eq!(SshSig::from_pem(&crlf).unwrap(), signature);
+        assert_eq!(
+            parse_manifest_signature(&crlf).unwrap_err().to_string(),
+            "noncanonical manifest signature"
+        );
     }
 
     #[test]
