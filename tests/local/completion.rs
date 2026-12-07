@@ -237,6 +237,7 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
             "find",
             "ls",
             "map",
+            "bisync",
             "rsync",
             "persist",
             "completion",
@@ -246,6 +247,14 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
             "--self-update",
         ],
     );
+    // Both directories complete as directories; options and policies too.
+    fs::write(t.path("plain-file"), b"").unwrap();
+    assert_completion_candidates(&t, &["syq", "bisync", "s"], &["scope/"]);
+    assert_completion_candidates(&t, &["syq", "bisync", "scope", "s"], &["scope/"]);
+    assert_completion_candidates(&t, &["syq", "bisync", "scope", "scope", "s"], &[]);
+    assert_completion_candidates(&t, &["syq", "bisync", "--con"], &["--conflict"]);
+    assert_completion_candidates(&t, &["syq", "bisync", "--conflict", "k"], &["keep-both"]);
+    assert_completion_candidates(&t, &["syq", "bisync", "--state", "pl"], &["plain-file"]);
     assert_completion_candidates(
         &t,
         &["syq", "tuning-cache", ""],

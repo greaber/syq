@@ -1,0 +1,654 @@
+//! Tests of the planner, the baseline file and the tree operations.
+
+use super::plan::{
+    decide, path_order, reconcile, resolve, Action, ConflictKind, Kind, Obs, Policy, Row, Side,
+};
+use super::state::{self, Base, Baseline, PathKey, Seen, Stamp};
+use super::tree::{self, Scanned, Touched, Tree};
+use super::{conflict_name, parse_limit, utc_time, Limit};
+use std::cmp::Ordering;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+const F: Obs = Obs::Changed(Kind::File);
+const D: Obs = Obs::Changed(Kind::Dir);
+const S: Obs = Obs::Changed(Kind::Symlink);
+const U: Obs = Obs::Unchanged;
+const A: Obs = Obs::Absent;
+const TO_LEFT: Action = Action::Copy { to: Side::Left };
+const TO_RIGHT: Action = Action::Copy { to: Side::Right };
+const DELETE_LEFT: Action = Action::Delete { on: Side::Left };
+const DELETE_RIGHT: Action = Action::Delete { on: Side::Right };
+
+/// Baseline kind, left and right observations, whether two changed sides
+/// hold the same contents, and the expected decision.
+type Case = (Option<Kind>, Obs, Obs, bool, (Action, Option<ConflictKind>));
+
+/// The three-way table: one row per (baseline, left, right) observation,
+/// with whether two changed sides hold the same contents.
+#[test]
+fn every_three_way_case_has_the_expected_action() {
+    use ConflictKind::{BothChanged, BothCreated, ChangedDeleted, Directory};
+    let file = Some(Kind::File);
+    let dir = Some(Kind::Dir);
+    let link = Some(Kind::Symlink);
+    let conflict = |kind| (Action::Unresolved, Some(kind));
+    let plain = |action| (action, None);
+    let deleted = |side| ChangedDeleted { deleted: side };
+    #[rustfmt::skip]
+    let cases: &[Case] = &[
+        // Unchanged on both sides.
+        (file, U, U, false, plain(Action::Keep)),
+        (dir, U, U, false, plain(Action::Keep)),
+        (link, U, U, false, plain(Action::Keep)),
+        // Changed on one side only: copied to the other.
+        (file, F, U, false, plain(TO_RIGHT)),
+        (file, U, F, false, plain(TO_LEFT)),
+        (link, S, U, false, plain(TO_RIGHT)),
+        (link, U, S, false, plain(TO_LEFT)),
+        // Type changes on one side are changes too.
+        (file, D, U, false, plain(TO_RIGHT)),
+        (file, U, S, false, plain(TO_LEFT)),
+        (dir, F, U, false, plain(TO_RIGHT)),
+        (dir, U, S, false, plain(TO_LEFT)),
+        (link, U, D, false, plain(TO_LEFT)),
+        // Deleted on one side, unchanged on the other: deleted there.
+        (file, A, U, false, plain(DELETE_RIGHT)),
+        (file, U, A, false, plain(DELETE_LEFT)),
+        (dir, A, U, false, plain(DELETE_RIGHT)),
+        (link, U, A, false, plain(DELETE_LEFT)),
+        // Deleted on both sides: forgotten.
+        (file, A, A, false, plain(Action::Drop)),
+        (dir, A, A, false, plain(Action::Drop)),
+        // Changed on both sides, identically: converged.
+        (file, F, F, true, plain(Action::Converge)),
+        (link, S, S, true, plain(Action::Converge)),
+        (file, D, D, true, plain(Action::Converge)),
+        (file, D, D, false, plain(Action::Converge)),
+        // Changed on both sides, differently: a conflict.
+        (file, F, F, false, conflict(BothChanged)),
+        (link, S, S, false, conflict(BothChanged)),
+        (file, S, F, false, conflict(BothChanged)),
+        (dir, F, S, false, conflict(BothChanged)),
+        // ... a directory against anything else.
+        (file, D, F, false, conflict(Directory)),
+        (link, S, D, false, conflict(Directory)),
+        // Changed on one side, deleted on the other: a conflict.
+        (file, F, A, false, conflict(deleted(Side::Right))),
+        (file, A, F, false, conflict(deleted(Side::Left))),
+        (dir, A, F, false, conflict(deleted(Side::Left))),
+        (link, S, A, false, conflict(deleted(Side::Right))),
+        // No baseline: created on one side, copied to the other.
+        (None, F, A, false, plain(TO_RIGHT)),
+        (None, A, F, false, plain(TO_LEFT)),
+        (None, D, A, false, plain(TO_RIGHT)),
+        (None, A, S, false, plain(TO_LEFT)),
+        // Created on both sides.
+        (None, F, F, true, plain(Action::Converge)),
+        (None, D, D, false, plain(Action::Converge)),
+        (None, S, S, true, plain(Action::Converge)),
+        (None, F, F, false, conflict(BothCreated)),
+        (None, S, F, false, conflict(BothCreated)),
+        (None, D, F, false, conflict(Directory)),
+        (None, S, D, false, conflict(Directory)),
+    ];
+    for (base, left, right, same, expected) in cases {
+        assert_eq!(
+            decide(*base, *left, *right, *same, false),
+            *expected,
+            "{base:?} {left:?} {right:?} same={same}"
+        );
+    }
+    // --no-delete turns each deletion into a skipped one and nothing else.
+    assert_eq!(
+        decide(file, A, U, false, true),
+        (Action::SkipDelete { on: Side::Right }, None)
+    );
+    assert_eq!(
+        decide(dir, U, A, false, true),
+        (Action::SkipDelete { on: Side::Left }, None)
+    );
+    assert_eq!(decide(file, A, A, false, true), (Action::Drop, None));
+}
+
+fn observations(base: Option<Kind>) -> Vec<Obs> {
+    let mut all = vec![Obs::Absent];
+    if base.is_some() {
+        all.push(Obs::Unchanged);
+    }
+    for kind in [Kind::File, Kind::Dir, Kind::Symlink] {
+        // A directory that is still a directory is unchanged.
+        if base != Some(Kind::Dir) || kind != Kind::Dir {
+            all.push(Obs::Changed(kind));
+        }
+    }
+    all
+}
+
+/// Across every combination, whatever the conflict policy: a changed side
+/// is never deleted or overwritten unless the other side holds the same
+/// contents or the user chose that side to lose, a deletion is carried only
+/// from an unchanged side, and a conflict is reported exactly when both
+/// sides changed differently.
+#[test]
+fn no_combination_loses_a_change_silently() {
+    let policies = [
+        Policy::Error,
+        Policy::KeepBoth,
+        Policy::Left,
+        Policy::Right,
+        Policy::Newer,
+    ];
+    let mut checked = 0;
+    for base in [None, Some(Kind::File), Some(Kind::Dir), Some(Kind::Symlink)] {
+        for left in observations(base) {
+            for right in observations(base) {
+                if base.is_none() && left == Obs::Absent && right == Obs::Absent {
+                    continue;
+                }
+                for same in [false, true] {
+                    for no_delete in [false, true] {
+                        let (raw, conflict) = decide(base, left, right, same, no_delete);
+                        let changed = |obs: Obs| matches!(obs, Obs::Changed(_));
+                        let converge = left == right && (left == D || same);
+                        let one_deleted = base.is_some()
+                            && ((changed(left) && right == A) || (changed(right) && left == A));
+                        let differ = (changed(left) && changed(right) && !converge) || one_deleted;
+                        assert_eq!(
+                            conflict.is_some(),
+                            differ,
+                            "{base:?} {left:?} {right:?} same={same}"
+                        );
+                        for policy in policies {
+                            for newer in [Ordering::Less, Ordering::Equal, Ordering::Greater] {
+                                let action = match conflict {
+                                    Some(kind) => resolve(kind, policy, Some(newer)),
+                                    None => raw,
+                                };
+                                checked += 1;
+                                let case = format!(
+                                    "{base:?} {left:?} {right:?} same={same} \
+                                     no_delete={no_delete} {policy:?} {newer:?} -> {action:?}"
+                                );
+                                if no_delete {
+                                    assert!(!matches!(action, Action::Delete { .. }), "{case}");
+                                }
+                                if let Action::Delete { on } = action {
+                                    let deleted_side = match on {
+                                        Side::Left => left,
+                                        Side::Right => right,
+                                    };
+                                    assert_eq!(deleted_side, Obs::Unchanged, "{case}");
+                                }
+                                if let Action::Copy { to } = action {
+                                    let (overwritten, kept) = match to {
+                                        Side::Left => (left, right),
+                                        Side::Right => (right, left),
+                                    };
+                                    assert!(changed(kept), "{case}");
+                                    // Overwriting a change needs a conflict
+                                    // the user resolved for the other side.
+                                    if changed(overwritten) {
+                                        assert!(conflict.is_some(), "{case}");
+                                        assert_ne!(policy, Policy::Error, "{case}");
+                                        assert_ne!(policy, Policy::KeepBoth, "{case}");
+                                    }
+                                }
+                                if conflict.is_some() && policy == Policy::Error {
+                                    assert_eq!(action, Action::Unresolved, "{case}");
+                                }
+                                if conflict == Some(ConflictKind::Directory) {
+                                    assert_eq!(action, Action::Unresolved, "{case}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 2000, "{checked}");
+}
+
+#[test]
+fn policies_settle_conflicts() {
+    use ConflictKind::{BothChanged, BothCreated, ChangedDeleted, Directory};
+    let newer_left = Some(Ordering::Greater);
+    let newer_right = Some(Ordering::Less);
+    let tie = Some(Ordering::Equal);
+    for kind in [BothChanged, BothCreated] {
+        assert_eq!(resolve(kind, Policy::Error, newer_left), Action::Unresolved);
+        assert_eq!(resolve(kind, Policy::Left, newer_right), TO_RIGHT);
+        assert_eq!(resolve(kind, Policy::Right, newer_left), TO_LEFT);
+        assert_eq!(resolve(kind, Policy::Newer, newer_left), TO_RIGHT);
+        assert_eq!(resolve(kind, Policy::Newer, newer_right), TO_LEFT);
+        assert_eq!(resolve(kind, Policy::Newer, tie), Action::Unresolved);
+        assert_eq!(
+            resolve(kind, Policy::KeepBoth, newer_right),
+            Action::KeepBoth { loser: Side::Left }
+        );
+        assert_eq!(
+            resolve(kind, Policy::KeepBoth, tie),
+            Action::KeepBoth { loser: Side::Right }
+        );
+    }
+    // A change is restored over a deletion, even when the deleting side
+    // would otherwise win.
+    let deleted_left = ChangedDeleted {
+        deleted: Side::Left,
+    };
+    for policy in [Policy::KeepBoth, Policy::Left, Policy::Right, Policy::Newer] {
+        assert_eq!(resolve(deleted_left, policy, newer_left), TO_LEFT);
+        assert_eq!(resolve(Directory, policy, newer_left), Action::Unresolved);
+    }
+    assert_eq!(
+        resolve(deleted_left, Policy::Error, newer_left),
+        Action::Unresolved
+    );
+}
+
+fn row(path: &str, left: Option<Kind>, right: Option<Kind>, action: Action) -> Row {
+    Row {
+        path: path.as_bytes().to_vec(),
+        left,
+        right,
+        action,
+        conflict: None,
+    }
+}
+
+fn sorted(mut rows: Vec<Row>) -> Vec<Row> {
+    rows.sort_by(|a, b| path_order(&a.path, &b.path));
+    rows
+}
+
+fn actions(rows: &[Row]) -> Vec<(String, Action)> {
+    rows.iter()
+        .map(|row| (String::from_utf8_lossy(&row.path).into_owned(), row.action))
+        .collect()
+}
+
+#[test]
+fn paths_sort_with_each_directory_before_its_contents() {
+    let mut paths = vec!["a.txt", "a/b", "a", "a/b/c", "a-b", "b"];
+    paths.sort_by(|a, b| path_order(a.as_bytes(), b.as_bytes()));
+    assert_eq!(paths, ["a", "a/b", "a/b/c", "a-b", "a.txt", "b"]);
+}
+
+#[test]
+fn a_deleted_directory_is_recreated_for_new_contents_from_the_other_side() {
+    let dir = Some(Kind::Dir);
+    let file = Some(Kind::File);
+    let mut rows = sorted(vec![
+        row("d", None, dir, DELETE_RIGHT),
+        row("d/old", None, file, DELETE_RIGHT),
+        row("d/sub", None, dir, DELETE_RIGHT),
+        row("d/sub/new", None, file, TO_LEFT),
+    ]);
+    reconcile(&mut rows);
+    assert_eq!(
+        actions(&rows),
+        [
+            ("d".into(), TO_LEFT),
+            ("d/old".into(), DELETE_RIGHT),
+            ("d/sub".into(), TO_LEFT),
+            ("d/sub/new".into(), TO_LEFT),
+        ]
+    );
+}
+
+#[test]
+fn a_deleted_directory_stays_while_a_conflict_inside_it_stays() {
+    let dir = Some(Kind::Dir);
+    let file = Some(Kind::File);
+    let mut rows = sorted(vec![
+        row("d", None, dir, DELETE_RIGHT),
+        row("d/changed", None, file, Action::Unresolved),
+        row("d/old", None, file, DELETE_RIGHT),
+    ]);
+    reconcile(&mut rows);
+    assert_eq!(rows[0].action, Action::Pending);
+    assert_eq!(rows[1].action, Action::Unresolved);
+    assert_eq!(rows[2].action, DELETE_RIGHT);
+}
+
+#[test]
+fn a_directory_replaced_while_its_contents_changed_is_a_conflict() {
+    let dir = Some(Kind::Dir);
+    let file = Some(Kind::File);
+    // Replaced by a file on the left; everything inside was unchanged on
+    // the right, so the replacement goes ahead.
+    let mut rows = sorted(vec![
+        row("d", file, dir, TO_RIGHT),
+        row("d/old", None, file, DELETE_RIGHT),
+    ]);
+    reconcile(&mut rows);
+    assert_eq!(rows[0].action, TO_RIGHT);
+    assert_eq!(rows[1].action, DELETE_RIGHT);
+    // Something new on the right inside it: the user decides.
+    let mut rows = sorted(vec![
+        row("d", file, dir, TO_RIGHT),
+        row("d/new", None, file, TO_LEFT),
+        row("d/old", None, file, DELETE_RIGHT),
+    ]);
+    reconcile(&mut rows);
+    assert_eq!(rows[0].action, Action::Unresolved);
+    assert_eq!(rows[0].conflict, Some(ConflictKind::Directory));
+    assert_eq!(rows[1].action, Action::Covered);
+    assert_eq!(rows[2].action, Action::Covered);
+}
+
+#[test]
+fn a_directory_conflict_freezes_everything_inside_it() {
+    let dir = Some(Kind::Dir);
+    let file = Some(Kind::File);
+    let mut rows = sorted(vec![
+        row("d", dir, file, Action::Unresolved),
+        row("d/a", file, None, TO_RIGHT),
+        row("d/b", dir, None, TO_RIGHT),
+        row("d/b/c", file, None, TO_RIGHT),
+        row("e", file, None, TO_RIGHT),
+    ]);
+    reconcile(&mut rows);
+    assert_eq!(
+        actions(&rows),
+        [
+            ("d".into(), Action::Unresolved),
+            ("d/a".into(), Action::Covered),
+            ("d/b".into(), Action::Covered),
+            ("d/b/c".into(), Action::Covered),
+            ("e".into(), TO_RIGHT),
+        ]
+    );
+}
+
+#[test]
+fn a_kept_deletion_still_gets_a_directory_for_new_contents() {
+    let dir = Some(Kind::Dir);
+    let file = Some(Kind::File);
+    let mut rows = sorted(vec![
+        row("d", None, dir, Action::SkipDelete { on: Side::Right }),
+        row("d/new", None, file, TO_LEFT),
+        row("e", None, dir, Action::SkipDelete { on: Side::Right }),
+        row("e/old", None, file, Action::SkipDelete { on: Side::Right }),
+    ]);
+    reconcile(&mut rows);
+    assert_eq!(rows[0].action, TO_LEFT);
+    assert_eq!(rows[2].action, Action::SkipDelete { on: Side::Right });
+}
+
+fn stamp(n: u64) -> Stamp {
+    Stamp {
+        size: n,
+        mtime_ns: 1_700_000_000_000_000_000 + n as i64,
+        ctime_ns: -5,
+        ino: n * 7,
+    }
+}
+
+#[test]
+fn the_baseline_survives_a_round_trip_with_raw_names() {
+    let mut baseline = Baseline::new();
+    baseline.insert(PathKey(b"dir".to_vec()), Base::Dir);
+    baseline.insert(
+        PathKey(b"dir/caf\xe9".to_vec()),
+        Base::File {
+            hash: [7; 32],
+            left: Seen {
+                stamp: stamp(1),
+                racy: true,
+            },
+            right: Seen {
+                stamp: stamp(2),
+                racy: false,
+            },
+        },
+    );
+    baseline.insert(
+        PathKey(b"link".to_vec()),
+        Base::Symlink {
+            target: b"../\xff\xfe".to_vec(),
+        },
+    );
+    let left = Path::new(std::ffi::OsStr::from_bytes(b"/left\x80"));
+    let loaded = state::round_trip(left, Path::new("/right"), &baseline).unwrap();
+    assert_eq!(loaded.left, b"/left\x80");
+    assert_eq!(loaded.right, b"/right");
+    assert_eq!(loaded.entries, baseline);
+}
+
+#[test]
+fn a_damaged_or_newer_baseline_is_refused() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let path = dir.path().join("baseline.json");
+    let record = |version: u32, entries: &str| {
+        format!(
+            r#"{{"format":"syq.bisync.baseline","version":{version},
+            "left":{{"encoding":"utf-8","value":"/l"}},
+            "right":{{"encoding":"utf-8","value":"/r"}},"entries":[{entries}]}}"#
+        )
+    };
+    let dir_entry =
+        |path: &str| format!(r#"{{"path":{{"encoding":"utf-8","value":"{path}"}},"kind":"dir"}}"#);
+    let write = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+    };
+    write(&record(1, &dir_entry("ok/fine")));
+    assert_eq!(state::load(&path).unwrap().unwrap().entries.len(), 1);
+    for bad in [
+        record(2, ""),
+        record(1, &dir_entry("../escape")),
+        record(1, &dir_entry("/absolute")),
+        record(1, &dir_entry("a//b")),
+        record(1, &format!("{},{}", dir_entry("a"), dir_entry("a"))),
+        record(
+            1,
+            r#"{"path":{"encoding":"utf-8","value":"f"},"kind":"file"}"#,
+        ),
+        "{}".into(),
+    ] {
+        write(&bad);
+        let error = state::load(&path).err().unwrap_or_else(|| panic!("{bad}"));
+        assert!(format!("{error:#}").contains("--resync"), "{error:#}");
+    }
+    // Others must not be able to write a baseline this run trusts.
+    write(&record(1, ""));
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
+    assert!(state::load(&path).is_err());
+}
+
+#[test]
+fn the_default_baseline_depends_on_both_directories_in_order() {
+    let a = state::default_path(Path::new("/a"), Path::new("/b"));
+    let b = state::default_path(Path::new("/b"), Path::new("/a"));
+    if let (Ok(a), Ok(b)) = (a, b) {
+        assert_ne!(a, b);
+        assert!(a.ends_with(a.file_name().unwrap()));
+        assert!(a.parent().unwrap().ends_with("syq/bisync"));
+        let name = a.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name.len(), "0123456789abcdef0123456789abcdef.json".len());
+    }
+}
+
+#[test]
+fn conflict_names_avoid_taken_names_and_stay_within_name_limits() {
+    let none = |_: &[u8]| false;
+    assert_eq!(
+        conflict_name(b"dir/notes.txt", "20261207T101500Z", Side::Right, &none),
+        b"dir/notes.txt.syq-conflict-20261207T101500Z-right"
+    );
+    let taken = |name: &[u8]| name == b"a.syq-conflict-T-left";
+    assert_eq!(
+        conflict_name(b"a", "T", Side::Left, &taken),
+        b"a.syq-conflict-T-left-2"
+    );
+    let long = "é".repeat(127);
+    let name = conflict_name(long.as_bytes(), "20261207T101500Z", Side::Left, &none);
+    assert!(name.len() <= 255);
+    let text = std::str::from_utf8(&name).expect("still UTF-8");
+    assert!(text.ends_with(".syq-conflict-20261207T101500Z-left"));
+}
+
+#[test]
+fn utc_times_are_formatted_from_the_epoch() {
+    assert_eq!(utc_time(0), "19700101T000000Z");
+    assert_eq!(utc_time(951_782_400_000_000_000), "20000229T000000Z");
+    assert_eq!(utc_time(1_000_000_000_000_000_000), "20010909T014640Z");
+    assert_eq!(utc_time(-1_000_000_000), "19691231T235959Z");
+}
+
+#[test]
+fn max_delete_takes_a_count_or_a_percentage() {
+    assert_eq!(parse_limit("50%"), Ok(Limit::Percent(50)));
+    assert_eq!(parse_limit("0"), Ok(Limit::Count(0)));
+    assert_eq!(parse_limit("120"), Ok(Limit::Count(120)));
+    assert!(parse_limit("101%").is_err());
+    assert!(parse_limit("-1").is_err());
+    assert!(parse_limit("many").is_err());
+}
+
+fn listing_names(tree: &Tree) -> Vec<(Vec<u8>, Scanned)> {
+    tree.scan()
+        .unwrap()
+        .into_iter()
+        .map(|(key, scanned)| (key.0, scanned))
+        .collect()
+}
+
+#[test]
+fn a_scan_keeps_raw_names_and_symlinks_and_skips_staging_files() {
+    let root = crate::test_support::tempdir().unwrap();
+    let outside = crate::test_support::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret"), b"x").unwrap();
+    let base = root.path();
+    std::fs::create_dir(base.join("dir")).unwrap();
+    std::fs::write(base.join("dir/file"), b"data").unwrap();
+    std::os::unix::fs::symlink(outside.path(), base.join("link")).unwrap();
+    std::fs::write(base.join(".file.syq-tmp.abcdefghijklmnop"), b"partial").unwrap();
+    let raw = std::ffi::OsStr::from_bytes(b"caf\xe9");
+    let raw_supported = std::fs::write(base.join(raw), b"").is_ok();
+    let tree = Tree::open(base).unwrap();
+    let listed = listing_names(&tree);
+    let mut names: Vec<Vec<u8>> = listed.iter().map(|(name, _)| name.clone()).collect();
+    let mut expected = vec![b"dir".to_vec(), b"dir/file".to_vec(), b"link".to_vec()];
+    if raw_supported {
+        expected.push(b"caf\xe9".to_vec());
+    }
+    names.sort();
+    expected.sort();
+    assert_eq!(names, expected);
+    let link = listed.iter().find(|(name, _)| name == b"link").unwrap();
+    assert!(
+        matches!(&link.1, Scanned::Symlink { target, .. } if target == outside.path().as_os_str().as_bytes())
+    );
+}
+
+fn scanned(tree: &Tree, path: &str) -> Option<Scanned> {
+    tree.scan()
+        .unwrap()
+        .get(&PathKey(path.as_bytes().to_vec()))
+        .cloned()
+}
+
+#[test]
+fn a_copy_preserves_contents_and_time_and_never_replaces_a_late_change() {
+    let left_root = crate::test_support::tempdir().unwrap();
+    let right_root = crate::test_support::tempdir().unwrap();
+    std::fs::write(left_root.path().join("f"), b"left version").unwrap();
+    std::fs::write(right_root.path().join("f"), b"right").unwrap();
+    let mut left = Tree::open(left_root.path()).unwrap();
+    let mut right = Tree::open(right_root.path()).unwrap();
+    let from = scanned(&left, "f").unwrap();
+    let existing = scanned(&right, "f").unwrap();
+    // The right file changes after the scan: the copy must not replace it.
+    std::fs::write(right_root.path().join("f"), b"edited meanwhile").unwrap();
+    let mut touched = Touched::default();
+    let error = tree::copy_file(
+        &mut left,
+        &mut right,
+        b"f",
+        &from,
+        Some(&existing),
+        &mut touched,
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("changed"), "{error}");
+    assert_eq!(
+        std::fs::read(right_root.path().join("f")).unwrap(),
+        b"edited meanwhile"
+    );
+    // Nothing staged is left behind.
+    assert_eq!(std::fs::read_dir(right_root.path()).unwrap().count(), 1);
+    // With the current state it goes ahead.
+    let existing = scanned(&right, "f").unwrap();
+    let copied = tree::copy_file(
+        &mut left,
+        &mut right,
+        b"f",
+        &from,
+        Some(&existing),
+        &mut touched,
+    )
+    .unwrap();
+    touched.sync().unwrap();
+    assert_eq!(
+        std::fs::read(right_root.path().join("f")).unwrap(),
+        b"left version"
+    );
+    assert_eq!(copied.hash, *blake3::hash(b"left version").as_bytes());
+    let left_meta = std::fs::metadata(left_root.path().join("f")).unwrap();
+    let right_meta = std::fs::metadata(right_root.path().join("f")).unwrap();
+    assert_eq!(
+        (left_meta.mtime(), left_meta.mtime_nsec()),
+        (right_meta.mtime(), right_meta.mtime_nsec())
+    );
+    assert_eq!(copied.destination.stamp.ino, right_meta.ino());
+    // A file changed after the scan is not removed either.
+    let scanned_left = scanned(&left, "f").unwrap();
+    std::fs::write(left_root.path().join("f"), b"changed again").unwrap();
+    assert!(left.remove(b"f", &scanned_left, &mut touched).is_err());
+    assert!(left_root.path().join("f").exists());
+}
+
+#[test]
+fn a_symlink_planted_inside_a_tree_is_never_followed() {
+    let left_root = crate::test_support::tempdir().unwrap();
+    let right_root = crate::test_support::tempdir().unwrap();
+    let outside = crate::test_support::tempdir().unwrap();
+    std::fs::create_dir(left_root.path().join("d")).unwrap();
+    std::fs::write(left_root.path().join("d/f"), b"data").unwrap();
+    std::fs::create_dir(right_root.path().join("d")).unwrap();
+    let mut left = Tree::open(left_root.path()).unwrap();
+    let mut right = Tree::open(right_root.path()).unwrap();
+    let from = scanned(&left, "d/f").unwrap();
+    // After the scan, the right directory becomes a symlink out of the tree.
+    std::fs::remove_dir(right_root.path().join("d")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), right_root.path().join("d")).unwrap();
+    let mut touched = Touched::default();
+    assert!(tree::copy_file(&mut left, &mut right, b"d/f", &from, None, &mut touched).is_err());
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn setting_a_version_aside_never_replaces_an_existing_name() {
+    let root = crate::test_support::tempdir().unwrap();
+    std::fs::write(root.path().join("a"), b"mine").unwrap();
+    std::fs::write(root.path().join("a.saved"), b"other").unwrap();
+    let mut tree = Tree::open(root.path()).unwrap();
+    let a = scanned(&tree, "a").unwrap();
+    let mut touched = Touched::default();
+    assert!(tree.set_aside(b"a", b"a.saved", &a, &mut touched).is_err());
+    assert_eq!(std::fs::read(root.path().join("a")).unwrap(), b"mine");
+    assert_eq!(
+        std::fs::read(root.path().join("a.saved")).unwrap(),
+        b"other"
+    );
+    let moved = tree.set_aside(b"a", b"a.new", &a, &mut touched).unwrap();
+    assert!(!root.path().join("a").exists());
+    assert_eq!(std::fs::read(root.path().join("a.new")).unwrap(), b"mine");
+    assert!(matches!(moved, Scanned::File { stamp, .. } if stamp.size == 4));
+}

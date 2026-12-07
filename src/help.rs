@@ -54,6 +54,10 @@ fn configure_at(mut command: Command, path: &str) -> Command {
                 || matches!(arg.get_id().as_str(), "help" | "version" | "self_update")
                 || match path {
                     "syq exec" => matches!(arg.get_id().as_str(), "on" | "cwd"),
+                    "syq bisync" => matches!(
+                        arg.get_id().as_str(),
+                        "resync" | "conflict" | "dry_run" | "verbose"
+                    ),
                     "syq persist connect" => arg.get_id() == "timeout",
                     "syq persist auth-from" => matches!(arg.get_id().as_str(), "host" | "reset"),
                     "syq persist receive on" => matches!(
@@ -423,6 +427,7 @@ pub(crate) fn root() -> Command {
         .subcommand(Command::new("find").about("List files and directories beneath paths, locally, over SSH, or in S3"))
         .subcommand(Command::new("ls").about("List the entries directly in a directory (find --depth 1)"))
         .subcommand(Command::new("map").about("Print source-to-destination mappings as NDJSON"))
+        .subcommand(Command::new("bisync").about("Keep two local directories in sync in both directions"))
         .subcommand(Command::new("rsync").about("Copy using rsync-compatible syntax"))
         .subcommand(Command::new("persist").about("Keep SSH connections open, and receive files and requests from connected servers"))
         .subcommand(Command::new("completion").about("Generate shell completion and manage cached endpoint suggestions"))
@@ -511,6 +516,7 @@ pub(crate) fn show_topic(topics: &[std::ffi::OsString]) -> anyhow::Result<()> {
         Some("completion") => crate::completion::command_for_help(),
         Some("receiver") => receiver(),
         Some("tuning-cache") => crate::tune::history::command_for_help(),
+        Some("bisync") => crate::bisync::command_for_help(),
         Some("--self-update") => lifecycle(),
         Some(name) => crate::cli::command_for_completion(name)
             .ok_or_else(|| anyhow::anyhow!("unknown help topic {name:?}"))?,

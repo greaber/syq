@@ -1,4 +1,4 @@
-//! Per-user base directories for syq's caches, settings, and runtime files,
+//! Per-user base directories for syq's caches, settings, state, and runtime files,
 //! including receiving approval settings and the install receipt, and the
 //! store of versioned executables.
 //!
@@ -21,6 +21,12 @@ pub(crate) fn cache_dir() -> Option<PathBuf> {
 /// otherwise `.config` in the home directory when that exists.
 pub(crate) fn config_dir() -> Option<PathBuf> {
     base_dir("XDG_CONFIG_HOME", Some(".config"))
+}
+
+/// The user's state directory: an absolute `XDG_STATE_HOME`, otherwise
+/// `.local/state` in the home directory when that exists.
+pub(crate) fn state_dir() -> Option<PathBuf> {
+    base_dir("XDG_STATE_HOME", Some(".local/state"))
 }
 
 /// The user's runtime directory: an absolute `XDG_RUNTIME_DIR`. It has no

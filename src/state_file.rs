@@ -180,7 +180,11 @@ fn create_temporary(directory: &File, mode: u32) -> io::Result<(CString, File)> 
 /// Publish `from` as `to` unless `to` exists. As `tempfile` does, use the
 /// kernel's no-replace rename and fall back to a hard link where the
 /// filesystem lacks it. Returns whether it linked, leaving `from` in place.
-fn rename_no_replace(directory: &File, from: &CString, to: &CString) -> io::Result<bool> {
+pub(crate) fn rename_no_replace(
+    directory: &File,
+    from: &CString,
+    to: &CString,
+) -> io::Result<bool> {
     let fd = directory.as_raw_fd();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let renamed = crate::sys::retry_zero(|| unsafe {

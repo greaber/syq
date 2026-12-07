@@ -1243,6 +1243,8 @@ fn assert_automation_stream(validator: &jsonschema::Validator, content: &str, co
     assert_eq!(records.last().unwrap()["type"], "result", "{context}");
 }
 
+#[path = "local/bisync.rs"]
+mod bisync;
 #[path = "local/bootstrap.rs"]
 mod bootstrap;
 #[path = "local/capacity.rs"]

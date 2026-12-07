@@ -32,6 +32,7 @@
   - [find](commands/find.md)
   - [ls](commands/ls.md)
   - [map](commands/map.md)
+  - [bisync](commands/bisync.md)
   - [ssh](commands/ssh.md)
   - [exec](commands/exec.md)
   - [rsync](commands/rsync.md)

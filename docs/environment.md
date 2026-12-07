@@ -34,6 +34,7 @@ other arguments.
 | `SYQ_DEBUG` | Add internal diagnostics to stderr |
 | `SYQ_S3_DIAGNOSTICS=1` | Add S3 request diagnostics to stderr |
 | `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR` | Move cache, preference, and runtime files, but not [stored releases](#stored-releases-and-helpers); relative values are ignored |
+| `XDG_STATE_HOME` | Move [`syq bisync`](commands/bisync.md#the-baseline) baselines; a relative value is ignored |
 
 Diagnostic output can change between versions; scripts should use
 [automation results](automation.md). Standard variables such as `HOME`,
@@ -61,6 +62,7 @@ shell itself, run `eval "$(tmux show-environment -s SSH_AUTH_SOCK)"`.
 | `$XDG_RUNTIME_DIR/syq-UID/` | Sockets of copies that are running |
 | `~/.syq-destinations-v3/` | Registered receiving names on a server |
 | `~/.local/state/syq/enrollments/` | Your [restricted-copy enrollments](remote-reference.md#enrollment), with their entry keys |
+| `~/.local/state/syq/bisync/` | [`syq bisync`](commands/bisync.md#the-baseline) baselines and their locks |
 | `~/.local/share/syq/enrollments/` | A server's enrollment state |
 
 Copies still work when caches cannot be written, but each machine needs a

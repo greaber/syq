@@ -37,6 +37,7 @@ fn short_and_long_help_spellings_are_identical_at_every_public_level() {
         vec!["exec"],
         vec!["rm"],
         vec!["map"],
+        vec!["bisync"],
         vec!["rsync"],
         vec!["--self-update"],
         vec!["persist"],

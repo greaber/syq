@@ -533,7 +533,7 @@ fn candidates(index: usize, words: &[OsString]) -> Result<Vec<Candidate>> {
     };
     let args_before = &words[2..index];
     match command {
-        "completion" | "persist" | "receiver" | "exec" | "ssh" | "tuning-cache" => {
+        "completion" | "persist" | "receiver" | "exec" | "ssh" | "tuning-cache" | "bisync" => {
             management_candidates(command, args_before, current)
         }
         "help" => Ok(help_candidates(args_before, current)),
@@ -686,6 +686,7 @@ fn root_candidates(current: &[u8]) -> Vec<Candidate> {
         "find",
         "ls",
         "map",
+        "bisync",
         "rsync",
         "persist",
         "completion",
@@ -713,6 +714,7 @@ fn public_command(name: &str) -> Option<clap::Command> {
         "exec" => Some(crate::destination::exec::command_for_help()),
         "--self-update" => Some(crate::help::lifecycle()),
         "tuning-cache" => Some(crate::tune::history::command_for_help()),
+        "bisync" => Some(crate::bisync::command_for_help()),
         _ => crate::cli::command_for_completion(name),
     }
 }
@@ -807,6 +809,12 @@ fn management_candidates(
                 })
                 .collect());
         }
+    }
+    if command == "bisync" && context.positional_count < 2 {
+        let directories = ValueCompletion::LocalPath {
+            directories_only: true,
+        };
+        return complete_value(command, &context.options, current, directories, true);
     }
     if context.positional_count != 0 {
         return Ok(Vec::new());
@@ -1314,6 +1322,12 @@ fn value_completion(
         },
         "receiver" => match option {
             b"--via" => Some(ValueCompletion::Endpoint(EndpointSyntax::Native)),
+            _ => None,
+        },
+        "bisync" => match option {
+            b"--state" => Some(ValueCompletion::LocalPath {
+                directories_only: false,
+            }),
             _ => None,
         },
         "rsync" => match option {

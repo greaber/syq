@@ -11,6 +11,7 @@ mod agent_broker;
 mod agent_socket;
 mod approval_command;
 mod auth_from;
+mod bisync;
 mod bwlimit;
 mod checks;
 mod cli;
@@ -398,6 +399,14 @@ fn run() {
             Ok(code) => crate::output::exit(code),
             Err(error) => {
                 crate::output::exit_on_error(&error, 1, "syq persist");
+            }
+        }
+    }
+    if argv.get(1).and_then(|arg| arg.to_str()) == Some("bisync") {
+        match bisync::run(&argv[2..]) {
+            Ok(code) => crate::output::exit(code),
+            Err(error) => {
+                crate::output::exit_on_error(&error, 1, "syq bisync");
             }
         }
     }
