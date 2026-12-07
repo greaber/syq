@@ -58,6 +58,10 @@ impl PinnedLeaf {
         (self.parent, self.name, self.metadata, self.object)
     }
 
+    fn open_descriptors(&self) -> usize {
+        1 + usize::from(self.object.is_some())
+    }
+
     /// Canonical components from the resolver's initial directory to this
     /// selection, or `None` while an unconfined walk is outside that base.
     pub fn resolved_relative(&self) -> Option<&[u8]> {
@@ -190,6 +194,22 @@ pub enum PinnedPath {
     /// parent. This is used only for final control-file inputs.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     OpenFile(File),
+}
+
+impl PinnedPath {
+    /// The descriptors this pinned path holds open.
+    pub fn open_descriptors(&self) -> usize {
+        match self {
+            Self::Missing(_) | Self::OpenFile(_) => 1,
+            Self::Leaf(leaf) => leaf.open_descriptors(),
+            Self::Directory(directory) => {
+                1 + directory
+                    .entry
+                    .as_ref()
+                    .map_or(0, PinnedLeaf::open_descriptors)
+            }
+        }
+    }
 }
 
 pub(super) struct OperatorCursor {

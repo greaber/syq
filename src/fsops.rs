@@ -1863,7 +1863,21 @@ impl FsOps {
             bail!(too_many_sources(selections.len()));
         }
         base.validate()?;
-        require_source_descriptor_capacity(selections.len(), shared_workers, independent_workers)?;
+        // A restricted source's pinned selections are already open, and the
+        // registry takes their descriptors over.
+        let held = self.pinned_sources.as_ref().map_or(0, |pinned| {
+            pinned
+                .iter()
+                .flatten()
+                .map(crate::rooted::PinnedPath::open_descriptors)
+                .sum()
+        });
+        require_source_descriptor_capacity(
+            selections.len(),
+            shared_workers,
+            independent_workers,
+            held,
+        )?;
         let pinned = match self.pinned_sources.take() {
             Some(pinned) => pinned,
             None => resolve_source_selections(
@@ -3392,7 +3406,7 @@ fn list_nfs_directories_before_stats(
     let settled: Vec<bool> = if candidates.len() < 2 {
         candidates.iter().map(list).collect()
     } else if parallelism == Parallelism::Scoped {
-        scoped_chunks(&candidates, 1, |chunk| chunk.iter().map(list).collect())
+        scoped_chunks(&candidates, |chunk| chunk.iter().map(list).collect())
     } else if let Some(pool) = metadata_pool() {
         use rayon::prelude::*;
         pool.install(|| candidates.par_iter().map(list).collect())
@@ -3591,18 +3605,15 @@ enum Parallelism {
     Scoped,
 }
 
-/// `work` over `items` in chunks of `chunk`, each on its own thread that ends
-/// before this returns, in order. A chunk whose thread does not start runs on
-/// the calling thread.
-fn scoped_chunks<T: Sync, R: Send>(
-    items: &[T],
-    chunk: usize,
-    work: impl Fn(&[T]) -> Vec<R> + Sync,
-) -> Vec<R> {
+/// `work` over `items` in at most `PAR_THREADS` chunks, each on its own
+/// thread that ends before this returns, in order. A chunk whose thread does
+/// not start runs on the calling thread.
+fn scoped_chunks<T: Sync, R: Send>(items: &[T], work: impl Fn(&[T]) -> Vec<R> + Sync) -> Vec<R> {
     let work = &work;
+    let chunk = items.len().div_ceil(PAR_THREADS).max(1);
     std::thread::scope(|scope| {
         let threads: Vec<_> = items
-            .chunks(chunk.max(1))
+            .chunks(chunk)
             .map(|chunk| {
                 std::thread::Builder::new()
                     .name("syq-metadata-scoped".into())
@@ -3808,8 +3819,7 @@ fn parallel_map_init_in<T: Sync, R: Send, S>(
         return items.iter().map(|item| f(&mut state, item)).collect();
     }
     if parallelism == Parallelism::Scoped {
-        let chunk = items.len().div_ceil(PAR_THREADS);
-        return scoped_chunks(items, chunk, |chunk| {
+        return scoped_chunks(items, |chunk| {
             let mut state = init();
             chunk.iter().map(|item| f(&mut state, item)).collect()
         });

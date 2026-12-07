@@ -221,16 +221,21 @@ pub fn current_open_descriptor_count(soft_limit: libc::rlim_t) -> Result<usize> 
     Ok(open)
 }
 
+/// `held_for_registry` descriptors are already open for selections that
+/// registration hands to the source registry, which the estimate already
+/// counts, so they are left out of the current count.
 pub fn require_source_descriptor_capacity(
     root_count: usize,
     shared_workers: usize,
     independent_workers: usize,
+    held_for_registry: usize,
 ) -> Result<()> {
     let limit = nofile_limits().context("read source endpoint file limit")?;
     if limit.rlim_cur == libc::RLIM_INFINITY {
         return Ok(());
     }
-    let current_open = current_open_descriptor_count(limit.rlim_cur)?;
+    let current_open =
+        current_open_descriptor_count(limit.rlim_cur)?.saturating_sub(held_for_registry);
     let required = source_descriptor_requirement(
         current_open,
         root_count,

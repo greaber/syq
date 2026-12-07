@@ -661,6 +661,21 @@ fn host_seccomp_filter() -> Option<&'static [SockFilter]> {
 // Public entry points
 // ---------------------------------------------------------------------------
 
+/// Resolve, before a `--restricted-receiver` takes the lease that revocation
+/// waits for, the source selections its Landlock rules will name
+/// ([`apply_restricted_receiver`]): on a network filesystem the walk waits on
+/// the server. Nothing when the kernel has no Landlock.
+pub(crate) fn prepare_restricted_receiver(checker: &Checker) {
+    #[cfg(target_os = "linux")]
+    if let Checker::Source { authority, .. } = checker {
+        if linux::probe_abi().is_ok() {
+            authority.pin_selections();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = checker;
+}
+
 /// Confine a standalone `--restricted-receiver` serving a verified copy
 /// (`Checker::Destination` or `Checker::Source`).
 ///
@@ -933,15 +948,15 @@ mod linux {
         Ok((rules, needs_cross_dir_refer))
     }
 
-    /// Read-only rules for the approved source selections, resolved once and
-    /// kept for the control connection's registration (`pin_selections`), so
-    /// both name the same objects. A selection that does not resolve gets no
-    /// rule; registration reports its error.
+    /// Read-only rules for the approved source selections that admission
+    /// resolved (`prepare_restricted_receiver`) and keeps for the control
+    /// connection's registration, so both name the same objects. A selection
+    /// that does not resolve gets no rule; registration reports its error.
     fn collect_source_rules(
         authority: &crate::restricted::source::SourceAuthority,
         rules: &mut Vec<PathRule>,
     ) {
-        let pinned_rules = authority.pin_selections(|pinned| {
+        let pinned_rules = authority.inspect_pinned(|pinned| {
             let mut found = Vec::new();
             for pinned in pinned.iter().flatten() {
                 let (fd, access, is_dir) = match pinned {
@@ -974,7 +989,7 @@ mod linux {
         });
         // A base that does not resolve is left for `RegisterSourceRoots` to
         // report with its normal protocol error.
-        if let Ok(pinned_rules) = pinned_rules {
+        if let Some(pinned_rules) = pinned_rules {
             rules.extend(pinned_rules);
         }
     }

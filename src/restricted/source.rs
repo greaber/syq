@@ -100,7 +100,22 @@ pub(crate) struct SourceAuthority {
     state: Mutex<State>,
     /// The approved selections, resolved before the receiver confined itself
     /// (`pin_selections`), for the control connection's registration.
-    pinned: Mutex<Option<Vec<Result<crate::rooted::PinnedPath>>>>,
+    pinned: Mutex<Pins>,
+}
+
+/// How far a source's approved selections were resolved in advance.
+#[derive(Default)]
+enum Pins {
+    /// Not resolved in advance: registration resolves them itself.
+    #[default]
+    Unresolved,
+    /// Resolved, for the control connection's registration.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Ready(Vec<Result<crate::rooted::PinnedPath>>),
+    /// Handed to a registration. The receiver's sandbox names the objects
+    /// they pinned, so a registration that failed is not repeated with
+    /// selections resolved afresh.
+    Used,
 }
 
 /// A path's identity in the entry count: the first 128 bits of BLAKE3 keyed
@@ -184,7 +199,7 @@ impl SourceAuthority {
                 send_budget: None,
                 open_channels: 0,
             }),
-            pinned: Mutex::new(None),
+            pinned: Mutex::new(Pins::Unresolved),
         }))
     }
 
@@ -192,29 +207,38 @@ impl SourceAuthority {
         self.state.lock().unwrap().open = false;
     }
 
-    /// Resolve the approved selections as registration will, let `inspect`
-    /// see them, and keep them for registration, so the receiver's Linux
-    /// sandbox and its registration name the same objects even if a path is
-    /// replaced in between, and each selection is resolved once.
+    /// Resolve the approved selections as registration will and keep them
+    /// for registration, so the receiver's Linux sandbox and its registration
+    /// name the same objects even if a path is replaced in between, and each
+    /// selection is resolved once. A base that does not resolve leaves
+    /// nothing pinned, for registration to report.
     #[cfg(target_os = "linux")]
-    pub(crate) fn pin_selections<R>(
-        &self,
-        inspect: impl FnOnce(&[Result<crate::rooted::PinnedPath>]) -> R,
-    ) -> Result<R> {
+    pub(crate) fn pin_selections(&self) {
         let policy = &self.policy;
         let mut base = policy.base.clone();
         if let Some(resolved) = &policy.resolved_base {
             base.path = Some(resolved.clone());
         }
-        let pinned = crate::fsops::resolve_source_selections(
+        if let Ok(pinned) = crate::fsops::resolve_source_selections(
             &base,
             policy.outer_root.as_deref(),
             policy.symlink_policy,
             &policy.selections,
-        )?;
-        let inspected = inspect(&pinned);
-        *self.pinned.lock().unwrap() = Some(pinned);
-        Ok(inspected)
+        ) {
+            *self.pinned.lock().unwrap() = Pins::Ready(pinned);
+        }
+    }
+
+    /// Let `inspect` see the selections `pin_selections` resolved, if it did.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inspect_pinned<R>(
+        &self,
+        inspect: impl FnOnce(&[Result<crate::rooted::PinnedPath>]) -> R,
+    ) -> Option<R> {
+        match &*self.pinned.lock().unwrap() {
+            Pins::Ready(pinned) => Some(inspect(pinned)),
+            Pins::Unresolved | Pins::Used => None,
+        }
     }
 
     /// Admit the one TCP listener a receiving machine sets up by dialing the
@@ -501,8 +525,16 @@ impl SourceConnection {
         {
             *path = Some(resolved.clone());
         }
-        if let Some(pinned) = self.authority.pinned.lock().unwrap().take() {
-            ops.use_pinned_sources(pinned);
+        {
+            let mut pins = self.authority.pinned.lock().unwrap();
+            ensure!(
+                !matches!(*pins, Pins::Used),
+                "approved source registration already failed on this connection"
+            );
+            if let Pins::Ready(pinned) = std::mem::take(&mut *pins) {
+                *pins = Pins::Used;
+                ops.use_pinned_sources(pinned);
+            }
         }
         let response = ops.handle_in_place(&mut executed);
         if let Response::SourceRootsRegistered(roots) = &response {

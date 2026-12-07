@@ -782,6 +782,9 @@ fn admit(
         &protected,
     )?;
     ssh::enter_state_directory(state)?;
+    // Walk a source's selections for its sandbox before taking the lease, so
+    // a slow filesystem cannot hold up a revocation that waits for it.
+    crate::sandbox::prepare_restricted_receiver(&checker);
     // Verification does not hold the lifecycle lock or permit mutations. A
     // revoke during verification is caught when this receiver tries to enter.
     // The server starts the watcher once it has confined itself.
