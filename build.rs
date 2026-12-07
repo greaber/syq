@@ -1,9 +1,26 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Repository paths that affect the compiled `syq` binary (plus `schemas`,
+/// currently `include_str!`-ed only under `#[cfg(test)]`). Keep this in sync
+/// with non-test compile-time inputs (`#[path]`, `include_str!`,
+/// `include_bytes!`, `cc::Build`, and any path dependencies or workspace
+/// crates) in `src/` and `build.rs` so edits to docs, scripts, workflows, or
+/// `tests/` neither rerun `build.rs` nor dirty `SYQ_BUILD_IDENTITY`.
+const BINARY_INPUTS: &[&str] = &[
+    "src",
+    "schemas",
+    "build.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/config.toml",
+    "rust-toolchain.toml",
+];
 
 pub(crate) fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
@@ -81,37 +98,24 @@ fn register_inputs(packaged: bool) {
     if fs::metadata(".cargo_vcs_info.json").is_ok() {
         println!("cargo::rerun-if-changed=.cargo_vcs_info.json");
     }
-    if let Ok(output) = Command::new("git")
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .output()
-    {
-        if output.status.success() {
-            for path in output
-                .stdout
-                .split(|byte| *byte == 0)
-                .filter(|path| !path.is_empty())
-            {
-                println!("cargo::rerun-if-changed={}", String::from_utf8_lossy(path));
-            }
+    // Watch only binary-affecting paths that exist. Cargo walks watched
+    // directories recursively, so edits, additions, and deletions under `src`
+    // or `schemas` rerun this script without listing every file or watching
+    // unrelated trees such as `docs/`, `scripts/`, `.github/`, or `tests/`.
+    for path in BINARY_INPUTS {
+        if fs::metadata(path).is_ok() {
+            println!("cargo::rerun-if-changed={path}");
         }
     }
-    // A new untracked source file is not in the list above; the directory
-    // scan catches it before it can be compiled under an older identity.
-    if fs::metadata("src").is_ok() {
-        println!("cargo::rerun-if-changed=src");
-    }
-    // HEAD and the index change on checkout and staging. A commit updates the
-    // branch's loose ref, or its reflog when the ref is packed; repositories
-    // using the reftable format keep every ref in the reftable directory.
+    // HEAD changes on checkout and detached commits. A commit on a branch
+    // updates the branch's loose ref, or its reflog (and HEAD's reflog) when
+    // the ref is packed; repositories using the reftable format keep every ref
+    // in the reftable directory. Omit `index`: `working_tree_hash` hashes
+    // working-tree binary inputs independently of staging, so `git status`
+    // stat-cache refreshes and staging unrelated files do not rerun `build.rs`.
     let branch = git(&["symbolic-ref", "-q", "HEAD"]);
     let log = branch.as_ref().map(|name| format!("logs/{name}"));
-    for git_path in ["HEAD", "index", "packed-refs", "reftable"]
+    for git_path in ["HEAD", "logs/HEAD", "packed-refs", "reftable"]
         .into_iter()
         .map(str::to_owned)
         .chain(branch)
@@ -163,33 +167,70 @@ fn git(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Hash every modified or untracked package input. Two independently built
-/// dirty trees match only when their actual source content matches.
+/// Hash modified, deleted, added, or untracked binary inputs against `HEAD`.
+/// Two independently built dirty trees match only when their binary-input
+/// contents match, regardless of unrelated files or whether new files are
+/// staged.
 fn working_tree_hash() -> Option<String> {
     let tracked = Command::new("git")
-        .args(["diff", "--binary", "--no-ext-diff", "HEAD", "--", "."])
+        .args([
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-renames",
+            "--relative",
+            "--diff-filter=a",
+            "HEAD",
+            "--",
+        ])
+        .args(BINARY_INPUTS)
         .output()
         .ok()?;
-    let names = Command::new("git")
-        .args(["ls-files", "-z", "--others", "--exclude-standard"])
+    let added = Command::new("git")
+        .args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--relative",
+            "--diff-filter=A",
+            "HEAD",
+            "--",
+        ])
+        .args(BINARY_INPUTS)
         .output()
         .ok()?;
-    if !tracked.status.success() || !names.status.success() {
+    let untracked = Command::new("git")
+        .args(["ls-files", "-z", "--others", "--exclude-standard", "--"])
+        .args(BINARY_INPUTS)
+        .output()
+        .ok()?;
+    if !tracked.status.success() || !added.status.success() || !untracked.status.success() {
         return None;
     }
-    if tracked.stdout.is_empty() && names.stdout.is_empty() {
+
+    let mut new_files = BTreeSet::new();
+    for raw in [&added.stdout, &untracked.stdout] {
+        for name in raw.split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
+            new_files.insert(name);
+        }
+    }
+    if tracked.stdout.is_empty() && new_files.is_empty() {
         return None;
     }
 
     let mut content = tracked.stdout;
-    for name in names
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|name| !name.is_empty())
-    {
+    content.push(0);
+    for name in new_files {
         content.extend_from_slice(name);
         content.push(0);
-        if let Ok(bytes) = fs::read(String::from_utf8_lossy(name).as_ref()) {
+        let path = String::from_utf8_lossy(name);
+        // Follow symlinks via `fs::read` so editing an untracked/newly-staged
+        // symlink's target file changes the hash (matching Cargo's symlink-
+        // following directory watch and rustc's compiled bytes).
+        if let Ok(bytes) = fs::read(path.as_ref()) {
+            content.push(b'f');
+            content.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             content.extend_from_slice(&bytes);
         }
         content.push(0);
