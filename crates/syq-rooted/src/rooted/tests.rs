@@ -105,6 +105,229 @@ fn apfs_clone_is_private_independent_and_never_replaces_a_partial() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn apfs_clone_staging_cache_reuses_evicts_validates_and_sweeps() {
+    if !macos_clone_support::available() {
+        return;
+    }
+    let swap_dirs = |dir: &Path| -> Vec<(PathBuf, u64)> {
+        let mut found: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".syq-swap-"))
+            })
+            .map(|path| {
+                let ino = fs::symlink_metadata(&path).unwrap().ino();
+                (path, ino)
+            })
+            .collect();
+        found.sort();
+        found
+    };
+
+    let t = TestDir::new("clone-staging-cache");
+    fs::create_dir(t.path().join("a")).unwrap();
+    fs::create_dir(t.path().join("b")).unwrap();
+    let source_path = t.path().join("source");
+    fs::write(&source_path, b"payload").unwrap();
+    let source = File::open(&source_path).unwrap();
+    let source_meta = source.metadata().unwrap();
+    let root = Root::open(t.path()).unwrap();
+    let dir_entries = root
+        .read_open_directory_entries(&root.open_directory(&relative(b"")).unwrap())
+        .unwrap();
+    let src_entry = dir_entries.iter().find(|e| e.name == b"source").unwrap();
+    assert!(
+        src_entry.metadata().is_some(),
+        "APFS bulk scan should populate file metadata"
+    );
+    let sub_entry = dir_entries.iter().find(|e| e.name == b"a").unwrap();
+    assert_eq!(sub_entry.file_type, Some(MODE_DIRECTORY));
+    assert_eq!(sub_entry.metadata(), None);
+    let cache = CloneStagingHandle::new();
+
+    // Two clones into the same parent reuse one private 0700 staging directory.
+    assert!(root
+        .clone_file_open_cached(
+            &source,
+            &source_meta,
+            &relative(b"a/p1"),
+            7,
+            Some(cache.cache()),
+        )
+        .unwrap()
+        .is_some());
+    let first = swap_dirs(&t.path().join("a"));
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        fs::symlink_metadata(&first[0].0).unwrap().mode() & 0o777,
+        0o700
+    );
+    assert!(root
+        .clone_file_open_cached(
+            &source,
+            &source_meta,
+            &relative(b"a/p2"),
+            7,
+            Some(cache.cache()),
+        )
+        .unwrap()
+        .is_some());
+    assert_eq!(swap_dirs(&t.path().join("a")), first);
+
+    // Concurrently unlinking the parked staging directory recovers cleanly.
+    fs::remove_dir(&first[0].0).unwrap();
+    assert!(root
+        .clone_file_open_cached(
+            &source,
+            &source_meta,
+            &relative(b"a/p3"),
+            7,
+            Some(cache.cache()),
+        )
+        .unwrap()
+        .is_some());
+    let second = swap_dirs(&t.path().join("a"));
+    assert_eq!(second.len(), 1);
+
+    // Widening the parked staging directory's permissions forces fallback and cleanup.
+    fs::set_permissions(&second[0].0, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(root
+        .clone_file_open_cached(
+            &source,
+            &source_meta,
+            &relative(b"a/p4"),
+            7,
+            Some(cache.cache()),
+        )
+        .unwrap()
+        .is_none());
+    assert!(swap_dirs(&t.path().join("a")).is_empty());
+    assert!(!t.path().join("a/p4").exists());
+
+    // Switching parent directories immediately removes the previously parked dir.
+    assert!(root
+        .clone_file_open_cached(
+            &source,
+            &source_meta,
+            &relative(b"a/p5"),
+            7,
+            Some(cache.cache()),
+        )
+        .unwrap()
+        .is_some());
+    assert_eq!(swap_dirs(&t.path().join("a")).len(), 1);
+    assert!(root
+        .clone_file_open_cached(
+            &source,
+            &source_meta,
+            &relative(b"b/p1"),
+            7,
+            Some(cache.cache()),
+        )
+        .unwrap()
+        .is_some());
+    assert!(swap_dirs(&t.path().join("a")).is_empty());
+    assert_eq!(swap_dirs(&t.path().join("b")).len(), 1);
+
+    // Adding an inheritable ACL to the parent evicts the parked dir and falls back.
+    assert!(Command::new("/bin/chmod")
+        .args(["+a", "everyone allow read,file_inherit"])
+        .arg(t.path().join("b"))
+        .status_guarded()
+        .unwrap()
+        .success());
+    assert!(root
+        .clone_file_open_cached(
+            &source,
+            &source_meta,
+            &relative(b"b/p2"),
+            7,
+            Some(cache.cache()),
+        )
+        .unwrap()
+        .is_none());
+    assert!(swap_dirs(&t.path().join("b")).is_empty());
+    assert!(Command::new("/bin/chmod")
+        .arg("-N")
+        .arg(t.path().join("b"))
+        .status_guarded()
+        .unwrap()
+        .success());
+
+    // Swapping another directory into the parked name prevents unlinking the replacement.
+    assert!(root
+        .clone_file_open_cached(
+            &source,
+            &source_meta,
+            &relative(b"b/p3"),
+            7,
+            Some(cache.cache()),
+        )
+        .unwrap()
+        .is_some());
+    let parked = swap_dirs(&t.path().join("b"));
+    assert_eq!(parked.len(), 1);
+    let moved = t.path().join("moved-stage");
+    fs::rename(&parked[0].0, &moved).unwrap();
+    fs::create_dir(&parked[0].0).unwrap();
+    let replacement_ino = fs::symlink_metadata(&parked[0].0).unwrap().ino();
+    cache.flush().unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&parked[0].0).unwrap().ino(),
+        replacement_ino
+    );
+    fs::remove_dir(&parked[0].0).unwrap();
+    fs::remove_dir(&moved).unwrap();
+
+    // Closing via sweep removes parked directories and prevents re-parking.
+    assert!(root
+        .clone_file_open_cached(
+            &source,
+            &source_meta,
+            &relative(b"a/p6"),
+            7,
+            Some(cache.cache()),
+        )
+        .unwrap()
+        .is_some());
+    assert_eq!(swap_dirs(&t.path().join("a")).len(), 1);
+    let closed_dir = cache.cache().close_and_take().unwrap();
+    remove_verified_clone_staging_dir(&closed_dir).unwrap();
+    assert!(swap_dirs(&t.path().join("a")).is_empty());
+    assert!(root
+        .clone_file_open_cached(
+            &source,
+            &source_meta,
+            &relative(b"a/p7"),
+            7,
+            Some(cache.cache()),
+        )
+        .unwrap()
+        .is_some());
+    assert!(swap_dirs(&t.path().join("a")).is_empty());
+
+    // Dropping a handle removes any remaining parked directory automatically.
+    let drop_cache = CloneStagingHandle::new();
+    assert!(root
+        .clone_file_open_cached(
+            &source,
+            &source_meta,
+            &relative(b"a/p8"),
+            7,
+            Some(drop_cache.cache()),
+        )
+        .unwrap()
+        .is_some());
+    assert_eq!(swap_dirs(&t.path().join("a")).len(), 1);
+    drop(drop_cache);
+    assert!(swap_dirs(&t.path().join("a")).is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn apfs_clone_strips_xattrs_and_user_flags_without_changing_source() {
     use std::os::macos::fs::MetadataExt;
     if !macos_clone_support::available() {

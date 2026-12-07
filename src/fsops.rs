@@ -722,6 +722,10 @@ pub struct FsOps {
     /// been listed or turned out not to be on NFS.
     #[cfg(target_os = "linux")]
     listing_requests: HashMap<PathBytes, Option<usize>>,
+    /// One reusable private `0700` APFS clone staging directory for this
+    /// connection, flushed explicitly on `Apply` / end-of-worker and on drop.
+    #[cfg(target_os = "macos")]
+    clone_staging: crate::rooted::CloneStagingHandle,
 }
 
 struct ComparisonWindow {
@@ -1065,6 +1069,8 @@ impl FsOps {
             network_entries: HashMap::new(),
             #[cfg(target_os = "linux")]
             listing_requests: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            clone_staging: crate::rooted::CloneStagingHandle::new(),
         }
     }
 

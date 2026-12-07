@@ -43,6 +43,9 @@ pub(super) struct Worker {
     pub(super) gate: Arc<Gate>,
     pub(super) observation: Option<Arc<crate::transfer_observations::Actor>>,
     pub(super) benchmark: crate::transfer_tuning::BenchmarkStats,
+    /// True once a multi-file `CopyLocal` succeeded on a receiver that may hold
+    /// a reusable APFS clone staging directory until explicitly flushed.
+    pub(super) cached_clone_staging: bool,
     pub(super) fast_batch_files: usize,
     pub(super) batch_budget: WorkBudget,
     pub(super) range_budget: Option<WorkBudget>,
@@ -190,7 +193,20 @@ impl Worker {
                 .observation
                 .as_ref()
                 .map(|a| a.span(crate::transfer_observations::Stage::Work));
-            self.run_inner()
+            self.run_inner()?;
+            if self.cached_clone_staging {
+                match self.dst.call(Request::Apply { ops: Vec::new() })? {
+                    Response::Applied(errors) => {
+                        if let Some(error) = errors.into_iter().flatten().next() {
+                            return Err(endpoint_error(error));
+                        }
+                    }
+                    Response::EndpointError(error) => return Err(endpoint_error(error)),
+                    Response::Err(error) => bail!("{error}"),
+                    other => bail!("unexpected response {other:?}"),
+                }
+            }
+            Ok(())
         })();
         if r.as_ref()
             .is_err_and(|error| error.is::<RangeReplyMismatch>() || !self.transport_dead())
@@ -2062,6 +2078,11 @@ impl Worker {
         match resp? {
             Response::Ok => {
                 self.benchmark.local_whole_files += 1;
+                if allow_sequential_local_fallback
+                    && (cfg!(target_os = "macos") || self.opts.dst_remote)
+                {
+                    self.cached_clone_staging = true;
+                }
                 self.progress.add_bytes(job.entry.size - credited);
                 job.done().store(job.entry.size, Relaxed);
                 Ok(true)

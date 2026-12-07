@@ -3445,6 +3445,7 @@ fn run_transfer(
                         gate: gate.clone(),
                         observation: None,
                         benchmark: Default::default(),
+                        cached_clone_staging: false,
                         fast_batch_files,
                         batch_budget: WorkBudget::default(),
                         range_budget: None,

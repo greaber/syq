@@ -581,14 +581,14 @@ impl<W: Sink> Walk<'_, W> {
             path if path.is_empty() => ".".to_owned(),
             path => display(&path),
         };
-        let names = (|| {
+        let entries = (|| {
             let directory =
                 root.open_directory_verified(&RelativePath::new(root_relative)?, expected)?;
-            let mut names = root.read_open_directory(&directory)?;
-            names.sort();
-            Ok::<_, anyhow::Error>((directory, names))
+            let mut entries = root.read_open_directory_entries(&directory)?;
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok::<_, anyhow::Error>((directory, entries))
         })();
-        let (directory, names) = match names {
+        let (directory, mut entries) = match entries {
             Ok(found) => found,
             Err(error) if depth > 0 => {
                 self.out.unreadable(format!(
@@ -604,20 +604,34 @@ impl<W: Sink> Walk<'_, W> {
                 )
             }
         };
+        if let Some(ignore) = &self.ignore {
+            entries.retain(|entry| {
+                let Some(file_type) = entry.file_type else {
+                    return true;
+                };
+                let relative = join(output_relative, &entry.name);
+                !ignore
+                    .matched(
+                        Path::new(OsStr::from_bytes(&relative)),
+                        file_type == crate::sys::MODE_DIRECTORY,
+                    )
+                    .is_ignore()
+            });
+        }
         let start = pending.len();
-        pending.reserve(names.len());
+        pending.reserve(entries.len());
         // Inspect a bounded chunk at a time, so a wide directory holds one
         // chunk's results beside its pending entries rather than a second copy.
-        for names in names.chunks(crate::scan::FIRST_BATCH) {
-            let inspected = crate::scan::inspect_descriptor_children(
+        for chunk in entries.chunks(crate::scan::FIRST_BATCH) {
+            let inspected = crate::scan::inspect_descriptor_entries(
                 root,
                 &directory,
                 output_relative,
-                names,
+                chunk,
                 true,
                 self.read_link_targets,
             );
-            for (name, (relative, inspected)) in names.iter().zip(inspected) {
+            for (dir_entry, (relative, inspected)) in chunk.iter().zip(inspected) {
                 let (entry, metadata) = match inspected {
                     Ok(inspected) => inspected,
                     Err(error) => {
@@ -627,16 +641,18 @@ impl<W: Sink> Walk<'_, W> {
                         continue;
                     }
                 };
-                if let Some(ignore) = &self.ignore {
-                    // Ignored directories are never entered, so only the
-                    // entry itself needs matching.
-                    let path = Path::new(OsStr::from_bytes(&entry.path));
-                    if ignore.matched(path, entry.kind == Kind::Dir).is_ignore() {
-                        continue;
+                if dir_entry.file_type != Some(metadata.file_type()) {
+                    if let Some(ignore) = &self.ignore {
+                        // Ignored directories are never entered, so only the
+                        // entry itself needs matching.
+                        let path = Path::new(OsStr::from_bytes(&entry.path));
+                        if ignore.matched(path, entry.kind == Kind::Dir).is_ignore() {
+                            continue;
+                        }
                     }
                 }
                 pending.push(Pending {
-                    root_relative: join(root_relative, name),
+                    root_relative: join(root_relative, &dir_entry.name),
                     entry,
                     metadata,
                     depth: depth + 1,

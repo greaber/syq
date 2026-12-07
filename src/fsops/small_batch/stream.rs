@@ -270,7 +270,7 @@ impl FsOps {
             if refused {
                 Err(std::io::Error::from_raw_os_error(libc::EMFILE).into())
             } else {
-                self.create_stage(put, source, target, PRIVATE_PARTIAL_MODE, true)
+                self.create_stage(put, source, target, PRIVATE_PARTIAL_MODE, true, false)
             }
         };
         match created {
@@ -288,7 +288,7 @@ impl FsOps {
                 drop(STAGING_ADMISSION.enter());
                 let target = self.destination_mutation_target(&put.path)?;
                 let _turn = root.mutation_turn(&relative).ok();
-                self.create_stage(put, source, target, PRIVATE_PARTIAL_MODE, true)
+                self.create_stage(put, source, target, PRIVATE_PARTIAL_MODE, true, false)
             }
             created => created,
         }

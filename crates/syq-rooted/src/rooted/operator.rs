@@ -96,7 +96,8 @@ impl PinnedLeaf {
             .context("open selected operator file")?;
         let actual = root_metadata_from_std(&file.metadata()?)?;
         require_operator_identity(self.metadata, actual, "operator file")?;
-        clear_nonblocking(&file).context("normalize selected operator file flags")?;
+        clear_nonblocking_after_open(&file, libc::O_RDONLY)
+            .context("normalize selected operator file flags")?;
         Ok(file)
     }
 }

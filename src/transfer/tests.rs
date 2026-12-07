@@ -621,6 +621,7 @@ fn pipeline_worker(
         gate: Gate::new(1),
         observation: None,
         benchmark: Default::default(),
+        cached_clone_staging: false,
         fast_batch_files: 1,
         batch_budget: WorkBudget::default(),
         range_budget: None,

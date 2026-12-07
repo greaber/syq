@@ -5,9 +5,11 @@
 use std::ffi::CStr;
 use std::fs::File;
 use std::io;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
-use std::os::fd::{FromRawFd, IntoRawFd, RawFd};
+#[cfg(not(target_os = "linux"))]
+use std::os::fd::IntoRawFd;
+use std::os::fd::{FromRawFd, RawFd};
 
 /// Wait until `fd` is readable or `timeout` passes. If `poll` itself fails,
 /// sleep for the timeout instead, so a caller's retry loop cannot spin.
@@ -190,23 +192,483 @@ pub fn open_at(parent: RawFd, name: &CStr, flags: libc::c_int, mode: u32) -> io:
     }
 }
 
+/// Buffer size for full directory reads (`getdents64` on Linux,
+/// `getattrlistbulk` on macOS).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const DIRECTORY_READ_BUFFER: usize = 64 << 10;
+
+/// Metadata fields populated directly by macOS `getattrlistbulk(2)`, matching
+/// the `stat(2)` representation used by `RootMetadata`.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BulkMetadata {
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u64,
+    pub len: u64,
+    pub mtime: i64,
+    pub mtime_nsec: u32,
+    pub atime: i64,
+    pub atime_nsec: u32,
+    pub ctime: i64,
+    pub ctime_nsec: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u64,
+}
+
+/// One directory entry returned by enumeration, without `.` or `..`.
+/// `file_type` holds `MODE_*` type bits when supplied by the kernel (`d_type`
+/// or `ATTR_CMN_OBJTYPE`), and `None` when unknown (`DT_UNKNOWN` or omitted).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectoryEntry {
+    pub name: Vec<u8>,
+    pub file_type: Option<u32>,
+    #[cfg(target_os = "macos")]
+    pub metadata: Option<BulkMetadata>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn dirent_file_type(d_type: u8) -> Option<u32> {
+    match d_type {
+        libc::DT_REG => Some(MODE_REGULAR),
+        libc::DT_DIR => Some(MODE_DIRECTORY),
+        libc::DT_LNK => Some(MODE_SYMLINK),
+        libc::DT_FIFO => Some(MODE_FIFO),
+        libc::DT_SOCK => Some(MODE_SOCKET),
+        libc::DT_CHR => Some(MODE_CHAR),
+        libc::DT_BLK => Some(MODE_BLOCK),
+        _ => None,
+    }
+}
+
 /// The entry names of a directory, without `.` and `..`. The stream takes
 /// over `directory`'s open file description and its read offset, so pass a
 /// descriptor opened for this listing rather than a shared one.
 pub fn directory_names(directory: File) -> io::Result<Vec<Vec<u8>>> {
     let mut names = Vec::new();
-    read_directory_entries_until(directory, |name| {
+    #[cfg(target_os = "linux")]
+    read_directory_in_steps(&directory, DIRECTORY_READ_BUFFER, |name, _| {
+        names.push(name.to_vec());
+        true
+    })?;
+    #[cfg(not(target_os = "linux"))]
+    read_directory_entries_until(directory, |name, _| {
         names.push(name.to_vec());
         true
     })?;
     Ok(names)
 }
 
+/// Entry names and optional `d_type` file types of a directory, without `.`
+/// and `..`. Takes over `directory`'s open file description and read offset.
+pub fn directory_entries(directory: File) -> io::Result<Vec<DirectoryEntry>> {
+    let mut entries = Vec::new();
+    #[cfg(target_os = "linux")]
+    read_directory_in_steps(&directory, DIRECTORY_READ_BUFFER, |name, file_type| {
+        entries.push(DirectoryEntry {
+            name: name.to_vec(),
+            file_type,
+        });
+        true
+    })?;
+    #[cfg(not(target_os = "linux"))]
+    read_directory_entries_until(directory, |name, file_type| {
+        entries.push(DirectoryEntry {
+            name: name.to_vec(),
+            file_type,
+            #[cfg(target_os = "macos")]
+            metadata: None,
+        });
+        true
+    })?;
+    Ok(entries)
+}
+
+/// Read directory entries and non-directory metadata in bulk via macOS
+/// `getattrlistbulk(2)`. Returns `Ok(None)` when the filesystem does not
+/// support bulk attribute reads or returns an incomplete/malformed record; the
+/// caller must open a fresh readable directory descriptor before falling back
+/// to `readdir(3)` because mixing both on one descriptor is undefined.
+///
+/// Directories are returned with `file_type: Some(MODE_DIRECTORY)` and
+/// `metadata: None` so callers `fstatat` them: `ATTR_DIR_LINKCOUNT` excludes
+/// `.`/`..` and differs from POSIX `st_nlink`, and `fstatat` also resolves
+/// mount-point roots and APFS firmlink targets.
+#[cfg(target_os = "macos")]
+pub fn read_directory_bulk(directory: &File) -> io::Result<Option<Vec<DirectoryEntry>>> {
+    let mut attr_list = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: BULK_COMMON_ATTRS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: BULK_FILE_ATTRS,
+        forkattr: 0,
+    };
+    // `getattrlistbulk(2)` requires 8-byte alignment for each entry header.
+    let mut storage = vec![0u64; DIRECTORY_READ_BUFFER / std::mem::size_of::<u64>()];
+    let byte_len = storage.len() * std::mem::size_of::<u64>();
+    debug_assert_eq!(storage.as_ptr() as usize % 8, 0);
+    let mut entries = Vec::new();
+    loop {
+        let count = loop {
+            // SAFETY: `attr_list` is fully initialized with `ATTR_BIT_MAP_COUNT`
+            // and `storage` is an 8-byte-aligned writable buffer of `byte_len` bytes.
+            let count = unsafe {
+                libc::getattrlistbulk(
+                    directory.as_raw_fd(),
+                    (&mut attr_list as *mut libc::attrlist).cast(),
+                    storage.as_mut_ptr().cast(),
+                    byte_len,
+                    0,
+                )
+            };
+            if count >= 0 {
+                break count as usize;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if matches!(
+                error.raw_os_error(),
+                Some(
+                    libc::ENOTSUP
+                        | libc::EOPNOTSUPP
+                        | libc::EINVAL
+                        | libc::ENOSYS
+                        | libc::ERANGE
+                        | libc::ENOTTY
+                        | libc::EPERM
+                )
+            ) {
+                return Ok(None);
+            }
+            return Err(error);
+        };
+        if count == 0 {
+            return Ok(Some(entries));
+        }
+        // SAFETY: `storage` is initialized `u64` memory of `byte_len` bytes and
+        // no mutable reference aliases it while `bytes` is borrowed.
+        let bytes = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), byte_len) };
+        if parse_getattrlistbulk_buffer(bytes, count, &mut entries).is_none() {
+            return Ok(None);
+        }
+    }
+}
+
+// Not exposed by `libc` on macOS: from <sys/attr.h>, <sys/stat.h>, and <sys/vnode.h>.
+#[cfg(target_os = "macos")]
+const ATTR_CMN_ERROR: libc::attrgroup_t = 0x2000_0000;
+#[cfg(target_os = "macos")]
+const SF_FIRMLINK: u32 = 0x0080_0000;
+#[cfg(target_os = "macos")]
+const VREG: u32 = 1;
+#[cfg(target_os = "macos")]
+const VDIR: u32 = 2;
+#[cfg(target_os = "macos")]
+const VBLK: u32 = 3;
+#[cfg(target_os = "macos")]
+const VCHR: u32 = 4;
+#[cfg(target_os = "macos")]
+const VLNK: u32 = 5;
+#[cfg(target_os = "macos")]
+const VSOCK: u32 = 6;
+#[cfg(target_os = "macos")]
+const VFIFO: u32 = 7;
+
+#[cfg(target_os = "macos")]
+const BULK_COMMON_ATTRS: libc::attrgroup_t = libc::ATTR_CMN_RETURNED_ATTRS
+    | ATTR_CMN_ERROR
+    | libc::ATTR_CMN_NAME
+    | libc::ATTR_CMN_DEVID
+    | libc::ATTR_CMN_OBJTYPE
+    | libc::ATTR_CMN_MODTIME
+    | libc::ATTR_CMN_CHGTIME
+    | libc::ATTR_CMN_ACCTIME
+    | libc::ATTR_CMN_OWNERID
+    | libc::ATTR_CMN_GRPID
+    | libc::ATTR_CMN_ACCESSMASK
+    | libc::ATTR_CMN_FLAGS
+    | libc::ATTR_CMN_FILEID;
+
+#[cfg(target_os = "macos")]
+const BULK_FILE_ATTRS: libc::attrgroup_t =
+    libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_DEVTYPE | libc::ATTR_FILE_DATALENGTH;
+
+#[cfg(target_os = "macos")]
+struct AttrCursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl<'a> AttrCursor<'a> {
+    fn new(bytes: &'a [u8], offset: usize) -> Option<Self> {
+        (offset.is_multiple_of(4) && offset <= bytes.len()).then_some(Self { bytes, offset })
+    }
+
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        if !self.offset.is_multiple_of(4) {
+            return None;
+        }
+        let end = self.offset.checked_add(N)?;
+        let slice = self.bytes.get(self.offset..end)?;
+        self.offset = end;
+        slice.try_into().ok()
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        self.take::<4>().map(u32::from_ne_bytes)
+    }
+
+    fn read_i32(&mut self) -> Option<i32> {
+        self.take::<4>().map(i32::from_ne_bytes)
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        self.take::<8>().map(u64::from_ne_bytes)
+    }
+
+    fn read_i64(&mut self) -> Option<i64> {
+        self.take::<8>().map(i64::from_ne_bytes)
+    }
+
+    /// Returns `None` if the buffer is truncated, `Some(None)` if nanoseconds
+    /// are outside `0..1_000_000_000` (so only that entry falls back to `fstatat`).
+    fn read_timespec(&mut self) -> Option<Option<(i64, u32)>> {
+        const { assert!(std::mem::size_of::<libc::timespec>() == 16) };
+        let seconds = self.read_i64()?;
+        let nanoseconds = self.read_i64()?;
+        let valid = u32::try_from(nanoseconds)
+            .ok()
+            .filter(|&ns| ns < 1_000_000_000)
+            .map(|ns| (seconds, ns));
+        Some(valid)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn vtype_to_mode(obj_type: u32) -> Option<u32> {
+    match obj_type {
+        VREG => Some(MODE_REGULAR),
+        VDIR => Some(MODE_DIRECTORY),
+        VBLK => Some(MODE_BLOCK),
+        VCHR => Some(MODE_CHAR),
+        VLNK => Some(MODE_SYMLINK),
+        VSOCK => Some(MODE_SOCKET),
+        VFIFO => Some(MODE_FIFO),
+        _ => None,
+    }
+}
+
+/// Parse `entry_count` packed records from `buffer` into `entries`. Returns
+/// `None` if any record fails alignment, bounds, attribute-set, or name checks.
+#[cfg(target_os = "macos")]
+fn parse_getattrlistbulk_buffer(
+    buffer: &[u8],
+    entry_count: usize,
+    entries: &mut Vec<DirectoryEntry>,
+) -> Option<()> {
+    // Minimum record size: 4-byte length + 20-byte `attribute_set_t`.
+    const MIN_ENTRY_LEN: usize = 4 + 20;
+    let mut entry_start = 0usize;
+    for _ in 0..entry_count {
+        if !entry_start.is_multiple_of(8) {
+            return None;
+        }
+        let header: [u8; 4] = buffer
+            .get(entry_start..entry_start.checked_add(4)?)?
+            .try_into()
+            .ok()?;
+        let entry_len = u32::from_ne_bytes(header) as usize;
+        if entry_len < MIN_ENTRY_LEN {
+            return None;
+        }
+        let entry_end = entry_start.checked_add(entry_len)?;
+        let record = buffer.get(entry_start..entry_end)?;
+        entry_start = entry_end;
+
+        let mut cursor = AttrCursor::new(record, 4)?;
+        let ret_common = cursor.read_u32()?;
+        let ret_vol = cursor.read_u32()?;
+        let ret_dir = cursor.read_u32()?;
+        let ret_file = cursor.read_u32()?;
+        let ret_fork = cursor.read_u32()?;
+        // Reject unrequested bits so fixed-attribute offsets cannot drift.
+        if ret_common & libc::ATTR_CMN_RETURNED_ATTRS == 0
+            || ret_common & !BULK_COMMON_ATTRS != 0
+            || ret_vol != 0
+            || ret_dir != 0
+            || ret_file & !BULK_FILE_ATTRS != 0
+            || ret_fork != 0
+        {
+            return None;
+        }
+
+        // Per `getattrlistbulk(2)`, `ATTR_CMN_ERROR` immediately follows
+        // `ATTR_CMN_RETURNED_ATTRS` rather than sitting at bit order.
+        let entry_error = if ret_common & ATTR_CMN_ERROR != 0 {
+            cursor.read_u32()?
+        } else {
+            0
+        };
+
+        if ret_common & libc::ATTR_CMN_NAME == 0 {
+            return None;
+        }
+        let name_ref_offset = cursor.offset;
+        let name_offset = cursor.read_i32()?;
+        let name_len = cursor.read_u32()?;
+        if name_offset < 8 {
+            return None;
+        }
+        let name_start = name_ref_offset.checked_add(name_offset as usize)?;
+        let name_end = name_start.checked_add(name_len as usize)?;
+        let raw_name = record.get(name_start..name_end)?;
+        let nul = raw_name.iter().position(|&byte| byte == 0)?;
+        let name = &raw_name[..nul];
+        if name.is_empty() || name.contains(&b'/') {
+            return None;
+        }
+        if name == b"." || name == b".." {
+            continue;
+        }
+        if entry_error != 0 {
+            entries.push(DirectoryEntry {
+                name: name.to_vec(),
+                file_type: None,
+                metadata: None,
+            });
+            continue;
+        }
+
+        // Remaining common attributes follow strictly ascending bit order.
+        let dev = if ret_common & libc::ATTR_CMN_DEVID != 0 {
+            // Sign-extend `dev_t` (`i32` on macOS) to match `stat_dev`.
+            Some(i64::from(cursor.read_i32()?) as u64)
+        } else {
+            None
+        };
+        let obj_type = if ret_common & libc::ATTR_CMN_OBJTYPE != 0 {
+            Some(cursor.read_u32()?)
+        } else {
+            None
+        };
+        let mtime = if ret_common & libc::ATTR_CMN_MODTIME != 0 {
+            cursor.read_timespec()?
+        } else {
+            None
+        };
+        let ctime = if ret_common & libc::ATTR_CMN_CHGTIME != 0 {
+            cursor.read_timespec()?
+        } else {
+            None
+        };
+        let atime = if ret_common & libc::ATTR_CMN_ACCTIME != 0 {
+            cursor.read_timespec()?
+        } else {
+            None
+        };
+        let uid = if ret_common & libc::ATTR_CMN_OWNERID != 0 {
+            Some(cursor.read_u32()?)
+        } else {
+            None
+        };
+        let gid = if ret_common & libc::ATTR_CMN_GRPID != 0 {
+            Some(cursor.read_u32()?)
+        } else {
+            None
+        };
+        let access_mask = if ret_common & libc::ATTR_CMN_ACCESSMASK != 0 {
+            Some(cursor.read_u32()?)
+        } else {
+            None
+        };
+        let flags = if ret_common & libc::ATTR_CMN_FLAGS != 0 {
+            Some(cursor.read_u32()?)
+        } else {
+            None
+        };
+        let ino = if ret_common & libc::ATTR_CMN_FILEID != 0 {
+            Some(cursor.read_u64()?)
+        } else {
+            None
+        };
+        // File attributes follow common attributes for non-directory objects.
+        let file_nlink = if ret_file & libc::ATTR_FILE_LINKCOUNT != 0 {
+            Some(cursor.read_u32()?)
+        } else {
+            None
+        };
+        let file_devtype = if ret_file & libc::ATTR_FILE_DEVTYPE != 0 {
+            // Sign-extend `dev_t` (`i32` on macOS) to match `stat_rdev`.
+            Some(i64::from(cursor.read_i32()?) as u64)
+        } else {
+            None
+        };
+        let file_len = if ret_file & libc::ATTR_FILE_DATALENGTH != 0 {
+            Some(cursor.read_i64()?)
+        } else {
+            None
+        };
+        if cursor.offset > name_start {
+            return None;
+        }
+
+        let file_type = obj_type.and_then(vtype_to_mode);
+        let metadata = match file_type {
+            Some(mode_type) if mode_type != MODE_DIRECTORY => (|| {
+                let flags = flags?;
+                if flags & SF_FIRMLINK != 0 {
+                    return None;
+                }
+                let nlink = file_nlink.filter(|&n| n <= u32::from(u16::MAX))?;
+                let len = u64::try_from(file_len?).ok()?;
+                let rdev = if matches!(mode_type, MODE_CHAR | MODE_BLOCK) {
+                    file_devtype?
+                } else {
+                    file_devtype.unwrap_or(0)
+                };
+                let (mtime, mtime_nsec) = mtime?;
+                let (ctime, ctime_nsec) = ctime?;
+                let (atime, atime_nsec) = atime?;
+                Some(BulkMetadata {
+                    dev: dev?,
+                    ino: ino?,
+                    mode: mode_type | (access_mask? & 0o7777),
+                    nlink: u64::from(nlink),
+                    len,
+                    mtime,
+                    mtime_nsec,
+                    atime,
+                    atime_nsec,
+                    ctime,
+                    ctime_nsec,
+                    uid: uid?,
+                    gid: gid?,
+                    rdev,
+                })
+            })(),
+            _ => None,
+        };
+        entries.push(DirectoryEntry {
+            name: name.to_vec(),
+            file_type,
+            metadata,
+        });
+    }
+    Some(())
+}
+
 /// Whether a directory has no entries but `.` and `..`, reading no further
 /// than the first one. Takes over `directory` like [`directory_names`].
 pub fn directory_is_empty(directory: File) -> io::Result<bool> {
     let mut empty = true;
-    let stop = |_: &[u8]| {
+    let stop = |_: &[u8], _: Option<u32>| {
         empty = false;
         false
     };
@@ -226,7 +688,7 @@ pub fn directory_is_empty(directory: File) -> io::Result<bool> {
 pub fn walk_directory_entries(directory: File, limit: usize) -> io::Result<bool> {
     let mut buffer = vec![0u8; limit.saturating_mul(32).clamp(8 << 10, 16 << 20)];
     let mut seen = 0;
-    let may_have_more = read_directory_step(&directory, &mut buffer, &mut |_| {
+    let may_have_more = read_directory_step(&directory, &mut buffer, &mut |_, _| {
         seen += 1;
         seen < limit
     })?;
@@ -242,16 +704,17 @@ pub fn walk_directory_entries(directory: File, limit: usize) -> io::Result<bool>
     }
 }
 
-/// Call `each` with every entry but `.` and `..`, stopping when it returns
-/// false, reading `step` bytes of entries at a time. The C library reads a
-/// directory in buffers as large as the filesystem's block size, a megabyte
-/// on NFS, where every entry read costs the client time; a smaller step
-/// leaves the rest of a large directory unread when the caller stops early.
+/// Call `each` with every entry but `.` and `..` and its optional `d_type`
+/// mode bits, stopping when it returns false, reading `step` bytes of entries
+/// at a time. The C library reads a directory in buffers as large as the
+/// filesystem's block size, a megabyte on NFS, where every entry read costs
+/// the client time; a smaller step leaves the rest of a large directory unread
+/// when the caller stops early.
 #[cfg(target_os = "linux")]
 fn read_directory_in_steps(
     directory: &File,
     step: usize,
-    mut each: impl FnMut(&[u8]) -> bool,
+    mut each: impl FnMut(&[u8], Option<u32>) -> bool,
 ) -> io::Result<()> {
     let mut buffer = vec![0u8; step];
     while read_directory_step(directory, &mut buffer, &mut each)? {}
@@ -259,13 +722,14 @@ fn read_directory_in_steps(
 }
 
 /// Read one buffer of entries and call `each` with every entry but `.` and
-/// `..`. Returns whether more may follow: false at the end of the directory
-/// or once `each` returns false.
+/// `..` plus its mapped `d_type` (`None` for `DT_UNKNOWN`). Returns whether
+/// more may follow: false at the end of the directory or once `each` returns
+/// false.
 #[cfg(target_os = "linux")]
 fn read_directory_step(
     directory: &File,
     buffer: &mut [u8],
-    each: &mut impl FnMut(&[u8]) -> bool,
+    each: &mut impl FnMut(&[u8], Option<u32>) -> bool,
 ) -> io::Result<bool> {
     let read = loop {
         let read = unsafe {
@@ -298,13 +762,14 @@ fn read_directory_step(
         if length < 20 || offset + length > read {
             break;
         }
+        let file_type = dirent_file_type(buffer[offset + 18]);
         let field = &buffer[offset + 19..offset + length];
         let name = &field[..field
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(field.len())];
         offset += length;
-        if name != b"." && name != b".." && !each(name) {
+        if name != b"." && name != b".." && !each(name, file_type) {
             return Ok(false);
         }
     }
@@ -313,9 +778,10 @@ fn read_directory_step(
 
 /// Call `each` with every entry but `.` and `..`, stopping when it returns
 /// false.
+#[cfg(not(target_os = "linux"))]
 fn read_directory_entries_until(
     directory: File,
-    mut each: impl FnMut(&[u8]) -> bool,
+    mut each: impl FnMut(&[u8], Option<u32>) -> bool,
 ) -> io::Result<()> {
     struct DirectoryStream(*mut libc::DIR);
     impl Drop for DirectoryStream {
@@ -343,7 +809,11 @@ fn read_directory_entries_until(
             break;
         }
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if name != b"." && name != b".." && !each(name) {
+        #[cfg(target_os = "macos")]
+        let file_type = dirent_file_type(unsafe { (*entry).d_type });
+        #[cfg(not(target_os = "macos"))]
+        let file_type = None;
+        if name != b"." && name != b".." && !each(name, file_type) {
             break;
         }
     }
@@ -433,7 +903,7 @@ mod tests {
         let empty = crate::test_support::tempdir().unwrap();
         assert!(directory_is_empty(File::open(empty.path()).unwrap()).unwrap());
         let mut names = Vec::new();
-        read_directory_in_steps(&open(), 8 << 10, |name| {
+        read_directory_in_steps(&open(), 8 << 10, |name, _| {
             names.push(name.to_vec());
             true
         })
@@ -450,5 +920,312 @@ mod tests {
             File::create(long.path().join(format!("{index:0200}"))).unwrap();
         }
         assert!(!walk_directory_entries(File::open(long.path()).unwrap(), 300).unwrap());
+    }
+
+    #[test]
+    fn directory_entries_preserve_d_type_and_map_unknown_to_none() {
+        assert_eq!(dirent_file_type(libc::DT_UNKNOWN), None);
+        assert_eq!(dirent_file_type(libc::DT_REG), Some(MODE_REGULAR));
+        assert_eq!(dirent_file_type(libc::DT_DIR), Some(MODE_DIRECTORY));
+        assert_eq!(dirent_file_type(libc::DT_LNK), Some(MODE_SYMLINK));
+        assert_eq!(dirent_file_type(libc::DT_FIFO), Some(MODE_FIFO));
+        assert_eq!(dirent_file_type(libc::DT_SOCK), Some(MODE_SOCKET));
+        assert_eq!(dirent_file_type(libc::DT_CHR), Some(MODE_CHAR));
+        assert_eq!(dirent_file_type(libc::DT_BLK), Some(MODE_BLOCK));
+        assert_eq!(dirent_file_type(255), None);
+
+        let dir = crate::test_support::tempdir().unwrap();
+        File::create(dir.path().join("reg")).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink("reg", dir.path().join("sym")).unwrap();
+        let fifo = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(
+            dir.path().join("pipe").as_os_str(),
+        ))
+        .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        let mut entries = directory_entries(File::open(dir.path()).unwrap()).unwrap();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let by_name: std::collections::HashMap<Vec<u8>, Option<u32>> = entries
+            .into_iter()
+            .map(|entry| (entry.name, entry.file_type))
+            .collect();
+        for (name, expected) in [
+            (b"pipe".as_slice(), MODE_FIFO),
+            (b"reg".as_slice(), MODE_REGULAR),
+            (b"sub".as_slice(), MODE_DIRECTORY),
+            (b"sym".as_slice(), MODE_SYMLINK),
+        ] {
+            let actual = *by_name.get(name).expect("entry missing");
+            // Filesystems without d_type support report DT_UNKNOWN (None).
+            assert!(
+                actual.is_none() || actual == Some(expected),
+                "{name:?}: {actual:?}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn pack_record(
+        common: u32,
+        vol: u32,
+        dir: u32,
+        file: u32,
+        fork: u32,
+        error: Option<u32>,
+        name: Option<&[u8]>,
+        fixed_tail: &[u8],
+    ) -> Vec<u8> {
+        let mut record = Vec::new();
+        record.extend_from_slice(&0u32.to_ne_bytes()); // length placeholder
+        for word in [common, vol, dir, file, fork] {
+            record.extend_from_slice(&word.to_ne_bytes());
+        }
+        if let Some(code) = error {
+            record.extend_from_slice(&code.to_ne_bytes());
+        }
+        let name_ref_at = record.len();
+        if name.is_some() {
+            record.extend_from_slice(&0i32.to_ne_bytes());
+            record.extend_from_slice(&0u32.to_ne_bytes());
+        }
+        record.extend_from_slice(fixed_tail);
+        if let Some(raw_name) = name {
+            while !record.len().is_multiple_of(4) {
+                record.push(0);
+            }
+            let data_offset = (record.len() - name_ref_at) as i32;
+            let data_len = raw_name.len() as u32;
+            record[name_ref_at..name_ref_at + 4].copy_from_slice(&data_offset.to_ne_bytes());
+            record[name_ref_at + 4..name_ref_at + 8].copy_from_slice(&data_len.to_ne_bytes());
+            record.extend_from_slice(raw_name);
+        }
+        while !record.len().is_multiple_of(8) {
+            record.push(0);
+        }
+        let len = record.len() as u32;
+        record[0..4].copy_from_slice(&len.to_ne_bytes());
+        record
+    }
+
+    #[test]
+    fn getattrlistbulk_parser_rejects_malformed_and_handles_edge_records() {
+        let base_common = libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_NAME;
+
+        // Truncated header / too-short record length.
+        let mut out = Vec::new();
+        assert!(parse_getattrlistbulk_buffer(&[0u8; 3], 1, &mut out).is_none());
+        let mut short = vec![0u8; 24];
+        short[0..4].copy_from_slice(&20u32.to_ne_bytes());
+        assert!(parse_getattrlistbulk_buffer(&short, 1, &mut out).is_none());
+
+        // Second record starting at a non-8-byte-aligned offset is rejected.
+        let mut unaligned = pack_record(base_common, 0, 0, 0, 0, None, Some(b"a\0"), &[]);
+        unaligned.truncate(36);
+        unaligned[0..4].copy_from_slice(&36u32.to_ne_bytes());
+        unaligned.extend_from_slice(&pack_record(
+            base_common,
+            0,
+            0,
+            0,
+            0,
+            None,
+            Some(b"b\0"),
+            &[],
+        ));
+        assert!(parse_getattrlistbulk_buffer(&unaligned, 2, &mut out).is_none());
+
+        // Unexpected returned attribute bits (common/vol/dir/file/fork) are rejected.
+        for (c, v, d, f, fk) in [
+            (base_common | libc::ATTR_CMN_FSID, 0, 0, 0, 0),
+            (base_common, 1, 0, 0, 0),
+            (base_common, 0, libc::ATTR_DIR_LINKCOUNT, 0, 0),
+            (base_common, 0, 0, libc::ATTR_FILE_ALLOCSIZE, 0),
+            (base_common, 0, 0, 0, 1),
+            (libc::ATTR_CMN_NAME, 0, 0, 0, 0), // missing ATTR_CMN_RETURNED_ATTRS
+            (libc::ATTR_CMN_RETURNED_ATTRS, 0, 0, 0, 0), // missing ATTR_CMN_NAME
+        ] {
+            let buf = pack_record(c, v, d, f, fk, None, Some(b"x\0"), &[]);
+            assert!(parse_getattrlistbulk_buffer(&buf, 1, &mut out).is_none());
+        }
+
+        // Overlapping attr_dataoffset (< 8) and missing NUL terminator are rejected.
+        let mut bad_off = pack_record(base_common, 0, 0, 0, 0, None, Some(b"x\0"), &[]);
+        bad_off[24..28].copy_from_slice(&4i32.to_ne_bytes());
+        assert!(parse_getattrlistbulk_buffer(&bad_off, 1, &mut out).is_none());
+        let no_nul = pack_record(base_common, 0, 0, 0, 0, None, Some(b"abc"), &[]);
+        assert!(parse_getattrlistbulk_buffer(&no_nul, 1, &mut out).is_none());
+
+        // Empty or slash-containing names are rejected.
+        for bad in [b"\0".as_slice(), b"a/b\0".as_slice()] {
+            let buf = pack_record(base_common, 0, 0, 0, 0, None, Some(bad), &[]);
+            assert!(parse_getattrlistbulk_buffer(&buf, 1, &mut out).is_none());
+        }
+
+        // `.` and `..` are skipped; per-entry ATTR_CMN_ERROR emits metadata: None.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&pack_record(
+            base_common,
+            0,
+            0,
+            0,
+            0,
+            None,
+            Some(b".\0"),
+            &[],
+        ));
+        buf.extend_from_slice(&pack_record(
+            base_common,
+            0,
+            0,
+            0,
+            0,
+            None,
+            Some(b"..\0"),
+            &[],
+        ));
+        buf.extend_from_slice(&pack_record(
+            base_common | ATTR_CMN_ERROR,
+            0,
+            0,
+            0,
+            0,
+            Some(libc::EACCES as u32),
+            Some(b"secret\0"),
+            &[],
+        ));
+        out.clear();
+        parse_getattrlistbulk_buffer(&buf, 3, &mut out).unwrap();
+        assert_eq!(
+            out,
+            vec![DirectoryEntry {
+                name: b"secret".to_vec(),
+                file_type: None,
+                metadata: None,
+            }]
+        );
+
+        // Full regular-file record with negative dev_t sign-extends to match stat_dev.
+        let build_full = |obj_type: u32, dev: i32, flags: u32, nlink: u32, nsec: i64| {
+            let mut tail = Vec::new();
+            tail.extend_from_slice(&dev.to_ne_bytes());
+            tail.extend_from_slice(&obj_type.to_ne_bytes());
+            for _ in 0..3 {
+                tail.extend_from_slice(&1_700_000_000i64.to_ne_bytes());
+                tail.extend_from_slice(&nsec.to_ne_bytes());
+            }
+            tail.extend_from_slice(&501u32.to_ne_bytes()); // uid
+            tail.extend_from_slice(&20u32.to_ne_bytes()); // gid
+            tail.extend_from_slice(&0o100640u32.to_ne_bytes()); // accessmask
+            tail.extend_from_slice(&flags.to_ne_bytes());
+            tail.extend_from_slice(&42u64.to_ne_bytes()); // ino
+            tail.extend_from_slice(&nlink.to_ne_bytes());
+            tail.extend_from_slice(&0i32.to_ne_bytes()); // devtype
+            tail.extend_from_slice(&123i64.to_ne_bytes()); // datalength
+            pack_record(
+                BULK_COMMON_ATTRS & !ATTR_CMN_ERROR,
+                0,
+                0,
+                BULK_FILE_ATTRS,
+                0,
+                None,
+                Some(b"item\0"),
+                &tail,
+            )
+        };
+
+        out.clear();
+        let neg_dev = build_full(VREG, -1_027_224_122, 0, 2, 123_456);
+        parse_getattrlistbulk_buffer(&neg_dev, 1, &mut out).unwrap();
+        let md = out[0].metadata.unwrap();
+        assert_eq!(md.dev, (-1_027_224_122i32) as u64);
+        assert_eq!(md.mode, MODE_REGULAR | 0o640);
+        assert_eq!(md.nlink, 2);
+        assert_eq!(md.len, 123);
+
+        // Firmlink, VDIR, out-of-range nlink (> u16::MAX), and bad nsec fall back to metadata: None.
+        for record in [
+            build_full(VREG, 1, SF_FIRMLINK, 1, 0),
+            build_full(VDIR, 1, 0, 1, 0),
+            build_full(VREG, 1, 0, u32::from(u16::MAX) + 1, 0),
+            build_full(VREG, 1, 0, 1, 1_000_000_000),
+            build_full(VREG, 1, 0, 1, -1),
+        ] {
+            out.clear();
+            parse_getattrlistbulk_buffer(&record, 1, &mut out).unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].metadata, None);
+        }
+    }
+
+    #[test]
+    fn getattrlistbulk_matches_fstatat_on_live_directory() {
+        let dir = crate::test_support::tempdir().unwrap();
+        std::fs::write(dir.path().join("empty"), b"").unwrap();
+        std::fs::write(dir.path().join("regular"), b"payload bytes").unwrap();
+        std::fs::set_permissions(
+            dir.path().join("regular"),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        std::fs::hard_link(dir.path().join("regular"), dir.path().join("hardlink")).unwrap();
+        std::os::unix::fs::symlink("regular", dir.path().join("symlink")).unwrap();
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+        std::fs::write(dir.path().join("subdir/child"), b"x").unwrap();
+        std::fs::write(dir.path().join("caf\u{00e9}.txt"), b"utf8").unwrap();
+        let fifo = CString::new(dir.path().join("fifo").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o640) }, 0);
+        for index in 0..600 {
+            std::fs::write(dir.path().join(format!("bulk-{index:04}")), b"ok").unwrap();
+        }
+
+        let opened = File::open(dir.path()).unwrap();
+        let Some(entries) = read_directory_bulk(&opened).unwrap() else {
+            return;
+        };
+        assert_eq!(entries.len(), 607);
+        for entry in entries {
+            let cname = CString::new(entry.name.as_slice()).unwrap();
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            retry_zero(|| unsafe {
+                libc::fstatat(
+                    opened.as_raw_fd(),
+                    cname.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            })
+            .unwrap();
+            let expected_type = stat_mode(&st) & MODE_TYPE_MASK;
+            assert_eq!(entry.file_type, Some(expected_type), "{:?}", entry.name);
+            if expected_type == MODE_DIRECTORY {
+                assert_eq!(entry.metadata, None);
+                continue;
+            }
+            let Some(md) = entry.metadata else {
+                continue;
+            };
+            assert_eq!(md.dev, stat_dev(&st), "{:?}", entry.name);
+            assert_eq!(md.ino, st.st_ino, "{:?}", entry.name);
+            assert_eq!(md.mode, stat_mode(&st), "{:?}", entry.name);
+            assert_eq!(md.nlink, u64::from(st.st_nlink), "{:?}", entry.name);
+            assert_eq!(md.len, st.st_size as u64, "{:?}", entry.name);
+            assert_eq!(md.mtime, st.st_mtime, "{:?}", entry.name);
+            assert_eq!(md.mtime_nsec, st.st_mtime_nsec as u32, "{:?}", entry.name);
+            assert_eq!(md.ctime, st.st_ctime, "{:?}", entry.name);
+            assert_eq!(md.ctime_nsec, st.st_ctime_nsec as u32, "{:?}", entry.name);
+            assert_eq!(md.atime, st.st_atime, "{:?}", entry.name);
+            assert_eq!(md.atime_nsec, st.st_atime_nsec as u32, "{:?}", entry.name);
+            assert_eq!(md.uid, st.st_uid, "{:?}", entry.name);
+            assert_eq!(md.gid, st.st_gid, "{:?}", entry.name);
+            assert_eq!(md.rdev, st.st_rdev as u64, "{:?}", entry.name);
+        }
     }
 }
