@@ -537,7 +537,7 @@ fn candidates(index: usize, words: &[OsString]) -> Result<Vec<Candidate>> {
             management_candidates(command, args_before, current)
         }
         "help" => Ok(help_candidates(args_before, current)),
-        "cp" | "rm" | "clean-partials" | "map" | "find" | "ls" | "rsync" => {
+        "cp" | "mv" | "rm" | "clean-partials" | "map" | "find" | "ls" | "rsync" => {
             filesystem_command_candidates(command, args_before, current)
         }
         _ => Ok(Vec::new()),
@@ -679,6 +679,7 @@ fn bash_replacement_candidates(
 fn root_candidates(current: &[u8]) -> Vec<Candidate> {
     [
         "cp",
+        "mv",
         "ssh",
         "exec",
         "rm",
@@ -1042,7 +1043,7 @@ impl<'a> CompletionContext<'a> {
         }) {
             return false;
         }
-        if command == "cp" {
+        if matches!(command, "cp" | "mv") {
             if self.destination_started() && native_copy_source_option(&option_name(arg)) {
                 return false;
             }
@@ -1077,7 +1078,7 @@ impl<'a> CompletionContext<'a> {
     }
 
     fn sources_allowed(&self, command: &str) -> bool {
-        !(command == "cp"
+        !(matches!(command, "cp" | "mv")
             && (self.destination_started()
                 || self.present.contains("mapping")
                 || self.present.contains("src_fd"))
@@ -1151,7 +1152,7 @@ fn filesystem_command_candidates(
         }
     }
     match command {
-        "cp" | "rm" | "clean-partials" | "map" | "find" | "ls"
+        "cp" | "mv" | "rm" | "clean-partials" | "map" | "find" | "ls"
             if context.sources_allowed(command) =>
         {
             complete_path_for(command, &context.options, current, true, false)
@@ -1241,7 +1242,7 @@ fn value_completion(
             b"--on" => Some(ValueCompletion::ReturnName),
             _ => None,
         },
-        "cp" => match option {
+        "cp" | "mv" => match option {
             b"--from" => Some(ValueCompletion::Endpoint(EndpointSyntax::Native)),
             b"--to" => Some(ValueCompletion::NamedOrSshDestination),
             b"--auth-from" => Some(ValueCompletion::AuthFrom),

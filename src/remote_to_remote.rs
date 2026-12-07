@@ -462,6 +462,19 @@ fn settle(mut relay: Relay, settlement: Settlement<'_>) -> Result<i32> {
         None
     };
     debug_assert_eq!(outcome.rejects, settlement_error.is_some());
+    // The destination reports what landed; only the coordinator knows what
+    // it left out, so a run without its final result is not a success.
+    if relay.results.is_some()
+        && relay.coordinator_terminal.is_none()
+        && outcome.results_status == crate::results::Status::Success
+    {
+        relay.error(
+            &format!("the coordinating server on {src_host} sent no final result"),
+            "io",
+        );
+        fail_results(&relay, elapsed_ms);
+        bail!("the coordinating server on {src_host} ended without its results");
+    }
     if let Some(writer) = &relay.results {
         // The destination listed each refusal and failure with its error
         // record; the complaint itself goes to stderr.
@@ -2318,6 +2331,15 @@ fn run_remote(
             "SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST",
             coordinator_target.clone(),
         ));
+    }
+    if args.moving {
+        // A move's copy runs as this machine's syq planned it: options a
+        // server's environment adds, such as --dry-run or --where, would
+        // change it unseen before `syq mv` removes the sources. Empty values
+        // leave the command line unchanged in every release.
+        for (_, variable) in crate::cli::EnvironmentOptions::VARIABLES {
+            internal_environment.push((variable, String::new()));
+        }
     }
     if !args.no_progress && !args.quiet && std::io::stderr().is_terminal() {
         internal_environment.push((

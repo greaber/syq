@@ -603,6 +603,8 @@ fn cancellation_within_a_sibling_batch_leaves_remaining_files_and_drains_account
         retries: AtomicUsize::new(0),
         descendant_failed: AtomicBool::new(false),
         partials_only: false,
+        listed: None,
+        descendant_kept: AtomicBool::new(false),
         #[cfg(target_os = "linux")]
         leaves: Arc::new(crate::rooted::directory_gate::Gate::new(4)),
     });
@@ -667,6 +669,8 @@ fn scan_job(directory: &std::path::Path) -> Arc<DirectoryJob> {
         retries: AtomicUsize::new(0),
         descendant_failed: AtomicBool::new(false),
         partials_only: false,
+        listed: None,
+        descendant_kept: AtomicBool::new(false),
         #[cfg(target_os = "linux")]
         leaves: Arc::new(crate::rooted::directory_gate::Gate::new(4)),
     })
@@ -842,5 +846,110 @@ fn reduced_scans_finish_with_idle_workers_waiting_on_the_queue() {
                 .count(),
             0
         );
+    }
+}
+
+/// A removal limited to an earlier listing removes what the listing holds
+/// and keeps what was created since: a new file and the directories that
+/// hold it, a new directory whole, a named entry that did not exist, and an
+/// entry replaced by one of the other kind. An entry removed meanwhile is
+/// simply gone.
+#[test]
+fn a_listed_removal_keeps_entries_created_since_the_listing() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let base = temp.path();
+    for path in [
+        "tree/a",
+        "tree/sub/b",
+        "tree/sub/deeper/c",
+        "tree/swap",
+        "tree/gone",
+        "alone",
+        "contents/x",
+    ] {
+        let path = base.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"data").unwrap();
+    }
+    fs::create_dir(base.join("tree/empty")).unwrap();
+    let selections = [
+        selector(b"tree", NativeRemoveKind::Directory),
+        selector(b"alone", NativeRemoveKind::Any),
+        selector(b"later", NativeRemoveKind::Any),
+        selector(b"contents", NativeRemoveKind::Contents),
+    ];
+    let run = |dry_run: bool, listed: Option<Arc<Listed>>| {
+        let mut outcomes = Vec::new();
+        remove_listed(
+            Some(base.as_os_str().as_bytes()),
+            None,
+            &selections,
+            false,
+            dry_run,
+            2,
+            listed,
+            &mut |_| Ok(()),
+            &mut |batch| {
+                outcomes.extend(batch);
+                Ok(())
+            },
+        )
+        .unwrap();
+        outcomes
+    };
+    let mut listed = Listed::default();
+    for outcome in run(true, None) {
+        if outcome.disposition == NativeRemoveDisposition::WouldRemove {
+            listed.insert(listed_key(outcome.kind == Some(Kind::Dir), &outcome.path));
+        }
+    }
+
+    fs::write(base.join("tree/sub/new"), b"new").unwrap();
+    fs::create_dir(base.join("tree/fresh")).unwrap();
+    fs::write(base.join("tree/fresh/f"), b"new").unwrap();
+    fs::remove_file(base.join("tree/swap")).unwrap();
+    fs::create_dir(base.join("tree/swap")).unwrap();
+    fs::remove_file(base.join("tree/gone")).unwrap();
+    fs::write(base.join("later"), b"new").unwrap();
+    fs::write(base.join("contents/y"), b"new").unwrap();
+
+    let outcomes = run(false, Some(Arc::new(listed)));
+    let mut kept = outcomes
+        .iter()
+        .filter(|outcome| outcome.disposition == NativeRemoveDisposition::Kept)
+        .map(|outcome| String::from_utf8_lossy(&outcome.path).into_owned())
+        .collect::<Vec<_>>();
+    kept.sort();
+    assert_eq!(
+        kept,
+        [
+            "contents/y",
+            "later",
+            "tree/fresh",
+            "tree/sub/new",
+            "tree/swap"
+        ]
+    );
+    assert!(outcomes
+        .iter()
+        .all(|outcome| outcome.disposition != NativeRemoveDisposition::Failed));
+    for gone in [
+        "tree/a",
+        "tree/sub/b",
+        "tree/sub/deeper",
+        "tree/empty",
+        "alone",
+        "contents/x",
+    ] {
+        assert!(!base.join(gone).exists(), "{gone}");
+    }
+    for stays in [
+        "tree/sub/new",
+        "tree/fresh/f",
+        "tree/swap",
+        "later",
+        "contents/y",
+    ] {
+        assert!(base.join(stays).exists(), "{stays}");
     }
 }

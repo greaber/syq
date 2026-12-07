@@ -3875,7 +3875,7 @@ fn sibling_label(path: &RelativePath, name: &CStr) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn rename_noreplace(
+pub fn rename_noreplace(
     old_parent: RawFd,
     old_name: &CStr,
     new_parent: RawFd,
@@ -3893,7 +3893,7 @@ fn rename_noreplace(
 }
 
 #[cfg(target_os = "macos")]
-fn rename_noreplace(
+pub fn rename_noreplace(
     old_parent: RawFd,
     old_name: &CStr,
     new_parent: RawFd,
@@ -3911,7 +3911,7 @@ fn rename_noreplace(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn rename_noreplace(
+pub fn rename_noreplace(
     _old_parent: RawFd,
     _old_name: &CStr,
     _new_parent: RawFd,

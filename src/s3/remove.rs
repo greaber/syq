@@ -422,7 +422,82 @@ fn finished(
     }
 }
 
+/// For `rm --move-fd`: the keys the selectors select now, then wait for
+/// `syq mv`'s copy. None when the move gave up, so nothing is removed.
+fn list_for_move(args: &Args, fd: i32) -> Result<Option<HashSet<String>>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let keys = runtime.block_on(async {
+        let mut options = args.s3.clone().unwrap();
+        let control = std::sync::Arc::<super::tuning::ControlSamples>::default();
+        let uploads = std::sync::Arc::new(super::cancel::Cancellation::default());
+        let authorization = super::authorization::connect(args, &options).await?;
+        let (client, _, _) =
+            client::connect_authorized(&mut options, control, uploads, authorization.clone(), None)
+                .await?;
+        let progress = Progress::new(false, false, args.width);
+        let mut summary = RmResultRecord {
+            status: crate::results::Status::Success,
+            exit_code: 0,
+            dry_run: true,
+            selectors_total: args.locations.len() as u64,
+            selectors_resolved: 0,
+            selectors_missing: 0,
+            entries_planned: 0,
+            entries_removed: 0,
+            entries_already_absent: 0,
+            entries_failed: 0,
+            errors: 0,
+            elapsed_ms: 0,
+        };
+        let entries = plan(
+            args,
+            &client,
+            options.endpoint.as_deref(),
+            &progress,
+            &mut summary,
+        )
+        .await?;
+        if let Some(authorization) = &authorization {
+            authorization.finish().await?;
+        }
+        anyhow::Ok(entries.into_iter().map(|entry| entry.key).collect())
+    })?;
+    drop(runtime);
+    // The copy can take hours: wait without holding connections.
+    Ok(crate::rm::listed_then_wait(fd)?.then_some(keys))
+}
+
+/// For `rm --move-fd`: split planned entries into those to remove, which
+/// the listing holds, and the keys created since, which stay. A directory
+/// marker stays too while it holds such a key.
+fn split_listed(entries: Vec<Entry>, listed: &HashSet<String>) -> (Vec<Entry>, Vec<String>) {
+    let (listed_entries, new): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|entry| listed.contains(&entry.key));
+    let new = new.into_iter().map(|entry| entry.key).collect::<Vec<_>>();
+    let holding = new
+        .iter()
+        .flat_map(|key| key.match_indices('/').map(|(end, _)| &key[..=end]))
+        .collect::<HashSet<_>>();
+    let remove = listed_entries
+        .into_iter()
+        .filter(|entry| !holding.contains(entry.key.as_str()))
+        .collect();
+    (remove, new)
+}
+
 pub(super) fn run(args: Args) -> Result<i32> {
+    let listed = match args.move_fd {
+        Some(fd) => match list_for_move(&args, fd)? {
+            Some(listed) => Some(listed),
+            None => return Ok(0),
+        },
+        None => None,
+    };
+    let mut kept = crate::rm::Kept::default();
     let writer = crate::results::start(&args, RunMode::Rm)?;
     let mut progress = Progress::new(
         !args.quiet && !args.no_progress && !args.dry_run,
@@ -465,7 +540,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
             if let Some(note) = note.filter(|_| args.verbose > 0 && !args.quiet) {
                 progress.println(&note);
             }
-            let entries = plan(
+            let mut entries = plan(
                 &args,
                 &client,
                 options.endpoint.as_deref(),
@@ -473,6 +548,13 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 &mut summary,
             )
             .await?;
+            if let Some(listed) = &listed {
+                let (remove, new) = split_listed(entries, listed);
+                entries = remove;
+                for key in new {
+                    kept.add(key.as_bytes());
+                }
+            }
             if let Some(authorization) = &authorization {
                 if !args.dry_run {
                     let mut requests = Vec::with_capacity(entries.len());
@@ -605,6 +687,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
             "S3 removal result stream could not be completed"
         );
     }
+    kept.report(args.quiet);
     if !args.quiet {
         progress.println(&format!(
             "{} {} entries, {} missing selectors, {} errors",
@@ -629,6 +712,41 @@ pub(super) fn run(args: Args) -> Result<i32> {
 mod tests {
     use super::*;
     use SourceSelection::{Contents, Directory, File};
+
+    /// A move removes only the keys it listed before its copy. A key added
+    /// since stays, and so does the directory marker above it; other listed
+    /// markers go.
+    #[test]
+    fn a_listed_removal_keeps_keys_created_since_and_their_markers() {
+        let entry = |key: &str| Entry {
+            key: key.to_owned(),
+            version: None,
+            marker: false,
+            selector: 0,
+        };
+        let listed = ["tree/", "tree/a", "tree/sub/", "tree/sub/b", "tree/other/"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let planned = [
+            "tree/",
+            "tree/a",
+            "tree/sub/",
+            "tree/sub/b",
+            "tree/sub/new",
+            "tree/other/",
+            "tree/fresh/",
+        ]
+        .map(entry)
+        .to_vec();
+        let (remove, new) = split_listed(planned, &listed);
+        let remove = remove
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect::<Vec<_>>();
+        assert_eq!(remove, ["tree/a", "tree/sub/b", "tree/other/"]);
+        assert_eq!(new, ["tree/sub/new", "tree/fresh/"]);
+    }
 
     #[test]
     fn selector_keys_distinguish_trees_from_exact_marker_versions() {

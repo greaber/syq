@@ -5909,7 +5909,7 @@ fn mkdir_apply_result(errors: Vec<Option<WireError>>) -> Result<()> {
 /// `./` before it (`./~/x` -> `./~/x`), so it still names a directory called
 /// `~` rather than the home directory.
 /// Trailing-slash semantics are read off the Location before this runs.
-fn clean_root(p: &[u8]) -> PathBytes {
+pub(crate) fn clean_root(p: &[u8]) -> PathBytes {
     let names_home = |path: &[u8]| path == b"~" || path.starts_with(b"~/");
     let absolute = p.starts_with(b"/");
     let mut out: PathBytes = if absolute { b"/".to_vec() } else { Vec::new() };

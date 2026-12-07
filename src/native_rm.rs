@@ -38,10 +38,44 @@ use std::sync::{mpsc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const RMDIR_RETRIES: usize = 3;
+
 // Share short sibling batches as copying does. Large files remain separate
 // jobs: their block reclamation can run outside the directory's inode lock.
 const LEAF_BATCH_FILES: usize = 64;
 const LEAF_BATCH_BYTES: u64 = 128 << 10;
+
+/// The entries a removal may take, listed before something else ran (for
+/// `syq mv`, before its copy): any other entry was created since and is
+/// kept, and so is every directory that then still holds something. Each
+/// entry is a `listed_key` of its path as the removal spells it.
+#[derive(Debug, Default)]
+pub(crate) struct Listed(std::collections::HashSet<[u8; 16]>);
+
+/// An entry's key in a `Listed`: a hash of its path, as removal outcomes
+/// spell it, and of whether it is a directory, so that an entry replaced
+/// by one of the other kind counts as new.
+pub(crate) fn listed_key(directory: bool, path: &[u8]) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&[u8::from(directory)]);
+    hasher.update(path);
+    let mut key = [0; 16];
+    key.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    key
+}
+
+impl Listed {
+    pub(crate) fn insert(&mut self, key: [u8; 16]) {
+        self.0.insert(key);
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &[u8; 16]> {
+        self.0.iter()
+    }
+
+    fn holds(&self, directory: bool, path: &[u8]) -> bool {
+        self.0.contains(&listed_key(directory, path))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Identity {
@@ -385,6 +419,10 @@ struct DirectoryJob {
     retries: AtomicUsize,
     descendant_failed: AtomicBool,
     partials_only: bool,
+    /// The listing this removal is limited to, if any.
+    listed: Option<Arc<Listed>>,
+    /// Something beneath it is kept, so it stays too.
+    descendant_kept: AtomicBool,
     #[cfg(target_os = "linux")]
     leaves: Arc<crate::rooted::directory_gate::Gate>,
 }
@@ -447,6 +485,17 @@ fn endpoint_failure(error: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(crate::fsops::wire_error(&error))
 }
 
+fn kept_outcome(selector: u64, path: PathBytes, kind: Kind) -> NativeRemoveOutcome {
+    NativeRemoveOutcome {
+        selector,
+        path,
+        kind: Some(kind),
+        disposition: NativeRemoveDisposition::Kept,
+        attempts: None,
+        failure: None,
+    }
+}
+
 fn removal_outcome(
     selector: u64,
     path: PathBytes,
@@ -472,6 +521,34 @@ pub(crate) fn remove(
     follow_symlinks: bool,
     dry_run: bool,
     workers: usize,
+    trace: &mut dyn FnMut(Vec<String>) -> Result<()>,
+    sink: &mut dyn FnMut(Vec<NativeRemoveOutcome>) -> Result<()>,
+) -> Result<()> {
+    remove_listed(
+        cwd,
+        root,
+        selections,
+        follow_symlinks,
+        dry_run,
+        workers,
+        None,
+        trace,
+        sink,
+    )
+}
+
+/// `remove`, limited to the entries in `listed` when it is given: others,
+/// created since the listing, are reported as kept, and a directory is
+/// removed only when nothing in it is kept.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn remove_listed(
+    cwd: Option<&[u8]>,
+    root: Option<&[u8]>,
+    selections: &[NativeRemoveSelection],
+    follow_symlinks: bool,
+    dry_run: bool,
+    workers: usize,
+    listed: Option<Arc<Listed>>,
     trace: &mut dyn FnMut(Vec<String>) -> Result<()>,
     sink: &mut dyn FnMut(Vec<NativeRemoveOutcome>) -> Result<()>,
 ) -> Result<()> {
@@ -531,6 +608,32 @@ pub(crate) fn remove(
     }
     sink(selection_outcomes)?;
 
+    // A named entry or directory that the listing does not hold was created
+    // since: keep it whole. A `--srcs-in` directory stays anyway; what it
+    // holds is checked as it is scanned.
+    if let Some(listed) = &listed {
+        let mut kept = Vec::new();
+        resolved.retain(|selected| {
+            let (selector, label, kind) = match selected {
+                ResolvedSelection::Leaf(leaf) => {
+                    (leaf.selector, &leaf.label, leaf.name.identity.kind())
+                }
+                ResolvedSelection::Directory(directory) if directory.remove_selected_directory => {
+                    (directory.selector, &directory.label, Kind::Dir)
+                }
+                _ => return true,
+            };
+            if listed.holds(kind == Kind::Dir, label) {
+                return true;
+            }
+            kept.push(kept_outcome(selector, label.clone(), kind));
+            false
+        });
+        if !kept.is_empty() {
+            sink(kept)?;
+        }
+    }
+
     let tasks = resolved.into_iter().map(|selected| match selected {
         ResolvedSelection::Missing => unreachable!(),
         ResolvedSelection::Leaf(leaf) => Task::Leaf { leaf, parent: None },
@@ -544,6 +647,8 @@ pub(crate) fn remove(
                 .flatten(),
             label: directory.label,
             parent: None,
+            listed: listed.clone(),
+            descendant_kept: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             leaves: Arc::new(crate::rooted::directory_gate::Gate::new(4)),
             remaining: AtomicUsize::new(1),
@@ -729,6 +834,14 @@ fn scan_directory(pool: &Arc<Pool>, job: Arc<DirectoryJob>) {
         {
             continue;
         }
+        if let Some(listed) = &job.listed {
+            let label = join_label(&job.label, &component);
+            if !listed.holds(identity.is_dir(), &label) {
+                job.descendant_kept.store(true, Ordering::SeqCst);
+                pool.outcome(kept_outcome(job.selector, label, identity.kind()));
+                continue;
+            }
+        }
         let name = match component_cstring(&component) {
             Ok(name) => name,
             Err(error) => {
@@ -779,6 +892,8 @@ fn scan_directory(pool: &Arc<Pool>, job: Arc<DirectoryJob>) {
                     removal: (!job.partials_only).then_some(pinned),
                     label,
                     parent: Some(job.clone()),
+                    listed: job.listed.clone(),
+                    descendant_kept: AtomicBool::new(false),
                     #[cfg(target_os = "linux")]
                     leaves: Arc::new(crate::rooted::directory_gate::Gate::new(4)),
                     remaining: AtomicUsize::new(1),
@@ -823,7 +938,13 @@ fn finish_directory(pool: &Arc<Pool>, job: Arc<DirectoryJob>) {
         abandon_directory(pool, &job);
         return;
     }
-    let Some(removal) = &job.removal else {
+    let kept = job.descendant_kept.load(Ordering::SeqCst);
+    if kept {
+        if let Some(parent) = &job.parent {
+            parent.descendant_kept.store(true, Ordering::SeqCst);
+        }
+    }
+    let Some(removal) = job.removal.as_ref().filter(|_| !kept) else {
         finish_parent(pool, &job, job.descendant_failed.load(Ordering::SeqCst));
         return;
     };

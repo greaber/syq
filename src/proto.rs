@@ -361,6 +361,9 @@ pub enum NativeRemoveDisposition {
     Removed,
     AlreadyAbsent,
     Failed,
+    /// Left in place because the listing a removal was limited to did not
+    /// hold it (`NativeRemove::listed`): an entry created since then.
+    Kept,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
@@ -1226,6 +1229,10 @@ pub enum WireRequest<Data> {
         /// Zero selects endpoint-local automatic deletion tuning. Nonzero
         /// counts remain fixed. Helpers enforce matching build identities.
         workers: usize,
+        /// Remove only the entries the `NativeRemoveListed` requests before
+        /// this one named, and directories that are empty then; keep the
+        /// rest. The connection forgets the listing afterwards.
+        listed: bool,
     },
     /// lstat each path; with `follow`, stat through symlinks instead.
     StatMany {
@@ -1706,6 +1713,11 @@ pub enum WireRequest<Data> {
         hash: ContentDigest,
         extents: Vec<SparseExtent>,
     },
+    /// Add entries to the listing that the next `NativeRemove` with
+    /// `listed` is limited to, each by `native_rm::listed_key`. A listing
+    /// larger than one request takes several. Last, so that adding it moved
+    /// no other request's tag.
+    NativeRemoveListed(Vec<[u8; 16]>),
 }
 
 /// A non-fatal scan problem. `path` is where it happened, relative to the
@@ -1929,6 +1941,7 @@ impl Request {
                 | Request::NativeMap(_)
                 | Request::NativeFind(_)
                 | Request::NativeRemove { .. }
+                | Request::NativeRemoveListed(_)
                 | Request::CheckOperatorDirectory { .. }
                 | Request::CheckOperatorDirectoryAncestry { .. }
                 | Request::PrepareDestinationPath { .. }
@@ -2482,6 +2495,7 @@ impl SizeHint for Request {
                     .sum::<usize>()
                     + 64
             }
+            Request::NativeRemoveListed(entries) => entries.len() * 16 + 16,
             Request::ListDir {
                 directory,
                 confined_root,

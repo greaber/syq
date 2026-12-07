@@ -231,6 +231,7 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
         &["syq", "help", ""],
         &[
             "cp",
+            "mv",
             "ssh",
             "exec",
             "rm",

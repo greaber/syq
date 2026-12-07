@@ -711,6 +711,26 @@ fn destination_refusals_and_failures_decide_the_outcome() {
     assert_eq!(settle(relay, settlement(0)).unwrap(), 0);
 }
 
+/// Only the coordinator knows what it left out: a run through a restricted
+/// receiver whose coordinator ended without its final result fails, however
+/// clean the destination's results are, so `syq mv` removes nothing.
+#[test]
+fn a_restricted_copy_without_the_coordinators_final_result_fails() {
+    let (mut stream, expectation) = destination(true);
+    let (file, writer) = results_file();
+    let mut relay = Relay::new(TOKEN, Some(writer), Some(expectation), (false, false));
+    let input = destination_lines(&mut stream, 0);
+    relay_output(input.as_slice(), &mut Vec::new(), &mut None, &mut relay).unwrap();
+    let error = settle(relay, settlement(0)).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("without its results"),
+        "{error:#}"
+    );
+    let terminal = read_records(file).pop().unwrap();
+    assert_eq!(terminal["type"], "result");
+    assert_eq!(terminal["status"], "failed");
+}
+
 fn tagged_path(name: &str) -> serde_json::Value {
     serde_json::json!({"encoding": "utf-8", "value": name})
 }

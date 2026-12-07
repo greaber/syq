@@ -1313,6 +1313,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         .as_ref()
         .map(|authority| crate::restricted::PatchStreamGate::new(authority.clone()));
     let (mut blocks, mut bytes) = (0u64, 0u64);
+    // What `NativeRemoveListed` requests have named for the next removal.
+    let mut removal_listing = crate::native_rm::Listed::default();
     loop {
         let waiting = server_actor.span(crate::transfer_observations::Stage::RequestWait);
         let queued = match reader.recv() {
@@ -1658,6 +1660,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     Err(error) => w.write_msg(&Response::Err(format!("{error:#}")))?,
                 }
             }
+            Request::NativeRemoveListed(entries) => {
+                for entry in entries {
+                    removal_listing.insert(entry);
+                }
+                w.write_msg(&Response::Ok)?;
+            }
             Request::NativeRemove {
                 cwd,
                 root,
@@ -1665,15 +1673,18 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 follow_symlinks,
                 dry_run,
                 workers,
+                listed,
             } => {
+                let listing = std::mem::take(&mut removal_listing);
                 let wref = std::cell::RefCell::new(&mut w);
-                let result = crate::native_rm::remove(
+                let result = crate::native_rm::remove_listed(
                     cwd.as_deref(),
                     root.as_deref(),
                     &selections,
                     follow_symlinks,
                     dry_run,
                     workers,
+                    listed.then(|| std::sync::Arc::new(listing)),
                     &mut |messages| {
                         for part in crate::proto::native_remove_messages(messages, |m| m.len() + 8)
                         {

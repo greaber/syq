@@ -4022,7 +4022,7 @@ impl RestrictedAuthority {
             Request::NativeFind(_) => {
                 bail!("listing is not valid on a restricted destination")
             }
-            Request::NativeRemove { .. } => {
+            Request::NativeRemove { .. } | Request::NativeRemoveListed(_) => {
                 bail!("native removal is not valid on a restricted destination")
             }
             Request::ConfigurePreservation {

@@ -1328,6 +1328,9 @@ mod ssh_persistence;
 #[path = "local/tuning.rs"]
 mod tuning;
 
+#[path = "local/mv.rs"]
+mod mv;
+
 #[path = "local/in_place_update.rs"]
 mod in_place_update;
 #[cfg(target_os = "linux")]

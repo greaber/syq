@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""syq mv against an in-memory S3 bucket on loopback HTTP.
+
+Usage: mv-fixture.py SYQ CASE. Needs no credentials, packages or remote
+services. The bucket keeps whole objects in memory and answers the requests
+these commands make; scripts/test-s3.py covers a real S3 server.
+"""
+import hashlib
+import http.server
+import os
+from pathlib import Path
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.parse
+import uuid
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
+
+import fake_s3
+
+SYQ = str(Path(sys.argv[1]).resolve())
+CASE = sys.argv[2]
+BUCKET = 'bucket'
+OBJECTS = {}
+# Each object's x-amz-meta-* headers, as stored.
+META = {}
+UPLOADS = {}
+# A key whose first download adds another object: (key, data).
+ON_GET = {}
+LOCK = threading.Lock()
+
+
+def etag(data):
+    return '"' + hashlib.md5(data).hexdigest() + '"'
+
+
+def object_headers(key, data):
+    headers = {'ETag': etag(data), 'Last-Modified': 'Sun, 13 Sep 2020 12:26:40 GMT'}
+    headers.update(META.get(key, {}))
+    return headers
+
+
+def metadata(headers):
+    return {name.lower(): value for name, value in headers.items()
+            if name.lower().startswith('x-amz-meta-')}
+
+
+class Handler(fake_s3.Handler):
+    protocol_version = 'HTTP/1.1'
+
+    def target(self):
+        url = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(url.path)
+        assert path == '/' + BUCKET or path.startswith('/' + BUCKET + '/'), path
+        return path[len(BUCKET) + 2:], urllib.parse.parse_qs(url.query, keep_blank_values=True)
+
+    def do_HEAD(self):
+        key, _ = self.target()
+        with LOCK:
+            data = OBJECTS.get(key)
+            headers = object_headers(key, data) if data is not None else None
+        if data is None:
+            self.reply(404)
+            return
+        self.reply(200, headers=headers, length=len(data))
+
+    def do_GET(self):
+        key, query = self.target()
+        if 'list-type' in query:
+            self.list(query)
+            return
+        with LOCK:
+            data = OBJECTS.get(key)
+            headers = object_headers(key, data) if data is not None else None
+            if key in ON_GET:
+                added, contents = ON_GET.pop(key)
+                OBJECTS[added] = contents
+        if data is None:
+            self.reply(404, b'<Error><Code>NoSuchKey</Code></Error>')
+            return
+        if 'Range' in self.headers:
+            start, end = self.headers['Range'].removeprefix('bytes=').split('-')
+            start, end = int(start), min(int(end), len(data) - 1)
+            headers['Content-Range'] = f'bytes {start}-{end}/{len(data)}'
+            self.reply(206, data[start:end + 1], headers)
+        else:
+            self.reply(200, data, headers)
+
+    def list(self, query):
+        prefix = query.get('prefix', [''])[0]
+        delimiter = query.get('delimiter', [''])[0]
+        after = query.get('start-after', [''])[0] or query.get('continuation-token', [''])[0]
+        with LOCK:
+            keys = sorted(key for key in OBJECTS if key.startswith(prefix) and key > after)
+        contents, prefixes = [], []
+        for key in keys:
+            rest = key[len(prefix):]
+            if delimiter and delimiter in rest:
+                common = prefix + rest.split(delimiter)[0] + delimiter
+                if common not in prefixes:
+                    prefixes.append(common)
+                continue
+            with LOCK:
+                data = OBJECTS[key]
+            contents.append(f'<Contents><Key>{escape(key)}</Key><Size>{len(data)}</Size>'
+                            f'<ETag>{escape(etag(data))}</ETag>'
+                            '<LastModified>2020-09-13T12:26:40.000Z</LastModified></Contents>')
+        body = ('<ListBucketResult><IsTruncated>false</IsTruncated>'
+                + ''.join(contents)
+                + ''.join(f'<CommonPrefixes><Prefix>{escape(p)}</Prefix></CommonPrefixes>' for p in prefixes)
+                + f'<KeyCount>{len(contents) + len(prefixes)}</KeyCount></ListBucketResult>')
+        self.reply(200, body.encode())
+
+    def do_PUT(self):
+        key, query = self.target()
+        data = self.body()
+        if 'uploadId' in query:
+            assert not self.headers.get('x-amz-copy-source'), 'part copies are not modeled'
+            with LOCK:
+                UPLOADS[query['uploadId'][0]][int(query['partNumber'][0])] = data
+            self.reply(200, headers={'ETag': etag(data)})
+            return
+        if self.headers.get('x-amz-copy-source'):
+            self.copy(key)
+            return
+        with LOCK:
+            if self.headers.get('If-None-Match') == '*' and key in OBJECTS:
+                self.reply(412, b'<Error><Code>PreconditionFailed</Code></Error>')
+                return
+            OBJECTS[key] = data
+            META[key] = metadata(self.headers)
+        self.reply(200, headers={'ETag': etag(data)})
+
+    def copy(self, key):
+        """CopyObject within this bucket; part copies are not modeled."""
+        source = urllib.parse.unquote(self.headers['x-amz-copy-source'].split('?')[0]).lstrip('/')
+        bucket, _, source = source.partition('/')
+        assert bucket == BUCKET, bucket
+        with LOCK:
+            data = OBJECTS.get(source)
+            if data is None:
+                self.reply(404, b'<Error><Code>NoSuchKey</Code></Error>')
+                return
+            expected = self.headers.get('x-amz-copy-source-if-match')
+            if expected is not None and expected != etag(data):
+                self.reply(412, b'<Error><Code>PreconditionFailed</Code></Error>')
+                return
+            if self.headers.get('x-amz-metadata-directive', 'COPY').upper() == 'REPLACE':
+                META[key] = metadata(self.headers)
+            else:
+                META[key] = dict(META.get(source, {}))
+            OBJECTS[key] = data
+        self.reply(200, f'<CopyObjectResult><ETag>{escape(etag(data))}</ETag>'
+                        '<LastModified>2020-09-13T12:26:40.000Z</LastModified>'
+                        '</CopyObjectResult>'.encode())
+
+    def do_POST(self):
+        key, query = self.target()
+        data = self.body()
+        if 'uploads' in query:
+            upload = uuid.uuid4().hex
+            with LOCK:
+                UPLOADS[upload] = {'meta': metadata(self.headers)}
+            self.reply(200, f'<InitiateMultipartUploadResult><UploadId>{upload}</UploadId>'
+                            '</InitiateMultipartUploadResult>'.encode())
+        elif 'uploadId' in query:
+            with LOCK:
+                parts = UPLOADS.pop(query['uploadId'][0])
+                META[key] = parts.pop('meta')
+                OBJECTS[key] = b''.join(parts[number] for number in sorted(parts))
+                tag = etag(OBJECTS[key])
+            self.reply(200, f'<CompleteMultipartUploadResult><ETag>{escape(tag)}</ETag>'
+                            '</CompleteMultipartUploadResult>'.encode())
+        elif 'delete' in query:
+            names = [element.text or '' for element in ET.fromstring(data).iter()
+                     if element.tag.endswith('Key')]
+            with LOCK:
+                for name in names:
+                    OBJECTS.pop(name, None)
+                    META.pop(name, None)
+            deleted = ''.join(f'<Deleted><Key>{escape(name)}</Key></Deleted>' for name in names)
+            self.reply(200, f'<DeleteResult>{deleted}</DeleteResult>'.encode())
+        else:
+            self.reply(400)
+
+    def do_DELETE(self):
+        key, query = self.target()
+        with LOCK:
+            if 'uploadId' in query:
+                UPLOADS.pop(query['uploadId'][0], None)
+            else:
+                OBJECTS.pop(key, None)
+                META.pop(key, None)
+        self.reply(204)
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+def run(args, data=None, success=True, timeout=60):
+    result = subprocess.run([SYQ, *args], input=data, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=timeout, env=ENV, cwd=TEMP)
+    assert (result.returncode == 0) == success, (args, result.returncode, result.stderr.decode(errors='replace'))
+    return result
+
+
+def connection(port):
+    return ['--s3-endpoint', f'http://127.0.0.1:{port}', '--s3-region', 'us-east-1', '--s3-retries=1']
+
+
+def mv_case(s3):
+    tree = Path(TEMP, 'outgoing')
+    (tree / 'sub').mkdir(parents=True)
+    (tree / 'one').write_bytes(b'first')
+    (tree / 'sub' / 'two').write_bytes(b'second')
+    run(['mv', '--src-dir', 'outgoing', '--to', 's3://bucket', *s3, '--into', 'moved'])
+    assert not tree.exists()
+    assert OBJECTS['moved/outgoing/one'] == b'first'
+    assert OBJECTS['moved/outgoing/sub/two'] == b'second'
+    # And back again: the objects are removed only after the download.
+    run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'moved/outgoing', '--into', 'back'])
+    assert Path(TEMP, 'back', 'outgoing', 'sub', 'two').read_bytes() == b'second'
+    assert not any(key.startswith('moved/outgoing/') for key in OBJECTS), OBJECTS.keys()
+    # A key added under the sources once the copy is downloading stays: the
+    # move lists its sources before the copy and removes only those.
+    OBJECTS['growing/one'] = b'one'
+    ON_GET['growing/one'] = ('growing/added', b'added')
+    result = run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'growing', '--into', 'grown'])
+    assert Path(TEMP, 'grown', 'growing', 'one').read_bytes() == b'one'
+    assert 'growing/one' not in OBJECTS, OBJECTS.keys()
+    assert OBJECTS['growing/added'] == b'added', OBJECTS.keys()
+    assert not Path(TEMP, 'grown', 'growing', 'added').exists()
+    assert b'kept 1 entry added to the sources during the copy' in result.stderr, result.stderr
+    assert b'growing/added' in result.stderr, result.stderr
+    # A named S3 source must say whether it is a prefix, and overlapping keys
+    # in one bucket are refused, before anything is copied.
+    OBJECTS['keep/x'] = b'x'
+    run(['mv', '--from', 's3://bucket', *s3, 'keep/x', '--into', 'local'], success=False)
+    run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'keep', '--to', 's3://bucket',
+         '--into', 'keep/inner'], success=False)
+    assert OBJECTS['keep/x'] == b'x'
+    # Without markers, an empty directory would be removed without reaching
+    # the bucket.
+    (tree / 'empty').mkdir(parents=True)
+    run(['mv', '--src-dir', 'outgoing', '--to', 's3://bucket', *s3, '--into', 'none',
+         '--s3-directory-markers=none'], success=False)
+    assert (tree / 'empty').is_dir()
+    assert not any(key.startswith('none/') for key in OBJECTS), OBJECTS.keys()
+
+    # Between two places in one bucket the copy stays server-side. An
+    # existing object counts as the same only on content evidence: here
+    # syq's metadata gives both the same size and time, so trusting them
+    # would delete the only copy of the new contents.
+    stored = {'x-amz-meta-syq-format': '1', 'x-amz-meta-syq-kind': 'file',
+              'x-amz-meta-syq-mode': '420', 'x-amz-meta-syq-uid': '0', 'x-amz-meta-syq-gid': '0',
+              'x-amz-meta-syq-mtime': '1600000000', 'x-amz-meta-syq-mtime-nsec': '0'}
+    for contents in (b'old!', b'new!'):
+        OBJECTS['pair/x'] = contents
+        META['pair/x'] = dict(stored)
+        run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'pair', '--to', 's3://bucket',
+             '--into', 'kept'])
+        assert OBJECTS['kept/pair/x'] == contents, OBJECTS['kept/pair/x']
+        assert not any(key.startswith('pair/') for key in OBJECTS), OBJECTS.keys()
+
+
+with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
+        Server(('127.0.0.1', 0), Handler) as server:
+    TEMP = str(Path(TEMP).resolve())
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    ENV = {k: v for k, v in os.environ.items() if not k.startswith(('AWS_', 'SYQ_'))}
+    ENV.update(AWS_ACCESS_KEY_ID='test-access', AWS_SECRET_ACCESS_KEY='test-secret',
+               AWS_EC2_METADATA_DISABLED='true', AWS_CONFIG_FILE=os.devnull,
+               AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
+               XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
+    {'mv': mv_case}[CASE](connection(server.server_port))
+    print(f'{CASE}: passed')

@@ -379,4 +379,31 @@ impl Conn for LocalConn {
             sink,
         )
     }
+
+    fn native_remove_listed(
+        &mut self,
+        cwd: Option<&[u8]>,
+        root: Option<&[u8]>,
+        selections: &[NativeRemoveSelection],
+        follow_symlinks: bool,
+        workers: usize,
+        listed: std::sync::Arc<crate::native_rm::Listed>,
+        trace: &mut dyn FnMut(Vec<String>) -> Result<()>,
+        sink: &mut dyn FnMut(Vec<NativeRemoveOutcome>) -> Result<()>,
+    ) -> Result<()> {
+        if self.role != LocalConnectionRole::Control {
+            bail!("native removal is allowed only on the control connection");
+        }
+        crate::native_rm::remove_listed(
+            cwd,
+            root,
+            selections,
+            follow_symlinks,
+            false,
+            workers,
+            Some(listed),
+            trace,
+            sink,
+        )
+    }
 }
