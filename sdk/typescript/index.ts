@@ -72,26 +72,31 @@ function argument(value: unknown): string {
   return value;
 }
 
+const destinationFlags = new Set(["--to", "--into", "--into-new", "--into-existing", "--as", "--as-new", "--as-existing"]);
+
 function argumentsFor(command: Command, fields: object, paths: readonly string[]): string[] {
   const args: string[] = [command];
+  const destination: string[] = [];
   const specs: Record<string, readonly [string, string]> = options[command];
   for (const [key, value] of Object.entries(fields)) {
     if (!Object.hasOwn(specs, key)) throw new TypeError("unknown " + command + " option: " + key);
     if (value === undefined) continue;
     if (key === "mapping" && value === "-") throw new TypeError("mapping needs a manifest file");
     const [flag, kind] = specs[key];
+    const target = command === "cp" && destinationFlags.has(flag) ? destination : args;
     if (kind === "switch") {
       if (typeof value !== "boolean") throw new TypeError(flag + " needs a boolean");
-      if (value) args.push(flag);
+      if (value) target.push(flag);
     } else if (kind === "integer") {
       if (!Number.isSafeInteger(value) || value < 0) throw new TypeError(flag + " needs a nonnegative safe integer");
-      args.push(flag + "=" + value);
+      target.push(flag + "=" + value);
     } else {
       for (const item of kind === "list" && Array.isArray(value) ? value : [value]) {
-        args.push(flag + "=" + argument(item));
+        target.push(flag + "=" + argument(item));
       }
     }
   }
+  args.push(...destination);
   if (command === "cp" || command === "rm") args.push("--results-fd=3");
   else {
     if (!Array.isArray(paths)) throw new TypeError("paths must be an array");
@@ -104,12 +109,15 @@ const statuses = new Map([["success", 0], ["failed", 1], ["aborted", 1], ["parti
 const known = new Set(["run", "result", "error", "progress", "operation_result", "trace",
   "selection_result", "removal_trace", "removal_result", "stream_result", "stream_ready"]);
 
-function validate(event: Event, command: Command, seq: number): void {
+function validate(event: Event, command: Command, seq: number, dryRun: boolean): void {
   if (event.schema !== "syq.automation" || event.schema_version !== 4 || event.seq !== seq ||
       typeof event.type !== "string" || (event.type === "run") !== (seq === 0)) {
     throw new Error("invalid automation envelope at sequence " + seq);
   }
   if (event.type === "run" && event.mode !== command) throw new Error("unexpected run mode");
+  if ((event.type === "run" || event.type === "result") && event.dry_run !== dryRun) {
+    throw new Error(event.type + " dry_run disagrees with " + (event.type === "run" ? "request" : "run"));
+  }
   if (event.type === "result") {
     if (typeof event.status !== "string" || !statuses.has(event.status) ||
         statuses.get(event.status) !== event.exit_code ||
@@ -151,45 +159,74 @@ export class Client {
     return this.run("find", fields, paths, signal);
   }
 
-  private async *run(command: Command, fields: object, paths: readonly string[], signal?: AbortSignal): AsyncGenerator<Event> {
+  private run(command: Command, fields: object, paths: readonly string[], signal?: AbortSignal) {
+    const diagnostics = { tail: Buffer.alloc(0) };
+    const events = this.events(command, fields, paths, diagnostics, signal);
+    return Object.defineProperty(events, "stderr", {
+      get: () => diagnostics.tail.toString(),
+    }) as AsyncGenerator<Event> & { readonly stderr: string };
+  }
+
+  private async *events(command: Command, fields: object, paths: readonly string[],
+                        diagnostics: { tail: Buffer }, signal?: AbortSignal): AsyncGenerator<Event> {
     signal?.throwIfAborted();
     const automation = command === "cp" || command === "rm";
     const args = argumentsFor(command, fields, paths);
+    const dryRun = args.includes("--dry-run");
     const child = spawn(this.syqPath, args, {
       detached: true,
       stdio: ["ignore", automation ? "ignore" : "pipe", "pipe", automation ? "pipe" : "ignore"],
     });
-    let stderr: Buffer = Buffer.alloc(0);
-    child.stderr!.on("data", (chunk: Buffer) => {
-      stderr = Buffer.concat([stderr, chunk]).subarray(-8192);
-    });
-    let closed = false;
     let startError: Error | undefined;
     child.on("error", (error) => { startError = error; });
+    let closed = false;
     const completion = new Promise<number | null>((resolve) => {
       child.once("close", (code) => { closed = true; resolve(startError ? null : code); });
     });
-    function stop() {
-      if (!closed && child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-        }
+    if (!child.stderr) {
+      // Node cannot create stdio when the host runs out of descriptors.
+      await completion;
+      throw new SyqError(startError?.message ?? "missing child stderr", null, "", []);
+    }
+    const records = (automation ? child.stdio[3] : child.stdout) as Readable;
+    child.stderr!.on("data", (chunk: Buffer) => {
+      diagnostics.tail = Buffer.concat([diagnostics.tail, chunk]).subarray(-8192);
+    });
+    let stopping: Promise<void> | undefined;
+    let stopError: Error | undefined;
+    function signalGroup(sig: NodeJS.Signals) {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, sig);
+      } catch (error) {
+        const cause = error as NodeJS.ErrnoException;
+        if (cause.code !== "ESRCH" && cause.code !== "EPERM") stopError = cause;
       }
+    }
+    function stop() {
+      if (closed || stopping) return;
+      signalGroup("SIGTERM");
+      stopping = new Promise((resolve) => {
+        setTimeout(() => {
+          signalGroup("SIGKILL");
+          // A detached descendant may still hold either pipe open.
+          records.destroy();
+          child.stderr!.destroy();
+          resolve();
+        }, 250);
+      });
     }
 
     const errors: Event[] = [];
     let terminal: Event | undefined;
     signal?.addEventListener("abort", stop, { once: true });
     try {
-      const records = (automation ? child.stdio[3] : child.stdout) as Readable;
       let seq = 0;
       for await (const event of parseNDJSON(records)) {
         signal?.throwIfAborted();
         if (automation) {
           if (terminal) throw new Error("record follows terminal result");
-          validate(event, command, seq++);
+          validate(event, command, seq++, dryRun);
           if (event.type === "result") { terminal = event; continue; }
           if (event.type === "error") errors.push(event);
           if (!known.has(event.type as string)) continue;
@@ -209,11 +246,13 @@ export class Client {
       stop();
       const code = await completion;
       signal?.throwIfAborted();
-      throw new SyqError((startError ?? error as Error).message, code, stderr.toString(), errors, terminal);
+      throw new SyqError((startError ?? error as Error).message, code, diagnostics.tail.toString(), errors, terminal);
     } finally {
       signal?.removeEventListener("abort", stop);
       stop();
       await completion;
+      await stopping;
+      if (stopError) throw stopError;
     }
   }
 }

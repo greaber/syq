@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strconv"
 	"syscall"
+	"time"
 	"unicode/utf8"
 )
 
@@ -27,6 +28,11 @@ type Client struct {
 	SyqPath string // Local executable; defaults to SYQ_PATH, then syq on PATH.
 }
 
+// Result contains the last 8 KiB written to stderr by a successful command.
+type Result struct {
+	Stderr string
+}
+
 type SyqError struct {
 	ExitCode int // -1 when no exit status is available
 	Stderr   string
@@ -38,27 +44,28 @@ type SyqError struct {
 func (e *SyqError) Error() string { return fmt.Sprintf("syq: %v", e.Cause) }
 func (e *SyqError) Unwrap() error { return e.Cause }
 
-func (c Client) Copy(ctx context.Context, opts CopyOptions, handle Handler) error {
+func (c Client) Copy(ctx context.Context, opts CopyOptions, handle Handler) (Result, error) {
 	if opts.Mapping == "-" {
-		return errors.New("mapping needs a manifest file")
+		return Result{}, errors.New("mapping needs a manifest file")
 	}
-	return c.run(ctx, "cp", opts, nil, handle)
+	return c.run(ctx, "cp", opts, nil, opts.DryRun, handle)
 }
 
-func (c Client) Rm(ctx context.Context, opts RmOptions, handle Handler) error {
-	return c.run(ctx, "rm", opts, nil, handle)
+func (c Client) Rm(ctx context.Context, opts RmOptions, handle Handler) (Result, error) {
+	return c.run(ctx, "rm", opts, nil, opts.DryRun, handle)
 }
 
-func (c Client) Ls(ctx context.Context, paths []string, opts LsOptions, handle Handler) error {
-	return c.run(ctx, "ls", opts, paths, handle)
+func (c Client) Ls(ctx context.Context, paths []string, opts LsOptions, handle Handler) (Result, error) {
+	return c.run(ctx, "ls", opts, paths, false, handle)
 }
 
-func (c Client) Find(ctx context.Context, paths []string, opts FindOptions, handle Handler) error {
-	return c.run(ctx, "find", opts, paths, handle)
+func (c Client) Find(ctx context.Context, paths []string, opts FindOptions, handle Handler) (Result, error) {
+	return c.run(ctx, "find", opts, paths, false, handle)
 }
 
 func arguments(command string, opts any, paths []string) []string {
 	args := []string{command}
+	var destination []string
 	fields := reflect.ValueOf(opts)
 	for i := 0; i < fields.NumField(); i++ {
 		flag := fields.Type().Field(i).Tag.Get("flag")
@@ -69,7 +76,12 @@ func arguments(command string, opts any, paths []string) []string {
 			}
 		case string:
 			if value != "" {
-				args = append(args, flag+"="+value)
+				switch flag {
+				case "--to", "--into", "--into-new", "--into-existing", "--as", "--as-new", "--as-existing":
+					destination = append(destination, flag+"="+value)
+				default:
+					args = append(args, flag+"="+value)
+				}
 			}
 		case *uint64:
 			if value != nil {
@@ -84,12 +96,12 @@ func arguments(command string, opts any, paths []string) []string {
 		}
 	}
 	if command == "cp" || command == "rm" {
-		return append(args, "--results-fd=3")
+		return append(append(args, destination...), "--results-fd=3")
 	}
 	return append(append(args, "--json", "--"), paths...)
 }
 
-// Keep the end of stderr while os/exec drains it concurrently with the records.
+// Keep the end of stderr while draining it concurrently with the records.
 type stderrTail []byte
 
 func (t *stderrTail) Write(p []byte) (int, error) {
@@ -106,7 +118,10 @@ func (t *stderrTail) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (c Client) run(ctx context.Context, command string, opts any, paths []string, handle Handler) error {
+func (c Client) run(ctx context.Context, command string, opts any, paths []string, dryRun bool, handle Handler) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, &SyqError{ExitCode: -1, Cause: err}
+	}
 	path := c.SyqPath
 	if path == "" {
 		path = os.Getenv("SYQ_PATH")
@@ -114,20 +129,11 @@ func (c Client) run(ctx context.Context, command string, opts any, paths []strin
 	if path == "" {
 		path = "syq"
 	}
-	cmd := exec.CommandContext(ctx, path, arguments(command, opts, paths)...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
-	}
-	var stderr stderrTail
-	cmd.Stderr = &stderr
+	cmd := exec.Command(path, arguments(command, opts, paths)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	reader, writer, err := os.Pipe()
 	if err != nil {
-		return err
+		return Result{}, err
 	}
 	defer reader.Close()
 	automation := command == "cp" || command == "rm"
@@ -136,16 +142,55 @@ func (c Client) run(ctx context.Context, command string, opts any, paths []strin
 	} else {
 		cmd.Stdout = writer
 	}
+	diagnostics, err := cmd.StderrPipe()
+	if err != nil {
+		writer.Close()
+		return Result{}, err
+	}
 	err = cmd.Start()
 	writer.Close()
 	if err != nil {
-		return &SyqError{ExitCode: -1, Cause: err}
+		return Result{}, &SyqError{ExitCode: -1, Cause: err}
 	}
-	waited := false
+
+	var stderr stderrTail
+	drained := make(chan struct{})
+	go func() {
+		io.Copy(&stderr, diagnostics)
+		close(drained)
+	}()
+	lifetime, cancel := context.WithCancel(ctx)
+	finished := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-finished:
+			if lifetime.Err() == nil {
+				return
+			}
+		case <-lifetime.Done():
+		}
+		if !errors.Is(syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM), syscall.ESRCH) {
+			time.Sleep(250 * time.Millisecond)
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		// Detached descendants can hold both pipes open after the group exits.
+		reader.Close()
+		diagnostics.Close()
+	}()
+	wait := func() error {
+		<-drained
+		err := cmd.Wait()
+		close(finished)
+		<-stopped
+		cancel()
+		return err
+	}
 	defer func() {
-		if !waited {
-			cmd.Cancel()
-			cmd.Wait()
+		if cmd.ProcessState == nil { // A handler panicked before Wait.
+			cancel()
+			wait()
 		}
 	}()
 
@@ -153,11 +198,14 @@ func (c Client) run(ctx context.Context, command string, opts any, paths []strin
 	var errorEvents []Event
 	seq := 0
 	parseErr := readRecords(reader, func(event Event) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if automation {
 			if terminal != nil {
 				return errors.New("record follows terminal result")
 			}
-			kind, err := recordType(event, command, seq)
+			kind, err := recordType(event, command, seq, dryRun)
 			if err != nil {
 				return err
 			}
@@ -180,10 +228,9 @@ func (c Client) run(ctx context.Context, command string, opts any, paths []strin
 		return nil
 	})
 	if parseErr != nil {
-		cmd.Cancel()
+		cancel()
 	}
-	waitErr := cmd.Wait()
-	waited = true
+	waitErr := wait()
 	code := cmd.ProcessState.ExitCode()
 	switch {
 	case ctx.Err() != nil:
@@ -198,11 +245,13 @@ func (c Client) run(ctx context.Context, command string, opts any, paths []strin
 		err = errors.New("missing terminal result")
 	default:
 		if terminal != nil && handle != nil {
-			return handle(terminal)
+			if err := handle(terminal); err != nil {
+				return Result{}, err
+			}
 		}
-		return nil
+		return Result{Stderr: string(stderr)}, nil
 	}
-	return &SyqError{ExitCode: code, Stderr: string(stderr), Errors: errorEvents, Result: terminal, Cause: err}
+	return Result{}, &SyqError{ExitCode: code, Stderr: string(stderr), Errors: errorEvents, Result: terminal, Cause: err}
 }
 
 func readRecords(r io.Reader, consume Handler) error {
@@ -230,11 +279,14 @@ func readRecords(r io.Reader, consume Handler) error {
 	}
 }
 
-func recordType(e Event, command string, seq int) (string, error) {
+func recordType(e Event, command string, seq int, dryRun bool) (string, error) {
 	kind, ok := e["type"].(string)
 	if !ok || e["schema"] != "syq.automation" || e["schema_version"] != json.Number("4") ||
 		e["seq"] != json.Number(strconv.Itoa(seq)) || (kind == "run") != (seq == 0) {
 		return "", fmt.Errorf("invalid automation envelope at sequence %d", seq)
+	}
+	if (kind == "run" || kind == "result") && e["dry_run"] != dryRun {
+		return "", fmt.Errorf("%s dry_run disagrees with expected value %t", kind, dryRun)
 	}
 	switch kind {
 	case "run":

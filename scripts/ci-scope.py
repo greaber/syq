@@ -314,8 +314,8 @@ def classify(paths, preparation_only):
         elif path == "sdk/python/native-api.json":
             # This SDK-owned specification is compiled into the Rust CLI.
             native = python_sdk = True
-        elif matches(path, "sdk/python/*"):
-            python_sdk = True
+        elif matches(path, "sdk/typescript/*", "sdk/go/*"):
+            pass
         elif matches(path, "sdk/*"):
             # Files shared across sdk/ can affect the Python SDK.
             python_sdk = True

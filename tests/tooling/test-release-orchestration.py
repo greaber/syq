@@ -174,7 +174,7 @@ class PathScopeTests(Scratch):
     def test_sdk_inputs_and_native_api(self):
         # Documentation exceptions must not hide SDK fixtures, build metadata, or
         # the API specification consumed by the native CLI.
-        for path in ["sdk/python/tests/example.md", "sdk/python/pyproject.toml"]:
+        for path in ["sdk/python/tests/example.md", "sdk/python/pyproject.toml", "sdk/shared.json"]:
             with self.subTest(path=path):
                 self.assertScope(self.scope(path), python_sdk="true")
         self.assertScope(self.scope("docs/mappings.md"), mapping_docs="true", native="false")
@@ -182,6 +182,11 @@ class PathScopeTests(Scratch):
                          native="false", python_sdk="true")
         self.assertScope(self.scope("sdk/python/native-api.json"),
                          native="true", python_sdk="true")
+
+    def test_typescript_and_go_changes_omit_python_sdk(self):
+        for path in ["sdk/typescript/index.ts", "sdk/go/client.go"]:
+            with self.subTest(path=path):
+                self.assertScope(self.scope(path), python_sdk="false")
 
     def test_new_tooling_tests_do_not_select_product_suites(self):
         self.assertScope(self.scope("tests/tooling/test-new.py"), tooling="true",
@@ -507,6 +512,7 @@ class EventScopeTests(Scratch):
                 (("false", "false", "false"), ["theme/docs.js", "book.toml"]),
                 (("false", "false", "false"), ["tests/real-ssh/scenarios.sh", "docs/example.sh"]),
                 (("false", "false", "false"), ["docs/mappings.md", "src/main.rs"]),
+                (("false", "false", "false"), ["sdk/go/client.go", "sdk/typescript/index.ts"]),
                 (("false", "true", "false"), ["sdk/python/native-api.json"]),
                 (("false", "true", "false"), ["sdk/python/src/syq/client.py"]),
                 (("false", "false", "true"), ["tests/tooling/test-installer.py"]),

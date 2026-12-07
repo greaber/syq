@@ -8,10 +8,12 @@ as `preview.mts` at the repository root and run `node preview.mts`.
 import { Client } from "./sdk/typescript/index.ts";
 
 const syq = new Client();
-for await (const event of syq.copy({ src: ["README.md"], into: "backup", dryRun: true })) {
+const run = syq.copy({ src: ["README.md"], into: "backup", dryRun: true });
+for await (const event of run) {
   if (event.type === "trace") console.log(event.action, event.dst);
   if (event.type === "result") console.log(event.files_transferred);
 }
+process.stderr.write(run.stderr);
 ```
 
 `copy(options, signal?)` and `rm(options, signal?)` stream automation events.
@@ -21,8 +23,14 @@ entries with a string `path`. Options use camel case, so `--src-dir` becomes
 results descriptor. Use a file path for a mapping manifest.
 See the [command options](../../docs/commands/index.md).
 
-Iterate to completion to establish success. Copy and removal yield their
-terminal `result` after checking the schema-4 stream and the process exit code.
+The last matching ignore rule wins. The SDK emits `--ignore` and `--ignore-from`
+in the order of the `ignore` and `ignoreFrom` properties, preserving the array
+order within each. Put rules in one ignore file when they need to interleave.
+
+Iterate to completion to establish success. The iterator's `stderr` property
+holds the last 8 KiB of diagnostics, including transport fallback warnings.
+Copy and removal yield their terminal `result` after checking the schema-4
+stream and the process exit code.
 A failed command throws `SyqError`, with `exitCode`, the last 8 KiB of
 `stderr`, parsed `errors`, and the terminal `result` when available. Breaking
 out of the loop or aborting the signal stops the local process group. An
