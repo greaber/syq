@@ -1,6 +1,11 @@
 //! Sparse writes preserve bytes, not an exact source extent layout. Callers
 //! establish the final length separately: skipping trailing zeros cannot grow it.
-use std::{fs::File, io, os::fd::AsRawFd, os::unix::fs::FileExt};
+use std::{
+    fs::File,
+    io,
+    os::fd::AsRawFd,
+    os::unix::fs::{FileExt, MetadataExt},
+};
 
 /// Smallest read length worth probing with `SEEK_DATA`/`SEEK_HOLE`.
 pub(crate) const MIN_SPARSE_PROBE_BYTES: u64 = 4096;
@@ -10,17 +15,6 @@ pub(crate) const MAX_SPARSE_EXTENTS: usize = 256;
 
 const ZERO_CHUNK_BYTES: usize = 64 * 1024;
 static ZEROS: [u8; ZERO_CHUNK_BYTES] = [0u8; ZERO_CHUNK_BYTES];
-
-/// Result of probing `[off, end)` from `off` with `SEEK_DATA`/`SEEK_HOLE`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Extent {
-    /// `[off, next)` is an explicit filesystem hole.
-    Hole(u64),
-    /// `[off, next)` holds allocated data.
-    Data(u64),
-    /// The filesystem does not support `SEEK_DATA`/`SEEK_HOLE`.
-    Unsupported,
-}
 
 /// Summary of the allocated extents inside one requested read interval.
 #[derive(Debug, Eq, PartialEq)]
@@ -59,102 +53,98 @@ pub(crate) fn seek_extent(file: &File, off: u64, whence: i32) -> io::Result<u64>
     }
 }
 
-/// Probe the extent starting at `off` within `[off, end)`. Returns
-/// `UnexpectedEof` when `SEEK_DATA` reports `ENXIO` and the file is shorter
-/// than `end`, so truncated reads are never mistaken for trailing holes.
-pub(crate) fn probe_extent(file: &File, off: u64, end: u64) -> io::Result<Extent> {
-    debug_assert!(off < end);
-    match seek_extent(file, off, libc::SEEK_DATA) {
-        Ok(data) if data > off => Ok(Extent::Hole(data.min(end))),
-        Ok(data) if data == off => match seek_extent(file, off, libc::SEEK_HOLE) {
-            Ok(hole) if hole > off => Ok(Extent::Data(hole.min(end))),
-            Ok(_) => Ok(Extent::Unsupported),
-            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => Ok(Extent::Unsupported),
-            Err(error) if extent_unsupported(&error) => Ok(Extent::Unsupported),
-            Err(error) => Err(error),
-        },
-        Ok(_) => Ok(Extent::Unsupported),
-        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-            if file.metadata()?.len() < end {
-                Err(io::Error::from(io::ErrorKind::UnexpectedEof))
-            } else {
-                Ok(Extent::Hole(end))
-            }
-        }
-        Err(error) if extent_unsupported(&error) => Ok(Extent::Unsupported),
-        Err(error) => Err(error),
+/// Whether the file's logical data is represented by the extents the OS reports.
+pub(crate) fn reliable_extent_map(_file: &File, _metadata: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        _metadata.st_flags() & libc::UF_COMPRESSED == 0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::fsops::file_system_of(_file)
+            .is_ok_and(|fs| crate::fsops::supports_extent_reads(fs.magic()))
     }
 }
 
-/// Discover allocated data extents inside `[off, end)` using `SEEK_DATA` and
-/// `SEEK_HOLE`. Returns `UnexpectedEof` when a trailing `ENXIO` indicates the
-/// file is shorter than `end`.
-pub(crate) fn collect_data_extents(
+#[derive(Default)]
+pub(crate) struct SourceExtents {
+    enabled: Option<bool>,
+    // Only cache data. Reading a stale data extent still returns the current bytes.
+    data: std::ops::Range<u64>,
+}
+
+impl SourceExtents {
+    pub(crate) fn scan(&mut self, file: &File, off: u64, end: u64) -> io::Result<ExtentScan> {
+        if end.saturating_sub(off) < MIN_SPARSE_PROBE_BYTES {
+            return Ok(ExtentScan::Dense);
+        }
+        let enabled = self.enabled.get_or_insert_with(|| {
+            file.metadata().is_ok_and(|md| {
+                // XFS speculative allocation beyond EOF can cover the block count
+                // of a hole. In that case a dense read just misses wire savings.
+                md.blocks().saturating_mul(512) < md.len() && reliable_extent_map(file, &md)
+            })
+        });
+        if !*enabled {
+            return Ok(ExtentScan::Dense);
+        }
+        let scan = collect_data_extents(file, off, end, MAX_SPARSE_EXTENTS, &mut self.data)?;
+        if scan == ExtentScan::Unsupported {
+            *enabled = false;
+        }
+        Ok(scan)
+    }
+}
+
+/// Discover data in [off, end), keeping the full last data extent across ranges.
+fn collect_data_extents(
     file: &File,
     off: u64,
     end: u64,
     max_extents: usize,
+    known_data: &mut std::ops::Range<u64>,
 ) -> io::Result<ExtentScan> {
-    if end <= off || end - off < MIN_SPARSE_PROBE_BYTES {
+    if end.saturating_sub(off) < MIN_SPARSE_PROBE_BYTES {
         return Ok(ExtentScan::Dense);
     }
-    let first_data = match seek_extent(file, off, libc::SEEK_DATA) {
-        Ok(data) if data < off => return Ok(ExtentScan::Dense),
-        Ok(data) if data >= end => return Ok(ExtentScan::Sparse(Vec::new())),
-        Ok(data) => data,
-        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-            return if file.metadata()?.len() < end {
-                Err(io::Error::from(io::ErrorKind::UnexpectedEof))
-            } else {
-                Ok(ExtentScan::Sparse(Vec::new()))
-            };
-        }
-        Err(error) if extent_unsupported(&error) => return Ok(ExtentScan::Unsupported),
-        Err(error) => return Err(error),
-    };
-    let first_hole = match seek_extent(file, first_data, libc::SEEK_HOLE) {
-        Ok(hole) if hole <= first_data => return Ok(ExtentScan::Dense),
-        Ok(hole) if first_data == off && hole >= end => return Ok(ExtentScan::Dense),
-        Ok(hole) => hole.min(end),
-        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => return Ok(ExtentScan::Dense),
-        Err(error) if extent_unsupported(&error) => return Ok(ExtentScan::Unsupported),
-        Err(error) => return Err(error),
-    };
-    if max_extents == 0 {
-        return Ok(ExtentScan::Dense);
-    }
-    let mut extents = vec![(first_data, first_hole)];
-    let mut total_data = first_hole - first_data;
-    let mut pos = first_hole;
+    let mut extents = Vec::new();
+    let mut total_data = 0;
+    let mut pos = off;
     while pos < end {
-        let data = match seek_extent(file, pos, libc::SEEK_DATA) {
-            Ok(data) if data < pos => return Ok(ExtentScan::Dense),
-            Ok(data) if data >= end => break,
-            Ok(data) => data,
-            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                if file.metadata()?.len() < end {
-                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        let start = if known_data.contains(&pos) {
+            pos
+        } else {
+            let data = match seek_extent(file, pos, libc::SEEK_DATA) {
+                Ok(data) if data < pos => return Ok(ExtentScan::Dense),
+                Ok(data) if data >= end => break,
+                Ok(data) => data,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                    if file.metadata()?.len() < end {
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    }
+                    break;
                 }
-                break;
-            }
-            Err(error) if extent_unsupported(&error) => return Ok(ExtentScan::Unsupported),
-            Err(error) => return Err(error),
+                Err(e) if extent_unsupported(&e) => return Ok(ExtentScan::Unsupported),
+                Err(e) => return Err(e),
+            };
+            let hole = match seek_extent(file, data, libc::SEEK_HOLE) {
+                Ok(hole) if hole > data => hole,
+                Ok(_) => return Ok(ExtentScan::Dense),
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => return Ok(ExtentScan::Dense),
+                Err(e) if extent_unsupported(&e) => return Ok(ExtentScan::Unsupported),
+                Err(e) => return Err(e),
+            };
+            *known_data = data..hole;
+            data
         };
-        if extents.len() >= max_extents {
+        let stop = known_data.end.min(end);
+        if (start == off && stop == end) || extents.len() == max_extents {
             return Ok(ExtentScan::Dense);
         }
-        let hole = match seek_extent(file, data, libc::SEEK_HOLE) {
-            Ok(hole) if hole <= data => return Ok(ExtentScan::Dense),
-            Ok(hole) => hole.min(end),
-            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                return Ok(ExtentScan::Dense)
-            }
-            Err(error) if extent_unsupported(&error) => return Ok(ExtentScan::Unsupported),
-            Err(error) => return Err(error),
-        };
-        extents.push((data, hole));
-        total_data += hole - data;
-        pos = hole;
+        extents.push((start, stop));
+        total_data += stop - start;
+        pos = stop;
     }
     let len = end - off;
     let hole_bytes = len - total_data;
@@ -175,50 +165,26 @@ fn write_zeros_at(file: &File, mut offset: u64, mut remaining: u64) -> io::Resul
     Ok(())
 }
 
-fn zero_range_at(file: &File, offset: u64, len: u64) -> io::Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
+/// How to store a hole described by the sender on this destination.
+#[derive(Clone, Copy)]
+pub(crate) enum HoleWrite {
+    Punch,
     #[cfg(target_os = "linux")]
-    {
-        let off = i64::try_from(offset).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
-        let length = i64::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
-        loop {
-            // SAFETY: live descriptor and checked non-negative bounds.
-            let result = unsafe {
-                libc::fallocate(
-                    file.as_raw_fd(),
-                    libc::FALLOC_FL_ZERO_RANGE | libc::FALLOC_FL_KEEP_SIZE,
-                    off,
-                    length,
-                )
-            };
-            if result == 0 {
-                return Ok(());
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if extent_unsupported(&error) {
-                break;
-            }
-            return Err(error);
-        }
-    }
-    write_zeros_at(file, offset, len)
+    AllocateZeros,
+    WriteZeros,
 }
 
-/// Materialize a logical zero range `[offset, offset + len)` without allocating
-/// a full zero buffer.
-///
-/// With `sparse == true`, aligned interior blocks are punched out (clearing any
-/// pre-existing non-zero bytes and freeing disk space) while unaligned edges
-/// are explicitly zeroed. With `sparse == false`, already-unallocated/unwritten
-/// hole extents are left untouched (preserving `fallocate` reservations), while
-/// any allocated extent (such as existing non-zero bytes under `--in-place=update`)
-/// is cleared with `FALLOC_FL_ZERO_RANGE` or positioned zero writes.
-pub(crate) fn write_hole_at(file: &File, offset: u64, len: u64, sparse: bool) -> io::Result<()> {
+impl HoleWrite {
+    pub(crate) fn dense(_file: &File) -> Self {
+        #[cfg(target_os = "linux")]
+        if crate::fsops::can_allocate_zero_range(_file) {
+            return Self::AllocateZeros;
+        }
+        Self::WriteZeros
+    }
+}
+
+pub(crate) fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Result<()> {
     let end = offset
         .checked_add(len)
         .filter(|end| *end <= i64::MAX as u64)
@@ -226,46 +192,44 @@ pub(crate) fn write_hole_at(file: &File, offset: u64, len: u64, sparse: bool) ->
     if len == 0 {
         return Ok(());
     }
-    if sparse {
-        if end > file.metadata()?.len() {
-            // Extend with pwrite rather than set_len so concurrent range writes
-            // cannot shrink the file back to a smaller offset.
-            file.write_all_at(&[0], end - 1)?;
+    match mode {
+        HoleWrite::WriteZeros => return write_zeros_at(file, offset, len),
+        #[cfg(target_os = "linux")]
+        HoleWrite::AllocateZeros => {
+            // ZERO_RANGE allocates holes, clears old in-place bytes, and grows
+            // EOF if needed. Ordinary preallocation alone cannot clear data.
+            return match crate::fsops::fallocate_at(
+                file,
+                libc::FALLOC_FL_ZERO_RANGE,
+                offset as i64,
+                len as i64,
+            ) {
+                Err(e) if extent_unsupported(&e) => write_zeros_at(file, offset, len),
+                result => result,
+            };
         }
-        let block = block_size(file)?;
-        let aligned_start = offset
-            .checked_next_multiple_of(block)
-            .unwrap_or(end)
-            .min(end);
-        let aligned_end = end - (end % block);
-        if aligned_end <= aligned_start {
-            return write_zeros_at(file, offset, len);
-        }
-        if aligned_start > offset {
-            write_zeros_at(file, offset, aligned_start - offset)?;
-        }
-        punch(file, aligned_start, aligned_end - aligned_start)?;
-        if end > aligned_end {
-            write_zeros_at(file, aligned_end, end - aligned_end)?;
-        }
-        return Ok(());
+        HoleWrite::Punch => {}
     }
-    let mut pos = offset;
-    while pos < end {
-        match probe_extent(file, pos, end) {
-            Ok(Extent::Hole(next)) => pos = next,
-            Ok(Extent::Data(next)) => {
-                zero_range_at(file, pos, next - pos)?;
-                pos = next;
-            }
-            Ok(Extent::Unsupported) => return write_zeros_at(file, pos, end - pos),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                // `[pos, file_len)` is already a hole; grow EOF atomically.
-                file.write_all_at(&[0], end - 1)?;
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        }
+    if end > file.metadata()?.len() {
+        // Extend with pwrite rather than set_len so concurrent range writes
+        // cannot shrink the file back to a smaller offset.
+        file.write_all_at(&[0], end - 1)?;
+    }
+    let block = block_size(file)?;
+    let aligned_start = offset
+        .checked_next_multiple_of(block)
+        .unwrap_or(end)
+        .min(end);
+    let aligned_end = end - (end % block);
+    if aligned_end <= aligned_start {
+        return write_zeros_at(file, offset, len);
+    }
+    if aligned_start > offset {
+        write_zeros_at(file, offset, aligned_start - offset)?;
+    }
+    punch(file, aligned_start, aligned_end - aligned_start)?;
+    if end > aligned_end {
+        write_zeros_at(file, aligned_end, end - aligned_end)?;
     }
     Ok(())
 }
@@ -561,6 +525,32 @@ mod tests {
     }
 
     #[test]
+    fn dense_files_and_cached_data_extents_leave_the_seek_position_untouched() {
+        use std::io::{Seek, SeekFrom};
+        let directory = crate::test_support::tempdir().unwrap();
+        let data = vec![0x51; 64 << 10];
+        for sparse in [false, true] {
+            let path = directory.path().join(sparse.to_string());
+            std::fs::write(&path, &data).unwrap();
+            let mut file = File::options().read(true).write(true).open(path).unwrap();
+            if sparse {
+                file.set_len(8 << 20).unwrap();
+            }
+            file.sync_all().unwrap();
+            let mut extents = SourceExtents::default();
+            file.seek(SeekFrom::Start(123)).unwrap();
+            assert_eq!(extents.scan(&file, 0, 8192).unwrap(), ExtentScan::Dense);
+            if sparse {
+                // A short request discovers the whole data extent.
+                assert!(extents.data.end >= 16384);
+                file.seek(SeekFrom::Start(123)).unwrap();
+            }
+            assert_eq!(extents.scan(&file, 8192, 16384).unwrap(), ExtentScan::Dense);
+            assert_eq!(file.stream_position().unwrap(), 123);
+        }
+    }
+
+    #[test]
     fn collect_data_extents_finds_holes_dirty_data_and_rejects_truncation() {
         let directory = crate::test_support::tempdir().unwrap();
         let path = directory.path().join("sparse");
@@ -574,29 +564,42 @@ mod tests {
         set_len(&file, len).unwrap();
         // Pure trailing hole after set_len.
         assert_eq!(
-            collect_data_extents(&file, 0, len, MAX_SPARSE_EXTENTS).unwrap(),
+            collect_data_extents(&file, 0, len, MAX_SPARSE_EXTENTS, &mut (0..0)).unwrap(),
             ExtentScan::Sparse(Vec::new())
         );
         // Unaligned sub-range inside a hole.
         assert_eq!(
-            collect_data_extents(&file, 123, 200_000, MAX_SPARSE_EXTENTS).unwrap(),
+            collect_data_extents(&file, 123, 200_000, MAX_SPARSE_EXTENTS, &mut (0..0)).unwrap(),
             ExtentScan::Sparse(Vec::new())
         );
         // Short read below MIN_SPARSE_PROBE_BYTES skips probing.
         assert_eq!(
-            collect_data_extents(&file, 0, MIN_SPARSE_PROBE_BYTES - 1, MAX_SPARSE_EXTENTS).unwrap(),
+            collect_data_extents(
+                &file,
+                0,
+                MIN_SPARSE_PROBE_BYTES - 1,
+                MAX_SPARSE_EXTENTS,
+                &mut (0..0)
+            )
+            .unwrap(),
             ExtentScan::Dense
         );
         // Reading past EOF fails with UnexpectedEof instead of fabricating zeros.
         assert_eq!(
-            collect_data_extents(&file, len - 4096, len + 4096, MAX_SPARSE_EXTENTS)
-                .unwrap_err()
-                .kind(),
+            collect_data_extents(
+                &file,
+                len - 4096,
+                len + 4096,
+                MAX_SPARSE_EXTENTS,
+                &mut (0..0)
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::UnexpectedEof
         );
         // Dirty (unsynced) non-zero write must be reported as data, never a hole.
         file.write_all_at(&[0x42; 65_536], 1024 * 1024).unwrap();
-        let scan = collect_data_extents(&file, 0, len, MAX_SPARSE_EXTENTS).unwrap();
+        let scan = collect_data_extents(&file, 0, len, MAX_SPARSE_EXTENTS, &mut (0..0)).unwrap();
         let ExtentScan::Sparse(extents) = scan else {
             panic!("expected sparse scan, got {scan:?}");
         };
@@ -606,12 +609,12 @@ mod tests {
             .any(|&(s, e)| s <= 1024 * 1024 && e >= 1024 * 1024 + 65_536));
         // Exceeding max_extents falls back cleanly to dense read.
         assert_eq!(
-            collect_data_extents(&file, 0, len, 0).unwrap(),
+            collect_data_extents(&file, 0, len, 0, &mut (0..0)).unwrap(),
             ExtentScan::Dense
         );
         // Truncating past the single data extent fails with UnexpectedEof.
         assert_eq!(
-            collect_data_extents(&file, 0, len + 8192, MAX_SPARSE_EXTENTS)
+            collect_data_extents(&file, 0, len + 8192, MAX_SPARSE_EXTENTS, &mut (0..0))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::UnexpectedEof
@@ -621,7 +624,7 @@ mod tests {
         std::fs::write(&dense_path, vec![0x7f; 256 * 1024]).unwrap();
         let dense = File::open(&dense_path).unwrap();
         assert_eq!(
-            collect_data_extents(&dense, 0, 256 * 1024, MAX_SPARSE_EXTENTS).unwrap(),
+            collect_data_extents(&dense, 0, 256 * 1024, MAX_SPARSE_EXTENTS, &mut (0..0)).unwrap(),
             ExtentScan::Dense
         );
     }
@@ -643,7 +646,17 @@ mod tests {
                     .open(&path)
                     .unwrap();
                 file.write_all_at(&expected, 0).unwrap();
-                write_hole_at(&file, offset, hole_len, sparse_mode).unwrap();
+                write_hole_at(
+                    &file,
+                    offset,
+                    hole_len,
+                    if sparse_mode {
+                        HoleWrite::Punch
+                    } else {
+                        HoleWrite::dense(&file)
+                    },
+                )
+                .unwrap();
                 expected[offset as usize..(offset + hole_len) as usize].fill(0);
                 assert_eq!(
                     std::fs::read(&path).unwrap(),
@@ -661,7 +674,17 @@ mod tests {
                 .open(&extend_path)
                 .unwrap();
             file.write_all_at(b"head", 0).unwrap();
-            write_hole_at(&file, 4, 2 * 1024 * 1024, sparse_mode).unwrap();
+            write_hole_at(
+                &file,
+                4,
+                2 * 1024 * 1024,
+                if sparse_mode {
+                    HoleWrite::Punch
+                } else {
+                    HoleWrite::dense(&file)
+                },
+            )
+            .unwrap();
             file.sync_all().unwrap();
             let meta = file.metadata().unwrap();
             assert_eq!(meta.len(), 2 * 1024 * 1024 + 4);
@@ -677,7 +700,7 @@ mod tests {
         let ro_path = directory.path().join("readonly");
         std::fs::write(&ro_path, vec![1u8; 128 * 1024]).unwrap();
         let ro = File::open(&ro_path).unwrap();
-        assert!(write_hole_at(&ro, 0, 128 * 1024, true).is_err());
+        assert!(write_hole_at(&ro, 0, 128 * 1024, HoleWrite::Punch).is_err());
         assert_eq!(std::fs::read(&ro_path).unwrap(), vec![1u8; 128 * 1024]);
     }
 }

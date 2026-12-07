@@ -9,6 +9,90 @@ const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 /// (`vouch::replace_required`).
 const UPDATE_IN_PLACE: &str = "update it in place";
 
+/// A single resolved source and this worker's reusable read state.
+struct SourceReader<'a> {
+    cached: &'a mut CachedFile,
+    buffer: &'a mut Option<Vec<u8>>,
+    operation: &'a Arc<crate::transfer_observations::Actor>,
+    #[cfg(target_os = "linux")]
+    preparation: &'a mut crate::read_ahead::ReadAhead,
+}
+
+impl SourceReader<'_> {
+    fn sparse_range(
+        &mut self,
+        off: u64,
+        len: u32,
+    ) -> Result<Option<Vec<crate::proto::SparseExtent>>> {
+        let Some(end) = off
+            .checked_add(u64::from(len))
+            .filter(|end| *end <= i64::MAX as u64)
+        else {
+            return Ok(None);
+        };
+        let crate::sparse::ExtentScan::Sparse(ranges) = self.cached.source_extents(off, end)?
+        else {
+            return Ok(None);
+        };
+        let mut extents = Vec::with_capacity(ranges.len());
+        for (start, stop) in ranges {
+            let mut data = vec![0; (stop - start) as usize];
+            let reading = self
+                .operation
+                .span(crate::transfer_observations::Stage::SourceRead);
+            self.cached.file().read_exact_at(&mut data, start)?;
+            reading.bytes(stop - start);
+            extents.push(crate::proto::SparseExtent {
+                off: (start - off) as u32,
+                data,
+            });
+        }
+        #[cfg(debug_assertions)]
+        record_test_event(
+            "SYQ_TEST_SOURCE_READ_EVENTS",
+            format_args!("read {off} {len}"),
+        )?;
+        Ok(Some(extents))
+    }
+
+    fn dense_block(&mut self, off: u64, len: u32) -> Result<Vec<u8>> {
+        let len = len as usize;
+        let mut data = match self.buffer.take() {
+            Some(mut data) => {
+                data.reserve_exact(len.saturating_sub(data.len()));
+                data.resize(len, 0);
+                data
+            }
+            None => vec![0; len],
+        };
+        if let Err(e) = self.dense_into(&mut data, off) {
+            *self.buffer = Some(data);
+            return Err(e);
+        }
+        Ok(data)
+    }
+
+    fn dense_into(&mut self, data: &mut [u8], off: u64) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        self.preparation
+            .read_exact_at(self.cached.file(), data, off)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let reading = self
+                .operation
+                .span(crate::transfer_observations::Stage::SourceRead);
+            self.cached.file().read_exact_at(data, off)?;
+            reading.bytes(data.len() as u64);
+        }
+        #[cfg(debug_assertions)]
+        record_test_event(
+            "SYQ_TEST_SOURCE_READ_EVENTS",
+            format_args!("read {off} {}", data.len()),
+        )?;
+        Ok(())
+    }
+}
+
 impl FsOps {
     pub fn probe_partial(&mut self, path: &[u8], copy_id: &CopyId) -> Result<Response> {
         let target = self.destination_mutation_target(path)?;
@@ -2350,14 +2434,7 @@ impl FsOps {
                     self.source_content_target(read.source())
                         .map(|_| (Vec::new(), self.observed_payload_hash(&[])))
                 } else {
-                    self.read_range(read.path(), read.source(), read.attempt(), 0, read.len())
-                        .and_then(|response| match response {
-                            Response::Block { data, hash, .. } => Ok((data.into_vec(), hash)),
-                            Response::SparseBlock {
-                                len, hash, extents, ..
-                            } => Ok((crate::proto::expand_sparse(len, extents), hash)),
-                            other => bail!("unexpected response {other:?}"),
-                        })
+                    self.read_small_source(read.path(), read.source(), read.attempt(), read.len())
                 };
                 result
                     .map(|(data, hash)| convert(self, read, data, hash))
@@ -2803,14 +2880,12 @@ impl FsOps {
         if u64::from(len) > MAX_READ_BYTES {
             bail!("read length {len} exceeds the {MAX_READ_BYTES}-byte protocol limit");
         }
-        #[cfg(debug_assertions)]
-        if std::env::var_os("SYQ_TEST_FAIL_READ_RANGE").is_some()
-            || std::env::var_os("SYQ_TEST_FAIL_READ_RANGE_NAME")
-                .is_some_and(|name| resolve(path).file_name() == Some(name.as_os_str()))
+        let path = resolve(path);
+        let mut reader = self.source_reader(&path, source, attempt)?;
+        if let Some(extents) = reader
+            .sparse_range(off, len)
+            .with_context(|| format!("read {} @{off}+{len}", path.display()))?
         {
-            bail!("test read-range failure");
-        }
-        if let Some(extents) = self.try_read_sparse_range(path, source, attempt, off, len)? {
             let hash = if self.hash_policy.transfer_integrity {
                 let _hash = self
                     .operation
@@ -2828,102 +2903,42 @@ impl FsOps {
                 extents,
             });
         }
-        let len = len as usize;
-        let mut data = match self.read_buffer.take() {
-            Some(mut data) => {
-                // Exact, so a slightly longer range does not double the buffer.
-                data.reserve_exact(len.saturating_sub(data.len()));
-                data.resize(len, 0);
-                data
-            }
-            None => vec![0u8; len],
-        };
-        if let Err(error) = self.read_source_into(path, source, attempt, off, &mut data) {
-            self.read_buffer = Some(data);
-            return Err(error);
-        }
-        let hash = if self.hash_policy.transfer_integrity {
-            let _hash = self
-                .operation
-                .span(crate::transfer_observations::Stage::Hashing);
-            self.hash_policy.payload_algorithm().hash(&data)
-        } else {
-            [0; 32]
-        };
+        let data = reader
+            .dense_block(off, len)
+            .with_context(|| format!("read {} @{off}+{len}", path.display()))?;
         Ok(Response::Block {
             off,
-            hash,
+            hash: self.dense_range_hash(&data),
             data: data.into(),
         })
     }
 
-    fn try_read_sparse_range(
+    fn dense_range_hash(&self, data: &[u8]) -> ContentDigest {
+        if self.hash_policy.transfer_integrity {
+            let _hash = self
+                .operation
+                .span(crate::transfer_observations::Stage::Hashing);
+            self.hash_policy.payload_algorithm().hash(data)
+        } else {
+            [0; 32]
+        }
+    }
+
+    /// The batch wire format carries whole files, including their zero bytes.
+    fn read_small_source(
         &mut self,
         path: &[u8],
         source: Option<&RegisteredPath>,
         attempt: u32,
-        off: u64,
         len: u32,
-    ) -> Result<Option<Vec<crate::proto::SparseExtent>>> {
-        let len_u64 = u64::from(len);
-        if len_u64 < crate::sparse::MIN_SPARSE_PROBE_BYTES {
-            return Ok(None);
-        }
-        let Some(end) = off
-            .checked_add(len_u64)
-            .filter(|end| *end <= i64::MAX as u64)
-        else {
-            return Ok(None);
-        };
-        let operation = self.operation.clone();
-        let target = self.source_content_target(source)?;
-        let p = resolve(path);
-        let cached = if let Some((root_id, target)) = target {
-            let relative_bytes = source
-                .expect("rooted source target requires a registered reference")
-                .relative();
-            self.cached_source_read(root_id, relative_bytes, &target, attempt)?
-        } else {
-            self.cached(&p, attempt)?
-        };
-        if !cached.extent_supported() {
-            return Ok(None);
-        }
-        let f = cached.file();
-        let ranges = match crate::sparse::collect_data_extents(
-            f,
-            off,
-            end,
-            crate::sparse::MAX_SPARSE_EXTENTS,
-        )
-        .with_context(|| format!("read {} @{off}+{len}", p.display()))?
-        {
-            crate::sparse::ExtentScan::Dense => return Ok(None),
-            crate::sparse::ExtentScan::Unsupported => {
-                cached.disable_extent_probe();
-                return Ok(None);
-            }
-            crate::sparse::ExtentScan::Sparse(ranges) => ranges,
-        };
-        let mut extents = Vec::with_capacity(ranges.len());
-        for (start, stop) in ranges {
-            let extent_len = (stop - start) as usize;
-            let mut data = vec![0u8; extent_len];
-            let reading = operation.span(crate::transfer_observations::Stage::SourceRead);
-            f.read_exact_at(&mut data, start)
-                .with_context(|| format!("read {} @{off}+{len}", p.display()))?;
-            reading.bytes(extent_len as u64);
-            extents.push(crate::proto::SparseExtent {
-                off: (start - off) as u32,
-                data,
-            });
-        }
-        #[cfg(debug_assertions)]
-        record_test_event(
-            "SYQ_TEST_SOURCE_READ_EVENTS",
-            format_args!("read {off} {len}"),
-        )?;
-        Ok(Some(extents))
+    ) -> Result<(Vec<u8>, ContentDigest)> {
+        let path = resolve(path);
+        let data = self
+            .source_reader(&path, source, attempt)?
+            .dense_block(0, len)
+            .with_context(|| format!("read {} @0+{len}", path.display()))?;
+        let hash = self.dense_range_hash(&data);
+        Ok((data, hash))
     }
 
     /// Keep a `read_range` buffer whose bytes were sent, so the next range
@@ -2948,56 +2963,40 @@ impl FsOps {
         off: u64,
         data: &mut [u8],
     ) -> Result<()> {
+        let path = resolve(path);
+        self.source_reader(&path, source, attempt)?
+            .dense_into(data, off)
+            .with_context(|| format!("read {} @{off}+{}", path.display(), data.len()))
+    }
+
+    fn source_reader(
+        &mut self,
+        path: &Path,
+        source: Option<&RegisteredPath>,
+        attempt: u32,
+    ) -> Result<SourceReader<'_>> {
         #[cfg(debug_assertions)]
         if std::env::var_os("SYQ_TEST_FAIL_READ_RANGE").is_some()
             || std::env::var_os("SYQ_TEST_FAIL_READ_RANGE_NAME")
-                .is_some_and(|name| resolve(path).file_name() == Some(name.as_os_str()))
+                .is_some_and(|name| path.file_name() == Some(name.as_os_str()))
         {
             bail!("test read-range failure");
         }
-        let len = data.len();
-        #[cfg(not(target_os = "linux"))]
-        let operation = self.operation.clone();
-        #[cfg(target_os = "linux")]
-        let mut preparation = std::mem::take(&mut self.read_ahead);
-        let result = (|| {
-            let target = self.source_content_target(source)?;
-            let p = resolve(path);
-            let f = if let Some((root_id, target)) = target {
-                let relative_bytes = source
-                    .expect("rooted source target requires a registered reference")
-                    .relative();
-                self.cached_source_read(root_id, relative_bytes, &target, attempt)?
-                    .file()
-            } else {
-                // This is either a pre-registration test/control operation or the
-                // explicit rsync --insecure-links compatibility path.
-                self.cached(&p, attempt)?.file()
-            };
+        let key = if let Some((root_id, target)) = self.source_content_target(source)? {
+            let relative = source
+                .expect("rooted source target requires a registered reference")
+                .relative();
+            self.cache_registered_source(root_id, relative, &target, attempt)?
+        } else {
+            self.cache_source_path(path, attempt)?
+        };
+        Ok(SourceReader {
+            cached: self.fds.get_mut(&key).unwrap(),
+            buffer: &mut self.read_buffer,
+            operation: &self.operation,
             #[cfg(target_os = "linux")]
-            let read = preparation.read_exact_at(f, data, off);
-            #[cfg(not(target_os = "linux"))]
-            let read = {
-                let reading = operation.span(crate::transfer_observations::Stage::SourceRead);
-                let result = f.read_exact_at(data, off);
-                if result.is_ok() {
-                    reading.bytes(len as u64);
-                }
-                result
-            };
-            read.with_context(|| format!("read {} @{off}+{len}", p.display()))?;
-            #[cfg(debug_assertions)]
-            record_test_event(
-                "SYQ_TEST_SOURCE_READ_EVENTS",
-                format_args!("read {off} {len}"),
-            )?;
-            Ok(())
-        })();
-        #[cfg(target_os = "linux")]
-        {
-            self.read_ahead = preparation;
-        }
-        result
+            preparation: &mut self.read_ahead,
+        })
     }
 
     pub(super) fn write_range(
@@ -4953,11 +4952,6 @@ impl<'a> SeedAccess<'a> {
 #[cfg(target_os = "linux")]
 pub(super) fn preallocate_new_file_on(file: &File, dev: u64, size: u64) -> Result<()> {
     let traits = file_system_traits(file, file_system_key(file, dev));
-    #[cfg(debug_assertions)]
-    let traits = FileSystemTraits {
-        is_nfs: traits.is_nfs || std::env::var_os("SYQ_TEST_DESTINATION_NFS").is_some(),
-        ..traits
-    };
     preallocate_new_file(file, size, traits)
 }
 
@@ -4969,7 +4963,7 @@ pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits
     // NFS writes grow the sidecar naturally, avoiding separate ALLOCATE and
     // SETATTR operations. Unsupported local filesystems retain the portable
     // sparse-sizing fallback.
-    if traits.is_nfs {
+    if traits.skip_nfs_preallocation() {
         return Ok(());
     }
     // Btrfs fallocate disables compression, even when explicitly requested.
@@ -4979,24 +4973,43 @@ pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits
             .set_len(size)
             .context("set compressed destination file length");
     }
-    let fallocate_error = if let Some(raw) = test_fallocate_errno() {
-        Some(io::Error::from_raw_os_error(raw))
-    } else {
-        let length = libc::off_t::try_from(size).context("file is too large to preallocate")?;
-        let result = unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, length) };
-        (result != 0).then(io::Error::last_os_error)
-    };
-    match fallocate_error {
-        None => return Ok(()),
-        Some(error)
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) | Some(libc::EINVAL)
-            ) => {}
-        Some(error) => return Err(error).context("preallocate destination file"),
+    let length = libc::off_t::try_from(size).context("file is too large to preallocate")?;
+    match fallocate_at(f, 0, 0, length) {
+        Ok(()) => return Ok(()),
+        Err(error) if crate::sparse::extent_unsupported(&error) => {}
+        Err(error) => return Err(error).context("preallocate destination file"),
     }
     f.set_len(size)?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+impl FileSystemTraits {
+    fn skip_nfs_preallocation(self) -> bool {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_DESTINATION_NFS").is_some() {
+            return true;
+        }
+        self.is_nfs
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn can_allocate_zero_range(file: &File) -> bool {
+    opened_file_system(file).is_ok_and(|(_, traits)| {
+        traits.file_system_type != 0
+            && !traits.skip_nfs_preallocation()
+            && !traits.uses_btrfs_compression(file)
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn fallocate_at(file: &File, mode: i32, offset: i64, len: i64) -> io::Result<()> {
+    if let Some(errno) = test_fallocate_errno() {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    // SAFETY: the descriptor is live and the caller checked the interval.
+    crate::sys::retry_zero(|| unsafe { libc::fallocate(file.as_raw_fd(), mode, offset, len) })
 }
 
 #[cfg(all(test, target_os = "linux"))]

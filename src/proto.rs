@@ -1147,6 +1147,12 @@ pub(crate) fn validate_sparse_extents(len: u32, extents: &[SparseExtent]) -> io:
             format!("sparse range length {len} exceeds {MAX_READ_BYTES}-byte protocol limit"),
         ));
     }
+    if extents.len() > crate::sparse::MAX_SPARSE_EXTENTS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many sparse extents",
+        ));
+    }
     let mut cursor = 0u64;
     for extent in extents {
         if extent.data.is_empty() {

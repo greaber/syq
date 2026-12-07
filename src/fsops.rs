@@ -42,8 +42,8 @@ pub(crate) use fs_caps::reports_owners_faithfully;
 pub(crate) use fs_caps::type_facts;
 #[cfg(target_os = "linux")]
 pub(crate) use fs_caps::{
-    leases_show_writers, leases_trusted, TypeFacts, FUSE_SUPER_MAGIC, PROC_SUPER_MAGIC,
-    UNKNOWN_TYPE,
+    leases_show_writers, leases_trusted, supports_extent_reads, TypeFacts, FUSE_SUPER_MAGIC,
+    PROC_SUPER_MAGIC, UNKNOWN_TYPE,
 };
 pub(crate) use partial::SeedAccess;
 
@@ -2856,7 +2856,7 @@ impl FsOps {
         }
     }
 
-    fn cached(&mut self, p: &Path, attempt: u32) -> Result<&CachedFile> {
+    fn cache_source_path(&mut self, p: &Path, attempt: u32) -> Result<FdKey> {
         let key = FdKey {
             location: FileLocation::Path(p.to_path_buf()),
             attempt,
@@ -2869,7 +2869,7 @@ impl FsOps {
             self.fds.insert(key.clone(), CachedFile::new(f));
             self.fd_order.push(key.clone());
         }
-        Ok(self.fds.get(&key).unwrap())
+        Ok(key)
     }
 
     fn cache_entry(
@@ -2971,13 +2971,13 @@ impl FsOps {
         Ok((self.fds.get(&key(&found)).unwrap(), found))
     }
 
-    fn cached_source_read(
+    fn cache_registered_source(
         &mut self,
         root_id: RegisteredRootId,
         relative_bytes: &[u8],
         target: &RegisteredSourceTarget,
         attempt: u32,
-    ) -> Result<&CachedFile> {
+    ) -> Result<FdKey> {
         let key = FdKey {
             location: FileLocation::RegisteredSource {
                 root: root_id,
@@ -2997,7 +2997,7 @@ impl FsOps {
             );
             self.fd_order.push(key.clone());
         }
-        Ok(self.fds.get(&key).unwrap())
+        Ok(key)
     }
 
     /// Batches are statted on several threads: on network filesystems each

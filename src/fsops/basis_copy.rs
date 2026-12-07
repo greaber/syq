@@ -34,7 +34,8 @@ pub(super) fn seed(
     len: u64,
     prepare_copy: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let len = len.min(input.metadata()?.len());
+    let metadata = input.metadata()?;
+    let len = len.min(metadata.len());
     #[cfg(all(test, target_os = "linux"))]
     SEEDED.set(len);
     if len == 0 {
@@ -45,12 +46,27 @@ pub(super) fn seed(
         return Ok(());
     }
     prepare_copy()?;
-    copy_data(input, output, 0, len)
+    copy_data(
+        input,
+        output,
+        0,
+        len,
+        crate::sparse::reliable_extent_map(input, &metadata),
+    )
 }
 
 /// Copy the data of `input` between `start` and `end` into `output` at the
 /// same offsets, in the kernel where it can, keeping holes as holes.
-pub(super) fn copy_data(input: &File, output: &File, start: u64, end: u64) -> anyhow::Result<()> {
+pub(super) fn copy_data(
+    input: &File,
+    output: &File,
+    start: u64,
+    end: u64,
+    probe: bool,
+) -> anyhow::Result<()> {
+    if !probe {
+        return buffered(input, output, start, end).map_err(Into::into);
+    }
     // Whole-file copy_file_range can materialize holes on ext4. Discover data
     // extents first; filesystems without SEEK_DATA use bounded sparse writes.
     let len = end;

@@ -1854,7 +1854,8 @@ fn a_reply_byte_limit_stops_the_reader_until_replies_are_taken() {
         std::thread::yield_now();
     }
     std::thread::sleep(std::time::Duration::from_millis(100));
-    assert_eq!(rx.queued_bytes(), 2 << 20);
+    // Both complete frames, including their encoded block headers, are held.
+    assert!(((2 << 20)..(3 << 20)).contains(&rx.queued_bytes()));
     for off in 0..8 {
         assert!(matches!(take(&rx), Response::Block { off: got, .. } if got == off));
     }

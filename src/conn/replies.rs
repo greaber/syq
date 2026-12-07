@@ -22,7 +22,7 @@ use std::time::Duration;
 pub(super) fn file_bytes(response: &crate::proto::Response) -> usize {
     use crate::proto::Response;
     match response {
-        Response::Block { data, .. } => data.len(),
+        Response::Block { data, .. } => data.retained_bytes(),
         Response::SparseBlock { extents, .. } => {
             extents.iter().map(|extent| extent.data.len()).sum()
         }
@@ -173,5 +173,21 @@ impl Drop for Replies {
         if let Some(bytes) = &self.bytes {
             bytes.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn block_charge_includes_unused_backing_capacity() {
+        let mut bytes = Vec::with_capacity(2 << 20);
+        bytes.push(1);
+        let capacity = bytes.capacity();
+        let block = crate::proto::Response::Block {
+            off: 0,
+            hash: [0; 32],
+            data: bytes.into(),
+        };
+        assert_eq!(super::file_bytes(&block), capacity);
     }
 }

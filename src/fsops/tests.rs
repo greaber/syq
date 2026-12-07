@@ -252,6 +252,40 @@ fn selected_hash_is_independent_of_payload_integrity() {
 }
 
 #[test]
+fn small_batch_reads_sparse_sources_without_seeking_extents() {
+    use std::io::Seek;
+    let directory = crate::test_support::tempdir().unwrap();
+    let path = directory.path().join("source");
+    let file = File::create(&path).unwrap();
+    file.set_len(1 << 20).unwrap();
+    file.write_all_at(b"payload", 8192).unwrap();
+    file.sync_all().unwrap();
+    let mut ops = FsOps::new();
+    let response = ops.handle(&Request::ReadSmallBatch(vec![SmallRead {
+        path: path.as_os_str().as_bytes().to_vec(),
+        source: None,
+        attempt: 0,
+        len: 1 << 20,
+    }]));
+    let Response::SmallBlocks(blocks) = response else {
+        panic!("unexpected response {response:?}")
+    };
+    assert_eq!(blocks[0].as_ref().unwrap().data, fs::read(&path).unwrap());
+    // pread leaves the newly opened descriptor at zero; an extent scan
+    // through the isolated data block would leave it at the following hole.
+    assert_eq!(
+        ops.fds
+            .values()
+            .next()
+            .unwrap()
+            .file()
+            .stream_position()
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn range_reads_reuse_a_returned_buffer_after_short_reads_and_errors() {
     let directory = crate::test_support::tempdir().unwrap();
     let path = directory.path().join("source");

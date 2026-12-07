@@ -161,6 +161,11 @@ impl PartialEq<Vec<u8>> for Payload {
     }
 }
 impl Payload {
+    /// Allocation kept live while this payload is in the reply queue.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.storage.bytes.capacity()
+    }
+
     /// Outgoing buffers have offset zero, so returning them to the producer
     /// preserves their allocation. A forwarded received frame is compacted.
     pub(crate) fn into_vec(mut self) -> Vec<u8> {
@@ -333,6 +338,12 @@ pub(super) fn decode_response(mut frame: FrameBuffer) -> io::Result<Budgeted<Res
     let value = match response {
         WireResponse::Block { off, hash, data } => {
             let range = locate_in_frame(&frame, data)?;
+            if range.end != frame.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "trailing bytes after block data",
+                ));
+            }
             Response::Block {
                 off,
                 hash,
@@ -776,8 +787,49 @@ mod tests {
     }
 
     #[test]
+    fn block_decode_requires_data_to_end_at_the_frame_boundary() {
+        for data in [vec![], vec![7; 128]] {
+            let mut frame = postcard::to_stdvec(&Response::Block {
+                off: 0,
+                hash: [0; 32],
+                data: data.into(),
+            })
+            .unwrap();
+            assert!(decode_response(frame.clone().into()).is_ok());
+            frame.push(0);
+            assert!(
+                matches!(decode_response(frame.into()), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+            );
+        }
+    }
+
+    #[test]
+    fn reused_block_frame_retains_the_larger_allocation() {
+        let mut pool = FramePool::default();
+        drop(pool.buffer(2 << 20, true));
+        let wire = postcard::to_stdvec(&Response::Block {
+            off: 0,
+            hash: [0; 32],
+            data: vec![1; MIN_RECYCLED_FRAME].into(),
+        })
+        .unwrap();
+        let mut frame = pool.buffer(wire.len(), true);
+        frame.copy_from_slice(&wire);
+        let Response::Block { data, .. } = decode_response(frame).unwrap().value else {
+            panic!("expected block")
+        };
+        assert_eq!(data.len(), MIN_RECYCLED_FRAME);
+        assert!(data.retained_bytes() >= 2 << 20);
+    }
+
+    #[test]
     fn sparse_extent_validation_and_expansion() {
         use crate::proto::{expand_sparse, validate_sparse_extents, SparseExtent, MAX_READ_BYTES};
+        let fragmented: Vec<_> = (0..257)
+            .map(|off| SparseExtent { off, data: vec![1] })
+            .collect();
+        validate_sparse_extents(257, &fragmented[..256]).unwrap();
+        assert!(validate_sparse_extents(257, &fragmented).is_err());
         validate_sparse_extents(0, &[]).unwrap();
         validate_sparse_extents(8192, &[]).unwrap();
         let valid = vec![

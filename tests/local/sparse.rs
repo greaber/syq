@@ -603,6 +603,48 @@ fn sparse_wire_transport_avoids_shipping_holes_and_preserves_integrity() {
 }
 
 #[test]
+fn sparse_wire_holes_follow_destination_allocation_mode_without_fallocate() {
+    let t = Tmp::new();
+    let len = 64 << 20;
+    let data = write_sparse_extents(
+        &t.path("src"),
+        len,
+        &[(4096, b"start"), (len - 4096, b"end")],
+    );
+    for path in ["ranges", "streaming"] {
+        for sparse in [false, true] {
+            let destination = t.s(&format!("dest-{path}-{sparse}"));
+            let mut command = compat_command();
+            command
+                .args([
+                    "-a",
+                    "--block-size=2M",
+                    &format!("--performance-tuning=copy-path={path}"),
+                ])
+                .env("SYQ_TEST_FALLOCATE_ERRNO", "unsupported");
+            if sparse {
+                command.arg("--sparse");
+            }
+            let out = command.args([&t.s("src"), &destination]).run().unwrap();
+            assert_output_ok(&out);
+            let dst = Path::new(&destination);
+            if sparse {
+                assert_sparse_copy(dst, &data);
+            } else {
+                let file = fs::File::open(dst).unwrap();
+                file.sync_all().unwrap();
+                let allocated = file.metadata().unwrap().blocks() * 512;
+                assert!(
+                    allocated >= len,
+                    "{path}: {allocated} allocated for {len} bytes"
+                );
+                assert!(read(dst) == data);
+            }
+        }
+    }
+}
+
+#[test]
 fn sparse_in_place_update_overwrites_nonzero_data_over_wire() {
     let t = Tmp::new();
     let total_len = 16u64 << 20;

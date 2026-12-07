@@ -7,13 +7,13 @@
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 #[cfg(any(target_os = "linux", test))]
 use {
     std::collections::HashMap,
     std::os::unix::fs::MetadataExt,
-    std::sync::{Arc, Mutex, OnceLock, Weak},
+    std::sync::{Arc, Mutex, Weak},
 };
 
 #[cfg(any(target_os = "linux", test))]
@@ -86,8 +86,8 @@ pub(crate) struct CachedFile {
     _in_use: Option<std::sync::Arc<()>>,
     /// For such a file, the size declared for it (`fsops::stages`).
     declared: Option<u64>,
-    /// Whether `SEEK_DATA`/`SEEK_HOLE` remains worth probing on this file.
-    extent_supported: AtomicBool,
+    source_extents: crate::sparse::SourceExtents,
+    dense_holes: OnceLock<crate::sparse::HoleWrite>,
 }
 
 impl CachedFile {
@@ -98,16 +98,17 @@ impl CachedFile {
             gate: OnceLock::new(),
             _in_use: None,
             declared: None,
-            extent_supported: AtomicBool::new(true),
+            source_extents: Default::default(),
+            dense_holes: OnceLock::new(),
         }
     }
 
-    pub(crate) fn extent_supported(&self) -> bool {
-        self.extent_supported.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn disable_extent_probe(&self) {
-        self.extent_supported.store(false, Ordering::Relaxed);
+    pub(crate) fn source_extents(
+        &mut self,
+        off: u64,
+        end: u64,
+    ) -> io::Result<crate::sparse::ExtentScan> {
+        self.source_extents.scan(&self.file, off, end)
     }
 
     /// A descriptor of a file the receiver holds, `declared` bytes long,
@@ -202,11 +203,23 @@ impl CachedFile {
         let gate = self.write_gate()?;
         #[cfg(any(target_os = "linux", test))]
         let _writer = gate.map(|gate| gate.lock().unwrap());
+        let hole_mode = if sparse {
+            crate::sparse::HoleWrite::Punch
+        } else {
+            *self
+                .dense_holes
+                .get_or_init(|| crate::sparse::HoleWrite::dense(&self.file))
+        };
         let mut cursor = 0u64;
         for (index, extent) in extents.iter().enumerate() {
             let start = u64::from(extent.off);
             if start > cursor {
-                crate::sparse::write_hole_at(&self.file, offset + cursor, start - cursor, sparse)?;
+                crate::sparse::write_hole_at(
+                    &self.file,
+                    offset + cursor,
+                    start - cursor,
+                    hole_mode,
+                )?;
             }
             match &planned {
                 Some(plans) => plans[index].apply(&self.file)?,
@@ -215,7 +228,7 @@ impl CachedFile {
             cursor = start + extent.data.len() as u64;
         }
         if cursor < len {
-            crate::sparse::write_hole_at(&self.file, offset + cursor, len - cursor, sparse)?;
+            crate::sparse::write_hole_at(&self.file, offset + cursor, len - cursor, hole_mode)?;
         }
         Ok(())
     }
