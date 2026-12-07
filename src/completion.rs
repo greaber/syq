@@ -537,7 +537,7 @@ fn candidates(index: usize, words: &[OsString]) -> Result<Vec<Candidate>> {
             management_candidates(command, args_before, current)
         }
         "help" => Ok(help_candidates(args_before, current)),
-        "cp" | "rm" | "clean-partials" | "map" | "find" | "ls" | "rsync" => {
+        "cp" | "rm" | "clean-partials" | "map" | "find" | "ls" | "diff" | "verify" | "rsync" => {
             filesystem_command_candidates(command, args_before, current)
         }
         _ => Ok(Vec::new()),
@@ -685,6 +685,8 @@ fn root_candidates(current: &[u8]) -> Vec<Candidate> {
         "clean-partials",
         "find",
         "ls",
+        "diff",
+        "verify",
         "map",
         "rsync",
         "persist",
@@ -1156,6 +1158,9 @@ fn filesystem_command_candidates(
         {
             complete_path_for(command, &context.options, current, true, false)
         }
+        "diff" | "verify" if context.positional_count < 2 => {
+            Ok(local_path_candidates(current, false))
+        }
         "rsync" => complete_rsync_operand(&context.options, current),
         _ => Ok(Vec::new()),
     }
@@ -1230,6 +1235,11 @@ fn value_completion(
     command_meta: &clap::Command,
 ) -> Option<ValueCompletion> {
     let known = match command {
+        "verify" if matches!(option, b"--sign-key" | b"--verify-key") => {
+            Some(ValueCompletion::LocalPath {
+                directories_only: false,
+            })
+        }
         "ssh" => match option {
             b"--pscope" => Some(ValueCompletion::LocalPath {
                 directories_only: true,

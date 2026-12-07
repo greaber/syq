@@ -219,7 +219,13 @@ impl Digest {
     }
 
     pub fn verify_reader(&self, reader: &mut impl Read) -> Result<()> {
-        let mut hasher = self.algorithm.hasher();
+        self.verify(&self.algorithm.hash_reader(reader)?)
+    }
+}
+
+impl HashAlgorithm {
+    pub fn hash_reader(self, reader: &mut impl Read) -> Result<[u8; 32]> {
+        let mut hasher = self.hasher();
         let mut buffer = vec![0; 1024 * 1024];
         loop {
             let count = reader
@@ -230,7 +236,7 @@ impl Digest {
             }
             hasher.update(&buffer[..count]);
         }
-        self.verify(&hasher.finalize())
+        Ok(hasher.finalize())
     }
 }
 

@@ -1283,6 +1283,8 @@ mod hashing;
 mod late_writes;
 #[path = "local/local_copy_selection.rs"]
 mod local_copy_selection;
+#[path = "local/manifest.rs"]
+mod manifest;
 #[path = "local/map.rs"]
 mod map;
 #[path = "local/metadata.rs"]

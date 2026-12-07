@@ -1276,6 +1276,8 @@ pub(crate) fn command_for_completion(name: &str) -> Option<clap::Command> {
         "rm" => Some(crate::help::filesystem(NativeRmCommand::command())),
         "clean-partials" => Some(crate::help::filesystem(CleanPartialsCommand::command())),
         "map" => Some(crate::help::filesystem(NativeMapCommand::command())),
+        "diff" => Some(crate::manifest::diff_command()),
+        "verify" => Some(crate::manifest::verify_command()),
         "find" => Some(find_command(false)),
         "ls" => Some(find_command(true)),
         _ => None,

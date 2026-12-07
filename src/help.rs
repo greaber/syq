@@ -44,6 +44,8 @@ fn configure_at(mut command: Command, path: &str) -> Command {
             | "syq rm"
             | "syq clean-partials"
             | "syq map"
+            | "syq diff"
+            | "syq verify"
             | "syq find"
             | "syq ls"
             | "syq rsync"
@@ -420,6 +422,8 @@ pub(crate) fn root() -> Command {
         .subcommand(Command::new("exec").about("From a server, run a command on a receiving machine after it approves"))
         .subcommand(Command::new("rm").about("Remove selected files and directory trees"))
         .subcommand(Command::new("clean-partials").about("Delete partial files that interrupted syq copies left in directory trees"))
+        .subcommand(Command::new("diff").about(crate::manifest::DIFF_ABOUT))
+        .subcommand(Command::new("verify").about(crate::manifest::VERIFY_ABOUT))
         .subcommand(Command::new("find").about("List files and directories beneath paths, locally, over SSH, or in S3"))
         .subcommand(Command::new("ls").about("List the entries directly in a directory (find --depth 1)"))
         .subcommand(Command::new("map").about("Print source-to-destination mappings as NDJSON"))

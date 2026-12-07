@@ -31,6 +31,8 @@
   - [clean-partials](commands/clean-partials.md)
   - [find](commands/find.md)
   - [ls](commands/ls.md)
+  - [diff](commands/diff.md)
+  - [verify](commands/verify.md)
   - [map](commands/map.md)
   - [ssh](commands/ssh.md)
   - [exec](commands/exec.md)

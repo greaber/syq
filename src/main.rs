@@ -39,6 +39,7 @@ mod janky_cat;
 #[cfg(target_os = "linux")]
 mod local_copy;
 mod lock_file;
+mod manifest;
 mod mapping;
 mod native_find;
 mod native_map;
@@ -379,6 +380,17 @@ fn run() {
                     crate::output::exit_with(error);
                 }
                 crate::output::exit_on_error(&error, 1, "syq exec");
+            }
+        }
+    }
+    if let Some(name @ ("diff" | "verify")) = argv.get(1).and_then(|arg| arg.to_str()) {
+        match manifest::run(name, &argv[1..]) {
+            Ok(code) => crate::output::exit(code),
+            Err(error) => {
+                if let Some(error) = error.downcast_ref::<clap::Error>() {
+                    crate::output::exit_with(error);
+                }
+                crate::output::exit_on_error(&error, 2, &format!("syq {name}"));
             }
         }
     }
