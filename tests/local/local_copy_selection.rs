@@ -62,7 +62,7 @@ fn cross_fs_copy_selects_medium_files_in_mixed_trees() {
     let modes: &[(&str, &[&str], u64)] = &[
         ("auto", &[], 1),
         ("ranges", &["--performance-tuning=copy-path=ranges"], 0),
-        ("paced", &["--bwlimit=1G"], 0),
+        ("paced", &["--resource-limits=bandwidth=1G"], 0),
         ("inplace", &["--in-place=new"], 1),
     ];
     for &(dst, args, whole) in modes {
