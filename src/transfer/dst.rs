@@ -134,7 +134,7 @@ fn copy(sim: &mut Sim) {
                 attempt: 0,
                 off,
                 hash,
-                data: data.into(),
+                data,
             });
             assert!(matches!(written, Response::Ok), "{written:?}");
         }
