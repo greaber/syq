@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 SCRIPT = SCRIPTS / 'agent-coordination.py'
 sys.path.insert(0, str(SCRIPT.parent))
+from coordination import reviews
 from coordination.store import Store
 
 
@@ -357,7 +358,7 @@ class CoordinationTests(unittest.TestCase):
         self.git('init', '-b', 'master')
         self.git('config', 'user.email', 'test@example.invalid')
         self.git('config', 'user.name', 'Test')
-        (self.cwd / '.gitignore').write_text('/current-plans\n/.worktrees\n/target\n')
+        (self.cwd / '.gitignore').write_text('/current-plans\n/.worktrees\n/target\n__pycache__/\n')
         (self.cwd / 'file').write_text('base\n')
         self.git('add', '.'); self.git('commit', '-m', 'base')
         self.base = self.git('rev-parse', 'HEAD')
@@ -661,6 +662,67 @@ class CoordinationTests(unittest.TestCase):
         entries = [line for line in self.git('worktree', 'list', '--porcelain').splitlines() if line.startswith('worktree ')]
         self.assertEqual(len(entries), 3)  # coordination checkout, implementation, review
 
+        cache = worktree / 'scripts' / '__pycache__'
+        cache.mkdir(parents=True)
+        (cache / 'fixture.pyc').touch()
+        shared_build = self.root / 'build-cache'
+        shared_build.mkdir()
+        (shared_build / 'artifact').touch()
+        (artifact.parent / 'shared').symlink_to(shared_build, target_is_directory=True)
+        completed = self.triage(second, 'complete')
+        self.assertEqual(completed['status'], 'complete')
+        self.assertFalse(worktree.exists(), completed.get('worktree_retained'))
+        self.assertNotIn(str(worktree), self.git('worktree', 'list', '--porcelain'))
+        self.assertTrue((shared_build / 'artifact').is_file())
+        for record in completed['rounds']:
+            self.assertTrue(Path(record['report']).is_file())
+            self.assertTrue(Path(record['disposition']).is_file())
+
+    def test_completion_preserves_worktree_with_local_work(self):
+        self.review_setup()
+        for change in ('tracked', 'staged', 'untracked', 'ignored', 'commit', 'reset', 'branch', 'stash'):
+            with self.subTest(change=change):
+                review = self.wait(self.review())
+                path = Path(review['rounds'][0]['worktree'])
+                if change in ('tracked', 'staged'):
+                    (path / 'file').write_text('keep my changes')
+                    if change == 'staged':
+                        self.git('-C', str(path), 'add', 'file')
+                elif change in ('untracked', 'ignored'):
+                    (path / 'notes').write_text('keep my notes')
+                    if change == 'ignored':
+                        (self.root / 'repo' / '.git' / 'info' / 'exclude').write_text('/notes\n')
+                elif change in ('commit', 'reset'):
+                    self.git('-C', str(path), 'commit', '--allow-empty', '-m', 'reviewer work')
+                    if change == 'reset':
+                        self.git('-C', str(path), 'reset', '--hard', self.sha)
+                elif change == 'branch':
+                    self.git('-C', str(path), 'switch', '-c', 'saved-review')
+                else:
+                    (path / 'file').write_text('stashed review work')
+                    self.git('-C', str(path), 'stash', 'push', '-m', 'review notes')
+                completed = self.triage(review, 'complete')
+                self.assertEqual(completed['status'], 'complete')
+                self.assertTrue(completed['worktree_retained'])
+                self.assertIn(f'worktree {path}\n', self.git('worktree', 'list', '--porcelain'))
+                if change in ('tracked', 'staged'):
+                    self.assertEqual((path / 'file').read_text(), 'keep my changes')
+                if change in ('untracked', 'ignored'):
+                    self.assertEqual((path / 'notes').read_text(), 'keep my notes')
+                if change == 'stash':
+                    self.assertIn('review notes', self.git('stash', 'list'))
+
+    def test_completion_preserves_replacement_checkout_at_the_same_path(self):
+        self.review_setup()
+        review = self.wait(self.review())
+        path = review['rounds'][0]['worktree']
+        reviews.settle(Store(self.state), review['id'])
+        self.git('worktree', 'remove', '--', path)
+        self.git('worktree', 'add', '--detach', path, self.sha)
+        completed = self.triage(review, 'complete')
+        self.assertIn('owner', completed['worktree_retained'])
+        self.assertIn(f'worktree {path}\n', self.git('worktree', 'list', '--porcelain'))
+
     def test_dirty_review_checkout_is_not_discarded(self):
         self.review_setup()
         review = self.wait(self.review())
@@ -691,7 +753,9 @@ class CoordinationTests(unittest.TestCase):
         review = self.wait(self.cmd('review', 'next', review['id'], '--agent', 'implementer'))
         self.assertEqual(review['rounds'][-1]['number'], 3)
         self.advance()
-        self.assertEqual(self.triage(review, 'revise')['status'], 'round_limit')
+        finished = self.triage(review, 'revise')
+        self.assertEqual(finished['status'], 'round_limit')
+        self.assertFalse(Path(review['rounds'][-1]['worktree']).exists(), finished.get('worktree_retained'))
         self.cmd('review', 'next', review['id'], '--agent', 'implementer', code=2)
 
     def test_interactive_reviewer_from_earlier_version_can_finish(self):

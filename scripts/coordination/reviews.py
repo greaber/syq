@@ -232,6 +232,68 @@ def settle(store, review_id):
                  f'retry once it exits (log: {current.get("log")})')
 
 
+def review_worktree_path(common, pr, review_id):
+    return common.parent / '.worktrees' / f'review-{pr}-{review_id[7:]}'
+
+
+def review_owner_file(path):
+    git_dir = run('git', 'rev-parse', '--absolute-git-dir', cwd=path)
+    return Path(git_dir) / 'syq-review-id'
+
+
+def clean_finished_worktree(store, review):
+    if review['status'] not in ('complete', 'round_limit'):
+        return review
+    current = review['rounds'][-1]
+    path = Path(current['worktree'])
+    repo = review['repo']
+    try:
+        group = current.get('pid')
+        if group is not None:
+            poll(lambda: None if alive(group) else True, SETTLE_SECONDS,
+                 lambda: f'Waiting for reviewer process group {group} to exit before cleanup',
+                 lambda: f'Reviewer process group {group} is still running')
+        elif review['running']:
+            raise Error('The interactive reviewer is still running')
+
+        common = Path(run('git', 'rev-parse', '--path-format=absolute', '--git-common-dir', cwd=repo))
+        if (path != review_worktree_path(common, review['pr'], review['id']) or path.resolve() != path
+                or store.root.is_relative_to(path)):
+            raise Error('The checkout path is not a disposable review worktree')
+        if (run('git', 'branch', '--show-current', cwd=path)
+                or run('git', 'rev-parse', 'HEAD', cwd=path) != current['sha']):
+            raise Error('The checkout is no longer detached at the reviewed commit')
+        heads = {r['sha'] for r in review['rounds'] if r['worktree'] == str(path)}
+        if set(run('git', 'reflog', 'show', '--format=%H', 'HEAD', cwd=path).splitlines()) - heads:
+            raise Error('The checkout history contains another commit')
+        # Stashes are shared between worktrees. A stash based on a reviewed commit could be ours.
+        parents = run('git', 'stash', 'list', '--format=%P', cwd=path).splitlines()
+        if any(line.partition(' ')[0] in heads for line in parents):
+            raise Error('A retained stash is based on a reviewed commit')
+        changes = run('git', 'status', '--porcelain', '--untracked-files=normal',
+                      '--ignored=matching', '--ignore-submodules=none', cwd=path).splitlines()
+        disposable = {'!! target/', '!! __pycache__/'}
+        if (path / 'target').is_symlink():
+            disposable.add('!! target')
+        plans = path / 'current-plans'
+        if plans.is_symlink() and plans.readlink() == common.parent / 'current-plans':
+            disposable.add('!! current-plans')
+        for change in changes:
+            if change in disposable or (change.startswith('!! ') and change.endswith('/__pycache__/')):
+                continue
+            raise Error(f'The checkout contains local work ({change})')
+        # worktree add creates a fresh Git administration directory, even when reusing a path.
+        owner = review_owner_file(path)
+        if not owner.is_file() or owner.read_text() != review['id']:
+            raise Error('The checkout has no matching review owner')
+        run('git', 'worktree', 'remove', '--', str(path), cwd=repo)
+    except (Error, OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        # The disposition is already durable. Report the reason for retaining the checkout.
+        with store.locked() as state:
+            get(state, review['id'])['worktree_retained'] = str(exc)
+    return status(store, review['id'])
+
+
 def launch(store, review_id, snap, allow_unchanged=False):
     with store.locked() as state:
         review = get(state, review_id)
@@ -255,7 +317,7 @@ def launch(store, review_id, snap, allow_unchanged=False):
         common = (Path(review['repo']) / run('git', 'rev-parse', '--git-common-dir', cwd=review['repo'])).resolve()
         previous_path = next((Path(r['worktree']) for r in reversed(review['rounds'])
                               if Path(r['worktree']).exists()), None)
-        path = previous_path or common.parent / '.worktrees' / f'review-{snap["pr"]}-{review_id[7:]}'
+        path = previous_path or review_worktree_path(common, snap['pr'], review_id)
         current = {**snap, 'number': number, 'worktree': str(path), 'status': 'starting'}
         review.pop('reason', None)
         review['rounds'].append(current)
@@ -266,6 +328,7 @@ def launch(store, review_id, snap, allow_unchanged=False):
         run('git', 'fetch', snap['base_fetch_url'], snap['base'], cwd=copy['repo'])
         if previous_path is None:
             run('git', 'worktree', 'add', '--detach', str(path), snap['sha'], cwd=copy['repo'])
+            review_owner_file(path).write_text(review_id)
         else:
             if Path(run('git', 'rev-parse', '--show-toplevel', cwd=path)).resolve() != path.resolve():
                 raise Error('Review worktree no longer identifies its recorded checkout')
@@ -595,8 +658,8 @@ def triage(store, args):
             review['status'] = 'starting'
         result = view(review)
     if result['status'] == 'starting':
-        return launch(store, args.id, snap)
-    return result
+        result = launch(store, args.id, snap)
+    return clean_finished_worktree(store, result)
 
 
 def next_round(store, review_id, agent, allow_unchanged=False):
@@ -613,7 +676,7 @@ def next_round(store, review_id, agent, allow_unchanged=False):
         if review['status'] != copy['status']:
             raise Error('Review state changed')
         review['status'] = 'starting'
-    return launch(store, review_id, snap, allow_unchanged)
+    return clean_finished_worktree(store, launch(store, review_id, snap, allow_unchanged))
 
 
 def wait(store, review_id, timeout):
