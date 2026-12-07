@@ -536,13 +536,13 @@ pub(crate) fn configured_endpoint(
     shared: &aws_types::SdkConfig,
     explicit: Option<String>,
 ) -> Option<String> {
-    let endpoint = explicit
-        .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
-        .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
-    // Resolve service-profile endpoints before the profile-wide fallback, just
-    // as the SDK does. The recovery identity must name the same provider that
-    // receives requests, including when two profiles use the same bucket/key.
-    endpoint
+    // Explicit CLI flags always win. Otherwise let the SDK's loaded service
+    // config resolve AWS_ENDPOINT_URL_S3, AWS_ENDPOINT_URL, and service or
+    // profile endpoint_url so AWS_IGNORE_CONFIGURED_ENDPOINT_URLS and
+    // ignore_configured_endpoint_urls are respected. The recovery identity
+    // must name the same provider that receives requests, including when two
+    // profiles use the same bucket/key.
+    explicit
         .or_else(|| {
             shared.service_config().and_then(|service| {
                 service.load_config(

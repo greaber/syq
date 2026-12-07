@@ -565,3 +565,105 @@ fn object_stream_signal_removes_partial_download() {
         assert_eq!(std::fs::read(temp.path().join("out")).unwrap(), b"previous");
     }
 }
+
+#[test]
+fn object_stream_respects_aws_ignore_configured_endpoint_urls() {
+    let temp = test_support::tempdir().unwrap();
+    let path = temp.path();
+    std::fs::write(path.join("source"), b"ignored-env-endpoint").unwrap();
+    let stored_bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stored = stored_bytes.clone();
+    let dest = Server::responding(move |headers, body| {
+        if !headers.starts_with("PUT ") || !headers.contains(" /dest/object") {
+            return object_response(403, b"");
+        }
+        let (data, response) = s3_put(headers, body, false, false);
+        *stored.lock().unwrap() = data;
+        response
+    });
+    let certificates = path.join("ca.pem");
+    std::fs::write(&certificates, &dest.ca).unwrap();
+
+    // Without AWS_IGNORE_CONFIGURED_ENDPOINT_URLS, the stale HTTP env endpoint
+    // is read and rejected by service_url before any request is attempted.
+    let rejected = dest
+        .command(path, &certificates)
+        .env("AWS_ENDPOINT_URL_S3", "http://stale.example")
+        .env("AWS_ENDPOINT_URL", "http://stale.example")
+        .env_remove("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS")
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        .env_remove("AWS_SESSION_TOKEN")
+        .env("AWS_CONFIG_FILE", path.join("missing-config"))
+        .env("AWS_SHARED_CREDENTIALS_FILE", path.join("missing-creds"))
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .args([
+            "cp",
+            "--object-stream",
+            "--from",
+            "s3://src/obj",
+            "--to",
+            "gs://dst/obj",
+        ])
+        .capture_output()
+        .unwrap();
+    assert!(!rejected.status.success(), "{rejected:?}");
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("storage endpoint requires HTTPS"),
+        "expected env endpoint to be picked up: {stderr}"
+    );
+
+    // With AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true, the stale env endpoints
+    // are ignored completely (fails locally on missing credentials, never hits
+    // service_url rejection for http://stale.example).
+    let ignored = dest
+        .command(path, &certificates)
+        .env("AWS_ENDPOINT_URL_S3", "http://stale.example")
+        .env("AWS_ENDPOINT_URL", "http://stale.example")
+        .env("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true")
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        .env_remove("AWS_SESSION_TOKEN")
+        .env("AWS_CONFIG_FILE", path.join("missing-config"))
+        .env("AWS_SHARED_CREDENTIALS_FILE", path.join("missing-creds"))
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .args([
+            "cp",
+            "--object-stream",
+            "--from",
+            "s3://src/obj",
+            "--to",
+            "gs://dst/obj",
+        ])
+        .capture_output()
+        .unwrap();
+    assert!(!ignored.status.success(), "{ignored:?}");
+    let stderr = String::from_utf8_lossy(&ignored.stderr);
+    assert!(
+        !stderr.contains("storage endpoint requires HTTPS"),
+        "stale env endpoint was not ignored: {stderr}"
+    );
+
+    // Explicit --dest-endpoint still overrides AWS_IGNORE_CONFIGURED_ENDPOINT_URLS.
+    let explicit = dest
+        .command(path, &certificates)
+        .env("AWS_ENDPOINT_URL_S3", "http://stale.example")
+        .env("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true")
+        .env("AWS_ACCESS_KEY_ID", "key")
+        .env("AWS_SECRET_ACCESS_KEY", "secret")
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .args([
+            "cp",
+            "source",
+            "--to",
+            "s3://dest/object",
+            "--dest-endpoint",
+            &dest.url(),
+        ])
+        .capture_output()
+        .unwrap();
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert_eq!(*stored_bytes.lock().unwrap(), b"ignored-env-endpoint");
+}

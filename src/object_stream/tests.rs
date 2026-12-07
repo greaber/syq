@@ -61,6 +61,8 @@ fn gcs_alias_names_the_standard_scheme() {
     for argv in [
         vec!["cp", "file", "--to", "gcs://bucket/key"],
         vec!["cp", "--from", "gcs://bucket/key", "--as", "out"],
+        vec!["cp", "file", "--to", "gcs://bucket"],
+        vec!["cp", "--from", "gcs://bucket", "--as", "out"],
     ] {
         let failure =
             crate::cli::Args::parse_args(&argv.into_iter().map(Into::into).collect::<Vec<_>>())

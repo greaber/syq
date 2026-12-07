@@ -183,12 +183,13 @@ impl S3Object {
                         .map_err(|e| status_error("PUT", e))
                 })
                 .await?;
-            let sent = source.checksums.expect("single PUT checksum").object();
+            let (sent, _) = source.checksums.expect("single PUT checksum").finish();
             return native.confirm(
                 "PUT",
                 &sent,
                 response.checksum_crc64_nvme(),
                 response.checksum_crc32(),
+                true,
             );
         }
         let part_size = min_part.max(length.div_ceil(10_000));
@@ -213,11 +214,11 @@ impl S3Object {
             .context("missing S3 upload ID")?;
         unfinished.start(self, &id);
         input.checksums = Some(Checksums::new(native, true));
-        match self.upload_parts(input, &id, part_size, native).await {
-            Ok(()) => {
-                unfinished.finish();
-                Ok(())
-            }
+        match self
+            .upload_parts(input, &id, part_size, native, unfinished)
+            .await
+        {
+            Ok(()) => Ok(()),
             Err(failure) => Err(unfinished.abort(failure).await),
         }
     }
@@ -245,6 +246,7 @@ impl S3Object {
         id: &str,
         part_size: u64,
         native: Native,
+        unfinished: &Unfinished,
     ) -> Result<()> {
         let mut parts = Vec::new();
         while source.remaining > 0 {
@@ -276,6 +278,7 @@ impl S3Object {
                 &sent,
                 response.checksum_crc64_nvme(),
                 response.checksum_crc32(),
+                false,
             )?;
             let part = CompletedPart::builder()
                 .part_number(n)
@@ -290,7 +293,8 @@ impl S3Object {
             source = next;
         }
         source.check_unchanged()?;
-        let object = source.checksums.expect("multipart checksums").object();
+        let (object, composite) = source.checksums.expect("multipart checksums").finish();
+        let composite = composite.expect("multipart composite checksum");
         let mut complete = self
             .client
             .complete_multipart_upload()
@@ -303,8 +307,8 @@ impl S3Object {
                     .build(),
             );
         // S3 checks a full-object CRC64NVME against the assembled parts. A
-        // directory bucket's CRC32 is composite: S3 checked each part above,
-        // and completion matches each part's checksum.
+        // directory bucket's CRC32 is composite: S3 checks each part above and
+        // returns the multipart checksum on completion.
         if native == Native::Crc64Nvme {
             complete = complete
                 .checksum_type(ChecksumType::FullObject)
@@ -314,14 +318,26 @@ impl S3Object {
             .send()
             .await
             .map_err(|e| status_error("CompleteMultipartUpload", e))?;
-        if native == Native::Crc64Nvme {
-            native.confirm(
-                "CompleteMultipartUpload",
-                &object,
-                response.checksum_crc64_nvme(),
-                None,
-            )?;
-        }
+        // Completion already committed the object on the server, so never
+        // call AbortMultipartUpload if the returned checksum check fails.
+        unfinished.finish();
+        let expected = match (native, response.checksum_type()) {
+            (Native::Crc64Nvme, None | Some(ChecksumType::FullObject)) => object.as_str(),
+            (Native::Crc32, Some(ChecksumType::FullObject)) => object.as_str(),
+            (Native::Crc32, None | Some(ChecksumType::Composite)) => composite.as_str(),
+            (_, Some(other)) => bail!(
+                "destination S3 CompleteMultipartUpload returned unexpected checksum type {}; \
+                 the destination may already contain the uploaded object",
+                other.as_str()
+            ),
+        };
+        native.confirm(
+            "CompleteMultipartUpload",
+            expected,
+            response.checksum_crc64_nvme(),
+            response.checksum_crc32(),
+            true,
+        )?;
         Ok(())
     }
 }
@@ -381,27 +397,36 @@ impl Native {
         sent: &str,
         crc64nvme: Option<&str>,
         crc32: Option<&str>,
+        committed: bool,
     ) -> Result<()> {
         let (name, stored) = match self {
             Self::Crc64Nvme => ("CRC64NVME", crc64nvme),
             Self::Crc32 => ("CRC32", crc32),
         };
+        let published = if committed {
+            "; the destination may already contain the uploaded object"
+        } else {
+            ""
+        };
         match stored {
             Some(stored) if stored == sent => Ok(()),
-            Some(_) => bail!("destination S3 {operation} checksum differs from source"),
+            Some(_) => bail!("destination S3 {operation} checksum differs from source{published}"),
             None => bail!(
-                "destination S3 {operation} returned no {name} checksum; it may not support upload checksums"
+                "destination S3 {operation} returned no {name} checksum; \
+                 it may not support upload checksums{published}"
             ),
         }
     }
 }
 
 /// Checksums of the source bytes released to an S3 upload, for the whole
-/// object and for the current multipart part.
+/// object, the current multipart part, and the multipart composite checksum.
 pub(super) struct Checksums {
     native: Native,
     object: Box<dyn HttpChecksum>,
     part: Option<Box<dyn HttpChecksum>>,
+    composite: Option<Box<dyn HttpChecksum>>,
+    parts: usize,
 }
 
 impl Checksums {
@@ -410,6 +435,8 @@ impl Checksums {
             native,
             object: native.hasher(),
             part: multipart.then(|| native.hasher()),
+            composite: multipart.then(|| native.hasher()),
+            parts: 0,
         }
     }
 
@@ -423,11 +450,24 @@ impl Checksums {
     /// The finished part's checksum, starting the next part's.
     fn part(&mut self) -> String {
         let next = self.native.hasher();
-        encoded(self.part.replace(next).expect("multipart checksum"))
+        let raw = self
+            .part
+            .replace(next)
+            .expect("multipart checksum")
+            .finalize();
+        if let Some(composite) = &mut self.composite {
+            composite.update(&raw);
+        }
+        self.parts += 1;
+        aws_smithy_types::base64::encode(raw)
     }
 
-    fn object(self) -> String {
-        encoded(self.object)
+    fn finish(self) -> (String, Option<String>) {
+        let full = encoded(self.object);
+        let composite = self
+            .composite
+            .map(|checksum| format!("{}-{}", encoded(checksum), self.parts));
+        (full, composite)
     }
 }
 
@@ -537,6 +577,10 @@ mod tests {
         Unchecked,
         /// The service stores the bytes but returns no checksum.
         Silent,
+        /// Parts succeed, then CompleteMultipartUpload returns a wrong checksum.
+        BadComplete,
+        /// Parts succeed, then CompleteMultipartUpload returns no checksum.
+        SilentComplete,
     }
 
     // Method, path and query, and lowercase header names and values.
@@ -545,6 +589,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct Upload {
         parts: Vec<Vec<u8>>,
+        part_checksums: Vec<Vec<u8>>,
+        checksum_name: Option<String>,
         requests: Vec<Request>,
         // Without a status, a GET of the object is denied, as in a
         // write-only bucket.
@@ -578,13 +624,17 @@ mod tests {
         }
     }
 
-    fn checksum(name: &str, data: &[u8]) -> String {
+    fn raw_checksum(name: &str, data: &[u8]) -> Vec<u8> {
         let algorithm = name.strip_prefix("x-amz-checksum-").unwrap();
         let mut checksum = aws_smithy_checksums::ChecksumAlgorithm::from_str(algorithm)
             .unwrap()
             .into_impl();
         checksum.update(data);
-        encoded(checksum)
+        checksum.finalize().to_vec()
+    }
+
+    fn checksum(name: &str, data: &[u8]) -> String {
+        aws_smithy_types::base64::encode(raw_checksum(name, data))
     }
 
     fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -648,18 +698,23 @@ mod tests {
                                     .filter(|(name, _)| name.starts_with("x-amz-checksum-"))
                                     .cloned(),
                             );
-                            if fault != Fault::None && !data.is_empty() {
+                            if matches!(fault, Fault::Corrupt | Fault::Unchecked | Fault::Silent)
+                                && !data.is_empty()
+                            {
                                 data[0] ^= 1;
                             }
                             let [(name, value)] = sent.as_slice() else {
                                 panic!("{method} {uri} sent checksums {sent:?}");
                             };
-                            let stored = checksum(name, &data);
+                            let raw = raw_checksum(name, &data);
+                            let stored = aws_smithy_types::base64::encode(&raw);
                             if fault == Fault::Corrupt && *value != stored {
                                 let (code, body) = bad_digest();
                                 status = code;
                                 body
                             } else {
+                                upload.checksum_name = Some(name.clone());
+                                upload.part_checksums.push(raw);
                                 upload.parts.push(data);
                                 echo = Some((name.clone(), stored));
                                 SdkBody::empty()
@@ -680,13 +735,54 @@ mod tests {
                             body
                         } else {
                             upload.completed = true;
-                            let checksum = match (sent, fault) {
-                                (Some(_), Fault::None | Fault::Unchecked) => {
-                                    format!("<ChecksumCRC64NVME>{stored}</ChecksumCRC64NVME>")
+                            let checksum_xml = match (
+                                sent.is_some(),
+                                upload.checksum_name.as_deref(),
+                                fault,
+                            ) {
+                                (_, _, Fault::Silent | Fault::SilentComplete) => String::new(),
+                                (true, _, Fault::BadComplete) => {
+                                    let wrong =
+                                        checksum("x-amz-checksum-crc64nvme", b"different");
+                                    format!(
+                                        "<ChecksumCRC64NVME>{wrong}</ChecksumCRC64NVME>\
+                                         <ChecksumType>FULL_OBJECT</ChecksumType>"
+                                    )
+                                }
+                                (true, _, _) => {
+                                    format!(
+                                        "<ChecksumCRC64NVME>{stored}</ChecksumCRC64NVME>\
+                                         <ChecksumType>FULL_OBJECT</ChecksumType>"
+                                    )
+                                }
+                                (false, Some("x-amz-checksum-crc32"), Fault::BadComplete) => {
+                                    let wrong = format!(
+                                        "{}-{}",
+                                        checksum("x-amz-checksum-crc32", b"different"),
+                                        upload.parts.len()
+                                    );
+                                    format!(
+                                        "<ChecksumCRC32>{wrong}</ChecksumCRC32>\
+                                         <ChecksumType>COMPOSITE</ChecksumType>"
+                                    )
+                                }
+                                (false, Some("x-amz-checksum-crc32"), _) => {
+                                    let concat = upload.part_checksums.concat();
+                                    let composite = format!(
+                                        "{}-{}",
+                                        checksum("x-amz-checksum-crc32", &concat),
+                                        upload.parts.len()
+                                    );
+                                    format!(
+                                        "<ChecksumCRC32>{composite}</ChecksumCRC32>\
+                                         <ChecksumType>COMPOSITE</ChecksumType>"
+                                    )
                                 }
                                 _ => String::new(),
                             };
-                            SdkBody::from(format!("<CompleteMultipartUploadResult><ETag>object</ETag>{checksum}</CompleteMultipartUploadResult>"))
+                            SdkBody::from(format!(
+                                "<CompleteMultipartUploadResult><ETag>object</ETag>{checksum_xml}</CompleteMultipartUploadResult>"
+                            ))
                         }
                     }
                     "DELETE" => {
@@ -869,9 +965,65 @@ mod tests {
                 format!("{failure:#}").starts_with(expected),
                 "{fault:?}: {failure:#}"
             );
+            if single && matches!(fault, Fault::Unchecked | Fault::Silent) {
+                assert!(
+                    format!("{failure:#}")
+                        .contains("the destination may already contain the uploaded object"),
+                    "{fault:?}: {failure:#}"
+                );
+            }
             let upload = service.0.lock().unwrap();
             assert!(!upload.completed);
             assert_eq!(upload.aborted, !single);
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_checksum_failure_does_not_abort_committed_upload() {
+        for (bucket, fault, expected) in [
+            (
+                "bucket",
+                Fault::BadComplete,
+                "destination S3 CompleteMultipartUpload checksum differs from source",
+            ),
+            (
+                "bucket",
+                Fault::SilentComplete,
+                "destination S3 CompleteMultipartUpload returned no CRC64NVME checksum",
+            ),
+            (
+                "data--usw2-az1--x-s3",
+                Fault::BadComplete,
+                "destination S3 CompleteMultipartUpload checksum differs from source",
+            ),
+            (
+                "data--usw2-az1--x-s3",
+                Fault::SilentComplete,
+                "destination S3 CompleteMultipartUpload returned no CRC32 checksum",
+            ),
+        ] {
+            let service = Service::default();
+            service.0.lock().unwrap().fault = fault;
+            let unfinished = Unfinished::default();
+            let failure = object(&service, bucket)
+                .put_with_limit(Input::new(10, &b"0123456789"[..]), 3, 4, &unfinished)
+                .await
+                .unwrap_err();
+            let message = format!("{failure:#}");
+            assert!(
+                message.starts_with(expected),
+                "{bucket} {fault:?}: {message}"
+            );
+            assert!(
+                message.contains("the destination may already contain the uploaded object"),
+                "{bucket} {fault:?}: {message}"
+            );
+            let upload = service.0.lock().unwrap();
+            assert!(upload.completed, "{bucket} {fault:?}");
+            assert!(
+                !upload.aborted,
+                "must not abort after CompleteMultipartUpload succeeded: {bucket} {fault:?}"
+            );
         }
     }
 

@@ -60,13 +60,15 @@ Syq checks the local source again before completing a multipart upload.
 
 Each S3 write sends a checksum that syq computes as the bytes stream out:
 CRC64NVME for a general purpose bucket, covering the whole object even when
-it is uploaded in parts, and CRC32 for each request to a directory bucket.
-S3 refuses bytes that do not match, and syq requires the destination to
-return the same checksum, so the upload fails if the bytes changed on the way
-or the destination does not support upload checksums. Syq does not read the
-object back, so the destination credentials need only write access. GCS and
-Azure uploads rely on HTTPS to protect the bytes in transit, and use one PUT
-that must fit the service's single-upload limit.
+it is uploaded in parts, and CRC32 for each request to a directory bucket
+(verified at completion against the multipart checksum). S3 refuses bytes that
+do not match, and syq requires the destination to return the same checksum, so
+the upload fails if the bytes changed on the way or the destination does not
+support upload checksums. Object-stream S3 writes always send and verify these
+checksums, even when `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` is set.
+Syq does not read the object back, so the destination credentials need only
+write access. GCS and Azure uploads rely on HTTPS to protect the bytes in
+transit, and use one PUT that must fit the service's single-upload limit.
 
 Syq waits up to one minute for the next source bytes and for the destination
 to accept more of an upload. It waits up to one hour for a GCS or Azure

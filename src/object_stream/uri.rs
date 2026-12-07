@@ -30,6 +30,9 @@ impl Object {
         ensure!(!uri.contains(['?', '#', '\\']) && !uri.chars().any(|c| c.is_control() || c.is_whitespace()),
             "object URIs require percent-encoded special characters and cannot contain a query or fragment");
         let (scheme, path) = uri.split_once("://").context("expected an object URI")?;
+        if scheme == "gcs" {
+            bail!("use gs://BUCKET/OBJECT for Google Cloud Storage");
+        }
         let (name, key) = path
             .split_once('/')
             .context("object URI requires an exact key")?;
@@ -82,7 +85,6 @@ impl Object {
                 );
                 (Store::S3(name.to_owned()), key)
             }
-            "gcs" => bail!("use gs://BUCKET/OBJECT for Google Cloud Storage"),
             _ => bail!("expected a gs://, az:// or s3:// object URI"),
         };
         let mut segments = Vec::new();
