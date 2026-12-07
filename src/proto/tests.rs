@@ -775,6 +775,74 @@ fn frames_mix_lz4_zstd_and_raw_without_losing_boundaries() {
 }
 
 #[test]
+fn direct_frames_stream_raw_during_compression_backoff_and_reprobe() {
+    struct Observe {
+        written: Vec<u8>,
+        pointer: *const u8,
+        seen: bool,
+    }
+    impl Write for Observe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.as_ptr() == self.pointer {
+                self.seen = true;
+            }
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut random = vec![0u8; 1 << 20];
+    let mut state = 0x0123_4567_89ab_cdefu64;
+    for byte in &mut random {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+    let skipped = vec![b's'; 4 << 20];
+    let probe = vec![b'p'; 128 << 10];
+    let skipped_ptr = skipped.as_ptr();
+    let mut output = Observe {
+        written: Vec::new(),
+        pointer: skipped_ptr,
+        seen: false,
+    };
+    {
+        let mut writer = FrameWriter::new(&mut output, true);
+        writer.write_msg(&block_message(random.clone())).unwrap();
+        writer.write_msg(&block_message(random.clone())).unwrap();
+        assert!(writer.compression.is_skipping());
+        // Direct payload streams straight from `skipped` without a staging copy.
+        writer.write_owned(block_message(skipped)).unwrap();
+        assert!(!writer.compression.is_skipping());
+        // The budget is exhausted, so the next block reprobes and compresses.
+        writer.write_msg(&block_message(probe.clone())).unwrap();
+    }
+    assert!(output.seen, "expected zero-copy write during backoff");
+
+    let mut reader = FrameReader::new(output.written.as_slice());
+    let expected = [random.clone(), random, vec![b's'; 4 << 20], probe];
+    for want in expected {
+        let Response::Block { data, .. } = reader.read_msg().unwrap() else {
+            panic!("expected block")
+        };
+        assert_eq!(data, want);
+    }
+    let mut offset = local_preamble_len();
+    let mut codecs = Vec::new();
+    while offset < output.written.len() {
+        let len =
+            u32::from_le_bytes(output.written[offset..offset + 4].try_into().unwrap()) as usize;
+        codecs.push(output.written[offset + 4]);
+        offset += 4 + len;
+    }
+    assert_eq!(codecs, vec![0, 0, 0, crate::compression::LZ4]);
+}
+
+#[test]
 fn lz4_frames_enforce_handshake_and_message_limits_and_reject_corruption() {
     let payload = postcard::to_stdvec(&Response::Err("x".repeat(4096))).unwrap();
     let compressed = lz4::block::compress(&payload, None, true).unwrap();

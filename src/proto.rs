@@ -39,7 +39,6 @@ const HASH_RESPONSE_BYTES_PER_ENTRY: u64 = 32;
 const HASH_RESPONSE_OVERHEAD: u64 = 24;
 /// One file's fingerprint and framing in an `ExistingHashes` response.
 const EXISTING_HASHES_OVERHEAD: u64 = 64;
-const COMPRESS_MIN: usize = 512;
 const WIRE_PREAMBLE_MAGIC: &[u8; 8] = b"SYQWIRE\0";
 const WIRE_PREAMBLE_FIXED_LEN: usize = WIRE_PREAMBLE_MAGIC.len() + 2;
 const MAX_BUILD_IDENTITY_BYTES: usize = 512;
@@ -2648,30 +2647,52 @@ impl<W: Write> FrameWriter<W> {
         self.w.write_all(&[flag])
     }
 
+    fn try_write_direct<T: Serialize + SizeHint>(&mut self, msg: &T) -> io::Result<bool> {
+        if !msg.direct_payload() || (self.compress && !self.compression.is_skipping()) {
+            return Ok(false);
+        }
+        // serde_bytes payloads contribute their length without visiting
+        // each byte. The second pass writes those slices directly.
+        let size = postcard::experimental::serialized_size(msg)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Self::check_message_size(size, msg.frame_limit())?;
+        if self.compress && !self.compression.try_skip(size) {
+            return Ok(false);
+        }
+        let start = (self.compress && size >= 64 << 10).then(std::time::Instant::now);
+        self.write_frame_header(size, 0)?;
+        let mut error = None;
+        let result = postcard::serialize_with_flavor(
+            msg,
+            MessageOutput {
+                writer: &mut self.w,
+                remaining: size,
+                error: &mut error,
+            },
+        );
+        result.map_err(|serialization_error| {
+            error.unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidData, serialization_error))
+        })?;
+        self.w.flush()?;
+        if let Some(start) = start {
+            self.record_write(size + 5, start.elapsed());
+        }
+        Ok(true)
+    }
+
+    fn record_write(&mut self, bytes: usize, elapsed: std::time::Duration) {
+        if self.compression.observe_write(bytes, elapsed) && crate::output::debug() {
+            crate::output::emit_diagnostic(format_args!(
+                "transport compression changed to {}",
+                self.compression.name()
+            ));
+        }
+    }
+
     pub fn write_msg<T: Serialize + SizeHint>(&mut self, msg: &T) -> io::Result<()> {
         self.write_preamble()?;
-        if !self.compress && msg.direct_payload() {
-            // serde_bytes payloads contribute their length without visiting
-            // each byte. The second pass writes those slices directly.
-            let size = postcard::experimental::serialized_size(msg)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            Self::check_message_size(size, msg.frame_limit())?;
-            self.write_frame_header(size, 0)?;
-            let mut error = None;
-            let result = postcard::serialize_with_flavor(
-                msg,
-                MessageOutput {
-                    writer: &mut self.w,
-                    remaining: size,
-                    error: &mut error,
-                },
-            );
-            result.map_err(|serialization_error| {
-                error.unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, serialization_error)
-                })
-            })?;
-            return self.w.flush();
+        if self.try_write_direct(msg)? {
+            return Ok(());
         }
         let payload = postcard::to_extend(msg, Vec::with_capacity(msg.size_hint()))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -2682,10 +2703,10 @@ impl<W: Write> FrameWriter<W> {
     /// As `write_msg`, but free the message once it is encoded, so that its
     /// data is not held beside the encoded and compressed frame.
     pub fn write_owned<T: Serialize + SizeHint>(&mut self, msg: T) -> io::Result<()> {
-        if !self.compress && msg.direct_payload() {
-            return self.write_msg(&msg);
-        }
         self.write_preamble()?;
+        if self.try_write_direct(&msg)? {
+            return Ok(());
+        }
         let payload = postcard::to_extend(&msg, Vec::with_capacity(msg.size_hint()))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Self::check_message_size(payload.len(), msg.frame_limit())?;
@@ -2694,7 +2715,7 @@ impl<W: Write> FrameWriter<W> {
     }
 
     fn write_payload(&mut self, payload: Vec<u8>) -> io::Result<()> {
-        let encoded = if self.compress && payload.len() > COMPRESS_MIN {
+        let encoded = if self.compress && payload.len() > crate::compression::COMPRESS_MIN {
             self.compression.encode(&payload).ok().flatten()
         } else {
             None
@@ -2712,12 +2733,7 @@ impl<W: Write> FrameWriter<W> {
         }
         self.w.flush()?;
         if let Some(start) = start {
-            if self.compression.observe_write(len + 5, start.elapsed()) && crate::output::debug() {
-                crate::output::emit_diagnostic(format_args!(
-                    "transport compression changed to {}",
-                    self.compression.name()
-                ));
-            }
+            self.record_write(len + 5, start.elapsed());
         }
         self.compression.finish_frame();
         Ok(())
