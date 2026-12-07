@@ -25,7 +25,6 @@ QUICK_TESTS = (
     "tests/tooling/test-generated-sdk-post-merge-ci.py",
     "tests/tooling/test-installer.py",
     "tests/tooling/test-nightly-ci.py",
-    "tests/tooling/test-perf-budgets.py",
     "tests/tooling/test-python-sdk-release-tools.py",
     "tests/tooling/test-real-ssh-scenarios.py",
     "tests/tooling/test-release-readiness.py",

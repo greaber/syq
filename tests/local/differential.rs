@@ -1470,7 +1470,7 @@ fn differential_native_in_place_update_strategies() {
             false,
         );
         verify_all_copy_paths(
-            seed.wrapping_add(0x50),
+            seed,
             "in-place-whole-file",
             &["--in-place=update", "--transfer-strategy=whole-file"],
             false,
@@ -1494,7 +1494,7 @@ fn differential_native_hash_same_size_same_mtime_strategies() {
             false,
         );
         verify_all_copy_paths(
-            seed.wrapping_add(0x50),
+            seed,
             "hash-whole-file",
             &["--hash", "--transfer-strategy=whole-file"],
             false,
@@ -1679,7 +1679,6 @@ fn differential_find_json_filters_and_depth_parity() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn differential_non_utf8_names_copy_paths_and_find_null() {
     if !filesystem_accepts_non_utf8_names() {

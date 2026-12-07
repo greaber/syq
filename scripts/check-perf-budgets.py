@@ -16,9 +16,8 @@ Peak RSS reporting follows .claude/skills/syq-benchmark/SKILL.md:
   (and concurrent group VmRSS sum) across the process group (coordinator plus
   any local receiver helper). If a very short run exits before any /proc poll
   observes it, the trial falls back to ru_maxrss and labels the fallback.
-- On macOS, transfer runs use /usr/bin/time -l, which reports wait4 ru_maxrss
-  in bytes for the largest single waited process (subject to kernel counter
-  lag; unwaited helpers are excluded).
+- On macOS, wait4 reports CPU and peak RSS for the coordinator only.
+  Unwaited local receiver helpers are adopted by launchd.
 
 Syscall counting uses `strace -f -c` on Linux in a separate un-timed pass so
 ptrace overhead never contaminates latency or CPU numbers. On macOS or when
@@ -72,12 +71,6 @@ TRANSFER_RULE_KEYS = frozenset({
     "max_peak_rss_ratio",
     "max_syscalls",
     "max_syscalls_ratio",
-})
-
-GNU_TIME_FORMAT = json.dumps({
-    "user_seconds": "%U",
-    "system_seconds": "%S",
-    "peak_rss_kib": "%M",
 })
 
 # PF_EXITING in /proc/<pid>/stat flags field.
@@ -321,12 +314,10 @@ def _linux_group_pids(pgid):
     return members
 
 
-def _sample_linux_group(launcher_pid, exclude_launcher):
+def _sample_linux_group(coordinator_pid):
     """Read VmHWM and VmRSS from /proc/<pid>/status for each live member."""
     snapshot = []
-    for pid, fields in _linux_group_pids(launcher_pid).items():
-        if exclude_launcher and pid == launcher_pid:
-            continue
+    for pid, fields in _linux_group_pids(coordinator_pid).items():
         if fields[0] in ("Z", "X") or (int(fields[6]) & PF_EXITING):
             continue
         proc = Path("/proc") / str(pid)
@@ -346,8 +337,7 @@ def _sample_linux_group(launcher_pid, exclude_launcher):
                 parts = line.split()
                 if len(parts) >= 2 and parts[1].isdigit():
                     vmrss_bytes = int(parts[1]) * 1024
-        parent_pid = int(fields[1])
-        if (not exclude_launcher and pid == launcher_pid) or (exclude_launcher and parent_pid == launcher_pid):
+        if pid == coordinator_pid:
             role = "coordinator"
         elif "--local-receiver" in cmdline:
             role = "local_receiver"
@@ -433,53 +423,6 @@ def _reap_adopted_linux(pgid, adopted):
             "system_seconds": float(usage.ru_stime),
             "ru_maxrss_bytes": int(usage.ru_maxrss) * 1024,
         })
-
-
-def parse_gnu_time_usage(text):
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if not lines:
-        raise ToolError("GNU /usr/bin/time produced empty usage output")
-    try:
-        data = json.loads(lines[-1])
-        return {
-            "user_seconds": float(data["user_seconds"]),
-            "system_seconds": float(data["system_seconds"]),
-            "ru_maxrss_bytes": int(data["peak_rss_kib"]) * 1024,
-        }
-    except (ValueError, KeyError, TypeError) as error:
-        raise ToolError(f"cannot parse GNU /usr/bin/time output: {error}") from None
-
-
-def parse_darwin_time_usage(stderr_text):
-    timings = re.search(
-        r"^\s*[\d.]+\s+real\s+([\d.]+)\s+user\s+([\d.]+)\s+sys\s*$",
-        stderr_text,
-        re.M,
-    )
-    if not timings:
-        raise ToolError("missing macOS /usr/bin/time -l real/user/sys line")
-    rss = re.search(r"^\s*(\d+)\s+maximum resident set size\s*$", stderr_text, re.M)
-    if not rss:
-        raise ToolError("missing macOS /usr/bin/time -l maximum resident set size line")
-    return {
-        "user_seconds": float(timings.group(1)),
-        "system_seconds": float(timings.group(2)),
-        "ru_maxrss_bytes": int(rss.group(1)),
-    }
-
-
-def _has_gnu_time():
-    time_bin = Path("/usr/bin/time")
-    if not time_bin.is_file():
-        return False
-    probe = subprocess.run(
-        [str(time_bin), "-f", "%U", "/bin/true"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    return probe.returncode == 0
 
 
 def parse_strace_summary(text):
@@ -619,24 +562,10 @@ def measure_startup_once(command, env, timeout, system):
     return (ended[0] - started) * 1000.0
 
 
-def measure_transfer_once(command, env, timeout, work_dir, system, gnu_time, sample_interval_s):
+def measure_transfer_once(command, env, timeout, work_dir, system, sample_interval_s):
     """Measure one local transfer command for wall time, user/sys CPU, and peak RSS."""
     _check_interrupted()
-    usage_path = work_dir / "time.usage"
     stderr_path = work_dir / "time.stderr"
-    if usage_path.exists():
-        usage_path.unlink()
-    if stderr_path.exists():
-        stderr_path.unlink()
-
-    use_gnu_time = system == "Linux" and gnu_time
-    use_darwin_time = system == "Darwin" and Path("/usr/bin/time").is_file()
-    if use_gnu_time:
-        wrapped = ["/usr/bin/time", "-f", GNU_TIME_FORMAT, "-o", str(usage_path)] + command
-    elif use_darwin_time:
-        wrapped = ["/usr/bin/time", "-l"] + command
-    else:
-        wrapped = list(command)
 
     processes = {}
     sampled_group_vmrss_peak = 0
@@ -648,7 +577,7 @@ def measure_transfer_once(command, env, timeout, work_dir, system, gnu_time, sam
     with _linux_subreaper(system), stderr_path.open("wb") as stderr_file:
         started = time.perf_counter()
         child = subprocess.Popen(
-            wrapped,
+            command,
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -657,25 +586,21 @@ def measure_transfer_once(command, env, timeout, work_dir, system, gnu_time, sam
         )
 
         def _wait():
-            if not use_gnu_time and not use_darwin_time:
-                _, status, rusage = os.wait4(child.pid, 0)
-                ended.append(time.perf_counter())
-                child.returncode = os.waitstatus_to_exitcode(status)
-                rss_scale = 1 if system == "Darwin" else 1024
-                direct_usage.update({
-                    "user_seconds": float(rusage.ru_utime),
-                    "system_seconds": float(rusage.ru_stime),
-                    "ru_maxrss_bytes": int(rusage.ru_maxrss) * rss_scale,
-                })
-            else:
-                child.wait()
-                ended.append(time.perf_counter())
+            _, status, rusage = os.wait4(child.pid, 0)
+            ended.append(time.perf_counter())
+            child.returncode = os.waitstatus_to_exitcode(status)
+            rss_scale = 1 if system == "Darwin" else 1024
+            direct_usage.update({
+                "user_seconds": float(rusage.ru_utime),
+                "system_seconds": float(rusage.ru_stime),
+                "ru_maxrss_bytes": int(rusage.ru_maxrss) * rss_scale,
+            })
 
         def _sample():
             nonlocal sampled_group_vmrss_peak, sample_count
             if system != "Linux":
                 return
-            snapshot = _sample_linux_group(child.pid, exclude_launcher=use_gnu_time)
+            snapshot = _sample_linux_group(child.pid)
             if not snapshot:
                 return
             sample_count += 1
@@ -732,17 +657,10 @@ def measure_transfer_once(command, env, timeout, work_dir, system, gnu_time, sam
             + (f"\nstderr:\n{stderr_text.strip()}" if stderr_text.strip() else "")
         )
 
-    if use_gnu_time:
-        base_usage = parse_gnu_time_usage(usage_path.read_text(encoding="utf-8", errors="replace"))
-    elif use_darwin_time:
-        base_usage = parse_darwin_time_usage(stderr_text)
-    else:
-        base_usage = direct_usage
-
-    user_s = base_usage["user_seconds"] + sum(item["user_seconds"] for item in adopted)
-    sys_s = base_usage["system_seconds"] + sum(item["system_seconds"] for item in adopted)
+    user_s = direct_usage["user_seconds"] + sum(item["user_seconds"] for item in adopted)
+    sys_s = direct_usage["system_seconds"] + sum(item["system_seconds"] for item in adopted)
     ru_maxrss_bytes = max(
-        [base_usage["ru_maxrss_bytes"]] + [item["ru_maxrss_bytes"] for item in adopted]
+        [direct_usage["ru_maxrss_bytes"]] + [item["ru_maxrss_bytes"] for item in adopted]
     )
 
     if system == "Linux":
@@ -957,8 +875,8 @@ def peak_rss_platform_note(system):
         )
     if system == "Darwin":
         return (
-            "macOS ru_maxrss via /usr/bin/time -l (bytes, max single waited process; subject to "
-            "kernel counter lag and excludes unwaited helpers; Linux uses /proc/<pid>/status VmHWM)."
+            "On macOS, wait4 reports CPU and peak RSS (ru_maxrss in bytes) for the coordinator "
+            "only. Unwaited local receiver helpers are adopted by launchd."
         )
     return "POSIX wait4 ru_maxrss (fallback; max single waited process)."
 
@@ -1471,7 +1389,6 @@ def run_suite(
 ):
     system = platform.system()
     strace_path, strace_skip_reason = check_strace_availability(strace_mode, system)
-    gnu_time = _has_gnu_time() if system == "Linux" else False
     sample_interval_s = sample_interval_ms / 1000.0
 
     binaries = [("candidate", candidate_bin)]
@@ -1547,7 +1464,7 @@ def run_suite(
                         dst.mkdir()
                     cmd = transfer_command(path, case, fixtures, dst)
                     trial = measure_transfer_once(
-                        cmd, env, timeout, work_dir, system, gnu_time, sample_interval_s
+                        cmd, env, timeout, work_dir, system, sample_interval_s
                     )
                     if case in ("small_tree_cp", "small_tree_noop_rerun"):
                         verify_tree_counts(dst, small_files, expected_small_bytes, f"{label}:{case}")
@@ -1634,10 +1551,7 @@ def run_suite(
         "rounds": rounds,
         "warmup": warmup,
         "peak_rss_note": peak_rss_platform_note(system),
-        "wall_clock_note": (
-            "Startup uses direct subprocess spawn + time.perf_counter(). "
-            "Transfers include the /usr/bin/time launcher overhead when used."
-        ),
+        "wall_clock_note": "Startup and transfers use direct subprocess spawn and time.perf_counter().",
         "fixture_config": {
             "small_files": small_files,
             "small_file_bytes": small_file_bytes,

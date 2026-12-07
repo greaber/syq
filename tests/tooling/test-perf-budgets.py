@@ -127,22 +127,21 @@ class PerfBudgetsTests(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, "separator"):
             perf.parse_strace_summary("not strace output\n")
 
-    def test_time_usage_parsers(self):
-        gnu = '{"user_seconds": "0.12", "system_seconds": "0.34", "peak_rss_kib": "4096"}\n'
-        self.assertEqual(
-            perf.parse_gnu_time_usage(gnu),
-            {"user_seconds": 0.12, "system_seconds": 0.34, "ru_maxrss_bytes": 4096 * 1024},
-        )
-        darwin = """syq: note
-        0.55 real         0.11 user         0.22 sys
-            10485760  maximum resident set size
-"""
-        self.assertEqual(
-            perf.parse_darwin_time_usage(darwin),
-            {"user_seconds": 0.11, "system_seconds": 0.22, "ru_maxrss_bytes": 10485760},
-        )
-        with self.assertRaisesRegex(ToolError, "maximum resident set size"):
-            perf.parse_darwin_time_usage("0.10 real 0.01 user 0.02 sys\n")
+    def test_wait4_preserves_submillisecond_cpu(self):
+        wait4 = os.wait4
+
+        def measured_wait(pid, options):
+            waited, status, usage = wait4(pid, options)
+            if pid > 0:
+                usage = mock.Mock(ru_utime=0.000123, ru_stime=0.000456, ru_maxrss=usage.ru_maxrss)
+            return waited, status, usage
+
+        with mock.patch.object(os, "wait4", measured_wait):
+            trial = perf.measure_transfer_once(
+                ["/bin/true"], os.environ, 5, self.root, platform.system(), 0.001
+            )
+        self.assertAlmostEqual(trial["user_cpu_ms"], 0.123)
+        self.assertAlmostEqual(trial["system_cpu_ms"], 0.456)
 
     def test_strace_availability_handling(self):
         path, reason = perf.check_strace_availability("off", "Linux")
