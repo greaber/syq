@@ -267,6 +267,25 @@ pub(crate) fn read_open(
     maximum: usize,
     rule: FileRule,
 ) -> Result<Vec<u8>> {
+    let metadata = check_open(&file, label, rule)?;
+    let capacity = usize::try_from(metadata.len()).map_or(maximum, |len| len.min(maximum)) + 1;
+    let mut contents = Vec::with_capacity(capacity);
+    Read::by_ref(&mut file)
+        .take(maximum as u64 + 1)
+        .read_to_end(&mut contents)
+        .with_context(|| format!("read {label}"))?;
+    if contents.len() > maximum {
+        bail!("{label} exceeds {maximum} bytes");
+    }
+    Ok(contents)
+}
+
+/// Validate an opened state file against `rule` without reading it.
+pub(crate) fn check_open(
+    file: &File,
+    label: &dyn std::fmt::Display,
+    rule: FileRule,
+) -> Result<std::fs::Metadata> {
     let metadata = file
         .metadata()
         .with_context(|| format!("inspect {label}"))?;
@@ -291,16 +310,7 @@ pub(crate) fn read_open(
     if let Some(problem) = problem {
         bail!("{label} must {problem}");
     }
-    let capacity = usize::try_from(metadata.len()).map_or(maximum, |len| len.min(maximum)) + 1;
-    let mut contents = Vec::with_capacity(capacity);
-    Read::by_ref(&mut file)
-        .take(maximum as u64 + 1)
-        .read_to_end(&mut contents)
-        .with_context(|| format!("read {label}"))?;
-    if contents.len() > maximum {
-        bail!("{label} exceeds {maximum} bytes");
-    }
-    Ok(contents)
+    Ok(metadata)
 }
 
 /// Read a state file, or `None` if it does not exist.

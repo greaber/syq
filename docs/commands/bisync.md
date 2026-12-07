@@ -29,14 +29,25 @@ bisync reads it and compares its BLAKE3 hash. `--hash` reads every file
 instead. Symlinks are copied as symlinks and never followed; their target is
 their content. A copied file keeps its permission bits and modification
 time, but changing only a file's permissions or times is not a change.
-Bisync leaves FIFOs, sockets and devices alone and warns about them.
+Bisync leaves FIFOs, sockets and devices alone and warns about them; when
+one takes the place of a directory, what was in that directory stays as it
+is on the other side.
 
 Each copy is written to a temporary file beside its destination, flushed to
-disk, and renamed into place. Before replacing or deleting anything, bisync
-checks that it is still what the run found; an entry that changes during the
-run is reported and left for the next run. Bisync ignores the temporary
-files of interrupted syq copies, named `.NAME.syq-tmp.…`;
-[`syq clean-partials`](clean-partials.md) removes them.
+disk, and renamed into place, one file at a time. A large first `--resync`
+is therefore slower than [`syq cp`](cp.md). Before replacing or deleting
+anything, bisync checks that it is still what the run found; an entry that
+changes during the run is reported and left for the next run.
+
+Bisync ignores the temporary files of interrupted syq copies, named
+`.NAME.syq-tmp.…`, but a directory that holds one cannot be deleted.
+[`syq clean-partials`](clean-partials.md) removes those that are files;
+delete a symlink with such a name yourself.
+
+Bisync reads every directory in both trees before it changes anything, and
+a directory it cannot read stops the run, so that its contents never look
+deleted. The root-only `lost+found` at the top of an ext4 disk is such a
+directory: synchronize a directory below the top instead.
 
 ## Conflicts
 
@@ -61,9 +72,13 @@ always left for you to resolve.
 Without a baseline, bisync cannot tell a deletion from a new file, so it
 refuses to run until you pass `--resync`. A resync copies whatever is
 missing on each side, deletes nothing, treats a path that differs between
-the two sides as a conflict, and records a new baseline. Use it again
-whenever you want to start over, for example after moving one of the
-directories.
+the two sides as a conflict, and records a new baseline. Under
+`--conflict left`, `right` or `newer`, a resync therefore replaces the
+differing files of one side. Use it again whenever you want to start over,
+for example after moving one of the directories, or when the baseline is
+damaged or was written by a newer syq; a resync does not read the old one.
+If a resync is interrupted, run it again: an ordinary run would still
+compare with the old baseline.
 
 The baseline is a JSON file in `~/.local/state/syq/bisync/` (or
 `$XDG_STATE_HOME/syq/bisync/`), named after a hash of both directories'
@@ -85,8 +100,8 @@ identical, and records them.
 If one side looks empty, perhaps because a disk is not mounted, a run would
 delete everything on the other side. `--max-delete` refuses to run, changing
 nothing, when it would delete more than this from either side: a count `N`,
-or `N%` of the entries in the baseline (default `50%`). The run exits with
-status 25. Check that both directories are what you expect, then run again
+or `N%` of the entries in the baseline (default `50%`). A directory and each
+entry inside it count separately. The run exits with status 25. Check that both directories are what you expect, then run again
 with `--force` if the deletions are intended.
 
 ## Output

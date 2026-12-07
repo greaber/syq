@@ -304,25 +304,17 @@ struct Trees {
 }
 
 impl Trees {
-    fn get(&mut self, side: Side) -> &mut Tree {
+    fn get(&self, side: Side) -> &Tree {
         match side {
-            Side::Left => &mut self.left,
-            Side::Right => &mut self.right,
-        }
-    }
-
-    /// The tree to copy from and the tree to copy to.
-    fn pair(&mut self, to: Side) -> (&mut Tree, &mut Tree) {
-        match to {
-            Side::Right => (&mut self.left, &mut self.right),
-            Side::Left => (&mut self.right, &mut self.left),
+            Side::Left => &self.left,
+            Side::Right => &self.right,
         }
     }
 }
 
 /// Compare one side with the baseline, hashing a file only when its stamp
 /// does not settle the question.
-fn observe(tree: &mut Tree, entry: &mut Entry, side: Side, hash_all: bool) -> Result<Obs, String> {
+fn observe(tree: &Tree, entry: &mut Entry, side: Side, hash_all: bool) -> Result<Obs, String> {
     let Some(scanned) = entry.scanned(side) else {
         return Ok(Obs::Absent);
     };
@@ -374,7 +366,7 @@ fn observe(tree: &mut Tree, entry: &mut Entry, side: Side, hash_all: bool) -> Re
 }
 
 /// Whether both sides hold the same contents.
-fn same_contents(trees: &mut Trees, entry: &mut Entry) -> Result<bool, String> {
+fn same_contents(trees: &Trees, entry: &mut Entry) -> Result<bool, String> {
     match (&entry.left, &entry.right) {
         (Some(Scanned::Dir { .. }), Some(Scanned::Dir { .. })) => Ok(true),
         (Some(Scanned::Symlink { target: a, .. }), Some(Scanned::Symlink { target: b, .. })) => {
@@ -410,13 +402,8 @@ fn conflict_name(path: &[u8], time: &str, loser: Side, taken: &dyn Fn(&[u8]) -> 
             suffix.push_str(&format!("-{attempt}"));
         }
         let room = crate::sys::COMMON_NAME_MAX.saturating_sub(suffix.len());
-        let mut keep = leaf.len().min(room);
-        // Do not split a UTF-8 character.
-        while keep > 0 && keep < leaf.len() && (leaf[keep] & 0xc0) == 0x80 {
-            keep -= 1;
-        }
         let mut name = parent.to_vec();
-        name.extend_from_slice(&leaf[..keep]);
+        name.extend_from_slice(tree::truncated(leaf, room));
         name.extend_from_slice(suffix.as_bytes());
         if !taken(&name) {
             return name;
@@ -450,14 +437,17 @@ fn utc_time(ns: i64) -> String {
 fn sync(options: &Options) -> Result<i32> {
     let left = Tree::open(&options.left).context("LEFT")?;
     let right = Tree::open(&options.right).context("RIGHT")?;
-    if left.path.starts_with(&right.path) || right.path.starts_with(&left.path) {
+    if left.path.starts_with(&right.path)
+        || right.path.starts_with(&left.path)
+        || left.identity == right.identity
+    {
         bail!(
             "LEFT {} and RIGHT {} must be separate directories, neither inside the other",
             left.path.display(),
             right.path.display()
         );
     }
-    let mut trees = Trees { left, right };
+    let trees = Trees { left, right };
     let (state_path, default_state) = match &options.state {
         Some(path) => (
             std::path::absolute(path).with_context(|| format!("--state {}", path.display()))?,
@@ -483,9 +473,16 @@ fn sync(options: &Options) -> Result<i32> {
         state::create_default_directory(&state_path)?;
     }
     let _lock = state::lock(&state_path, !options.dry_run)?;
-    let loaded = state::load(&state_path)?;
     let left_bytes = trees.left.path.as_os_str().as_bytes().to_vec();
     let right_bytes = trees.right.path.as_os_str().as_bytes().to_vec();
+    // A resync records a new baseline whatever the old one holds, so that
+    // it can replace one that is damaged or from a newer syq.
+    let loaded = if options.resync {
+        state::check_replaceable(&state_path)?;
+        None
+    } else {
+        state::load(&state_path)?
+    };
     let baseline = match loaded {
         _ if options.resync => Baseline::new(),
         None => bail!(
@@ -504,8 +501,9 @@ fn sync(options: &Options) -> Result<i32> {
         ),
         Some(loaded) => loaded.entries,
     };
-    let left_listing = trees.left.scan()?;
-    let right_listing = trees.right.scan()?;
+    let forbidden = forbidden_directories(&trees, &state_path)?;
+    let left_listing = trees.left.scan(&forbidden)?;
+    let right_listing = trees.right.scan(&forbidden)?;
     let started = tree::now_ns();
 
     let paths: BTreeSet<&PathKey> = baseline
@@ -549,7 +547,7 @@ fn sync(options: &Options) -> Result<i32> {
                 "a FIFO, socket or device file, which bisync does not synchronize".into(),
             );
         } else {
-            match plan_one(&mut trees, &mut entry, options) {
+            match plan_one(&trees, &mut entry, options) {
                 Ok((action, conflict)) => {
                     row.action = action;
                     row.conflict = conflict;
@@ -590,7 +588,7 @@ fn sync(options: &Options) -> Result<i32> {
     });
 
     if !options.dry_run && refused.is_none() {
-        execute(&mut trees, &mut entries, &rows)?;
+        execute(&trees, &mut entries, &rows)?;
     }
 
     let mut next = baseline;
@@ -623,14 +621,49 @@ fn sync(options: &Options) -> Result<i32> {
     })
 }
 
+/// The directories a scan must not meet inside either tree: either root,
+/// and the directory holding the baseline. Paths that spell one of them
+/// are refused earlier; this catches one reached through a bind mount.
+fn forbidden_directories(trees: &Trees, state_path: &Path) -> Result<Vec<tree::Forbidden>> {
+    let mut forbidden = vec![
+        (
+            trees.left.identity,
+            format!("LEFT {}", trees.left.path.display()),
+        ),
+        (
+            trees.right.identity,
+            format!("RIGHT {}", trees.right.path.display()),
+        ),
+    ];
+    // Absent only in a dry run, which writes no baseline.
+    if let Some(directory) = state_path.parent() {
+        if let Ok(metadata) = std::fs::metadata(directory) {
+            use std::os::unix::fs::MetadataExt;
+            let identity = (metadata.dev(), metadata.ino());
+            if identity == trees.left.identity || identity == trees.right.identity {
+                bail!(
+                    "the baseline {} would be inside LEFT or RIGHT, where it would be \
+                     synchronized too; pass --state with a file outside both directories",
+                    state_path.display()
+                );
+            }
+            forbidden.push((
+                identity,
+                format!("the directory of the baseline {}", state_path.display()),
+            ));
+        }
+    }
+    Ok(forbidden)
+}
+
 /// Classify one path, decide its action, and settle a conflict.
 fn plan_one(
-    trees: &mut Trees,
+    trees: &Trees,
     entry: &mut Entry,
     options: &Options,
 ) -> Result<(Action, Option<ConflictKind>), String> {
-    let left = observe(&mut trees.left, entry, Side::Left, options.hash)?;
-    let right = observe(&mut trees.right, entry, Side::Right, options.hash)?;
+    let left = observe(&trees.left, entry, Side::Left, options.hash)?;
+    let right = observe(&trees.right, entry, Side::Right, options.hash)?;
     let same =
         matches!((left, right), (Obs::Changed(_), Obs::Changed(_))) && same_contents(trees, entry)?;
     let base_kind = entry.base.as_ref().map(|base| match base {
@@ -643,8 +676,8 @@ fn plan_one(
         return Ok((action, None));
     };
     let newer = match (
-        entry.left.as_ref().and_then(Scanned::mtime_ns),
-        entry.right.as_ref().and_then(Scanned::mtime_ns),
+        entry.left.as_ref().and_then(Scanned::modified),
+        entry.right.as_ref().and_then(Scanned::modified),
     ) {
         (Some(left), Some(right)) => Some(left.cmp(&right)),
         _ => None,
@@ -655,45 +688,97 @@ fn plan_one(
     ))
 }
 
+/// What a copy put in place.
+enum Placed {
+    File(tree::Copied),
+    Symlink(Vec<u8>),
+    Dir,
+}
+
+/// Copy the entry `from` saw at `from.1` on side `from.0` to `to.1` on side
+/// `to.0`, which may be the same side, replacing `existing` there.
 fn copy_entry(
-    trees: &mut Trees,
-    path: &[u8],
-    from: &Scanned,
+    trees: &Trees,
+    from: (Side, &[u8]),
+    to: (Side, &[u8]),
+    scanned: &Scanned,
     existing: Option<&Scanned>,
-    to: Side,
     touched: &mut Touched,
-) -> Result<Base, String> {
-    let (source, destination) = trees.pair(to);
-    match from {
-        Scanned::File { .. } => {
-            let copied = tree::copy_file(source, destination, path, from, existing, touched)?;
-            let (left, right) = match to {
-                Side::Right => (copied.source, copied.destination),
-                Side::Left => (copied.destination, copied.source),
-            };
-            Ok(Base::File {
-                hash: copied.hash,
-                left,
-                right,
-            })
-        }
+) -> Result<Placed, String> {
+    let (source, destination) = (trees.get(from.0), trees.get(to.0));
+    match scanned {
+        Scanned::File { .. } => tree::copy_file(
+            source,
+            from.1,
+            destination,
+            to.1,
+            scanned,
+            existing,
+            touched,
+        )
+        .map(Placed::File),
         Scanned::Symlink { target, .. } => {
-            tree::copy_symlink(source, destination, path, from, existing, touched)?;
-            Ok(Base::Symlink {
-                target: target.clone(),
-            })
+            tree::copy_symlink(
+                source,
+                from.1,
+                destination,
+                to.1,
+                scanned,
+                existing,
+                touched,
+            )?;
+            Ok(Placed::Symlink(target.clone()))
         }
         Scanned::Dir { mode } => {
-            destination.make_directory(path, *mode, existing, touched)?;
-            Ok(Base::Dir)
+            destination.make_directory(to.1, *mode, existing, touched)?;
+            Ok(Placed::Dir)
         }
         Scanned::Other => Err("a special file".into()),
     }
 }
 
+/// The baseline entry for an entry copied to `to` from the other side.
+fn copied_base(to: Side, placed: Placed) -> Base {
+    match placed {
+        Placed::File(copied) => {
+            let (left, right) = match to {
+                Side::Right => (copied.source, copied.destination),
+                Side::Left => (copied.destination, copied.source),
+            };
+            Base::File {
+                hash: copied.hash,
+                left,
+                right,
+            }
+        }
+        Placed::Symlink(target) => Base::Symlink { target },
+        Placed::Dir => Base::Dir,
+    }
+}
+
+/// The baseline entry for a `keep-both` copy of the losing version, made
+/// on `loser`'s side as `kept` and on the other side as `copied`.
+fn saved_base(loser: Side, kept: Placed, copied: Placed) -> Option<Base> {
+    match (kept, copied) {
+        (Placed::File(kept), Placed::File(copied)) if kept.hash == copied.hash => {
+            let (left, right) = match loser {
+                Side::Left => (kept.destination, copied.destination),
+                Side::Right => (copied.destination, kept.destination),
+            };
+            Some(Base::File {
+                hash: kept.hash,
+                left,
+                right,
+            })
+        }
+        (Placed::Symlink(target), Placed::Symlink(_)) => Some(Base::Symlink { target }),
+        _ => None,
+    }
+}
+
 /// Carry out the plan: removals deepest first, then copies parents first.
 /// Each entry's outcome says whether its change happened.
-fn execute(trees: &mut Trees, entries: &mut [Entry], rows: &[Row]) -> Result<()> {
+fn execute(trees: &Trees, entries: &mut [Entry], rows: &[Row]) -> Result<()> {
     let mut touched = Touched::default();
     for (entry, row) in entries.iter_mut().zip(rows).rev() {
         if let Action::Delete { on } = row.action {
@@ -714,14 +799,14 @@ fn execute(trees: &mut Trees, entries: &mut [Entry], rows: &[Row]) -> Result<()>
                 let existing = entry.scanned(to).cloned();
                 entry.outcome = match copy_entry(
                     trees,
-                    &entry.path,
+                    (to.other(), &entry.path),
+                    (to, &entry.path),
                     &from,
                     existing.as_ref(),
-                    to,
                     &mut touched,
                 ) {
-                    Ok(base) => {
-                        entry.result = Some(base);
+                    Ok(placed) => {
+                        entry.result = Some(copied_base(to, placed));
                         Outcome::Done
                     }
                     Err(error) => Outcome::Failed(error),
@@ -729,6 +814,18 @@ fn execute(trees: &mut Trees, entries: &mut [Entry], rows: &[Row]) -> Result<()>
             }
             Action::KeepBoth { loser } => {
                 keep_both(trees, entry, loser, &mut touched);
+            }
+            Action::Converge => {
+                // The two sides agree, perhaps because a run copied one to
+                // the other and stopped before it flushed the copy's
+                // directory. Flush both names before the baseline records
+                // them, or a power loss could make one look deleted.
+                for side in [Side::Left, Side::Right] {
+                    if let Err(error) = trees.get(side).flush_parent(&entry.path, &mut touched) {
+                        entry.outcome = Outcome::Failed(error);
+                        break;
+                    }
+                }
             }
             _ => {}
         }
@@ -740,26 +837,68 @@ fn execute(trees: &mut Trees, entries: &mut [Entry], rows: &[Row]) -> Result<()>
     Ok(())
 }
 
-/// Save the losing version under its conflict name, put the winning
-/// version in its place, and copy the losing version to the other side.
-/// Each step that fails leaves both versions in place for the next run.
-fn keep_both(trees: &mut Trees, entry: &mut Entry, loser: Side, touched: &mut Touched) {
+#[cfg(test)]
+thread_local! {
+    /// Stop a `keep-both` after this step, as an interruption would.
+    pub(crate) static INTERRUPT_KEEP_BOTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn keep_both_step(step: u8) {
+    #[cfg(test)]
+    if INTERRUPT_KEEP_BOTH.with(std::cell::Cell::get) == step {
+        panic!("interrupted after keep-both step {step}");
+    }
+    let _ = step;
+}
+
+/// Save the losing version under its conflict name on both sides, then put
+/// the winning version in its place. The losing version keeps its own name
+/// until the winning one replaces it, so wherever a run stops, each side
+/// still has every name it had: the next run cannot mistake a half-done
+/// keep-both for a deletion. Each step that fails leaves both versions in
+/// place for the next run.
+fn keep_both(trees: &Trees, entry: &mut Entry, loser: Side, touched: &mut Touched) {
     let winner = loser.other();
+    let path = entry.path.clone();
     let saved = entry.saved_as.clone().expect("keep-both names its copy");
     let losing = entry.scanned(loser).cloned().expect("both sides exist");
     let winning = entry.scanned(winner).cloned().expect("both sides exist");
-    let moved = match trees
-        .get(loser)
-        .set_aside(&entry.path, &saved, &losing, touched)
-    {
-        Ok(moved) => moved,
+    let kept = match copy_entry(
+        trees,
+        (loser, &path),
+        (loser, &saved),
+        &losing,
+        None,
+        touched,
+    ) {
+        Ok(kept) => kept,
         Err(error) => {
-            entry.outcome = Outcome::Failed(error);
+            entry.outcome = Outcome::Failed(format!(
+                "saving the {} version as {}: {error}",
+                loser.name(),
+                shown(&saved)
+            ));
             return;
         }
     };
-    let placed = copy_entry(trees, &entry.path, &winning, None, loser, touched);
-    let copied = copy_entry(trees, &saved, &moved, None, winner, touched);
+    keep_both_step(1);
+    let copied = copy_entry(
+        trees,
+        (loser, &path),
+        (winner, &saved),
+        &losing,
+        None,
+        touched,
+    );
+    keep_both_step(2);
+    let placed = copy_entry(
+        trees,
+        (winner, &path),
+        (loser, &path),
+        &winning,
+        Some(&losing),
+        touched,
+    );
     entry.outcome = match (&placed, &copied) {
         (Ok(_), Ok(_)) => Outcome::Done,
         (Err(error), _) => Outcome::Failed(format!(
@@ -773,8 +912,10 @@ fn keep_both(trees: &mut Trees, entry: &mut Entry, loser: Side, touched: &mut To
             winner.name()
         )),
     };
-    entry.result = placed.ok();
-    entry.saved_result = copied.ok();
+    entry.result = placed.ok().map(|placed| copied_base(loser, placed));
+    entry.saved_result = copied
+        .ok()
+        .and_then(|copied| saved_base(loser, kept, copied));
 }
 
 /// What both sides hold after they changed the same way.
@@ -816,7 +957,7 @@ fn update_baseline(next: &mut Baseline, entry: &Entry, row: &Row) {
                 );
             }
         }
-        Action::Converge => {
+        Action::Converge if !matches!(entry.outcome, Outcome::Failed(_)) => {
             if let Some(base) = converged(entry) {
                 next.insert(key(), base);
             }
@@ -1042,7 +1183,7 @@ impl Report {
                 (_, Outcome::Skipped(reason)) => {
                     json!({"type": "skip", "path": path, "reason": "special", "message": reason})
                 }
-                (Action::Skip, Outcome::Failed(error)) => {
+                (Action::Skip | Action::Converge, Outcome::Failed(error)) => {
                     json!({"type": "error", "path": path, "message": error})
                 }
                 (Action::Copy { to }, _) => merge(

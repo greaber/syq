@@ -3971,14 +3971,18 @@ fn rename_exchange(
     ))
 }
 
-fn is_safe_staged_identity(metadata: RootMetadata, expected_dev: u64, expected_ino: u64) -> bool {
+pub(crate) fn is_safe_staged_identity(
+    metadata: RootMetadata,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> bool {
     metadata.is_file()
         && metadata.nlink == 1
         && metadata.dev == expected_dev
         && metadata.ino == expected_ino
 }
 
-fn is_safe_staged_identity_after_link(
+pub(crate) fn is_safe_staged_identity_after_link(
     metadata: RootMetadata,
     expected_dev: u64,
     expected_ino: u64,

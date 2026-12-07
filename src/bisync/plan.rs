@@ -130,7 +130,7 @@ pub(crate) enum Action {
     /// A directory deleted on one side whose removal on the other waits
     /// for entries inside it that stay.
     Pending,
-    /// Inside a directory conflict: nothing changes.
+    /// Inside a directory conflict or a path left alone: nothing changes.
     Covered,
     /// Not synchronized this run (a special file, or a file that could not
     /// be compared); nothing changes.
@@ -276,7 +276,9 @@ pub(crate) fn resolve(conflict: ConflictKind, policy: Policy, newer: Option<Orde
 /// [`path_order`], so each directory's descendants directly follow it.
 ///
 /// - An unresolved conflict with a directory on either side freezes
-///   everything inside it.
+///   everything inside it, and so does a path left alone ([`Action::Skip`]):
+///   a directory replaced by a FIFO on one side must not make its contents
+///   look deleted there.
 /// - A directory deleted on one side is created again there when something
 ///   inside it is copied there, and otherwise stays (pending) on the other
 ///   side while anything inside it stays.
@@ -295,14 +297,15 @@ pub(crate) fn reconcile(rows: &mut [Row]) {
             row.action = Action::Covered;
         }
     };
-    let directory_conflict = |row: &Row| {
-        row.action == Action::Unresolved
-            && (row.left == Some(Kind::Dir) || row.right == Some(Kind::Dir))
+    let freezes = |row: &Row| {
+        row.action == Action::Skip
+            || (row.action == Action::Unresolved
+                && (row.left == Some(Kind::Dir) || row.right == Some(Kind::Dir)))
     };
     let mut index = 0;
     while index < rows.len() {
         let end = subtree_end(rows, index);
-        if directory_conflict(&rows[index]) {
+        if freezes(&rows[index]) {
             cover(rows, index, end);
             index = end;
         } else {

@@ -92,17 +92,20 @@ impl Pair {
         command
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        self.command()
-            .arg("--state")
-            .arg(self.state())
-            .args(args)
-            .capture_output()
-            .unwrap()
+    fn expect(&self, args: &[&str], code: i32) -> Output {
+        self.expect_with(args, code, |_| {})
     }
 
-    fn expect(&self, args: &[&str], code: i32) -> Output {
-        let out = self.run(args);
+    fn expect_with(
+        &self,
+        args: &[&str],
+        code: i32,
+        configure: impl FnOnce(&mut Command),
+    ) -> Output {
+        let mut command = self.command();
+        command.arg("--state").arg(self.state()).args(args);
+        configure(&mut command);
+        let out = command.capture_output().unwrap();
         assert_eq!(
             out.status.code(),
             Some(code),
@@ -526,4 +529,137 @@ fn the_baseline_lives_in_the_state_directory_and_never_inside_a_tree() {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+fn a_directory_replaced_by_a_fifo_keeps_its_contents_on_the_other_side() {
+    let pair = Pair::new();
+    write(&pair.left("d/file"), b"keep me");
+    write(&pair.left("other"), b"x");
+    pair.expect(&["--resync"], 0);
+    fs::remove_dir_all(pair.left("d")).unwrap();
+    mkfifo(&pair.left("d"));
+    let out = pair.expect(&[], 0);
+    assert!(stderr(&out).contains("warning: "), "{}", stderr(&out));
+    assert_eq!(fs::read(pair.right("d/file")).unwrap(), b"keep me");
+    // Once the FIFO is gone, the deletion it hid goes through as usual.
+    fs::remove_file(pair.left("d")).unwrap();
+    pair.expect(&["--force"], 0);
+    pair.in_sync();
+    assert_eq!(names(&pair.right("")), ["other"]);
+}
+
+#[test]
+fn wide_and_deep_trees_fit_a_small_descriptor_limit() {
+    let pair = Pair::new();
+    for index in 0..48 {
+        write(&pair.left(&format!("dir{index:02}/file")), b"x");
+    }
+    let deep: String = (0..40).map(|level| format!("level{level}/")).collect();
+    write(&pair.right(&format!("{deep}file")), b"deep");
+    pair.expect_with(&["--resync"], 0, |command| {
+        set_child_nofile_limit(command, 32)
+    });
+    pair.in_sync();
+    // Deleting them all needs as many directories again.
+    fs::remove_dir_all(pair.left("")).unwrap();
+    fs::create_dir(pair.left("")).unwrap();
+    pair.expect_with(&["--force"], 0, |command| {
+        set_child_nofile_limit(command, 32)
+    });
+    assert!(names(&pair.right("")).is_empty());
+}
+
+#[test]
+fn every_name_of_a_hard_linked_file_can_be_deleted() {
+    let pair = Pair::new();
+    write(&pair.left("a"), b"shared");
+    write(&pair.left("b"), b"shared");
+    write(&pair.left("c"), b"other");
+    write(&pair.right("a"), b"shared");
+    fs::hard_link(pair.right("a"), pair.right("b")).unwrap();
+    pair.expect(&["--resync"], 0);
+    fs::remove_file(pair.left("a")).unwrap();
+    fs::remove_file(pair.left("b")).unwrap();
+    pair.expect(&["--force"], 0);
+    pair.in_sync();
+    assert_eq!(names(&pair.right("")), ["c"]);
+}
+
+#[test]
+fn modification_times_after_2262_are_kept() {
+    // 2300-01-01, beyond what nanoseconds in a signed 64-bit number hold.
+    let late = SystemTime::UNIX_EPOCH + Duration::from_secs(10_413_792_000);
+    let pair = Pair::new();
+    write(&pair.left("future"), b"from the future");
+    let file = fs::File::options()
+        .write(true)
+        .open(pair.left("future"))
+        .unwrap();
+    if file.set_modified(late).is_err()
+        || fs::metadata(pair.left("future"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            != late
+    {
+        eprintln!("skipped: this filesystem cannot hold a modification time in 2300");
+        return;
+    }
+    drop(file);
+    pair.expect(&["--resync", "--dry-run"], 0);
+    pair.expect(&["--resync"], 0);
+    pair.in_sync();
+    assert_eq!(
+        fs::metadata(pair.right("future"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        late
+    );
+    let out = pair.expect(&[], 0);
+    assert!(stderr(&out).contains("already in sync"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_resync_replaces_a_damaged_or_newer_baseline() {
+    let pair = Pair::new();
+    write(&pair.left("a"), b"a");
+    pair.expect(&["--resync"], 0);
+    let good = fs::read_to_string(pair.state()).unwrap();
+    for (bad, message) in [
+        (good[..good.len() / 2].to_string(), "damaged"),
+        (good.replace(r#""version":1"#, r#""version":0"#), "damaged"),
+        (
+            good.replace(r#""version":1"#, r#""version":2"#),
+            "newer syq",
+        ),
+    ] {
+        assert_ne!(bad, good);
+        fs::write(pair.state(), &bad).unwrap();
+        let out = pair.expect(&[], 1);
+        assert!(stderr(&out).contains(message), "{}", stderr(&out));
+        assert!(stderr(&out).contains("--resync"), "{}", stderr(&out));
+        pair.expect(&["--resync"], 0);
+        pair.expect(&[], 0);
+    }
+}
+
+#[test]
+fn a_leftover_staging_file_is_named_when_its_directory_cannot_be_removed() {
+    let pair = Pair::new();
+    write(&pair.left("d/a"), b"a");
+    write(&pair.left("keep"), b"keep");
+    write(&pair.left("more"), b"more");
+    pair.expect(&["--resync"], 0);
+    // An interrupted copy's staging file, which scans skip.
+    write(&pair.right("d/.a.syq-tmp.abcdefghijklmnop"), b"partial");
+    fs::remove_dir_all(pair.left("d")).unwrap();
+    let out = pair.expect(&[], 23);
+    assert!(
+        stderr(&out).contains("syq clean-partials"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!pair.right("d/a").exists());
 }

@@ -265,6 +265,26 @@
         "null"
       ],
       "follow_up": []
+    },
+    "bisync": {
+      "sdk": "raw_only",
+      "python": [],
+      "internal": [],
+      "aliases": {},
+      "raw_only": [
+        "resync",
+        "state",
+        "conflict",
+        "no-delete",
+        "max-delete",
+        "force",
+        "hash",
+        "dry-run",
+        "json",
+        "verbose",
+        "quiet"
+      ],
+      "follow_up": []
     }
   }
 }

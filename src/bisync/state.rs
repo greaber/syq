@@ -5,10 +5,10 @@
 //! "right":PATH,"entries":[...]}`. Paths are tagged as in automation
 //! results, `{"encoding":"utf-8"|"base64","value":...}`, so that names that
 //! are not UTF-8 survive. A file entry holds its BLAKE3 hash and, for each
-//! side, the size, modification and change times and inode it had then;
-//! `racy` marks times too recent to rule out a later change within the same
-//! timestamp, so the next run hashes that file again. Later versions of syq
-//! must keep reading version 1.
+//! side, the size, modification and change times (seconds and nanoseconds)
+//! and inode it had then; `racy` marks times too recent to rule out a later
+//! change within the same timestamp, so the next run hashes that file again.
+//! Later versions of syq must keep reading version 1.
 
 use super::plan::path_order;
 use crate::lock_file::LockFile;
@@ -41,13 +41,23 @@ impl PartialOrd for PathKey {
     }
 }
 
-/// What identifies a file's contents without reading them.
+/// What identifies a file's contents without reading them. Times are kept
+/// as seconds and nanoseconds, as the filesystem gives them, so that every
+/// time a filesystem can hold fits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stamp {
     pub(crate) size: u64,
-    pub(crate) mtime_ns: i64,
-    pub(crate) ctime_ns: i64,
+    pub(crate) mtime: i64,
+    pub(crate) mtime_nsec: u32,
+    pub(crate) ctime: i64,
+    pub(crate) ctime_nsec: u32,
     pub(crate) ino: u64,
+}
+
+impl Stamp {
+    pub(crate) fn modified(&self) -> (i64, u32) {
+        (self.mtime, self.mtime_nsec)
+    }
 }
 
 /// A file's stamp as the baseline recorded it on one side.
@@ -207,39 +217,85 @@ pub(crate) fn lock(state: &Path, create: bool) -> Result<Option<LockFile>> {
     Ok(Some(lock))
 }
 
+const RULE: FileRule = FileRule::NoGroupOtherWrite;
+
 /// Read the baseline, or `None` when it does not exist.
 pub(crate) fn load(path: &Path) -> Result<Option<Loaded>> {
-    let Some(bytes) =
-        state_file::read_private(path, "baseline", MAX_BYTES, FileRule::NoGroupOtherWrite)?
-    else {
+    let Some(bytes) = state_file::read_private(path, "baseline", MAX_BYTES, RULE)? else {
         return Ok(None);
     };
-    parse(&bytes)
-        .with_context(|| {
-            format!(
-                "baseline {} is damaged; run with --resync to record a new one",
-                path.display()
-            )
-        })
-        .map(Some)
+    let label = path.display();
+    match parse(&bytes) {
+        Ok(loaded) => Ok(Some(loaded)),
+        Err(Unreadable::Newer(version)) => bail!(
+            "baseline {label} was written by a newer syq (format version {version}; this syq \
+             reads version {VERSION}). Run that version of syq, or run with --resync to \
+             record a new baseline with this one"
+        ),
+        Err(Unreadable::Damaged(error)) => Err(error).with_context(|| {
+            format!("baseline {label} is damaged; run with --resync to record a new one")
+        }),
+    }
 }
 
-fn parse(bytes: &[u8]) -> Result<Loaded> {
+/// Check that a `--resync` may replace the baseline, without reading what
+/// it holds: whatever that is, a resync records a new one.
+pub(crate) fn check_replaceable(path: &Path) -> Result<()> {
+    let file = match state_file::open_private(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("open baseline {}", path.display()))
+        }
+    };
+    state_file::check_open(&file, &format_args!("baseline {}", path.display()), RULE)?;
+    Ok(())
+}
+
+enum Unreadable {
+    /// A version this syq does not know yet.
+    Newer(u32),
+    Damaged(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Unreadable {
+    fn from(error: anyhow::Error) -> Self {
+        Unreadable::Damaged(error)
+    }
+}
+
+impl From<serde_json::Error> for Unreadable {
+    fn from(error: serde_json::Error) -> Self {
+        Unreadable::Damaged(error.into())
+    }
+}
+
+fn parse(bytes: &[u8]) -> Result<Loaded, Unreadable> {
+    // The format and version first, so that a newer baseline is reported
+    // as newer even when the rest of it reads differently.
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        version: u32,
+    }
+    let header: Header = serde_json::from_slice(bytes)?;
+    if header.format != FORMAT {
+        return Err(anyhow::anyhow!("not a bisync baseline").into());
+    }
+    if header.version > VERSION {
+        return Err(Unreadable::Newer(header.version));
+    }
+    if header.version != VERSION {
+        return Err(anyhow::anyhow!("unknown format version {}", header.version).into());
+    }
     let record: Record = serde_json::from_slice(bytes)?;
-    if record.format != FORMAT {
-        bail!("not a bisync baseline");
-    }
-    if record.version > VERSION {
-        bail!(
-            "written by a newer syq (version {} > {VERSION})",
-            record.version
-        );
-    }
     let mut entries = Baseline::new();
     for entry in record.entries {
         let path = entry.path.0;
         if !valid_relative(&path) {
-            bail!("invalid path {:?}", String::from_utf8_lossy(&path));
+            return Err(
+                anyhow::anyhow!("invalid path {:?}", String::from_utf8_lossy(&path)).into(),
+            );
         }
         let base = match entry.kind.as_str() {
             "file" => {
@@ -258,10 +314,12 @@ fn parse(bytes: &[u8]) -> Result<Loaded> {
             "symlink" => Base::Symlink {
                 target: entry.target.context("symlink without its target")?.0,
             },
-            other => bail!("unknown entry kind {other:?}"),
+            other => return Err(anyhow::anyhow!("unknown entry kind {other:?}").into()),
         };
         if entries.insert(PathKey(path.clone()), base).is_some() {
-            bail!("duplicate path {:?}", String::from_utf8_lossy(&path));
+            return Err(
+                anyhow::anyhow!("duplicate path {:?}", String::from_utf8_lossy(&path)).into(),
+            );
         }
     }
     Ok(Loaded {
@@ -321,5 +379,8 @@ pub(crate) fn save(path: &Path, left: &Path, right: &Path, entries: &Baseline) -
 
 #[cfg(test)]
 pub(crate) fn round_trip(left: &Path, right: &Path, entries: &Baseline) -> Result<Loaded> {
-    parse(&serialize(left, right, entries)?)
+    parse(&serialize(left, right, entries)?).map_err(|error| match error {
+        Unreadable::Newer(version) => anyhow::anyhow!("newer version {version}"),
+        Unreadable::Damaged(error) => error,
+    })
 }

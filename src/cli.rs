@@ -3421,10 +3421,14 @@ mod native_sdk_inventory_tests {
         follow_up: Vec<String>,
     }
 
+    /// The command's own long options; every command has `--help`, and
+    /// some `--help-all`, which the SDK does not need to classify.
     fn long_options(command: clap::Command) -> BTreeSet<String> {
         command
             .get_arguments()
-            .filter_map(|argument| argument.get_long().map(str::to_owned))
+            .filter_map(|argument| argument.get_long())
+            .filter(|long| !matches!(*long, "help" | "help-all"))
+            .map(str::to_owned)
             .collect()
     }
 
@@ -3441,6 +3445,9 @@ mod native_sdk_inventory_tests {
             ("map", NativeMapCommand::command()),
             ("find", NativeFindCommand::command()),
             ("ls", NativeFindCommand::command()),
+            // Its own command, outside the copy engine, reached through
+            // `Client.run` only.
+            ("bisync", crate::bisync::command_for_help()),
         ];
         assert_eq!(
             inventory.commands.keys().cloned().collect::<BTreeSet<_>>(),
