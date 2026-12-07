@@ -424,6 +424,7 @@ struct Header {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Row {
     path: Bytes,
     #[serde(flatten)]
