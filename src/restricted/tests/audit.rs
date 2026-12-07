@@ -62,7 +62,7 @@ fn a_receiver_records_its_decisions_and_refuses_what_it_cannot_record() {
     let error = record_refusal(
         anyhow!("the signature does not verify"),
         Some(Some(log)),
-        None,
+        Some(None),
         home,
         names,
     );
@@ -91,8 +91,9 @@ fn a_receiver_records_its_decisions_and_refuses_what_it_cannot_record() {
     assert_eq!(refused["event"]["outcome"], "refused");
     assert_eq!(refused["event"]["reason"], "the signature does not verify");
 
-    // Refused because every slot was taken, while another receiver writes
-    // the log: not waited for, and not recorded.
+    // Refused before taking a slot, because every slot was taken or for
+    // another reason, while another receiver writes the log: not waited
+    // for, and not recorded.
     let path = directory.join("receiver.log");
     let holder =
         crate::lock_file::LockFile::adopt(fs::OpenOptions::new().read(true).open(&path).unwrap());
@@ -109,6 +110,17 @@ fn a_receiver_records_its_decisions_and_refuses_what_it_cannot_record() {
         format!("{error:#}").contains("not recorded in the audit log"),
         "{error:#}"
     );
+    let error = record_refusal(
+        anyhow!("record the session's slot: No space left on device"),
+        None,
+        None,
+        home,
+        names,
+    );
+    assert!(
+        format!("{error:#}").contains("not recorded in the audit log"),
+        "{error:#}"
+    );
     drop(holder);
     assert_eq!(entries(&directory).len(), 2);
 
@@ -120,7 +132,7 @@ fn a_receiver_records_its_decisions_and_refuses_what_it_cannot_record() {
         format!("{error:#}").contains("receiver audit directory"),
         "{error:#}"
     );
-    let error = record_refusal(error, None, None, home, names);
+    let error = record_refusal(error, None, Some(None), home, names);
     assert!(
         format!("{error:#}").contains("receiver audit directory"),
         "{error:#}"

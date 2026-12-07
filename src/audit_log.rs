@@ -2,7 +2,7 @@
 //! account's receivers admit or refuse, written only when the account has
 //! turned it on by creating [`DIRECTORY`]. It lies inside the server's
 //! enrollment state, which no restricted copy may write, so that receivers
-//! of syq 0.11.0, which know no audit log, refuse to write it too.
+//! of syq 0.8.0 to 0.11.0, which know no audit log, refuse to write it too.
 //!
 //! Each entry is one canonical JSON line in `receiver.log` there. An append
 //! takes an exclusive `flock` on the log, writes the line, and `fsync`s it
@@ -29,6 +29,7 @@ use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -257,8 +258,14 @@ pub(crate) enum Wait {
     Never,
 }
 
-const DIRECTORY_FLAGS: libc::c_int =
-    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC;
+/// How the directories on the way to the audit directory are opened: only
+/// to look up the next, which needs no permission to read them.
+#[cfg(target_os = "linux")]
+const SEARCH: libc::c_int = libc::O_PATH;
+#[cfg(target_os = "macos")]
+const SEARCH: libc::c_int = libc::O_SEARCH;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const SEARCH: libc::c_int = libc::O_RDONLY;
 
 impl AuditLog {
     /// The audit log of the account whose home is `home`, when it has one:
@@ -276,21 +283,31 @@ impl AuditLog {
     fn open_below(base: &Path, parts: &[&str]) -> Result<Option<Self>> {
         // The home directory is where the account's passwd entry says,
         // through any symlink there.
-        let mut directory = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOCTTY | libc::O_CLOEXEC)
-            .open(base)
-        {
+        let home = CString::new(base.as_os_str().as_bytes())
+            .with_context(|| format!("a NUL byte in {}", base.display()))?;
+        let mut directory = match crate::sys::open_at(
+            libc::AT_FDCWD,
+            &home,
+            SEARCH | libc::O_DIRECTORY | libc::O_NOCTTY | libc::O_CLOEXEC,
+            0,
+        ) {
             Ok(directory) => directory,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error).with_context(|| format!("open {}", base.display())),
         };
         let mut path = base.to_path_buf();
-        for part in parts {
+        for (index, part) in parts.iter().enumerate() {
             path.push(part);
             let name = CString::new(*part).context("a NUL byte in the audit directory's name")?;
-            directory = match crate::sys::open_at(directory.as_raw_fd(), &name, DIRECTORY_FLAGS, 0)
-            {
+            // The audit directory itself is read, to `fsync` it.
+            let access = if index + 1 == parts.len() {
+                libc::O_RDONLY
+            } else {
+                SEARCH
+            };
+            let flags =
+                access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC;
+            directory = match crate::sys::open_at(directory.as_raw_fd(), &name, flags, 0) {
                 Ok(directory) => directory,
                 // Absent, and not a symlink, which `O_NOFOLLOW` refuses
                 // whether or not it leads anywhere: the log is off.
@@ -311,7 +328,7 @@ impl AuditLog {
             "receiver audit directory",
             crate::state_file::DirRule::NoGroupOther,
         )?;
-        refuse_acl(&path, "receiver audit directory")?;
+        refuse_acl(&path, "receiver audit directory", Access::Change)?;
         let signing = crate::state_file::read_private_at(
             &directory,
             SIGNING_KEY_FILE.as_ref(),
@@ -321,7 +338,7 @@ impl AuditLog {
         )?
         .map(|encoded| {
             let key_path = path.join(SIGNING_KEY_FILE);
-            refuse_acl(&key_path, "audit signing key")?;
+            refuse_acl(&key_path, "audit signing key", Access::ReadOrChange)?;
             signing_key(&zeroize::Zeroizing::new(encoded))
                 .with_context(|| format!("use the audit signing key {}", key_path.display()))
         })
@@ -372,7 +389,7 @@ impl AuditLog {
                 "it must be a regular file of this account's that no other user can read or write"
             );
         }
-        refuse_acl(&self.path, "the log")?;
+        refuse_acl(&self.path, "the log", Access::ReadOrChange)?;
         let lock = crate::lock_file::LockFile::adopt(file);
         match wait {
             Wait::Turn => lock.exclusive().context("lock")?,
@@ -392,12 +409,19 @@ impl AuditLog {
                 // An entry of this version must be intact. A later
                 // version's, from a newer receiver sharing the log, is
                 // continued as it is: `verify-audit` of that version
-                // checks it.
-                if header.version == FORMAT_VERSION {
-                    let entry = parse(&line).context("read its last entry")?;
-                    if entry.body_hash()? != entry.entry_hash {
-                        bail!("its last entry was changed after it was written; check it with `syq receiver verify-audit`");
+                // checks it. No version comes before this one.
+                match header.version.cmp(&FORMAT_VERSION) {
+                    std::cmp::Ordering::Less => bail!(
+                        "its last entry has version {}, which no syq writes",
+                        header.version
+                    ),
+                    std::cmp::Ordering::Equal => {
+                        let entry = parse(&line).context("read its last entry")?;
+                        if entry.body_hash()? != entry.entry_hash {
+                            bail!("its last entry was changed after it was written; check it with `syq receiver verify-audit`");
+                        }
                     }
+                    std::cmp::Ordering::Greater => {}
                 }
                 let seq = header
                     .seq
@@ -444,17 +468,30 @@ impl AuditLog {
     }
 }
 
-/// Refuse `path` when an ACL lets another account change it, which the mode
-/// bits checked beside this do not show on macOS.
-fn refuse_acl(path: &Path, label: &str) -> Result<()> {
-    if crate::inode_metadata::acl_lets_others_change(
-        path,
-        crate::inode_metadata::AclGroups::Untrusted,
-    )?
-    .is_some()
-    {
+/// What [`refuse_acl`] refuses an ACL to give other accounts.
+#[derive(Clone, Copy)]
+enum Access {
+    Change,
+    /// Also reading, for what must stay private: the signing key, which
+    /// anyone who reads it can sign a rewritten log with, and the log.
+    ReadOrChange,
+}
+
+/// Refuse `path` when an ACL gives another account `access` to it, which
+/// the mode bits checked beside this do not show on macOS.
+fn refuse_acl(path: &Path, label: &str, access: Access) -> Result<()> {
+    use crate::inode_metadata::{acl_lets_others_change, acl_lets_others_read_or_change};
+    let groups = crate::inode_metadata::AclGroups::Untrusted;
+    let (granted, what) = match access {
+        Access::Change => (acl_lets_others_change(path, groups)?, "change"),
+        Access::ReadOrChange => (
+            acl_lets_others_read_or_change(path, groups)?,
+            "read or change",
+        ),
+    };
+    if granted.is_some() {
         bail!(
-            "{label} {} must not have an ACL that lets other users change it",
+            "{label} {} must not have an ACL that lets other users {what} it",
             path.display()
         );
     }

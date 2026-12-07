@@ -113,17 +113,25 @@ pub(super) fn read(file: &File) -> Result<MacAcl> {
 
 /// Whether the ACL of the file or directory at `path`, not following a
 /// final link, allows an account other than this one to write it, add or
-/// remove its entries, delete it, or change its permissions or owner,
-/// whatever its mode bits say. An entry only for what is created in a
-/// directory later does not count: it gives no access to the directory
-/// itself, nor to what is already in it. With `trust_groups`, neither does
-/// one for a group other than that of every account.
-pub(super) fn others_may_change(path: &Path, trust_groups: bool) -> Result<Option<AclAccess>> {
+/// remove its entries, delete it, or change its permissions or owner, and
+/// with `read` also to read it or list its entries, whatever its mode bits
+/// say. An entry only for what is created in a directory later does not
+/// count: it gives no access to the directory itself, nor to what is
+/// already in it. With `trust_groups`, neither does one for a group other
+/// than that of every account.
+pub(super) fn others_may_access(
+    path: &Path,
+    trust_groups: bool,
+    read: bool,
+) -> Result<Option<AclAccess>> {
     use std::os::unix::ffi::OsStrExt;
     const ALLOW: u32 = 1;
     // Write data or add a file, delete, append or add a subdirectory,
     // delete a child, write security, change owner (<sys/acl.h>).
     const CHANGE: u64 = (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 12) | (1 << 13);
+    // Read data or list a directory.
+    const READ: u64 = 1 << 1;
+    let counted = if read { CHANGE | READ } else { CHANGE };
     const ONLY_INHERIT: u32 = 1 << 8;
     const INHERITED: u32 = 1 << 4;
     let name = std::ffi::CString::new(path.as_os_str().as_bytes())
@@ -141,7 +149,9 @@ pub(super) fn others_may_change(path: &Path, trust_groups: bool) -> Result<Optio
         .entries
         .iter()
         .filter(|entry| {
-            entry.tag == ALLOW && entry.permissions & CHANGE != 0 && entry.flags & ONLY_INHERIT == 0
+            entry.tag == ALLOW
+                && entry.permissions & counted != 0
+                && entry.flags & ONLY_INHERIT == 0
         })
         .peekable();
     // Most ACLs grant no one such access; only then is this user's UUID

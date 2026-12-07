@@ -68,9 +68,6 @@ pub(super) fn mark_for_refresh_in(base: &Path, id: EnrollmentId) -> Result<()> {
         .into_iter()
         .find(|(metadata, _)| metadata.id == id)
     {
-        // A marker already there may hold the threshold of an unconfirmed
-        // refresh, which the next refresh installs again.
-        Some((_, directory)) if directory.join(REFRESH_FILE).exists() => Ok(()),
         Some((_, directory)) => atomic_write(&directory, REFRESH_FILE, b"", 0o600),
         None => Ok(()),
     }

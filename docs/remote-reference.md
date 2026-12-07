@@ -159,13 +159,16 @@ Some sessions are not recorded:
 - Workers joining a copy that is already running.
 - Sessions refused before the receiver opens the log: for an enrollment that
   was revoked, or whose state it cannot read.
-- Sessions refused because too many connections are starting copies, when
-  another receiver is writing the log at that moment.
+- Sessions refused because too many connections are starting copies, or
+  because the receiver could not count the session among them, when another
+  receiver is writing the log at that moment.
 - Copies through an enrollment whose receiver is syq 0.11.0 or earlier, which
   knows no audit log. To have every copy recorded, refresh each enrollment of
   the account: run `syq receiver enroll` from the machine that made it, or copy
-  from there with a later syq, which refreshes it first. Those receivers cannot
-  write the log either, since it lies in the enrollment state they protect.
+  from there with a later syq, which refreshes it first. Receivers of syq
+  0.8.0 and later cannot write the log either, since it lies in the
+  enrollment state they protect. Those of syq 0.7 and earlier keep their
+  state elsewhere and can, so revoke any enrollment they serve.
 
 Each line names the hash of the line before it. To also sign each entry,
 put an Ed25519 key without a passphrase there:

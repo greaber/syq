@@ -42,7 +42,22 @@ pub(crate) fn acl_lets_others_change(
     groups: AclGroups,
 ) -> Result<Option<AclAccess>> {
     #[cfg(target_os = "macos")]
-    return macos_acl::others_may_change(path, groups == AclGroups::Trusted);
+    return macos_acl::others_may_access(path, groups == AclGroups::Trusted, false);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, groups);
+        Ok(None)
+    }
+}
+
+/// Like [`acl_lets_others_change`], but an ACL that lets another account
+/// read the file, or list the directory, counts too.
+pub(crate) fn acl_lets_others_read_or_change(
+    path: &std::path::Path,
+    groups: AclGroups,
+) -> Result<Option<AclAccess>> {
+    #[cfg(target_os = "macos")]
+    return macos_acl::others_may_access(path, groups == AclGroups::Trusted, true);
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (path, groups);

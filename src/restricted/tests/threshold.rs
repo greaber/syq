@@ -375,8 +375,8 @@ fn a_refresh_that_changes_who_signs_stops_a_copy_verified_before_it() {
 }
 
 /// An enrollment session that sends a threshold records it on this machine
-/// first, so a retry after a lost reply, as the next copy makes, sends it
-/// again rather than the record's, which may trust one key alone.
+/// first, in state syq 0.11.0 refuses, so a retry after a lost reply, as the
+/// next copy makes, sends it again rather than one key alone.
 #[test]
 fn an_interrupted_threshold_enrollment_is_retried_with_its_threshold() {
     let temporary = crate::test_support::tempdir().unwrap();
@@ -462,20 +462,30 @@ fn an_interrupted_threshold_enrollment_is_retried_with_its_threshold() {
     }
     fs::remove_dir_all(&directory).unwrap();
 
-    // An active one-key enrollment whose refresh to a threshold was not
-    // confirmed: the marker holds the threshold the server may hold.
+    // An active one-key enrollment whose refresh to a threshold was sent
+    // and not confirmed.
     let id = EnrollmentId::random();
     let directory = base.join(id.to_string());
     ensure_directory(&directory, 0o700).unwrap();
     store_entry_key(&directory, &generate_test_key("entry").unwrap()).unwrap();
-    complete_local_enrollment(&directory, &local_record(id, "host-c", None)).unwrap();
-    atomic_write(
-        &directory,
-        REFRESH_FILE,
-        &serde_json::to_vec(&threshold).unwrap(),
-        0o600,
-    )
-    .unwrap();
+    let one_key_record = local_record(id, "host-c", None);
+    complete_local_enrollment(&directory, &one_key_record).unwrap();
+    let record_file = directory.join(ENROLLMENT_FILE);
+    let one_key = fs::read(&record_file).unwrap();
+    // A refresh that keeps one key leaves the record as syq 0.11.0 wrote it,
+    // beside the marker it writes.
+    mark_refreshing(&directory, id, None).unwrap();
+    assert_eq!(fs::read(&record_file).unwrap(), one_key);
+    assert_eq!(fs::read(directory.join(REFRESH_FILE)).unwrap(), b"");
+    mark_refreshing(&directory, id, Some(&threshold)).unwrap();
+    assert_eq!(fs::read(directory.join(REFRESH_FILE)).unwrap(), b"");
+    // The record names the threshold the server may hold, in a version
+    // that syq 0.11.0, which reads only version 7, refuses: it neither
+    // copies through the enrollment nor refreshes it back to one key.
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record_file).unwrap()).unwrap();
+    assert_eq!(record["version"], THRESHOLD_CONFIG_VERSION);
+    assert_ne!(record["version"], 7);
     let retry = plan("host-c", SetThreshold::Keep);
     assert_eq!(
         (retry.id, retry.refresh, retry.threshold.as_ref()),
@@ -488,19 +498,25 @@ fn an_interrupted_threshold_enrollment_is_retried_with_its_threshold() {
         plan("host-c", SetThreshold::Keep).threshold,
         Some(threshold.clone())
     );
+    // A removal whose reply was lost keeps the threshold the server may
+    // still hold, until one is confirmed.
+    mark_refreshing(&directory, id, None).unwrap();
+    assert_eq!(
+        plan("host-c", SetThreshold::Keep).threshold,
+        Some(threshold.clone())
+    );
     assert_eq!(plan("host-c", SetThreshold::To(None)).threshold, None);
-    // An empty marker, as syq 0.11.0 leaves one, keeps the record's.
-    atomic_write(&directory, REFRESH_FILE, b"", 0o600).unwrap();
-    assert_eq!(plan("host-c", SetThreshold::Keep).threshold, None);
-    // A marker this build cannot read stops the retry rather than drop it.
-    atomic_write(&directory, REFRESH_FILE, b"{", 0o600).unwrap();
-    assert!(plan_enrollment(
-        base,
-        ("host-c", None, "backup"),
-        Refresh::IfOutdated,
-        SetThreshold::Keep
-    )
-    .is_err());
+    // Another threshold sent replaces it.
+    let other = delegation::Threshold {
+        co_signers: vec![trusted(&seeded(41))],
+        required_signers: 2,
+    };
+    mark_refreshing(&directory, id, Some(&other)).unwrap();
+    assert_eq!(plan("host-c", SetThreshold::Keep).threshold, Some(other));
+    // A confirmed removal writes the one-key record syq 0.11.0 reads.
+    complete_local_enrollment(&directory, &one_key_record).unwrap();
+    assert_eq!(fs::read(&record_file).unwrap(), one_key);
+    assert!(!directory.join(REFRESH_FILE).exists());
 
     // A local record of the threshold version without one is unusable.
     let mut record = local_record(id, "host-c", None);

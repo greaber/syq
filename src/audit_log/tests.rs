@@ -466,6 +466,123 @@ fn an_append_continues_a_later_versions_last_entry() {
 }
 
 #[test]
+fn an_append_refuses_a_last_entry_of_a_version_before_the_first() {
+    let (_temporary, directory) = audit_directory();
+    let line = format!(
+        r#"{{"version":0,"seq":0,"time":"x","prev_hash":"{GENESIS}","event":{{}},"entry_hash":"{}"}}"#,
+        "ab".repeat(32)
+    );
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join("receiver.log"))
+        .unwrap();
+    file.write_all(format!("{line}\n").as_bytes()).unwrap();
+    drop(file);
+    let error = open(&directory)
+        .append_at(&event(Outcome::Refused, 0), NOW, Wait::Turn)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("version 0"), "{error:#}");
+    assert_eq!(lines(&directory).len(), 1);
+}
+
+/// The directories on the way to the log are only searched, as a path
+/// lookup does, so ones the account cannot list hide nothing, with the
+/// log on or off.
+#[test]
+fn the_log_is_found_below_directories_that_cannot_be_listed() {
+    // The kernel lets root list any directory.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temporary = crate::test_support::tempdir().unwrap();
+    let home = temporary.path();
+    let parent = DIRECTORY[..DIRECTORY.len() - 1]
+        .iter()
+        .fold(home.to_path_buf(), |path, part| path.join(part));
+    fs::create_dir_all(&parent).unwrap();
+    let share = home.join(".local/share");
+    let set = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    let search_only = || {
+        set(&share, 0o100).unwrap();
+        set(home, 0o100).unwrap();
+    };
+    let restore = || {
+        set(home, 0o700).unwrap();
+        set(&share, 0o700).unwrap();
+    };
+    search_only();
+    let off = AuditLog::open(home).map(|log| log.is_none());
+    restore();
+    assert!(off.unwrap());
+    let audit = parent.join(DIRECTORY[DIRECTORY.len() - 1]);
+    fs::DirBuilder::new().mode(0o700).create(&audit).unwrap();
+    search_only();
+    let on = AuditLog::open(home).and_then(|log| {
+        log.unwrap()
+            .append_at(&event(Outcome::Refused, 0), NOW, Wait::Turn)
+    });
+    restore();
+    assert!(on.unwrap());
+    assert_eq!(lines(&audit).len(), 1);
+}
+
+/// On macOS, an ACL can let other accounts read the signing key, and sign
+/// a rewritten log with it, or read the log, whatever the mode bits say.
+#[test]
+#[cfg(target_os = "macos")]
+fn an_acl_that_lets_others_read_the_signing_key_or_log_refuses_the_log() {
+    let (_temporary, directory) = audit_directory();
+    add_signing_key(&directory, 9);
+    append(&directory, 1);
+    let chmod = |arguments: &[&std::ffi::OsStr]| {
+        assert!(std::process::Command::new("chmod")
+            .args(arguments)
+            .status()
+            .unwrap()
+            .success())
+    };
+    let record = || {
+        AuditLog::open_directory(&directory).and_then(|log| {
+            log.unwrap()
+                .append_at(&event(Outcome::Refused, 1), NOW, Wait::Turn)
+        })
+    };
+    let key = directory.join(SIGNING_KEY_FILE);
+    let log = directory.join("receiver.log");
+    for path in [&key, &log] {
+        chmod(&[
+            "+a".as_ref(),
+            "everyone allow read".as_ref(),
+            path.as_os_str(),
+        ]);
+        let result = record();
+        chmod(&["-N".as_ref(), path.as_os_str()]);
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("read or change"),
+            "{}: {error:#}",
+            path.display()
+        );
+    }
+    // Read access a new key inherits from the directory, which gives none
+    // to the directory itself.
+    let inherited = "everyone allow read,file_inherit,only_inherit";
+    chmod(&["+a".as_ref(), inherited.as_ref(), directory.as_os_str()]);
+    fs::remove_file(&key).unwrap();
+    add_signing_key(&directory, 9);
+    chmod(&["-N".as_ref(), directory.as_os_str()]);
+    let error = record().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("audit signing key"),
+        "{error:#}"
+    );
+    chmod(&["-N".as_ref(), key.as_os_str()]);
+    assert!(record().unwrap());
+}
+
+#[test]
 fn an_append_that_must_not_wait_leaves_a_busy_log_alone() {
     let (_temporary, directory) = audit_directory();
     append(&directory, 1);

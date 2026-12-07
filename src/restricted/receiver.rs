@@ -615,6 +615,7 @@ pub(crate) fn admit_session(enrollment: &str, generation: &str) -> Result<Sessio
     // its refusal is recorded, so that receivers waiting to record
     // refusals are no more than the slots.
     let mut slot = None;
+    let mut took_slot = false;
     // With the account's audit log on, every new copy is recorded, and one
     // that cannot be is refused. A worker joins a copy already admitted, so
     // its session neither reads nor writes the log.
@@ -626,6 +627,7 @@ pub(crate) fn admit_session(enrollment: &str, generation: &str) -> Result<Sessio
             (UNVERIFIED_SESSIONS, UNVERIFIED_SESSIONS_PER_SOURCE),
             &session_source(connection.as_deref()),
         )?);
+        took_slot = true;
         // Read exactly the frame from the session's input, unbuffered, so the
         // copy's own protocol after it stays where the server reads it.
         let mut input = File::from(
@@ -674,30 +676,37 @@ pub(crate) fn admit_session(enrollment: &str, generation: &str) -> Result<Sessio
         }
     })();
     match admitted {
-        Err(error) if !worker => Err(record_refusal(error, log, slot, &home, names)),
+        Err(error) if !worker => Err(record_refusal(
+            error,
+            log,
+            took_slot.then_some(slot),
+            &home,
+            names,
+        )),
         admitted => admitted,
     }
 }
 
 /// Record in the account's audit log, when it has one, that a new copy was
 /// refused for `error`, and return the refusal, with why it was not recorded
-/// when it was not. A session refused because the unverified slots were all
-/// taken records it only when no other receiver is writing the log, so that
-/// a flood of sessions cannot leave receivers waiting on it beyond the
-/// slots' limit; every other waits its turn, still holding its `slot` when
-/// its directive never verified.
+/// when it was not. `slot` is `None` for a session refused before it took
+/// an unverified slot, as when they were all taken: it records the refusal
+/// only when no other receiver is writing the log, so that a flood of
+/// sessions cannot leave receivers waiting on it beyond the slots' limit.
+/// Every other waits its turn, still holding its slot when its directive
+/// never verified.
 pub(super) fn record_refusal(
     error: anyhow::Error,
     log: Option<Option<crate::audit_log::AuditLog>>,
-    slot: Option<UnverifiedSlot>,
+    slot: Option<Option<UnverifiedSlot>>,
     home: &Path,
     names: (&str, &str, &str),
 ) -> anyhow::Error {
     use crate::audit_log::{AuditLog, Event, Wait};
-    let wait = if is_sessions_full(&error) {
-        Wait::Never
-    } else {
+    let wait = if slot.is_some() {
         Wait::Turn
+    } else {
+        Wait::Never
     };
     let recorded = log
         .map_or_else(|| AuditLog::open(home), Ok)

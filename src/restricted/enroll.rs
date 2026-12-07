@@ -10,14 +10,11 @@ pub(super) fn local_state_base() -> Result<PathBuf> {
 
 pub(super) const ENROLLMENT_FILE: &str = "enrollment.json";
 pub(super) const PENDING_FILE: &str = "pending.json";
-/// Present while a refresh of an active enrollment has not been confirmed,
-/// or once its receiver refused a copy for running another build than the
-/// record says. The server may have applied the refresh, as when the reply
-/// was lost, or another build may have updated it, so the next copy logs in
-/// to refresh it even if the recorded key can still sign. Empty, except
-/// that a refresh that installs a signing threshold writes it here first
-/// (`Threshold` in JSON): the server may hold it already, so the retry
-/// installs it again rather than the record's, which may be weaker.
+/// Present, and empty, while a refresh of an active enrollment has not been
+/// confirmed, or once its receiver refused a copy for running another build
+/// than the record says. The server may have applied the refresh, as when
+/// the reply was lost, or another build may have updated it, so the next
+/// copy logs in to refresh it even if the recorded key can still sign.
 pub(super) const REFRESH_FILE: &str = "refreshing";
 
 /// Whether an active enrollment must log in again before a copy uses it:
@@ -1012,9 +1009,9 @@ pub(super) struct Plan {
     pub(super) entry_key: Option<PrivateKey>,
     pub(super) refresh: bool,
     pub(super) replaces: Option<ReplacedEnrollment>,
-    /// The signing threshold to install: the one [`enroll`] sets, else one
-    /// an unconfirmed attempt sent, which the server may hold, else the one
-    /// this machine recorded for the enrollment.
+    /// The signing threshold to install: the one [`enroll`] sets, else the
+    /// one this machine recorded for the enrollment or its pending
+    /// installation, where an attempt records one before it sends it.
     pub(super) threshold: Option<delegation::Threshold>,
 }
 
@@ -1072,15 +1069,6 @@ pub(super) fn enroll(
         Planned::Current(metadata, directory) => return Ok((metadata, directory, None)),
         Planned::Session(plan) => plan,
     };
-    if plan.refresh {
-        // Until the server's reply arrives, the server may hold a newer
-        // signer, generation and threshold than this machine's record.
-        let marker = match &plan.threshold {
-            Some(threshold) => serde_json::to_vec(threshold)?,
-            None => Vec::new(),
-        };
-        atomic_write(&plan.directory, REFRESH_FILE, &marker, 0o600)?;
-    }
     let lost = (
         plan.refresh,
         plan.id,
@@ -1165,9 +1153,9 @@ pub(super) fn plan_enrollment(
         }
         let threshold = match threshold {
             SetThreshold::To(threshold) => threshold,
-            // One an unconfirmed refresh installed, which the server may
-            // hold, else the recorded one.
-            SetThreshold::Keep => refreshing_threshold(&directory)?.or(metadata.threshold),
+            // The recorded one, which an unconfirmed refresh that installs
+            // a threshold records before it sends it: the server may hold it.
+            SetThreshold::Keep => metadata.threshold,
         };
         return Ok(Planned::Session(Plan {
             id: metadata.id,
@@ -1211,26 +1199,48 @@ pub(super) fn plan_enrollment(
     ))
 }
 
-/// The signing threshold an unconfirmed refresh of the enrollment in
-/// `directory` installed, which its [`REFRESH_FILE`] holds.
-pub(super) fn refreshing_threshold(directory: &Path) -> Result<Option<delegation::Threshold>> {
-    let label = "record of an unconfirmed refresh";
-    match crate::state_file::read_private(
-        &directory.join(REFRESH_FILE),
-        label,
-        MAX_STATE_FILE,
-        crate::state_file::FileRule::Owned,
-    )? {
-        Some(marker) if !marker.is_empty() => {
-            serde_json::from_slice(&marker).map(Some).with_context(|| {
-                format!(
-                    "decode the {label} {}",
-                    directory.join(REFRESH_FILE).display()
-                )
-            })
-        }
-        _ => Ok(None),
+/// Record, before a refresh of the enrollment `id` in `directory` sends its
+/// request, that the server may hold what it sends once it has: the empty
+/// [`REFRESH_FILE`] marker, as syq 0.11.0 writes it, and, when the refresh
+/// installs a signing threshold the record lacks, the record with that
+/// threshold. A record with one has a version that syq 0.11.0 and earlier
+/// refuse, so none of them refreshes the enrollment back to one key before
+/// the reply is in; the next refresh installs it again. A refresh that
+/// removes the threshold leaves the record's, which the next copy installs
+/// again until a removal is confirmed.
+pub(super) fn mark_refreshing(
+    directory: &Path,
+    id: EnrollmentId,
+    threshold: Option<&delegation::Threshold>,
+) -> Result<()> {
+    // The marker first: a record of a threshold that no request sent,
+    // without it, would sign copies the server refuses.
+    atomic_write(directory, REFRESH_FILE, b"", 0o600)?;
+    let Some(threshold) = threshold else {
+        return Ok(());
+    };
+    let mut record = match read_record(
+        directory,
+        &id.to_string(),
+        ENROLLMENT_FILE,
+        "local enrollment",
+        |record: &LocalEnrollment| (record.version, record.id, record.threshold.is_some()),
+    ) {
+        Record::Usable(record) => record,
+        Record::Missing => bail!("the record of enrollment {id} is missing"),
+        Record::Unusable(record) => bail!(record.explain()),
+    };
+    if record.threshold.as_ref() == Some(threshold) {
+        return Ok(());
     }
+    record.version = THRESHOLD_CONFIG_VERSION;
+    record.threshold = Some(threshold.clone());
+    atomic_write(
+        directory,
+        ENROLLMENT_FILE,
+        &serde_json::to_vec(&record)?,
+        0o600,
+    )
 }
 
 /// The enrollment that replaces one whose server state was lost: one whose
@@ -1404,6 +1414,12 @@ fn install_over_route(
         // is stored or installed.
         delegation::SignerPolicy::new(&login_key.trusted, plan.threshold.as_ref())
             .context("check the keys that sign this enrollment's copies")?;
+        // The server may apply a refresh whose reply never arrives. Only a
+        // valid one is recorded, so that a copy never retries one the
+        // server would refuse.
+        if plan.refresh {
+            mark_refreshing(&plan.directory, plan.id, plan.threshold.as_ref())?;
+        }
         let offered = session.offered_build()?;
         let pending = || {
             serde_json::to_vec(&PendingEnrollment {
