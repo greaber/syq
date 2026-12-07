@@ -7,6 +7,7 @@ use std::io;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use tokio::signal::unix::{signal, Signal, SignalKind};
 
 static OPERATION_CANCELS: AtomicBool = AtomicBool::new(false);
 
@@ -156,15 +157,32 @@ impl Drop for Registrations {
     }
 }
 
-/// Construct both Tokio listeners eagerly. `ctrl_c()` registers only when
+pub(crate) struct OperationSignal(Option<Signal>);
+
+impl OperationSignal {
+    fn new(kind: SignalKind) -> io::Result<Self> {
+        if inherited_is_ignored(kind.as_raw_value())? {
+            Ok(Self(None))
+        } else {
+            Ok(Self(Some(signal(kind)?)))
+        }
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<()> {
+        match &mut self.0 {
+            Some(signal) => signal.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// Construct the non-ignored Tokio listeners eagerly. `ctrl_c()` registers only when
 /// polled, which would leave a gap after ownership had already been claimed.
-pub(crate) fn interrupt_and_terminate(
-) -> io::Result<Owned<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>> {
-    use tokio::signal::unix::{signal, SignalKind};
+pub(crate) fn interrupt_and_terminate() -> io::Result<Owned<(OperationSignal, OperationSignal)>> {
     owned(&[libc::SIGINT, libc::SIGTERM], || {
         Ok((
-            signal(SignalKind::interrupt())?,
-            signal(SignalKind::terminate())?,
+            OperationSignal::new(SignalKind::interrupt())?,
+            OperationSignal::new(SignalKind::terminate())?,
         ))
     })
 }
@@ -251,7 +269,7 @@ mod tests {
                 });
                 assert!(result.is_err());
             }
-            "tokio" => {
+            "tokio-ignore-interrupt" => {
                 drop(initial);
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -259,11 +277,24 @@ mod tests {
                     .unwrap();
                 runtime.block_on(async {
                     let mut signals = interrupt_and_terminate().unwrap();
+                    let mut disposition: libc::sigaction = unsafe { std::mem::zeroed() };
+                    assert_eq!(
+                        unsafe {
+                            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut disposition)
+                        },
+                        0
+                    );
+                    assert_eq!(disposition.sa_sigaction, libc::SIG_IGN);
+                    assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
                     terminate();
-                    tokio::time::timeout(Duration::from_secs(2), signals.1.recv())
-                        .await
-                        .unwrap()
-                        .unwrap();
+                    let (interrupt, terminate) = &mut *signals;
+                    tokio::select! {
+                        biased;
+                        _ = interrupt.recv() => panic!("ignored SIGINT woke the operation"),
+                        result = tokio::time::timeout(Duration::from_secs(2), terminate.recv()) => {
+                            result.unwrap().unwrap();
+                        }
+                    }
                 });
             }
             _ => panic!("unknown signal test mode"),
@@ -280,7 +311,7 @@ mod tests {
             "first-drop",
             "last-drop",
             "failed-install",
-            "tokio",
+            "tokio-ignore-interrupt",
             "inherited-ignore",
         ] {
             let mut command = Command::new(std::env::current_exe().unwrap());
@@ -291,11 +322,16 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(CHILD, mode);
-            if mode == "inherited-ignore" {
+            let ignored = match mode {
+                "inherited-ignore" => Some(libc::SIGHUP),
+                "tokio-ignore-interrupt" => Some(libc::SIGINT),
+                _ => None,
+            };
+            if let Some(signal) = ignored {
                 use std::os::unix::process::CommandExt;
                 unsafe {
-                    command.pre_exec(|| {
-                        if libc::signal(libc::SIGHUP, libc::SIG_IGN) == libc::SIG_ERR {
+                    command.pre_exec(move || {
+                        if libc::signal(signal, libc::SIG_IGN) == libc::SIG_ERR {
                             return Err(io::Error::last_os_error());
                         }
                         Ok(())
