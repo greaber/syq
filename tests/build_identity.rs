@@ -194,3 +194,229 @@ fn watched_inputs_exist_outside_packages_and_nonce_builds() {
         }
     }
 }
+
+#[test]
+fn binary_inputs_are_watched_and_hashed_while_non_binary_edits_are_ignored() {
+    use std::{fs, path::Path, process::Command};
+
+    let root = crate::test_support::tempdir().unwrap();
+    let package = root.path().join("package");
+    let write = |rel: &str, content: &str| {
+        let path = package.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+
+    let binary_files = [
+        ("src/main.rs", "fn main() {}\n"),
+        ("schemas/automation.schema.json", "{}\n"),
+        ("build.rs", "fn main() {}\n"),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"syq\"\nversion = \"0.6.0\"\n",
+        ),
+        ("Cargo.lock", "version = 4\n"),
+        (".cargo/config.toml", "[env]\n"),
+        ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.94.1\"\n"),
+    ];
+    let non_binary_files = [
+        ("docs/guide.md", "# guide\n"),
+        ("scripts/tool.py", "print('ok')\n"),
+        (".github/workflows/ci.yml", "name: ci\n"),
+        ("tests/integration.rs", "#[test] fn ok() {}\n"),
+        ("README.md", "# syq\n"),
+        // Verify pathspec `src` is anchored at the package root, not nested dirs.
+        ("infra/app/src/index.js", "export default 1;\n"),
+    ];
+    for (rel, content) in binary_files.into_iter().chain(non_binary_files) {
+        write(rel, content);
+    }
+
+    let git = |args: &[&str]| {
+        let output = isolated_git_config(&mut Command::new("git"))
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(&package)
+            .capture_output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "initial"]);
+    let head = git(&["rev-parse", "--short=12", "HEAD"]);
+
+    let run = || {
+        let output = isolated_git_config(&mut Command::new(std::env::current_exe().unwrap()))
+            .args(["--exact", "emit_build_script", "--nocapture"])
+            .current_dir(&package)
+            .env("SYQ_BUILD_SCRIPT_TEST", "1")
+            .env("CARGO_MANIFEST_DIR", &package)
+            .env("CARGO_PKG_VERSION", "0.6.0")
+            .env("GIT_CEILING_DIRECTORIES", root.path())
+            .env_remove("SYQ_HELPER_RELEASE")
+            .env_remove("SYQ_RELEASE_BUILD")
+            .capture_output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let watched = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("cargo::rerun-if-changed="))
+            .map(str::to_owned)
+            .collect()
+    };
+    let identity = |text: &str| -> String {
+        text.lines()
+            .find_map(|line| line.strip_prefix("cargo::rustc-env=SYQ_BUILD_IDENTITY="))
+            .unwrap_or_else(|| panic!("missing SYQ_BUILD_IDENTITY:\n{text}"))
+            .to_owned()
+    };
+    let assert_dirty = |id: &str, expected_head: &str| {
+        let prefix = format!("v0.6.0+dev.{expected_head}.dirty.");
+        let hash = id
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("expected dirty identity starting with {prefix}, got {id}"));
+        assert_eq!(hash.len(), 12, "{id}");
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+    };
+
+    let clean_expected = format!("v0.6.0+dev.{head}");
+    let clean_text = run();
+    assert_eq!(identity(&clean_text), clean_expected);
+    let paths = watched(&clean_text);
+    for expected in [
+        "src",
+        "schemas",
+        "build.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+    ] {
+        assert!(
+            paths.contains(&expected.to_owned()),
+            "missing watched input {expected}:\n{clean_text}"
+        );
+    }
+    for forbidden in ["docs", "scripts", ".github", "tests", "README.md", "infra"] {
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p == forbidden || p.starts_with(&format!("{forbidden}/"))),
+            "unexpectedly watched non-binary path for {forbidden}:\n{clean_text}"
+        );
+    }
+    assert!(
+        !paths
+            .iter()
+            .any(|p| Path::new(p).file_name() == Some("index".as_ref())),
+        "index must not be watched:\n{clean_text}"
+    );
+    for path in &paths {
+        let resolved = if Path::new(path).is_absolute() {
+            path.into()
+        } else {
+            package.join(path)
+        };
+        assert!(
+            resolved.exists(),
+            "watched path {} is missing:\n{clean_text}",
+            resolved.display()
+        );
+    }
+
+    // Tracked, untracked, and staged non-binary changes neither dirty the
+    // identity nor enter the watched path list.
+    for (rel, original) in non_binary_files {
+        write(rel, &format!("{original}edited\n"));
+    }
+    for rel in [
+        "docs/new.md",
+        "scripts/new.py",
+        ".github/workflows/new.yml",
+        "tests/new.rs",
+        "infra/app/src/new.js",
+    ] {
+        write(rel, "untracked\n");
+    }
+    let after_non_binary = run();
+    assert_eq!(identity(&after_non_binary), clean_expected);
+    assert_eq!(watched(&after_non_binary), paths);
+
+    git(&[
+        "add",
+        "docs",
+        "scripts",
+        ".github",
+        "tests",
+        "README.md",
+        "infra",
+    ]);
+    assert_eq!(identity(&run()), clean_expected);
+
+    // Every tracked binary input dirties the identity when edited and changes
+    // the hash on a further edit.
+    for (rel, original) in binary_files {
+        write(rel, &format!("{original}# edit 1\n"));
+        let first = identity(&run());
+        assert_dirty(&first, &head);
+
+        write(rel, &format!("{original}# edit 2\n"));
+        let second = identity(&run());
+        assert_dirty(&second, &head);
+        assert_ne!(first, second, "second edit to {rel} kept the same hash");
+
+        write(rel, original);
+        assert_eq!(identity(&run()), clean_expected, "reverted {rel}");
+    }
+
+    // New files under `src/` and `schemas/` dirty the identity identically
+    // whether untracked or staged, so omitting `.git/index` stays consistent.
+    write("src/new.rs", "pub fn added() {}\n");
+    let untracked_src = identity(&run());
+    assert_dirty(&untracked_src, &head);
+    git(&["add", "src/new.rs"]);
+    assert_eq!(identity(&run()), untracked_src);
+    write("src/new.rs", "pub fn added_v2() {}\n");
+    let edited_staged_src = identity(&run());
+    assert_dirty(&edited_staged_src, &head);
+    assert_ne!(edited_staged_src, untracked_src);
+    fs::remove_file(package.join("src/new.rs")).unwrap();
+    assert_eq!(identity(&run()), clean_expected);
+    git(&["reset", "-q", "--", "src/new.rs"]);
+
+    // Unstaged `mv` and staged `git mv` also produce the same dirty identity.
+    fs::rename(package.join("src/main.rs"), package.join("src/moved.rs")).unwrap();
+    let unstaged_mv = identity(&run());
+    assert_dirty(&unstaged_mv, &head);
+    fs::rename(package.join("src/moved.rs"), package.join("src/main.rs")).unwrap();
+    git(&["mv", "src/main.rs", "src/moved.rs"]);
+    assert_eq!(identity(&run()), unstaged_mv);
+    git(&["mv", "src/moved.rs", "src/main.rs"]);
+    assert_eq!(identity(&run()), clean_expected);
+
+    write("schemas/extra.json", "{}\n");
+    let untracked_schema = identity(&run());
+    assert_dirty(&untracked_schema, &head);
+    fs::remove_file(package.join("schemas/extra.json")).unwrap();
+    assert_eq!(identity(&run()), clean_expected);
+
+    // Committing the staged non-binary changes updates HEAD, so the clean
+    // identity advances to the new commit revision.
+    git(&["commit", "-qm", "non-binary edits"]);
+    let new_head = git(&["rev-parse", "--short=12", "HEAD"]);
+    assert_ne!(new_head, head);
+    assert_eq!(identity(&run()), format!("v0.6.0+dev.{new_head}"));
+}
