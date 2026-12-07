@@ -1283,11 +1283,7 @@ impl FsOps {
         })?;
         writing.bytes(written);
         drop(writing);
-        if self.sparse {
-            crate::sparse::set_len(file, patch.len)?;
-        } else {
-            file.set_len(patch.len)?;
-        }
+        self.ensure_copy_length(file, patch.len)?;
         check_written_file(&target.root, Some(dev), file, &target.label)?;
         let current = file.metadata()?;
         finish_updated_metadata(target, file, &current, &patch.meta, patch.flags)?;
@@ -1438,11 +1434,7 @@ impl FsOps {
             }
             (None, None) => {}
         }
-        if self.sparse {
-            crate::sparse::set_len(file, patch.len)?;
-        } else {
-            file.set_len(patch.len)?;
-        }
+        self.ensure_copy_length(file, patch.len)?;
         Ok(())
     }
 

@@ -476,11 +476,7 @@ impl FsOps {
             .stage
             .as_ref()
             .context("streamed patch has no stage")?;
-        if self.sparse {
-            crate::sparse::set_len(&stage.file, stream.patch.len)?;
-        } else {
-            stage.file.set_len(stream.patch.len)?;
-        }
+        self.ensure_copy_length(&stage.file, stream.patch.len)?;
         check_written_file(
             &stage.target.root,
             Some(stage.created.dev()),
