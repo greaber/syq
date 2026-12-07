@@ -123,7 +123,7 @@ pub(crate) use sidecars::{
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use small_batch::with_coarse_change_times;
-pub(crate) use source_selection::{PinnedSource, SourceSelector};
+pub(crate) use source_selection::{resolve_source_selections, PinnedSource, SourceSelector};
 
 /// Whether this receiver trusts read leases on the filesystem of `file`
 /// (`leases`), for tests outside these modules.
@@ -647,6 +647,9 @@ pub struct FsOps {
     /// receiving machine's root encloses the copy's own `--root`
     /// (`set_source_outer_root`).
     source_outer_root: Option<PathBytes>,
+    /// Selections the next source registration uses as resolved
+    /// (`use_pinned_sources`).
+    pinned_sources: Option<Vec<Result<crate::rooted::PinnedPath>>>,
     /// Files this receiver created for a grant that keeps existing objects,
     /// the only files it then gives new names by hard link.
     owned: Option<Arc<owned::OwnedObjects>>,
@@ -933,6 +936,15 @@ impl FsOps {
         self.source_outer_root = root;
     }
 
+    /// Register `pinned`, resolved from the selections of the next
+    /// `RegisterSourceRoots` with this connection's base and policy, instead
+    /// of resolving those selections again. A restricted source pins its
+    /// approved selections before it confines itself, so that its sandbox
+    /// rules and its registration name the same objects.
+    pub(crate) fn use_pinned_sources(&mut self, pinned: Vec<Result<crate::rooted::PinnedPath>>) {
+        self.pinned_sources = Some(pinned);
+    }
+
     /// Serve the copy `scope` (`new_stage_scope`), in a process that serves
     /// several copies.
     pub(crate) fn set_stage_scope(&mut self, scope: u64) {
@@ -1023,6 +1035,7 @@ impl FsOps {
             stream_ticket: None,
             owned: None,
             source_outer_root: None,
+            pinned_sources: None,
             hash_policy: crate::hashing::HashPolicy {
                 algorithm: crate::hashing::HashAlgorithm::Blake3,
                 transfer_integrity: true,
@@ -1851,32 +1864,18 @@ impl FsOps {
         }
         base.validate()?;
         require_source_descriptor_capacity(selections.len(), shared_workers, independent_workers)?;
-        let paths = selections
-            .iter()
-            .map(|selection| {
-                if selection.path.is_empty() {
-                    bail!("source selectors may not be empty");
-                }
-                if selection.path.contains(&0) {
-                    bail!("source selector contains NUL");
-                }
-                Ok(resolve(&selection.path))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let needs_base = paths.iter().any(|path| !path.is_absolute());
-        let selector = SourceSelector::new(
-            "source base",
-            base,
-            self.source_outer_root.as_deref(),
-            symlink_policy,
-            needs_base,
-        )?;
+        let pinned = match self.pinned_sources.take() {
+            Some(pinned) => pinned,
+            None => resolve_source_selections(
+                base,
+                self.source_outer_root.as_deref(),
+                symlink_policy,
+                selections,
+            )?,
+        };
         let mut resolved = Vec::with_capacity(selections.len());
-        for (selection, path) in selections.iter().zip(paths) {
-            let pinned = selector.resolve(&path, selection.follow_root, || {
-                format!("resolve source selection {}", path.display())
-            })?;
-            let source = PinnedSource::new(pinned, self.inode_preservation.atimes)?;
+        for pinned in pinned {
+            let source = PinnedSource::new(pinned?, self.inode_preservation.atimes)?;
             resolved.push((
                 source.directory,
                 source.relative,
@@ -2767,16 +2766,38 @@ impl FsOps {
     /// Batches are statted on several threads: on network filesystems each
     /// lstat is a round trip and the planner would otherwise starve the workers.
     pub fn stat_many(&mut self, paths: &[PathBytes], follow: bool) -> Vec<Option<Entry>> {
+        self.stat_many_in(Parallelism::Pool, paths, follow)
+    }
+
+    /// `stat_many` without following symlinks, on threads that end before it
+    /// returns ([`Parallelism::Scoped`]): for a restricted receiver's
+    /// admission, which runs before the receiver confines itself.
+    pub(crate) fn stat_many_scoped(&mut self, paths: &[PathBytes]) -> Vec<Option<Entry>> {
+        self.stat_many_in(Parallelism::Scoped, paths, false)
+    }
+
+    fn stat_many_in(
+        &mut self,
+        parallelism: Parallelism,
+        paths: &[PathBytes],
+        follow: bool,
+    ) -> Vec<Option<Entry>> {
         if let Some(root) = self.destination_root.clone() {
             if follow {
                 return vec![None; paths.len()];
             }
             #[cfg(target_os = "linux")]
-            list_nfs_directories_before_stats(&root, paths, &mut self.listing_requests);
+            list_nfs_directories_before_stats(
+                &root,
+                paths,
+                &mut self.listing_requests,
+                parallelism,
+            );
             let minimum =
                 self.destination_parallel_minimum(paths.len(), paths.iter().map(Vec::as_slice));
             let lookups = self.planning_lookups.as_deref();
-            return parallel_map_init_from(
+            return parallel_map_init_in(
+                parallelism,
                 minimum,
                 paths,
                 || None,
@@ -2786,15 +2807,21 @@ impl FsOps {
                 },
             );
         }
-        parallel_map(paths, |p| {
-            let full = resolve(p);
-            let md = if follow {
-                fs::metadata(&full)
-            } else {
-                fs::symlink_metadata(&full)
-            };
-            md.ok().map(|md| entry_from_meta(Vec::new(), &full, &md))
-        })
+        parallel_map_init_in(
+            parallelism,
+            PAR_MIN,
+            paths,
+            || (),
+            |_, p| {
+                let full = resolve(p);
+                let md = if follow {
+                    fs::metadata(&full)
+                } else {
+                    fs::symlink_metadata(&full)
+                };
+                md.ok().map(|md| entry_from_meta(Vec::new(), &full, &md))
+            },
+        )
     }
 
     fn prune_lookup(&mut self, paths: &[PathBytes]) -> Result<Vec<Option<Entry>>> {
@@ -2807,7 +2834,12 @@ impl FsOps {
             .filter(|_| !paths.iter().any(|path| path.starts_with(b"/")))
         {
             #[cfg(target_os = "linux")]
-            list_nfs_directories_before_stats(&root, paths, &mut self.listing_requests);
+            list_nfs_directories_before_stats(
+                &root,
+                paths,
+                &mut self.listing_requests,
+                Parallelism::Pool,
+            );
             let minimum =
                 self.destination_parallel_minimum(paths.len(), paths.iter().map(Vec::as_slice));
             return parallel_map_init_from(
@@ -3328,6 +3360,7 @@ fn list_nfs_directories_before_stats(
     root: &Arc<Root>,
     paths: &[PathBytes],
     requests: &mut HashMap<PathBytes, Option<usize>>,
+    parallelism: Parallelism,
 ) {
     // Skip even counting paths for local roots. A nested NFS mount beneath
     // a local root still gets ordinary per-name lookups.
@@ -3358,6 +3391,8 @@ fn list_nfs_directories_before_stats(
     };
     let settled: Vec<bool> = if candidates.len() < 2 {
         candidates.iter().map(list).collect()
+    } else if parallelism == Parallelism::Scoped {
+        scoped_chunks(&candidates, 1, |chunk| chunk.iter().map(list).collect())
     } else if let Some(pool) = metadata_pool() {
         use rayon::prelude::*;
         pool.install(|| candidates.par_iter().map(list).collect())
@@ -3517,10 +3552,74 @@ const PAR_MIN: usize = 32;
 /// the record starts over.
 const NETWORK_ENTRIES_MAX: usize = 4096;
 
+static METADATA_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+
 fn metadata_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    POOL.get_or_init(|| crate::resources::optional_pool("syq-metadata", PAR_THREADS))
+    METADATA_POOL
+        .get_or_init(|| crate::resources::optional_pool("syq-metadata", PAR_THREADS))
         .as_ref()
+}
+
+/// Whether this process has started the `syq-metadata` pool.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn metadata_pool_started_for_test() -> bool {
+    METADATA_POOL.get().is_some()
+}
+
+/// Run `f` over `items` on the `syq-metadata` pool, in chunks of one item,
+/// and return what each call returned.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn on_metadata_pool_for_test<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let pool = metadata_pool().expect("the metadata pool starts");
+    use rayon::prelude::*;
+    pool.install(|| items.par_iter().map(&f).collect())
+}
+
+/// Where a batch of metadata work runs when it is long enough to run in
+/// parallel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Parallelism {
+    /// The process-wide `syq-metadata` pool, whose threads outlive the batch.
+    Pool,
+    /// Threads started for the batch and joined before it returns. Linux
+    /// Landlock confines only the thread that installs it and the threads
+    /// started after it, so a restricted receiver's lookups before it confines
+    /// itself must not leave a pool behind.
+    Scoped,
+}
+
+/// `work` over `items` in chunks of `chunk`, each on its own thread that ends
+/// before this returns, in order. A chunk whose thread does not start runs on
+/// the calling thread.
+fn scoped_chunks<T: Sync, R: Send>(
+    items: &[T],
+    chunk: usize,
+    work: impl Fn(&[T]) -> Vec<R> + Sync,
+) -> Vec<R> {
+    let work = &work;
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = items
+            .chunks(chunk.max(1))
+            .map(|chunk| {
+                std::thread::Builder::new()
+                    .name("syq-metadata-scoped".into())
+                    .spawn_scoped(scope, move || work(chunk))
+                    .map_err(|_| chunk)
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|thread| match thread {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(chunk) => work(chunk),
+            })
+            .collect()
+    })
 }
 
 /// The fewest operations that run in parallel. On a network filesystem each
@@ -3679,10 +3778,26 @@ thread_local! {
     static POOLED_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Batches the current thread has handed to the metadata pool.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn pooled_batches_for_test() -> usize {
+    POOLED_BATCHES.get()
+}
+
+fn parallel_map_init_from<T: Sync, R: Send, S>(
+    minimum: usize,
+    items: &[T],
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, &T) -> R + Sync,
+) -> Vec<R> {
+    parallel_map_init_in(Parallelism::Pool, minimum, items, init, f)
+}
+
 // State belongs to one bounded input chunk and is discarded before returning.
 // Metadata lookups can reuse a held parent for adjacent siblings, while later
 // requests resolve the namespace afresh. No state is shared between workers.
-fn parallel_map_init_from<T: Sync, R: Send, S>(
+fn parallel_map_init_in<T: Sync, R: Send, S>(
+    parallelism: Parallelism,
     minimum: usize,
     items: &[T],
     init: impl Fn() -> S + Sync,
@@ -3691,6 +3806,13 @@ fn parallel_map_init_from<T: Sync, R: Send, S>(
     if items.len() < minimum {
         let mut state = init();
         return items.iter().map(|item| f(&mut state, item)).collect();
+    }
+    if parallelism == Parallelism::Scoped {
+        let chunk = items.len().div_ceil(PAR_THREADS);
+        return scoped_chunks(items, chunk, |chunk| {
+            let mut state = init();
+            chunk.iter().map(|item| f(&mut state, item)).collect()
+        });
     }
     let Some(pool) = metadata_pool() else {
         let mut state = init();

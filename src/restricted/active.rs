@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -49,16 +49,31 @@ pub(super) fn open_leases(state: &Path) -> Result<LockFile> {
     Ok(LockFile::adopt(file))
 }
 
-/// Start the standalone receiver's watcher. Its lease lives in the watcher
-/// thread until process exit, including while the main thread reports a server
-/// error or any admitted worker finishes. Dropping it when `serve` returns
-/// would let revocation report success while worker threads could still write.
+/// A standalone receiver's checked revocation lease, waiting for
+/// [`RevocationWatch::start`] to start its watcher thread. A restricted
+/// receiver starts it only after confining itself: Linux Landlock confines
+/// the thread that installs it and threads started afterwards, not threads
+/// already running.
+#[must_use = "a receiver must start its revocation watcher"]
+pub(crate) struct RevocationWatch {
+    lease: LockFile,
+    directory: fs::File,
+    state: PathBuf,
+    expected: (u64, u64),
+    deadline: Instant,
+}
+
+/// Check the standalone receiver's enrollment and take its lease. The lease
+/// lives in the watcher thread [`RevocationWatch::start`] starts until
+/// process exit, including while the main thread reports a server error or
+/// any admitted worker finishes. Dropping it when `serve` returns would let
+/// revocation report success while worker threads could still write.
 pub(super) fn watch(
     home: &Path,
     state: &Path,
     expected: (u64, u64),
     deadline: Instant,
-) -> Result<()> {
+) -> Result<RevocationWatch> {
     let lifecycle = open_directory(&home.join(".ssh"))?;
     let _lock = lock_directory(&lifecycle)?;
     crate::delegation::validate_private_directory_path(state)?;
@@ -79,34 +94,56 @@ pub(super) fn watch(
     {
         return Err(io::Error::last_os_error()).context("isolate receiver process group");
     }
-    let state = state.to_path_buf();
-    std::thread::Builder::new()
-        .name("receiver-revocation".into())
-        .spawn(move || {
-            let _lease = lease;
-            // Pin the enrollment inode even if an older revoke removes it.
-            let _directory = directory;
-            loop {
-                // Also notice an older revoke command removing the enrollment.
-                let unchanged = fs::symlink_metadata(&state)
-                    .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == expected);
-                if !unchanged || require_not_revoked(&state).is_err() || Instant::now() >= deadline
-                {
-                    // Do not write to peer-controlled output before stopping: a
-                    // full SSH pipe must not prevent revocation. This process
-                    // only runs the restricted receiver and its worker threads.
-                    unsafe {
-                        libc::kill(0, libc::SIGKILL);
-                        libc::_exit(1);
+    Ok(RevocationWatch {
+        lease,
+        directory,
+        state: state.to_path_buf(),
+        expected,
+        deadline,
+    })
+}
+
+impl RevocationWatch {
+    /// Start the watcher thread, which ends the receiver's process group on
+    /// revocation, on a changed enrollment, or at the copy's deadline.
+    pub(crate) fn start(self) -> Result<()> {
+        let Self {
+            lease,
+            directory,
+            state,
+            expected,
+            deadline,
+        } = self;
+        std::thread::Builder::new()
+            .name("receiver-revocation".into())
+            .spawn(move || {
+                let _lease = lease;
+                // Pin the enrollment inode even if an older revoke removes it.
+                let _directory = directory;
+                loop {
+                    // Also notice an older revoke command removing the enrollment.
+                    let unchanged = fs::symlink_metadata(&state)
+                        .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == expected);
+                    if !unchanged
+                        || require_not_revoked(&state).is_err()
+                        || Instant::now() >= deadline
+                    {
+                        // Do not write to peer-controlled output before stopping: a
+                        // full SSH pipe must not prevent revocation. This process
+                        // only runs the restricted receiver and its worker threads.
+                        unsafe {
+                            libc::kill(0, libc::SIGKILL);
+                            libc::_exit(1);
+                        }
                     }
+                    std::thread::sleep(
+                        CHECK_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                    );
                 }
-                std::thread::sleep(
-                    CHECK_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
-                );
-            }
-        })
-        .context("start receiver revocation watcher")?;
-    Ok(())
+            })
+            .context("start receiver revocation watcher")?;
+        Ok(())
+    }
 }
 
 /// Caller holds the SSH directory lifecycle lock until state removal finishes.
@@ -248,7 +285,7 @@ mod tests {
             assert!(result.is_err(), "revoked verification admitted a receiver");
             return;
         }
-        result.unwrap();
+        result.unwrap().start().unwrap();
         fs::write(&ready, b"ready").unwrap();
         if mode == "normal" {
             return;

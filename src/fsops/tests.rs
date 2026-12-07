@@ -782,9 +782,14 @@ fn a_capped_nfs_listing_is_retried_when_more_names_are_requested() {
     root.assume_nfs_for_test();
     let mut requests = HashMap::new();
     let (first, rest) = paths.split_at(LISTING_MIN_NAMES);
-    list_nfs_directories_before_stats(&root, first, &mut requests);
+    list_nfs_directories_before_stats(&root, first, &mut requests, Parallelism::Pool);
     assert_eq!(requests[b"d".as_slice()], Some(LISTING_MIN_NAMES));
-    list_nfs_directories_before_stats(&root, &rest[..LISTING_MIN_NAMES], &mut requests);
+    list_nfs_directories_before_stats(
+        &root,
+        &rest[..LISTING_MIN_NAMES],
+        &mut requests,
+        Parallelism::Pool,
+    );
     assert_eq!(requests[b"d".as_slice()], None);
 }
 
@@ -800,7 +805,7 @@ fn local_roots_skip_listing_bookkeeping() {
         .map(|i| format!("d/f{i}").into_bytes())
         .collect::<Vec<_>>();
     let mut requests = HashMap::new();
-    list_nfs_directories_before_stats(&root, &paths, &mut requests);
+    list_nfs_directories_before_stats(&root, &paths, &mut requests, Parallelism::Pool);
     assert!(requests.is_empty());
 }
 

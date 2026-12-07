@@ -958,7 +958,9 @@ impl RestrictedAuthority {
         // Look the paths up together, as the copy's own lookups do: on a
         // network filesystem that is a listing of the directory they share
         // and lookups in parallel, not one round trip after another for
-        // each of thousands of named sources.
+        // each of thousands of named sources. The receiver has not confined
+        // itself yet, so these threads end here rather than in a pool its
+        // confined work would reuse.
         let looked_up: Vec<proto::PathBytes> = scopes
             .iter()
             .filter(|(relative, _)| !relative.is_empty())
@@ -966,7 +968,7 @@ impl RestrictedAuthority {
             .collect();
         let mut lookups = crate::fsops::FsOps::new();
         lookups.install_restricted_destination(root.clone(), &held_path);
-        let found = lookups.stat_many(&looked_up, false);
+        let found = lookups.stat_many_scoped(&looked_up);
         // The copy's own lookups do not list these directories again.
         let settled_listings = lookups.settled_listings();
         let mut seen: HashMap<Vec<u8>, Option<(u64, u64, bool)>> = looked_up

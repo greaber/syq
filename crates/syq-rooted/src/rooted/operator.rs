@@ -48,6 +48,12 @@ impl PinnedLeaf {
         self.metadata
     }
 
+    /// The selected object's retained descriptor, when one was opened.
+    #[cfg(target_os = "linux")]
+    pub fn object(&self) -> Option<&File> {
+        self.object.as_ref()
+    }
+
     pub fn into_parts(self) -> (File, CString, RootMetadata, Option<File>) {
         (self.parent, self.name, self.metadata, self.object)
     }
@@ -114,6 +120,11 @@ pub struct PinnedDirectory {
 impl PinnedDirectory {
     pub fn metadata(&self) -> RootMetadata {
         self.metadata
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn directory(&self) -> &File {
+        &self.directory
     }
 
     pub fn into_parts(self) -> (File, Option<PinnedLeaf>) {

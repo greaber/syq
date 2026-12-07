@@ -42,14 +42,24 @@ impl fmt::Display for LandlockStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) enum SeccompStatus {
-    Enforced { tsync: bool },
-    Unavailable { reason: String },
+    /// `spec_allow`: the kernel accepted `SECCOMP_FILTER_FLAG_SPEC_ALLOW`, so
+    /// the filter left the system's speculative-execution mitigations as they
+    /// were (Linux 4.17 and later).
+    Enforced {
+        tsync: bool,
+        spec_allow: bool,
+    },
+    Unavailable {
+        reason: String,
+    },
 }
 
 impl fmt::Display for SeccompStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Enforced { tsync } => write!(f, "enforced(tsync={tsync})"),
+            Self::Enforced { tsync, spec_allow } => {
+                write!(f, "enforced(tsync={tsync}, spec_allow={spec_allow})")
+            }
             Self::Unavailable { reason } => write!(f, "unavailable({reason})"),
         }
     }
@@ -61,6 +71,10 @@ pub(crate) struct SandboxStatus {
     pub(crate) role: &'static str,
     pub(crate) landlock: LandlockStatus,
     pub(crate) seccomp: SeccompStatus,
+    /// Threads in the process when it confined itself. Landlock reaches only
+    /// the confining thread and threads started after it, so a restricted
+    /// receiver should report 1.
+    pub(crate) threads: Option<usize>,
 }
 
 impl SandboxStatus {
@@ -77,7 +91,11 @@ impl fmt::Display for SandboxStatus {
             f,
             "syq sandbox ({}): landlock={}, seccomp={}",
             self.role, self.landlock, self.seccomp
-        )
+        )?;
+        if let Some(threads) = self.threads {
+            write!(f, ", threads={threads}")?;
+        }
+        Ok(())
     }
 }
 
@@ -179,12 +197,6 @@ const FS_BROKER_CLEANUP_DIR: u64 = FS_READ_DIR | FS_REMOVE_FILE | FS_REMOVE_DIR;
 #[cfg(any(target_os = "linux", test))]
 const FS_ACCOUNT_BROKER_DIR: u64 =
     FS_READ_DIR | FS_MAKE_DIR | FS_MAKE_SOCK | FS_REMOVE_FILE | FS_REMOVE_DIR;
-
-/// Rights granted on `TMPDIR` (or `/tmp`) for a bandwidth-limited restricted
-/// source's unlinked shared pacing file.
-#[cfg(any(target_os = "linux", test))]
-const FS_TEMP_FILE_DIR: u64 =
-    FS_READ_FILE | FS_WRITE_FILE | FS_MAKE_REG | FS_REMOVE_FILE | FS_TRUNCATE;
 
 /// `handled_access_fs` bitmask supported by Landlock ABI `abi` (probed via
 /// `LANDLOCK_CREATE_RULESET_VERSION`). ABI v4 added only network rules, so its
@@ -384,6 +396,30 @@ const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 ))]
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
+/// Before Linux 5.4, a native `x86_64` task could also reach the x32 compat
+/// entry points numbered 512-547 (among them `execve` at 520 and `ptrace` at
+/// 521) without `X32_SYSCALL_BIT`; see seccomp(2). The `x86_64` syscall table
+/// reserves this range for x32 and numbers new native syscalls from 548, so
+/// denying it never denies a native syscall.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ),
+    test
+))]
+const X32_LEGACY_FIRST: u32 = 512;
+#[cfg(any(
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ),
+    test
+))]
+const X32_LEGACY_END: u32 = 548;
+
 /// `EM_AARCH64 (183) | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`.
 #[cfg(any(all(target_os = "linux", target_arch = "aarch64"), test))]
 const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
@@ -397,7 +433,7 @@ const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
     all(target_os = "linux", target_arch = "aarch64"),
     test
 ))]
-const DENIED_COUNT: usize = 23;
+const DENIED_COUNT: usize = 30;
 
 /// Linux `x86_64` syscall numbers (`arch/x86/entry/syscalls/syscall_64.tbl`).
 /// Verified against `libc::SYS_*` in Linux `x86_64` tests.
@@ -433,6 +469,13 @@ const DENIED_SYSCALLS_X86_64: [u32; DENIED_COUNT] = [
     323, // userfaultfd
     298, // perf_event_open
     425, // io_uring_setup
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    431, // fsconfig
+    432, // fsmount
+    433, // fspick
+    442, // mount_setattr
 ];
 
 /// Linux `aarch64` syscall numbers (`include/uapi/asm-generic/unistd.h`).
@@ -464,6 +507,13 @@ const DENIED_SYSCALLS_AARCH64: [u32; DENIED_COUNT] = [
     282, // userfaultfd
     241, // perf_event_open
     425, // io_uring_setup
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    431, // fsconfig
+    432, // fsmount
+    433, // fspick
+    442, // mount_setattr
 ];
 
 #[cfg(any(
@@ -498,7 +548,8 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
 }
 
 /// Build the static `x86_64` cBPF deny-list program: verify `AUDIT_ARCH_X86_64`,
-/// reject x32 syscalls (`nr >= 0x4000_0000`), deny each entry in `denied` with
+/// reject x32 syscalls (`nr >= 0x4000_0000`) and the legacy x32 range
+/// `X32_LEGACY_FIRST..X32_LEGACY_END`, deny each entry in `denied` with
 /// `EPERM`, and allow everything else.
 #[cfg(any(
     all(
@@ -511,10 +562,10 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
 const fn build_x86_64_filter(
     audit_arch: u32,
     denied: &[u32; DENIED_COUNT],
-) -> [SockFilter; DENIED_COUNT + 6] {
-    assert!(DENIED_COUNT + 3 <= u8::MAX as usize);
-    let mut prog = [bpf_stmt(BPF_RET_K, SECCOMP_RET_DENY); DENIED_COUNT + 6];
-    let deny_idx = DENIED_COUNT + 5;
+) -> [SockFilter; DENIED_COUNT + 8] {
+    assert!(DENIED_COUNT + 7 <= u8::MAX as usize);
+    let mut prog = [bpf_stmt(BPF_RET_K, SECCOMP_RET_DENY); DENIED_COUNT + 8];
+    let deny_idx = DENIED_COUNT + 7;
     // [0] load seccomp_data.arch
     prog[0] = bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFFSET);
     // [1] if arch != AUDIT_ARCH_X86_64 -> jump to deny_idx
@@ -523,16 +574,20 @@ const fn build_x86_64_filter(
     prog[2] = bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET);
     // [3] if nr >= X32_SYSCALL_BIT -> jump to deny_idx
     prog[3] = bpf_jump(BPF_JMP_JGE_K, X32_SYSCALL_BIT, (deny_idx - 4) as u8, 0);
-    // [4..4+DENIED_COUNT] compare each denied syscall number
+    // [4] if nr >= X32_LEGACY_END -> skip [5]
+    prog[4] = bpf_jump(BPF_JMP_JGE_K, X32_LEGACY_END, 1, 0);
+    // [5] if nr >= X32_LEGACY_FIRST -> jump to deny_idx
+    prog[5] = bpf_jump(BPF_JMP_JGE_K, X32_LEGACY_FIRST, (deny_idx - 6) as u8, 0);
+    // [6..6+DENIED_COUNT] compare each denied syscall number
     let mut i = 0;
     while i < DENIED_COUNT {
-        let idx = 4 + i;
+        let idx = 6 + i;
         prog[idx] = bpf_jump(BPF_JMP_JEQ_K, denied[i], (deny_idx - (idx + 1)) as u8, 0);
         i += 1;
     }
-    // [4+DENIED_COUNT] allow
-    prog[DENIED_COUNT + 4] = bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW);
-    // [5+DENIED_COUNT] deny with EPERM
+    // [6+DENIED_COUNT] allow
+    prog[DENIED_COUNT + 6] = bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW);
+    // [7+DENIED_COUNT] deny with EPERM
     prog[deny_idx] = bpf_stmt(BPF_RET_K, SECCOMP_RET_DENY);
     prog
 }
@@ -576,7 +631,7 @@ const fn build_aarch64_filter(
     ),
     test
 ))]
-static X86_64_FILTER: [SockFilter; DENIED_COUNT + 6] =
+static X86_64_FILTER: [SockFilter; DENIED_COUNT + 8] =
     build_x86_64_filter(AUDIT_ARCH_X86_64, &DENIED_SYSCALLS_X86_64);
 
 #[cfg(any(all(target_os = "linux", target_arch = "aarch64"), test))]
@@ -610,10 +665,11 @@ fn host_seccomp_filter() -> Option<&'static [SockFilter]> {
 /// (`Checker::Destination` or `Checker::Source`).
 ///
 /// Must be called on the main thread *after* directive verification, replay
-/// redemption, root setup, and binding the SSH worker socket, and *before*
-/// spawning the SSH worker accept thread or termination thread so every thread
-/// that serves requests inherits the Landlock domain as well as the seccomp
-/// filter (which also synchronizes the revocation watcher via `TSYNC`).
+/// redemption, root setup, and binding the SSH worker socket, while it is the
+/// process's only thread, and *before* starting the revocation watcher, the
+/// SSH worker accept thread, the termination thread, or a metadata pool.
+/// Landlock confines only the calling thread and threads it starts later;
+/// seccomp's `TSYNC` would reach earlier threads, but Landlock would not.
 pub(crate) fn apply_restricted_receiver(
     checker: &Checker,
     ssh_socket_dir: Option<&Path>,
@@ -670,6 +726,7 @@ fn non_linux_status(role: &'static str) -> SandboxStatus {
         seccomp: SeccompStatus::Unavailable {
             reason: "not Linux".to_owned(),
         },
+        threads: None,
     }
 }
 
@@ -685,7 +742,6 @@ mod linux {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::path::PathBuf;
 
     pub(super) struct PathRule {
         pub(super) fd: File,
@@ -698,65 +754,64 @@ mod linux {
         checker: &Checker,
         ssh_socket_dir: Option<&Path>,
     ) -> SandboxStatus {
+        let threads = count_threads();
         if let Err(error) = set_no_new_privs() {
-            let reason = format!("PR_SET_NO_NEW_PRIVS failed: {error}");
-            return SandboxStatus {
-                role,
-                landlock: LandlockStatus::Unavailable {
-                    reason: reason.clone(),
-                },
-                seccomp: SeccompStatus::Unavailable { reason },
-            };
+            return no_new_privs_failed(role, &error, threads);
         }
-
-        let landlock = match build_receiver_rules(checker, ssh_socket_dir) {
-            Ok((required, needs_cross_dir_refer)) => {
-                apply_landlock(&required, needs_cross_dir_refer, true)
-            }
-            Err(reason) => LandlockStatus::Unavailable { reason },
+        // Probe first: without Landlock nothing needs resolving or opening
+        // for rules.
+        let landlock = match probe_abi() {
+            Ok(abi) => match build_receiver_rules(checker, ssh_socket_dir) {
+                Ok((required, needs_cross_dir_refer)) => {
+                    apply_landlock(abi, &required, needs_cross_dir_refer, true)
+                }
+                Err(reason) => LandlockStatus::Unavailable { reason },
+            },
+            Err(unavailable) => unavailable,
         };
         let seccomp = apply_seccomp_after_nnp();
         SandboxStatus {
             role,
             landlock,
             seccomp,
+            threads,
         }
     }
 
     pub(super) fn apply_restricted_worker(role: &'static str) -> SandboxStatus {
+        let threads = count_threads();
         if let Err(error) = set_no_new_privs() {
-            let reason = format!("PR_SET_NO_NEW_PRIVS failed: {error}");
-            return SandboxStatus {
-                role,
-                landlock: LandlockStatus::Unavailable {
-                    reason: reason.clone(),
-                },
-                seccomp: SeccompStatus::Unavailable { reason },
-            };
+            return no_new_privs_failed(role, &error, threads);
         }
-        let landlock = match open_opath(Path::new("/dev/null"), false) {
-            Ok(null_fd) => apply_landlock(
-                &[PathRule {
-                    fd: null_fd,
-                    access: FS_DEV_NULL,
-                    is_dir: false,
-                }],
-                false,
-                false,
-            ),
-            Err(error) => LandlockStatus::Unavailable {
-                reason: format!("open /dev/null: {error}"),
+        let landlock = match probe_abi() {
+            Ok(abi) => match open_opath(Path::new("/dev/null"), false) {
+                Ok(null_fd) => apply_landlock(
+                    abi,
+                    &[PathRule {
+                        fd: null_fd,
+                        access: FS_DEV_NULL,
+                        is_dir: false,
+                    }],
+                    false,
+                    false,
+                ),
+                Err(error) => LandlockStatus::Unavailable {
+                    reason: format!("open /dev/null: {error}"),
+                },
             },
+            Err(unavailable) => unavailable,
         };
         let seccomp = apply_seccomp_after_nnp();
         SandboxStatus {
             role,
             landlock,
             seccomp,
+            threads,
         }
     }
 
     pub(super) fn apply_local_receiver(role: &'static str) -> SandboxStatus {
+        let threads = count_threads();
         let seccomp = match set_no_new_privs() {
             Ok(()) => apply_seccomp_after_nnp(),
             Err(error) => SeccompStatus::Unavailable {
@@ -767,6 +822,43 @@ mod linux {
             role,
             landlock: LandlockStatus::Skipped("dynamic copy roots"),
             seccomp,
+            threads,
+        }
+    }
+
+    fn no_new_privs_failed(
+        role: &'static str,
+        error: &io::Error,
+        threads: Option<usize>,
+    ) -> SandboxStatus {
+        let reason = format!("PR_SET_NO_NEW_PRIVS failed: {error}");
+        SandboxStatus {
+            role,
+            landlock: LandlockStatus::Unavailable {
+                reason: reason.clone(),
+            },
+            seccomp: SeccompStatus::Unavailable { reason },
+            threads,
+        }
+    }
+
+    /// The process's threads, for the debug status.
+    fn count_threads() -> Option<usize> {
+        std::fs::read_dir("/proc/self/task")
+            .ok()
+            .map(|entries| entries.count())
+    }
+
+    /// The kernel's Landlock ABI, or why Landlock is unavailable.
+    pub(super) fn probe_abi() -> std::result::Result<u32, LandlockStatus> {
+        match probe_landlock_abi() {
+            Ok(abi) if abi >= 1 => Ok(abi),
+            Ok(_) => Err(LandlockStatus::Unavailable {
+                reason: "kernel reported Landlock ABI 0".to_owned(),
+            }),
+            Err(error) => Err(LandlockStatus::Unavailable {
+                reason: error.to_string(),
+            }),
         }
     }
 
@@ -790,12 +882,13 @@ mod linux {
                 needs_cross_dir_refer = hardlinks;
             }
             Checker::Source { authority, .. } => {
-                let policy = authority.policy();
-                collect_source_rules(policy, &mut rules);
+                collect_source_rules(authority, &mut rules);
                 // `RegisterSourceRoots` lazily binds a descriptor broker in
                 // `BrokerBase::Account` (`$XDG_RUNTIME_DIR/syq-<uid>` or
                 // `$TMPDIR/syq-<uid>`). Prepare it before locking so only that
                 // private directory (not all of `/tmp`) needs socket creation.
+                // A bandwidth-limited source's shared pacing counter is an
+                // anonymous memory file, which needs no filesystem rule.
                 let account_dir = crate::private_broker::prepare_account_directory()
                     .map_err(|error| format!("prepare account broker directory: {error:#}"))?;
                 let account_fd = open_opath(&account_dir, true).map_err(|error| {
@@ -809,19 +902,6 @@ mod linux {
                     access: FS_ACCOUNT_BROKER_DIR,
                     is_dir: true,
                 });
-                // Shared bandwidth budgets open an unlinked temporary file in
-                // `std::env::temp_dir()` and resize it with `set_len`.
-                if policy.send_rate.is_some() {
-                    let temp_dir = std::env::temp_dir();
-                    let temp_fd = open_opath(&temp_dir, true).map_err(|error| {
-                        format!("open temporary directory {}: {error}", temp_dir.display())
-                    })?;
-                    rules.push(PathRule {
-                        fd: temp_fd,
-                        access: FS_TEMP_FILE_DIR,
-                        is_dir: true,
-                    });
-                }
             }
         }
 
@@ -853,71 +933,49 @@ mod linux {
         Ok((rules, needs_cross_dir_refer))
     }
 
+    /// Read-only rules for the approved source selections, resolved once and
+    /// kept for the control connection's registration (`pin_selections`), so
+    /// both name the same objects. A selection that does not resolve gets no
+    /// rule; registration reports its error.
     fn collect_source_rules(
-        policy: &crate::restricted::source::SourcePolicy,
+        authority: &crate::restricted::source::SourceAuthority,
         rules: &mut Vec<PathRule>,
     ) {
-        let mut base = policy.base.clone();
-        if let Some(resolved) = &policy.resolved_base {
-            base.path = Some(resolved.clone());
-        }
-        let paths: Vec<PathBuf> = policy
-            .selections
-            .iter()
-            .map(|selection| crate::fsops::resolve(&selection.path))
-            .collect();
-        let needs_base = paths.iter().any(|path| !path.is_absolute());
-        let Ok(selector) = crate::fsops::SourceSelector::new(
-            "source base",
-            &base,
-            policy.outer_root.as_deref(),
-            policy.symlink_policy,
-            needs_base,
-        ) else {
-            // Missing or rejected base is left for `RegisterSourceRoots` to
-            // report with its normal protocol error (O_PATH / fstatat lookups
-            // are not restricted by Landlock).
-            return;
-        };
-        for (selection, path) in policy.selections.iter().zip(paths) {
-            let Ok(pinned) =
-                selector.resolve(&path, selection.follow_root, || path.display().to_string())
-            else {
-                continue;
-            };
-            match pinned {
-                crate::rooted::PinnedPath::Directory(directory) => {
-                    let (fd, _) = directory.into_parts();
-                    rules.push(PathRule {
-                        fd,
-                        access: FS_READ_ONLY_DIR,
-                        is_dir: true,
-                    });
-                }
-                crate::rooted::PinnedPath::Leaf(leaf) => {
-                    let metadata = leaf.metadata();
-                    // Symlinks, sockets, and device nodes are only inspected
-                    // via readlinkat/fstatat/getxattr on O_PATH descriptors and
-                    // are never opened for payload reads.
-                    if metadata.is_file() || metadata.is_fifo() {
-                        let (parent, _, _, object) = leaf.into_parts();
-                        if let Some(fd) = object {
-                            rules.push(PathRule {
-                                fd,
-                                access: FS_READ_ONLY_FILE,
-                                is_dir: false,
-                            });
-                        } else {
-                            rules.push(PathRule {
-                                fd: parent,
-                                access: FS_READ_ONLY_FILE,
-                                is_dir: true,
-                            });
-                        }
+        let pinned_rules = authority.pin_selections(|pinned| {
+            let mut found = Vec::new();
+            for pinned in pinned.iter().flatten() {
+                let (fd, access, is_dir) = match pinned {
+                    crate::rooted::PinnedPath::Directory(directory) => {
+                        (directory.directory(), FS_READ_ONLY_DIR, true)
                     }
+                    crate::rooted::PinnedPath::Leaf(leaf) => {
+                        let metadata = leaf.metadata();
+                        // Symlinks, sockets, and device nodes are only
+                        // inspected via readlinkat/fstatat/getxattr on O_PATH
+                        // descriptors and are never opened for payload reads.
+                        // On Linux every selected leaf keeps an O_PATH object.
+                        let Some(object) = leaf.object() else {
+                            continue;
+                        };
+                        if !(metadata.is_file() || metadata.is_fifo()) {
+                            continue;
+                        }
+                        (object, FS_READ_ONLY_FILE, false)
+                    }
+                    crate::rooted::PinnedPath::Missing(_)
+                    | crate::rooted::PinnedPath::OpenFile(_) => continue,
+                };
+                // Landlock needs the descriptor only while adding the rule.
+                if let Ok(fd) = fd.try_clone() {
+                    found.push(PathRule { fd, access, is_dir });
                 }
-                crate::rooted::PinnedPath::Missing(_) | crate::rooted::PinnedPath::OpenFile(_) => {}
             }
+            found
+        });
+        // A base that does not resolve is left for `RegisterSourceRoots` to
+        // report with its normal protocol error.
+        if let Ok(pinned_rules) = pinned_rules {
+            rules.extend(pinned_rules);
         }
     }
 
@@ -958,24 +1016,11 @@ mod linux {
     }
 
     pub(super) fn apply_landlock(
+        abi: u32,
         required: &[PathRule],
         needs_cross_dir_refer: bool,
         include_runtime_paths: bool,
     ) -> LandlockStatus {
-        let abi = match probe_landlock_abi() {
-            Ok(abi) if abi >= 1 => abi,
-            Ok(_) => {
-                return LandlockStatus::Unavailable {
-                    reason: "kernel reported Landlock ABI 0".to_owned(),
-                };
-            }
-            Err(error) => {
-                return LandlockStatus::Unavailable {
-                    reason: error.to_string(),
-                };
-            }
-        };
-
         if skip_landlock_for_abi(abi, needs_cross_dir_refer) {
             return LandlockStatus::Skipped("ABI v1 blocks cross-directory hardlinks");
         }
@@ -1012,7 +1057,7 @@ mod linux {
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_landlock_restrict_self,
-                ruleset.as_raw_fd(),
+                libc::c_long::from(ruleset.as_raw_fd()),
                 0 as libc::c_ulong,
             )
         };
@@ -1058,7 +1103,7 @@ mod linux {
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_landlock_add_rule,
-                ruleset_fd,
+                libc::c_long::from(ruleset_fd),
                 LANDLOCK_RULE_PATH_BENEATH as libc::c_ulong,
                 (&attr as *const LandlockPathBeneathAttr).cast::<libc::c_void>(),
                 0 as libc::c_ulong,
@@ -1072,26 +1117,35 @@ mod linux {
     }
 
     /// Optional read-only runtime paths used for descriptor counting, mount
-    /// inspection, per-thread stats, `/proc/thread-self/fd` (under
-    /// `/proc/self/task`), NIC speed ranking during `TcpListen`, and `/dev/null`
-    /// for descriptor table reservation. Missing paths are skipped individually.
+    /// inspection, per-thread stats, NIC speed ranking during `TcpListen`, and
+    /// `/dev/null` for descriptor table reservation. Missing paths are skipped
+    /// individually.
     fn add_optional_runtime_rules(ruleset_fd: RawFd, handled: u64) {
-        let optional_dirs = [
-            ("/proc/self/fd", FS_READ_DIR),
-            ("/proc/self/fdinfo", FS_READ_ONLY_FILE),
-            ("/proc/self/task", FS_READ_ONLY_DIR),
+        // A Landlock rule names an inode, and procfs makes a new inode for a
+        // per-process entry whose unused dentry was reclaimed, which the rule
+        // would not name. Keep each of these open for the process's life, so
+        // later lookups find the same dentry and inode.
+        let process_entries = [
+            ("/proc/self/fd", FS_READ_DIR, true),
+            ("/proc/self/fdinfo", FS_READ_ONLY_FILE, true),
+            ("/proc/self/task", FS_READ_ONLY_DIR, true),
+            ("/proc/self/mountinfo", FS_READ_ONLY_FILE, false),
+            ("/proc/self/status", FS_READ_ONLY_FILE, false),
         ];
-        for (path, requested) in optional_dirs {
-            add_optional_path(ruleset_fd, Path::new(path), requested, handled, true);
+        for (path, requested, is_dir) in process_entries {
+            if let Some(file) =
+                add_optional_path(ruleset_fd, Path::new(path), requested, handled, is_dir)
+            {
+                std::mem::forget(file);
+            }
         }
-        let optional_files = [
-            ("/proc/self/mountinfo", FS_READ_ONLY_FILE),
-            ("/proc/self/status", FS_READ_ONLY_FILE),
-            ("/dev/null", FS_DEV_NULL),
-        ];
-        for (path, requested) in optional_files {
-            add_optional_path(ruleset_fd, Path::new(path), requested, handled, false);
-        }
+        add_optional_path(
+            ruleset_fd,
+            Path::new("/dev/null"),
+            FS_DEV_NULL,
+            handled,
+            false,
+        );
         if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
             for entry in entries.flatten() {
                 let speed = entry.path().join("speed");
@@ -1100,20 +1154,21 @@ mod linux {
         }
     }
 
+    /// Add a rule for `path` if it exists, returning its descriptor.
     fn add_optional_path(
         ruleset_fd: RawFd,
         path: &Path,
         requested: u64,
         handled: u64,
         is_dir: bool,
-    ) {
+    ) -> Option<File> {
         let access = rule_access(requested, handled, is_dir);
         if access == 0 {
-            return;
+            return None;
         }
-        if let Ok(file) = open_opath(path, is_dir) {
-            let _ = add_path_beneath_rule(ruleset_fd, file.as_raw_fd(), access);
-        }
+        let file = open_opath(path, is_dir).ok()?;
+        add_path_beneath_rule(ruleset_fd, file.as_raw_fd(), access).ok()?;
+        Some(file)
     }
 
     pub(super) fn open_opath(path: &Path, is_dir: bool) -> io::Result<File> {
@@ -1141,19 +1196,54 @@ mod linux {
             len,
             filter: filter.as_ptr(),
         };
-        match seccomp_set_filter(&prog, libc::SECCOMP_FILTER_FLAG_TSYNC) {
-            Ok(()) => SeccompStatus::Enforced { tsync: true },
+        // Without SPEC_ALLOW, x86 kernels before 5.16 and some arm64 kernels
+        // turn on speculative-execution mitigations (SSBD, STIBP and IBPB)
+        // for every task under a seccomp filter, slowing the whole copy. This
+        // filter limits system calls; it does not change who may run code
+        // beside the receiver, so it keeps the mitigations the system chose.
+        // Kernels before 4.17 reject the flag with EINVAL.
+        let mut spec_allow = libc::SECCOMP_FILTER_FLAG_SPEC_ALLOW;
+        let mut synced = seccomp_set_filter(&prog, libc::SECCOMP_FILTER_FLAG_TSYNC | spec_allow);
+        if matches!(&synced, Err(FilterError::Os(error)) if error.raw_os_error() == Some(libc::EINVAL))
+        {
+            spec_allow = 0;
+            synced = seccomp_set_filter(&prog, libc::SECCOMP_FILTER_FLAG_TSYNC);
+        }
+        let spec_allow_set = spec_allow != 0;
+        match synced {
+            Ok(()) => SeccompStatus::Enforced {
+                tsync: true,
+                spec_allow: spec_allow_set,
+            },
             Err(tsync_error) => {
                 // Retry without TSYNC if thread sync is unsupported or conflicted
                 // with an existing sibling thread, so this thread and every
                 // future worker thread it spawns are still confined.
-                if seccomp_set_filter(&prog, 0).is_ok() {
-                    SeccompStatus::Enforced { tsync: false }
+                if seccomp_set_filter(&prog, spec_allow).is_ok() {
+                    SeccompStatus::Enforced {
+                        tsync: false,
+                        spec_allow: spec_allow_set,
+                    }
                 } else {
                     SeccompStatus::Unavailable {
-                        reason: tsync_error,
+                        reason: tsync_error.to_string(),
                     }
                 }
+            }
+        }
+    }
+
+    enum FilterError {
+        /// TSYNC could not synchronize this thread with another.
+        Thread(libc::c_long),
+        Os(io::Error),
+    }
+
+    impl fmt::Display for FilterError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Thread(thread) => write!(f, "seccomp TSYNC conflicted with thread {thread}"),
+                Self::Os(error) => write!(f, "seccomp: {error}"),
             }
         }
     }
@@ -1161,7 +1251,7 @@ mod linux {
     fn seccomp_set_filter(
         prog: &SockFprog,
         flags: libc::c_ulong,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), FilterError> {
         // SAFETY: `prog` points to a static validated cBPF program that outlives
         // the syscall; `PR_SET_NO_NEW_PRIVS` was already enabled.
         let rc = unsafe {
@@ -1175,9 +1265,9 @@ mod linux {
         if rc == 0 {
             Ok(())
         } else if rc > 0 {
-            Err(format!("seccomp TSYNC conflicted with thread {rc}"))
+            Err(FilterError::Thread(rc))
         } else {
-            Err(format!("seccomp: {}", io::Error::last_os_error()))
+            Err(FilterError::Os(io::Error::last_os_error()))
         }
     }
 }
@@ -1314,14 +1404,6 @@ mod tests {
             FS_ACCOUNT_BROKER_DIR & (FS_EXECUTE | FS_READ_FILE | FS_WRITE_FILE | FS_MAKE_REG),
             0
         );
-        assert_eq!(
-            rule_access(FS_TEMP_FILE_DIR, handled_access_fs(1), true) & FS_TRUNCATE,
-            0
-        );
-        assert_eq!(
-            rule_access(FS_TEMP_FILE_DIR, handled_access_fs(3), true) & FS_TRUNCATE,
-            FS_TRUNCATE
-        );
         assert!(skip_landlock_for_abi(1, true));
         assert!(!skip_landlock_for_abi(1, false));
         assert!(!skip_landlock_for_abi(2, true));
@@ -1361,6 +1443,23 @@ mod tests {
             eval_bpf(&X86_64_FILTER, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | 520),
             SECCOMP_RET_DENY
         );
+        // Before Linux 5.4, 512-547 reached x32 compat syscalls without the
+        // x32 bit (520 is execve, 521 ptrace, 545 execveat). Native syscalls
+        // skip that range, so its neighbors stay allowed.
+        for nr in [X32_LEGACY_FIRST, 520, 521, 545, X32_LEGACY_END - 1] {
+            assert_eq!(
+                eval_bpf(&X86_64_FILTER, AUDIT_ARCH_X86_64, nr),
+                SECCOMP_RET_DENY,
+                "legacy x32 syscall {nr} must be denied"
+            );
+        }
+        for nr in [X32_LEGACY_FIRST - 1, X32_LEGACY_END, X32_LEGACY_END + 1] {
+            assert_eq!(
+                eval_bpf(&X86_64_FILTER, AUDIT_ARCH_X86_64, nr),
+                SECCOMP_RET_ALLOW,
+                "syscall {nr} outside the legacy x32 range must be allowed"
+            );
+        }
         // Foreign architectures (i386 = 0x4000_0003, aarch64) must be denied.
         for foreign in [0x4000_0003, AUDIT_ARCH_AARCH64, 0] {
             assert_eq!(
@@ -1414,11 +1513,15 @@ mod tests {
         let status = SandboxStatus {
             role: "restricted-destination",
             landlock: LandlockStatus::Enforced { abi: 5 },
-            seccomp: SeccompStatus::Enforced { tsync: true },
+            seccomp: SeccompStatus::Enforced {
+                tsync: true,
+                spec_allow: true,
+            },
+            threads: Some(1),
         };
         assert_eq!(
             status.to_string(),
-            "syq sandbox (restricted-destination): landlock=enforced(abi=v5), seccomp=enforced(tsync=true)"
+            "syq sandbox (restricted-destination): landlock=enforced(abi=v5), seccomp=enforced(tsync=true, spec_allow=true), threads=1"
         );
         let degraded = SandboxStatus {
             role: "local-receiver",
@@ -1426,6 +1529,7 @@ mod tests {
             seccomp: SeccompStatus::Unavailable {
                 reason: "ENOSYS".to_owned(),
             },
+            threads: None,
         };
         assert_eq!(
             degraded.to_string(),
@@ -1436,11 +1540,15 @@ mod tests {
             landlock: LandlockStatus::Unavailable {
                 reason: "EOPNOTSUPP".to_owned(),
             },
-            seccomp: SeccompStatus::Enforced { tsync: false },
+            seccomp: SeccompStatus::Enforced {
+                tsync: false,
+                spec_allow: false,
+            },
+            threads: Some(3),
         };
         assert_eq!(
             unavailable.to_string(),
-            "syq sandbox (restricted-source): landlock=unavailable(EOPNOTSUPP), seccomp=enforced(tsync=false)"
+            "syq sandbox (restricted-source): landlock=unavailable(EOPNOTSUPP), seccomp=enforced(tsync=false, spec_allow=false), threads=3"
         );
     }
 
@@ -1475,6 +1583,13 @@ mod tests {
             libc::SYS_userfaultfd,
             libc::SYS_perf_event_open,
             libc::SYS_io_uring_setup,
+            libc::SYS_open_tree,
+            libc::SYS_move_mount,
+            libc::SYS_fsopen,
+            libc::SYS_fsconfig,
+            libc::SYS_fsmount,
+            libc::SYS_fspick,
+            libc::SYS_mount_setattr,
         ];
         assert_eq!(DENIED_SYSCALLS_X86_64.map(libc::c_long::from), expected);
         assert_eq!(LINUX_EPERM, libc::EPERM as u32);
@@ -1511,6 +1626,13 @@ mod tests {
             libc::SYS_userfaultfd,
             libc::SYS_perf_event_open,
             libc::SYS_io_uring_setup,
+            libc::SYS_open_tree,
+            libc::SYS_move_mount,
+            libc::SYS_fsopen,
+            libc::SYS_fsconfig,
+            libc::SYS_fsmount,
+            libc::SYS_fspick,
+            libc::SYS_mount_setattr,
         ];
         assert_eq!(DENIED_SYSCALLS_AARCH64.map(libc::c_long::from), expected);
         assert_eq!(LINUX_EPERM, libc::EPERM as u32);
@@ -1519,7 +1641,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod live_linux {
         use super::super::linux::{
-            apply_landlock, open_opath, probe_landlock_abi, set_no_new_privs, PathRule,
+            apply_landlock, open_opath, probe_abi, probe_landlock_abi, set_no_new_privs, PathRule,
         };
         use super::super::{
             apply_local_receiver, apply_restricted_worker, host_seccomp_filter, LandlockStatus,
@@ -1537,6 +1659,9 @@ mod tests {
 
         const CASE_ENV: &str = "SYQ_TEST_SANDBOX_CASE";
         const ROOT_ENV: &str = "SYQ_TEST_SANDBOX_ROOT";
+        /// Printed by the child after every assertion of its case passed, so
+        /// an `execve` that unexpectedly ran another program cannot pass.
+        const DONE_MARKER: &str = "syq-sandbox-child-done";
 
         fn run_child(case: &str, root: Option<&Path>) -> String {
             let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -1558,11 +1683,16 @@ mod tests {
                 output.status,
                 String::from_utf8_lossy(&output.stdout),
             );
+            assert!(
+                stderr.contains(&format!("{DONE_MARKER} {case}")),
+                "sandbox child {case:?} did not finish its assertions: stderr={stderr}"
+            );
             stderr
         }
 
         fn assert_execve_eperm() {
-            let path = c"/bin/true";
+            // A program that fails, so an execve that ran it fails the child.
+            let path = c"/bin/false";
             let argv = [path.as_ptr(), std::ptr::null()];
             let envp = [std::ptr::null()];
             // SAFETY: null-terminated path, argv, and envp arrays.
@@ -1605,8 +1735,12 @@ mod tests {
                 "seccomp" => child_seccomp(),
                 "landlock" => child_landlock(Path::new(&std::env::var_os(ROOT_ENV).unwrap())),
                 "worker" => child_worker(Path::new(&std::env::var_os(ROOT_ENV).unwrap())),
+                "metadata-pool" => {
+                    child_metadata_pool(Path::new(&std::env::var_os(ROOT_ENV).unwrap()))
+                }
                 other => panic!("unknown sandbox test case: {other}"),
             }
+            eprintln!("{DONE_MARKER} {case}");
         }
 
         fn child_seccomp() {
@@ -1629,8 +1763,9 @@ mod tests {
 
             let status = apply_local_receiver();
             match &status.seccomp {
-                SeccompStatus::Enforced { tsync } => {
+                SeccompStatus::Enforced { tsync, spec_allow } => {
                     assert!(*tsync, "expected seccomp TSYNC to succeed: {status}");
+                    assert!(*spec_allow, "expected SPEC_ALLOW to be accepted: {status}");
                 }
                 SeccompStatus::Unavailable { reason } => {
                     panic!("seccomp unexpectedly unavailable: {reason}");
@@ -1722,7 +1857,7 @@ mod tests {
                     is_dir: true,
                 },
             ];
-            let status = apply_landlock(&rules, expected_abi >= 2, true);
+            let status = apply_landlock(expected_abi, &rules, expected_abi >= 2, true);
             assert_eq!(status, LandlockStatus::Enforced { abi: expected_abi });
             eprintln!("landlock={status}");
 
@@ -1858,6 +1993,82 @@ mod tests {
                 .write(true)
                 .open("/dev/null")
                 .is_ok());
+
+            // A bandwidth-limited source's shared pacing counter needs no
+            // filesystem rule.
+            let (budget, file) = crate::bwlimit::transport::Budget::shared(1 << 20).unwrap();
+            assert_eq!(
+                crate::bwlimit::transport::Budget::from_shared(&file)
+                    .unwrap()
+                    .rate(),
+                budget.rate()
+            );
+        }
+
+        /// Admission's lookups end their threads, and the metadata pool the
+        /// copy starts after confinement runs confined.
+        fn child_metadata_pool(root: &Path) {
+            let allowed = root.join("dst");
+            let forbidden = root.join("forbidden");
+            std::fs::create_dir_all(&allowed).unwrap();
+            std::fs::create_dir_all(&forbidden).unwrap();
+            std::fs::write(forbidden.join("secret.txt"), b"top-secret").unwrap();
+            // More than a pooled batch's minimum, as many named sources are.
+            let paths: Vec<Vec<u8>> = (0..64)
+                .map(|index| {
+                    std::fs::write(allowed.join(format!("f{index}")), b"data").unwrap();
+                    format!("f{index}").into_bytes()
+                })
+                .collect();
+            let mut lookups = crate::fsops::FsOps::rooted_for_test(&allowed);
+            let found = lookups.stat_many_scoped(&paths);
+            assert!(found.iter().all(Option::is_some));
+            assert!(
+                !crate::fsops::metadata_pool_started_for_test(),
+                "admission lookups started the metadata pool before confinement"
+            );
+
+            let abi = match probe_abi() {
+                Ok(abi) => abi,
+                Err(unavailable) => {
+                    eprintln!("skipping live Landlock assertions: {unavailable}");
+                    return;
+                }
+            };
+            set_no_new_privs().unwrap();
+            let rules = [PathRule {
+                fd: open_opath(&allowed, true).unwrap(),
+                access: FS_READ_ONLY_DIR,
+                is_dir: true,
+            }];
+            assert_eq!(
+                apply_landlock(abi, &rules, false, false),
+                LandlockStatus::Enforced { abi }
+            );
+
+            let secret = forbidden.join("secret.txt");
+            let read_on_pool = |index: &usize| {
+                let thread = std::thread::current().name().unwrap_or_default().to_owned();
+                let allowed = std::fs::read(allowed.join(format!("f{index}")));
+                let forbidden = std::fs::read(&secret).map_err(|error| error.raw_os_error());
+                (thread, allowed.is_ok(), forbidden)
+            };
+            let items: Vec<usize> = (0..64).collect();
+            // Twice: the second batch reuses the pool's threads.
+            for _ in 0..2 {
+                let results = crate::fsops::on_metadata_pool_for_test(&items, read_on_pool);
+                assert!(results
+                    .iter()
+                    .any(|(thread, ..)| thread.starts_with("syq-metadata-")));
+                for (thread, allowed, forbidden) in results {
+                    assert!(allowed, "{thread} could not read an allowed file");
+                    assert_eq!(
+                        forbidden,
+                        Err(Some(libc::EACCES)),
+                        "{thread} read outside the sandbox"
+                    );
+                }
+            }
         }
 
         fn child_worker(root: &Path) {
@@ -1888,10 +2099,16 @@ mod tests {
             let stderr = run_child("seccomp", None);
             if host_seccomp_filter().is_some() {
                 assert!(
-                    stderr.contains("seccomp=enforced(tsync=true)"),
+                    stderr.contains("seccomp=enforced(tsync=true, spec_allow=true)"),
                     "expected debug sandbox status on stderr, got: {stderr}"
                 );
             }
+        }
+
+        #[test]
+        fn metadata_pool_started_after_admission_is_confined() {
+            let temp = crate::test_support::tempdir().unwrap();
+            run_child("metadata-pool", Some(temp.path()));
         }
 
         #[test]

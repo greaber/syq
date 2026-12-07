@@ -1,5 +1,5 @@
 //! A copy's source helpers share only a pacing counter, never payload buffers.
-//! The unlinked file is handed out through the existing authenticated descriptor
+//! The unnamed file is handed out through the existing authenticated descriptor
 //! broker. It lives only until the last helper releases its mapping.
 use std::fs::File;
 use std::io;
@@ -26,7 +26,7 @@ unsafe impl Sync for Shared {}
 
 impl Shared {
     pub(super) fn create(rate: u64) -> io::Result<(Self, File)> {
-        let file = tempfile::tempfile()?;
+        let file = anonymous_file()?;
         file.set_len(size_of::<Layout>() as u64)?;
         let mapping = Self::map(&file)?;
         unsafe {
@@ -88,6 +88,25 @@ impl Shared {
         &self.layout().closed
     }
 }
+/// An unnamed file for the counter. On Linux it lives only in memory and
+/// needs no filesystem access, so a restricted source confined by Landlock
+/// can still create it.
+#[cfg(target_os = "linux")]
+fn anonymous_file() -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::memfd_create(c"syq-bandwidth".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: memfd_create returned a new descriptor that nothing else owns.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn anonymous_file() -> io::Result<File> {
+    tempfile::tempfile()
+}
+
 impl Drop for Shared {
     fn drop(&mut self) {
         unsafe {

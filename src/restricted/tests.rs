@@ -1634,16 +1634,15 @@ fn an_enrolled_receiver_admits_tcp_only_when_its_verified_command_does() {
                 congestion_control: None,
                 send_rate: None,
             };
-            let admitted = match session_for(rules, &verified, &state, (&home, &home), &[]).unwrap()
+            let admitted = match checker_for(rules, &verified, &state, (&home, &home), &[]).unwrap()
             {
-                Session::Serve(Checker::Destination(authority)) => {
+                Checker::Destination(authority) => {
                     authority.authorize(&mut listener, true).map(drop)
                 }
-                Session::Serve(Checker::Source { authority, .. }) => authority
+                Checker::Source { authority, .. } => authority
                     .acquire(&proto::ConnectionRole::Control, compressed)
                     .unwrap()
                     .authorize(&listener),
-                _ => panic!("{route}: the directive made no copy's session"),
             };
             if no_tcp {
                 let error = admitted.expect_err(route);
@@ -2276,6 +2275,7 @@ fn the_copys_lookups_reuse_the_authoritys_directory_listings() {
     let confined = ConfinedRoot::resolve(named, &protected, false, None).unwrap();
     // Exercise the NFS listing path on the fixture's own device.
     confined.assume_nfs_for_test();
+    let pooled = crate::fsops::pooled_batches_for_test();
     let authority = RestrictedAuthority::new(
         confined,
         DestinationRules::for_test(grant),
@@ -2285,6 +2285,10 @@ fn the_copys_lookups_reuse_the_authoritys_directory_listings() {
         &protected,
     )
     .unwrap();
+    // The receiver confines itself only after admission, and Linux Landlock
+    // does not reach threads already running, so admission's lookups must
+    // not start the metadata pool its copy reuses.
+    assert_eq!(crate::fsops::pooled_batches_for_test(), pooled);
     assert_eq!(authority.settled_listings, vec![b"destination".to_vec()]);
     assert_eq!(
         authority.test_ops().settled_listings(),

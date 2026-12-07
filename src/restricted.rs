@@ -45,6 +45,7 @@ mod statefs;
 
 pub(crate) use keys::parse_entry_key;
 
+pub(crate) use active::RevocationWatch;
 pub(crate) use authority::*;
 pub(crate) use checker::Checker;
 use enroll::*;

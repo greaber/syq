@@ -98,6 +98,9 @@ pub(crate) struct SourceAuthority {
     /// When the reads end.
     deadline: Instant,
     state: Mutex<State>,
+    /// The approved selections, resolved before the receiver confined itself
+    /// (`pin_selections`), for the control connection's registration.
+    pinned: Mutex<Option<Vec<Result<crate::rooted::PinnedPath>>>>,
 }
 
 /// A path's identity in the entry count: the first 128 bits of BLAKE3 keyed
@@ -181,6 +184,7 @@ impl SourceAuthority {
                 send_budget: None,
                 open_channels: 0,
             }),
+            pinned: Mutex::new(None),
         }))
     }
 
@@ -188,9 +192,29 @@ impl SourceAuthority {
         self.state.lock().unwrap().open = false;
     }
 
+    /// Resolve the approved selections as registration will, let `inspect`
+    /// see them, and keep them for registration, so the receiver's Linux
+    /// sandbox and its registration name the same objects even if a path is
+    /// replaced in between, and each selection is resolved once.
     #[cfg(target_os = "linux")]
-    pub(crate) fn policy(&self) -> &SourcePolicy {
-        &self.policy
+    pub(crate) fn pin_selections<R>(
+        &self,
+        inspect: impl FnOnce(&[Result<crate::rooted::PinnedPath>]) -> R,
+    ) -> Result<R> {
+        let policy = &self.policy;
+        let mut base = policy.base.clone();
+        if let Some(resolved) = &policy.resolved_base {
+            base.path = Some(resolved.clone());
+        }
+        let pinned = crate::fsops::resolve_source_selections(
+            &base,
+            policy.outer_root.as_deref(),
+            policy.symlink_policy,
+            &policy.selections,
+        )?;
+        let inspected = inspect(&pinned);
+        *self.pinned.lock().unwrap() = Some(pinned);
+        Ok(inspected)
     }
 
     /// Admit the one TCP listener a receiving machine sets up by dialing the
@@ -476,6 +500,9 @@ impl SourceConnection {
         ) = (&policy.resolved_base, &mut executed)
         {
             *path = Some(resolved.clone());
+        }
+        if let Some(pinned) = self.authority.pinned.lock().unwrap().take() {
+            ops.use_pinned_sources(pinned);
         }
         let response = ops.handle_in_place(&mut executed);
         if let Response::SourceRootsRegistered(roots) = &response {

@@ -859,7 +859,9 @@ pub(crate) fn run_checker(enrollment: &str, generation: &str) -> Result<i32> {
     })?;
     match session {
         crate::restricted::Session::Worker => Ok(0),
-        crate::restricted::Session::Serve(checker) => run_restricted(checker).map(|()| 0),
+        crate::restricted::Session::Serve(checker, watch) => {
+            run_restricted(checker, watch).map(|()| 0)
+        }
         crate::restricted::Session::Coordinate(coordinating) => {
             crate::remote_to_remote::coordinate(*coordinating)
         }
@@ -875,10 +877,11 @@ const RESTRICTED_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// it: over this session, over the TCP workers it sets up, and over SSH
 /// workers that join with this session's ticket. Closing this session ends
 /// them all.
-fn run_restricted(checker: Checker) -> Result<()> {
-    // Bind the SSH-worker Unix socket before sandboxing and spawn its accept
-    // thread (plus the signal-cleanup thread) afterward, so every thread
-    // serving requests inherits the Landlock domain as well as seccomp-bpf.
+fn run_restricted(checker: Checker, watch: crate::restricted::RevocationWatch) -> Result<()> {
+    // Bind the SSH-worker Unix socket before sandboxing and start every
+    // thread afterward (revocation watcher, SSH-worker listener, signal
+    // cleanup, metadata pools): Linux Landlock confines only the thread that
+    // installs it and the threads started after it.
     let bound_workers = crate::restricted::bind_ssh_workers();
     let sandbox_status = crate::sandbox::apply_restricted_receiver(
         &checker,
@@ -887,6 +890,7 @@ fn run_restricted(checker: Checker) -> Result<()> {
             .ok()
             .map(crate::restricted::BoundSshWorkers::socket_dir),
     );
+    watch.start()?;
     // An enrolled destination's process serves only its copy, whose
     // temporary files it removes when interrupted.
     let owns_process = checker.destination().is_some();
