@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Disposable, loopback-only S3 integration tests. No cloud credentials needed.
 
-Usage: scripts/test-s3.py [SYQ_BINARY]
-
 Without SYQ_BINARY, builds target/debug/syq first. SYQ_BINARY must also be a
 debug build: the checks use test hooks that release builds leave out, such as
 SYQ_TEST_S3_TREAT_HTTP_AS_HTTPS. SYQ_S3_TEST_TIMEOUT raises the 1800-second
 overall check deadline for slow hosts.
 """
+import argparse
 import importlib.util
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -23,6 +23,39 @@ ROOT = Path(os.path.abspath(__file__)).parent.parent
 # RELEASE.2026-09-03T13-18-01Z (multi-architecture index digest).
 IMAGE = ("docker.io/pgsty/silo@sha256:"
          "b616a0cf8cb281e7e6bb3c9b1fb53875b4016a2878223925541c18f82d6c5ca3")
+
+
+def pid_scope():
+    """Only clients in the same PID namespace can check each other's PIDs."""
+    try:
+        if sys.platform == "darwin":
+            return subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True).strip()
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        if boot:
+            return f"{boot}/{Path('/proc/self/ns/pid').stat().st_ino}"
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return None
+
+
+def cleanup_stale(labels):
+    filters = [arg for label in labels for arg in ("--filter", f"label={label}")]
+    # JSON quoting keeps even a malformed multiline PID label in its own row.
+    rows = subprocess.check_output(
+        ["docker", "ps", "-a", "--no-trunc", *filters,
+         "--format", '{{.ID}} {{json (.Label "syq.pid")}}'], text=True)
+    for row in rows.split("\n"):
+        match = re.fullmatch(r'([0-9a-f]{64}) "([1-9][0-9]{0,9})"', row)
+        if not match:
+            continue
+        container, pid = match.groups()
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            subprocess.run(["docker", "rm", "-f", container], check=True)
+        except (PermissionError, OverflowError):
+            pass
 
 
 def wait_for_server(endpoint, children):
@@ -52,9 +85,25 @@ def create_bucket(binary):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("binary", nargs="?", metavar="SYQ_BINARY")
+    mode.add_argument("--cleanup-stale", action="store_true",
+                      help="remove test containers whose PID has exited in this host boot "
+                           "and PID namespace, then exit")
+    args = parser.parse_args()
+    scope = pid_scope()
+    labels = ["syq.ephemeral=true", "syq.script=test-s3.py"]
+    if scope:
+        labels.append(f"syq.pid_scope={scope}")
+    if args.cleanup_stale:
+        if not scope:
+            raise SystemExit("Cannot identify the local PID namespace for stale-container cleanup")
+        return cleanup_stale(labels)
+
     os.chdir(ROOT)
-    binary = sys.argv[1] if len(sys.argv) > 1 else "target/debug/syq"
-    if len(sys.argv) == 1:
+    binary = args.binary or "target/debug/syq"
+    if args.binary is None:
         subprocess.run(["cargo", "build", "--locked"], check=True)
     os.environ.update(AWS_ACCESS_KEY_ID="syq-test-user", AWS_SECRET_ACCESS_KEY="syq-test-password",
                       AWS_REGION="us-east-1", AWS_EC2_METADATA_DISABLED="true",
@@ -64,8 +113,10 @@ def main():
     children = ForwardSignals()
     container = None
     try:
+        labels.extend([f"syq.pid={os.getpid()}", f"syq.created_at={int(time.time())}"])
+        label_args = [arg for label in labels for arg in ("--label", label)]
         status, output = children.run(
-            "docker", "run", "--detach", "--rm", "--tmpfs", "/data:rw,size=2g",
+            "docker", "run", "--detach", "--rm", *label_args, "--tmpfs", "/data:rw,size=2g",
             "-p", "127.0.0.1::9000", "-e", f"MINIO_ROOT_USER={os.environ['AWS_ACCESS_KEY_ID']}",
             "-e", f"MINIO_ROOT_PASSWORD={os.environ['AWS_SECRET_ACCESS_KEY']}", IMAGE,
             "server", "/data", capture=True, stop=False)

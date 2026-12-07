@@ -14,6 +14,8 @@ opt-in pruning workloads (delete, noop, mixed) mirror many small objects with
 --prune in both directions; select them with --workloads. Increase --count or
 --size until individual trials last at least --minimum-seconds; short trials
 are flagged, not silently combined or discarded.
+The benchmark uses the supplied S3 server. For containers started by the local
+integration tests, run scripts/test-s3.py --cleanup-stale after a crashed test.
 Logs and raw measurements stay in --output.
 """
 import argparse
