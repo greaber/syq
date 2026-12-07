@@ -1001,6 +1001,8 @@ def _find_arguments(
     follow: bool,
     follow_src: bool,
     depth: int | None,
+    sort: str | None,
+    limit: int | None,
     ignore: IgnoreSelector | None,
     ignore_from: Selector | None,
     where: str | None,
@@ -1045,6 +1047,11 @@ def _find_arguments(
         argv.append("--follow")
     if follow_src:
         argv.append("--follow-src")
+    if sort is not None:
+        _append_path_option(argv, "--sort", _text_arg(sort, label="sort"))
+    limit = _nonnegative_integer(limit, option="--limit")
+    if limit is not None:
+        argv.extend(("--limit", str(limit)))
     depth = _positive_integer(depth, option="--depth")
     if depth is not None:
         argv.extend(("--depth", str(depth)))
@@ -1913,6 +1920,8 @@ class Client:
         follow: bool,
         follow_src: bool,
         depth: int | None,
+        sort: str | None,
+        limit: int | None,
         ignore: IgnoreSelector | None,
         ignore_from: Selector | None,
         where: str | None,
@@ -1939,6 +1948,8 @@ class Client:
             follow=follow,
             follow_src=follow_src,
             depth=depth,
+            sort=sort,
+            limit=limit,
             ignore=ignore,
             ignore_from=ignore_from,
             where=where,
@@ -1975,6 +1986,8 @@ class Client:
         follow: bool = False,
         follow_src: bool = False,
         depth: int | None = None,
+        sort: str | None = None,
+        limit: int | None = None,
         ignore: IgnoreSelector | None = None,
         ignore_from: Selector | None = None,
         where: str | None = None,
@@ -2001,6 +2014,8 @@ class Client:
             follow=follow,
             follow_src=follow_src,
             depth=depth,
+            sort=sort,
+            limit=limit,
             ignore=ignore,
             ignore_from=ignore_from,
             where=where,
@@ -2028,6 +2043,8 @@ class Client:
         follow: bool = False,
         follow_src: bool = False,
         depth: int | None = None,
+        sort: str | None = None,
+        limit: int | None = None,
         ignore: IgnoreSelector | None = None,
         ignore_from: Selector | None = None,
         where: str | None = None,
@@ -2054,6 +2071,8 @@ class Client:
             follow=follow,
             follow_src=follow_src,
             depth=depth,
+            sort=sort,
+            limit=limit,
             ignore=ignore,
             ignore_from=ignore_from,
             where=where,

@@ -12,6 +12,23 @@ mod macos_xattrs;
 
 pub const MAX_INODE_METADATA: usize = 4 * 1024 * 1024;
 
+/// Read one named attribute through a non-following, pinned metadata handle.
+pub fn read_xattr(file: &std::fs::File, name: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+    #[cfg(target_os = "linux")]
+    {
+        platform::get(file, name)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_xattrs::get(file, name)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (file, name);
+        anyhow::bail!("extended attributes require Linux or macOS")
+    }
+}
+
 /// Whether `acl_lets_others_change` counts access given to a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AclGroups {

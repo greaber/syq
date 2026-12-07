@@ -63,6 +63,24 @@ checks on `null` do not match instead of failing, so `size > 1MiB` skips
 directories cleanly and `size > 1MiB and path glob ...` still narrows the S3
 listing; see [List objects](object-storage.md#list-objects).
 
+These additional fields and functions work in `find` and `ls` only. Both
+`cp` and `map` reject them, including in `--copy-if`.
+
+| Expression | Value |
+|---|---|
+| `xattr("user.label")`, `has_xattr("user.label")` | Raw bytes of a named filesystem extended attribute, or whether it exists. Reads the entry itself, including for symlinks. |
+| `etag`, `storage_class` | ETag (including any quotes) and storage class as returned by the S3 listing. |
+| `s3_meta("project")` | S3 user metadata value. Give the key without `x-amz-meta-`; ASCII case is ignored. |
+| `s3_tag("Project")`, `has_s3_tag("Project")` | S3 tag value, or whether the case-sensitive tag key exists. |
+
+Keys must be quoted literals. A missing value is `null`, and the two
+`has_` functions return false for a missing key. The same rules apply to
+filesystem attributes on S3, to S3 attributes on filesystems, and to S3
+directory entries. An empty attribute or tag value still counts as present.
+An attribute read runs only if evaluation reaches it. Each S3 object needs
+at most one HEAD for metadata (`s3:GetObject`) and one tagging request for
+tags (`s3:GetObjectTagging`), even when a filter checks multiple keys.
+
 ## Fields
 
 Prefix every field with `src.` or `dst.`; `find` and `ls` also accept the

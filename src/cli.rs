@@ -3048,7 +3048,7 @@ fn parse_native_map(argv: &[OsString]) -> Result<Args> {
 }
 
 const FIND_ABOUT: &str = "List files and directories, locally, over SSH, or in S3.\n\nWithout PATH, list everything beneath the current directory (-C sets another),\nor beneath the bucket's root on S3. A directory PATH lists what it holds; any\nother PATH lists itself. Paths print relative to the base, starting with PATH.";
-const FIND_LONG_ABOUT: &str = "List files and directories, locally, over SSH, or in S3.\n\nWithout PATH, list everything beneath the current directory (-C or --root sets another), or beneath the bucket's root on S3 (-C sets a key prefix there). A directory PATH lists what it holds, not the directory itself; any other PATH lists only itself. Each path prints relative to the base, starting with PATH as given, and directories print without a trailing slash. Symlinks inside directories are listed, never followed.\n\n--where filters every entry, directories included; fields can be named without src., as in size > 1MiB. On S3, a path glob condition joined to the rest with and narrows the listing requests; conditions on path, name, extension, size and s3_last_modified use only the listing, and other fields of objects need a request for each.\n\nOutput streams as entries are found, in no particular order between directories on S3. A nonzero exit status means the listing is incomplete. Attach option values that begin with `-` with `=`, for example --ignore=-x.";
+const FIND_LONG_ABOUT: &str = "List files and directories, locally, over SSH, or in S3.\n\nWithout PATH, list everything beneath the current directory (-C or --root sets another), or beneath the bucket's root on S3 (-C sets a key prefix there). A directory PATH lists what it holds, not the directory itself; any other PATH lists only itself. Each path prints relative to the base, starting with PATH as given, and directories print without a trailing slash. Symlinks inside directories are listed, never followed.\n\n--where filters every entry, directories included; fields can be named without src., as in size > 1MiB. On S3, a path glob condition joined to the rest with and narrows the listing requests; path, name, extension, size, s3_last_modified, etag and storage_class come from the listing. Stored metadata and tags are read only as needed.\n\nWithout --sort, output streams as entries are found, in no particular order between directories on S3. A nonzero exit status means the listing is incomplete. Attach option values that begin with `-` with `=`, for example --ignore=-x.";
 const LS_ABOUT: &str = "List the entries directly in a directory: syq find --depth 1.\n\nWithout PATH, list the current directory (-C sets another), or the bucket's\nroot on S3. A directory PATH lists what it holds; any other PATH lists itself.";
 const LS_LONG_ABOUT: &str = "List the entries directly in a directory, locally, over SSH, or in S3. syq ls is syq find with --depth 1; --depth N lists N levels instead, and every other option works as in syq find.\n\nWithout PATH, list the current directory (-C or --root sets another), or the bucket's root on S3 (-C sets a key prefix there). A directory PATH lists what it holds; any other PATH lists only itself. Directories print without a trailing slash.\n\nAttach option values that begin with `-` with `=`, for example --ignore=-x.";
 
@@ -3092,6 +3092,12 @@ struct NativeFindCommand {
     /// List only entries, directories included, that match an expression
     #[arg(long = "where", value_name = "EXPR")]
     where_expression: Option<String>,
+    /// Sort matches by path, name, size, mtime or depth (default direction: asc)
+    #[arg(long, value_name = "FIELD[:asc|desc]")]
+    sort: Option<crate::native_find::Sort>,
+    /// Print at most N matches across all paths
+    #[arg(long, value_name = "N")]
+    limit: Option<usize>,
     /// Print kind, size, modification time (UTC) and path
     #[arg(short = 'l', long, conflicts_with_all = ["json", "null"])]
     long: bool,
@@ -3099,7 +3105,7 @@ struct NativeFindCommand {
     #[arg(long, conflicts_with = "null")]
     json: bool,
     /// End each path with NUL instead of a newline, keeping names exactly
-    #[arg(short = '0', long)]
+    #[arg(short = '0', long, alias = "print0")]
     null: bool,
     /// JSON fields to print after path, instead of the default ones (comma-separated or repeatable)
     #[arg(
@@ -3250,6 +3256,8 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
         paths,
         follow,
         depth: parsed.depth.or(ls.then_some(1)),
+        sort: parsed.sort,
+        limit: parsed.limit,
         ignore,
         where_expression: parsed.where_expression,
         expression_now: expressions.now,

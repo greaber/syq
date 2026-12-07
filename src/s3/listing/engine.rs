@@ -27,6 +27,8 @@ pub(in crate::s3) struct Entry {
     #[serde(serialize_with = "serialize_time")]
     pub last_modified: Option<(i64, u32)>,
     pub etag: Option<String>,
+    #[serde(skip)]
+    pub storage_class: Option<aws_sdk_s3::types::ObjectStorageClass>,
 }
 
 fn serialize_time<S: serde::Serializer>(

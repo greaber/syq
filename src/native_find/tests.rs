@@ -8,6 +8,8 @@ fn options(base: &Path) -> Options {
         paths: Vec::new(),
         follow: false,
         depth: None,
+        sort: None,
+        limit: None,
         ignore: Vec::new(),
         where_expression: None,
         expression_now: 0,
@@ -420,4 +422,48 @@ fn helper_refuses_bad_roots_and_fields() {
     options.root = None;
     options.include = Some(vec![Field::S3LastModified]);
     assert!(list(&options).is_err());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn xattrs_read_the_selected_inode_and_preserve_binary_values() {
+    use std::os::fd::AsRawFd;
+    let temp = tree();
+    let dir = std::fs::File::open(temp.path().join("src")).unwrap();
+    let name = c"user.syq-test";
+    let bytes = b"\xff\0";
+    #[cfg(target_os = "linux")]
+    let status = unsafe {
+        libc::fsetxattr(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            0,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let status = unsafe {
+        libc::fsetxattr(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            0,
+            0,
+        )
+    };
+    if status < 0 {
+        let error = std::io::Error::last_os_error();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTSUP), "{error}");
+        return;
+    }
+    let mut opts = options(temp.path());
+    opts.where_expression =
+        Some(r"has_xattr('user.syq-test') and xattr('user.syq-test') = '\xff\x00'".to_owned());
+    assert_eq!(lines(&opts), ["src"]);
+    opts.paths = vec![b"link".to_vec()];
+    opts.where_expression =
+        Some("not has_xattr('user.syq-test') and s3_tag('a') is null and etag is null".into());
+    assert_eq!(lines(&opts), ["link"]);
 }

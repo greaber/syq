@@ -501,3 +501,57 @@ fn path_conditions_joined_by_and_are_pushed_down() {
         assert!(pushed(text).is_empty(), "{text}");
     }
 }
+
+#[test]
+fn listing_attribute_types_requirements_and_pushdown() {
+    let compile = |s| Policy::compile_listing(Some(s)).unwrap();
+    assert_eq!(
+        compile("path glob '*.log' and size > 1B").requirements(),
+        Requirements::default()
+    );
+    assert_eq!(
+        compile("has_xattr('user.owner') and src.xattr('user.note') is null").requirements(),
+        Requirements {
+            needs_xattrs: true,
+            ..Requirements::default()
+        }
+    );
+    let rich =
+        compile("path glob 'logs/*.json' and src.s3_meta('Region') = 'us' and has_s3_tag('Owner')");
+    assert_eq!(
+        rich.requirements(),
+        Requirements {
+            needs_s3_head: true,
+            needs_s3_tags: true,
+            needs_xattrs: false
+        }
+    );
+    assert_eq!(
+        rich.s3_path_pushdown(),
+        compile("path glob 'logs/*.json'").s3_path_pushdown()
+    );
+    assert!(compile("s3_tag('a') = 'x' and path glob 'logs/*'")
+        .s3_path_pushdown()
+        .is_empty());
+    assert!(!compile("etag = 'e' and path glob 'logs/*'")
+        .s3_path_pushdown()
+        .is_empty());
+    for expr in [
+        "etag > 0",
+        "has_xattr('a') = 'x'",
+        "s3_tag(path) = 'x'",
+        "s3_meta('a', 'b') is null",
+    ] {
+        assert!(Policy::compile_listing(Some(expr)).is_err(), "{expr}");
+    }
+    for expr in [
+        "src.etag = 'e'",
+        "s3_tag('a') is null",
+        "src.has_xattr('user.a')",
+    ] {
+        for destination in [false, true] {
+            let error = Expression::compile(expr, destination).unwrap_err();
+            assert!(format!("{error:#}").contains("find and ls"), "{error:#}");
+        }
+    }
+}

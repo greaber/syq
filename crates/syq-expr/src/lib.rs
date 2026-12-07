@@ -2,6 +2,9 @@
 //! Compilation resolves fields and patterns once; evaluation performs no I/O.
 #![cfg_attr(not(test), deny(clippy::disallowed_macros))]
 
+mod listing;
+use listing::Attribute;
+pub use listing::{ListingFields, Need, Requirements};
 mod parser;
 mod pushdown;
 #[cfg(test)]
@@ -257,14 +260,6 @@ pub enum Facts<'a> {
     S3Directory,
     Unread,
 }
-#[derive(Debug)]
-struct NeedMetadata;
-impl std::fmt::Display for NeedMetadata {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("expression needs metadata")
-    }
-}
-impl std::error::Error for NeedMetadata {}
 impl<'a> Facts<'a> {
     fn field(self, path: &'a [u8], field: Field) -> Result<Value<&'a [u8]>> {
         if let Self::Complete(file) = self {
@@ -306,10 +301,10 @@ impl<'a> Facts<'a> {
                     Value::Null
                 }
                 // Stored Unix metadata determines kind, mtime and ownership.
-                _ => return Err(NeedMetadata.into()),
+                _ => return Err(Need::Head.into()),
             });
         }
-        Err(NeedMetadata.into())
+        Err(Need::Head.into())
     }
 
     /// Whether the entry is known not to be a directory before its metadata
@@ -359,6 +354,7 @@ enum Op {
 enum Node {
     Literal(Value<Vec<u8>>),
     Field(bool, Field),
+    Attribute(Attribute),
     Now,
     IsNull(Box<Node>, bool),
     Not(Box<Node>),
@@ -395,6 +391,7 @@ impl Node {
         Ok(match self {
             Self::Literal(v) => v.ty(),
             Self::Field(_, f) => f.ty(),
+            Self::Attribute(attribute) => attribute.ty(),
             Self::Now => Timestamp,
             Self::IsNull(n, _) => {
                 n.ty()?;
@@ -449,6 +446,7 @@ impl Node {
                 Value::Null => Value::Null,
             },
             Self::Now => Value::Quantity(c.now, Type::Timestamp),
+            Self::Attribute(attribute) => c.listing.value(attribute)?,
             Self::Field(dst, f) => {
                 if *dst {
                     c.dst.field(c.dst_path, *f)?
@@ -556,6 +554,7 @@ impl Node {
                 Value::Null => Value::Null,
             }),
             Self::Now => Abs::Exact(Value::Quantity(now, Type::Timestamp)),
+            Self::Attribute(attribute) => Abs::Exact(attribute.absent()),
             Self::Field(dst, f) => {
                 if *dst {
                     return Abs::MayFail;
@@ -965,6 +964,7 @@ fn binary<'a>(op: Op, a: Value<&'a [u8]>, b: Value<&'a [u8]>) -> Result<Value<&'
     Ok(Value::Quantity(n, ty))
 }
 struct ContextValues<'a> {
+    listing: ListingFields<'a>,
     src: Facts<'a>,
     dst: Facts<'a>,
     src_path: &'a [u8],
@@ -984,6 +984,7 @@ enum Fields {
 #[derive(Clone, Debug)]
 pub struct Expression {
     root: Node,
+    requirements: Requirements,
 }
 impl Expression {
     pub fn compile(text: &str, destination: bool) -> Result<Self> {
@@ -1002,12 +1003,12 @@ impl Expression {
         Self::compile_with(text, Fields::Listing)
     }
     fn compile_with(text: &str, fields: Fields) -> Result<Self> {
-        let root = parser::parse(text, fields)?;
+        let (root, requirements) = parser::parse(text, fields)?;
         require(
             root.ty()? == Type::Bool,
             "expression must produce a boolean",
         )?;
-        Ok(Self { root })
+        Ok(Self { root, requirements })
     }
     /// Path patterns that every path the expression selects matches: one
     /// for each `path glob` or `path =` condition joined to the rest by
@@ -1030,6 +1031,7 @@ impl Expression {
     ) -> Result<bool> {
         self.root
             .eval(&ContextValues {
+                listing: ListingFields::Absent,
                 src: Facts::Complete(src),
                 dst: Facts::Complete(dst),
                 src_path,
@@ -1047,6 +1049,7 @@ impl Expression {
         now: i128,
     ) -> Result<Option<bool>> {
         match self.root.eval(&ContextValues {
+            listing: ListingFields::Absent,
             src,
             dst,
             src_path,
@@ -1054,7 +1057,7 @@ impl Expression {
             now,
         }) {
             Ok(value) => Ok(Some(value.is_true()?)),
-            Err(error) if error.is::<NeedMetadata>() => Ok(None),
+            Err(error) if error.is::<Need>() => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -1130,6 +1133,36 @@ impl Policy {
             .evaluate_known(entry, path, Facts::Unread, b"", self.now)
             .context("--where")
     }
+    pub fn requirements(&self) -> Requirements {
+        self.selection
+            .as_ref()
+            .map_or_else(Requirements::default, |e| e.requirements)
+    }
+
+    /// A reached but unread attribute returns the particular request to make.
+    pub fn listing_match(
+        &self,
+        src: Facts<'_>,
+        path: &[u8],
+        listing: ListingFields<'_>,
+    ) -> Result<bool> {
+        let Some(expression) = &self.selection else {
+            return Ok(true);
+        };
+        expression
+            .root
+            .eval(&ContextValues {
+                src,
+                dst: Facts::Unread,
+                src_path: path,
+                dst_path: b"",
+                now: self.now,
+                listing,
+            })
+            .and_then(|v| v.is_true())
+            .context("--where")
+    }
+
     pub fn uses_source_s3_time(&self) -> bool {
         [&self.selection, &self.update]
             .into_iter()

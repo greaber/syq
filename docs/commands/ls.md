@@ -43,6 +43,8 @@ syq ls [OPTIONS] [PATH]...
 | `--ignore <PATTERN>` | Skip paths matching a gitignore-style pattern, with everything beneath them (repeatable) |
 | `--ignore-from <FILE>` | Read gitignore-style patterns from FILE (repeatable; applied in command-line order with --ignore) |
 | `--where <EXPR>` | List only entries, directories included, that match an expression |
+| `--sort <FIELD[:asc\|desc]>` | Sort matches by path, name, size, mtime or depth (default direction: asc) |
+| `--limit <N>` | Print at most N matches across all paths |
 
 ## Output
 

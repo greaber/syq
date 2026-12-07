@@ -49,7 +49,7 @@ fn names(file: &File) -> Result<Vec<Vec<u8>>> {
     names.sort_unstable();
     Ok(names)
 }
-fn get(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(super) fn get(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
     let name = CString::new(name)?;
     let count = unsafe {
         libc::fgetxattr(

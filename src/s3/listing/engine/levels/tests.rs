@@ -102,6 +102,7 @@ impl Store for Memory {
                     key: item.clone(),
                     last_modified: None,
                     etag: None,
+                    storage_class: None,
                 });
             }
         }

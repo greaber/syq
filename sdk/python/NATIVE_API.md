@@ -266,7 +266,7 @@ SSH server (`on="server"`), or in an S3 bucket (`on="s3://bucket"`);
 [`syq find`](https://greaber.github.io/syq/commands/find.html) and
 [`syq ls`](https://greaber.github.io/syq/commands/ls.html) for listing rules.
 
-They accept `on`, `cwd`, `root`, `follow`, `follow_src`, `depth`, `ignore`,
+They accept `on`, `cwd`, `root`, `follow`, `follow_src`, `depth`, `sort`, `limit`, `ignore`,
 `ignore_from`, `where`, `include`, `performance_tuning`, `rsh`, `syq_path`,
 `no_bootstrap`, `auth_from`, `pscope`, `s3_endpoint`, `s3_region`, `s3_profile`,
 `s3_header`, `s3_retries`, and `timeout`. On S3, `cwd` and `root` name a key
