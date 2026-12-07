@@ -554,6 +554,63 @@ fn native_detach_waits_for_coordinator_readiness() {
 }
 
 #[test]
+fn native_detach_ignores_options_from_the_servers_login_environment() {
+    let t = Tmp::new();
+    let fake = fake_rsh(&t);
+    let rsh = t.path("dry-run-login-rsh");
+    executable(
+        &rsh,
+        format!(
+            "#!/bin/sh\nSYQ_CP_OPTIONS=--dry-run\nexport SYQ_CP_OPTIONS\nexec {} \"$@\"\n",
+            shell_words::quote(fake.to_str().unwrap())
+        )
+        .as_bytes(),
+    );
+    write(&t.path("src"), b"detached");
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--rsh"])
+        .arg(&rsh)
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .args([
+            "--no-tcp",
+            "--performance-tuning",
+            "workers=1",
+            "--detach",
+            "--from",
+            "hostA",
+            "--src",
+            &t.s("src"),
+            "--to",
+            "hostB",
+            "--as",
+            &t.s("dst"),
+            "-q",
+        ])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .run()
+        .expect("launch detached native transfer");
+    assert_output_ok(&out);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !t.path("dst").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // A dry run would leave no destination, and say so in its log.
+    let logs: String = fs::read_dir(t.path("remote-home/.syq"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .collect();
+    assert_eq!(
+        fs::read(t.path("dst")).ok().as_deref(),
+        Some(&b"detached"[..]),
+        "{logs}"
+    );
+}
+
+#[test]
 fn native_detach_does_not_report_an_immediate_setup_failure_as_started() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);

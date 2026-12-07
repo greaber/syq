@@ -375,3 +375,78 @@ fn followed_destination_symlinks_are_followed_by_forwarded_copies_too() {
         );
     }
 }
+
+#[test]
+fn a_destination_in_the_home_directory_is_forwarded_from_there() {
+    let t = Tmp::new();
+    write(&t.path("src/report"), b"quarterly\n");
+    // `./~/report` names `report` in the home directory; a directory
+    // named `~` there holds another file of that name.
+    write(&t.path("homes/a/~/report"), b"something else\n");
+    let mut command = broadcast_command(
+        &t,
+        &[
+            "-C",
+            &t.s("src"),
+            "report",
+            "--to",
+            "a,b,c",
+            "--as",
+            "./~/report",
+        ],
+    );
+    copy_to_three(&t, &mut command);
+    for host in ["a", "b", "c"] {
+        assert_eq!(
+            fs::read(t.path(&format!("homes/{host}/report"))).unwrap(),
+            b"quarterly\n",
+            "{host}"
+        );
+    }
+    assert!(!t.path("homes/c/~").exists());
+}
+
+#[test]
+fn a_pruned_relay_forwards_files_named_like_syq_files_but_not_what_syq_left() {
+    let t = Tmp::new();
+    let source = t.path("src/project");
+    write(&source.join("data"), b"data\n");
+    // Ordinary files whose names start like syq's.
+    write(&source.join(".syq-tmp.notes"), b"notes\n");
+    write(&source.join("nested/.syq-swap-budget"), b"budget\n");
+    // What an interrupted copy and an interrupted replacement left on a,
+    // which pruning keeps.
+    let a = t.path("homes/a/backup/project");
+    let partial = format!(".data.syq-tmp.{}", "a2".repeat(8));
+    write(&a.join(&partial), b"partial");
+    write(&a.join(".syq-swap-12-3/kept"), b"recovery");
+    for host in ["b", "c"] {
+        fs::create_dir_all(t.path(&format!("homes/{host}/backup"))).unwrap();
+    }
+    let mut command = broadcast_command(
+        &t,
+        &[
+            "-C",
+            &t.s("src"),
+            "project",
+            "--to",
+            "a,b,c",
+            "--into",
+            "backup",
+            "--prune",
+        ],
+    );
+    copy_to_three(&t, &mut command);
+    assert!(a.join(&partial).exists());
+    assert!(a.join(".syq-swap-12-3/kept").exists());
+    // a's directory existed before, so it keeps the time of the copy into
+    // it, and passes that on: compare names and contents.
+    let expected = listing(&source);
+    for host in ["b", "c"] {
+        let copy = t.path(&format!("homes/{host}/backup/project"));
+        assert_eq!(listing(&copy), expected, "{host}");
+        for name in ["data", ".syq-tmp.notes", "nested/.syq-swap-budget"] {
+            assert_eq!(read(&copy.join(name)), read(&source.join(name)), "{host}");
+        }
+    }
+}

@@ -254,7 +254,13 @@ pub(crate) fn parse(argv: &[OsString], to: ToArgument, value: &str) -> Result<Ar
         &with_target(&argv, to, &targets[0]),
         crate::cli::SourceProbe::Filesystem,
     )?;
-    if !check.read_ignore_files()?.is_empty() || check.ignore_lines != args.ignore_lines {
+    if !check.read_ignore_files()?.is_empty()
+        || !check
+            .ignore_lines
+            .iter()
+            .filter(has_effect)
+            .eq(args.ignore_lines.iter().filter(has_effect))
+    {
         bail!("internal error: could not pass on the --ignore-from patterns");
     }
     let ignore = crate::scan::build_ignore(&args.ignore_lines)?;
@@ -277,11 +283,15 @@ pub(crate) fn parse(argv: &[OsString], to: ToArgument, value: &str) -> Result<Ar
     }
     if !selection.exact && args.target_existence != Existence::New {
         // A pruned destination keeps syq's partial files and recovery
-        // entries, which the source did not send.
-        options.extend(
-            LEFT_BY_SYQ
-                .iter()
-                .map(|pattern| attached("--ignore", pattern.as_bytes())),
+        // entries, which the source did not send. These rules come before
+        // the user's, which decide any name that both match.
+        let first = options
+            .iter()
+            .position(|word| word.as_bytes().starts_with(b"--ignore="))
+            .unwrap_or(options.len());
+        options.splice(
+            first..first,
+            left_by_syq().map(|pattern| attached("--ignore", pattern.as_bytes())),
         );
     }
     if args.follows_native_destination_paths() {
@@ -306,7 +316,9 @@ pub(crate) fn parse(argv: &[OsString], to: ToArgument, value: &str) -> Result<Ar
         to,
         targets,
     };
-    // Every copy the plan can start parses, whichever node it comes from.
+    // Every copy the plan can start parses and can be started, whichever
+    // node it comes from. Two targets are both served by the source.
+    let relays = request.targets.len() > 2;
     for (index, target) in request.targets.iter().enumerate() {
         let other = usize::from(index == 0) + 1;
         for from in [SOURCE, other] {
@@ -315,28 +327,51 @@ pub(crate) fn parse(argv: &[OsString], to: ToArgument, value: &str) -> Result<Ar
                 from,
                 to: index + 1,
             };
-            crate::cli::parse_native_copy_with(
-                &request.hop_arguments(hop),
-                crate::cli::SourceProbe::Filesystem,
-            )
-            .with_context(|| format!("checking the copy to {target}"))?;
+            let arguments = request.hop_arguments(hop);
+            crate::cli::parse_native_copy_with(&arguments, crate::cli::SourceProbe::Filesystem)
+                .and_then(|_| ensure_copy_fits(&arguments, relays && from != SOURCE))
+                .with_context(|| format!("checking the copy to {target}"))?;
         }
     }
     args.broadcast = Some(Box::new(request));
     Ok(args)
 }
 
-/// Patterns for the names that syq gives partial files and recovery
-/// entries (`clean-partials`), which pruning keeps.
-const LEFT_BY_SYQ: [&str; 4] = [
-    ".*.syq-tmp.*",
-    ".syq-tmp.*",
-    ".syq-s3-*.partial",
-    ".syq-swap-*",
-];
+/// Ignore rules for exactly the entries that pruning keeps because syq
+/// left them: files named as partial files (`fsops::is_resumable_partial_name`)
+/// and recovery entries of any kind (`fsops::is_recovery_name`).
+fn left_by_syq() -> impl Iterator<Item = String> {
+    let base32 = "[a-z2-7]".repeat(16);
+    let hex = "[0-9a-f]".repeat(64);
+    let partials = [
+        format!(".*.syq-tmp.{base32}"),
+        format!(".syq-tmp.{base32}"),
+        format!(".syq-s3-{hex}.partial"),
+    ];
+    let directories: Vec<String> = partials.iter().map(|name| format!("!{name}/")).collect();
+    partials.into_iter().chain(directories).chain(
+        [
+            // `.syq-swap-PROCESS-COUNTER`, in decimal: names with another
+            // character after the prefix, or another `-`, are not.
+            ".syq-swap-[0-9]*-[0-9]*",
+            "!.syq-swap-*[!0-9-]*",
+            "!.syq-swap-*-*-*",
+        ]
+        .map(str::to_owned),
+    )
+}
+
+/// Whether an ignore line is a rule: comments and lines of nothing but
+/// spaces match nothing (`ignore::gitignore::GitignoreBuilder::add_line`).
+fn has_effect(line: &impl AsRef<str>) -> bool {
+    let line = line.as_ref();
+    !line.starts_with('#') && !line.bytes().all(|byte| byte == b' ')
+}
 
 /// `argv` with each `--ignore-from FILE` replaced by an `--ignore=PATTERN`
-/// for each of `files`' patterns, the file's in command-line order.
+/// for each of `files`' rules, the file's in command-line order. Its
+/// comments and blank lines, which every copy would carry on its command
+/// line, are left out.
 fn replace_ignore_files(argv: &[OsString], files: &[Vec<String>]) -> Result<Vec<OsString>> {
     let end = options_end(argv);
     let mut files = files.iter();
@@ -364,6 +399,7 @@ fn replace_ignore_files(argv: &[OsString], files: &[Vec<String>]) -> Result<Vec<
         replaced.extend(
             patterns
                 .iter()
+                .filter(has_effect)
                 .map(|pattern| attached("--ignore", pattern.as_bytes())),
         );
         index += words;
@@ -372,6 +408,63 @@ fn replace_ignore_files(argv: &[OsString], files: &[Vec<String>]) -> Result<Vec<
         bail!("internal error: could not find --ignore-from on the command line");
     }
     Ok(replaced)
+}
+
+/// The longest argument Linux passes to a program, with its terminating
+/// NUL.
+const MAX_ARGUMENT: usize = 128 * 1024;
+
+/// Refuse a copy whose arguments, which carry every ignore rule, cannot
+/// start it, before any copy starts rather than after some targets have
+/// changed. A copy between targets also puts the rules on the command line
+/// of the syq it starts on a server (`remote_to_remote`), which has a
+/// limit of its own.
+fn ensure_copy_fits(argv: &[OsString], between_targets: bool) -> Result<()> {
+    const RULES: &str =
+        "with several targets, every copy carries each ignore rule on its command line";
+    if let Some(word) = argv.iter().find(|word| word.len() >= MAX_ARGUMENT) {
+        bail!(
+            "{RULES}, and one of {} KiB is more than the 128 KiB a program accepts",
+            word.len().div_ceil(1024)
+        );
+    }
+    // Each argument and environment string takes a pointer as well, and
+    // the program's own path is at most PATH_MAX.
+    let size = |length: usize| length + 1 + std::mem::size_of::<*const libc::c_char>();
+    let environment: usize = std::env::vars_os()
+        .map(|(name, value)| size(name.len() + 1 + value.len()))
+        .sum();
+    let command: usize = [libc::PATH_MAX as usize, "cp".len()]
+        .into_iter()
+        .chain(argv.iter().map(|word| word.len()))
+        .map(size)
+        .sum();
+    // As xargs does, leave 2 KiB for what the system adds.
+    let limit = usize::try_from(unsafe { libc::sysconf(libc::_SC_ARG_MAX) })
+        .unwrap_or(0)
+        .max(MAX_ARGUMENT)
+        .saturating_sub(2048);
+    if environment + command > limit {
+        bail!(
+            "{RULES}, which makes it {} KiB with the environment, more than the {} KiB this system allows; use fewer ignore rules",
+            (environment + command).div_ceil(1024),
+            limit / 1024
+        );
+    }
+    if between_targets {
+        let rules: usize = argv
+            .iter()
+            .filter(|word| word.as_bytes().starts_with(b"--ignore="))
+            .map(|word| shell_words::quote(&word.to_string_lossy()).len() + 1)
+            .sum();
+        if rules > crate::remote_to_remote::MAX_COORDINATOR_COMMAND {
+            bail!(
+                "{RULES}, and a copy between two targets passes them on to the syq it starts on a server, whose command line they would make more than the 128 KiB a server accepts ({} KiB); use fewer ignore rules",
+                rules.div_ceil(1024)
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Refuse what a copy to several targets cannot do.
@@ -440,7 +533,9 @@ fn relay_selection(
         .locations
         .split_last()
         .context("copy has no destination")?;
-    let target = &destination.path;
+    // Where the first copy wrote: a destination such as `./~/d` is read as
+    // `~/d`, in the home directory, which a source keeps literal.
+    let target = &crate::transfer::clean_root(&destination.path);
     match args.placement {
         Placement::Into if sources.iter().any(Location::copies_contents) => {
             // Rules starting with or holding a `/` match from each source's
@@ -460,11 +555,13 @@ fn relay_selection(
             let mut exact = true;
             for source in sources {
                 let kind = relay_kind(args, source);
-                if kind == Kind::NonDirectory
-                    && crate::scan::selected_file_is_ignored(ignore, &source.path)
-                {
-                    // The first copy skips it, so there is nothing to send.
-                    continue;
+                if crate::scan::selected_file_is_ignored(ignore, &source.path) {
+                    match kind {
+                        // The first copy skips it, so there is nothing to send.
+                        Kind::NonDirectory => continue,
+                        Kind::Directory => {}
+                        Kind::Unknown => bail!(unknown_kind_ignored(source)),
+                    }
                 }
                 let name = crate::cli::native_basename(&source.path)
                     .context("named source has no target basename")?;
@@ -487,10 +584,10 @@ fn relay_selection(
             let kind = relay_kind(args, source);
             let renamed =
                 crate::cli::native_basename(&source.path) != crate::cli::native_basename(target);
+            let ignored = crate::scan::selected_file_is_ignored(ignore, &source.path);
             match kind {
-                Kind::NonDirectory if crate::scan::selected_file_is_ignored(ignore, &source.path) => {
-                    bail!("the ignore rules skip the source")
-                }
+                Kind::NonDirectory if ignored => bail!("the ignore rules skip the source"),
+                Kind::Unknown if ignored => bail!(unknown_kind_ignored(source)),
                 Kind::Unknown if ignore.is_some() && renamed => bail!(
                     "with several targets and ignore rules, name a source you rename with --src-non-dir or --src-dir"
                 ),
@@ -506,6 +603,16 @@ fn relay_selection(
         }
         Placement::Rsync => bail!("copy has no placement"),
     }
+}
+
+/// Why a named source of unknown kind whose name the ignore rules match
+/// cannot be forwarded: whether the first copy skips it depends on whether
+/// it is a directory.
+fn unknown_kind_ignored(source: &Location) -> String {
+    format!(
+        "with several targets, name {} with --src-non-dir or --src-dir: the ignore rules skip it unless it is a directory",
+        String::from_utf8_lossy(&source.path)
+    )
 }
 
 /// `name`, a name in a directory, as a path that leaves it there: a
@@ -556,8 +663,9 @@ fn relay_kind(args: &Args, source: &Location) -> Kind {
 }
 
 /// Whether a local named source is a directory now, when it can be checked.
+/// An S3 source names no host: its bucket is in `args.s3`.
 fn local_is_directory(args: &Args, source: &Location) -> Option<bool> {
-    if source.is_remote() || args.native_source_root.is_some() {
+    if source.is_remote() || args.s3.is_some() || args.native_source_root.is_some() {
         return None;
     }
     let mut path = Vec::new();
@@ -943,6 +1051,7 @@ impl Runner for Processes<'_> {
                 crate::output::diagnostic!("syq: {}", describe(self.request, hop));
             }
         }
+        reap_children_here();
         let mut running: Vec<std::io::Result<Running>> =
             hops.iter().map(|&hop| self.start(hop)).collect();
         let mut stopped_at: Option<Instant> = None;
@@ -959,8 +1068,9 @@ impl Runner for Processes<'_> {
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
                             waiting = true;
                         }
-                        // Unreachable for a child this process started;
-                        // `close` reports it.
+                        // Unreachable for a child this process started and
+                        // reaps itself (`reap_children_here`); `close`
+                        // reports it.
                         Err(_) => process.status = process.group.close().ok(),
                     }
                 }
@@ -1019,6 +1129,26 @@ impl Runner for Processes<'_> {
     }
 }
 
+/// Have this process reap the copies it starts. With SIGCHLD inherited as
+/// ignored, or with `SA_NOCLDWAIT`, the system would reap each copy as it
+/// ends, so that its process ID, which is also its group's, could name
+/// another process before the copy's group is signalled. The copies, and
+/// what they start, then also wait for their own children as usual.
+fn reap_children_here() {
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut current) != 0 {
+            return;
+        }
+        if current.sa_sigaction == libc::SIG_IGN || current.sa_flags & libc::SA_NOCLDWAIT != 0 {
+            let mut default: libc::sigaction = std::mem::zeroed();
+            default.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut default.sa_mask);
+            libc::sigaction(libc::SIGCHLD, &default, std::ptr::null_mut());
+        }
+    }
+}
+
 /// Wait until every reader of `output` has ended, or until `deadline`;
 /// a reader still running then is left to end on its own.
 fn wait_for_output(output: &[mpsc::Receiver<()>], deadline: Instant) {
@@ -1071,14 +1201,17 @@ fn forward_lines(
                 Ok(available) => {
                     let room = MAX_LINE - line.len();
                     match available.iter().position(|&byte| byte == b'\n') {
-                        Some(at) if at < room => {
+                        // A newline right after a full part ends it.
+                        Some(at) if at <= room => {
                             line.extend_from_slice(&available[..=at]);
                             (at + 1, true)
                         }
+                        // A full part, which the next byte did not end.
+                        _ if room == 0 => (0, true),
                         _ => {
                             let used = available.len().min(room);
                             line.extend_from_slice(&available[..used]);
-                            (used, line.len() == MAX_LINE)
+                            (used, false)
                         }
                     }
                 }

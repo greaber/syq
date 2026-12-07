@@ -3125,6 +3125,58 @@ fn remote_to_remote_copy_completes_when_its_input_never_reaches_the_coordinator(
     );
 }
 
+/// A remote shell whose login environment sets `SYQ_CP_OPTIONS=--dry-run`.
+fn dry_run_login_rsh(t: &Tmp) -> PathBuf {
+    let fake = fake_rsh(t);
+    let rsh = t.path("dry-run-login-rsh");
+    executable(
+        &rsh,
+        format!(
+            "#!/bin/sh\nSYQ_CP_OPTIONS=--dry-run\nexport SYQ_CP_OPTIONS\nexec {} \"$@\"\n",
+            shell_words::quote(fake.to_str().unwrap())
+        )
+        .as_bytes(),
+    );
+    rsh
+}
+
+#[test]
+fn remote_to_remote_empties_option_variables_for_a_coordinator_of_another_build() {
+    let t = Tmp::new();
+    let rsh = dry_run_login_rsh(&t);
+    // A build that applies the server's options to its coordinator: the
+    // word it gets before the coordinator's marker stands for a build that
+    // does not look for the marker.
+    let other_build = t.path("other-build-syq");
+    executable(
+        &other_build,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = cp ]; then\n    shift\n    exec {syq} cp -v \"$@\"\nfi\nexec {syq} \"$@\"\n",
+            syq = shell_words::quote(env!("CARGO_BIN_EXE_syq"))
+        )
+        .as_bytes(),
+    );
+    write(&t.path("src/file"), b"copied");
+    let out = remote_to_remote_copy(
+        &t,
+        &rsh,
+        &[
+            format!("--syq-path={}", other_build.display()),
+            "--srcs-in".into(),
+            t.s("src"),
+        ],
+    )
+    .run()
+    .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path("dst/file")), b"copied");
+    let log = fs::read_to_string(t.path("rsh.log")).unwrap();
+    assert!(
+        log.contains("SYQ_CP_OPTIONS='' SYQ_RSYNC_OPTIONS='' SYQ_RM_OPTIONS=''"),
+        "{log}"
+    );
+}
+
 #[test]
 fn remote_to_remote_mapping_shares_coordinator_input_only_with_this_build() {
     for pinned in [true, false] {

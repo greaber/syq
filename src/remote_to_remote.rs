@@ -1418,7 +1418,7 @@ fn source_words(source: &Location) -> [String; 2] {
 /// The longest coordinator command a server can run. Its SSH server hands
 /// the command to the login shell as one argument, and Linux holds at most
 /// 128 KiB in one argument, with its terminating NUL.
-const MAX_COORDINATOR_COMMAND: usize = 128 * 1024 - 1;
+pub(crate) const MAX_COORDINATOR_COMMAND: usize = 128 * 1024 - 1;
 
 /// Where a coordinator's named sources are, for its command line's limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1529,10 +1529,6 @@ fn parse_input_sources(input: &[u8]) -> Result<Vec<OsString>> {
         .collect())
 }
 
-/// Put a delegated coordinator's named sources, which another syq sent on
-/// its input because its command line could not hold them, in place of the
-/// word that stands for them in `argv`, before anything parses it or reads
-/// its input.
 /// Whether `argv` (with the program name) starts the coordinator that
 /// `coordinator_arguments` describes.
 pub(crate) fn is_delegated_coordinator(argv: &[OsString]) -> bool {
@@ -1542,6 +1538,10 @@ pub(crate) fn is_delegated_coordinator(argv: &[OsString]) -> bool {
             .is_some_and(|arg| arg == "--delegated-operands-b64")
 }
 
+/// Put a delegated coordinator's named sources, which another syq sent on
+/// its input because its command line could not hold them, in place of the
+/// word that stands for them in `argv`, before anything parses it or reads
+/// its input.
 pub(crate) fn take_sources_from_input(argv: &mut Vec<OsString>) -> Result<()> {
     if !is_delegated_coordinator(argv) {
         return Ok(());
@@ -2330,6 +2330,14 @@ fn run_remote(
             crate::progress::term_width().to_string(),
         ));
     }
+    // This command applies its own options. Ones from the server's login
+    // environment would change the copy without its knowing: this build's
+    // coordinator ignores them (`EnvironmentOptions::insert`), and emptying
+    // them also covers an earlier build's, chosen by --syq-path or
+    // --no-bootstrap.
+    for (_, name) in crate::cli::EnvironmentOptions::VARIABLES {
+        internal_environment.push((name, String::new()));
+    }
     let environment = internal_environment
         .into_iter()
         .map(|(name, value)| format!("{name}={}", shell_words::quote(&value)))
@@ -2347,11 +2355,13 @@ fn run_remote(
         )?;
         if args.detach {
             // Detached: keep a text log without a live progress display.
+            // After the marker, which `is_delegated_coordinator` looks for
+            // right after `cp`.
             remote.retain(|a| {
                 a != "--progress" && a != "--no-progress" && !a.starts_with("--width=")
             });
-            remote.insert(1, "--no-progress".into());
-            remote.insert(1, "-v".into());
+            remote.insert(2, "--no-progress".into());
+            remote.insert(2, "-v".into());
         }
         let remote_cmd = format!(
             "{dbg}{environment}{separator}{}",

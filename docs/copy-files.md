@@ -123,13 +123,15 @@ Each round starts when every copy of the round before has ended. `--dry-run`
 lists the copies without contacting any server. With `--from`, that server
 takes this machine's place. A copy from one server to another runs and is
 authorized as in [Copy between servers](remote-to-remote.md), with the file
-data going directly between them (through this machine with
-`--coordinate-at local`). Each copy's own messages appear with the receiving
-server's name in brackets.
+data going directly between them. With `--from`, `--coordinate-at local`
+sends it through this machine instead; a copy from this machine refuses that
+option. Each copy's own messages appear with the receiving server's name in
+brackets.
 
 Each server that receives a copy from another one needs what the destination
-of a copy between servers needs: an SSH-key login other than root, and a
-direct connection from the servers before it in the list. The copies run
+of a copy between servers needs: an SSH-key login other than root, and,
+unless the data goes through this machine, a direct connection from the
+servers before it in the list. The copies run
 without the terminal, so SSH cannot ask for a passphrase or to accept a new
 host key, and a copy that would ask fails instead. Before copying to new
 servers, connect to each once to accept its host key, keep your key in an SSH

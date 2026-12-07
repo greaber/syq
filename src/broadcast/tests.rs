@@ -637,21 +637,22 @@ fn copies_between_targets_repeat_the_options_and_name_what_the_first_copy_wrote(
         "fake --opt",
     ])
     .unwrap();
-    assert_eq!(
-        words(&request.hop_arguments(hop(1, 1, 3))),
+    let mut expected: Vec<String> = [
+        "--verbose",
+        "--verbose",
+        "--copy-metadata=permissions,xattrs",
+    ]
+    .map(str::to_owned)
+    .into();
+    // Pruning keeps partial files and recovery entries, which the rules
+    // before the user's leave out.
+    expected.extend(left_by_syq().map(|rule| format!("--ignore={rule}")));
+    expected.extend(
         [
-            "--verbose",
-            "--verbose",
-            "--copy-metadata=permissions,xattrs",
             "--ignore=*.tmp",
             "--prune",
             "--max-delete=5",
             "--rsh=fake --opt",
-            // Pruning keeps partial files and recovery entries.
-            "--ignore=.*.syq-tmp.*",
-            "--ignore=.syq-tmp.*",
-            "--ignore=.syq-s3-*.partial",
-            "--ignore=.syq-swap-*",
             "--from=a",
             "--cwd=dest dir",
             // Each local source is named as the kind it is.
@@ -662,7 +663,9 @@ fn copies_between_targets_repeat_the_options_and_name_what_the_first_copy_wrote(
             "--into=dest dir",
             "--no-progress",
         ]
+        .map(str::to_owned),
     );
+    assert_eq!(words(&request.hop_arguments(hop(1, 1, 3))), expected);
     // Every copy the plan can start parses.
     for hop in plan(3) {
         crate::cli::parse_native_copy_with(
@@ -691,14 +694,10 @@ fn copies_between_targets_name_directory_contents_and_exact_paths() {
         "--follow-dst",
     ])
     .unwrap();
-    assert_eq!(
-        words(&contents.hop_arguments(hop(1, 1, 2))),
+    let mut expected = vec!["--prune".to_owned()];
+    expected.extend(left_by_syq().map(|rule| format!("--ignore={rule}")));
+    expected.extend(
         [
-            "--prune",
-            "--ignore=.*.syq-tmp.*",
-            "--ignore=.syq-tmp.*",
-            "--ignore=.syq-s3-*.partial",
-            "--ignore=.syq-swap-*",
             // Not --follow, which would follow --ignore-from paths too.
             "--follow-src",
             "--follow-dst",
@@ -706,9 +705,11 @@ fn copies_between_targets_name_directory_contents_and_exact_paths() {
             "--srcs-in=/d",
             "--to=b",
             "--into-existing=/d",
-            "--no-progress"
+            "--no-progress",
         ]
+        .map(str::to_owned),
     );
+    assert_eq!(words(&contents.hop_arguments(hop(1, 1, 2))), expected);
     let (_, exact) = request(&[
         "cp", "--from", "src", tree, "--to", "a,b", "--as-new", "/d/t",
     ])
@@ -955,7 +956,8 @@ fn ignore_files_are_read_once_and_passed_on_as_their_patterns() {
         args.ignore_lines,
         ["first", "*.log", "", "# note", "!keep.log", "*.tmp", "last"]
     );
-    // Replacing the files changes no copy.
+    // Replacing the files changes no copy. The blank line and the comment
+    // match nothing, so no copy carries them.
     std::fs::write(&rules, "other\n").unwrap();
     for hop in plan(3) {
         let arguments = request.hop_arguments(hop);
@@ -968,8 +970,88 @@ fn ignore_files_are_read_once_and_passed_on_as_their_patterns() {
             crate::cli::parse_native_copy_with(&arguments, crate::cli::SourceProbe::Filesystem)
                 .unwrap();
         assert!(copy.read_ignore_files().unwrap().is_empty());
-        assert_eq!(copy.ignore_lines, args.ignore_lines, "{words:?}");
+        assert_eq!(
+            copy.ignore_lines,
+            ["first", "*.log", "!keep.log", "*.tmp", "last"],
+            "{words:?}"
+        );
     }
+}
+
+#[test]
+fn only_lines_that_match_nothing_are_left_out() {
+    for (line, effect) in [
+        ("", false),
+        ("   ", false),
+        ("# note", false),
+        ("#", false),
+        ("\\#literal", true),
+        (" #x", true),
+        ("\t", true),
+        ("a ", true),
+        ("\\ ", true),
+    ] {
+        assert_eq!(has_effect(&line), effect, "{line:?}");
+        let matcher = crate::scan::build_ignore(&[line.to_owned(), "*.never".to_owned()])
+            .unwrap()
+            .unwrap();
+        // A line that matches nothing adds no rule to the matcher.
+        assert_eq!(
+            matcher.num_ignores() + matcher.num_whitelists() > 1,
+            effect,
+            "{line:?}"
+        );
+    }
+}
+
+#[test]
+fn ignore_rules_that_no_copy_could_carry_are_refused_before_any_copy_starts() {
+    let directory = crate::test_support::tempdir().unwrap();
+    std::fs::write(directory.path().join("file"), b"x").unwrap();
+    let base = directory.path().to_str().unwrap();
+    let rules = directory.path().join("rules");
+    let rules_option = format!("--ignore-from={}", rules.display());
+    let run = |targets: &str| {
+        request(&[
+            "cp",
+            "-C",
+            base,
+            "file",
+            &rules_option,
+            "--to",
+            targets,
+            "--into-new",
+            "/d",
+        ])
+    };
+    // One rule longer than any program accepts as an argument.
+    std::fs::write(
+        &rules,
+        format!("# {}\nx{}\n", "c".repeat(200 << 10), "y".repeat(129 << 10)),
+    )
+    .unwrap();
+    let error = format!("{:#}", run("a,b").unwrap_err());
+    assert!(
+        error.contains("one of 130 KiB is more than the 128 KiB a program accepts"),
+        "{error}"
+    );
+    // Rules that fit on this machine's command line, but not on the one
+    // of the syq a copy between targets starts on a server; two targets
+    // are both served by this machine.
+    let rule = |index: usize| format!("rule-{index:04}-{}\n", "z".repeat(60));
+    std::fs::write(&rules, (0..2500).map(rule).collect::<String>()).unwrap();
+    run("a,b").unwrap();
+    let error = format!("{:#}", run("a,b,c").unwrap_err());
+    assert!(error.contains("checking the copy to"), "{error}");
+    assert!(
+        error.contains("more than the 128 KiB a server accepts"),
+        "{error}"
+    );
+    // More than this machine passes to a program.
+    let limit = usize::try_from(unsafe { libc::sysconf(libc::_SC_ARG_MAX) }).unwrap();
+    std::fs::write(&rules, (0..limit / 60).map(rule).collect::<String>()).unwrap();
+    let error = format!("{:#}", run("a,b").unwrap_err());
+    assert!(error.contains("this system allows"), "{error}");
 }
 
 #[test]
@@ -1152,4 +1234,200 @@ fn long_lines_are_forwarded_in_parts() {
             part(b"last"),
         ]
     );
+}
+
+#[test]
+fn relays_leave_out_exactly_what_pruning_keeps_for_syq() {
+    let mut lines: Vec<String> = left_by_syq().collect();
+    // The user's rules come after, and decide any name both match.
+    lines.push(".syq-swap-notes".to_owned());
+    let matcher = crate::scan::build_ignore(&lines).unwrap().unwrap();
+    let partial = crate::fsops::partial_path(std::path::Path::new("report"), &[7; 16]).unwrap();
+    let partial = partial.file_name().unwrap().to_str().unwrap().to_owned();
+    let short = format!(".syq-tmp.{}", "a2".repeat(8));
+    let s3 = format!(".syq-s3-{}.partial", "0f".repeat(32));
+    let recovery = crate::fsops::recovery_name(4242, 17);
+    // Pruning keeps files with partial names, and recovery entries of any
+    // kind.
+    for name in [partial.as_str(), &short, &s3] {
+        assert!(matcher.matched(name, false).is_ignore(), "{name}");
+        assert!(!matcher.matched(name, true).is_ignore(), "{name}");
+    }
+    for is_dir in [false, true] {
+        assert!(matcher.matched(&recovery, is_dir).is_ignore(), "{recovery}");
+    }
+    let others = [
+        ".syq-tmp.notes".to_owned(),
+        format!(".syq-tmp.{}", "a".repeat(15)),
+        format!(".syq-tmp.{}", "a".repeat(17)),
+        format!(".syq-tmp.{}", "A".repeat(16)),
+        format!("x.syq-tmp.{}", "a".repeat(16)),
+        format!(".syq-s3-{}.partial", "0F".repeat(32)),
+        ".syq-s3-x.partial".to_owned(),
+        ".syq-swap-budget".to_owned(),
+        ".syq-swap-1".to_owned(),
+        ".syq-swap-1-".to_owned(),
+        ".syq-swap--2".to_owned(),
+        ".syq-swap-1-2-3".to_owned(),
+        ".syq-swap-1x-2".to_owned(),
+        ".syq-swap-1-2x".to_owned(),
+        "syq-swap-1-2".to_owned(),
+    ];
+    for name in &others {
+        assert!(
+            !crate::fsops::is_resumable_partial_name(std::ffi::OsStr::new(name))
+                && !crate::fsops::is_recovery_name(std::ffi::OsStr::new(name)),
+            "{name}"
+        );
+        for is_dir in [false, true] {
+            assert!(!matcher.matched(name, is_dir).is_ignore(), "{name}");
+        }
+    }
+    assert!(matcher.matched(".syq-swap-notes", false).is_ignore());
+}
+
+#[test]
+fn a_destination_read_from_the_home_directory_is_forwarded_from_there() {
+    let directory = crate::test_support::tempdir().unwrap();
+    std::fs::write(directory.path().join("report"), b"x").unwrap();
+    std::fs::create_dir(directory.path().join("tree")).unwrap();
+    let base = directory.path().to_str().unwrap();
+    // A destination `./~/PATH` is `~/PATH`, in the home directory, where
+    // a source keeps `./~` literal.
+    let (_, file) = request(&[
+        "cp",
+        "-C",
+        base,
+        "report",
+        "--to",
+        "a,b,c",
+        "--as",
+        "./~/report",
+    ])
+    .unwrap();
+    assert_eq!(
+        words(&file.hop_arguments(hop(1, 1, 3))),
+        [
+            "--from=a",
+            "--src-non-dir=~/report",
+            "--to=c",
+            "--as=./~/report",
+            "--no-progress"
+        ]
+    );
+    let (_, tree) = request(&[
+        "cp",
+        "-C",
+        base,
+        "tree",
+        "--to",
+        "a,b,c",
+        "--into-new",
+        ".//~/backup/.",
+    ])
+    .unwrap();
+    assert_eq!(
+        words(&tree.hop_arguments(hop(1, 1, 3))),
+        [
+            "--from=a",
+            "--cwd=~/backup",
+            "--src-dir=tree",
+            "--to=c",
+            "--into-new=.//~/backup/.",
+            "--no-progress"
+        ]
+    );
+}
+
+#[test]
+fn a_bucket_source_is_never_checked_on_this_machine() {
+    let directory = crate::test_support::tempdir().unwrap();
+    // A file of the same name here says nothing about the bucket's `data`.
+    std::fs::write(directory.path().join("data"), b"x").unwrap();
+    let base = directory.path().to_str().unwrap();
+    let (_, request) = request(&[
+        "cp",
+        "--from",
+        "s3://bucket",
+        "-C",
+        base,
+        "data",
+        "--to",
+        "a,b,c",
+        "--into-new",
+        "/d",
+    ])
+    .unwrap();
+    assert_eq!(
+        words(&request.hop_arguments(hop(1, 1, 3))),
+        [
+            "--from=a",
+            "--cwd=/d",
+            "--src=data",
+            "--to=c",
+            "--into-new=/d",
+            "--no-progress"
+        ]
+    );
+}
+
+#[test]
+fn a_source_of_unknown_kind_whose_name_the_rules_match_is_refused() {
+    let refused = "name debug.log with --src-non-dir or --src-dir: the ignore rules skip it unless it is a directory";
+    for placement in [["--into-new", "/d"], ["--as-new", "/d/debug.log"]] {
+        let mut argv = vec!["cp", "--from", "src", "--ignore=*.log"];
+        if placement[0] == "--into-new" {
+            argv.extend(["--src", "keep"]);
+        }
+        argv.extend(["--src", "debug.log", "--to", "a,b,c"]);
+        argv.extend(placement);
+        let error = format!("{:#}", request(&argv).unwrap_err());
+        assert!(error.contains(refused), "{error}");
+        // Named with its kind, it is forwarded as the first copy wrote it.
+        let mut named = argv.clone();
+        let at = named.iter().position(|word| *word == "debug.log").unwrap();
+        named[at - 1] = "--src-dir";
+        request(&named).unwrap();
+    }
+}
+
+#[test]
+fn copies_are_waited_for_when_children_were_to_be_reaped_by_the_system() {
+    let (_directory, request) = file_request("a,b");
+    let cancel = Cancel::manual();
+    // As a program that ignores SIGCHLD leaves it for what it starts.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+    let mut runner = processes(&request, &cancel, "[ \"$0\" != b ] || exit 3");
+    let results = runner.run(&[hop(0, 0, 1), hop(1, 0, 2)]);
+    let disposition = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    assert_eq!(results, [Ok(()), Err("exit status 3".to_owned())]);
+    assert_eq!(disposition, libc::SIG_DFL);
+}
+
+#[test]
+fn a_newline_after_a_full_part_ends_it() {
+    let full = vec![b'x'; MAX_LINE];
+    for (input, expected) in [
+        // Exactly the longest line forwarded whole.
+        ([&full[..], b"\nnext\n"].concat(), vec![&full[..], b"next"]),
+        // One byte more: a part, then the rest.
+        ([&full[..], b"y\n"].concat(), vec![&full[..], b"y"]),
+    ] {
+        let output = Shared::default();
+        let ended = forward_lines(
+            std::io::Cursor::new(input),
+            b"[t] ".to_vec(),
+            output.clone(),
+        );
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let output = output.0.lock().unwrap().clone();
+        let expected: Vec<u8> = expected
+            .iter()
+            .flat_map(|line| [b"[t] ".as_slice(), line, b"\n"].concat())
+            .collect();
+        assert!(output == expected, "{} bytes", output.len());
+    }
 }

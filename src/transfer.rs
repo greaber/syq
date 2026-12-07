@@ -5880,7 +5880,7 @@ fn mkdir_apply_result(errors: Vec<Option<WireError>>) -> Result<()> {
 /// or trailing slashes dropped (`dst/.` -> `dst`, `dst//x` -> `dst/x`), the
 /// leading `/` or `~` kept, a path that is nothing but dots left as `.`.
 /// Trailing-slash semantics are read off the Location before this runs.
-fn clean_root(p: &[u8]) -> PathBytes {
+pub(crate) fn clean_root(p: &[u8]) -> PathBytes {
     let absolute = p.starts_with(b"/");
     let mut out: PathBytes = if absolute { b"/".to_vec() } else { Vec::new() };
     for comp in p.split(|&b| b == b'/') {
