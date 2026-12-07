@@ -371,7 +371,8 @@ def classify(paths, preparation_only):
             if not preparation_only:
                 path_tooling_checks.append("package")
         elif matches(path, "tests/tooling/test-cargo-package.py", "build.rs", "src/identity.rs",
-                     "tests/build_identity.rs"):
+                     "tests/build_identity.rs", "LICENSE", "crates/*/LICENSE"):
+            # The package check also requires each crate's LICENSE copy to match.
             path_tooling_checks.append("package")
         elif matches(path, "scripts/generate-installer.py", "tests/tooling/test-installer.py"):
             path_tooling_checks.append("installer")

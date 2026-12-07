@@ -42,10 +42,10 @@ with tempfile.TemporaryDirectory(prefix="syq-release-cache-") as tmp:
     assert manifest_text.count(ws_before) == 1
     manifest_text = manifest_text.replace(ws_before, '[workspace.package]\nversion = "99.0.0"')
     for crate in ("syq-expr", "syq-proto", "syq-rooted", "syq-tune"):
-        dep_before = f'{crate} = {{ version = "{old}", path = "crates/{crate}" }}'
+        dep_before = f'{crate} = {{ version = "={old}", path = "crates/{crate}" }}'
         assert manifest_text.count(dep_before) == 1, dep_before
         manifest_text = manifest_text.replace(
-            dep_before, f'{crate} = {{ version = "99.0.0", path = "crates/{crate}" }}'
+            dep_before, f'{crate} = {{ version = "=99.0.0", path = "crates/{crate}" }}'
         )
     manifest.write_text(manifest_text)
     lock_path = tree / "Cargo.lock"

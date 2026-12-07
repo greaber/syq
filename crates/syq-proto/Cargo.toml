@@ -10,6 +10,7 @@ publish.workspace = true
 include = [
     "/src/**",
     "/Cargo.toml",
+    "/LICENSE",
 ]
 
 [features]

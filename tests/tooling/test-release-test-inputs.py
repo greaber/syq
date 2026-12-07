@@ -207,22 +207,47 @@ else:
         Path('Cargo.toml').write_text(
             '[workspace]\nmembers = [".", "crates/syq-expr"]\n'
             '[workspace.package]\nversion = "0.11.0"\n'
-            '[workspace.dependencies]\nsyq-expr = { version = "0.11.0", path = "crates/syq-expr" }\n'
+            '[workspace.dependencies]\n'
+            'syq-expr = { version = "=0.11.0", path = "crates/syq-expr" }\n'
+            'syq-proto = { version = "=0.11.0", path = "crates/syq-proto" }\n'
             'example = "1.0"\n'
             '[package]\nname = "syq"\nversion.workspace = true\n'
         )
-        Path('Cargo.lock').write_text(
+        lock = (
             'version = 4\n'
             '[[package]]\nname = "example"\nversion = "1.0.0"\n'
-            '[[package]]\nname = "syq"\nversion = "0.11.0"\ndependencies = ["example", "syq-expr"]\n'
+            '[[package]]\nname = "syq"\nversion = "0.11.0"\n'
+            'dependencies = ["example", "syq-expr", "syq-proto"]\n'
             '[[package]]\nname = "syq-expr"\nversion = "0.11.0"\n'
+            '[[package]]\nname = "syq-proto"\nversion = "0.11.0"\n'
         )
+        Path('Cargo.lock').write_text(lock)
         base = self.commit()
+        manifest = Path('Cargo.toml').read_text()
         for name in ('Cargo.toml', 'Cargo.lock'):
             p = Path(name)
             p.write_text(p.read_text().replace('0.11.0', '0.12.0'))
         bumped = self.commit()
         self.assertEqual(fingerprint(base), fingerprint(bumped))
+
+        # Only a version bump coordinated with the workspace version is ignored:
+        # one internal crate's pin or lock entry moving alone is a real change.
+        proto_pin = 'syq-proto = { version = "=0.11.0"'
+        for name, before, after in [
+                ('Cargo.toml', proto_pin, proto_pin.replace('0.11.0', '0.12.0')),
+                ('Cargo.toml', proto_pin, proto_pin.replace('=0.11.0', '0.11.0')),
+                ('Cargo.lock', 'name = "syq-proto"\nversion = "0.11.0"',
+                 'name = "syq-proto"\nversion = "0.12.0"')]:
+            with self.subTest(name=name, after=after):
+                Path('Cargo.toml').write_text(manifest)
+                Path('Cargo.lock').write_text(lock)
+                p = Path(name)
+                self.assertEqual(p.read_text().count(before), 1)
+                p.write_text(p.read_text().replace(before, after))
+                self.assertNotEqual(fingerprint(base), fingerprint(self.commit()))
+        Path('Cargo.toml').write_text(manifest)
+        Path('Cargo.lock').write_text(lock)
+        self.assertEqual(fingerprint(base), fingerprint(self.commit()))
 
         p = Path('Cargo.toml')
         p.write_text(p.read_text().replace('example = "1.0"', 'example = "2.0"'))

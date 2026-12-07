@@ -196,7 +196,7 @@ impl DirectoryBatch {
         } else {
             let metadata = match root
                 .removal_entry(self.parent.as_ref().unwrap().directory.as_ref(), &name)
-                .metadata()
+                .and_then(|entry| entry.metadata())
             {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -213,7 +213,7 @@ impl DirectoryBatch {
             self.before_unlink(root, path, len)?;
         }
         root.removal_entry(self.parent.as_ref().unwrap().directory.as_ref(), &name)
-            .unlink(directory)
+            .and_then(|entry| entry.unlink(directory))
             .with_context(|| format!("remove {}", label.display()))
     }
 

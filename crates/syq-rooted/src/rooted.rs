@@ -54,7 +54,7 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(all(test, target_os = "macos"))]
 use crate::test_support::macos_clone as macos_clone_support;
 
-#[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+#[cfg(any(target_os = "linux", test))]
 pub mod directory_gate;
 mod operator;
 mod publication;
@@ -198,14 +198,14 @@ impl RelativePath {
 /// Scheduling only: a turn grants no authority over the directory, and every
 /// change made during it still resolves and checks its path through `Root`.
 pub struct MutationTurn {
-    #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+    #[cfg(any(target_os = "linux", test))]
     _turn: directory_gate::Turn,
 }
 
 /// Scheduling only, like a turn: admission to replacing files on the root's
 /// filesystem.
 pub struct ReplacementTurn {
-    #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+    #[cfg(any(target_os = "linux", test))]
     _permit: Option<directory_gate::Permit>,
 }
 
@@ -318,7 +318,7 @@ impl Root {
         })
     }
 
-    #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+    #[cfg(any(target_os = "linux", test))]
     fn mutation_permit(&self, path: &RelativePath) -> Result<directory_gate::Permit> {
         let (parents, _) = path.leaf()?;
         Ok(directory_gate::acquire(self.identity, parents))
@@ -329,7 +329,7 @@ impl Root {
     /// every worker; the bound would cost it up to a fifth. Every other
     /// filesystem is bounded: the collapse it prevents on ext4 costs more than
     /// double, and no other measured filesystem lost anything to it.
-    #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+    #[cfg(any(target_os = "linux", test))]
     fn bounds_replacement(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -695,7 +695,7 @@ impl Root {
     /// that. Take it before a directory turn, and only around publication.
     pub fn replacement_turn(&self) -> ReplacementTurn {
         ReplacementTurn {
-            #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+            #[cfg(any(target_os = "linux", test))]
             _permit: self
                 .bounds_replacement()
                 .then(|| directory_gate::replacement(self.identity.dev)),
@@ -708,7 +708,7 @@ impl Root {
     pub fn mutation_turn(&self, path: &RelativePath) -> Result<MutationTurn> {
         let (_parents, _) = path.leaf()?;
         Ok(MutationTurn {
-            #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+            #[cfg(any(target_os = "linux", test))]
             _turn: directory_gate::turn(self.identity, _parents),
         })
     }
@@ -908,7 +908,7 @@ impl Root {
         mode: u32,
         access: libc::c_int,
     ) -> Result<(File, std::fs::Metadata)> {
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         let permit = self.mutation_permit(path)?;
         let file = self
             .open_leaf(
@@ -922,7 +922,7 @@ impl Root {
                 mode & 0o777,
             )
             .with_context(|| format!("create confined file {}", path.label()))?;
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         drop(permit);
         let metadata = file.metadata()?;
         clear_nonblocking(&file)
@@ -936,7 +936,7 @@ impl Root {
         mode: u32,
         access: libc::c_int,
     ) -> Result<File> {
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         let permit = self.mutation_permit(path)?;
         // O_CREAT | O_EXCL either creates a new regular file or fails. Unlike
         // opening an existing leaf, this cannot open a FIFO/device or follow a
@@ -953,7 +953,7 @@ impl Root {
                 mode & 0o777,
             )
             .with_context(|| format!("create confined file {}", path.label()))?;
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         drop(permit);
         Ok(file)
     }
@@ -1799,7 +1799,7 @@ impl Root {
             // The new leaf was created in the parent, on its filesystem.
             let mut profile = self.profile_on(created.dev, &parent.directory);
             let link = publication::Link::new_entry(profile);
-            #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+            #[cfg(any(target_os = "linux", test))]
             let _permit = self.mutation_permit(path)?;
             self.move_own_name_without_replacing(
                 &mut profile,
@@ -2208,7 +2208,7 @@ impl Root {
         let source_name = CString::new(crate::sys::proc_fd_path(&file))?;
         #[cfg(not(target_os = "linux"))]
         let source_parent = self.resolve_parent(source)?;
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         let _permit = self.mutation_permit(target)?;
         // On Linux the link is made from the descriptor checked above, so a
         // new name needs no temporary: one link to the final name, which the
@@ -2404,7 +2404,7 @@ impl Root {
         let target_parent = self.resolve_publish_target(source, &source_parent, target)?;
         let staged = metadata_at(source_parent.directory.as_raw_fd(), &source_parent.leaf)?;
         require_safe_staged_identity(staged, staged_dev, staged_ino, source)?;
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         let permit = self.mutation_permit(target)?;
         retry_zero(|| unsafe {
             libc::renameat(
@@ -2415,7 +2415,7 @@ impl Root {
             )
         })
         .with_context(|| format!("publish confined path {}", target.label()))?;
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         drop(permit);
         #[cfg(any(test, feature = "test-hooks"))]
         run_publication_test_hook(self.identity, target, PublicationTestPoint::AfterAnyRename);
@@ -2470,7 +2470,7 @@ impl Root {
             let _ = staged;
             None
         };
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         let permit = self.mutation_permit(target)?;
         let moved = self
             .move_without_replacing(
@@ -2498,7 +2498,7 @@ impl Root {
                     anyhow::Error::new(error).context(message)
                 }
             })?;
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         drop(permit);
         #[cfg(any(test, feature = "test-hooks"))]
         run_publication_test_hook(self.identity, target, PublicationTestPoint::AfterAbsentLink);
@@ -2540,7 +2540,7 @@ impl Root {
     pub fn remove_staged_link(&self, link: StagedLink) -> Result<()> {
         let StagedLink { source } = link;
         let parent = self.resolve_parent(&source)?;
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         let _permit = self.mutation_permit(&source)?;
         match unlink_at(parent.directory.as_raw_fd(), &parent.leaf, 0) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -2616,7 +2616,7 @@ impl Root {
             PublicationTestPoint::BeforeMatchedExchange,
         );
         let mut profile = self.profile_on(staged_dev, &source_parent.directory);
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         let permit = self.mutation_permit(target)?;
         if !self
             .exchange(
@@ -2640,7 +2640,7 @@ impl Root {
                 ),
                 has_expected_identity,
             )?;
-            #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+            #[cfg(any(target_os = "linux", test))]
             drop(permit);
             #[cfg(any(test, feature = "test-hooks"))]
             run_publication_test_hook(
@@ -2682,7 +2682,7 @@ impl Root {
                 source: source.clone(),
             }));
         }
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         drop(permit);
         #[cfg(any(test, feature = "test-hooks"))]
         run_publication_test_hook(
@@ -2738,7 +2738,7 @@ impl Root {
         // The replacement is published: a displaced file that cannot be
         // removed stays under the staged name, which a later copy's sweep
         // removes.
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         let _permit = self.mutation_permit(source)?;
         let _ = unlink_at(source_parent.directory.as_raw_fd(), &source_parent.leaf, 0);
         Ok(None)
@@ -2761,7 +2761,7 @@ impl Root {
         parent: &ResolvedParent<'_>,
         race: String,
     ) -> anyhow::Error {
-        #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+        #[cfg(any(target_os = "linux", test))]
         let _permit = match self.mutation_permit(staged) {
             Ok(permit) => permit,
             Err(error) => return error.context(race),
@@ -2971,12 +2971,13 @@ impl Root {
     }
 
     /// A resolved removal parent is owned for a descendant directory, or
-    /// borrows this root for one of its direct children.
+    /// borrows this root for one of its direct children. `name` must be one
+    /// non-dot component, as `RemovalEntry::new` requires.
     pub fn removal_entry<'a>(
         &'a self,
         parent: Option<&'a File>,
         name: &'a CStr,
-    ) -> RemovalEntry<'a> {
+    ) -> io::Result<RemovalEntry<'a>> {
         RemovalEntry::new(parent.unwrap_or(&self.directory), name)
     }
 
@@ -3095,17 +3096,25 @@ pub struct ResolvedParent<'a> {
     leaf: CString,
 }
 
-/// One already-validated name beneath an opened directory. Removal callers
-/// choose their own identity and type checks; neither operation follows the
-/// final symlink, and unlink never expands into a recursive removal.
+/// One name directly beneath an opened directory. Removal callers choose
+/// their own identity and type checks; neither operation follows the final
+/// symlink, and unlink never expands into a recursive removal.
 pub struct RemovalEntry<'a> {
     directory: &'a File,
     name: &'a CStr,
 }
 
 impl<'a> RemovalEntry<'a> {
-    pub fn new(directory: &'a File, name: &'a CStr) -> Self {
-        Self { directory, name }
+    /// Refuses a `name` that is empty, `.`, `..`, or contains `/`, so the
+    /// entry cannot reach outside `directory`.
+    pub fn new(directory: &'a File, name: &'a CStr) -> io::Result<Self> {
+        if !is_entry_name(name.to_bytes()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "removal name must be one non-dot component",
+            ));
+        }
+        Ok(Self { directory, name })
     }
 
     pub fn metadata(&self) -> io::Result<RootMetadata> {
@@ -3379,8 +3388,14 @@ fn component_cstring(component: &[u8]) -> CString {
     CString::new(component).expect("RelativePath already rejected NUL")
 }
 
+/// One pathname component naming an entry of its directory: not empty, `.`,
+/// or `..`, and without `/`.
+fn is_entry_name(name: &[u8]) -> bool {
+    !(name.is_empty() || name == b"." || name == b".." || name.contains(&b'/'))
+}
+
 fn directory_entry_cstring(name: &[u8]) -> Result<CString> {
-    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+    if !is_entry_name(name) {
         bail!("confined directory entry must be one non-dot component");
     }
     CString::new(name).context("confined directory entry contains NUL")

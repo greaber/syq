@@ -25,15 +25,17 @@ def normalize(wheel: Path) -> None:
             reference = sbom["metadata"]["component"]["bom-ref"]
             if not reference.startswith("path+file://") or "#syq@" not in reference:
                 raise ValueError("unexpected local crate reference in maturin SBOM")
-            prefix = reference.split("#", 1)[0] + "#"
+            # The checkout root. Workspace crates under it have references
+            # such as path+file://ROOT/crates/syq-proto#0.11.0.
+            root = reference.split("#", 1)[0]
 
             def rewrite(value):
                 if isinstance(value, dict):
                     return {key: rewrite(item) for key, item in value.items()}
                 if isinstance(value, list):
                     return [rewrite(item) for item in value]
-                if isinstance(value, str) and value.startswith(prefix):
-                    return "path+file:///build/source#" + value[len(prefix):]
+                if isinstance(value, str) and value.startswith((root + "#", root + "/")):
+                    return "path+file:///build/source" + value[len(root):]
                 return value
 
             contents[sbom_name] = json.dumps(

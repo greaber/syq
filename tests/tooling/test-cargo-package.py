@@ -97,6 +97,22 @@ def main():
                 print(f"package {name} has no Git revision in .cargo_vcs_info.json", file=sys.stderr)
                 return 1
             revisions[name] = rev
+            # crates.io shows each crate's own license text.
+            license_file = pkg_dir / "LICENSE"
+            if not license_file.is_file() or license_file.read_bytes() != (REPOSITORY / "LICENSE").read_bytes():
+                print(f"package {name} does not contain the repository LICENSE", file=sys.stderr)
+                return 1
+        # An unlocked install must build the internal crates of the same release.
+        packaged = tomllib.loads((work_path / f"syq-{version}/Cargo.toml").read_text())
+        for table in ("dependencies", "dev-dependencies"):
+            for name, spec in packaged.get(table, {}).items():
+                if name in siblings and spec.get("version") != f"={version}":
+                    print(f"packaged syq {table} pins {name} to {spec.get('version')!r}, "
+                          f"not ={version}", file=sys.stderr)
+                    return 1
+        if set(packaged.get("dependencies", {})) & set(siblings) != set(siblings):
+            print("packaged syq does not depend on every workspace crate", file=sys.stderr)
+            return 1
         revision = revisions["syq"]
         if len(set(revisions.values())) != 1:
             print(f"workspace packages disagree on Git revision: {revisions}", file=sys.stderr)

@@ -177,7 +177,10 @@ fn day() -> i64 {
         / 86400
 }
 
-pub fn path_in(cache_dir: Option<PathBuf>) -> Option<PathBuf> {
+/// The history database's path. `cache_dir` supplies the user's cache
+/// directory and is called only when no environment variable disables
+/// history or chooses its path.
+pub fn path_in(cache_dir: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
     // The existing explicit disable remains effective for all tuning persistence.
     if std::env::var_os("SYQ_TUNING_CACHE").is_some_and(|p| p.is_empty()) {
         return None;
@@ -328,7 +331,7 @@ fn open_waiting(path: &Path, lock_wait: Duration) -> Result<Connection> {
 
 impl Recorder {
     pub fn start_in(
-        cache_dir: Option<PathBuf>,
+        cache_dir: impl FnOnce() -> Option<PathBuf>,
         build_identity: impl Into<String>,
         start: Instant,
         details: Value,

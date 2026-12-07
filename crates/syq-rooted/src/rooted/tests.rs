@@ -1756,6 +1756,39 @@ fn leaf_symlink_is_never_opened_but_can_be_unlinked() {
 }
 
 #[test]
+fn removal_entries_accept_only_one_component_names() {
+    let tree = TestDir::new("removal-entry-names");
+    let root_path = tree.path().join("root");
+    fs::create_dir_all(root_path.join("a")).unwrap();
+    fs::write(root_path.join("a/b"), b"inside").unwrap();
+    fs::write(tree.path().join("outside"), b"outside").unwrap();
+    let root = Root::open(&root_path).unwrap();
+    let child = root.open_directory(&relative(b"a")).unwrap();
+
+    for name in [c"", c".", c"..", c"../outside", c"a/b", c"/outside", c"a/"] {
+        for parent in [None, Some(&child)] {
+            let error = root.removal_entry(parent, name).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+        }
+        let error = RemovalEntry::new(&child, name).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+    }
+    assert_eq!(fs::read(tree.path().join("outside")).unwrap(), b"outside");
+    assert_eq!(fs::read(root_path.join("a/b")).unwrap(), b"inside");
+
+    root.removal_entry(Some(&child), c"b")
+        .unwrap()
+        .unlink(false)
+        .unwrap();
+    assert!(!root_path.join("a/b").exists());
+    root.removal_entry(None, c"a")
+        .unwrap()
+        .unlink(true)
+        .unwrap();
+    assert!(!root_path.join("a").exists());
+}
+
+#[test]
 fn same_type_symlink_and_special_replacement_exchange_the_expected_inode() {
     let tree = TestDir::new("same-type-replacement");
     let root = Root::open(tree.path()).unwrap();

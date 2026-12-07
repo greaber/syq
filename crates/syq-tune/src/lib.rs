@@ -302,11 +302,12 @@ fn network_key(key: &str, network: Option<&str>) -> String {
 
 /// The history file is named after this path, which an older connection-count
 /// cache used; keep it so the history stays where earlier releases put it.
-fn cache_path_in(cache_dir: Option<PathBuf>) -> Option<PathBuf> {
+/// `cache_dir` is called only when no environment variable chooses the path.
+fn cache_path_in(cache_dir: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("SYQ_TUNING_CACHE") {
         return (!path.is_empty()).then(|| PathBuf::from(path));
     }
-    cache_dir.map(|root| root.join("syq/tuning.json"))
+    cache_dir().map(|root| root.join("syq/tuning.json"))
 }
 
 /// Next count up / down by `factor`, always moving by at least one.

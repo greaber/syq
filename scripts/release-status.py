@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tomllib
 
+from release_checks import CRATES
 from tooling import ToolError, cargo_version, json_output, report_errors
 
 REPOSITORY = "greaber/syq"
@@ -82,14 +83,20 @@ def release_runs(tag, tag_commit):
 
 def publications(tag):
     version = tag.removeprefix("v")
-    crates_state = "unknown"
-    crates = optional_json("curl", "--fail", "--silent", "--show-error", "--location", "--proto",
-                           "=https", "--proto-redir", "=https", "--user-agent",
-                           "syq-release-status (https://github.com/greaber/syq)",
-                           "https://crates.io/api/v1/crates/syq")
-    if crates is not None:
-        published = any(item.get("num") == version for item in crates.get("versions") or [])
-        crates_state = "published" if published else "missing"
+    crates = {}
+    for crate in CRATES:
+        record = optional_json("curl", "--fail", "--silent", "--show-error", "--location",
+                               "--proto", "=https", "--proto-redir", "=https", "--user-agent",
+                               "syq-release-status (https://github.com/greaber/syq)",
+                               f"https://crates.io/api/v1/crates/{crate}")
+        if record is None:
+            crates[crate] = "unknown"
+        else:
+            published = any(item.get("num") == version for item in record.get("versions") or [])
+            crates[crate] = "published" if published else "missing"
+    states = set(crates.values())
+    crates_state = ("published" if states == {"published"}
+                    else "missing" if "missing" in states else "unknown")
 
     # The SDK version that pins this syq release, when the checkout's SDK does.
     pypi_version = None
@@ -120,7 +127,7 @@ def publications(tag):
         except (KeyError, AttributeError, binascii.Error, ValueError):
             raise ToolError("cannot read the Homebrew formula") from None
         homebrew_state = "published" if f"/{tag}/".encode() in content else "missing"
-    return {"crates_io": {"version": version, "state": crates_state},
+    return {"crates_io": {"version": version, "state": crates_state, "crates": crates},
             "pypi": {"version": pypi_version, "state": pypi_state},
             "homebrew": {"tag": tag, "state": homebrew_state}}
 
@@ -148,7 +155,9 @@ def human(result):
         f"  tag:       {result['tag_state']}"
         + (f" at {result['tag_commit']}" if result["tag_commit"] else ""),
         f"  GitHub:    {release['state']}" + (" (immutable)" if release["immutable"] else ""),
-        f"  crates.io: {published['crates_io']['state']}",
+        f"  crates.io: {published['crates_io']['state']}"
+        + ("" if published["crates_io"]["state"] == "published" else " (" + ", ".join(
+            f"{crate} {state}" for crate, state in published["crates_io"]["crates"].items()) + ")"),
         f"  PyPI SDK:  {published['pypi']['state']}"
         + (f" ({published['pypi']['version']})" if published["pypi"]["version"] else ""),
         f"  Homebrew:  {published['homebrew']['state']}",

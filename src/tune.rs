@@ -73,12 +73,12 @@ pub(crate) mod history {
     use std::time::Instant;
 
     pub(crate) fn path() -> Option<PathBuf> {
-        syq_tune::history::path_in(crate::user_dirs::cache_dir())
+        syq_tune::history::path_in(crate::user_dirs::cache_dir)
     }
 
     pub(crate) fn start_recorder(start: Instant, details: Value) -> Option<Recorder> {
         Recorder::start_in(
-            crate::user_dirs::cache_dir(),
+            crate::user_dirs::cache_dir,
             crate::identity::build(),
             start,
             details,
