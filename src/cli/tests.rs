@@ -723,15 +723,17 @@ fn pinned_s3_copy_source_keeps_its_exact_key() {
 fn pinned_s3_copy_checks_decoded_delegated_keys() {
     // "ab?" encodes to "YWI/", while "ab/" encodes to "YWIv".
     let parse = |encoded: &str| {
-        let argv = [
+        let args = argv(&[
             "--delegated-operands-b64",
             "--from=s3://bucket",
             "--s3-version-id=v",
             encoded,
             "--as=b3V0",
-        ]
-        .map(std::ffi::OsString::from);
-        parse_native_copy(&argv)
+        ]);
+        super::parse_native_copy_with_env(&args, super::SourceProbe::AssumeFiles, &|name| {
+            (name == crate::s3::authorization::started::SIGNING_ENV)
+                .then(|| OsString::from("0123456789abcdef"))
+        })
     };
     assert_eq!(parse("YWI/").unwrap().locations[0].path, b"ab?");
     let error = parse("YWIv").unwrap_err().to_string();
