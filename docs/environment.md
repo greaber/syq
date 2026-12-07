@@ -62,6 +62,7 @@ shell itself, run `eval "$(tmux show-environment -s SSH_AUTH_SOCK)"`.
 | `~/.syq-destinations-v3/` | Registered receiving names on a server |
 | `~/.local/state/syq/enrollments/` | Your [restricted-copy enrollments](remote-reference.md#enrollment), with their entry keys |
 | `~/.local/share/syq/enrollments/` | A server's enrollment state |
+| `~/.local/share/syq/audit/` | A server's [receiver audit log](remote-reference.md#receiver-audit-log), when you create it |
 
 Copies still work when caches cannot be written, but each machine needs a
 little space for the private sockets in `syq-persist-UID` and `syq-UID`.

@@ -152,6 +152,7 @@ pub(crate) fn prepare_transfer(issue: Issue<'_>) -> Result<PreparedTransfer> {
             (jump.as_ref(), batch),
             refresh,
             refuses_privileged.then_some(&check as &dyn Fn(&Path, &[PathBuf], &str) -> Result<()>),
+            SetThreshold::Keep,
         )
     };
     let found = load_local_enrollments()?.into_iter().find(|(metadata, _)| {
@@ -213,16 +214,21 @@ pub(crate) fn prepare_transfer(issue: Issue<'_>) -> Result<PreparedTransfer> {
         Vec::new()
     };
     let request_id = directive.request_id;
-    let signed = directive::sign(&directive, |payload| {
-        let signature = signer.sign(directive::NAMESPACE, payload)?;
-        // Check here what the receiver checks, so a FIDO policy or an
-        // expired certificate fails before anything starts.
-        metadata
-            .signer
-            .verify(directive::NAMESPACE, payload, &signature, directive::now()?)
-            .context("check the directive's signature")?;
-        Ok(signature)
-    })?;
+    let policy = metadata.signer_policy()?;
+    let signed = if policy.is_threshold() {
+        sign_threshold(&directive, &metadata, &policy, &signer, destination_agent)?
+    } else {
+        directive::sign(&directive, |payload| {
+            let signature = signer.sign(directive::NAMESPACE, payload)?;
+            // Check here what the receiver checks, so a FIDO policy or an
+            // expired certificate fails before anything starts.
+            metadata
+                .signer
+                .verify(directive::NAMESPACE, payload, &signature, directive::now()?)
+                .context("check the directive's signature")?;
+            Ok(signature)
+        })?
+    };
     let digest = directive::Signed::decode(&signed)?.digest();
     Ok(PreparedTransfer {
         entry_key,
@@ -234,6 +240,56 @@ pub(crate) fn prepare_transfer(issue: Issue<'_>) -> Result<PreparedTransfer> {
         directive: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signed),
         enrollment_id: metadata.id,
         generation: metadata.generation,
+    })
+}
+
+/// Sign `directive` for an enrollment with a signing threshold: with the
+/// login key, then with each other key it trusts that `agent` holds, until
+/// enough have signed. Checked here as its receiver checks it.
+fn sign_threshold(
+    directive: &directive::Directive,
+    metadata: &LocalEnrollment,
+    policy: &delegation::SignerPolicy,
+    login: &LoginSigner,
+    agent: Option<&Path>,
+) -> Result<Vec<u8>> {
+    let threshold = metadata
+        .threshold
+        .as_ref()
+        .context("the enrollment has no signing threshold")?;
+    let now = directive::now()?;
+    directive::sign_threshold(directive, &policy.digest()?, |message| {
+        let mut signatures = vec![login.sign(directive::THRESHOLD_NAMESPACE, message)?];
+        let mut missing = Vec::new();
+        for co_signer in &threshold.co_signers {
+            if signatures.len() >= policy.required() {
+                break;
+            }
+            match LoginSigner::find(co_signer, agent, None, now)? {
+                Some(signer) => {
+                    signatures.push(signer.sign(directive::THRESHOLD_NAMESPACE, message)?)
+                }
+                None => missing.push(co_signer.fingerprint()?),
+            }
+        }
+        if signatures.len() < policy.required() {
+            bail!(
+                "enrollment {} needs {} of its {} keys to sign each copy, and only {} can sign here; add more of these keys to your SSH agent: {}",
+                metadata.id,
+                policy.required(),
+                policy.trusted(),
+                signatures.len(),
+                missing.join(", ")
+            );
+        }
+        Ok(signatures)
+    })
+    .and_then(|signed| {
+        let framed = directive::Framed::split(&signed)?;
+        policy
+            .verify(&framed.payload, &framed.signatures, now)
+            .context("check the directive's signatures")?;
+        Ok(signed)
     })
 }
 

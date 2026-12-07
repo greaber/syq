@@ -261,7 +261,8 @@ fn verify(
     signer: &TrustedSigner,
     replay: &ReplayStore,
 ) -> Result<VerifiedDirective> {
-    verify_and_redeem(encoded, context, signer, replay, |_| Ok(())).map(|(_, verified)| verified)
+    let policy = SignerPolicy::new(signer, None)?;
+    verify_and_redeem(encoded, context, &policy, replay, |_| Ok(())).map(|(_, verified)| verified)
 }
 
 fn redeemed(replay: &ReplayStore, request_byte: u8) -> bool {
@@ -300,7 +301,7 @@ fn an_in_process_signature_verifies_with_every_field_bound() {
     let (seen, verified) = verify_and_redeem(
         &encoded,
         &context(TARGET, NOW, 0),
-        &fixture.policy(),
+        &SignerPolicy::new(&fixture.policy(), None).unwrap(),
         &fixture.replay("in-process-replay"),
         |verified| Ok(verified.clone()),
     )
@@ -309,10 +310,13 @@ fn an_in_process_signature_verifies_with_every_field_bound() {
     assert_eq!(verified.digest, signed.digest());
 
     // Changing any field after signing breaks the signature.
-    let signature = crate::directive::Framed::split(&encoded)
+    let crate::directive::Signatures::Single(signature) = crate::directive::Framed::split(&encoded)
         .unwrap()
-        .signature
-        .to_vec();
+        .signatures
+    else {
+        panic!("a directive signed by one key carries one signature");
+    };
+    let signature = signature.to_vec();
     let tampered: [fn(&mut Directive); 7] = [
         |d| d.command[7] = b"/etc".to_vec(),
         |d| d.inputs.ignore.pop().map(drop).unwrap_or(()),
@@ -427,7 +431,7 @@ fn a_directive_for_another_receiver_is_refused_without_redeeming() {
     let error = verify_and_redeem(
         &encoded,
         &context(TARGET, NOW, 0),
-        &fixture.policy(),
+        &SignerPolicy::new(&fixture.policy(), None).unwrap(),
         &replay,
         |_| -> Result<()> { bail!("no rules") },
     )
@@ -959,4 +963,357 @@ fn a_certificate_login_key_is_trusted_until_the_certificate_expires() {
             assert!(error.to_string().contains("expired"), "{error:#}");
         }
     }
+}
+
+/// An Ed25519 login key made in process from `seed`.
+fn seeded_key(seed: u8) -> PrivateKey {
+    PrivateKey::new(
+        ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]).into(),
+        "",
+    )
+    .unwrap()
+}
+
+fn trusted(key: &PrivateKey) -> TrustedSigner {
+    TrustedSigner::new(key.public_key(), None, None).unwrap()
+}
+
+/// The policy of an enrollment that trusts `keys`, the first one first, and
+/// needs `required` of them.
+fn threshold_policy(keys: &[&PrivateKey], required: usize) -> SignerPolicy {
+    SignerPolicy::new(
+        &trusted(keys[0]),
+        Some(&Threshold {
+            co_signers: keys[1..].iter().map(|key| trusted(key)).collect(),
+            required_signers: required,
+        }),
+    )
+    .unwrap()
+}
+
+/// An armored SSHSIG by `key` over `message` in `namespace`.
+fn sshsig(key: &PrivateKey, namespace: &str, message: &[u8]) -> Vec<u8> {
+    key.sign(namespace, HashAlg::Sha512, message)
+        .unwrap()
+        .to_pem(LineEnding::LF)
+        .unwrap()
+        .into_bytes()
+}
+
+/// `directive` signed by each of `keys` for an enrollment whose policy has
+/// the digest `policy`.
+fn threshold_signed(directive: &Directive, policy: &[u8; 32], keys: &[&PrivateKey]) -> Vec<u8> {
+    crate::directive::sign_threshold(directive, policy, |message| {
+        Ok(keys
+            .iter()
+            .map(|key| sshsig(key, crate::directive::THRESHOLD_NAMESPACE, message))
+            .collect())
+    })
+    .unwrap()
+}
+
+fn threshold_replay(directory: &TestDir, name: &str) -> ReplayStore {
+    let path = directory.join(name);
+    provision_test_replay_directory(&path);
+    ReplayStore::open(&path).unwrap()
+}
+
+fn verify_policy(
+    encoded: &[u8],
+    policy: &SignerPolicy,
+    replay: &ReplayStore,
+) -> Result<VerifiedDirective> {
+    verify_and_redeem(
+        encoded,
+        &context(TARGET, NOW, 0),
+        policy,
+        replay,
+        |_| Ok(()),
+    )
+    .map(|(_, verified)| verified)
+}
+
+#[test]
+fn a_signer_policy_refuses_thresholds_its_keys_cannot_meet() {
+    let (a, b, c) = (seeded_key(1), seeded_key(2), seeded_key(3));
+    let policy = |co_signers: Vec<TrustedSigner>, required| {
+        SignerPolicy::new(
+            &trusted(&a),
+            Some(&Threshold {
+                co_signers,
+                required_signers: required,
+            }),
+        )
+        .map_err(|error| error.to_string())
+    };
+    // At least one key, and no more than the enrollment trusts.
+    assert!(policy(vec![trusted(&b), trusted(&c)], 0)
+        .unwrap_err()
+        .contains("at least one"));
+    assert!(policy(vec![trusted(&b), trusted(&c)], 4)
+        .unwrap_err()
+        .contains("trusts only 3"));
+    // One key listed twice, as a co-signer of itself or twice over, counts
+    // once, so it cannot make a threshold reachable.
+    for co_signers in [
+        vec![trusted(&a), trusted(&b)],
+        vec![trusted(&b), trusted(&b)],
+    ] {
+        assert!(policy(co_signers, 2)
+            .unwrap_err()
+            .contains("listed more than once"));
+    }
+    // A threshold needs another key.
+    assert!(policy(Vec::new(), 1)
+        .unwrap_err()
+        .contains("besides the first"));
+    let many = (0..delegation_max_signers()).map(|seed| trusted(&seeded_key(seed as u8 + 10)));
+    assert!(policy(many.collect(), 2).unwrap_err().contains("at most"));
+    let one_of_three = policy(vec![trusted(&b), trusted(&c)], 1).unwrap();
+    assert_eq!((one_of_three.required(), one_of_three.trusted()), (1, 3));
+    // Without a threshold, the first key alone signs, as before.
+    let single = SignerPolicy::new(&trusted(&a), None).unwrap();
+    assert!(!single.is_threshold());
+    assert_eq!((single.required(), single.trusted()), (1, 1));
+}
+
+fn delegation_max_signers() -> usize {
+    MAX_TRUSTED_SIGNERS
+}
+
+#[test]
+fn two_of_three_needs_two_distinct_trusted_keys() {
+    let directory = TestDir::new("threshold");
+    let (a, b, c) = (seeded_key(1), seeded_key(2), seeded_key(3));
+    let untrusted = seeded_key(4);
+    let policy = threshold_policy(&[&a, &b, &c], 2);
+    let digest = policy.digest().unwrap();
+    let fingerprint = |key: &PrivateKey| trusted(key).fingerprint().unwrap();
+
+    // Any two distinct trusted keys, in any order, approve the copy once.
+    for (index, keys) in [[&a, &b], [&c, &a], [&b, &c]].into_iter().enumerate() {
+        let directive = fixture_directive(100 + index as u8);
+        let encoded = threshold_signed(&directive, &digest, &keys);
+        let replay = threshold_replay(&directory, &format!("accepted-{index}"));
+        let verified = verify_policy(&encoded, &policy, &replay).unwrap();
+        assert_eq!(
+            verified.signers,
+            keys.iter().map(|key| fingerprint(key)).collect::<Vec<_>>()
+        );
+        assert_eq!(verified.request_id, directive.request_id);
+        assert!(redeemed(&replay, 100 + index as u8));
+        let error = verify_policy(&encoded, &policy, &replay).unwrap_err();
+        assert!(
+            error.to_string().contains("already been redeemed"),
+            "{error:#}"
+        );
+    }
+    // All three may sign.
+    let directive = fixture_directive(110);
+    let replay = threshold_replay(&directory, "all-three");
+    verify_policy(
+        &threshold_signed(&directive, &digest, &[&a, &b, &c]),
+        &policy,
+        &replay,
+    )
+    .unwrap();
+
+    // Refused, and recorded as nothing: one key signing twice, one trusted
+    // key with an untrusted one, one key alone, or two trusted keys with an
+    // untrusted third.
+    let refusals: [(&[&PrivateKey], &str); 4] = [
+        (&[&a, &a], "two signatures by"),
+        (&[&a, &untrusted], "does not trust"),
+        (&[&b], "signatures by 1"),
+        (&[&a, &b, &untrusted], "does not trust"),
+    ];
+    for (index, (keys, expected)) in refusals.into_iter().enumerate() {
+        let request = 120 + index as u8;
+        let directive = fixture_directive(request);
+        let replay = threshold_replay(&directory, &format!("refused-{index}"));
+        let error = verify_policy(
+            &threshold_signed(&directive, &digest, keys),
+            &policy,
+            &replay,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(expected),
+            "{index}: {error:#}"
+        );
+        assert!(!redeemed(&replay, request), "{index}");
+    }
+    // More signatures than trusted keys, even from trusted keys.
+    let directive = fixture_directive(130);
+    let replay = threshold_replay(&directory, "too-many");
+    let error = verify_policy(
+        &threshold_signed(&directive, &digest, &[&a, &b, &c, &a]),
+        &policy,
+        &replay,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("more than the 3"), "{error:#}");
+    assert!(!redeemed(&replay, 130));
+}
+
+#[test]
+fn a_corrupted_signature_refuses_a_threshold_directive() {
+    let directory = TestDir::new("corrupt");
+    let (a, b, c) = (seeded_key(1), seeded_key(2), seeded_key(3));
+    let policy = threshold_policy(&[&a, &b, &c], 2);
+    let digest = policy.digest().unwrap();
+    let directive = fixture_directive(140);
+    let message = crate::directive::threshold_message(
+        &digest,
+        &crate::directive::Framed::split(&threshold_signed(&directive, &digest, &[&a]))
+            .unwrap()
+            .payload,
+    );
+    let good = |key: &PrivateKey| sshsig(key, crate::directive::THRESHOLD_NAMESPACE, &message);
+    // A valid signature by b whose signature bytes are altered, armored
+    // canonically again so it reaches verification.
+    let corrupted = {
+        let signature = ssh_key::SshSig::from_pem(good(&b)).unwrap();
+        let mut bytes = signature.signature_bytes().to_vec();
+        bytes[0] ^= 1;
+        let altered = ssh_key::Signature::new(signature.algorithm(), bytes).unwrap();
+        armored_sshsig(
+            signature.public_key(),
+            crate::directive::THRESHOLD_NAMESPACE,
+            signature.hash_alg(),
+            &altered,
+        )
+        .unwrap()
+    };
+    // b's signature made over another directive.
+    let elsewhere = {
+        let other = fixture_directive(141);
+        let encoded = threshold_signed(&other, &digest, &[&b]);
+        let crate::directive::Signatures::Threshold(signatures) =
+            crate::directive::Framed::split(&encoded)
+                .unwrap()
+                .signatures
+        else {
+            unreachable!()
+        };
+        signatures[0].to_vec()
+    };
+    let frames = [
+        vec![good(&a), corrupted.clone()],
+        vec![good(&a), elsewhere],
+        // A bad signature is refused even when enough others verify.
+        vec![good(&a), good(&c), corrupted],
+    ];
+    for (index, signatures) in frames.into_iter().enumerate() {
+        let encoded =
+            crate::directive::sign_threshold(&directive, &digest, |_| Ok(signatures)).unwrap();
+        let replay = threshold_replay(&directory, &format!("corrupt-{index}"));
+        let error = verify_policy(&encoded, &policy, &replay).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("does not verify"),
+            "{index}: {error:#}"
+        );
+        assert!(!redeemed(&replay, 140), "{index}");
+    }
+}
+
+#[test]
+fn threshold_and_single_signatures_never_stand_in_for_each_other() {
+    let directory = TestDir::new("domains");
+    let (a, b, c) = (seeded_key(1), seeded_key(2), seeded_key(3));
+    let threshold = threshold_policy(&[&a, &b, &c], 2);
+    let digest = threshold.digest().unwrap();
+    let single = SignerPolicy::new(&trusted(&a), None).unwrap();
+
+    // A directive signed by a alone, as a one-key enrollment signs it.
+    let directive = fixture_directive(150);
+    let alone =
+        crate::directive::sign(&directive, |payload| Ok(sshsig(&a, NAMESPACE, payload))).unwrap();
+    let replay = threshold_replay(&directory, "alone");
+    let error = verify_policy(&alone, &threshold, &replay).unwrap_err();
+    assert!(error.to_string().contains("one key alone"), "{error:#}");
+    assert!(!redeemed(&replay, 150));
+
+    // A one-key enrollment takes no threshold frame, even one by its key.
+    let directive = fixture_directive(151);
+    let replay = threshold_replay(&directory, "frame");
+    let error = verify_policy(
+        &threshold_signed(&directive, &digest, &[&a]),
+        &single,
+        &replay,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("threshold signatures"),
+        "{error:#}"
+    );
+
+    // a's threshold signature moved into a one-key frame is in another
+    // namespace, over another message.
+    let by_a = threshold_signed(&directive, &digest, &[&a]);
+    let crate::directive::Signatures::Threshold(signatures) =
+        crate::directive::Framed::split(&by_a).unwrap().signatures
+    else {
+        unreachable!()
+    };
+    let moved = raw_directive(&directive, signatures[0]);
+    let error = verify_policy(&moved, &single, &replay).unwrap_err();
+    assert!(error.to_string().contains("another purpose"), "{error:#}");
+    // And a one-key signature in a threshold frame.
+    let crate::directive::Signatures::Single(alone_signature) =
+        crate::directive::Framed::split(&alone).unwrap().signatures
+    else {
+        unreachable!()
+    };
+    let directive = fixture_directive(150);
+    let lifted = crate::directive::sign_threshold(&directive, &digest, |_| {
+        Ok(vec![
+            alone_signature.to_vec(),
+            sshsig(&b, crate::directive::THRESHOLD_NAMESPACE, b"x"),
+        ])
+    })
+    .unwrap();
+    let error =
+        verify_policy(&lifted, &threshold, &threshold_replay(&directory, "lifted")).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("another purpose"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_threshold_signature_counts_only_under_the_policy_it_was_made_for() {
+    let directory = TestDir::new("bound");
+    let (a, b, c) = (seeded_key(1), seeded_key(2), seeded_key(3));
+    let made_for = threshold_policy(&[&a, &b, &c], 2);
+    let directive = fixture_directive(160);
+    let encoded = threshold_signed(&directive, &made_for.digest().unwrap(), &[&a, &b]);
+    // Fewer keys required, or another set of keys trusted, even with the
+    // signers still among them.
+    for (index, policy) in [
+        threshold_policy(&[&a, &b, &c], 1),
+        threshold_policy(&[&a, &b], 2),
+        threshold_policy(&[&b, &a, &c], 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_ne!(policy.digest().unwrap(), made_for.digest().unwrap());
+        let replay = threshold_replay(&directory, &format!("policy-{index}"));
+        let error = verify_policy(&encoded, &policy, &replay).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("does not verify"),
+            "{index}: {error:#}"
+        );
+        assert!(!redeemed(&replay, 160));
+    }
+    // The order the enrollment lists its co-signers in is not part of it.
+    let reordered = threshold_policy(&[&a, &c, &b], 2);
+    assert_eq!(reordered.digest().unwrap(), made_for.digest().unwrap());
+    verify_policy(
+        &encoded,
+        &reordered,
+        &threshold_replay(&directory, "reordered"),
+    )
+    .unwrap();
 }

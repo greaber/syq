@@ -10,7 +10,9 @@
 //! The signature is an OpenSSH SSHSIG in the directive namespace, made by
 //! the user's login key and verified here in Rust against the
 //! [`TrustedSigner`] the enrollment recorded, including a FIDO key's touch and
-//! PIN flags and a certificate's expiry. A fresh random [`RequestId`] is a
+//! PIN flags and a certificate's expiry. An enrollment with a [`Threshold`]
+//! instead needs signatures by several distinct keys it trusts
+//! ([`SignerPolicy`]). A fresh random [`RequestId`] is a
 //! replay nonce; durable redeeming gives at-most-once redemption, not
 //! exactly-once execution across a receiver crash. The ID is a separate type
 //! and size from the stable copy IDs in `proto`. Redeemed IDs are refused from
@@ -40,6 +42,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ssh_key::HashAlg;
+use std::collections::HashSet;
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io;
@@ -109,6 +112,11 @@ impl RequestId {
     }
 
     fn file_component(self) -> String {
+        hex(&self.0)
+    }
+
+    /// The ID in lowercase hex.
+    pub(crate) fn hex(self) -> String {
         hex(&self.0)
     }
 }
@@ -815,6 +823,202 @@ impl TrustedSigner {
     }
 }
 
+/// The most login keys one enrollment trusts to sign its directives.
+pub(crate) const MAX_TRUSTED_SIGNERS: usize = 16;
+
+/// Login keys an enrollment trusts besides its first, and how many distinct
+/// trusted keys must sign each directive. Without one, the first key alone
+/// signs, as before thresholds existed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Threshold {
+    /// The other keys, each held to its own touch, PIN and expiry policy.
+    pub co_signers: Vec<TrustedSigner>,
+    /// How many distinct keys, of the first and these, must sign.
+    pub required_signers: usize,
+}
+
+/// Which keys must sign a directive: one key in [`crate::directive::NAMESPACE`],
+/// or, with a [`Threshold`], `required` distinct keys of `signers` in
+/// [`crate::directive::THRESHOLD_NAMESPACE`], each over a message that binds
+/// this policy ([`SignerPolicy::digest`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SignerPolicy {
+    /// The enrollment's first key, then its co-signers.
+    signers: Vec<TrustedSigner>,
+    required: usize,
+    threshold: bool,
+}
+
+impl SignerPolicy {
+    /// The policy of an enrollment that trusts `signer`, and with
+    /// `threshold` its co-signers too.
+    pub(crate) fn new(signer: &TrustedSigner, threshold: Option<&Threshold>) -> Result<Self> {
+        let policy = match threshold {
+            None => Self {
+                signers: vec![signer.clone()],
+                required: 1,
+                threshold: false,
+            },
+            Some(threshold) => Self {
+                signers: std::iter::once(signer)
+                    .chain(&threshold.co_signers)
+                    .cloned()
+                    .collect(),
+                required: threshold.required_signers,
+                threshold: true,
+            },
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Check that `required` of the distinct `signers` can sign: at least
+    /// one, no more than there are, and no key listed twice, so that one
+    /// key can never count as two.
+    fn validate(&self) -> Result<()> {
+        let trusted = self.signers.len();
+        if self.threshold && trusted < 2 {
+            bail!("a signing threshold needs at least one login key besides the first");
+        }
+        if trusted > MAX_TRUSTED_SIGNERS {
+            bail!("an enrollment trusts at most {MAX_TRUSTED_SIGNERS} login keys, not {trusted}");
+        }
+        if self.required == 0 {
+            bail!("at least one login key must sign each copy");
+        }
+        if self.required > trusted {
+            bail!(
+                "{} distinct login keys cannot sign when the enrollment trusts only {trusted}",
+                self.required
+            );
+        }
+        let mut seen = HashSet::with_capacity(trusted);
+        for signer in &self.signers {
+            signer.validate()?;
+            let fingerprint = signer.fingerprint()?;
+            if !seen.insert(fingerprint.clone()) {
+                bail!("the login key {fingerprint} is listed more than once among the keys this enrollment trusts");
+            }
+        }
+        Ok(())
+    }
+
+    /// How many distinct keys must sign.
+    pub(crate) fn required(&self) -> usize {
+        self.required
+    }
+
+    /// How many keys the enrollment trusts.
+    pub(crate) fn trusted(&self) -> usize {
+        self.signers.len()
+    }
+
+    /// Whether directives carry threshold signatures rather than one.
+    pub(crate) fn is_threshold(&self) -> bool {
+        self.threshold
+    }
+
+    /// What a threshold signature binds besides the directive: the number
+    /// of keys required and the set of keys trusted, so that a signature
+    /// made under one policy counts under no other.
+    pub(crate) fn digest(&self) -> Result<[u8; 32]> {
+        let mut keys = self
+            .signers
+            .iter()
+            .map(|signer| Ok(signer.key()?.to_bytes()?))
+            .collect::<Result<Vec<_>>>()?;
+        keys.sort();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"syq-signer-policy@greaber.github\0");
+        hasher.update(&(self.required as u64).to_be_bytes());
+        hasher.update(&(keys.len() as u64).to_be_bytes());
+        for key in &keys {
+            hasher.update(&(key.len() as u64).to_be_bytes());
+            hasher.update(key);
+        }
+        Ok(*hasher.finalize().as_bytes())
+    }
+
+    /// Check the signatures of a directive whose signed payload is
+    /// `payload`, at `now`, and return the fingerprints of the keys that
+    /// signed. Every signature must verify, each by another trusted key,
+    /// and at least `required` of them: a signature that does not, or a
+    /// second one by the same key, refuses the directive rather than being
+    /// skipped.
+    pub(crate) fn verify(
+        &self,
+        payload: &[u8],
+        signatures: &crate::directive::Signatures<'_>,
+        now: i64,
+    ) -> Result<Vec<String>> {
+        use crate::directive::Signatures;
+        // `new` checked the policy, and each key checks itself as it
+        // verifies.
+        let signatures = match (self.threshold, signatures) {
+            (false, Signatures::Single(signature)) => {
+                let signer = &self.signers[0];
+                signer.verify(crate::directive::NAMESPACE, payload, signature, now)?;
+                return Ok(vec![signer.fingerprint()?]);
+            }
+            (false, Signatures::Threshold(_)) => bail!(
+                "the directive carries threshold signatures, and this receiver trusts one login key to sign alone"
+            ),
+            (true, Signatures::Single(_)) => bail!(
+                "this receiver needs {} of its {} login keys to sign each copy, and the directive carries a signature by one key alone",
+                self.required,
+                self.signers.len()
+            ),
+            (true, Signatures::Threshold(signatures)) => signatures,
+        };
+        if signatures.len() > self.signers.len() {
+            bail!(
+                "the directive carries {} signatures, more than the {} login keys this receiver trusts",
+                signatures.len(),
+                self.signers.len()
+            );
+        }
+        let message = crate::directive::threshold_message(&self.digest()?, payload);
+        let mut signed = Vec::with_capacity(signatures.len());
+        for armored in signatures {
+            let signature =
+                ssh_key::SshSig::from_pem(armored).context("parse the SSH signature")?;
+            let signer = self
+                .signers
+                .iter()
+                .find(|signer| {
+                    signer
+                        .key()
+                        .is_ok_and(|key| key.key_data() == signature.public_key())
+                })
+                .ok_or_else(|| {
+                    anyhow!("the signature was made by a key this receiver does not trust")
+                })?;
+            let fingerprint = signer.fingerprint()?;
+            if signed.contains(&fingerprint) {
+                bail!("the directive carries two signatures by the login key {fingerprint}");
+            }
+            signer
+                .verify(
+                    crate::directive::THRESHOLD_NAMESPACE,
+                    &message,
+                    armored,
+                    now,
+                )
+                .with_context(|| format!("check the signature by {fingerprint}"))?;
+            signed.push(fingerprint);
+        }
+        if signed.len() < self.required {
+            bail!(
+                "this receiver needs {} of its {} login keys to sign each copy, and the directive carries signatures by {}",
+                self.required,
+                self.signers.len(),
+                signed.len()
+            );
+        }
+        Ok(signed)
+    }
+}
+
 /// The largest RSA login key syq checks signatures from.
 pub(crate) const MAX_RSA_BITS: usize = 16384;
 /// The smallest RSA login key a receiver trusts.
@@ -985,9 +1189,14 @@ pub(crate) struct VerifiedDirective {
     /// Binds the destination's results to this directive.
     pub digest: [u8; 32],
     pub execution_deadline: Instant,
+    /// The directive's nonce, which its redeem record names.
+    pub request_id: RequestId,
+    /// The SHA-256 fingerprints of the trusted keys whose signatures
+    /// verified, in the order the directive carries them.
+    pub signers: Vec<String>,
 }
 
-/// Verify `encoded` against `context` and `signer`, derive what it allows
+/// Verify `encoded` against `context` and `policy`, derive what it allows
 /// with `derive`, and only then record it as used. Nothing is recorded for
 /// a directive that any check, or the derivation, refuses.
 ///
@@ -997,7 +1206,7 @@ pub(crate) struct VerifiedDirective {
 pub(crate) fn verify_and_redeem<T>(
     encoded: &[u8],
     context: &ReceiverContext<'_>,
-    signer: &TrustedSigner,
+    policy: &SignerPolicy,
     replay: &ReplayStore,
     derive: impl FnOnce(&Directive) -> Result<T>,
 ) -> Result<(T, VerifiedDirective)> {
@@ -1006,10 +1215,9 @@ pub(crate) fn verify_and_redeem<T>(
     // A certificate's expiry is judged with the clock skew in the signer's
     // favour, like the directive's own start-by time.
     let (_, latest_now) = context.wall_time_bounds_at(observed_at)?;
-    signer.verify(
-        crate::directive::NAMESPACE,
+    let signers = policy.verify(
         &framed.payload,
-        framed.signature,
+        &framed.signatures,
         latest_now.saturating_sub(context.clock_skew_seconds),
     )?;
     let signed = framed.decode()?;
@@ -1035,6 +1243,8 @@ pub(crate) fn verify_and_redeem<T>(
         VerifiedDirective {
             digest: signed.digest(),
             execution_deadline,
+            request_id: directive.request_id,
+            signers,
         },
     ))
 }

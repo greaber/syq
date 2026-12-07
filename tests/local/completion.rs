@@ -223,7 +223,7 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
     assert_completion_candidates(
         &t,
         &["syq", "receiver", ""],
-        &["enroll", "list", "revoke", "help"],
+        &["enroll", "list", "verify-audit", "revoke", "help"],
     );
     assert_completion_candidates(&t, &["syq", "receiver", "enroll", "--v"], &["--via"]);
     assert_completion_candidates(

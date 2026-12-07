@@ -257,6 +257,12 @@ runs code as the account, such as a shell startup file, a signed copy is as
 strong as a login. That is acceptable because only your login key can sign one,
 and you choose each destination.
 
+An enrollment can also [require several of your keys](remote-reference.md#requiring-several-keys)
+to sign each copy, and a server account can keep an
+[audit log](remote-reference.md#receiver-audit-log) of the copies its
+receivers run and refuse; while that log is on, a copy that cannot be
+recorded does not run.
+
 An enrollment outlives removing or revoking your login key on hostB; end it with
 `syq receiver revoke`. See
 [Changing keys](remote-reference.md#changing-keys-and-updating-syq) for what

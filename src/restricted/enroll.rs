@@ -172,15 +172,15 @@ fn read_record<T: serde::de::DeserializeOwned>(
             // Another ID than its directory's, in a record of any version.
             let record_id = (id.to_string() != name).then_some(id);
             match (record_version, record_id) {
-                (CONFIG_VERSION, None) => return Record::Usable(record),
-                (CONFIG_VERSION, Some(id)) => (
+                (CONFIG_VERSION | THRESHOLD_CONFIG_VERSION, None) => return Record::Usable(record),
+                (CONFIG_VERSION | THRESHOLD_CONFIG_VERSION, Some(id)) => (
                     record_id,
                     format!("its record names enrollment {id}, not its directory's"),
                 ),
                 (record_version, _) => (
                     record_id,
                     format!(
-                        "it has version {record_version}, which another syq version wrote; this one reads version {CONFIG_VERSION}"
+                        "it has version {record_version}, which another syq version wrote; this one reads versions {CONFIG_VERSION} and {THRESHOLD_CONFIG_VERSION}"
                     ),
                 ),
             }
@@ -994,6 +994,18 @@ pub(super) struct Plan {
     pub(super) entry_key: Option<PrivateKey>,
     pub(super) refresh: bool,
     pub(super) replaces: Option<ReplacedEnrollment>,
+    /// The signing threshold to install: the one this machine recorded for
+    /// the enrollment, unless [`enroll`] sets another.
+    pub(super) threshold: Option<delegation::Threshold>,
+}
+
+/// The signing threshold [`enroll`] gives an enrollment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SetThreshold {
+    /// The one this machine recorded for it, if any.
+    Keep,
+    /// This one, or none.
+    To(Option<delegation::Threshold>),
 }
 
 enum Session {
@@ -1028,6 +1040,7 @@ pub(super) fn enroll(
     (jump, batch): (Option<&SshEndpoint>, bool),
     refresh: Refresh,
     check: DestinationCheck<'_>,
+    threshold: SetThreshold,
 ) -> Result<(LocalEnrollment, PathBuf, Option<LoginSigner>)> {
     let base = local_state_base()?;
     let base_lock = open_directory(&base)?;
@@ -1036,16 +1049,24 @@ pub(super) fn enroll(
         metadata_host == host && metadata_port == port && target_login == login
     };
     let target = endpoint(login, host, port)?;
-    let plan = match plan_enrollment(&base, (host, port, login), refresh)? {
+    let mut plan = match plan_enrollment(&base, (host, port, login), refresh)? {
         Planned::Current(metadata, directory) => return Ok((metadata, directory, None)),
         Planned::Session(plan) => plan,
     };
+    if let SetThreshold::To(threshold) = threshold {
+        plan.threshold = threshold;
+    }
     if plan.refresh {
         // Until the server's reply arrives, the server may hold a newer
         // signer and generation than this machine's record.
         atomic_write(&plan.directory, REFRESH_FILE, b"", 0o600)?;
     }
-    let lost = (plan.refresh, plan.id, plan.directory.clone());
+    let lost = (
+        plan.refresh,
+        plan.id,
+        plan.directory.clone(),
+        plan.threshold.clone(),
+    );
     let (metadata, directory, signer) =
         match run_session(&target, (jump, batch), (host, port, login), plan, check)? {
             (Session::Installed(installed), directory) => {
@@ -1056,7 +1077,7 @@ pub(super) fn enroll(
                 // The server lost this enrollment's state. Enroll under a new ID
                 // instead of re-creating the old one, so no grant can be replayed
                 // against an empty record, and remove the old line.
-                let (_, old_id, old_directory) = lost;
+                let (_, old_id, old_directory, threshold) = lost;
                 let old_key = load_entry_key(&old_directory)?;
                 crate::output::diagnostic!(
                     "syq: {} has lost the state of enrollment {old_id}; enrolling again",
@@ -1075,7 +1096,7 @@ pub(super) fn enroll(
                     &target,
                     (jump, batch),
                     (host, port, login),
-                    replacement_plan(&base, pending, replaced)?,
+                    replacement_plan(&base, pending, replaced, threshold)?,
                     check,
                 )? {
                     (Session::Installed(installed), directory) => {
@@ -1127,6 +1148,7 @@ pub(super) fn plan_enrollment(
             directory,
             refresh: true,
             replaces: None,
+            threshold: metadata.threshold,
         }));
     }
     // Anything but a refresh of the active enrollment installs a line for
@@ -1144,8 +1166,9 @@ pub(super) fn plan_enrollment(
                 directory,
                 refresh: false,
                 replaces: None,
+                threshold: None,
             },
-            None => new_plan(base, None),
+            None => new_plan(base, None, None),
         },
     ))
 }
@@ -1154,10 +1177,12 @@ pub(super) fn plan_enrollment(
 /// installation started before and was never confirmed, as when the reply
 /// to an earlier replacement was lost, else a new one. Reusing it keeps a
 /// lost reply from leaving another enrollment behind on the server.
+/// It keeps the lost enrollment's `threshold`.
 pub(super) fn replacement_plan(
     base: &Path,
     pending: Option<(PendingEnrollment, PathBuf)>,
     replaced: ReplacedEnrollment,
+    threshold: Option<delegation::Threshold>,
 ) -> Result<Plan> {
     Ok(match pending {
         Some((pending, directory)) => Plan {
@@ -1166,12 +1191,17 @@ pub(super) fn replacement_plan(
             directory,
             refresh: false,
             replaces: Some(replaced),
+            threshold,
         },
-        None => new_plan(base, Some(replaced)),
+        None => new_plan(base, Some(replaced), threshold),
     })
 }
 
-fn new_plan(base: &Path, replaces: Option<ReplacedEnrollment>) -> Plan {
+fn new_plan(
+    base: &Path,
+    replaces: Option<ReplacedEnrollment>,
+    threshold: Option<delegation::Threshold>,
+) -> Plan {
     let id = EnrollmentId::random();
     Plan {
         id,
@@ -1179,6 +1209,7 @@ fn new_plan(base: &Path, replaces: Option<ReplacedEnrollment>) -> Plan {
         entry_key: None,
         refresh: false,
         replaces,
+        threshold,
     }
 }
 
@@ -1309,6 +1340,10 @@ fn install_over_route(
             agent.as_deref(),
             plan.id.to_string().as_bytes(),
         )?;
+        // The login key with the keys that sign with it, before anything
+        // is stored or installed.
+        delegation::SignerPolicy::new(&login_key.trusted, plan.threshold.as_ref())
+            .context("check the keys that sign this enrollment's copies")?;
         let offered = session.offered_build()?;
         let entry_key = match &plan.entry_key {
             Some(key) => key.clone(),
@@ -1340,6 +1375,7 @@ fn install_over_route(
             target_login: login.to_owned(),
             entry_public_key: entry_key.public_key().to_openssh()?,
             signer: login_key.trusted.clone(),
+            threshold: plan.threshold.clone(),
             refresh: plan.refresh,
             replaces: plan.replaces.clone(),
         };
@@ -1403,7 +1439,7 @@ fn install_over_route(
             changed: _,
         } if version == CONFIG_VERSION && id == plan.id && target_login == login => {
             let metadata = LocalEnrollment {
-                version: CONFIG_VERSION,
+                version: config_version(plan.threshold.as_ref()),
                 id,
                 host: host.to_owned(),
                 port,
@@ -1414,6 +1450,7 @@ fn install_over_route(
                 receiver_path,
                 results_public_key,
                 signer: login_key.trusted.clone(),
+                threshold: plan.threshold.clone(),
                 identity_file: login_key.identity_file.clone(),
                 receiving_state: receiving.clone(),
                 unknown: Default::default(),

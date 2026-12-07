@@ -69,7 +69,10 @@ fn a_directive_has_one_canonical_encoding() {
     let encoded = signed(&original);
     let decoded = Signed::decode(&encoded).unwrap();
     assert_eq!(decoded.directive, original);
-    assert_eq!(Framed::split(&encoded).unwrap().signature, armored(1));
+    assert_eq!(
+        Framed::split(&encoded).unwrap().signatures,
+        Signatures::Single(&armored(1))
+    );
     // The signature covers the magic and the body.
     let body = postcard::to_stdvec(&original).unwrap();
     assert_eq!(decoded.payload, [MAGIC.as_slice(), &body].concat());
@@ -95,6 +98,85 @@ fn a_directive_has_one_canonical_encoding() {
     assert!(Signed::decode(&framed(&spelled, &armored(1))).is_err());
     // Larger than any receiver reads.
     assert!(refused(&vec![0; MAX_SIGNED_BYTES + 1]).contains("size limit"));
+}
+
+/// `body` behind a threshold header, with `signatures` each after its
+/// length.
+fn threshold_framed(body: &[u8], count: u32, signatures: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = THRESHOLD_MAGIC.to_vec();
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(body);
+    for signature in signatures {
+        out.extend_from_slice(&(signature.len() as u32).to_be_bytes());
+        out.extend_from_slice(signature);
+    }
+    out
+}
+
+#[test]
+fn a_threshold_frame_carries_the_same_payload_and_each_signature() {
+    let original = directive(ROUTE_5);
+    let policy = [6; 32];
+    let mut signed_message = None;
+    let encoded = sign_threshold(&original, &policy, |message| {
+        signed_message = Some(message.to_vec());
+        Ok(vec![armored(1), armored(2)])
+    })
+    .unwrap();
+    let body = postcard::to_stdvec(&original).unwrap();
+    let payload = [MAGIC.as_slice(), &body].concat();
+    // Each key signs the payload bound to the signer policy, under its own
+    // magic, so the bytes differ from what one key alone signs.
+    assert_eq!(
+        signed_message.unwrap(),
+        [b"SYQTHR1\0".as_slice(), &policy, &payload].concat()
+    );
+    assert_eq!(
+        encoded,
+        threshold_framed(&body, 2, &[armored(1), armored(2)])
+    );
+    let framed = Framed::split(&encoded).unwrap();
+    assert_eq!(framed.payload, payload);
+    assert_eq!(
+        framed.signatures,
+        Signatures::Threshold(vec![&armored(1), &armored(2)])
+    );
+    // The directive, its replay digest and its results digest are those of
+    // the same directive signed by one key.
+    let decoded = Signed::decode(&encoded).unwrap();
+    assert_eq!(decoded.directive, original);
+    assert_eq!(
+        decoded.digest(),
+        Signed::decode(&signed(&original)).unwrap().digest()
+    );
+
+    let refused = |bytes: &[u8]| Signed::decode(bytes).unwrap_err().to_string();
+    // A count that does not match the signatures, none, or too many.
+    for count in [0, 1, 3] {
+        assert!(
+            refused(&threshold_framed(&body, count, &[armored(1), armored(2)]))
+                .contains("noncanonical"),
+            "{count}"
+        );
+    }
+    let many: Vec<_> = (0..=delegation::MAX_TRUSTED_SIGNERS as u8)
+        .map(armored)
+        .collect();
+    assert!(refused(&threshold_framed(&body, many.len() as u32, &many)).contains("noncanonical"));
+    // An empty signature, trailing bytes, or a signature cut short.
+    assert!(refused(&threshold_framed(&body, 1, &[Vec::new()])).contains("noncanonical"));
+    let mut longer = encoded.clone();
+    longer.push(0);
+    assert!(refused(&longer).contains("noncanonical"));
+    assert!(Signed::decode(&encoded[..encoded.len() - 1]).is_err());
+    // Each signature must be canonical armor.
+    let mut loose = armored(2);
+    loose.insert(0, b' ');
+    assert!(Signed::decode(&threshold_framed(&body, 2, &[armored(1), loose])).is_err());
+    // Signing refuses no signatures, or more than an enrollment trusts.
+    assert!(sign_threshold(&original, &policy, |_| Ok(Vec::new())).is_err());
+    assert!(sign_threshold(&original, &policy, |_| Ok(many.clone())).is_err());
 }
 
 #[test]

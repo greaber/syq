@@ -36,7 +36,8 @@ rather than deleting files.
 
 Copies cannot write the account's `~/.ssh` or syq's own programs and state, such
 as `~/.local/lib/syq`, `~/.local/libexec`, `~/.config/syq`, enrollment and
-receiving state, and the `syq-UID` directory where running copies keep their
+receiving state, the [audit log](#receiver-audit-log), and the `syq-UID`
+directory where running copies keep their
 sockets (see [Local state](environment.md#local-state)). A copy that puts a
 directory's contents into, prunes, or replaces a directory holding one of these
 is refused. That includes your home directory, and the temporary directory
@@ -62,6 +63,34 @@ copies.
   host-based, and logins that need a second factor. Use
   [account access](persistence-reference.md#account-access) with
   `--auth-from @NAME` instead.
+
+### Requiring several keys
+
+To have each copy signed by more than one key, name the other keys' public key
+files when you enroll, and how many keys must sign:
+
+```sh
+syq receiver enroll --co-signer ~/.ssh/id_ed25519_sk.pub --co-signer backup-key.pub --required-signers 2 HOST
+```
+
+The receiver then runs a copy only when that many distinct keys, of your login
+key and the co-signers, signed it; two signatures by one key count once.
+Without `--required-signers`, every key must sign. Your machine signs with
+your login key first, then with co-signers your SSH agent holds until enough
+have signed, and refuses the copy, naming the missing keys, when it cannot
+gather enough. A FIDO co-signer needs a touch for each copy. Copies and
+refreshes keep the keys you named; run `syq receiver enroll` with
+`--co-signer` or `--required-signers` to change them, or with
+`--required-signers 1` alone to go back to your login key alone.
+
+Each signature covers which keys the enrollment trusts and how many must sign,
+so a signature made before you change them counts under no other setting.
+Syq 0.11.0 and earlier cannot use, refresh or revoke such an enrollment, and
+refuse to rather than accept one key's signature; use a later syq.
+
+This controls only who can approve copies. Any of these keys that the
+account's `authorized_keys` accepts for logins can still log in to the account
+directly, as your login key did to enroll.
 
 <a id="enrollments-from-older-versions"></a>
 
@@ -100,6 +129,47 @@ ends an enrollment. Removing or revoking your login key, certificate, or
 certificate authority on the server does not stop copies your key signs, and
 neither do options such as `from=` or `expiry-time=` on your key's line, or a
 certificate's critical options, such as `source-address`.
+
+### Receiver audit log
+
+A server account can keep a log of every new copy its receivers run or
+refuse. It is off until you create its directory on the server:
+
+```sh
+mkdir -p -m 700 ~/.local/share/syq/audit
+```
+
+Each receiver then appends one JSON line to
+`~/.local/share/syq/audit/receiver.log`. A copy that runs records its
+enrollment, the session's address, which end of the copy the account is, its
+destination, the request ID, and the fingerprints of the keys that signed it,
+with how many had to; a refused one records why. The receiver writes the line
+to disk, with `fsync`, before the copy starts. While the directory exists, a
+copy whose line cannot be written, for example because the disk is full, is
+refused rather than run unrecorded. The directory and the log must belong to
+the account and be closed to other users. Without the directory, receivers
+write nothing for it. Workers joining a copy that is already running are not
+recorded.
+
+Each line names the hash of the line before it. To also sign each entry,
+put an Ed25519 key without a passphrase there:
+
+```sh
+ssh-keygen -t ed25519 -N '' -f ~/.local/share/syq/audit/signing-key
+```
+
+`syq receiver verify-audit LOG` checks a copy of the log anywhere: that no
+line was changed, removed, added or moved, and that no line was cut short, as
+a crash can leave the last one. The next entry drops such an unfinished line,
+which was never recorded. With `--public-key signing-key.pub`, every entry must
+be signed by that key. The command prints the number of entries and the hash
+the next entry will follow. Lines cut from the end of the log leave no trace in
+it, so to show later that none were, note that hash somewhere else.
+
+The log and its key live in the account they describe, so whoever controls the
+account can rewrite the log and sign it again. Signatures show that a copy of
+the log came from that key, not that the account was never taken over; keep
+copies, or the hashes, elsewhere for that.
 
 ## Limits and unsupported options
 

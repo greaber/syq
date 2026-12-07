@@ -472,9 +472,40 @@ pub(crate) fn receiver() -> Command {
                             .value_name("[USER@]HOST")
                             .help("Server account, e.g. alice@nas"),
                     )
+                    .arg(
+                        Arg::new("co-signer")
+                            .long("co-signer")
+                            .value_name("PUBLIC-KEY-FILE")
+                            .action(ArgAction::Append)
+                            .help("Also trust this OpenSSH public key to sign copies to the account; repeat for more keys"),
+                    )
+                    .arg(
+                        Arg::new("required-signers")
+                            .long("required-signers")
+                            .value_name("N")
+                            .value_parser(clap::value_parser!(usize))
+                            .help("How many distinct keys, of your login key and the co-signers, must sign each copy [default: all of them]; 1 alone trusts only your login key"),
+                    )
                     .arg(via()),
             )
             .subcommand(Command::new("list").about("List this machine's enrollments: active, pending, and any this syq cannot use"))
+            .subcommand(
+                Command::new("verify-audit")
+                    .about("Check a receiver audit log's hash chain and signatures")
+                    .long_about("Check a receiver audit log's hash chain and signatures. Exits with status 0 and prints the entry count and the hash of the last entry when the log is intact, and with status 1 naming the first line that fails otherwise.")
+                    .arg(
+                        Arg::new("log")
+                            .required(true)
+                            .value_name("LOG")
+                            .help("Audit log, e.g. ~/.local/share/syq/audit/receiver.log on the server"),
+                    )
+                    .arg(
+                        Arg::new("public-key")
+                            .long("public-key")
+                            .value_name("PUBLIC-KEY-FILE")
+                            .help("Require every entry to be signed by this Ed25519 key, such as signing-key.pub from the audit directory"),
+                    ),
+            )
             .subcommand(
                 Command::new("revoke")
                     .about("Stop an enrollment's active copies and remove it from both machines")

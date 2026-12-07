@@ -10,6 +10,7 @@ mod advanced;
 mod agent_broker;
 mod agent_socket;
 mod approval_command;
+mod audit_log;
 mod auth_from;
 mod bwlimit;
 mod checks;

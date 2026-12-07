@@ -9,6 +9,8 @@ use crate::process::CommandExt as _;
 use clap::Parser;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
+mod threshold;
+
 #[test]
 fn enrollment_upload_selects_and_verifies_the_remote_platform() {
     use ed25519_dalek::{Signer, SigningKey};
@@ -369,6 +371,7 @@ fn released_enrollment_state_is_never_read_or_touched() {
         target_login: account.clone(),
         entry_public_key: entry.public_key().to_openssh().unwrap(),
         signer: delegation::TrustedSigner::new(login.public_key(), None, None).unwrap(),
+        threshold: None,
         refresh: false,
         replaces: None,
     };
@@ -471,6 +474,7 @@ fn install_request(
         target_login: account.to_owned(),
         entry_public_key: entry.public_key().to_openssh().unwrap(),
         signer: delegation::TrustedSigner::new(login.public_key(), None, None).unwrap(),
+        threshold: None,
         refresh,
         replaces: None,
     }
@@ -1019,7 +1023,7 @@ fn lost_server_state_means_a_new_enrollment_that_replaces_the_old_line() {
             delegation::verify_and_redeem(
                 &encoded,
                 &receiver_context(&config),
-                &config.signer,
+                &config.signer_policy().unwrap(),
                 &replay,
                 |_| Ok(())
             )
@@ -1103,7 +1107,7 @@ fn a_lost_reply_to_a_replacement_enrollment_is_retried_not_duplicated() {
             .unwrap(),
     };
     // No earlier attempt: a new enrollment.
-    let fresh = replacement_plan(temporary.path(), None, replaced()).unwrap();
+    let fresh = replacement_plan(temporary.path(), None, replaced(), None).unwrap();
     assert!(fresh.entry_key.is_none() && !fresh.refresh && fresh.replaces.is_some());
     // An earlier attempt whose reply was lost: the same ID and entry key.
     let id = EnrollmentId::random();
@@ -1122,6 +1126,7 @@ fn a_lost_reply_to_a_replacement_enrollment_is_retried_not_duplicated() {
         temporary.path(),
         Some((pending, directory.clone())),
         replaced(),
+        None,
     )
     .unwrap();
     assert_eq!(retried.id, id);
@@ -1146,6 +1151,7 @@ fn a_receiver_from_an_older_line_refuses_new_copies() {
             .to_openssh()
             .unwrap(),
         signer: delegation::TrustedSigner::new(login.public_key(), None, None).unwrap(),
+        threshold: None,
         record_since: None,
         unknown: Default::default(),
     };
@@ -1199,6 +1205,7 @@ fn a_coordinating_source_is_admitted_only_with_its_own_destination_directive() {
             .to_openssh()
             .unwrap(),
         signer: delegation::TrustedSigner::new(login.public_key(), None, None).unwrap(),
+        threshold: None,
         record_since: None,
         unknown: Default::default(),
     };
@@ -1390,6 +1397,7 @@ fn a_source_directive_is_admitted_only_for_what_its_command_reads() {
             .to_openssh()
             .unwrap(),
         signer: delegation::TrustedSigner::new(login.public_key(), None, None).unwrap(),
+        threshold: None,
         record_since: None,
         unknown: Default::default(),
     };
@@ -1558,6 +1566,7 @@ fn an_enrolled_receiver_admits_tcp_only_when_its_verified_command_does() {
             .to_openssh()
             .unwrap(),
         signer: delegation::TrustedSigner::new(login.public_key(), None, None).unwrap(),
+        threshold: None,
         record_since: None,
         unknown: Default::default(),
     };
@@ -1686,6 +1695,7 @@ fn a_directive_is_recorded_only_after_every_check_passes() {
             .to_openssh()
             .unwrap(),
         signer: delegation::TrustedSigner::new(login.public_key(), None, None).unwrap(),
+        threshold: None,
         record_since: None,
         unknown: Default::default(),
     };
@@ -1910,6 +1920,7 @@ fn enrollment_state_names_no_device_or_inode_and_sessions_compare_none() {
                 .unwrap(),
             signer: delegation::TrustedSigner::new(login.public_key(), None, Some(1_900_000_000))
                 .unwrap(),
+            threshold: None,
             identity_file: Some(home.join("id_ed25519")),
             receiving_state: Vec::new(),
             unknown: Default::default(),
@@ -4069,6 +4080,7 @@ fn local_records_track_pending_enrollments_and_unconfirmed_refreshes() {
             .to_openssh()
             .unwrap(),
         signer: delegation::TrustedSigner::new(login.public_key(), None, None).unwrap(),
+        threshold: None,
         identity_file: None,
         receiving_state: Vec::new(),
         unknown: Default::default(),
@@ -4164,6 +4176,7 @@ fn local_record(id: EnrollmentId, host: &str, port: Option<u16>) -> LocalEnrollm
             .to_openssh()
             .unwrap(),
         signer: delegation::TrustedSigner::new(login.public_key(), None, None).unwrap(),
+        threshold: None,
         identity_file: None,
         receiving_state: Vec::new(),
         unknown: Default::default(),
@@ -4208,7 +4221,7 @@ fn an_enrollment_record_this_build_cannot_use_is_reported_and_not_enrolled_besid
         .unwrap();
     let path = newer_directory.join(ENROLLMENT_FILE);
     let mut record = json_object(&path);
-    record.insert("version".into(), (CONFIG_VERSION + 1).into());
+    record.insert("version".into(), (THRESHOLD_CONFIG_VERSION + 1).into());
     write_json_object(&path, &record);
     let records = load_enrollment_records_in(base).unwrap();
     assert!(records.active.is_empty() && records.pending.is_empty());
@@ -4223,7 +4236,7 @@ fn an_enrollment_record_this_build_cannot_use_is_reported_and_not_enrolled_besid
     assert!(
         unusable
             .reason
-            .contains(&format!("version {}", CONFIG_VERSION + 1)),
+            .contains(&format!("version {}", THRESHOLD_CONFIG_VERSION + 1)),
         "{}",
         unusable.reason
     );
@@ -4347,7 +4360,7 @@ fn an_enrollment_record_this_build_cannot_use_is_reported_and_not_enrolled_besid
     // A record in another enrollment's directory, as after a rename, of
     // this version or another: which line on the server is its own is not
     // known, so syq names none.
-    for record_version in [CONFIG_VERSION, CONFIG_VERSION + 1] {
+    for record_version in [CONFIG_VERSION, THRESHOLD_CONFIG_VERSION + 1] {
         let (directory_id, record_id) = (EnrollmentId::random(), EnrollmentId::random());
         let moved = make(directory_id);
         complete_local_enrollment(&moved, &local_record(record_id, "host-d", None)).unwrap();

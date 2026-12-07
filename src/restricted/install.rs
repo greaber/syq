@@ -281,6 +281,10 @@ pub(super) fn receiver_control_paths(
         (path_in(home, &SERVER_STATE), "enrollment state directory"),
         (path_in(home, &LOCAL_STATE), "enrollment state directory"),
         (
+            path_in(home, &crate::audit_log::DIRECTORY),
+            "receiver audit log directory",
+        ),
+        (
             home.join(".local/share/syq/restricted"),
             "released enrollment state directory",
         ),
@@ -424,7 +428,9 @@ pub(super) fn read_receiver_config(state: &Path) -> Result<Option<ReceiverEnroll
     )?;
     let config: ReceiverEnrollment =
         serde_json::from_slice(&encoded).context("decode the enrollment's state")?;
-    if config.version != CONFIG_VERSION {
+    // A threshold only in the version that older builds refuse, so none of
+    // them reads it as one key's enrollment.
+    if config.version != config_version(config.threshold.as_ref()) {
         bail!("the enrollment's state is from another syq version");
     }
     Ok(Some(config))
@@ -499,6 +505,7 @@ fn install_changes(
         bail!("enrollment target login does not match the remote account");
     }
     request.signer.validate()?;
+    delegation::SignerPolicy::new(&request.signer, request.threshold.as_ref())?;
     let entry_key = EnrollmentPublicKey::parse(&request.entry_public_key)?;
     validate_entry_public_key(&ssh_key::PublicKey::from_openssh(
         &request.entry_public_key,
@@ -508,6 +515,12 @@ fn install_changes(
         entry_key != signer,
         "the entry key must differ from the login key"
     );
+    for co_signer in request.threshold.iter().flat_map(|t| &t.co_signers) {
+        anyhow::ensure!(
+            entry_key != EnrollmentPublicKey::login(&co_signer.public_key)?,
+            "the entry key must differ from every login key the enrollment trusts"
+        );
+    }
     let ssh = ensure_directory_chain(home, &[".ssh"])?;
     let directory = open_directory(&ssh)?;
     // The authorized-keys directory lock is the receiver lifecycle lock too:
@@ -605,12 +618,18 @@ fn install_changes(
             if change == AuthorizedKeysChange::Unchanged {
                 // The line already names this login key, so connections it
                 // opened stay valid. Only the key's policy or certificate
-                // expiry can differ, and receivers read them for each copy.
+                // expiry, or the other keys that sign with it, can differ,
+                // and receivers read them for each copy. A threshold
+                // signature binds the policy it was made under, so one made
+                // before such a change counts under none after it.
                 *writing = true;
-                let changed = existing.signer != request.signer;
+                let changed =
+                    existing.signer != request.signer || existing.threshold != request.threshold;
                 if changed {
                     let config = ReceiverEnrollment {
+                        version: config_version(request.threshold.as_ref()),
                         signer: request.signer.clone(),
+                        threshold: request.threshold.clone(),
                         ..existing.clone()
                     };
                     atomic_write(&state, "config.json", &serde_json::to_vec(&config)?, 0o600)?;
@@ -642,7 +661,7 @@ fn install_changes(
         None => None,
     };
     let config = ReceiverEnrollment {
-        version: CONFIG_VERSION,
+        version: config_version(request.threshold.as_ref()),
         id: request.id,
         target_login: request.target_login.clone(),
         generation,
@@ -650,6 +669,7 @@ fn install_changes(
         receiver_path: receiver.clone(),
         entry_public_key: request.entry_public_key.clone(),
         signer: request.signer.clone(),
+        threshold: request.threshold.clone(),
         record_since,
         // What a newer syq recorded stays for it.
         unknown: existing

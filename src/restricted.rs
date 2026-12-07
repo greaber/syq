@@ -65,6 +65,21 @@ pub(crate) fn current_account_name() -> Option<String> {
 // key signs. Released enrollments (generations 3 to 6, from v0.4.0 to v0.7.1)
 // keep their state in other directories; this build never reads them.
 const CONFIG_VERSION: u16 = 7;
+/// The version of an enrollment's records when it has a signing threshold,
+/// and only then. Builds before thresholds refuse to read or rewrite such
+/// records, rather than drop the threshold and accept one key's signature.
+/// An enrollment without one keeps [`CONFIG_VERSION`] and its records stay
+/// exactly as those builds wrote them.
+const THRESHOLD_CONFIG_VERSION: u16 = 8;
+
+/// The version of the records of an enrollment with `threshold`.
+fn config_version(threshold: Option<&delegation::Threshold>) -> u16 {
+    if threshold.is_some() {
+        THRESHOLD_CONFIG_VERSION
+    } else {
+        CONFIG_VERSION
+    }
+}
 
 /// Where an enrolled server keeps each enrollment's protected state, below
 /// the account's home directory.
@@ -93,6 +108,10 @@ pub(crate) struct ReceiverEnrollment {
     pub(crate) entry_public_key: String,
     /// The login key that signs this enrollment's directives.
     pub(crate) signer: delegation::TrustedSigner,
+    /// Further keys that sign with it, and how many must; only in records
+    /// of [`THRESHOLD_CONFIG_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) threshold: Option<delegation::Threshold>,
     /// When this server last recreated the record of the directives that
     /// ran, in seconds since the Unix epoch by its own clock. A directive
     /// issued before then, or in that second, may have run against the
@@ -108,9 +127,17 @@ pub(crate) struct ReceiverEnrollment {
     /// directives. So a field added here must stay correct, or make its
     /// build refuse, after such a rewrite, and goes at the top level: one
     /// inside `signer` is dropped. A field that grants access needs a new
-    /// `CONFIG_VERSION` instead, which older builds refuse to rewrite.
+    /// `CONFIG_VERSION` instead, which older builds refuse to rewrite, as
+    /// `threshold` has.
     #[serde(flatten)]
     pub(crate) unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ReceiverEnrollment {
+    /// Which keys must sign this enrollment's directives.
+    pub(crate) fn signer_policy(&self) -> Result<delegation::SignerPolicy> {
+        delegation::SignerPolicy::new(&self.signer, self.threshold.as_ref())
+    }
 }
 
 /// The enrolling machine's request to set up or refresh an enrollment, sent
@@ -122,6 +149,9 @@ struct InstallRequest {
     target_login: String,
     entry_public_key: String,
     signer: delegation::TrustedSigner,
+    /// The keys that sign with `signer`, and how many must.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    threshold: Option<delegation::Threshold>,
     /// The enrollment exists already: its server state must still be there.
     refresh: bool,
     /// An enrollment whose server state was lost, which this one replaces.
@@ -189,6 +219,10 @@ struct LocalEnrollment {
     receiver_path: String,
     results_public_key: String,
     signer: delegation::TrustedSigner,
+    /// The keys that sign with `signer`, and how many must; only in records
+    /// of [`THRESHOLD_CONFIG_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    threshold: Option<delegation::Threshold>,
     /// The login key's unencrypted key file, for signing without an agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity_file: Option<PathBuf>,
@@ -203,6 +237,13 @@ struct LocalEnrollment {
     /// account it is for, so those keep their names in every version.
     #[serde(flatten)]
     unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+impl LocalEnrollment {
+    /// Which keys must sign this enrollment's directives.
+    fn signer_policy(&self) -> Result<delegation::SignerPolicy> {
+        delegation::SignerPolicy::new(&self.signer, self.threshold.as_ref())
+    }
 }
 
 /// An enrollment whose installation has started but not yet been confirmed,

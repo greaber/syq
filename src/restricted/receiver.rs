@@ -603,47 +603,123 @@ pub(crate) fn admit_session(enrollment: &str, generation: &str) -> Result<Sessio
     let (state, config) = receiver_state(enrollment)?;
     // A revoked enrollment starts nothing, even while its revocation runs.
     active::require_not_revoked(&state)?;
-    let slot = UnverifiedSlot::take(
-        &state,
-        (UNVERIFIED_SESSIONS, UNVERIFIED_SESSIONS_PER_SOURCE),
-        &session_source(std::env::var("SSH_CONNECTION").ok().as_deref()),
-    )?;
-    // Read exactly the frame from the session's input, unbuffered, so the
-    // copy's own protocol after it stays where the server reads it.
-    let mut input = File::from(
-        std::io::stdin()
-            .as_fd()
-            .try_clone_to_owned()
-            .context("take the session's input")?,
-    );
-    match Admission::read(&mut input, deadline)? {
-        Admission::Worker(ticket) => {
-            // A worker joins a copy that is already running, which continues
-            // whatever has changed since it started, this receiver's build
-            // included.
-            ssh::enter_state_directory(&state)?;
-            let socket = ssh::join(&ticket)?;
-            drop(slot);
-            crate::descriptor_broker::hand_over_standard_streams(socket)
-                .context("hand the restricted SSH worker to the receiver")?;
-            Ok(Session::Worker)
+    // With the account's audit log on, every new copy is recorded, and one
+    // that cannot be is refused.
+    let audit = crate::audit_log::AuditLog::open(&current_account()?.1)?;
+    let connection = std::env::var("SSH_CONNECTION").ok();
+    let audit = audit.map(|log| Audit {
+        log,
+        enrollment: enrollment_name,
+        account: &config.target_login,
+        source: audit_source(connection.as_deref()),
+    });
+    // Whether the session is a worker's, which joins a copy already
+    // admitted; the log records only new copies.
+    let mut worker = false;
+    let admitted = (|| {
+        let slot = UnverifiedSlot::take(
+            &state,
+            (UNVERIFIED_SESSIONS, UNVERIFIED_SESSIONS_PER_SOURCE),
+            &session_source(connection.as_deref()),
+        )?;
+        // Read exactly the frame from the session's input, unbuffered, so the
+        // copy's own protocol after it stays where the server reads it.
+        let mut input = File::from(
+            std::io::stdin()
+                .as_fd()
+                .try_clone_to_owned()
+                .context("take the session's input")?,
+        );
+        match Admission::read(&mut input, deadline)? {
+            Admission::Worker(ticket) => {
+                worker = true;
+                // A worker joins a copy that is already running, which continues
+                // whatever has changed since it started, this receiver's build
+                // included.
+                ssh::enter_state_directory(&state)?;
+                let socket = ssh::join(&ticket)?;
+                drop(slot);
+                crate::descriptor_broker::hand_over_standard_streams(socket)
+                    .context("hand the restricted SSH worker to the receiver")?;
+                Ok(Session::Worker)
+            }
+            Admission::Copy(directive) => admit(
+                &state,
+                &config,
+                (generation, crate::identity::build()),
+                &directive,
+                slot,
+                (enrollment_name, audit.as_ref()),
+            ),
+            Admission::Coordinate(frame) => Ok(Session::Coordinate(admit_coordinator(
+                &state,
+                &config,
+                (generation, crate::identity::build()),
+                frame,
+                slot,
+                (enrollment_name, audit.as_ref()),
+            )?)),
         }
-        Admission::Copy(directive) => admit(
-            &state,
-            &config,
-            (generation, crate::identity::build()),
-            &directive,
-            slot,
-            enrollment_name,
-        ),
-        Admission::Coordinate(frame) => Ok(Session::Coordinate(admit_coordinator(
-            &state,
-            &config,
-            (generation, crate::identity::build()),
-            frame,
-            slot,
-            enrollment_name,
-        )?)),
+    })();
+    match (admitted, audit) {
+        (Err(error), Some(audit)) if !worker => {
+            let refused = crate::audit_log::Event::refused(
+                (audit.enrollment, audit.account, &audit.source),
+                &format!("{error:#}"),
+            );
+            match audit.log.append(&refused) {
+                Ok(()) => Err(error),
+                Err(logging) => Err(error.context(format!("{logging:#}"))),
+            }
+        }
+        (admitted, _) => admitted,
+    }
+}
+
+/// The account's audit log, with what each of this session's entries
+/// names.
+struct Audit<'a> {
+    log: crate::audit_log::AuditLog,
+    enrollment: &'a str,
+    account: &'a str,
+    source: String,
+}
+
+impl Audit<'_> {
+    /// Record that the directive `verified` allows a new copy, as `role`,
+    /// writing at `destination`, before it starts. The directive is already
+    /// recorded as used, so when this fails its copy never runs, and must
+    /// be approved again.
+    fn allowed(
+        &self,
+        config: &ReceiverEnrollment,
+        verified: &delegation::VerifiedDirective,
+        (role, destination): (&str, Option<&[u8]>),
+    ) -> Result<()> {
+        let policy = config.signer_policy()?;
+        self.log.append(&crate::audit_log::Event {
+            role: Some(role.to_owned()),
+            request_id: Some(verified.request_id.hex()),
+            destination: destination.map(|path| String::from_utf8_lossy(path).into_owned()),
+            signers: verified.signers.clone(),
+            required_signers: Some(policy.required()),
+            trusted_signers: Some(policy.trusted()),
+            ..crate::audit_log::Event::new(
+                crate::audit_log::Outcome::Allowed,
+                (self.enrollment, self.account, &self.source),
+            )
+        })
+    }
+}
+
+/// The client address and port of a session, as sshd reports them.
+fn audit_source(connection: Option<&str>) -> String {
+    let mut parts = connection.unwrap_or_default().split_whitespace();
+    match (parts.next(), parts.next()) {
+        (Some(address), Some(port)) if address.len() + port.len() < 128 => {
+            format!("{address} {port}")
+        }
+        _ => UNKNOWN_SOURCE.to_owned(),
     }
 }
 
@@ -657,7 +733,7 @@ fn admit_coordinator(
     receiver: (u64, &str),
     frame: Box<Coordinate>,
     slot: UnverifiedSlot,
-    enrollment: &str,
+    (enrollment, audit): (&str, Option<&Audit<'_>>),
 ) -> Result<Box<Coordinating>> {
     // A coordinating source runs the copy, so it is held to a destination's
     // rule.
@@ -675,6 +751,13 @@ fn admit_coordinator(
         (observed_state.dev(), observed_state.ino()),
         verified.execution_deadline,
     )?;
+    if let Some(audit) = audit {
+        audit.allowed(
+            config,
+            &verified,
+            ("coordinating-source", Some(&peer.destination)),
+        )?;
+    }
     Ok(Box::new(Coordinating {
         args,
         peer,
@@ -751,7 +834,7 @@ fn admit(
     (generation, build): (u64, &str),
     directive: &[u8],
     slot: UnverifiedSlot,
-    enrollment: &str,
+    (enrollment, audit): (&str, Option<&Audit<'_>>),
 ) -> Result<Session> {
     let observed_state = fs::symlink_metadata(state).context("inspect receiver enrollment")?;
     let (_, home) = current_account()?;
@@ -772,6 +855,10 @@ fn admit(
     if privilege::refuses_privileged(&rules.role()) {
         refuse_privileged_receiver(Some(enrollment))?;
     }
+    let scope = match &rules {
+        Rules::Destination(rules) => ("destination", Some(rules.copy.destination.clone())),
+        Rules::Source(_) => ("source", None),
+    };
     let session = session_for(
         rules,
         &verified,
@@ -788,6 +875,9 @@ fn admit(
         (observed_state.dev(), observed_state.ino()),
         verified.execution_deadline,
     )?;
+    if let Some(audit) = audit {
+        audit.allowed(config, &verified, (scope.0, scope.1.as_deref()))?;
+    }
     Ok(session)
 }
 
@@ -903,8 +993,9 @@ fn verify_with<T>(
         },
         clock_skew_seconds: CLOCK_SKEW_SECONDS,
     };
+    let policy = config.signer_policy()?;
     let verified =
-        delegation::verify_and_redeem(directive, &context, &config.signer, &replay, |directive| {
+        delegation::verify_and_redeem(directive, &context, &policy, &replay, |directive| {
             require_issued_since_record(config, directive)?;
             derive(directive)
         })?;
@@ -963,6 +1054,56 @@ pub(super) fn require_current_receiver(
         );
     }
     Ok(())
+}
+
+/// The signing threshold `syq receiver enroll` sets: with `--co-signer` or
+/// `--required-signers`, the keys they name and how many must sign (all of
+/// them unless it says), none with `--required-signers 1` alone; without
+/// either, the one already recorded.
+fn enrollment_threshold(options: &clap::ArgMatches) -> Result<SetThreshold> {
+    let files: Vec<&String> = options
+        .get_many::<String>("co-signer")
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    let required = options.get_one::<usize>("required-signers").copied();
+    if files.is_empty() && required.is_none() {
+        return Ok(SetThreshold::Keep);
+    }
+    let co_signers = files
+        .into_iter()
+        .map(|file| co_signer(Path::new(file)))
+        .collect::<Result<Vec<_>>>()?;
+    let required_signers = required.unwrap_or(co_signers.len() + 1);
+    if required_signers == 0 {
+        bail!("--required-signers must be at least 1");
+    }
+    if co_signers.is_empty() {
+        if required_signers != 1 {
+            bail!("--required-signers {required_signers} needs as many keys: name the others with --co-signer");
+        }
+        return Ok(SetThreshold::To(None));
+    }
+    Ok(SetThreshold::To(Some(delegation::Threshold {
+        co_signers,
+        required_signers,
+    })))
+}
+
+/// The key in the OpenSSH public key `file`, trusted to sign with the login
+/// key. A FIDO key must show a touch.
+fn co_signer(file: &Path) -> Result<delegation::TrustedSigner> {
+    let key = ssh_key::PublicKey::read_openssh_file(file)
+        .with_context(|| format!("read the public key {}", file.display()))?;
+    let security_key = matches!(
+        key.algorithm(),
+        ssh_key::Algorithm::SkEd25519 | ssh_key::Algorithm::SkEcdsaSha2NistP256
+    );
+    delegation::TrustedSigner::new(
+        &key,
+        security_key.then_some(delegation::SK_USER_PRESENCE),
+        None,
+    )
+    .with_context(|| format!("use the key in {} to sign copies", file.display()))
 }
 
 /// `[USER@]HOST` as `syq receiver enroll` takes it, with the login the
@@ -1056,6 +1197,7 @@ pub(crate) fn dispatch_receiver_command(argv: &[OsString]) -> Option<Result<i32>
                 .expect("account required");
             let (login, host) = enrollment_account(account)?;
             let via = via()?;
+            let threshold = enrollment_threshold(options)?;
             let (metadata, _, _) = enroll(
                 &host,
                 None,
@@ -1063,6 +1205,7 @@ pub(crate) fn dispatch_receiver_command(argv: &[OsString]) -> Option<Result<i32>
                 (via.as_ref(), false),
                 Refresh::Always,
                 None,
+                threshold,
             )?;
             crate::output::command_println!(
                 "enrolled {} for {}",
@@ -1071,6 +1214,10 @@ pub(crate) fn dispatch_receiver_command(argv: &[OsString]) -> Option<Result<i32>
             );
             Ok(0)
         })()),
+        "verify-audit" => Some(crate::audit_log::verify_command(
+            Path::new(options.get_one::<String>("log").expect("log required")),
+            options.get_one::<String>("public-key").map(Path::new),
+        )),
         "revoke" => Some((|| {
             let id = EnrollmentId::parse(options.get_one::<String>("id").expect("ID required"))?;
             let via = via()?;

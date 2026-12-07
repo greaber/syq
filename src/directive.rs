@@ -13,6 +13,13 @@
 //! spelling of each directive; unknown variants and trailing bytes are
 //! refused. Verification and the record of used directives are in
 //! `delegation`.
+//!
+//! An enrollment that trusts one login key takes one signature over the
+//! payload. One with a signing threshold (`delegation::Threshold`) takes a
+//! threshold frame instead: the same body, with several signatures in
+//! [`THRESHOLD_NAMESPACE`] over [`threshold_message`], which also binds the
+//! enrollment's signer policy. Neither kind of signature is accepted in
+//! place of the other.
 
 use crate::cli::{Args, Existence, Location, Placement};
 use crate::delegation::{
@@ -31,12 +38,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// The SSHSIG namespace of directives. No login, Git signature or other syq
 /// signature uses it.
 pub(crate) const NAMESPACE: &str = "syq-directive@greaber.github";
+/// The SSHSIG namespace of each signature in a threshold frame. A signature
+/// in it is never a whole approval alone, and no login, Git signature or
+/// other syq signature uses it.
+pub(crate) const THRESHOLD_NAMESPACE: &str = "syq-directive-threshold@greaber.github";
 const MAGIC: &[u8; 8] = b"SYQDIR1\0";
+/// The magic of a threshold frame: the body, then a count of signatures and
+/// each signature with its length.
+const THRESHOLD_MAGIC: &[u8; 8] = b"SYQDIRM\0";
+/// What a threshold signature's message starts with, before the signer
+/// policy's digest and the payload.
+const THRESHOLD_MESSAGE_MAGIC: &[u8; 8] = b"SYQTHR1\0";
 const HEADER_LEN: usize = MAGIC.len() + 4 + 4;
 const MAX_BODY_BYTES: usize = 512 * 1024;
+/// The most bytes a threshold frame's signatures, with their lengths, take.
+const MAX_THRESHOLD_SIGNATURE_BYTES: usize = 4 * delegation::MAX_SIGNATURE_BYTES;
 /// The longest signed directive a receiver reads.
 pub(crate) const MAX_SIGNED_BYTES: usize =
-    HEADER_LEN + MAX_BODY_BYTES + delegation::MAX_SIGNATURE_BYTES;
+    HEADER_LEN + MAX_BODY_BYTES + MAX_THRESHOLD_SIGNATURE_BYTES;
 const MAX_BUILD_BYTES: usize = 256;
 const MAX_CWD_BYTES: usize = 4096;
 const MAX_IGNORE_RULES: usize = 4096;
@@ -254,6 +273,13 @@ fn payload(body: &[u8]) -> Vec<u8> {
     [MAGIC.as_slice(), body].concat()
 }
 
+/// The message each key of a threshold enrollment signs, in
+/// [`THRESHOLD_NAMESPACE`]: the directive's `payload` bound to the digest
+/// of the enrollment's signer policy (`delegation::SignerPolicy::digest`).
+pub(crate) fn threshold_message(policy: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+    [THRESHOLD_MESSAGE_MAGIC.as_slice(), policy, payload].concat()
+}
+
 /// Sign `directive` with `sign`, which signs the payload in [`NAMESPACE`],
 /// and encode it for a receiver.
 pub(crate) fn sign(
@@ -276,6 +302,44 @@ pub(crate) fn sign(
     Ok(out)
 }
 
+/// Sign `directive` for a threshold enrollment whose signer policy has the
+/// digest `policy`: `sign` signs the [`threshold_message`] with each key it
+/// can, in [`THRESHOLD_NAMESPACE`], and returns their armored signatures.
+pub(crate) fn sign_threshold(
+    directive: &Directive,
+    policy: &[u8; 32],
+    sign: impl FnOnce(&[u8]) -> Result<Vec<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    directive.validate()?;
+    let body = postcard::to_stdvec(directive).context("encode the directive")?;
+    if body.len() > MAX_BODY_BYTES {
+        bail!("the directive exceeds {MAX_BODY_BYTES} bytes");
+    }
+    let signatures = sign(&threshold_message(policy, &payload(&body)))?;
+    if signatures.is_empty() || signatures.len() > delegation::MAX_TRUSTED_SIGNERS {
+        bail!(
+            "a threshold directive carries between 1 and {} signatures",
+            delegation::MAX_TRUSTED_SIGNERS
+        );
+    }
+    let mut section = Vec::new();
+    for signature in &signatures {
+        delegation::validate_canonical_sshsig(signature)?;
+        section.extend_from_slice(&(signature.len() as u32).to_be_bytes());
+        section.extend_from_slice(signature);
+    }
+    if section.len() > MAX_THRESHOLD_SIGNATURE_BYTES {
+        bail!("the directive's signatures exceed {MAX_THRESHOLD_SIGNATURE_BYTES} bytes");
+    }
+    let mut out = Vec::with_capacity(HEADER_LEN + body.len() + section.len());
+    out.extend_from_slice(THRESHOLD_MAGIC);
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&(signatures.len() as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&section);
+    Ok(out)
+}
+
 /// A decoded directive with the bytes its signature covers.
 #[derive(Debug)]
 pub(crate) struct Signed {
@@ -283,42 +347,91 @@ pub(crate) struct Signed {
     pub payload: Vec<u8>,
 }
 
+/// The signatures a directive carries, each armored in its one canonical
+/// spelling.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Signatures<'a> {
+    /// One signature over the payload in [`NAMESPACE`].
+    Single(&'a [u8]),
+    /// Signatures over the [`threshold_message`] in [`THRESHOLD_NAMESPACE`],
+    /// in the order the frame carries them.
+    Threshold(Vec<&'a [u8]>),
+}
+
 /// A signed directive split at its fixed header, with its body not yet
 /// decoded: what a receiver checks the signature of before it reads
 /// anything the body says.
 pub(crate) struct Framed<'a> {
-    /// The bytes the login key signs: the magic, then the body.
+    /// The bytes the login key signs: the magic, then the body. A threshold
+    /// frame's signatures cover them through [`threshold_message`].
     pub payload: Vec<u8>,
-    /// The armored SSHSIG, in its one canonical spelling.
-    pub signature: &'a [u8],
+    pub signatures: Signatures<'a>,
 }
 
 impl<'a> Framed<'a> {
-    /// Split `bytes` by the lengths in its fixed header, and check that the
-    /// signature is canonical armor. Nothing in the body is read.
+    /// Split `bytes` by the lengths in its fixed header, and check that
+    /// every signature is canonical armor. Nothing in the body is read.
     pub(crate) fn split(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() > MAX_SIGNED_BYTES {
             bail!("the directive exceeds its size limit");
         }
-        if bytes.len() < HEADER_LEN || &bytes[..MAGIC.len()] != MAGIC {
+        let threshold = match bytes.get(..MAGIC.len()) {
+            Some(magic) if magic == MAGIC => false,
+            Some(magic) if magic == THRESHOLD_MAGIC => true,
+            _ => bail!("not a syq directive"),
+        };
+        if bytes.len() < HEADER_LEN {
             bail!("not a syq directive");
         }
         let body_len = u32::from_be_bytes(bytes[8..12].try_into().expect("fixed header")) as usize;
-        let signature_len =
-            u32::from_be_bytes(bytes[12..16].try_into().expect("fixed header")) as usize;
-        if body_len == 0
-            || body_len > MAX_BODY_BYTES
-            || signature_len == 0
-            || signature_len > delegation::MAX_SIGNATURE_BYTES
-            || bytes.len() != HEADER_LEN + body_len + signature_len
+        let last = u32::from_be_bytes(bytes[12..16].try_into().expect("fixed header")) as usize;
+        if body_len == 0 || body_len > MAX_BODY_BYTES || bytes.len() - HEADER_LEN < body_len {
+            bail!("the directive's lengths are noncanonical");
+        }
+        let payload = payload(&bytes[HEADER_LEN..HEADER_LEN + body_len]);
+        let rest = &bytes[HEADER_LEN + body_len..];
+        if !threshold {
+            let signature_len = last;
+            if signature_len == 0
+                || signature_len > delegation::MAX_SIGNATURE_BYTES
+                || rest.len() != signature_len
+            {
+                bail!("the directive's lengths are noncanonical");
+            }
+            delegation::validate_canonical_sshsig(rest)?;
+            return Ok(Self {
+                payload,
+                signatures: Signatures::Single(rest),
+            });
+        }
+        let count = last;
+        if count == 0
+            || count > delegation::MAX_TRUSTED_SIGNERS
+            || rest.len() > MAX_THRESHOLD_SIGNATURE_BYTES
         {
             bail!("the directive's lengths are noncanonical");
         }
-        let signature = &bytes[HEADER_LEN + body_len..];
-        delegation::validate_canonical_sshsig(signature)?;
+        let mut signatures = Vec::with_capacity(count);
+        let mut remaining = rest;
+        for _ in 0..count {
+            let Some((length, after)) = remaining.split_first_chunk::<4>() else {
+                bail!("the directive's lengths are noncanonical");
+            };
+            let length = u32::from_be_bytes(*length) as usize;
+            if length == 0 || length > delegation::MAX_SIGNATURE_BYTES || after.len() < length {
+                bail!("the directive's lengths are noncanonical");
+            }
+            let (signature, after) = after.split_at(length);
+            delegation::validate_canonical_sshsig(signature)?;
+            signatures.push(signature);
+            remaining = after;
+        }
+        if !remaining.is_empty() {
+            bail!("the directive's lengths are noncanonical");
+        }
         Ok(Self {
-            payload: payload(&bytes[HEADER_LEN..HEADER_LEN + body_len]),
-            signature,
+            payload,
+            signatures: Signatures::Threshold(signatures),
         })
     }
 
