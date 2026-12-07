@@ -729,3 +729,403 @@ fn acl_staging_stays_private_when_ownership_changes() {
     assert_eq!(read(&t.path("destination/file")), data);
     assert_eq!(acl(&t.path("source")), acl(&t.path("destination/file")));
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn macos_acl_and_xattr_repair_refuse_raced_file_and_parent_symlinks() {
+    for parent_swap in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("src/sub/file"), b"data");
+        write(&t.path("outside/file"), b"outside");
+        run_ok(&["-a", &t.s("src/"), &t.s("dst/")]);
+        set_attr(&t.path("src/sub/file"), "org.syq.marker", b"source");
+        chmod(&t.path("src/sub/file"), &["+a", "user:nobody allow read"]);
+        set_attr(&t.path("outside/file"), "org.syq.marker", b"outside");
+        let ready = t.path("ready");
+        let continuation = t.path("continue");
+        let mut child = compat_command()
+            .args(["-aAX", "--no-progress", &t.s("src/"), &t.s("dst/")])
+            .env("SYQ_TEST_QUICK_META_READY_FILE", &ready)
+            .env("SYQ_TEST_QUICK_META_CONTINUE_FILE", &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "macOS ACL/xattr metadata repair");
+        if parent_swap {
+            fs::rename(t.path("dst/sub"), t.path("dst/sub-orig")).unwrap();
+            std::os::unix::fs::symlink(t.path("outside"), t.path("dst/sub")).unwrap();
+        } else {
+            fs::remove_file(t.path("dst/sub/file")).unwrap();
+            std::os::unix::fs::symlink(t.path("outside/file"), t.path("dst/sub/file")).unwrap();
+        }
+        release_confinement_barrier(&continuation);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            !output.status.success(),
+            "parent_swap={parent_swap}: {output:?}"
+        );
+        assert_eq!(read(&t.path("outside/file")), b"outside");
+        assert_eq!(
+            attr(&t.path("outside/file"), "org.syq.marker"),
+            Some(b"outside".to_vec())
+        );
+        assert!(acl(&t.path("outside/file")).is_empty());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn macos_directory_acl_and_xattr_refuse_raced_symlink_and_parent_swap() {
+    for parent_swap in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("src/parent/sub/keep"), b"keep");
+        fs::set_permissions(t.path("src/parent/sub"), fs::Permissions::from_mode(0o750)).unwrap();
+        run_ok(&["-a", &t.s("src/"), &t.s("dst/")]);
+        set_attr(&t.path("src/parent/sub"), "org.syq.marker", b"source");
+        chmod(&t.path("src/parent/sub"), &["+a", "user:nobody allow read"]);
+        fs::create_dir_all(t.path("outside/sub")).unwrap();
+        set_attr(&t.path("outside/sub"), "org.syq.marker", b"outside");
+        let ready = t.path("ready");
+        let continuation = t.path("continue");
+        let mut command = compat_command();
+        command.args(["-aAX", "--no-progress", &t.s("src/"), &t.s("dst/")]);
+        if parent_swap {
+            command
+                .env("SYQ_TEST_DESTINATION_MUTATION_SUFFIX", "dst/parent/sub")
+                .env("SYQ_TEST_DESTINATION_MUTATION_READY_FILE", &ready)
+                .env("SYQ_TEST_DESTINATION_MUTATION_CONTINUE_FILE", &continuation);
+        } else {
+            command
+                .env("SYQ_TEST_DIRECTORY_METADATA_READY_FILE", &ready)
+                .env("SYQ_TEST_DIRECTORY_METADATA_CONTINUE_FILE", &continuation);
+        }
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "macOS directory ACL/xattr apply");
+        if parent_swap {
+            fs::rename(t.path("dst/parent"), t.path("dst/parent-orig")).unwrap();
+            std::os::unix::fs::symlink(t.path("outside"), t.path("dst/parent")).unwrap();
+        } else {
+            fs::rename(t.path("dst/parent/sub"), t.path("dst/parent/sub-orig")).unwrap();
+            std::os::unix::fs::symlink(t.path("outside/sub"), t.path("dst/parent/sub")).unwrap();
+        }
+        release_confinement_barrier(&continuation);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            !output.status.success(),
+            "parent_swap={parent_swap}: {output:?}"
+        );
+        assert_eq!(
+            attr(&t.path("outside/sub"), "org.syq.marker"),
+            Some(b"outside".to_vec())
+        );
+        assert!(acl(&t.path("outside/sub")).is_empty());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn macos_symlink_and_fifo_acl_and_xattr_never_reach_outside_target() {
+    // Symlink metadata applies strictly to the symlink inode on fresh copy and
+    // metadata-only recreation, never to its outside target.
+    {
+        let t = Tmp::new();
+        write(&t.path("outside"), b"outside");
+        set_attr(&t.path("outside"), "org.syq.marker", b"outside");
+        fs::create_dir(t.path("src")).unwrap();
+        std::os::unix::fs::symlink("../outside", t.path("src/link")).unwrap();
+        set_attr(&t.path("src/link"), "org.syq.marker", b"link-v1");
+        chmod(
+            &t.path("src/link"),
+            &[
+                "-h",
+                "+a",
+                "everyone allow readattr,readextattr,readsecurity",
+            ],
+        );
+        run_ok(&["-aAX", &t.s("src/"), &t.s("dst/")]);
+        assert_eq!(
+            attr(&t.path("dst/link"), "org.syq.marker"),
+            Some(b"link-v1".to_vec())
+        );
+        assert_eq!(acl(&t.path("dst/link")), acl(&t.path("src/link")));
+        assert_eq!(
+            attr(&t.path("outside"), "org.syq.marker"),
+            Some(b"outside".to_vec())
+        );
+        assert!(acl(&t.path("outside")).is_empty());
+
+        let before_ino = fs::symlink_metadata(t.path("dst/link")).unwrap().ino();
+        set_attr(&t.path("src/link"), "org.syq.marker", b"link-v2");
+        run_ok(&["-aAX", &t.s("src/"), &t.s("dst/")]);
+        assert_ne!(
+            fs::symlink_metadata(t.path("dst/link")).unwrap().ino(),
+            before_ino
+        );
+        assert_eq!(
+            attr(&t.path("dst/link"), "org.syq.marker"),
+            Some(b"link-v2".to_vec())
+        );
+        assert_eq!(
+            attr(&t.path("outside"), "org.syq.marker"),
+            Some(b"outside".to_vec())
+        );
+        assert!(acl(&t.path("outside")).is_empty());
+    }
+
+    // Raced parent swap before symlink metadata update fails without escaping.
+    {
+        let t = Tmp::new();
+        write(&t.path("outside"), b"outside");
+        set_attr(&t.path("outside"), "org.syq.marker", b"outside");
+        fs::create_dir_all(t.path("src/parent")).unwrap();
+        std::os::unix::fs::symlink("target", t.path("src/parent/link")).unwrap();
+        set_attr(&t.path("src/parent/link"), "org.syq.marker", b"v1");
+        run_ok(&["-aAX", &t.s("src/"), &t.s("dst/")]);
+        fs::create_dir_all(t.path("outside_parent")).unwrap();
+        std::os::unix::fs::symlink("../outside", t.path("outside_parent/link")).unwrap();
+        set_attr(
+            &t.path("outside_parent/link"),
+            "org.syq.marker",
+            b"outside-link",
+        );
+        set_attr(&t.path("src/parent/link"), "org.syq.marker", b"v2");
+        chmod(
+            &t.path("src/parent/link"),
+            &[
+                "-h",
+                "+a",
+                "everyone allow readattr,readextattr,readsecurity",
+            ],
+        );
+        let ready = t.path("ready");
+        let continuation = t.path("continue");
+        let mut child = compat_command()
+            .args(["-aAX", "--no-progress", &t.s("src/"), &t.s("dst/")])
+            .env("SYQ_TEST_DESTINATION_MUTATION_SUFFIX", "dst/parent/link")
+            .env("SYQ_TEST_DESTINATION_MUTATION_READY_FILE", &ready)
+            .env("SYQ_TEST_DESTINATION_MUTATION_CONTINUE_FILE", &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "macOS symlink metadata update");
+        fs::rename(t.path("dst/parent"), t.path("dst/parent-orig")).unwrap();
+        std::os::unix::fs::symlink(t.path("outside_parent"), t.path("dst/parent")).unwrap();
+        release_confinement_barrier(&continuation);
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(
+            attr(&t.path("outside_parent/link"), "org.syq.marker"),
+            Some(b"outside-link".to_vec())
+        );
+        assert!(acl(&t.path("outside_parent/link")).is_empty());
+        assert_eq!(
+            attr(&t.path("outside"), "org.syq.marker"),
+            Some(b"outside".to_vec())
+        );
+        assert!(acl(&t.path("outside")).is_empty());
+    }
+
+    // Raced leaf symlink planted at a FIFO path during fresh creation and
+    // matched metadata update never receives the FIFO's ACL or xattr.
+    {
+        let t = Tmp::new();
+        fs::create_dir(t.path("src")).unwrap();
+        fs::create_dir(t.path("dst")).unwrap();
+        mkfifo(&t.path("src/fifo"));
+        set_attr(&t.path("src/fifo"), "org.syq.marker", b"fifo-v1");
+        chmod(
+            &t.path("src/fifo"),
+            &[
+                "-h",
+                "+a",
+                "everyone allow readattr,readextattr,readsecurity",
+            ],
+        );
+        write(&t.path("outside/victim"), b"outside");
+        set_attr(&t.path("outside/victim"), "org.syq.marker", b"outside");
+        let ready = t.path("fresh-ready");
+        let continuation = t.path("fresh-continue");
+        let mut child = compat_command()
+            .args(["-aAX", "--no-progress", &t.s("src/"), &t.s("dst/")])
+            .env("SYQ_TEST_DESTINATION_MUTATION_SUFFIX", "dst/fifo")
+            .env("SYQ_TEST_DESTINATION_MUTATION_READY_FILE", &ready)
+            .env("SYQ_TEST_DESTINATION_MUTATION_CONTINUE_FILE", &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "macOS fresh FIFO creation");
+        std::os::unix::fs::symlink(t.path("outside/victim"), t.path("dst/fifo")).unwrap();
+        release_confinement_barrier(&continuation);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+        assert!(fs::symlink_metadata(t.path("dst/fifo"))
+            .unwrap()
+            .file_type()
+            .is_fifo());
+        assert_eq!(
+            attr(&t.path("dst/fifo"), "org.syq.marker"),
+            Some(b"fifo-v1".to_vec())
+        );
+        assert_eq!(acl(&t.path("dst/fifo")), acl(&t.path("src/fifo")));
+        assert_eq!(read(&t.path("outside/victim")), b"outside");
+        assert_eq!(
+            attr(&t.path("outside/victim"), "org.syq.marker"),
+            Some(b"outside".to_vec())
+        );
+        assert!(acl(&t.path("outside/victim")).is_empty());
+
+        set_attr(&t.path("src/fifo"), "org.syq.marker", b"fifo-v2");
+        let ready = t.path("update-ready");
+        let continuation = t.path("update-continue");
+        let mut child = compat_command()
+            .args(["-aAX", "--no-progress", &t.s("src/"), &t.s("dst/")])
+            .env("SYQ_TEST_DESTINATION_MUTATION_SUFFIX", "dst/fifo")
+            .env("SYQ_TEST_DESTINATION_MUTATION_READY_FILE", &ready)
+            .env("SYQ_TEST_DESTINATION_MUTATION_CONTINUE_FILE", &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "macOS FIFO metadata update");
+        fs::remove_file(t.path("dst/fifo")).unwrap();
+        std::os::unix::fs::symlink(t.path("outside/victim"), t.path("dst/fifo")).unwrap();
+        release_confinement_barrier(&continuation);
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(read(&t.path("outside/victim")), b"outside");
+        assert_eq!(
+            attr(&t.path("outside/victim"), "org.syq.marker"),
+            Some(b"outside".to_vec())
+        );
+        assert!(acl(&t.path("outside/victim")).is_empty());
+    }
+}
+
+#[test]
+fn macos_acl_and_xattr_repair_replace_planted_hardlink_without_touching_outside() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"shared");
+    run_ok(&["-a", &t.s("src/"), &t.s("dst/")]);
+    fs::create_dir(t.path("outside")).unwrap();
+    fs::hard_link(t.path("dst/file"), t.path("outside/file")).unwrap();
+    let outside_ino = fs::metadata(t.path("outside/file")).unwrap().ino();
+    set_attr(&t.path("outside/file"), "org.syq.marker", b"outside");
+    set_attr(&t.path("src/file"), "org.syq.marker", b"source");
+    chmod(&t.path("src/file"), &["+a", "user:nobody allow read"]);
+    run_ok(&["-aAX", &t.s("src/"), &t.s("dst/")]);
+    assert_ne!(fs::metadata(t.path("dst/file")).unwrap().ino(), outside_ino);
+    assert_eq!(
+        attr(&t.path("dst/file"), "org.syq.marker"),
+        Some(b"source".to_vec())
+    );
+    assert_eq!(acl(&t.path("dst/file")), acl(&t.path("src/file")));
+    assert_eq!(
+        fs::metadata(t.path("outside/file")).unwrap().ino(),
+        outside_ino
+    );
+    assert_eq!(
+        attr(&t.path("outside/file"), "org.syq.marker"),
+        Some(b"outside".to_vec())
+    );
+    assert!(acl(&t.path("outside/file")).is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn macos_inplace_and_staged_acl_xattr_stay_confined_on_symlink_swap() {
+    // In-place new file: moving the created file away and planting a symlink
+    // keeps writes, xattrs, and ACLs on the created descriptor and fails.
+    {
+        let t = Tmp::new();
+        let data = prng(64 * 1024, 941);
+        write(&t.path("src/file"), &data);
+        set_attr(&t.path("src/file"), "org.syq.marker", b"source");
+        chmod(&t.path("src/file"), &["+a", "user:nobody allow read"]);
+        fs::create_dir(t.path("dst")).unwrap();
+        write(&t.path("outside/file"), b"victim");
+        set_attr(&t.path("outside/file"), "org.syq.marker", b"outside");
+        let ready = t.path("ready");
+        let continuation = t.path("continue");
+        let mut child = compat_command()
+            .args([
+                "-aAX",
+                "--inplace",
+                "--no-progress",
+                "--performance-tuning=copy-path=ranges,workers=1",
+                &t.s("src/"),
+                &t.s("dst/"),
+            ])
+            .env("SYQ_TEST_INPLACE_CREATED_READY_FILE", &ready)
+            .env("SYQ_TEST_INPLACE_CREATED_CONTINUE_FILE", &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "macOS in-place file creation");
+        fs::rename(t.path("dst/file"), t.path("dst/moved")).unwrap();
+        std::os::unix::fs::symlink(t.path("outside/file"), t.path("dst/file")).unwrap();
+        release_confinement_barrier(&continuation);
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(read(&t.path("outside/file")), b"victim");
+        assert_eq!(
+            attr(&t.path("outside/file"), "org.syq.marker"),
+            Some(b"outside".to_vec())
+        );
+        assert!(acl(&t.path("outside/file")).is_empty());
+        assert_eq!(read(&t.path("dst/moved")), data);
+        assert_eq!(
+            attr(&t.path("dst/moved"), "org.syq.marker"),
+            Some(b"source".to_vec())
+        );
+        assert_eq!(acl(&t.path("dst/moved")), acl(&t.path("src/file")));
+    }
+
+    // Staged finalize: swapping the parent directory to a symlink before
+    // metadata application and publication refuses to touch the outside tree.
+    {
+        let t = Tmp::new();
+        let data = prng(64 * 1024, 942);
+        write(&t.path("src/sub/file"), &data);
+        set_attr(&t.path("src/sub/file"), "org.syq.marker", b"source");
+        chmod(&t.path("src/sub/file"), &["+a", "user:nobody allow read"]);
+        fs::create_dir_all(t.path("dst/sub")).unwrap();
+        write(&t.path("outside/file"), b"victim");
+        set_attr(&t.path("outside/file"), "org.syq.marker", b"outside");
+        let ready = t.path("ready");
+        let continuation = t.path("continue");
+        let mut child = compat_command()
+            .args([
+                "-aAX",
+                "--no-progress",
+                "--performance-tuning=copy-path=ranges,workers=1",
+                &t.s("src/"),
+                &t.s("dst/"),
+            ])
+            .env("SYQ_TEST_FINALIZE_READY_FILE", &ready)
+            .env("SYQ_TEST_FINALIZE_CONTINUE_FILE", &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "macOS staged finalize");
+        fs::rename(t.path("dst/sub"), t.path("dst/sub-orig")).unwrap();
+        std::os::unix::fs::symlink(t.path("outside"), t.path("dst/sub")).unwrap();
+        release_confinement_barrier(&continuation);
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(read(&t.path("outside/file")), b"victim");
+        assert_eq!(
+            attr(&t.path("outside/file"), "org.syq.marker"),
+            Some(b"outside".to_vec())
+        );
+        assert!(acl(&t.path("outside/file")).is_empty());
+    }
+}

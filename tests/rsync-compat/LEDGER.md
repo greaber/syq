@@ -51,7 +51,7 @@ The baseline is the last reviewed observation, not a claim that rsync's behavior
 | permissions | `protected-regular` | pass | Compatible | unmodified upstream | platform=linux; run-as=root; root; Linux fs.protected_regular | As root, --inplace replaces a foreign-owned file in a sticky directory through a staging file, since the copy does not keep its owner. |
 | permissions | `search-only-destination` | pass | Compatible | unmodified upstream | platform=linux; Linux search-only directory semantics; setpriv when run as root | Traverse a searchable but unreadable destination parent. |
 | publication | `inplace` | pass | Compatible | invocation adaptation (inplace-syq-cli) | platform=linux,macos; stable inode numbers | --inplace retains the destination inode while the default atomic path replaces it. |
-| quick-check | `compare` | pass | Compatible | subset adaptation (compare-supported-subset) | platform=linux,macos; POSIX mtimes | At depth, the default size-and-mtime check skips a stealth change, -c repairs it, and an mtime change triggers the default transfer; unsupported -I, --size-only, and --modify-window cases are omitted. |
+| quick-check | `compare` | pass | Compatible | subset adaptation (compare-supported-subset) | platform=linux,macos; POSIX mtimes | At depth, the default size-and-mtime check skips a stealth change, -c repairs it, and an mtime change triggers the default transfer; the -I case (supported; see docs/rsync-compat.md) and unsupported --size-only and --modify-window cases are omitted. |
 | remote | `ssh-basic` | pass | Compatible | invocation adaptation (ssh-syq-path) | platform=linux,macos; rsync lsh test helper | Remote-shell copy and follow-up deletion using SYQ's remote executable option. |
 | resume | `partial` | pass | Intentional divergence | fixture adaptation (syq-partial-layout) | platform=linux,macos; signals; bandwidth limiting | An interrupted transfer leaves SYQ's private partial; a rerun completes a fresh file using checked candidate bytes. |
 | robustness | `change-shrink` | pass | Compatible | invocation adaptation (source-mutation-cli) | platform=linux,macos; threads; bandwidth limiting | Continue a transfer when a source file shrinks after the source scan. |
@@ -122,7 +122,7 @@ The baseline is the last reviewed observation, not a claim that rsync's behavior
 | `compress-options` | `unsupported-transfer-mode` |
 | `copy-dest-source-symlink` | `unsupported-alt-dest` |
 | `copy-dest-symlink-readleak` | `unsupported-alt-dest` |
-| `copy-xattrs-symlink-race` | `unsupported-xattrs` |
+| `copy-xattrs-symlink-race` | `unsupported-alt-dest` |
 | `cvs-exclude` | `unsupported-filters` |
 | `delay-updates` | `unsupported-transfer-mode` |
 | `delay-updates-deep` | `unsupported-transfer-mode` |

@@ -371,7 +371,7 @@ baseline = "pass"
 platforms = ["linux", "macos"]
 tags = ["local", "checksum", "quick-check", "depth"]
 requirements = ["POSIX mtimes"]
-note = "At depth, the default size-and-mtime check skips a stealth change, -c repairs it, and an mtime change triggers the default transfer; unsupported -I, --size-only, and --modify-window cases are omitted."
+note = "At depth, the default size-and-mtime check skips a stealth change, -c repairs it, and an mtime change triggers the default transfer; the -I case (supported; see docs/rsync-compat.md) and unsupported --size-only and --modify-window cases are omitted."
 
 [[tests]]
 name = "delete-deep"
