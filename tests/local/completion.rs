@@ -258,6 +258,10 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
         &["create", "extract", "list", "help"],
     );
     assert_completion_candidates(&t, &["syq", "pack", "create", "--c"], &["--compress"]);
+    // `pack create` takes any number of sources; `pack list` takes one pack.
+    assert_completion_candidates(&t, &["syq", "pack", "create", "sc"], &["scope/"]);
+    assert_completion_candidates(&t, &["syq", "pack", "create", "scope", "sc"], &["scope/"]);
+    assert_completion_candidates(&t, &["syq", "pack", "list", "scope", "sc"], &[]);
     assert_completion_candidates(
         &t,
         &["syq", "pack", "create", "--compress", ""],

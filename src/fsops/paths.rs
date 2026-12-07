@@ -82,7 +82,9 @@ pub(crate) fn lexical_absolute(path: &Path) -> PathBuf {
     normalized
 }
 
-pub(super) fn safe_prefix_len(name: &[u8], requested: usize) -> usize {
+/// How many bytes of `name` to keep, at most `requested`, without cutting
+/// a UTF-8 name inside a character.
+pub(crate) fn safe_prefix_len(name: &[u8], requested: usize) -> usize {
     let mut keep = requested.min(name.len());
     if let Ok(name) = std::str::from_utf8(name) {
         while !name.is_char_boundary(keep) {

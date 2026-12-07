@@ -1,5 +1,5 @@
 use super::format::{
-    compare_paths, craft, path_problem, Compression, Entry, Kind, Structure, Totals,
+    compare_paths, craft, path_problem, Compression, Entry, Kind, PackWriter, Structure, Totals,
 };
 use super::{create, extract};
 use std::cmp::Ordering;
@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Cursor;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const MODES: [Compression; 3] = [Compression::None, Compression::Zstd, Compression::Lz4];
@@ -248,24 +248,218 @@ fn reads_a_read_only_source_tree_and_never_packs_its_own_output() {
     fs::set_permissions(source.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
 
     // Written into the tree it packs, the pack leaves out its own
-    // temporary file, and replaces itself on the next run.
+    // temporary file, and on the next run leaves out the pack it replaces.
     let inside = source.join("inside.syqpack");
-    create::run(
+    for _ in 0..2 {
+        create::run(
+            &[],
+            std::slice::from_ref(&source),
+            &inside,
+            Compression::None,
+        )
+        .unwrap();
+        assert_eq!(
+            list(&fs::read(&inside).unwrap()).unwrap(),
+            b"sub/\nsub/file\n"
+        );
+    }
+    // Named as a source, the pack being replaced is an error.
+    let before = fs::read(&inside).unwrap();
+    let message = error_text(create::run(
+        &[inside.clone(), source.join("sub")],
         &[],
-        std::slice::from_ref(&source),
         &inside,
         Compression::None,
-    )
-    .unwrap();
-    assert_eq!(
-        list(&fs::read(&inside).unwrap()).unwrap(),
-        b"sub/\nsub/file\n"
+    ));
+    assert!(
+        message.contains("inside.syqpack: it is the pack being written"),
+        "{message}"
     );
+    assert_eq!(fs::read(&inside).unwrap(), before);
     let names: Vec<_> = fs::read_dir(&source)
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(names.len(), 2, "{names:?}");
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode()
+}
+
+fn mkfifo(path: &Path) {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
+#[test]
+fn a_rewritten_pack_keeps_its_permissions() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("f"), b"f").unwrap();
+    let output = dir.path().join("out.syqpack");
+    let create = || {
+        create::run(
+            std::slice::from_ref(&source),
+            &[],
+            &output,
+            Compression::Zstd,
+        )
+    };
+    create().unwrap();
+    let umask = crate::fsops::process_umask();
+    assert_eq!(mode_of(&output) & 0o7777, 0o666 & !umask);
+    // A private pack stays private whatever the umask, and special bits
+    // are dropped.
+    for (existing, expected) in [(0o600, 0o600), (0o640, 0o640), (0o4755, 0o755)] {
+        fs::set_permissions(&output, fs::Permissions::from_mode(existing)).unwrap();
+        create().unwrap();
+        assert_eq!(mode_of(&output) & 0o7777, expected, "{existing:o}");
+    }
+    // A link at the name is replaced, not followed.
+    fs::remove_file(&output).unwrap();
+    fs::write(dir.path().join("target"), b"keep").unwrap();
+    std::os::unix::fs::symlink("target", &output).unwrap();
+    create().unwrap();
+    assert!(fs::symlink_metadata(&output).unwrap().is_file());
+    assert_eq!(fs::read(dir.path().join("target")).unwrap(), b"keep");
+}
+
+#[test]
+fn special_files_and_directories_are_never_replaced() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("f"), b"f").unwrap();
+
+    // By `create -o`.
+    let output = dir.path().join("out.syqpack");
+    mkfifo(&output);
+    let message = error_text(create::run(
+        std::slice::from_ref(&source),
+        &[],
+        &output,
+        Compression::Zstd,
+    ));
+    assert!(
+        message.contains("refusing to replace") && message.contains("it is a FIFO"),
+        "{message}"
+    );
+    assert!(fs::symlink_metadata(&output).unwrap().file_type().is_fifo());
+    fs::remove_file(&output).unwrap();
+    fs::create_dir(&output).unwrap();
+    let message = error_text(create::run(
+        std::slice::from_ref(&source),
+        &[],
+        &output,
+        Compression::Zstd,
+    ));
+    assert!(message.contains("out.syqpack is a directory"), "{message}");
+    fs::remove_dir(&output).unwrap();
+    assert_eq!(
+        walk(dir.path()),
+        [PathBuf::from("source"), "source/f".into()]
+    );
+
+    // By extraction.
+    let bytes = pack(&[], std::slice::from_ref(&source), Compression::Zstd);
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    mkfifo(&out.join("f"));
+    let message = error_text(extract_bytes(&bytes, &out));
+    assert!(
+        message.contains("cannot create f: a FIFO already has that name"),
+        "{message}"
+    );
+    assert!(fs::symlink_metadata(out.join("f"))
+        .unwrap()
+        .file_type()
+        .is_fifo());
+    assert_eq!(
+        walk(&out),
+        [PathBuf::from("f")],
+        "a temporary file was left"
+    );
+}
+
+/// The directories the caller names are found by following links, except
+/// a link another account made in a sticky directory anyone can write to,
+/// such as /tmp, which is refused as the kernel refuses it.
+#[test]
+fn caller_paths_do_not_follow_another_accounts_link_in_tmp() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let target = temp.path().join("target");
+    fs::create_dir_all(target.join("src")).unwrap();
+    fs::write(target.join("src/file"), b"file").unwrap();
+    let Some(shared) = crate::test_support::SharedDirectoryLink::new(&target) else {
+        eprintln!("skipped: no sticky directory another account owns");
+        return;
+    };
+    let through = |name: &str| shared.0.join(name);
+    let attempts = |expect_ok: bool| {
+        let results = [
+            create::run(
+                &[through("src")],
+                &[],
+                &target.join("named.syqpack"),
+                Compression::None,
+            ),
+            create::run(
+                &[],
+                &[through("src")],
+                &target.join("contents.syqpack"),
+                Compression::None,
+            ),
+            create::run(
+                &[target.join("src")],
+                &[],
+                &through("output.syqpack"),
+                Compression::None,
+            ),
+        ];
+        let bytes = pack(&[target.join("src")], &[], Compression::None);
+        let extracted = [
+            extract_bytes(&bytes, &shared.0).map(|_| ()),
+            extract_bytes(&bytes, &through("missing/deeper")).map(|_| ()),
+        ];
+        for result in results.into_iter().chain(extracted) {
+            match result {
+                Ok(()) => assert!(expect_ok),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    assert!(!expect_ok, "{message}");
+                    assert!(message.contains("anyone can write to"), "{message}");
+                }
+            }
+        }
+    };
+    let other = crate::rooted::own_uid().wrapping_add(1);
+    crate::rooted::FOLLOWER_FOR_TEST.with(|cell| cell.set(Some(other)));
+    attempts(false);
+    crate::rooted::FOLLOWER_FOR_TEST.with(|cell| cell.set(None));
+    assert_eq!(walk(&target), [PathBuf::from("src"), "src/file".into()]);
+    attempts(true);
+    assert!(target.join("missing/deeper/src/file").is_file());
+    assert!(target.join("output.syqpack").is_file());
+}
+
+#[test]
+fn extraction_checks_the_pack_before_creating_its_destination() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let into = dir.path().join("new");
+    let message = error_text(extract_bytes(b"not a pack at all", &into));
+    assert!(message.contains("not a syq pack"), "{message}");
+    assert!(!into.exists());
+    // A valid pack creates every missing directory.
+    let (bytes, _source) = small_pack(Compression::Lz4);
+    extract_bytes(&bytes, &into.join("a/b")).unwrap();
+    assert!(into.join("a/b/z").is_file());
+    let message = error_text(extract_bytes(&bytes, &into.join("a/b/z")));
+    assert!(message.contains("a/b/z is not a directory"), "{message}");
+    let message = error_text(extract_bytes(&bytes, &into.join("a/b/z/deeper")));
+    assert!(message.contains("is not a directory"), "{message}");
+    writable(&into);
 }
 
 #[test]
@@ -645,6 +839,271 @@ fn extraction_never_writes_through_existing_links() {
     );
 }
 
+/// An LZ4 frame with block checksums, as another LZ4 writer may make it,
+/// followed by more data.
+#[test]
+fn trailing_data_after_a_checksummed_lz4_frame_is_refused() {
+    let records = [craft::record(&file("f", 300), &[b'x'; 300])];
+    let totals = Totals {
+        entries: 1,
+        content_bytes: 300,
+    };
+    // The body, its stream digest covering an LZ4 prelude.
+    let body = {
+        let pack = craft::pack(Compression::Lz4, &records, totals, b"");
+        let mut decoder = lz4::Decoder::new(&pack[12..]).unwrap();
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut body).unwrap();
+        body
+    };
+    for content in [
+        lz4::ContentChecksum::NoChecksum,
+        lz4::ContentChecksum::ChecksumEnabled,
+    ] {
+        let mut encoder = lz4::EncoderBuilder::new()
+            .block_checksum(lz4::liblz4::BlockChecksum::BlockChecksumEnabled)
+            .checksum(content)
+            .build(Vec::new())
+            .unwrap();
+        std::io::Write::write_all(&mut encoder, &body).unwrap();
+        let (frame, result) = encoder.finish();
+        result.unwrap();
+        let mut bytes = craft::prelude_for(Compression::Lz4).to_vec();
+        bytes.extend(frame);
+        assert_eq!(list(&bytes).unwrap(), b"f\n");
+        for extra in [&b"\0"[..], b"x", b"more data"] {
+            let mut longer = bytes.clone();
+            longer.extend_from_slice(extra);
+            let message = error_text(list(&longer));
+            assert!(message.contains("data after its end"), "{message}");
+        }
+        for length in 12..bytes.len() {
+            assert!(list(&bytes[..length]).is_err(), "{length}");
+        }
+    }
+}
+
+/// A SYQPACK version 1 pack laid out by hand, with digests computed apart
+/// from the encoder, so that the writer and the reader cannot change
+/// together: a directory `d` (0755), a file `d/f` (0640, "hello", modified
+/// 5 ns after a second) and a link `l` to `d/f`.
+const GOLDEN: &[&str] = &[
+    // Prelude: magic, version 1, stored, reserved.
+    "5359515041434b01",
+    "00",
+    "000000",
+    // 'E', header length 30, kind 2, mode 0755, mtime 1600000000.0,
+    // size 0, path length 1, target length 0, "d", digest.
+    "45",
+    "1e000000",
+    "02",
+    "ed010000",
+    "00105e5f00000000",
+    "00000000",
+    "0000000000000000",
+    "0100",
+    "0000",
+    "64",
+    "9f941b1dfc93d8483d43af8efcd3e5ecd05815f8676104285f1df49295a6e7c3",
+    // 'E', 32, kind 1, mode 0640, mtime 1600000001.000000005, size 5,
+    // "d/f", "hello", digest.
+    "45",
+    "20000000",
+    "01",
+    "a0010000",
+    "01105e5f00000000",
+    "05000000",
+    "0500000000000000",
+    "0300",
+    "0000",
+    "642f66",
+    "68656c6c6f",
+    "e3d4ae5adc2558fa0b7fae146b2cc072edaac07f3a7f42cde7c1685cf1bc55e7",
+    // 'E', 33, kind 3, mode 0777, mtime 1600000002.0, size 0, "l", "d/f",
+    // digest.
+    "45",
+    "21000000",
+    "03",
+    "ff010000",
+    "02105e5f00000000",
+    "00000000",
+    "0000000000000000",
+    "0100",
+    "0300",
+    "6c",
+    "642f66",
+    "8165a0526ed462da483a8c33ae9f740373df096f2ffcbfa80d3cd2a319b4a75a",
+    // 'Z', 3 entries, 5 content bytes, stream digest.
+    "5a",
+    "0300000000000000",
+    "0500000000000000",
+    "0c5475f354405cb745916655815704fc5d992ac1aef5a13fcd053d2047777767",
+];
+
+#[test]
+fn the_version_1_layout_is_fixed() {
+    let golden: Vec<u8> = GOLDEN
+        .concat()
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    let entries = [
+        Entry {
+            kind: Kind::Directory,
+            mode: 0o755,
+            mtime_sec: 1_600_000_000,
+            mtime_nsec: 0,
+            size: 0,
+            path: b"d".to_vec(),
+            target: Vec::new(),
+        },
+        Entry {
+            kind: Kind::File,
+            mode: 0o640,
+            mtime_sec: 1_600_000_001,
+            mtime_nsec: 5,
+            size: 5,
+            path: b"d/f".to_vec(),
+            target: Vec::new(),
+        },
+        Entry {
+            kind: Kind::Symlink,
+            mode: 0o777,
+            mtime_sec: 1_600_000_002,
+            mtime_nsec: 0,
+            size: 0,
+            path: b"l".to_vec(),
+            target: b"d/f".to_vec(),
+        },
+    ];
+    let mut writer = PackWriter::new(Vec::new(), Compression::None).unwrap();
+    let mut buffer = vec![0; 64];
+    for entry in &entries {
+        let mut content: &[u8] = if entry.kind == Kind::File {
+            b"hello"
+        } else {
+            b""
+        };
+        let content = (entry.kind == Kind::File).then_some(&mut content as &mut dyn std::io::Read);
+        writer.add(entry, content, &mut buffer).unwrap();
+    }
+    let (written, totals) = writer.finish().unwrap();
+    assert_eq!(
+        totals,
+        Totals {
+            entries: 3,
+            content_bytes: 5
+        }
+    );
+    assert!(written == golden, "the writer's layout changed");
+
+    assert_eq!(list(&golden).unwrap(), b"d/\nd/f\nl\n");
+    let dir = crate::test_support::tempdir().unwrap();
+    let out = dir.path().join("out");
+    extract_bytes(&golden, &out).unwrap();
+    let umask = crate::fsops::process_umask();
+    assert_eq!(mode_of(&out.join("d")) & 0o777, 0o755 & !umask);
+    assert_eq!(mode_of(&out.join("d/f")) & 0o777, 0o640 & !umask);
+    assert_eq!(fs::read(out.join("d/f")).unwrap(), b"hello");
+    let metadata = fs::metadata(out.join("d/f")).unwrap();
+    assert_eq!(
+        (metadata.mtime(), metadata.mtime_nsec()),
+        (1_600_000_001, 5)
+    );
+    assert_eq!(fs::read_link(out.join("l")).unwrap(), Path::new("d/f"));
+}
+
+#[test]
+fn placed_entries_catch_another_name_for_the_same_file() {
+    let mut placed = extract::Placed::default();
+    placed.insert((1, 10), b"Foo");
+    placed.check((1, 11), b"d/foo").unwrap();
+    placed.check((2, 10), b"d/foo").unwrap();
+    let message = format!("{:#}", placed.check((1, 10), b"d/foo").unwrap_err());
+    assert!(message.contains("same name as d/Foo"), "{message}");
+    let message = format!("{:#}", placed.check((1, 10), b"foo").unwrap_err());
+    assert!(message.contains("same name as Foo,"), "{message}");
+}
+
+/// Files the destination already had are replaced, as ever, even when
+/// they are hard links to each other: only this pack's own entries count
+/// as earlier entries.
+#[test]
+fn existing_hard_links_are_not_mistaken_for_earlier_entries() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let records = [
+        craft::record(&file("a", 1), b"a"),
+        craft::record(&file("b", 1), b"b"),
+    ];
+    let totals = Totals {
+        entries: 2,
+        content_bytes: 2,
+    };
+    let bytes = craft::pack(Compression::None, &records, totals, b"");
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("a"), b"old").unwrap();
+    fs::hard_link(out.join("a"), out.join("b")).unwrap();
+    extract_bytes(&bytes, &out).unwrap();
+    assert_eq!(fs::read(out.join("a")).unwrap(), b"a");
+    assert_eq!(fs::read(out.join("b")).unwrap(), b"b");
+}
+
+/// On a filesystem that ignores case, as macOS's usually does, names that
+/// differ only in case would replace or merge with an earlier entry.
+#[test]
+fn names_a_case_insensitive_filesystem_treats_as_one_are_refused() {
+    let dir = crate::test_support::tempdir().unwrap();
+    fs::write(dir.path().join("Probe"), b"").unwrap();
+    let insensitive = dir.path().join("probe").exists();
+    fs::remove_file(dir.path().join("Probe")).unwrap();
+    if !insensitive {
+        eprintln!("skipped: this filesystem tells case apart");
+        return;
+    }
+    let directory = |path| entry(Kind::Directory, path);
+    for (entries, earlier) in [
+        (vec![file("Foo", 1), file("foo", 1)], "Foo"),
+        (
+            vec![
+                directory("Foo"),
+                file("Foo/a", 1),
+                directory("foo"),
+                file("foo/b", 1),
+            ],
+            "Foo",
+        ),
+        (vec![directory("D"), file("d", 1)], "D"),
+        (vec![file("A", 1), link("a", "A")], "A"),
+        (vec![directory("x"), file("x/A", 1), file("x/a", 1)], "x/A"),
+    ] {
+        let records: Vec<_> = entries
+            .iter()
+            .map(|entry| craft::record(entry, &vec![b'x'; entry.size as usize]))
+            .collect();
+        let totals = Totals {
+            entries: entries.len() as u64,
+            content_bytes: entries.iter().map(|entry| entry.size).sum(),
+        };
+        let bytes = craft::pack(Compression::None, &records, totals, b"");
+        let out = dir.path().join("out");
+        let message = error_text(extract_bytes(&bytes, &out));
+        assert!(
+            message.contains(&format!("same name as {earlier},")),
+            "{entries:?}: {message}"
+        );
+        let names = walk(&out);
+        assert!(
+            names
+                .iter()
+                .all(|name| !crate::fsops::is_partial_name(name.file_name().unwrap())),
+            "a temporary file was left: {names:?}"
+        );
+        fs::remove_dir_all(&out).unwrap();
+    }
+}
+
 #[test]
 fn oversized_headers_and_windows_are_refused_without_allocating() {
     let dir = crate::test_support::tempdir().unwrap();
@@ -723,13 +1182,41 @@ fn paths_order_component_by_component() {
 #[test]
 fn temporary_names_are_partial_names_clean_partials_removes() {
     let mut names = super::TempNames::new().unwrap();
-    let first = names.next(b"file.txt");
-    let second = names.next(b"file.txt");
+    let first = names.next(b"file.txt", 255);
+    let second = names.next(b"file.txt", 255);
     assert_ne!(first, second);
     assert!(first.starts_with(b".file.txt.syq-tmp."));
-    let long = names.next(&[b'n'; 255]);
-    assert!(long.len() <= 255);
-    for name in [first, second, long] {
+    let long = names.next(&[b'n'; 255], 255);
+    assert_eq!(long.len(), 255);
+    // A long UTF-8 name is shortened between characters: 125 two-byte
+    // characters, then a final one cut at every possible length.
+    let utf8 = "é".repeat(125);
+    assert_eq!(utf8.len(), 250);
+    let mut shortened = Vec::new();
+    for limit in [255, 254, 143, 60, 27] {
+        let name = names.next(utf8.as_bytes(), limit);
+        assert!(name.len() <= limit, "{limit}: {}", name.len());
+        assert!(std::str::from_utf8(&name).is_ok(), "{limit}: {name:?}");
+        shortened.push(name);
+    }
+    for name in [first, second, long].into_iter().chain(shortened) {
         assert!(crate::fsops::is_partial_name(OsStr::from_bytes(&name)));
     }
+}
+
+/// A long multi-byte UTF-8 name round-trips, and its temporary name stays
+/// valid UTF-8 within the name limit.
+#[test]
+fn long_utf8_names_extract() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    // 84 three-byte characters: 252 bytes.
+    let name = "€".repeat(84);
+    fs::write(source.join(&name), b"euro").unwrap();
+    let bytes = pack(&[], std::slice::from_ref(&source), Compression::Zstd);
+    let out = dir.path().join("out");
+    extract_bytes(&bytes, &out).unwrap();
+    assert_eq!(fs::read(out.join(&name)).unwrap(), b"euro");
+    assert_eq!(walk(&out), [PathBuf::from(&name)]);
 }

@@ -46,8 +46,9 @@ In particular:
 
 <a id="relationship-to-rsync-350"></a>
 
-Syq's own commands follow a symlink only in a path you supply, and only when you
-ask; links found inside a directory are never followed. (`syq rsync` instead
+Syq's own commands follow a symlink only in a path you supply, and, except for
+`syq pack` (described below the table), only when you ask; links found inside a
+directory are never followed. (`syq rsync` instead
 follows the rule from
 [rsync 3.5.0's security design](https://github.com/RsyncProject/rsync/blob/v3.5.0/SECURITY.md#symlink-race-safe-path-resolution):
 it follows a link in a supplied path that root or the running user owns. With
@@ -68,6 +69,13 @@ owner made it, since such a link could send a copy anywhere you can write.
 This is the rule Linux's `fs.protected_symlinks` applies to every program;
 syq applies it on every system, also in copies through an enrollment or a
 receiving name. See [Symlinks](copy-files.md#symlinks) for examples.
+
+[`syq pack`](commands/pack.md) follows links in the directory paths you give
+it without being asked, as `tar` does: a named source's directory, a
+`--srcs-in` directory, the directory `-o` writes into, and `--into`. It
+applies the same rule for shared sticky directories. Links inside the packed
+directories, and a link you name as a source, are packed as links, and
+extraction never writes through a link it finds in the destination.
 
 <a id="limits-to-keep-in-mind"></a>
 <a id="privileged-copies-and-hard-links"></a>

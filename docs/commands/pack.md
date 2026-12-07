@@ -45,10 +45,27 @@ syq pack <COMMAND>
 
 Name a file, directory or link to pack it under its own name, as
 [`syq cp`](cp.md) does; `--srcs-in DIR` packs a directory's contents instead.
-Symbolic links are packed as links and never followed. FIFOs, sockets and
-devices stop the command with an error that names them, and so does a file
-that changes size while it is being packed. Written to a file, the pack
-replaces it only once it's complete.
+Symbolic links are packed as links and never followed, including a link you
+name, which `syq cp` would refuse or, with `--follow-src`, copy the target of.
+FIFOs, sockets and devices stop the command with an error that names them, and
+so does a file that changes size while it is being packed. A file that another
+program rewrites at the same size while it is being packed isn't detected: the
+pack holds whatever was read, possibly part old and part new.
+
+Links in the directories you name, such as `--srcs-in DIR` or the directory
+`-o` writes into, are followed, except one that another user made in a shared
+sticky directory such as `/tmp` (see
+[Which symlinks are followed?](../security.md#which-symlinks-are-followed)).
+
+Written to a file, the pack replaces it only once it's complete, and keeps the
+replaced file's permissions, without set-user-ID, set-group-ID or sticky bits;
+a new pack gets the usual permissions for a new file. Until then it is written
+privately as `.NAME.syq-tmp.RANDOM` beside the file, which an interrupted
+command can leave behind; remove it with
+[`syq clean-partials`](clean-partials.md). The pack never replaces a
+directory, FIFO, socket or device, and never includes itself or the file it
+replaces, so you can write it inside the tree you pack; naming that file as a
+source is an error.
 
 zstd compression suits most data; `lz4` uses less CPU and compresses less,
 and `none` stores the data as it is.
@@ -76,14 +93,22 @@ syq pack create [OPTIONS] --output <PACK> <SOURCE|--srcs-in <DIR>>
 
 ## syq pack extract
 
-Extraction recreates the pack's entries inside the directory, creating it if
-needed. Each file is written under a temporary name, `.NAME.syq-tmp.RANDOM`,
-and renamed into place only after its checksum matches, so it replaces a
-file or symbolic link already at its name but never a directory. An
+Extraction checks that the input is a pack, then recreates the pack's entries
+inside the directory, creating it and any missing parents. Links in the
+directory's path are followed as they are for `pack create`. Each file is
+written under a temporary name, `.NAME.syq-tmp.RANDOM`, and renamed into place
+only after its checksum matches, so it replaces a file or symbolic link
+already at its name but never a directory, FIFO, socket or device. An
 interrupted extraction can leave temporary files; remove them with
-[`syq clean-partials`](clean-partials.md). New files and directories get the
+[`syq clean-partials`](clean-partials.md), which leaves temporary symbolic
+links of the same form for you to delete. New files and directories get the
 pack's permissions, limited by your umask; directories that already exist
 keep their own.
+
+On a filesystem that ignores case, as macOS's usually does, two entries such
+as `Foo` and `foo` would be one file or directory. Extraction stops at the
+second with an error that names both, rather than let it replace or merge with
+the first.
 
 Extraction refuses a pack whose entries could land outside the directory: an
 absolute path, a `..` component, the same path twice, or an entry beneath a

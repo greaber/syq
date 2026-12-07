@@ -112,3 +112,71 @@ fn pack_refuses_a_fifo_without_waiting_for_a_writer() {
     assert!(stderr_of(&output).contains("src/dir/pipe: it is a FIFO"));
     assert!(!t.path("out.syqpack").exists());
 }
+
+/// Naming many files, as a shell pattern does, holds one directory open at
+/// a time rather than one for each file.
+#[test]
+fn pack_names_more_files_than_the_descriptor_limit() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("many")).unwrap();
+    let names: Vec<String> = (0..400)
+        .map(|index| format!("many/{index:03}.jpg"))
+        .collect();
+    for name in &names {
+        fs::write(t.path(name), name.as_bytes()).unwrap();
+    }
+    let mut args = vec!["create", "-o", "many.syqpack"];
+    args.extend(names.iter().map(String::as_str));
+    let mut command = pack_command(&t, &args);
+    set_child_nofile_limit(&mut command, 256);
+    assert_output_ok(&command.run().unwrap());
+    let listed = pack_command(&t, &["list", "many.syqpack"]).run().unwrap();
+    assert_output_ok(&listed);
+    assert_eq!(listed.stdout.split(|byte| *byte == b'\n').count(), 401);
+}
+
+/// A write error that only shows when the file is closed, as on NFS,
+/// fails the command before the file replaces anything.
+#[test]
+fn pack_delayed_write_errors_replace_nothing() {
+    let t = Tmp::new();
+    tree(&t);
+    fs::write(t.path("victim.syqpack"), b"old pack").unwrap();
+    let created = pack_command(&t, &["create", "src", "-o", "victim.syqpack"])
+        .env("SYQ_TEST_FAIL_WRITER_CLOSE", "victim")
+        .run()
+        .unwrap();
+    assert_eq!(created.status.code(), Some(1), "{}", stderr_of(&created));
+    assert!(stderr_of(&created).contains("victim.syqpack"));
+    assert_eq!(fs::read(t.path("victim.syqpack")).unwrap(), b"old pack");
+    assert_eq!(
+        fs::read_dir(t.path("")).unwrap().count(),
+        2,
+        "a temporary file was left"
+    );
+
+    assert_output_ok(
+        &pack_command(&t, &["create", "src", "-o", "whole.syqpack"])
+            .run()
+            .unwrap(),
+    );
+    fs::create_dir_all(t.path("out/src/dir/sub")).unwrap();
+    fs::write(t.path("out/src/dir/sub/tiny"), b"old").unwrap();
+    let extracted = pack_command(&t, &["extract", "whole.syqpack", "--into", "out"])
+        .env("SYQ_TEST_FAIL_WRITER_CLOSE", "sub/tiny")
+        .run()
+        .unwrap();
+    assert_eq!(
+        extracted.status.code(),
+        Some(1),
+        "{}",
+        stderr_of(&extracted)
+    );
+    assert!(stderr_of(&extracted).contains("src/dir/sub/tiny"));
+    assert_eq!(fs::read(t.path("out/src/dir/sub/tiny")).unwrap(), b"old");
+    assert_eq!(
+        fs::read_dir(t.path("out/src/dir/sub")).unwrap().count(),
+        1,
+        "a temporary file was left"
+    );
+}

@@ -6,9 +6,12 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Arg, ArgAction, ArgGroup, Command};
-use std::ffi::OsString;
-use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::ffi::{CStr, CString, OsString};
+use std::fs::File;
+use std::io::{self, IsTerminal, Read};
+use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 mod create;
 mod extract;
@@ -159,6 +162,118 @@ fn open_input(path: &std::path::Path) -> Result<Box<dyn Read>> {
     Ok(Box::new(file))
 }
 
+/// A file's device and inode.
+pub(crate) type Identity = (u64, u64);
+
+pub(crate) fn identity(stat: &libc::stat) -> Identity {
+    (crate::sys::stat_dev(stat), stat.st_ino)
+}
+
+pub(crate) fn fstat(fd: RawFd) -> io::Result<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat writes a complete stat on success.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() })
+}
+
+/// `name` in the directory `parent`, not following a symbolic link.
+pub(crate) fn stat_at(parent: RawFd, name: &CStr) -> io::Result<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstatat writes a complete stat on success.
+    let result = unsafe {
+        libc::fstatat(
+            parent,
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() })
+}
+
+/// The `DT_*` type of a file mode.
+pub(crate) fn directory_type(mode: u32) -> u8 {
+    match mode & crate::sys::MODE_TYPE_MASK {
+        crate::sys::MODE_REGULAR => libc::DT_REG,
+        crate::sys::MODE_DIRECTORY => libc::DT_DIR,
+        crate::sys::MODE_SYMLINK => libc::DT_LNK,
+        crate::sys::MODE_FIFO => libc::DT_FIFO,
+        crate::sys::MODE_SOCKET => libc::DT_SOCK,
+        crate::sys::MODE_CHAR => libc::DT_CHR,
+        crate::sys::MODE_BLOCK => libc::DT_BLK,
+        _ => libc::DT_UNKNOWN,
+    }
+}
+
+/// A file that is neither a regular file, a directory nor a symbolic
+/// link, described for messages.
+pub(crate) fn special_kind(kind: u8) -> &'static str {
+    match kind {
+        libc::DT_FIFO => "a FIFO",
+        libc::DT_SOCK => "a socket",
+        libc::DT_CHR => "a character device",
+        libc::DT_BLK => "a block device",
+        _ => "not a file, directory or symbolic link",
+    }
+}
+
+/// What a file being published would replace at its name.
+pub(crate) enum Existing {
+    Missing,
+    /// A regular file or a symbolic link, which publication replaces.
+    Replaceable(libc::stat),
+    Directory(libc::stat),
+    /// A FIFO, socket or device, which is never replaced.
+    Special(libc::stat, &'static str),
+}
+
+pub(crate) fn existing_at(parent: RawFd, name: &CStr) -> io::Result<Existing> {
+    let stat = match stat_at(parent, name) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Existing::Missing),
+        Err(error) => return Err(error),
+    };
+    Ok(match directory_type(crate::sys::stat_mode(&stat)) {
+        libc::DT_REG | libc::DT_LNK => Existing::Replaceable(stat),
+        libc::DT_DIR => Existing::Directory(stat),
+        other => Existing::Special(stat, special_kind(other)),
+    })
+}
+
+/// Open a directory named by a path the caller gave. Symbolic links in the
+/// path are followed as the kernel follows them, except a link that another
+/// user owns in a sticky directory anyone can write to, such as /tmp, which
+/// is refused: that link could lead anywhere its owner chose.
+pub(crate) fn open_caller_directory(path: &Path) -> Result<File> {
+    let real = crate::rooted::canonicalize_following_protected(path);
+    real.and_then(|real| open_real_directory(&real))
+        .map_err(|error| not_a_directory(error, path))
+}
+
+/// Open a directory at a path with no symbolic links in it.
+pub(crate) fn open_real_directory(real: &Path) -> io::Result<File> {
+    let real = CString::new(real.as_os_str().as_bytes())?;
+    crate::sys::open_at(
+        libc::AT_FDCWD,
+        &real,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )
+}
+
+pub(crate) fn not_a_directory(error: io::Error, path: &Path) -> anyhow::Error {
+    if error.raw_os_error() == Some(libc::ENOTDIR) {
+        anyhow::anyhow!("{} is not a directory", path.display())
+    } else {
+        anyhow::Error::new(error).context(format!("cannot open directory {}", path.display()))
+    }
+}
+
 /// Temporary names beside a final name, in the `.NAME.syq-tmp.RANDOM` form
 /// that `syq clean-partials` removes. One random seed per process keeps
 /// per-file names unpredictable without a system call for each.
@@ -175,7 +290,38 @@ impl TempNames {
         Ok(Self { seed, counter: 0 })
     }
 
-    pub(crate) fn next(&mut self, name: &[u8]) -> Vec<u8> {
+    /// Make a temporary name beside `name` in the directory `parent` with
+    /// `create`, which fails with `AlreadyExists` when the name is taken.
+    /// The name fits the common 255-byte limit, or the directory's smaller
+    /// one once a longer name has been refused.
+    pub(crate) fn create<T>(
+        &mut self,
+        parent: RawFd,
+        name: &[u8],
+        mut create: impl FnMut(&CStr) -> io::Result<T>,
+    ) -> io::Result<(T, CString)> {
+        let mut limit = crate::sys::COMMON_NAME_MAX;
+        loop {
+            let temporary = CString::new(self.next(name, limit)).expect("names have no NUL");
+            match create(&temporary) {
+                Ok(made) => return Ok((made, temporary)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                    let actual = name_max(parent);
+                    if actual >= limit {
+                        return Err(error);
+                    }
+                    limit = actual;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// The next temporary name for `name`, at most `limit` bytes long where
+    /// the limit leaves room for the marker and the random suffix. A
+    /// shortened UTF-8 name keeps whole characters.
+    pub(crate) fn next(&mut self, name: &[u8], limit: usize) -> Vec<u8> {
         const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
         let mut random = self.seed;
         for (byte, count) in random.iter_mut().zip(self.counter.to_le_bytes()) {
@@ -186,8 +332,7 @@ impl TempNames {
             .iter()
             .fold(0u128, |bits, byte| (bits << 8) | u128::from(*byte));
         let marker = crate::fsops::PARTIAL_MARKER.as_bytes();
-        // Keep the whole name within the common 255-byte limit.
-        let keep = name.len().min(255 - 1 - marker.len() - 16);
+        let keep = crate::fsops::safe_prefix_len(name, limit.saturating_sub(1 + marker.len() + 16));
         let mut temporary = Vec::with_capacity(1 + keep + marker.len() + 16);
         temporary.push(b'.');
         temporary.extend_from_slice(&name[..keep]);
@@ -199,4 +344,14 @@ impl TempNames {
         );
         temporary
     }
+}
+
+/// The longest name the directory `parent` takes.
+fn name_max(parent: RawFd) -> usize {
+    // SAFETY: fpathconf only inspects the descriptor.
+    let limit = unsafe { libc::fpathconf(parent, libc::_PC_NAME_MAX) };
+    usize::try_from(limit)
+        .ok()
+        .filter(|limit| *limit > 0)
+        .unwrap_or(crate::sys::COMMON_NAME_MAX)
 }

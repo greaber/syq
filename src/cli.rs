@@ -3428,6 +3428,13 @@ mod native_sdk_inventory_tests {
             .collect()
     }
 
+    fn pack_command(name: &str) -> clap::Command {
+        crate::pack::command_for_help()
+            .find_subcommand(name)
+            .expect("syq pack has the subcommand")
+            .clone()
+    }
+
     #[test]
     fn every_native_option_has_an_sdk_disposition() {
         let inventory: Inventory =
@@ -3441,6 +3448,9 @@ mod native_sdk_inventory_tests {
             ("map", NativeMapCommand::command()),
             ("find", NativeFindCommand::command()),
             ("ls", NativeFindCommand::command()),
+            ("pack create", pack_command("create")),
+            ("pack extract", pack_command("extract")),
+            ("pack list", pack_command("list")),
         ];
         assert_eq!(
             inventory.commands.keys().cloned().collect::<BTreeSet<_>>(),

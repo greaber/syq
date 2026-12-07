@@ -810,7 +810,9 @@ fn management_candidates(
                 .collect());
         }
     }
-    if context.positional_count != 0 {
+    // `pack create` takes any number of sources.
+    let repeated = (command, meta.get_name()) == ("pack", "create");
+    if context.positional_count != 0 && !repeated {
         return Ok(Vec::new());
     }
     let subcommands = subcommand_candidates(&meta, current);

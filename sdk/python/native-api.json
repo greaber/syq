@@ -265,6 +265,44 @@
         "null"
       ],
       "follow_up": []
+    },
+    "pack create": {
+      "sdk": "raw_only",
+      "python": [],
+      "internal": [],
+      "aliases": {},
+      "raw_only": [
+        "srcs-in",
+        "output",
+        "compress",
+        "help",
+        "help-all"
+      ],
+      "follow_up": []
+    },
+    "pack extract": {
+      "sdk": "raw_only",
+      "python": [],
+      "internal": [],
+      "aliases": {},
+      "raw_only": [
+        "into",
+        "help",
+        "help-all"
+      ],
+      "follow_up": []
+    },
+    "pack list": {
+      "sdk": "raw_only",
+      "python": [],
+      "internal": [],
+      "aliases": {},
+      "raw_only": [
+        "null",
+        "help",
+        "help-all"
+      ],
+      "follow_up": []
     }
   }
 }

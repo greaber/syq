@@ -497,7 +497,103 @@ fn copy_exact(
 enum Body {
     Plain(BufReader<Box<dyn Read>>),
     Zstd(BufReader<zstd::stream::read::Decoder<'static, BufReader<Box<dyn Read>>>>),
-    Lz4(BufReader<lz4::Decoder<BufReader<Box<dyn Read>>>>),
+    Lz4(BufReader<Lz4Frame<BufReader<Box<dyn Read>>>>),
+}
+
+/// Decompresses one LZ4 frame, consuming exactly the frame's bytes from
+/// `input`, so that whatever follows the frame stays in `input` to be
+/// found. `lz4::Decoder` reads ahead into a buffer of its own, which can
+/// hold, and then drop, bytes after the frame.
+struct Lz4Frame<R: BufRead> {
+    context: Lz4Context,
+    input: R,
+    complete: bool,
+}
+
+struct Lz4Context(lz4::liblz4::LZ4FDecompressionContext);
+
+impl Drop for Lz4Context {
+    fn drop(&mut self) {
+        // SAFETY: the context was created in `Lz4Frame::new` and is freed
+        // once.
+        unsafe { lz4::liblz4::LZ4F_freeDecompressionContext(self.0) };
+    }
+}
+
+impl<R: BufRead> Lz4Frame<R> {
+    fn new(input: R) -> io::Result<Self> {
+        let mut context = Lz4Context(lz4::liblz4::LZ4FDecompressionContext(std::ptr::null_mut()));
+        // SAFETY: the call initializes the context, which `Lz4Context`
+        // frees, as it frees a null one, whatever the call returns.
+        let code = unsafe {
+            lz4::liblz4::LZ4F_createDecompressionContext(&mut context.0, lz4::liblz4::LZ4F_VERSION)
+        };
+        lz4_result(code)?;
+        Ok(Self {
+            context,
+            input,
+            complete: false,
+        })
+    }
+
+    /// The input after the frame, once the frame is complete.
+    fn finish(self) -> Option<R> {
+        self.complete.then_some(self.input)
+    }
+}
+
+fn lz4_result(code: usize) -> io::Result<usize> {
+    // SAFETY: both functions only inspect the code.
+    unsafe {
+        if lz4::liblz4::LZ4F_isError(code) != 0 {
+            let name = std::ffi::CStr::from_ptr(lz4::liblz4::LZ4F_getErrorName(code));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("LZ4 error: {}", name.to_string_lossy()),
+            ));
+        }
+    }
+    Ok(code)
+}
+
+impl<R: BufRead> Read for Lz4Frame<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.complete || output.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let input = self.input.fill_buf()?;
+            let ended = input.is_empty();
+            let mut read = input.len();
+            let mut written = output.len();
+            // SAFETY: the sizes describe the two buffers, and LZ4F reports
+            // how much of each it used.
+            let hint = lz4_result(unsafe {
+                lz4::liblz4::LZ4F_decompress(
+                    self.context.0,
+                    output.as_mut_ptr(),
+                    &mut written,
+                    input.as_ptr(),
+                    &mut read,
+                    std::ptr::null(),
+                )
+            })?;
+            self.input.consume(read);
+            self.complete = hint == 0;
+            if written > 0 || self.complete {
+                return Ok(written);
+            }
+            if ended {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the LZ4 decoder stopped making progress",
+                ));
+            }
+        }
+    }
 }
 
 impl Read for Body {
@@ -531,10 +627,9 @@ impl Body {
             }
             Self::Lz4(mut input) => {
                 at_end(&mut input)?;
-                let (mut raw, complete) = input.into_inner().finish();
-                if complete.is_err() {
+                let Some(mut raw) = input.into_inner().finish() else {
                     bail!(TRUNCATED);
-                }
+                };
                 at_end(&mut raw)
             }
         }
@@ -605,10 +700,9 @@ impl PackReader {
                 decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
                 Body::Zstd(BufReader::with_capacity(IO_BUFFER, decoder))
             }
-            Compression::Lz4 => Body::Lz4(BufReader::with_capacity(
-                IO_BUFFER,
-                lz4::Decoder::new(input)?,
-            )),
+            Compression::Lz4 => {
+                Body::Lz4(BufReader::with_capacity(IO_BUFFER, Lz4Frame::new(input)?))
+            }
         };
         let mut stream = blake3::Hasher::new();
         stream.update(&prelude);
