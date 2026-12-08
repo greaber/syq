@@ -335,15 +335,19 @@ order, which syq says when it happens.
 
 **Interrupted copies.** While such a copy runs, syq records how far it has
 got in `syq/s3` under your cache directory (`$XDG_CACHE_HOME`, or
-`~/.cache`). Running the same command again from the same directory
-continues where the interrupted run stopped: the objects it finished are not
-checked or copied again. A copy between services also continues each unfinished
-multipart upload from the parts the destination already holds, unless the
-source object has changed since. The record is removed once the copy
-succeeds. If syq cannot write it, syq says so once and copies without it.
-Objects the interrupted run finished are checked again only by the next
-complete run. If you abandon an interrupted copy, remove its unfinished
-uploads with provider tools or a lifecycle rule.
+`~/.cache`). Running the same command again from the same directory, with
+the same ignore rules, credentials and inventory report, continues where the
+interrupted run stopped: the objects it finished are not checked or copied
+again, and a destination object it found for `--prune` to delete is deleted
+only if the source still lacks it. A copy between services also continues
+each unfinished multipart upload from the parts the destination already
+holds, unless the source object or the attributes it gives the destination
+have changed since. The record is removed once the copy succeeds. If syq
+cannot write it, syq says so once and copies without it. Copies with
+`--into-new` or `--as-new` keep no record, since a rerun finds their
+destination already there. Objects the interrupted run finished are checked
+again only by the next complete run. If you abandon an interrupted copy,
+remove its unfinished uploads with provider tools or a lifecycle rule.
 
 **Shards.** To divide a copy between machines, run the same command on each
 with `--shard K/N`, for each K from 1 to N:
@@ -354,9 +358,10 @@ syq cp --from s3://data/logs --to r2://backup/logs --shard 3/16
 ```
 
 Each name directly under the source prefix, an object or a subprefix with
-everything beneath it, belongs to one shard, chosen by a hash of the name.
-The N commands together copy every object once, whenever and wherever each
-runs, and need nothing from one another. A shard lists the names directly
+everything beneath it, belongs to one shard, chosen by a hash of the name; an
+object and a subprefix of the same name belong to the same shard. The N
+commands together copy every object once, whenever and wherever each runs,
+and need nothing from one another. A shard lists the names directly
 under the prefix, then only the subprefixes it owns; with `--prune` it
 deletes only destination objects under its own names. Shards are even when
 the prefix holds many names of similar size. A prefix with a few large
@@ -377,10 +382,11 @@ syq cp --from s3://data --to r2://backup \
 `MANIFEST` is the report's `manifest.json`: in a bucket of the source's
 service, as `PREFIX://BUCKET/KEY`, whose data files syq reads from the same
 bucket, or a local file, whose data files syq reads from the same directory
-by their file names. The report must be in CSV format and include the `Size`
-field. Syq copies the latest version of each object it lists under the
-source prefix, skips delete markers, and reads the data files as they arrive,
-without writing them to disk. Objects created after the report was made are
+by their file names; they must be regular files there, not symlinks. The
+report must be in CSV format and include the `Size` field. Syq copies the
+latest version of each object it lists under the source prefix, skips delete
+markers, and reads the data files as they arrive, without writing them to
+disk. Objects created after the report was made are
 not copied. Inventory reports are not sorted by key, so each destination
 object is checked with a HEAD request, and `--prune` and
 `--s3-directory-markers=empty` are unavailable. With `--shard`, each shard

@@ -18,6 +18,9 @@ use tokio::sync::mpsc;
 
 /// Manifests are small; refuse anything far larger than any report needs.
 const MANIFEST_LIMIT: u64 = 64 << 20;
+/// The longest row read; a longer one is refused rather than held. A key is
+/// at most 1,024 bytes, three times that URL-encoded.
+const ROW_LIMIT: usize = 1 << 20;
 /// Rows read ahead of the copy, in batches of [`BATCH`].
 const BATCHES_AHEAD: usize = 4;
 const BATCH: usize = 1000;
@@ -75,6 +78,11 @@ pub(super) struct Manifest {
     pub columns: Columns,
     /// The data files' keys.
     pub files: Vec<String>,
+    /// What identifies this report for a copy's recovery record: the
+    /// manifest's contents, which name each data file's MD5 checksum, and
+    /// for a local report each data file's size and modification time, so
+    /// that a replaced report starts a copy afresh.
+    pub identity: Vec<u8>,
 }
 
 pub(super) fn parse_manifest(text: &[u8]) -> Result<Manifest> {
@@ -122,6 +130,7 @@ pub(super) fn parse_manifest(text: &[u8]) -> Result<Manifest> {
         source_bucket: raw.source_bucket,
         columns,
         files: raw.files.into_iter().map(|file| file.key).collect(),
+        identity: blake3::hash(text).as_bytes().to_vec(),
     })
 }
 
@@ -233,15 +242,34 @@ pub(super) async fn read_manifest(
     let text = match location {
         Location::Local(path) => {
             let path = path.clone();
-            tokio::task::spawn_blocking(move || {
+            return tokio::task::spawn_blocking(move || {
                 let file = std::fs::File::open(&path).with_context(|| {
                     format!("open the S3 inventory manifest {}", path.display())
                 })?;
                 let mut text = Vec::new();
                 file.take(MANIFEST_LIMIT).read_to_end(&mut text)?;
-                Ok::<_, anyhow::Error>(text)
+                let mut manifest = parse_manifest(&text)?;
+                // Data files beside the manifest, as they stand now.
+                let mut identity = blake3::Hasher::new();
+                identity.update(&manifest.identity);
+                let directory = data_directory(&path)?;
+                for file in &manifest.files {
+                    let metadata = directory
+                        .metadata(&data_file(file)?)
+                        .with_context(|| format!("the S3 inventory data file {file:?}"))?;
+                    for value in [
+                        metadata.len as i64,
+                        metadata.mtime,
+                        i64::from(metadata.mtime_nsec),
+                        metadata.ino as i64,
+                    ] {
+                        identity.update(&value.to_le_bytes());
+                    }
+                }
+                manifest.identity = identity.finalize().as_bytes().to_vec();
+                Ok(manifest)
             })
-            .await??
+            .await?;
         }
         Location::Bucket { bucket, key } => {
             let output = client
@@ -263,6 +291,24 @@ pub(super) async fn read_manifest(
         }
     };
     parse_manifest(&text)
+}
+
+/// The directory of a local manifest, where its data files are.
+fn data_directory(manifest: &std::path::Path) -> Result<crate::rooted::Root> {
+    let directory = match manifest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    crate::rooted::Root::open(directory)
+        .with_context(|| format!("open the S3 inventory directory {}", directory.display()))
+}
+
+/// A data file of a local report: the file name of its key.
+fn data_file(key: &str) -> Result<crate::rooted::RelativePath> {
+    let name = std::path::Path::new(key)
+        .file_name()
+        .with_context(|| format!("the S3 inventory data file {key:?} has no name"))?;
+    crate::rooted::RelativePath::new(std::os::unix::ffi::OsStrExt::as_bytes(name))
 }
 
 /// The rows of one data file, numbered from 0 in the file's order, as they
@@ -315,18 +361,16 @@ impl Rows {
         let mut tasks = Vec::new();
         let source: Box<dyn FnOnce() -> Result<Box<dyn Read + Send>> + Send> = match location {
             Location::Local(manifest) => {
-                let file_name = std::path::Path::new(file)
-                    .file_name()
-                    .with_context(|| format!("the S3 inventory data file {file:?} has no name"))?;
-                let path = manifest
-                    .parent()
-                    .unwrap_or(std::path::Path::new("."))
-                    .join(file_name);
+                let name = data_file(file)?;
+                let manifest = manifest.clone();
+                let file = file.to_owned();
                 Box::new(move || {
-                    let file = std::fs::File::open(&path).with_context(|| {
-                        format!("open the S3 inventory data file {}", path.display())
-                    })?;
-                    Ok(Box::new(file) as Box<dyn Read + Send>)
+                    // Only a regular file in the manifest's directory, never
+                    // a symlink out of it.
+                    let opened = data_directory(&manifest)?
+                        .open_regular_read(&name)
+                        .with_context(|| format!("open the S3 inventory data file {file:?}"))?;
+                    Ok(Box::new(opened) as Box<dyn Read + Send>)
                 })
             }
             Location::Bucket { bucket, .. } => {
@@ -384,9 +428,17 @@ impl Rows {
                 let mut batch = Vec::with_capacity(BATCH);
                 loop {
                     line.clear();
-                    if lines.read_until(b'\n', &mut line)? == 0 {
+                    let read = (&mut lines)
+                        .take(ROW_LIMIT as u64 + 1)
+                        .read_until(b'\n', &mut line)?;
+                    if read == 0 {
                         break;
                     }
+                    anyhow::ensure!(
+                        line.len() <= ROW_LIMIT || line.ends_with(b"\n"),
+                        "row {} of the S3 inventory data file {name:?} is longer than {ROW_LIMIT} bytes",
+                        number + 1
+                    );
                     let text = std::str::from_utf8(&line)
                         .context("an S3 inventory row is not UTF-8")?
                         .trim_end_matches(['\n', '\r']);
@@ -562,5 +614,53 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn local_data_files_are_regular_files_beside_the_manifest_with_bounded_rows() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let report = temp.path().join("report");
+        std::fs::create_dir(&report).unwrap();
+        let manifest_path = report.join("manifest.json");
+        std::fs::write(&manifest_path, MANIFEST).unwrap();
+        let manifest = parse_manifest(MANIFEST.as_bytes()).unwrap();
+        let client = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .build(),
+        );
+        let location = Location::Local(manifest_path);
+        let read = |name: &str| {
+            let (client, location, manifest, name) = (
+                client.clone(),
+                location.clone(),
+                manifest.clone(),
+                name.to_owned(),
+            );
+            async move {
+                let mut rows = Rows::start(client, &location, &manifest, &name)?;
+                let mut count = 0;
+                while rows.next().await?.is_some() {
+                    count += 1;
+                }
+                Ok::<_, anyhow::Error>(count)
+            }
+        };
+        // A symlink beside the manifest is not followed out of its directory.
+        let outside = temp.path().join("outside.csv");
+        std::fs::write(
+            &outside,
+            "\"source\",\"a\",\"\",\"true\",\"false\",\"1\",\"\",\"e\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, report.join("linked.csv")).unwrap();
+        assert!(read("inv/linked.csv").await.is_err());
+        // A row past the limit is refused rather than held.
+        let long = format!("\"source\",\"{}\"\n", "k".repeat(ROW_LIMIT));
+        std::fs::write(report.join("long.csv"), long).unwrap();
+        let error = read("inv/long.csv").await.unwrap_err();
+        assert!(format!("{error:#}").contains("longer than"), "{error:#}");
+        std::fs::write(report.join("plain.csv"), std::fs::read(&outside).unwrap()).unwrap();
+        assert_eq!(read("inv/plain.csv").await.unwrap(), 1);
     }
 }

@@ -4,22 +4,24 @@
 //! The copy handles keys in one order ([`Position`]), many at once. The
 //! record holds the position up to which everything is finished, the ranges
 //! after it that are finished too, the destination keys found to need
-//! deletion (`--prune` deletes them only once the whole copy succeeded), and
-//! the multipart uploads a copy between services left unfinished.
+//! deletion (`--prune` deletes them only once the whole copy succeeded, and
+//! a rerun checks them against the source again first), and the multipart
+//! uploads a copy between services left unfinished.
 //!
 //! The record is optional, like every S3 recovery record ([`super::state`]):
 //! when it cannot be opened, read or written, the copy warns once and goes on
 //! without it. Only a record another running copy holds stops the copy. It
 //! lives in an SQLite database in write-ahead mode beside the other records,
 //! named by a hash of the copy's identity, and is removed when the copy
-//! succeeds. Credentials and header values are never written to it.
+//! succeeds, even if writing it failed along the way. Credentials and header
+//! values are never written to it.
 use crate::lock_file::LockFile;
 use crate::rooted::{RelativePath, Root};
 use anyhow::{Context, Result};
 use std::{collections::BTreeMap, sync::Arc};
 
-/// The format of the database. A later version that changes it must still
-/// read this one, or leave it alone and start over.
+/// The format of the database, as its `user_version`. A later version that
+/// changes it must still read this one, or leave it alone and start over.
 const SCHEMA: i64 = 1;
 
 /// A place in a copy's order: a stream of keys (`major`), such as one source
@@ -31,6 +33,16 @@ pub(super) struct Position {
     pub minor: String,
 }
 
+/// A destination object an earlier run found absent from the source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Pruned {
+    pub key: String,
+    pub size: u64,
+    /// The source key whose absence made it one: a rerun deletes it only if
+    /// that is still absent.
+    pub source: String,
+}
+
 /// What an earlier run of the same copy finished.
 #[derive(Debug, Default)]
 pub(super) struct Resume {
@@ -38,8 +50,8 @@ pub(super) struct Resume {
     pub through: Option<Position>,
     /// Further finished ranges: after the first position, through the second.
     pub ranges: Vec<(Position, Position)>,
-    /// Destination keys found absent from the source, with their sizes.
-    pub prune: Vec<(String, u64)>,
+    /// Destination objects to delete once the copy succeeds.
+    pub prune: Vec<Pruned>,
 }
 
 impl Resume {
@@ -62,6 +74,9 @@ pub(super) struct RelayUpload {
     pub upload_id: String,
     /// The source object's ETag that every part's read named.
     pub source_etag: String,
+    /// A hash of the attributes the upload gives the destination object:
+    /// its metadata, content headers, tags and storage class.
+    pub fingerprint: String,
     pub size: u64,
     pub part_size: u64,
     /// Parts the destination acknowledged, by number.
@@ -77,7 +92,9 @@ pub(super) struct RecordedPart {
 }
 
 struct Open {
-    connection: rusqlite::Connection,
+    /// `None` once writing failed: the copy goes on without a record, but
+    /// keeps the lock and removes the stale record if it succeeds.
+    connection: Option<rusqlite::Connection>,
     root: Arc<Root>,
     name: String,
     _lock: LockFile,
@@ -85,6 +102,14 @@ struct Open {
 
 pub(super) struct Checkpoint {
     open: std::sync::Mutex<Option<Open>>,
+}
+
+fn optional<T>(result: rusqlite::Result<T>) -> rusqlite::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 impl Checkpoint {
@@ -122,18 +147,22 @@ impl Checkpoint {
 
     /// Whether the copy is keeping a record.
     pub fn active(&self) -> bool {
-        self.open.lock().unwrap().is_some()
+        self.open
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|open| open.connection.is_some())
     }
 
     /// Run `operation` on the record. A failure stops recording for the
     /// rest of the copy, with one warning, and gives `None`.
     fn with<T>(&self, operation: impl FnOnce(&mut rusqlite::Connection) -> Result<T>) -> Option<T> {
         let mut open = self.open.lock().unwrap();
-        let result = operation(&mut open.as_mut()?.connection);
-        match result {
+        let connection = open.as_mut()?.connection.as_mut()?;
+        match operation(connection) {
             Ok(value) => Some(value),
             Err(error) => {
-                *open = None;
+                open.as_mut().unwrap().connection = None;
                 super::state::warn(&format!("{error:#}"));
                 None
             }
@@ -143,18 +172,16 @@ impl Checkpoint {
     /// What an earlier run of this copy finished.
     pub fn resume(&self) -> Resume {
         self.with(|db| {
-            let through = db
-                .query_row("SELECT major, minor FROM position WHERE id = 0", [], |row| {
+            let through = optional(db.query_row(
+                "SELECT major, minor FROM position WHERE id = 0",
+                [],
+                |row| {
                     Ok(Position {
                         major: row.get::<_, i64>(0)? as u64,
                         minor: row.get(1)?,
                     })
-                })
-                .map(Some)
-                .or_else(|error| match error {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    error => Err(error),
-                })?;
+                },
+            ))?;
             let mut ranges = db.prepare(
                 "SELECT after_major, after_minor, through_major, through_minor FROM finished ORDER BY after_major, after_minor",
             )?;
@@ -172,9 +199,15 @@ impl Checkpoint {
                     ))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
-            let mut prune = db.prepare("SELECT key, size FROM prune ORDER BY key")?;
+            let mut prune = db.prepare("SELECT key, size, source FROM prune ORDER BY key")?;
             let prune = prune
-                .query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)))?
+                .query_map([], |row| {
+                    Ok(Pruned {
+                        key: row.get(0)?,
+                        size: row.get::<_, i64>(1)? as u64,
+                        source: row.get(2)?,
+                    })
+                })?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(Resume {
                 through,
@@ -192,7 +225,7 @@ impl Checkpoint {
         &self,
         through: Option<&Position>,
         ranges: &[(Position, Position)],
-        prune: &[(String, u64)],
+        prune: &[Pruned],
     ) {
         self.with(|db| {
             let transaction = db.transaction()?;
@@ -216,10 +249,14 @@ impl Checkpoint {
                         through.minor
                     ])?;
                 }
-                let mut insert =
-                    transaction.prepare("INSERT OR REPLACE INTO prune (key, size) VALUES (?1, ?2)")?;
-                for (key, size) in prune {
-                    insert.execute(rusqlite::params![key, *size as i64])?;
+                let mut insert = transaction
+                    .prepare("INSERT OR REPLACE INTO prune (key, size, source) VALUES (?1, ?2, ?3)")?;
+                for pruned in prune {
+                    insert.execute(rusqlite::params![
+                        pruned.key,
+                        pruned.size as i64,
+                        pruned.source
+                    ])?;
                 }
             }
             transaction.commit()?;
@@ -227,26 +264,37 @@ impl Checkpoint {
         });
     }
 
+    /// Forget the copy's progress and the deletions it found, which a rerun
+    /// must find again: its order turned out unreliable, or the plan was
+    /// refused. Unfinished uploads stay, checked again when continued.
+    pub fn reset_progress(&self) {
+        self.with(|db| {
+            db.execute_batch(
+                "BEGIN; DELETE FROM position; DELETE FROM finished; DELETE FROM prune; COMMIT;",
+            )?;
+            Ok(())
+        });
+    }
+
     /// The multipart upload recorded for the destination `key`, if any.
     pub fn upload(&self, key: &str) -> Option<RelayUpload> {
         self.with(|db| {
-            let upload = db.query_row(
-                "SELECT upload_id, source_etag, size, part_size FROM uploads WHERE key = ?1",
+            let upload = optional(db.query_row(
+                "SELECT upload_id, source_etag, fingerprint, size, part_size FROM uploads WHERE key = ?1",
                 [key],
                 |row| {
                     Ok(RelayUpload {
                         upload_id: row.get(0)?,
                         source_etag: row.get(1)?,
-                        size: row.get::<_, i64>(2)? as u64,
-                        part_size: row.get::<_, i64>(3)? as u64,
+                        fingerprint: row.get(2)?,
+                        size: row.get::<_, i64>(3)? as u64,
+                        part_size: row.get::<_, i64>(4)? as u64,
                         parts: BTreeMap::new(),
                     })
                 },
-            );
-            let mut upload = match upload {
-                Ok(upload) => upload,
-                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-                Err(error) => return Err(error.into()),
+            ))?;
+            let Some(mut upload) = upload else {
+                return Ok(None);
             };
             let mut parts =
                 db.prepare("SELECT number, etag, length, checksum FROM parts WHERE key = ?1")?;
@@ -274,11 +322,12 @@ impl Checkpoint {
             let transaction = db.transaction()?;
             transaction.execute("DELETE FROM parts WHERE key = ?1", [key])?;
             transaction.execute(
-                "INSERT OR REPLACE INTO uploads (key, upload_id, source_etag, size, part_size) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR REPLACE INTO uploads (key, upload_id, source_etag, fingerprint, size, part_size) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 rusqlite::params![
                     key,
                     upload.upload_id,
                     upload.source_etag,
+                    upload.fingerprint,
                     upload.size as i64,
                     upload.part_size as i64
                 ],
@@ -311,7 +360,8 @@ impl Checkpoint {
         });
     }
 
-    /// The copy succeeded: remove its record.
+    /// The copy succeeded: remove its record, including one that writing
+    /// stopped updating, which a later copy must not continue from.
     pub fn finish(&self) {
         let Some(open) = self.open.lock().unwrap().take() else {
             return;
@@ -322,18 +372,21 @@ impl Checkpoint {
             name,
             _lock,
         } = open;
-        let removed = connection
-            .close()
-            .map_err(|(_, error)| anyhow::Error::from(error))
-            .and_then(|()| {
-                for suffix in ["", "-wal", "-shm"] {
-                    let path = RelativePath::new(format!("{name}{suffix}").as_bytes())?;
-                    if root.metadata_optional(&path)?.is_some() {
-                        root.unlink(&path)?;
-                    }
+        let closed = match connection {
+            Some(connection) => connection
+                .close()
+                .map_err(|(_, error)| anyhow::Error::from(error)),
+            None => Ok(()),
+        };
+        let removed = closed.and_then(|()| {
+            for suffix in ["", "-wal", "-shm"] {
+                let path = RelativePath::new(format!("{name}{suffix}").as_bytes())?;
+                if root.metadata_optional(&path)?.is_some() {
+                    root.unlink(&path)?;
                 }
-                Ok(())
-            });
+            }
+            Ok(())
+        });
         if let Err(error) = removed {
             super::state::warn(&format!(
                 "remove the finished copy's recovery record: {error:#}"
@@ -352,9 +405,18 @@ impl Open {
         if root.metadata_optional(&path)?.is_none() {
             root.create_file(&path, 0o600)?;
         }
-        let mut connection = rusqlite::Connection::open(directory.join(&name))
-            .with_context(|| format!("open S3 copy record {}", directory.join(&name).display()))?;
+        let file = directory.join(&name);
+        let mut connection = rusqlite::Connection::open(&file)
+            .with_context(|| format!("open S3 copy record {}", file.display()))?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Read the format before anything changes the file: a record of
+        // another format is left exactly as it is.
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        anyhow::ensure!(
+            version == 0 || version == SCHEMA,
+            "the S3 copy record {} has format {version}, which this syq does not read",
+            file.display()
+        );
         let mode: String =
             connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         anyhow::ensure!(
@@ -364,44 +426,24 @@ impl Open {
         // A crash of syq loses nothing committed; a crash of the machine can
         // lose the last moments of progress, which a rerun redoes.
         connection.execute_batch("PRAGMA synchronous = NORMAL")?;
-        let transaction = connection.transaction()?;
-        transaction.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS position (id INTEGER PRIMARY KEY CHECK (id = 0), major INTEGER NOT NULL, minor TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS finished (after_major INTEGER NOT NULL, after_minor TEXT NOT NULL,
-                 through_major INTEGER NOT NULL, through_minor TEXT NOT NULL,
-                 PRIMARY KEY (after_major, after_minor)) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS prune (key TEXT PRIMARY KEY, size INTEGER NOT NULL) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS uploads (key TEXT PRIMARY KEY, upload_id TEXT NOT NULL,
-                 source_etag TEXT NOT NULL, size INTEGER NOT NULL, part_size INTEGER NOT NULL) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS parts (key TEXT NOT NULL, number INTEGER NOT NULL, etag TEXT NOT NULL,
-                 length INTEGER NOT NULL, checksum TEXT NOT NULL, PRIMARY KEY (key, number)) WITHOUT ROWID;",
-        )?;
-        let schema: Option<i64> = transaction
-            .query_row("SELECT value FROM meta WHERE name = 'schema'", [], |row| {
-                row.get(0)
-            })
-            .map(Some)
-            .or_else(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                error => Err(error),
-            })?;
-        match schema {
-            None => {
-                transaction.execute(
-                    "INSERT INTO meta (name, value) VALUES ('schema', ?1)",
-                    [SCHEMA],
-                )?;
-            }
-            Some(SCHEMA) => {}
-            Some(other) => anyhow::bail!(
-                "the S3 copy record {} has format {other}, which this syq does not read",
-                directory.join(&name).display()
-            ),
+        if version == 0 {
+            let transaction = connection.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE position (id INTEGER PRIMARY KEY CHECK (id = 0), major INTEGER NOT NULL, minor TEXT NOT NULL);
+                 CREATE TABLE finished (after_major INTEGER NOT NULL, after_minor TEXT NOT NULL,
+                     through_major INTEGER NOT NULL, through_minor TEXT NOT NULL,
+                     PRIMARY KEY (after_major, after_minor)) WITHOUT ROWID;
+                 CREATE TABLE prune (key TEXT PRIMARY KEY, size INTEGER NOT NULL, source TEXT NOT NULL) WITHOUT ROWID;
+                 CREATE TABLE uploads (key TEXT PRIMARY KEY, upload_id TEXT NOT NULL, source_etag TEXT NOT NULL,
+                     fingerprint TEXT NOT NULL, size INTEGER NOT NULL, part_size INTEGER NOT NULL) WITHOUT ROWID;
+                 CREATE TABLE parts (key TEXT NOT NULL, number INTEGER NOT NULL, etag TEXT NOT NULL,
+                     length INTEGER NOT NULL, checksum TEXT NOT NULL, PRIMARY KEY (key, number)) WITHOUT ROWID;",
+            )?;
+            transaction.pragma_update(None, "user_version", SCHEMA)?;
+            transaction.commit()?;
         }
-        transaction.commit()?;
         Ok(Self {
-            connection,
+            connection: Some(connection),
             root,
             name,
             _lock: lock,
@@ -417,6 +459,14 @@ mod tests {
         Position {
             major,
             minor: minor.into(),
+        }
+    }
+
+    fn pruned(key: &str, size: u64) -> Pruned {
+        Pruned {
+            key: key.into(),
+            size,
+            source: format!("source/{key}"),
         }
     }
 
@@ -437,6 +487,14 @@ mod tests {
         }
     }
 
+    fn records(directory: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.ends_with(".lock"))
+            .collect()
+    }
+
     #[test]
     fn progress_and_uploads_survive_a_restart_until_the_copy_finishes() {
         let temp = crate::test_support::tempdir().unwrap();
@@ -453,16 +511,17 @@ mod tests {
                 (position(0, "c"), position(0, "e")),
                 (position(1, ""), position(1, "x")),
             ],
-            &[("old/one".into(), 3)],
+            &[pruned("old/one", 3)],
         );
         record.save(
             Some(&position(0, "c")),
             &[(position(0, "d"), position(0, "e"))],
-            &[("old/two".into(), 4)],
+            &[pruned("old/two", 4)],
         );
         let upload = RelayUpload {
             upload_id: "id-1".into(),
             source_etag: "\"etag\"".into(),
+            fingerprint: "attributes".into(),
             size: 100,
             part_size: 10,
             parts: BTreeMap::new(),
@@ -482,7 +541,7 @@ mod tests {
         assert_eq!(resume.ranges, vec![(position(0, "d"), position(0, "e"))]);
         assert_eq!(
             resume.prune,
-            vec![("old/one".into(), 3), ("old/two".into(), 4)]
+            vec![pruned("old/one", 3), pruned("old/two", 4)]
         );
         assert!(resume.finished(&position(0, "a")));
         assert!(!resume.finished(&position(0, "d")));
@@ -494,19 +553,37 @@ mod tests {
         expected.parts.insert(1, part);
         assert_eq!(record.upload("big"), Some(expected));
         assert_eq!(record.upload("other"), None);
+        // Forgetting progress keeps the uploads.
+        record.reset_progress();
+        let resume = record.resume();
+        assert!(resume.through.is_none() && resume.ranges.is_empty() && resume.prune.is_empty());
+        assert!(record.upload("big").is_some());
         record.forget_upload("big");
         assert_eq!(record.upload("big"), None);
         record.finish();
         assert!(!record.active());
-        let names: Vec<_> = std::fs::read_dir(&directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| !name.ends_with(".lock"))
-            .collect();
-        assert!(names.is_empty(), "{names:?}");
+        assert!(records(&directory).is_empty());
         // Another identity is another record.
         let other = reopen(&directory, b"copy");
         assert!(other.resume().through.is_none());
+    }
+
+    #[test]
+    fn a_record_that_stopped_saving_is_still_removed_when_the_copy_succeeds() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let directory = temp.path().join("s3");
+        let record = Checkpoint::open_at(&directory, b"copy").unwrap();
+        record.save(Some(&position(0, "a")), &[], &[]);
+        // Writing fails partway through the copy.
+        record.with(|db| {
+            db.execute_batch("DROP TABLE position")?;
+            Ok(())
+        });
+        record.save(Some(&position(0, "b")), &[], &[]);
+        assert!(!record.active());
+        assert!(!records(&directory).is_empty());
+        record.finish();
+        assert!(records(&directory).is_empty(), "{:?}", records(&directory));
     }
 
     #[test]
@@ -523,6 +600,7 @@ mod tests {
             &RelayUpload {
                 upload_id: "u".into(),
                 source_etag: "e".into(),
+                fingerprint: String::new(),
                 size: 1,
                 part_size: 1,
                 parts: BTreeMap::new(),
@@ -533,16 +611,29 @@ mod tests {
     }
 
     #[test]
-    fn a_record_of_a_later_format_is_left_alone() {
+    fn a_record_of_another_format_is_left_exactly_as_it_is() {
         let temp = crate::test_support::tempdir().unwrap();
         let directory = temp.path().join("s3");
         let record = Checkpoint::open_at(&directory, b"copy").unwrap();
-        record.with(|db| {
-            db.execute("UPDATE meta SET value = 99 WHERE name = 'schema'", [])?;
-            Ok(())
-        });
-        drop(record);
+        record.finish();
+        // A later format, in rollback-journal mode.
+        let name = format!("copy-{}.sqlite3", blake3::hash(b"copy").to_hex());
+        let path = directory.join(&name);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = DELETE; PRAGMA user_version = 99; CREATE TABLE later (x);",
+        )
+        .unwrap();
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
         let record = reopen(&directory, b"copy");
         assert!(!record.active());
+        drop(record);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let mode: String = db
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
     }
 }

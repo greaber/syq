@@ -2,12 +2,12 @@
 //! copy that joins its source and destination listings key by key.
 //!
 //! Each listing sends one request at a time and keeps a few pages ahead of
-//! its reader. Every request after the first starts after the last name it
-//! received rather than following a continuation token, so a listing can
-//! wait for its reader as long as it takes. A name that arrives out of byte
-//! order fails the listing ([`Misordered`]): the join would otherwise take a
-//! present key for an absent one.
-use super::engine::{Entry, Page, Store};
+//! its reader. It starts after a key when given, and then follows the
+//! store's continuation tokens, so that every key the store returns is seen,
+//! wherever it puts it. A name that arrives out of byte order fails the
+//! listing ([`Misordered`]): the join would otherwise take a present key for
+//! an absent one.
+use super::engine::{Entry, Gap, Page, Store};
 use anyhow::Result;
 use std::collections::VecDeque;
 use tokio::sync::mpsc;
@@ -49,14 +49,45 @@ impl Name {
     }
 }
 
-/// Where a listing that has returned `last` resumes: after it, or for a
-/// subprefix after every key beneath it. A delimiter listing must not start
-/// after a key that ends with `/`, which some stores answer with nothing.
-fn resume_after(last: &str) -> String {
-    if last.ends_with('/') {
-        format!("{last}\u{10FFFF}")
+/// Where a delimiter listing starts to begin past `name`: after it, or for
+/// a subprefix after every key beneath it. A delimiter listing must not
+/// start after a key that ends with `/`, which some stores answer with
+/// nothing.
+pub(in crate::s3) fn past(name: &str) -> String {
+    if name.ends_with('/') {
+        format!("{name}\u{10FFFF}")
     } else {
-        last.to_owned()
+        name.to_owned()
+    }
+}
+
+/// The store, with every request for the listing's own prefix starting
+/// after the same key, so that a store whose tokens count from it finds its
+/// place. Stores that follow the token alone ignore it.
+struct Starting<'a> {
+    inner: super::S3<'a>,
+    prefix: String,
+    after: Option<String>,
+}
+impl Store for Starting<'_> {
+    fn ordered(&self) -> bool {
+        self.inner.ordered()
+    }
+    fn slash_only(&self) -> bool {
+        self.inner.slash_only()
+    }
+    fn divides(&self) -> bool {
+        false
+    }
+    async fn page(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        token: Option<&str>,
+        start_after: Option<&str>,
+    ) -> Result<Page> {
+        let start_after = start_after.or(self.after.as_deref().filter(|_| prefix == self.prefix));
+        self.inner.page(prefix, delimiter, token, start_after).await
     }
 }
 
@@ -109,16 +140,19 @@ impl Keys {
     ) -> Self {
         let (sender, receiver) = mpsc::channel(PAGES_AHEAD);
         let task = tokio::spawn(async move {
-            let store = super::S3 {
-                client,
-                bucket: &bucket,
-                divides: false,
+            let store = Starting {
+                inner: super::S3 {
+                    client,
+                    bucket: &bucket,
+                    divides: false,
+                },
+                prefix: prefix.clone(),
+                after,
             };
-            let mut after = after;
             let mut token: Option<String> = None;
             let mut last: Option<String> = None;
             loop {
-                let page = flat_page(&store, &prefix, token.as_deref(), after.as_deref()).await;
+                let page = flat_page(&store, &prefix, token.as_deref()).await;
                 let page = page.and_then(|page| {
                     for entry in &page.entries {
                         if let Some(before) = last.as_ref().filter(|before| entry.key <= **before) {
@@ -140,19 +174,12 @@ impl Keys {
                         return;
                     }
                 };
-                let got = !entries.is_empty();
                 if sender.send(Ok(entries)).await.is_err() {
                     return;
                 }
                 match next {
                     None => return,
-                    // A page can come back empty and still go on; only its
-                    // token knows where.
-                    Some(next) if !got => token = Some(next),
-                    Some(_) => {
-                        token = None;
-                        after = last.clone();
-                    }
+                    Some(next) => token = Some(next),
                 }
             }
         });
@@ -180,13 +207,14 @@ impl Keys {
     }
 }
 
-async fn flat_page(
-    store: &super::S3<'_>,
-    prefix: &str,
-    token: Option<&str>,
-    after: Option<&str>,
-) -> Result<Page> {
-    let page = store.page(prefix, false, token, after).await?;
+async fn flat_page(store: &Starting<'_>, prefix: &str, token: Option<&str>) -> Result<Page> {
+    let page = store.page(prefix, false, token, None).await?;
+    anyhow::ensure!(
+        page.next
+            .as_deref()
+            .is_none_or(|next| !next.is_empty() && Some(next) != token),
+        "S3 listing returned an invalid continuation token"
+    );
     anyhow::ensure!(
         page.entries.len() <= 1000 && page.prefixes.is_empty(),
         "S3 listing exceeded the requested page size"
@@ -213,73 +241,49 @@ impl Names {
     ) -> Self {
         let (sender, receiver) = mpsc::channel(PAGES_AHEAD);
         let task = tokio::spawn(async move {
-            let store = super::S3 {
-                client,
-                bucket: &bucket,
-                divides: false,
+            let store = Starting {
+                inner: super::S3 {
+                    client,
+                    bucket: &bucket,
+                    divides: false,
+                },
+                prefix: prefix.clone(),
+                after,
             };
-            let mut after = after.map(|after| resume_after(after.trim_end_matches('/')));
-            let mut token: Option<String> = None;
             let mut last: Option<String> = None;
+            // After a page that ends with a subprefix, some stores leave out
+            // the key right after it ([`Gap`]); the next page brings it back.
+            let mut page = names_page(&store, &prefix).await.map(|page| {
+                let gap = Gap::after(&store, &page, |_| true);
+                (page, gap)
+            });
             loop {
-                let page = names_page(&store, &prefix, token.as_deref(), after.as_deref())
-                    .await
-                    .and_then(|page| {
-                        let mut names =
-                            Vec::with_capacity(page.entries.len() + page.prefixes.len());
-                        let mut entries = page.entries.into_iter().peekable();
-                        let mut prefixes = page.prefixes.into_iter().peekable();
-                        loop {
-                            let name = match (entries.peek(), prefixes.peek()) {
-                                (Some(entry), Some(prefix)) if entry.key < *prefix => {
-                                    Name::Object(entries.next().unwrap())
-                                }
-                                (_, Some(_)) => Name::Prefix(prefixes.next().unwrap()),
-                                (Some(_), None) => Name::Object(entries.next().unwrap()),
-                                (None, None) => break,
-                            };
-                            match last.as_deref() {
-                                // A subprefix holding a key past where the
-                                // listing resumed comes back again.
-                                Some(before)
-                                    if name.key() == before && matches!(name, Name::Prefix(_)) =>
-                                {
-                                    continue
-                                }
-                                Some(before) if name.key() <= before => {
-                                    return Err(Misordered {
-                                        bucket: bucket.clone(),
-                                        before: before.to_owned(),
-                                        after: name.key().to_owned(),
-                                    }
-                                    .into())
-                                }
-                                _ => {}
-                            }
-                            last = Some(name.key().to_owned());
-                            names.push(name);
-                        }
-                        Ok((names, page.next))
-                    });
-                let (names, next) = match page {
+                let (current, gap) = match page {
                     Ok(page) => page,
                     Err(error) => {
                         let _ = sender.send(Err(error)).await;
                         return;
                     }
                 };
-                let got = !names.is_empty();
+                let next = current.next.clone();
+                let names = in_order(&bucket, &mut last, current);
+                let names = match names {
+                    Ok(names) => names,
+                    Err(error) => {
+                        let _ = sender.send(Err(error)).await;
+                        return;
+                    }
+                };
                 if sender.send(Ok(names)).await.is_err() {
                     return;
                 }
-                match next {
-                    None => return,
-                    Some(next) if !got => token = Some(next),
-                    Some(_) => {
-                        token = None;
-                        after = last.as_deref().map(resume_after);
-                    }
-                }
+                let Some(token) = next else {
+                    return;
+                };
+                page = gap
+                    .read(&store, &prefix, true, &token, |_| true)
+                    .await
+                    .and_then(|(page, gap)| Ok((check_names(page, &prefix)?, gap)));
             }
         });
         Self(Listing {
@@ -300,13 +304,41 @@ impl Names {
     }
 }
 
-async fn names_page(
-    store: &super::S3<'_>,
-    prefix: &str,
-    token: Option<&str>,
-    after: Option<&str>,
-) -> Result<Page> {
-    let page = store.page(prefix, true, token, after).await?;
+/// The names of a delimiter page in one order, which must follow `last`.
+fn in_order(bucket: &str, last: &mut Option<String>, page: Page) -> Result<Vec<Name>> {
+    let mut names = Vec::with_capacity(page.entries.len() + page.prefixes.len());
+    let mut entries = page.entries.into_iter().peekable();
+    let mut prefixes = page.prefixes.into_iter().peekable();
+    loop {
+        let name = match (entries.peek(), prefixes.peek()) {
+            (Some(entry), Some(prefix)) if entry.key < *prefix => {
+                Name::Object(entries.next().unwrap())
+            }
+            (_, Some(_)) => Name::Prefix(prefixes.next().unwrap()),
+            (Some(_), None) => Name::Object(entries.next().unwrap()),
+            (None, None) => return Ok(names),
+        };
+        if let Some(before) = last.as_deref().filter(|before| name.key() <= *before) {
+            return Err(Misordered {
+                bucket: bucket.to_owned(),
+                before: before.to_owned(),
+                after: name.key().to_owned(),
+            }
+            .into());
+        }
+        *last = Some(name.key().to_owned());
+        names.push(name);
+    }
+}
+
+async fn names_page(store: &Starting<'_>, prefix: &str) -> Result<Page> {
+    check_names(
+        super::engine::read(store, prefix, true, None).await?,
+        prefix,
+    )
+}
+
+fn check_names(page: Page, prefix: &str) -> Result<Page> {
     anyhow::ensure!(
         page.entries.len() + page.prefixes.len() <= 1000,
         "S3 listing exceeded the requested page size"
@@ -334,12 +366,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn delimiter_listings_resume_past_subprefixes() {
-        assert_eq!(resume_after("a/"), "a/\u{10FFFF}");
-        assert_eq!(resume_after("a"), "a");
-        // Every key beneath the subprefix sorts before where it resumes,
-        // and the next sibling after it.
-        assert!(*"a/\u{10FFFE}zzz" < *resume_after("a/"));
-        assert!(*resume_after("a/") < *"a0");
+    fn delimiter_listings_start_past_subprefixes() {
+        assert_eq!(past("a/"), "a/\u{10FFFF}");
+        assert_eq!(past("a"), "a");
+        // Every key beneath the subprefix sorts before where it starts, and
+        // the next sibling after it.
+        assert!(*"a/\u{10FFFE}zzz" < *past("a/"));
+        assert!(*past("a/") < *"a0");
     }
 }

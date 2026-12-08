@@ -41,6 +41,15 @@ fn listings(store: &Store) -> Vec<Request> {
         .collect()
 }
 
+/// Listings of whole pages, leaving out the one-key checks that a prefix
+/// holds something.
+fn pages(store: &Store) -> Vec<Request> {
+    listings(store)
+        .into_iter()
+        .filter(|request| request.query.get("max-keys").map(String::as_str) != Some("1"))
+        .collect()
+}
+
 /// GETs of object contents, by key.
 fn reads(store: &Store) -> Vec<String> {
     store
@@ -118,14 +127,13 @@ fn a_large_copy_joins_both_listings_key_by_key_and_prunes_once_it_succeeds() {
         destination.object("backup", "big/d07/f00007").unwrap().body,
         b"body 7"
     );
-    // The source is listed one page after another, each starting after the
-    // last key of the one before.
-    let pages = listings(&source);
+    // The source is listed one page after another, each following the one
+    // before.
+    let pages = pages(&source);
     assert_eq!(pages.len(), 5, "{pages:?}");
-    assert!(!pages[0].query.contains_key("start-after"));
+    assert!(!pages[0].query.contains_key("continuation-token"));
     for page in &pages[1..] {
-        let after = &page.query["start-after"];
-        assert!(after.starts_with("big/d"), "{after}");
+        assert!(page.query.contains_key("continuation-token"), "{page:?}");
     }
     assert!(recovery_records(temp.path()).is_empty());
 
@@ -250,7 +258,7 @@ fn a_rerun_continues_after_the_keys_a_failed_copy_finished() {
     // The rerun lists after everything the first run finished in order,
     // and reads only the object that failed: the ones after it were
     // finished too.
-    let pages = listings(&source);
+    let pages = pages(&source);
     assert_eq!(
         pages[0].query.get("start-after").map(String::as_str),
         Some("run/k149")
@@ -273,9 +281,19 @@ fn a_rerun_continues_after_the_keys_a_failed_copy_finished() {
 /// long time, and interrupt the copy once the destination holds the first
 /// two.
 fn interrupt_after_two_parts(temp: &Path, source: &Store, destination: &Store) {
+    interrupt_after_two_parts_with(temp, source, destination, &[]);
+}
+
+fn interrupt_after_two_parts_with(
+    temp: &Path,
+    source: &Store,
+    destination: &Store,
+    env: &[(&str, &str)],
+) {
     source.faults.lock().unwrap().throttle_range_from = Some(10 * 1024 * 1024);
     let mut command = syq(temp);
     configure(&mut command, source, destination);
+    command.envs(env.iter().copied());
     let mut child = command
         .env("SYQ_S3_RETRIES", "src=3|dst=0")
         .args([
@@ -331,7 +349,16 @@ fn interrupt_after_two_parts(temp: &Path, source: &Store, destination: &Store) {
 }
 
 fn resume_big(temp: &Path, source: &Store, destination: &Store) -> std::process::Output {
-    cp(
+    resume_big_with(temp, source, destination, &[])
+}
+
+fn resume_big_with(
+    temp: &Path,
+    source: &Store,
+    destination: &Store,
+    env: &[(&str, &str)],
+) -> std::process::Output {
+    cp_with(
         temp,
         source,
         destination,
@@ -344,6 +371,9 @@ fn resume_big(temp: &Path, source: &Store, destination: &Store) -> std::process:
             "--to",
             "dst://backup",
         ],
+        |command| {
+            command.envs(env.iter().copied());
+        },
     )
 }
 
@@ -719,4 +749,498 @@ fn inventories_replace_the_source_listing() {
     copied.sort();
     let expected: Vec<String> = current.iter().cloned().collect();
     assert_eq!(copied, expected);
+}
+
+/// Objects in `data` under `prefix`, one byte each.
+fn keys(prefix: &str, names: &[&str]) -> Vec<(String, String, Vec<u8>)> {
+    names
+        .iter()
+        .map(|name| {
+            (
+                "data".to_owned(),
+                format!("{prefix}{name}"),
+                name.as_bytes().to_vec(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_shard_of_an_absent_source_prefix_fails_and_deletes_nothing() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = store_with("source-key", &keys("other/", &["x"]));
+    let destination = Store::start("destination-key", &[]);
+    destination.put("backup", "tree/kept", b"kept");
+    let output = cp(
+        temp.path(),
+        &source,
+        &destination,
+        &[
+            "--from",
+            "src://data/tree",
+            "--to",
+            "dst://backup/tree",
+            "--prune",
+            "--shard",
+            "1/1",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(
+        text(&output).contains("contains no objects"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(
+        destination.keys("backup"),
+        BTreeSet::from(["tree/kept".to_owned()])
+    );
+}
+
+#[test]
+fn a_rerun_deletes_a_saved_destination_object_only_if_its_source_is_still_absent() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = store_with("source-key", &keys("tree/", &["a", "e", "f"]));
+    let destination = Store::start("destination-key", &[]);
+    destination.put("backup", "tree/c", b"destination only");
+    destination.faults.lock().unwrap().fail_put = Some("tree/f".into());
+    let args = [
+        "--from",
+        "src://data/tree",
+        "--to",
+        "dst://backup/tree",
+        "--prune",
+    ];
+    let output = cp(temp.path(), &source, &destination, &args);
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(destination.object("backup", "tree/c").is_some());
+    // The source gains `c`, before where the rerun continues.
+    source.put("data", "tree/c", b"new at the source");
+    destination.faults.lock().unwrap().fail_put = None;
+    source.clear_log();
+    let output = cp(temp.path(), &source, &destination, &args);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(
+        pages(&source)[0]
+            .query
+            .get("start-after")
+            .map(String::as_str),
+        Some("tree/e")
+    );
+    assert!(destination.object("backup", "tree/c").is_some());
+    assert!(destination.object("backup", "tree/f").is_some());
+}
+
+#[test]
+fn a_key_listed_out_of_order_on_a_later_page_is_seen_and_nothing_is_pruned_by_mistake() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let names: Vec<String> = (0..12).map(|n| format!("k{n:02}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let source = store_with("source-key", &keys("tree/", &names));
+    // The store returns `k00` last, behind a continuation token.
+    {
+        let mut faults = source.faults.lock().unwrap();
+        faults.first_listed_last = true;
+        faults.page_size = Some(5);
+    }
+    let destination = Store::start("destination-key", &[]);
+    destination.put("backup", "tree/k00", b"k00");
+    let output = cp(
+        temp.path(),
+        &source,
+        &destination,
+        &[
+            "--from",
+            "src://data/tree",
+            "--to",
+            "dst://backup/tree",
+            "--prune",
+        ],
+    );
+    assert!(output.status.success(), "{}", text(&output));
+    let diagnostic = text(&output);
+    assert!(
+        diagnostic.contains("\"tree/k00\" after \"tree/k11\""),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("listing every key before copying instead"),
+        "{diagnostic}"
+    );
+    assert_eq!(destination.keys("backup"), source.keys("data"));
+}
+
+#[test]
+fn a_shard_rerun_finishes_the_subprefix_it_stopped_in() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = store_with("source-key", &keys("tree/", &["x/01", "x/02", "x/03", "y"]));
+    let destination = Store::start("destination-key", &[]);
+    destination.faults.lock().unwrap().fail_put = Some("tree/x/02".into());
+    let args = [
+        "--from",
+        "src://data/tree",
+        "--to",
+        "dst://backup/tree",
+        "--shard",
+        "1/1",
+    ];
+    let output = cp(temp.path(), &source, &destination, &args);
+    assert!(!output.status.success(), "{}", text(&output));
+    destination.faults.lock().unwrap().fail_put = None;
+    destination.clear_log();
+    let output = cp(temp.path(), &source, &destination, &args);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(writes(&destination), ["tree/x/02"]);
+    assert_eq!(destination.keys("backup"), source.keys("data"));
+}
+
+#[test]
+fn an_object_and_the_subprefix_of_its_name_belong_to_one_shard() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let names: Vec<String> = (0..12).map(|n| format!("f{n}")).collect();
+    let mut objects = keys(
+        "tree/",
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    objects.push(("data".to_owned(), "tree/a/keep".to_owned(), b"x".to_vec()));
+    let source = store_with("source-key", &objects);
+    let destination = Store::start("destination-key", &[]);
+    for name in &names {
+        destination.put("backup", &format!("tree/{name}/below"), b"protected");
+    }
+    // Under --where, a source object keeps what lies beneath its name.
+    for shard in ["1/2", "2/2"] {
+        let output = cp(
+            temp.path(),
+            &source,
+            &destination,
+            &[
+                "--from",
+                "src://data/tree",
+                "--to",
+                "dst://backup/tree",
+                "--prune",
+                "--where",
+                "src.size >= 0B",
+                "--shard",
+                shard,
+            ],
+        );
+        assert!(output.status.success(), "{shard}: {}", text(&output));
+    }
+    for name in &names {
+        assert!(
+            destination
+                .object("backup", &format!("tree/{name}/below"))
+                .is_some(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn shards_apply_ignore_rules_to_the_names_directly_under_the_prefix() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = store_with(
+        "source-key",
+        &keys("tree/", &["keep", "skip.tmp", "dir/skip.tmp", "dir/keep"]),
+    );
+    let destination = Store::start("destination-key", &[]);
+    destination.put("backup", "tree/old.tmp", b"ignored, so kept");
+    let output = cp(
+        temp.path(),
+        &source,
+        &destination,
+        &[
+            "--from",
+            "src://data/tree",
+            "--to",
+            "dst://backup/tree",
+            "--prune",
+            "--ignore",
+            "*.tmp",
+            "--shard",
+            "1/1",
+        ],
+    );
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(
+        destination.keys("backup"),
+        BTreeSet::from(["tree/keep", "tree/dir/keep", "tree/old.tmp"].map(str::to_owned))
+    );
+}
+
+#[test]
+fn a_shard_that_holds_the_directory_marker_knows_other_shards_copy_beneath_it() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let mut objects = keys("logs/", &["a", "b"]);
+    objects.push(("data".to_owned(), "logs/".to_owned(), Vec::new()));
+    let source = store_with("source-key", &objects);
+    let destination = Store::start("destination-key", &[]);
+    // The shard that owns the marker, the name "" directly under `logs/`,
+    // when the other names are likely elsewhere.
+    let count = 64;
+    let owner = xxhash_rust::xxh3::xxh3_64(b"") % count + 1;
+    let shard = format!("{owner}/{count}");
+    let output = cp(
+        temp.path(),
+        &source,
+        &destination,
+        &[
+            "--from",
+            "src://data",
+            "logs",
+            "--to",
+            "dst://backup",
+            "--s3-directory-markers=empty",
+            "--shard",
+            &shard,
+        ],
+    );
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(destination.object("backup", "logs/").is_none());
+}
+
+#[test]
+fn a_refused_plan_is_refused_again_by_a_rerun() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = store_with("source-key", &keys("tree/", &["a", "a/b"]));
+    let destination = Store::start("destination-key", &[]);
+    let args = ["--from", "src://data/tree", "--to", "dst://backup/tree"];
+    for _ in 0..2 {
+        let output = cp(temp.path(), &source, &destination, &args);
+        assert!(!output.status.success());
+        assert!(
+            text(&output).contains("file/directory collision"),
+            "{}",
+            text(&output)
+        );
+    }
+    // Sources whose destinations collide across selectors are refused too.
+    let source = store_with("source-key", &keys("", &["one/a", "two/a/child"]));
+    let output = cp(
+        temp.path(),
+        &source,
+        &destination,
+        &[
+            "--from",
+            "src://data",
+            "one/a",
+            "two/a",
+            "--to",
+            "dst://backup",
+            "--into",
+            "joined",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(
+        text(&output).contains("file/directory collision at \"joined/a\""),
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
+fn an_inventory_row_copied_twice_is_finished_only_when_both_copies_are() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = store_with("source-key", &keys("outer/", &["sub/f", "g"]));
+    std::fs::create_dir(temp.path().join("inv")).unwrap();
+    std::fs::write(
+        temp.path().join("inv/manifest.json"),
+        manifest(&["inv/one.csv"]),
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("inv/one.csv"),
+        row("outer/sub/f", true, false, 5) + &row("outer/g", true, false, 1),
+    )
+    .unwrap();
+    let destination = Store::start("destination-key", &[]);
+    destination.faults.lock().unwrap().fail_put = Some("copy/sub/f".into());
+    let args = [
+        "--from",
+        "src://data",
+        "outer",
+        "outer/sub",
+        "--to",
+        "dst://backup",
+        "--into",
+        "copy",
+        "--s3-inventory",
+        "inv/manifest.json",
+    ];
+    let output = cp(temp.path(), &source, &destination, &args);
+    assert!(!output.status.success(), "{}", text(&output));
+    destination.faults.lock().unwrap().fail_put = None;
+    destination.clear_log();
+    let output = cp(temp.path(), &source, &destination, &args);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(writes(&destination), ["copy/sub/f"]);
+}
+
+#[test]
+fn changed_ignore_rules_or_inventory_files_start_the_copy_afresh() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = store_with("source-key", &keys("tree/", &["a", "b", "c"]));
+    let destination = Store::start("destination-key", &[]);
+    std::fs::write(temp.path().join("rules"), "*.skip\n").unwrap();
+    let args = [
+        "--from",
+        "src://data/tree",
+        "--to",
+        "dst://backup/tree",
+        "--ignore-from",
+        "rules",
+    ];
+    destination.faults.lock().unwrap().fail_put = Some("tree/c".into());
+    assert!(!cp(temp.path(), &source, &destination, &args)
+        .status
+        .success());
+    destination.faults.lock().unwrap().fail_put = None;
+    std::fs::write(temp.path().join("rules"), "*.other\n").unwrap();
+    source.clear_log();
+    let output = cp(temp.path(), &source, &destination, &args);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(!pages(&source)[0].query.contains_key("start-after"));
+
+    // A data file replaced beside the same manifest.
+    let destination = Store::start("destination-key", &[]);
+    std::fs::create_dir(temp.path().join("inv")).unwrap();
+    std::fs::write(
+        temp.path().join("inv/manifest.json"),
+        manifest(&["inv/one.csv"]),
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("inv/one.csv"),
+        row("tree/a", true, false, 1) + &row("tree/b", true, false, 1),
+    )
+    .unwrap();
+    let args = [
+        "--from",
+        "src://data/tree",
+        "--to",
+        "dst://backup/tree",
+        "--s3-inventory",
+        "inv/manifest.json",
+    ];
+    destination.faults.lock().unwrap().fail_put = Some("tree/b".into());
+    assert!(!cp(temp.path(), &source, &destination, &args)
+        .status
+        .success());
+    destination.faults.lock().unwrap().fail_put = None;
+    std::fs::write(
+        temp.path().join("inv/one.csv"),
+        row("tree/c", true, false, 1)
+            + &row("tree/a", true, false, 1)
+            + &row("tree/b", true, false, 1),
+    )
+    .unwrap();
+    let output = cp(temp.path(), &source, &destination, &args);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(destination.object("backup", "tree/c").is_some());
+}
+
+#[test]
+fn a_continued_upload_gives_back_the_first_parts_memory() {
+    // Room for one part and a little more: the third part fits only once
+    // the first, which the destination already holds, gives its room back.
+    let budget = [("SYQ_TEST_S3_RELAY_BUFFER_BYTES", "6291456")];
+    let temp = crate::test_support::tempdir().unwrap();
+    let big = big();
+    let source = source_store(&big);
+    let destination = Store::start("destination-key", &[]);
+    interrupt_after_two_parts_with(temp.path(), &source, &destination, &budget);
+    let output = resume_big_with(temp.path(), &source, &destination, &budget);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(destination.object("backup", "big.bin").unwrap().body, big);
+}
+
+#[test]
+fn a_continued_upload_starts_over_when_the_attributes_changed_and_waits_when_parts_cannot_be_listed(
+) {
+    let temp = crate::test_support::tempdir().unwrap();
+    let big = big();
+    let source = source_store(&big);
+    let destination = Store::start("destination-key", &[]);
+    interrupt_after_two_parts(temp.path(), &source, &destination);
+    // ListParts fails: the upload and its record stay for the next run.
+    destination.faults.lock().unwrap().fail_list_parts = true;
+    let output = resume_big(temp.path(), &source, &destination);
+    assert!(!output.status.success());
+    {
+        let state = destination.state.lock().unwrap();
+        assert!(state.aborted.is_empty());
+        assert_eq!(state.uploads.len(), 1);
+    }
+    destination.faults.lock().unwrap().fail_list_parts = false;
+    // The same contents, with another content type: the upload would give
+    // the object stale attributes, so it starts over.
+    source
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .get_mut(&("data".to_owned(), "logs/big.bin".to_owned()))
+        .unwrap()
+        .headers
+        .insert("content-type".into(), "application/x-changed".into());
+    destination.clear_log();
+    let output = resume_big(temp.path(), &source, &destination);
+    assert!(output.status.success(), "{}", text(&output));
+    let stored = destination.object("backup", "big.bin").unwrap();
+    assert_eq!(stored.body, big);
+    assert_eq!(stored.headers["content-type"], "application/x-changed");
+    let state = destination.state.lock().unwrap();
+    assert_eq!(state.aborted, ["big.bin"]);
+    assert_eq!(
+        state
+            .log
+            .iter()
+            .filter(|r| r.query.contains_key("partNumber"))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn a_destination_that_cannot_be_listed_is_checked_object_by_object() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = store_with("source-key", &keys("tree/", &["a", "b", "c"]));
+    let destination = Store::start("destination-key", &[]);
+    destination.faults.lock().unwrap().deny_listing = true;
+    let output = cp(
+        temp.path(),
+        &source,
+        &destination,
+        &["--from", "src://data/tree", "--to", "dst://backup/tree"],
+    );
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(destination.keys("backup"), source.keys("data"));
+}
+
+#[test]
+fn a_copy_into_a_new_destination_keeps_no_record() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = store_with("source-key", &keys("tree/", &["a", "b"]));
+    let destination = Store::start("destination-key", &[]);
+    destination.faults.lock().unwrap().fail_put = Some("fresh/b".into());
+    let output = cp(
+        temp.path(),
+        &source,
+        &destination,
+        &[
+            "--from",
+            "src://data",
+            "--srcs-in",
+            "tree",
+            "--to",
+            "dst://backup",
+            "--into-new",
+            "fresh",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(recovery_records(temp.path()).is_empty());
 }

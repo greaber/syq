@@ -30,6 +30,22 @@ pub(super) struct Source {
     pub outage: Arc<crate::s3::outage::Outage>,
     pub checksum_unsupported: std::sync::atomic::AtomicBool,
     buffers: Arc<tokio::sync::Semaphore>,
+    /// The memory budget, in [`BUFFER_UNIT`]s.
+    units: u64,
+}
+
+/// The memory budget in [`BUFFER_UNIT`]s: [`BUFFER_BYTES`], or in a debug
+/// build what `SYQ_TEST_S3_RELAY_BUFFER_BYTES` sets, so that tests can reach
+/// its limit with small objects.
+fn budget_units() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(bytes) = std::env::var("SYQ_TEST_S3_RELAY_BUFFER_BYTES")
+        .ok()
+        .and_then(|bytes| bytes.parse::<u64>().ok())
+    {
+        return (bytes / BUFFER_UNIT).clamp(1, BUFFER_UNITS);
+    }
+    BUFFER_UNITS
 }
 
 impl Source {
@@ -58,13 +74,14 @@ impl Source {
             client,
             outage,
             checksum_unsupported: Default::default(),
-            buffers: Arc::new(tokio::sync::Semaphore::new(BUFFER_UNITS as usize)),
+            buffers: Arc::new(tokio::sync::Semaphore::new(budget_units() as usize)),
+            units: budget_units(),
         })
     }
 
     /// Room in memory for `bytes` of object data.
     async fn buffer(&self, bytes: u64) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        let units = bytes.div_ceil(BUFFER_UNIT).clamp(1, BUFFER_UNITS) as u32;
+        let units = bytes.div_ceil(BUFFER_UNIT).clamp(1, self.units) as u32;
         Ok(self.buffers.clone().acquire_many_owned(units).await?)
     }
 }
@@ -85,6 +102,28 @@ pub(super) struct Relay {
     pub must_be_new: bool,
     /// The tags to give the destination, encoded, when selected.
     pub tags: Option<String>,
+}
+
+/// A part of an unfinished upload, as the destination lists it.
+struct ListedPart {
+    etag: String,
+    length: u64,
+    checksum: Option<String>,
+}
+
+/// A hash of the headers that give a destination object its attributes,
+/// which a continued upload must still give it.
+fn attributes_fingerprint(headers: &[(String, String)]) -> String {
+    let mut sorted: Vec<_> = headers.iter().collect();
+    sorted.sort();
+    let mut hash = blake3::Hasher::new();
+    for (name, value) in sorted {
+        for field in [name, value] {
+            hash.update(&(field.len() as u64).to_le_bytes());
+            hash.update(field.as_bytes());
+        }
+    }
+    hash.finalize().to_hex().to_string()
 }
 
 /// The attributes a GET reports, as a HEAD would.
@@ -253,9 +292,10 @@ impl Engine {
             .as_ref()
             .context("a copy between services needs its source client")?;
         let part_size = self.part_size(relay.size);
+        let budget = source.units * BUFFER_UNIT;
         anyhow::ensure!(
-            part_size <= BUFFER_BYTES,
-            "parts of {part_size} bytes do not fit the {BUFFER_BYTES}-byte memory budget of a copy between services"
+            part_size <= budget,
+            "parts of {part_size} bytes do not fit the {budget}-byte memory budget of a copy between services"
         );
         let _interval = self.progress.copying_interval();
         let result = if relay.size <= part_size {
@@ -559,10 +599,22 @@ impl Engine {
             .get()
             .filter(|checkpoint| checkpoint.active())
             .cloned();
+        let fingerprint = attributes_fingerprint(&headers);
+        let started = crate::s3::checkpoint::RelayUpload {
+            upload_id: String::new(),
+            source_etag: etag.clone(),
+            fingerprint,
+            size,
+            part_size,
+            parts: BTreeMap::new(),
+        };
         let resumed = match &checkpoint {
+            // A failure to learn what the destination holds, other than the
+            // upload being gone, leaves the upload and its record for a
+            // rerun.
             Some(checkpoint) => {
-                self.resumable_relay(checkpoint, &relay.key, &etag, size, part_size)
-                    .await
+                self.resumable_relay(checkpoint, &relay.key, &started)
+                    .await?
             }
             None => None,
         };
@@ -576,10 +628,7 @@ impl Engine {
                     &relay.key,
                     &crate::s3::checkpoint::RelayUpload {
                         upload_id: upload_id.clone(),
-                        source_etag: etag.clone(),
-                        size,
-                        part_size,
-                        parts: BTreeMap::new(),
+                        ..started.clone()
                     },
                 )
         });
@@ -644,37 +693,43 @@ impl Engine {
 
     /// The upload an earlier run of this copy left for `key`, and the parts
     /// of it the destination still holds, when it copied the same source
-    /// object in the same parts. Otherwise remove what is left of it.
+    /// object, with the same attributes, in the same parts. Otherwise remove
+    /// what is left of it. Fails, keeping the upload and its record, when
+    /// the destination cannot say whether it still holds the upload.
     async fn resumable_relay(
         &self,
         checkpoint: &crate::s3::checkpoint::Checkpoint,
         key: &str,
-        etag: &str,
-        size: u64,
-        part_size: u64,
-    ) -> Option<(String, BTreeMap<i32, CompletedPart>)> {
-        let recorded = checkpoint.upload(key)?;
-        let listed = if recorded.source_etag == etag
-            && recorded.size == size
-            && recorded.part_size == part_size
+        expected: &crate::s3::checkpoint::RelayUpload,
+    ) -> Result<Option<(String, BTreeMap<i32, CompletedPart>)>> {
+        let Some(recorded) = checkpoint.upload(key) else {
+            return Ok(None);
+        };
+        let listed = if recorded.source_etag == expected.source_etag
+            && recorded.fingerprint == expected.fingerprint
+            && recorded.size == expected.size
+            && recorded.part_size == expected.part_size
         {
-            // An upload that expired or was aborted lists nothing.
-            self.relay_parts_listed(key, &recorded.upload_id).await.ok()
+            self.relay_parts_listed(key, &recorded.upload_id).await?
         } else {
             None
         };
         let Some(listed) = listed else {
             self.abort_relay(key, &recorded.upload_id).await;
             checkpoint.forget_upload(key);
-            return None;
+            return Ok(None);
         };
         let done: BTreeMap<_, _> = recorded
             .parts
             .into_iter()
             .filter(|(number, part)| {
-                listed
-                    .get(number)
-                    .is_some_and(|(etag, length)| *etag == part.etag && *length == part.length)
+                listed.get(number).is_some_and(|listed| {
+                    listed.etag == part.etag
+                        && listed.length == part.length
+                        && (listed.checksum.is_none()
+                            || part.checksum.is_empty()
+                            || listed.checksum.as_deref() == Some(part.checksum.as_str()))
+                })
             })
             .map(|(number, part)| {
                 let completed = CompletedPart::builder()
@@ -691,22 +746,22 @@ impl Engine {
                 done.len()
             ));
         }
-        Some((recorded.upload_id, done))
+        Ok(Some((recorded.upload_id, done)))
     }
 
-    /// The parts the destination holds of an upload, with their ETags and
-    /// sizes.
+    /// The parts the destination holds of an upload, or `None` when it no
+    /// longer has the upload, which expired or was aborted.
     async fn relay_parts_listed(
         &self,
         key: &str,
         upload_id: &str,
-    ) -> Result<HashMap<i32, (String, u64)>> {
+    ) -> Result<Option<HashMap<i32, ListedPart>>> {
         let mut parts = HashMap::new();
         let mut marker: Option<String> = None;
         loop {
             let _slot = self.tuning.requests.acquire().await;
             self.check_cancelled()?;
-            let page = self
+            let sent = self
                 .client
                 .list_parts()
                 .bucket(&self.options.bucket)
@@ -714,14 +769,35 @@ impl Engine {
                 .upload_id(upload_id)
                 .set_part_number_marker(marker.clone())
                 .send()
-                .await
-                .map_err(|error| error.into_service_error())
-                .context("list the parts of an unfinished upload")?;
+                .await;
+            let page = match sent {
+                Ok(page) => page,
+                Err(error)
+                    if error
+                        .raw_response()
+                        .is_some_and(|r| r.status().as_u16() == 404)
+                        || aws_sdk_s3::error::ProvideErrorMetadata::code(&error)
+                            == Some("NoSuchUpload") =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::from(error.into_service_error())
+                        .context("list the parts of an unfinished upload"))
+                }
+            };
             for part in page.parts() {
                 if let (Some(number), Some(etag), Some(length)) =
                     (part.part_number(), part.e_tag(), part.size())
                 {
-                    parts.insert(number, (etag.to_owned(), length.max(0) as u64));
+                    parts.insert(
+                        number,
+                        ListedPart {
+                            etag: etag.to_owned(),
+                            length: length.max(0) as u64,
+                            checksum: part.checksum_sha256().map(str::to_owned),
+                        },
+                    );
                 }
             }
             marker = match page.next_part_number_marker() {
@@ -730,7 +806,7 @@ impl Engine {
                 {
                     Some(next.to_owned())
                 }
-                _ => return Ok(parts),
+                _ => return Ok(Some(parts)),
             };
         }
     }
@@ -780,9 +856,11 @@ impl Engine {
             FuturesUnordered::new();
         let mut parts = Vec::new();
         match earlier(0) {
+            // Its room in memory goes back at once, for the parts to send.
             Some(completed) => {
                 parts.push(completed.clone());
                 self.progress.add_bytes(first.0.len() as u64);
+                drop(first);
             }
             None => writes.push(part(0, first.0, first.1)),
         }

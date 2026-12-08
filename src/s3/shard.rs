@@ -3,7 +3,10 @@
 //!
 //! A shard owns whole *units*: each name directly under a source prefix,
 //! either an object (`name`) or a subprefix with everything beneath it
-//! (`name/`). A unit belongs to shard `1 + xxh3_64(name) mod N`. The owner of
+//! (`name/`). A unit belongs to shard `1 + xxh3_64(name) mod N`, with `name`
+//! taken without its trailing slash: an object and a subprefix of the same
+//! name belong to the same shard, as pruning's protection of what lies
+//! beneath a selected object needs. The owner of
 //! a unit depends on its name alone, so every command, whenever it starts and
 //! whatever else the bucket holds by then, agrees on it: the shards' units
 //! never overlap and together leave nothing out. A shard lists the names
@@ -55,6 +58,7 @@ impl Shard {
 
 /// The shard, from 1 to `count`, that owns the unit `name`.
 pub(crate) fn owner(name: &str, count: u32) -> u32 {
+    let name = name.strip_suffix('/').unwrap_or(name);
     (xxhash_rust::xxh3::xxh3_64(name.as_bytes()) % u64::from(count)) as u32 + 1
 }
 
@@ -132,11 +136,14 @@ mod tests {
         }
         // The hash is a fixed function of the name: every machine, and every
         // later version, must agree on it.
-        assert_eq!(owner("logs/", 16), owner("logs/", 16));
         assert_eq!(
-            xxhash_rust::xxh3::xxh3_64(b"logs/") % 16 + 1,
+            xxhash_rust::xxh3::xxh3_64(b"logs") % 16 + 1,
             u64::from(owner("logs/", 16))
         );
+        // An object and the subprefix of its name go together.
+        for name in ["f2", "logs", "2026-12-01", ""] {
+            assert_eq!(owner(name, 7), owner(&format!("{name}/"), 7), "{name}");
+        }
         assert_eq!(xxhash_rust::xxh3::xxh3_64(b""), 0x2d06800538d394c2);
     }
 }

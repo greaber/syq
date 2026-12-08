@@ -66,6 +66,14 @@ struct Faults {
     fail_put: Option<String>,
     /// Listings return their first two entries swapped, out of byte order.
     misorder_listing: bool,
+    /// Listings return their first entry last, on their last page.
+    first_listed_last: bool,
+    /// Listing pages hold at most this many entries.
+    page_size: Option<usize>,
+    /// ListParts fails with an error retries cannot fix.
+    fail_list_parts: bool,
+    /// Listings are refused, as by a policy without s3:ListBucket.
+    deny_listing: bool,
 }
 
 /// Object requests in flight across the stores that share it, and the most
@@ -355,6 +363,15 @@ fn serve_store(
         fields
     };
     match method.as_str() {
+        "GET" if query.contains_key("list-type") && faults.lock().unwrap().deny_listing => {
+            reply(
+                &mut socket,
+                403,
+                &[],
+                b"<Error><Code>AccessDenied</Code></Error>",
+                false,
+            );
+        }
         "GET" if query.contains_key("list-type") => {
             let prefix = query.get("prefix").cloned().unwrap_or_default();
             let delimiter = query.get("delimiter").cloned();
@@ -372,7 +389,11 @@ fn serve_store(
                 {
                     Some((d, i)) => {
                         let common = k[..prefix.len() + i + d.len()].to_owned();
-                        if items.last().map(|(item, _)| item) != Some(&common) {
+                        // As AWS does, leave out a common prefix that sorts
+                        // at or before where the listing starts.
+                        if items.last().map(|(item, _)| item) != Some(&common)
+                            && (start_after.is_empty() || common > start_after)
+                        {
                             items.push((common, None));
                         }
                     }
@@ -394,6 +415,11 @@ fn serve_store(
             if faults.lock().unwrap().misorder_listing && items.len() >= 2 {
                 items.swap(0, 1);
             }
+            if faults.lock().unwrap().first_listed_last && !items.is_empty() {
+                let first = items.remove(0);
+                items.push(first);
+            }
+            let max = faults.lock().unwrap().page_size.unwrap_or(max).min(max);
             let start: usize = query
                 .get("continuation-token")
                 .map_or(0, |token| token.parse().unwrap());
@@ -443,6 +469,15 @@ fn serve_store(
                 }
                 None => not_found(&mut socket),
             }
+        }
+        "GET" if query.contains_key("uploadId") && faults.lock().unwrap().fail_list_parts => {
+            reply(
+                &mut socket,
+                400,
+                &[],
+                b"<Error><Code>InvalidRequest</Code><Message>injected ListParts failure</Message></Error>",
+                false,
+            );
         }
         "GET" if query.contains_key("uploadId") => {
             let state = state.lock().unwrap();

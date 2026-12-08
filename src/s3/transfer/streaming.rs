@@ -23,7 +23,7 @@
 //! `--s3-inventory` reads the source's keys from an inventory report
 //! instead of listing them ([`crate::s3::inventory`]).
 use super::super::{
-    checkpoint::{Checkpoint, Position, Resume},
+    checkpoint::{Checkpoint, Position, Pruned, Resume},
     inventory,
     listing::ordered::{Keys, Name, Names},
 };
@@ -229,6 +229,16 @@ impl Engine {
                 if a_key == b_key && !a_prefix && !b_prefix {
                     bail!("multiple sources map to {a_key:?}");
                 }
+                // An object at one path, and a selector whose objects go
+                // beneath it, collide as `download_plan`'s claims do.
+                for ((file, file_prefix), (other, other_prefix)) in [
+                    ((&a_key, a_prefix), (&b_key, b_prefix)),
+                    ((&b_key, b_prefix), (&a_key, a_prefix)),
+                ] {
+                    if !file_prefix && other_prefix && other.starts_with(&format!("{file}/")) {
+                        bail!("file/directory collision at {file:?}");
+                    }
+                }
                 if (a_prefix && b_key.starts_with(&a_key))
                     || (b_prefix && a_key.starts_with(&b_key))
                     || a_key == b_key
@@ -281,30 +291,51 @@ impl Engine {
     }
 
     /// What identifies this copy's recovery record: both buckets and their
-    /// endpoints, the shard, and the command as given, so that a rerun of
-    /// the same command continues it and any other command starts afresh.
-    /// Header values are only hashed.
-    fn copy_identity(&self) -> Vec<u8> {
+    /// endpoints, the credentials, headers and ignore rules each service and
+    /// selection use, the shard, the inventory report, and the command as
+    /// given, so that a rerun of the same command continues it and any other
+    /// command starts afresh. Credentials are only named by profile and
+    /// access key ID, and those and header values are only hashed.
+    fn copy_identity(&self, inventory: Option<&[u8]>) -> Vec<u8> {
         let mut hash = blake3::Hasher::new();
+        let mut field = |bytes: &[u8]| {
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        };
         for argument in std::env::args_os() {
-            hash.update(argument.as_encoded_bytes());
-            hash.update(&[0]);
+            field(argument.as_encoded_bytes());
         }
         if let Ok(directory) = std::env::current_dir() {
-            hash.update(directory.as_os_str().as_encoded_bytes());
+            field(directory.as_os_str().as_encoded_bytes());
         }
-        hash.update(&[0]);
-        for header in self
-            .options
-            .headers
-            .iter()
-            .chain(&self.options.write_headers)
-        {
-            hash.update(header.0.as_bytes());
-            hash.update(&[0]);
-            hash.update(header.1.as_bytes());
-            hash.update(&[0]);
+        // The rules `--ignore-from` read, not only the files' names.
+        for line in &self.args.selection.ignore_lines {
+            field(line.as_bytes());
         }
+        let services = std::iter::once(&self.options)
+            .chain(self.source.as_ref().map(|source| &source.options));
+        for options in services {
+            field(options.prefix.as_bytes());
+            field(options.profile.as_deref().unwrap_or_default().as_bytes());
+            let key = options
+                .credentials
+                .as_ref()
+                .map(|credentials| credentials.access_key_id.clone())
+                .or_else(|| {
+                    options
+                        .ambient()
+                        .then(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
+                        .flatten()
+                });
+            field(key.as_deref().unwrap_or_default().as_bytes());
+            for header in options.headers.iter().chain(&options.write_headers) {
+                field(header.0.as_bytes());
+                field(header.1.as_bytes());
+            }
+        }
+        // The AWS profile the environment selects for `s3://`.
+        field(std::env::var("AWS_PROFILE").unwrap_or_default().as_bytes());
+        field(inventory.unwrap_or_default());
         format!(
             "syq.s3.copy.v1\n{}\n{}\n{}\n{}\n{}\n{}",
             self.source_endpoint().unwrap_or("AWS"),
@@ -320,7 +351,8 @@ impl Engine {
     }
 
     /// Copy between buckets, planning as the listings go. Returns `None`,
-    /// having done nothing, when the selectors' destinations nest.
+    /// having done nothing, when the selectors' destinations nest, and
+    /// having copied what it did, when a store lists out of byte order.
     pub(super) async fn stream_copy(self: Arc<Self>) -> Result<Option<()>> {
         let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
         let (selectors, single_object) = self.stream_selectors(&target).await?;
@@ -337,10 +369,18 @@ impl Engine {
             return Ok(None);
         }
         self.check_upload_placement(single_object).await?;
-        let checkpoint = Arc::new(if self.args.dry_run {
-            Checkpoint::disabled()
+        let report = match &self.options.inventory {
+            Some(location) => Some(inventory::read_manifest(self.source_client(), location).await?),
+            None => None,
+        };
+        // A copy that must create its destination cannot be continued: a
+        // rerun finds the destination there. A dry run changes nothing.
+        let keeps_record =
+            !self.args.dry_run && self.args.native.target_existence != Existence::New;
+        let checkpoint = Arc::new(if keeps_record {
+            Checkpoint::open(&self.copy_identity(report.as_ref().map(|report| &*report.identity)))?
         } else {
-            Checkpoint::open(&self.copy_identity())?
+            Checkpoint::disabled()
         });
         let _ = self.checkpoint.set(checkpoint.clone());
         let resume = Arc::new(checkpoint.resume());
@@ -350,18 +390,25 @@ impl Engine {
         }
         let tracker = Arc::new(Tracker::new(checkpoint.clone(), &resume));
         let (sender, receiver) = mpsc::channel(QUEUE);
-        let mut planner = Planner::new(self.clone(), sender, tracker.clone(), resume.clone())?;
+        let mut planner = Planner::new(
+            self.clone(),
+            sender,
+            tracker.clone(),
+            resume.clone(),
+            report,
+        )?;
         let planned = async move {
             let result = planner.run(&selectors, &target).await;
-            result.map(|()| {
+            let planned = result.map(|()| {
                 (
                     std::mem::take(&mut planner.prune),
                     planner.prune_failed.take(),
                 )
-            })
+            });
+            (planned, planner.refused)
         };
         let copied = self.clone().stream_jobs(receiver, tracker.clone());
-        let (planned, copied) = tokio::join!(planned, copied);
+        let ((planned, refused), copied) = tokio::join!(planned, copied);
         self.progress.scan_done.store(true, Relaxed);
         let (found, prune_failed) = match (planned, copied) {
             (_, Err(error)) if self.cancelled.load(Relaxed) => {
@@ -369,14 +416,15 @@ impl Engine {
                 return Err(error);
             }
             // A store that does not list in byte order cannot be joined key
-            // by key. Copy as for a directory bucket, listing everything
-            // first; what this copy did shows as unchanged.
+            // by key, and what the join concluded is no basis for a rerun.
+            // Copy as for a directory bucket, listing everything first; what
+            // this copy did shows as unchanged.
             (Err(error), Ok(()))
                 if error
                     .chain()
                     .any(|cause| cause.is::<super::super::listing::ordered::Misordered>()) =>
             {
-                tracker.save();
+                checkpoint.reset_progress();
                 if self.options.shard.is_some() {
                     return Err(error.context(
                         "--shard needs listings in UTF-8 byte order; nothing was deleted",
@@ -388,26 +436,38 @@ impl Engine {
                 ));
                 return Ok(None);
             }
+            // A rerun must meet a refused plan again, not continue past it.
             (Err(error), _) | (Ok(_), Err(error)) => {
-                tracker.save();
+                if refused {
+                    checkpoint.reset_progress();
+                } else {
+                    tracker.save();
+                }
                 return Err(error);
             }
             (Ok(planned), Ok(())) => planned,
         };
         self.progress.finish_transfer();
+        // Deletions found unplannable are found again by a rerun that walks
+        // the whole destination.
+        let mut forget = false;
         if self.args.delete {
             match prune_failed {
                 Some(error) => {
+                    forget = true;
                     self.progress.error(&format!("plan deletions: {error:#}"));
                     self.progress
                         .eprintln("syq: destination walk reported errors; skipping deletions");
                 }
+                None if self.progress.errors.load(Relaxed) != 0 => {
+                    self.progress
+                        .eprintln("syq: copy or scan reported errors; skipping deletions");
+                }
                 None => {
                     let mut found = found;
-                    for (key, size) in &resume.prune {
-                        found
-                            .entry(key.clone())
-                            .or_insert((*size, client::is_directory_marker(key, *size)));
+                    for pruned in self.still_absent(&resume.prune).await? {
+                        let directory = client::is_directory_marker(&pruned.key, pruned.size);
+                        found.entry(pruned.key).or_insert((pruned.size, directory));
                     }
                     let mut candidates: Vec<_> = found
                         .into_iter()
@@ -427,10 +487,37 @@ impl Engine {
         }
         if self.progress.errors.load(Relaxed) == 0 && !self.cancelled.load(Relaxed) {
             checkpoint.finish();
+        } else if forget {
+            checkpoint.reset_progress();
         } else {
             tracker.save();
         }
         Ok(Some(()))
+    }
+
+    /// The destination objects an earlier run found to delete whose source
+    /// counterparts are still absent: an object since added at the source,
+    /// or one beneath a directory marker, keeps its destination object.
+    async fn still_absent(&self, saved: &[Pruned]) -> Result<Vec<Pruned>> {
+        let bucket = self.options.route.source_bucket().unwrap();
+        stream::iter(saved.iter().cloned())
+            .map(|pruned| async move {
+                self.check_cancelled()?;
+                let present = if pruned.source.ends_with('/') {
+                    let page =
+                        client::list_one(self.source_client(), bucket, &pruned.source).await?;
+                    !discovery::shows_empty(&page)
+                } else {
+                    self.source_head(&pruned.source, false).await?.is_some()
+                };
+                Ok::<_, anyhow::Error>((!present).then_some(pruned))
+            })
+            .buffer_unordered(self.options.concurrency.max(1))
+            .filter_map(|checked| async move { checked.transpose() })
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect()
     }
 
     /// Copy the planned jobs as they arrive.
@@ -498,7 +585,12 @@ struct TrackerState {
     /// Ranges an earlier run finished that this one has yet to reach.
     carried: Vec<(Position, Position)>,
     /// Destination keys to delete found since the last save.
-    prune: Vec<(String, u64)>,
+    prune: Vec<Pruned>,
+    /// The position of the last job planned, and the position just before
+    /// it: jobs planned from one position, such as one inventory row copied
+    /// for two selectors, all start there, so that the position counts as
+    /// finished only once every one of them is.
+    last: Option<(Position, Option<Position>)>,
     saved: std::time::Instant,
 }
 
@@ -517,6 +609,7 @@ impl Tracker {
                 frontier: resume.through.clone(),
                 carried: resume.ranges.clone(),
                 prune: Vec::new(),
+                last: None,
                 saved: std::time::Instant::now(),
             }),
             checkpoint,
@@ -541,8 +634,12 @@ impl Tracker {
         let mut state = self.state.lock().unwrap();
         let seq = state.next;
         state.next += 1;
-        let before = state.frontier.clone();
+        let before = match &state.last {
+            Some((last, before)) if *last == position => before.clone(),
+            _ => state.frontier.clone(),
+        };
         Self::reach(&mut state, &position);
+        state.last = Some((position.clone(), before.clone()));
         state.pending.insert(seq, Pending { before, position });
         seq
     }
@@ -557,8 +654,8 @@ impl Tracker {
         self.save_if_due(&mut state);
     }
 
-    fn add_prune(&self, key: String, size: u64) {
-        self.state.lock().unwrap().prune.push((key, size));
+    fn add_prune(&self, pruned: Pruned) {
+        self.state.lock().unwrap().prune.push(pruned);
     }
 
     /// Everything finished: the position through which all is, and the
@@ -697,6 +794,11 @@ struct Planner {
     /// For a copy that does not prune, how to learn about the destination
     /// of the range being planned.
     lookup: Option<Lookup>,
+    /// The inventory report the copy reads its keys from, if any.
+    report: Option<inventory::Manifest>,
+    /// The plan was refused, as for a collision: its progress must not let a
+    /// rerun pass over what refused it.
+    refused: bool,
 }
 
 impl Planner {
@@ -705,6 +807,7 @@ impl Planner {
         sender: mpsc::Sender<Work>,
         tracker: Arc<Tracker>,
         resume: Arc<Resume>,
+        report: Option<inventory::Manifest>,
     ) -> Result<Self> {
         let size = |value: Option<&str>, default| {
             value
@@ -729,11 +832,17 @@ impl Planner {
             found: false,
             ordered: true,
             lookup: None,
+            report,
+            refused: false,
         })
     }
 
     async fn run(&mut self, selectors: &[Selector], target: &str) -> Result<()> {
         if let Some(location) = self.engine.options.inventory.clone() {
+            let report = self
+                .report
+                .take()
+                .context("the inventory report was not read")?;
             // Named objects come first, then each inventory file in turn.
             self.ordered = false;
             for selector in selectors.iter().filter(|s| s.exact.is_some()) {
@@ -743,7 +852,7 @@ impl Planner {
                 };
                 self.exact(selector, position, target).await?;
             }
-            return self.inventory(selectors, &location, target).await;
+            return self.inventory(selectors, &location, &report, target).await;
         }
         for selector in selectors {
             self.engine.check_cancelled()?;
@@ -760,7 +869,20 @@ impl Planner {
                 Some(through) if through.major == selector.major => Some(through.minor.clone()),
                 _ => None,
             };
-            self.found = after.is_some();
+            // A rerun does not list what it finished, so it checks that the
+            // prefix still holds something: an emptied source must not look
+            // like one whose objects all went to the destination.
+            self.found = false;
+            if after.is_some() {
+                let engine = self.engine.clone();
+                let page = client::list_one(
+                    engine.source_client(),
+                    engine.options.route.source_bucket().unwrap(),
+                    &selector.source_prefix,
+                )
+                .await?;
+                self.found = !discovery::shows_empty(&page);
+            }
             match self.engine.options.shard {
                 None => self.range(selector, "", after.as_deref(), target).await?,
                 Some(shard) => {
@@ -769,11 +891,19 @@ impl Planner {
                 }
             }
             self.finish_selector(selector).await?;
-            if !self.found && self.engine.options.shard.is_none() {
-                bail!("S3 source prefix {:?} contains no objects", selector.key);
+            if !self.found {
+                let error =
+                    anyhow::anyhow!("S3 source prefix {:?} contains no objects", selector.key);
+                return Err(self.refuse(error));
             }
         }
         Ok(())
+    }
+
+    /// Note that `error` refuses the plan.
+    fn refuse(&mut self, error: anyhow::Error) -> anyhow::Error {
+        self.refused = true;
+        error
     }
 
     /// Emit the markers left, which nothing selected lies beneath, and
@@ -820,22 +950,27 @@ impl Planner {
     ) -> Result<()> {
         let engine = self.engine.clone();
         let source_bucket = engine.options.route.source_bucket().unwrap().to_owned();
-        let start = |prefix: &str| after.map(|after| format!("{prefix}{after}"));
+        // A copy that stopped inside a subprefix finishes it first: a
+        // delimiter listing that starts inside a subprefix may leave it out.
+        let mut start = after.map(str::to_owned);
+        if let Some((unit, _)) = after.and_then(|after| after.split_once('/')) {
+            let unit = format!("{unit}/");
+            self.range(selector, &unit, after, target).await?;
+            start = Some(super::super::listing::ordered::past(&unit));
+        }
+        let start_at = |prefix: &str| start.as_ref().map(|start| format!("{prefix}{start}"));
         let mut sources = Names::start(
             engine.source_client().clone(),
             source_bucket,
             selector.source_prefix.clone(),
-            start(&selector.source_prefix),
+            start_at(&selector.source_prefix),
         );
         let mut destinations = Names::start(
             engine.client.clone(),
             engine.options.bucket.clone(),
             selector.destination_prefix.clone(),
-            start(&selector.destination_prefix),
+            start_at(&selector.destination_prefix),
         );
-        if after.is_some() {
-            self.found = true;
-        }
         loop {
             engine.check_cancelled()?;
             let source = sources
@@ -860,20 +995,44 @@ impl Planner {
                 false => None,
             };
             self.found |= source.is_some();
+            // A subprefix the ignore rules exclude is left whole, at both
+            // ends, as a listing of the whole prefix leaves it.
+            if matches!(
+                (&source, &destination),
+                (Some(Name::Prefix(_)), _) | (None, Some(Name::Prefix(_)))
+            ) {
+                let key = format!("{}{name}", selector.source_prefix);
+                if let Some(exclusion) = client::exclusion(
+                    self.matcher.as_ref(),
+                    &selector.source_prefix,
+                    &key,
+                    true,
+                    &self.subtrees,
+                ) {
+                    if source.is_some() {
+                        let excluded = exclusion.count(&mut self.subtrees);
+                        engine.progress.paths_ignored.fetch_add(excluded, Relaxed);
+                    }
+                    continue;
+                }
+            }
             if !shard.owns(&name) {
+                // What another shard copies lies beneath the selector's own
+                // directory marker, if this shard holds it.
+                if source.is_some() && self.ordered {
+                    self.pop(&name).await?;
+                    self.markers_hold_entries();
+                }
                 continue;
             }
             match (source, destination) {
                 // A subprefix only the destination holds matters only to
-                // pruning. Within a subprefix, the copy resumes after its
-                // position only where that lies inside it.
+                // pruning.
                 (Some(Name::Prefix(_)), _) => {
-                    let after = after.filter(|after| after.starts_with(&name));
-                    self.range(selector, &name, after, target).await?;
+                    self.range(selector, &name, None, target).await?;
                 }
                 (None, Some(Name::Prefix(_))) if self.engine.args.delete => {
-                    let after = after.filter(|after| after.starts_with(&name));
-                    self.range(selector, &name, after, target).await?;
+                    self.range(selector, &name, None, target).await?;
                 }
                 (None, Some(Name::Prefix(_))) => {}
                 (Some(Name::Object(source)), destination) => {
@@ -881,6 +1040,32 @@ impl Planner {
                         Some(Name::Object(entry)) => Some(entry),
                         _ => None,
                     };
+                    let directory = client::is_directory_marker(&source.key, source.size);
+                    if let Some(exclusion) = client::exclusion(
+                        self.matcher.as_ref(),
+                        &selector.source_prefix,
+                        &source.key,
+                        directory,
+                        &self.subtrees,
+                    ) {
+                        if exclusion == client::Exclusion::File {
+                            if let Err(error) = local::key_path(source.key.as_bytes()) {
+                                return Err(self.refuse(error));
+                            }
+                        }
+                        let excluded = exclusion.count(&mut self.subtrees);
+                        engine.progress.paths_ignored.fetch_add(excluded, Relaxed);
+                        self.tracker.pass(Position {
+                            major: selector.major,
+                            minor: name.clone(),
+                        });
+                        // Its counterpart is the destination's alone, which
+                        // pruning keeps as ignored.
+                        if let Some(destination) = destination {
+                            self.destination_only(selector, destination, None);
+                        }
+                        continue;
+                    }
                     self.lookup = None;
                     self.source(selector, source, Some(destination), false, target)
                         .await?;
@@ -951,7 +1136,9 @@ impl Planner {
                     break;
                 };
                 if exclusion == client::Exclusion::File {
-                    local::key_path(entry.key.as_bytes())?;
+                    if let Err(error) = local::key_path(entry.key.as_bytes()) {
+                        return Err(self.refuse(error));
+                    }
                 }
                 let excluded = exclusion.count(&mut self.subtrees);
                 self.engine
@@ -1098,8 +1285,12 @@ impl Planner {
         } else {
             relative.as_str()
         };
-        let suffix = local::key_path(suffix.as_bytes())
-            .with_context(|| format!("S3 source key {:?}", entry.key))?;
+        let suffix = match local::key_path(suffix.as_bytes()) {
+            Ok(suffix) => suffix,
+            Err(error) => {
+                return Err(self.refuse(error.context(format!("S3 source key {:?}", entry.key))))
+            }
+        };
         let path = local::join(&selector.path, &suffix);
         let destination_key = if directory {
             format!("{path}/")
@@ -1179,15 +1370,19 @@ impl Planner {
         if !self.ordered || entry.copy_source.is_some() {
             return Ok(());
         }
-        for (file, path) in &self.files {
+        let collision = self.files.iter().find_map(|(file, path)| {
             if entry.directory && entry.relative.trim_end_matches('/') == file {
-                bail!("multiple sources map to {path:?}");
-            }
-            if entry.relative.starts_with(file.as_str())
+                Some(anyhow::anyhow!("multiple sources map to {path:?}"))
+            } else if entry.relative.starts_with(file.as_str())
                 && entry.relative.as_bytes().get(file.len()) == Some(&b'/')
             {
-                bail!("file/directory collision at {path:?}");
+                Some(anyhow::anyhow!("file/directory collision at {path:?}"))
+            } else {
+                None
             }
+        });
+        if let Some(error) = collision {
+            return Err(self.refuse(error));
         }
         if !entry.directory {
             self.files
@@ -1222,7 +1417,8 @@ impl Planner {
             return Ok(());
         }
         if entry.path.is_empty() && !entry.directory {
-            bail!("cannot replace the destination directory with an object");
+            let error = anyhow::anyhow!("cannot replace the destination directory with an object");
+            return Err(self.refuse(error));
         }
         self.claim(&entry)?;
         if !entry.directory
@@ -1360,6 +1556,21 @@ impl Planner {
     /// What the destination says about `key`, a job's destination key in
     /// the range being planned, without pruning.
     async fn look_up(&mut self, key: &str) -> Result<Listed> {
+        match self.listed_at(key).await {
+            // The listing only spares HEAD requests, which the copy can send
+            // instead, as where it may not list the destination at all.
+            Err(error) if self.engine.optional_listing_failure(&error) => {
+                if let Some(lookup) = self.lookup.as_mut() {
+                    lookup.mode = Mode::Ask;
+                    lookup.keys = None;
+                }
+                Ok(Listed::Unknown)
+            }
+            listed => listed,
+        }
+    }
+
+    async fn listed_at(&mut self, key: &str) -> Result<Listed> {
         let engine = self.engine.clone();
         let args = &engine.args;
         let Some(lookup) = self.lookup.as_mut() else {
@@ -1486,7 +1697,11 @@ impl Planner {
             self.prune_failed.get_or_insert(error);
             return;
         }
-        self.tracker.add_prune(entry.key.clone(), entry.size);
+        self.tracker.add_prune(Pruned {
+            key: entry.key.clone(),
+            size: entry.size,
+            source: format!("{}{relative}", selector.source_prefix),
+        });
         self.prune.insert(entry.key, (entry.size, directory));
     }
 
@@ -1495,19 +1710,22 @@ impl Planner {
         &mut self,
         selectors: &[Selector],
         location: &inventory::Location,
+        manifest: &inventory::Manifest,
         target: &str,
     ) -> Result<()> {
         let engine = self.engine.clone();
         let source_bucket = engine.options.route.source_bucket().unwrap().to_owned();
-        let manifest = inventory::read_manifest(engine.source_client(), location).await?;
-        anyhow::ensure!(
-            manifest
-                .source_bucket
-                .as_deref()
-                .is_none_or(|bucket| bucket == source_bucket),
-            "the S3 inventory describes bucket {:?}, not the source bucket {source_bucket:?}",
-            manifest.source_bucket.as_deref().unwrap_or_default()
-        );
+        if manifest
+            .source_bucket
+            .as_deref()
+            .is_some_and(|bucket| bucket != source_bucket)
+        {
+            let error = anyhow::anyhow!(
+                "the S3 inventory describes bucket {:?}, not the source bucket {source_bucket:?}",
+                manifest.source_bucket.as_deref().unwrap_or_default()
+            );
+            return Err(self.refuse(error));
+        }
         let listed: Vec<&Selector> = selectors.iter().filter(|s| s.exact.is_none()).collect();
         let mut found = vec![false; listed.len()];
         for (index, file) in manifest.files.iter().enumerate() {
@@ -1521,7 +1739,7 @@ impl Planner {
                 continue;
             }
             let mut rows =
-                inventory::Rows::start(engine.source_client().clone(), location, &manifest, file)?;
+                inventory::Rows::start(engine.source_client().clone(), location, manifest, file)?;
             while let Some((number, row)) = rows.next().await? {
                 engine.check_cancelled()?;
                 let position = Position {
@@ -1532,13 +1750,17 @@ impl Planner {
                     self.tracker.pass(position);
                     continue;
                 }
-                anyhow::ensure!(
-                    row.bucket
-                        .as_deref()
-                        .is_none_or(|bucket| bucket == source_bucket),
-                    "the S3 inventory lists bucket {:?}, not the source bucket {source_bucket:?}",
-                    row.bucket.as_deref().unwrap_or_default()
-                );
+                if row
+                    .bucket
+                    .as_deref()
+                    .is_some_and(|bucket| bucket != source_bucket)
+                {
+                    let error = anyhow::anyhow!(
+                        "the S3 inventory lists bucket {:?}, not the source bucket {source_bucket:?}",
+                        row.bucket.as_deref().unwrap_or_default()
+                    );
+                    return Err(self.refuse(error));
+                }
                 let mut emitted = false;
                 for (which, selector) in listed.iter().enumerate() {
                     let Some(relative) = row.key.strip_prefix(selector.source_prefix.as_str())
@@ -1567,7 +1789,9 @@ impl Planner {
                         &self.subtrees,
                     ) {
                         if exclusion == client::Exclusion::File {
-                            local::key_path(row.key.as_bytes())?;
+                            if let Err(error) = local::key_path(row.key.as_bytes()) {
+                                return Err(self.refuse(error));
+                            }
                         }
                         let excluded = exclusion.count(&mut self.subtrees);
                         engine.progress.paths_ignored.fetch_add(excluded, Relaxed);
@@ -1578,8 +1802,13 @@ impl Planner {
                     } else {
                         relative
                     };
-                    let suffix = local::key_path(suffix.as_bytes())
-                        .with_context(|| format!("S3 source key {:?}", row.key))?;
+                    let suffix = match local::key_path(suffix.as_bytes()) {
+                        Ok(suffix) => suffix,
+                        Err(error) => {
+                            let error = error.context(format!("S3 source key {:?}", row.key));
+                            return Err(self.refuse(error));
+                        }
+                    };
                     let path = local::join(&selector.path, &suffix);
                     emitted = true;
                     self.entry(
@@ -1611,10 +1840,11 @@ impl Planner {
         }
         if engine.options.shard.is_none() && self.resume.through.is_none() {
             if let Some((selector, _)) = listed.iter().zip(&found).find(|(_, found)| !**found) {
-                bail!(
+                let error = anyhow::anyhow!(
                     "the S3 inventory lists no objects under the source prefix {:?}",
                     selector.key
                 );
+                return Err(self.refuse(error));
             }
         }
         Ok(())
@@ -1622,6 +1852,19 @@ impl Planner {
 }
 
 impl Engine {
+    /// Whether a destination listing that only spares HEAD requests failed
+    /// in a way the copy can do without, as `optional_listing` judges: not
+    /// a cancelled copy, a wrong region, or keys out of order.
+    fn optional_listing_failure(&self, error: &anyhow::Error) -> bool {
+        !self.cancelled.load(Relaxed)
+            && !error
+                .chain()
+                .any(|cause| cause.is::<super::super::listing::ordered::Misordered>())
+            && !error
+                .downcast_ref::<client::RequestFailure>()
+                .is_some_and(client::RequestFailure::region_mismatch)
+    }
+
     /// The paths `--where` and `--copy-if` see for an entry, as
     /// `download_plan` gives them.
     fn stream_expression_paths(
