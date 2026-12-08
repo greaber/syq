@@ -863,16 +863,30 @@ impl Policy {
                 base_congestion,
                 direction: Direction::Up,
             } if *from == self.active => {
+                let previous = *base;
                 *base = score;
                 if congestion.is_some() {
                     *base_congestion = congestion;
                 }
-                Some(*from)
+                Some((*from, previous))
             }
             _ => None,
         };
-        if let Some(from) = from {
+        if let Some((from, previous)) = from {
+            if previous > 0.0 && (score > previous * 1.2 || score < previous * 0.8) {
+                self.points.clear();
+                self.congestion_windows.clear();
+                if congestion.is_none() {
+                    if let State::Explore {
+                        base_congestion, ..
+                    } = &mut self.state
+                    {
+                        *base_congestion = None;
+                    }
+                }
+            }
             self.remember_congestion(congestion);
+            self.last_observation = Some((from, score));
             self.points.insert(
                 from,
                 Point {

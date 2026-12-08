@@ -1595,6 +1595,17 @@ fn stale_probe_baseline_congestion_cannot_reject_after_expiry_or_throughput_shif
     assert!(probe > 32);
     assert_eq!(policy.observe_with_congestion(141.0, Some(queued)), probe);
     assert!(policy.last_congestion_rejection().is_none());
+
+    // A >20% throughput shift while extra workers warm also resets path
+    // congestion evidence, so congestion that arrived before activation does
+    // not cause a false rollback against the pre-shift clean window.
+    let mut policy = Policy::new(16, MIN, 64);
+    assert_eq!(policy.observe_with_congestion(100.0, Some(clean)), 32);
+    assert!(policy.refresh_warming_baseline_with_congestion(70.0, Some(queued)));
+    assert_eq!(policy.congestion_windows.len(), 1);
+    policy.activated();
+    assert_eq!(policy.observe_with_congestion(71.0, Some(queued)), 32);
+    assert!(policy.last_congestion_rejection().is_none());
 }
 
 #[test]
