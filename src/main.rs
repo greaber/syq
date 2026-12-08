@@ -27,6 +27,7 @@ mod descriptor_copy;
 mod destination;
 mod destination_results;
 mod directive;
+mod doctor;
 #[cfg(test)]
 mod dst;
 pub mod enrollment;
@@ -425,6 +426,12 @@ fn run() {
             Err(error) => {
                 crate::output::exit_on_error(&error, 1, "syq tuning-cache");
             }
+        }
+    }
+    if argv.get(1).and_then(|arg| arg.to_str()) == Some("doctor") {
+        match doctor::run(&argv[2..]) {
+            Ok(code) => crate::output::exit(code),
+            Err(error) => crate::output::exit_on_error(&error, 1, "syq doctor"),
         }
     }
     if argv.get(1).and_then(|arg| arg.to_str()) == Some("completion") {

@@ -533,7 +533,7 @@ fn candidates(index: usize, words: &[OsString]) -> Result<Vec<Candidate>> {
     };
     let args_before = &words[2..index];
     match command {
-        "completion" | "persist" | "receiver" | "exec" | "ssh" | "tuning-cache" => {
+        "completion" | "persist" | "receiver" | "exec" | "ssh" | "tuning-cache" | "doctor" => {
             management_candidates(command, args_before, current)
         }
         "help" => Ok(help_candidates(args_before, current)),
@@ -691,6 +691,7 @@ fn root_candidates(current: &[u8]) -> Vec<Candidate> {
         "persist",
         "completion",
         "receiver",
+        "doctor",
         "help",
         "--help",
         "--help-all",
@@ -714,6 +715,7 @@ fn public_command(name: &str) -> Option<clap::Command> {
         "exec" => Some(crate::destination::exec::command_for_help()),
         "--self-update" => Some(crate::help::lifecycle()),
         "tuning-cache" => Some(crate::tune::history::command_for_help()),
+        "doctor" => Some(crate::doctor::command_for_help()),
         _ => crate::cli::command_for_completion(name),
     }
 }
@@ -1240,6 +1242,12 @@ fn value_completion(
         },
         "exec" => match option {
             b"--on" => Some(ValueCompletion::ReturnName),
+            _ => None,
+        },
+        "doctor" => match option {
+            b"--path" => Some(ValueCompletion::LocalPath {
+                directories_only: true,
+            }),
             _ => None,
         },
         "cp" | "mv" => match option {

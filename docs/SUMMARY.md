@@ -38,6 +38,7 @@
   - [rsync](commands/rsync.md)
   - [persist](commands/persist.md)
   - [receiver](commands/receiver.md)
+  - [doctor](commands/doctor.md)
   - [completion](commands/completion.md)
   - [tuning-cache](commands/tuning-cache.md)
 - [Performance tuning](tuning.md)

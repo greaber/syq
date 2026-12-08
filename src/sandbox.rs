@@ -745,6 +745,13 @@ fn non_linux_status(role: &'static str) -> SandboxStatus {
     }
 }
 
+/// The kernel's Landlock ABI version, asked without creating a ruleset, for
+/// `syq doctor`.
+#[cfg(target_os = "linux")]
+pub(crate) fn landlock_abi() -> std::io::Result<u32> {
+    linux::probe_landlock_abi()
+}
+
 // ---------------------------------------------------------------------------
 // Linux syscall implementation
 // ---------------------------------------------------------------------------
