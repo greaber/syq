@@ -723,7 +723,7 @@ impl Worker {
     /// hardlink representatives and files too large to compare in groups
     /// keep the per-file path, which inspects the destination before
     /// deciding what to write.
-    fn replaces_in_batch(&self, job: &FileJobData, existing: &Entry) -> bool {
+    fn replaces_in_batch(&self, job: &FileJobData, existing: &Destination) -> bool {
         // `--in-place=update` writes the file where it is, on the per-file
         // path.
         if job.inplace {
@@ -736,7 +736,7 @@ impl Worker {
                         && job.entry.size > self.compare_group_limits().0)));
         // Publication replaces only the file the scan found under
         // `--only-existing` (`TargetCondition::Matches`), batched or not.
-        existing.kind == Kind::File
+        existing.kind() == Kind::File
             && matches!(
                 job.target_condition,
                 TargetCondition::Any | TargetCondition::Matches { .. }
@@ -755,9 +755,9 @@ impl Worker {
     /// (its size matches, or the file spans more than one comparison block);
     /// with --compare hash, when the destination could be identical (its size
     /// matches).
-    fn compares_first(&self, job: &FileJobData, existing: &Entry) -> bool {
-        let same_size = existing.size == job.entry.size;
-        existing.kind == Kind::File
+    fn compares_first(&self, job: &FileJobData, existing: &Destination) -> bool {
+        let same_size = existing.size() == job.entry.size;
+        existing.kind() == Kind::File
             && ((self.opts.reuses_blocks() && (same_size || job.entry.size > self.patch_block()))
                 || (self.opts.checksum && same_size))
     }
@@ -1590,7 +1590,7 @@ impl Worker {
                     && job
                         .dst_entry
                         .as_ref()
-                        .is_some_and(|entry| entry.kind == Kind::File && entry.size == size)
+                        .is_some_and(|entry| entry.kind() == Kind::File && entry.size() == size)
                 {
                     let diff = self.diff_final_and_hold(&job)?;
                     if diff.ranges.is_empty() && diff.held_len == Some(size) {
@@ -1628,7 +1628,7 @@ impl Worker {
             let final_file = job
                 .dst_entry
                 .as_deref()
-                .filter(|entry| entry.kind == Kind::File);
+                .filter(|entry| entry.kind() == Kind::File);
             // An explicit content check decides whether an existing file needs
             // copying; it does not change how the copy is made. Without block
             // reuse a differing file is replaced whole, so on the same host probe
@@ -1639,7 +1639,7 @@ impl Worker {
             let mut known_different = false;
             if checksum && self.opts.same_host && !reuse_blocks && size > 0 && !job.replace {
                 if let Some(existing) = final_file {
-                    if existing.size == size && self.matches_final_windows(&job)? {
+                    if existing.size() == size && self.matches_final_windows(&job)? {
                         self.finish_matched_basis(idx, &job)?;
                         return Ok(Plan::Matched);
                     }
@@ -1671,11 +1671,11 @@ impl Worker {
             }
             let final_entry = job.dst_entry.as_deref();
             if let Some(f) = &final_entry {
-                if f.kind == Kind::Dir {
+                if f.kind() == Kind::Dir {
                     bail!("destination is a directory");
                 }
             }
-            let final_is_file = final_entry.as_ref().is_some_and(|f| f.kind == Kind::File);
+            let final_is_file = final_entry.as_ref().is_some_and(|f| f.kind() == Kind::File);
             let full = || if size > 0 { vec![(0, size)] } else { vec![] };
             // Unless --inplace was explicit, changed files are published
             // through a sidecar + atomic rename. Small new files normally take
@@ -1788,7 +1788,7 @@ impl Worker {
                 && !self.bandwidth_limited_remote_source()
                 && size > 0
             {
-                if final_entry.is_some_and(|entry| entry.size == size)
+                if final_entry.is_some_and(|entry| entry.size() == size)
                     && self.matches_final_windows(&job)?
                 {
                     self.finish_matched_basis(idx, &job)?;
@@ -3616,7 +3616,8 @@ impl Worker {
             }
             other => bail!("unexpected metadata response: {other:?}"),
         }
-        self.record_hardlink_identity(idx, job, Some((destination.dev, destination.ino)))?;
+        let (dev, ino, ..) = destination.identity();
+        self.record_hardlink_identity(idx, job, Some((dev, ino)))?;
         Ok(true)
     }
 
@@ -3645,7 +3646,7 @@ impl Worker {
                 Ok(true)
             }
             Some(destination)
-                if destination.kind == Kind::File && destination.size == job.entry.size =>
+                if destination.kind() == Kind::File && destination.size() == job.entry.size =>
             {
                 self.contents_match(&job)
             }
@@ -3669,7 +3670,10 @@ impl Worker {
             self.opts.hardlink_completions.lock().unwrap().insert(
                 idx,
                 if matched {
-                    job.dst_entry.as_deref().map(|e| (e.dev, e.ino))
+                    job.dst_entry.as_deref().map(|destination| {
+                        let (dev, ino, ..) = destination.identity();
+                        (dev, ino)
+                    })
                 } else {
                     None
                 },
@@ -3685,7 +3689,7 @@ impl Worker {
             self.progress.add_unchanged_file_bytes(job.entry.size);
             let destination = job
                 .dst_entry
-                .as_ref()
+                .as_deref()
                 .expect("preview comparison has a destination");
             if self
                 .opts

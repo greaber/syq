@@ -14,7 +14,7 @@
 
 use super::Opts;
 use crate::descriptor_broker::RegisteredRootId;
-use crate::proto::{Entry, Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
+use crate::proto::{Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
 use crate::rooted::{RelativePath, Root};
 use crate::sched::ScannedFile;
 use anyhow::{bail, Context, Result};
@@ -85,7 +85,7 @@ impl Opts {
     pub(crate) fn settled_source_job(
         &self,
         job: &crate::sched::FileJobData,
-        destination: Option<&Entry>,
+        destination: Option<&impl ScannedFile>,
     ) {
         if self.source_removals.is_some() {
             self.settled_source_file(&job.src(), &job.source(), &job.entry, destination);
@@ -100,7 +100,7 @@ impl Opts {
         path: &[u8],
         source_path: &RegisteredPath,
         source: &impl ScannedFile,
-        destination: Option<&Entry>,
+        destination: Option<&impl ScannedFile>,
     ) {
         let Some(removals) = &self.source_removals else {
             return;
@@ -179,22 +179,24 @@ impl Opts {
 /// mount, or a second mount of one share on this machine, the device
 /// differs, but the inode, size and change time (or, where a scan reports
 /// no change time, modification time) match only for the same file.
-fn same_file(same_host: bool, source: &impl ScannedFile, destination: &Entry) -> bool {
-    if destination.kind != Kind::File {
+fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl ScannedFile) -> bool {
+    if destination.kind() != Kind::File {
         return false;
     }
     let (dev, ino, ctime, ctime_nsec) = source.identity();
-    if same_host && (destination.dev, destination.ino) == (dev, ino) {
+    let (destination_dev, destination_ino, destination_ctime, destination_ctime_nsec) =
+        destination.identity();
+    if same_host && (destination_dev, destination_ino) == (dev, ino) {
         return true;
     }
     let source_ctime = (ctime, ctime_nsec);
-    let destination_ctime = (destination.ctime, destination.ctime_nsec);
+    let destination_ctime = (destination_ctime, destination_ctime_nsec);
     let times_match = if source_ctime == (0, 0) || destination_ctime == (0, 0) {
-        (destination.mtime, destination.mtime_nsec) == source.mtime()
+        destination.mtime() == source.mtime()
     } else {
         destination_ctime == source_ctime
     };
-    (destination.ino, destination.size) == (ino, source.size()) && times_match
+    (destination_ino, destination.size()) == (ino, source.size()) && times_match
 }
 
 enum Refusal {
@@ -255,6 +257,7 @@ fn remove(root: &Root, file: &Settled) -> Result<(), Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::Entry;
 
     fn file(dev: u64, ino: u64, size: u64, ctime: (i64, u32), mtime: (i64, u32)) -> Entry {
         Entry {
@@ -357,11 +360,12 @@ mod tests {
         for scanned in [&source, &untimed] {
             let kept = crate::sched::SourceFile::from(scanned.clone());
             for destination in &destinations {
+                let kept_destination = crate::sched::Destination::from(destination.clone());
                 for same_host in [false, true] {
-                    assert_eq!(
-                        same_file(same_host, &kept, destination),
-                        same_file(same_host, scanned, destination)
-                    );
+                    let same = same_file(same_host, scanned, destination);
+                    assert_eq!(same_file(same_host, &kept, destination), same);
+                    assert_eq!(same_file(same_host, &kept, &kept_destination), same);
+                    assert_eq!(same_file(same_host, scanned, &kept_destination), same);
                 }
             }
         }

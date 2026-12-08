@@ -520,7 +520,7 @@ impl Conn for PipelineConn {
 fn pipeline_snapshot(job: FileJob) -> WorkerJob {
     WorkerJob {
         data: crate::sched::SnapshotData::detached(job.data),
-        dst_entry: job.dst_entry.map(Arc::new),
+        dst_entry: job.dst_entry.map(|entry| Arc::new(entry.into())),
     }
 }
 
@@ -681,12 +681,14 @@ fn a_jobs_source_decides_as_its_scanned_entry_does() {
         let kept = crate::sched::SourceFile::from(scanned.clone());
         // What a later look at the source, or the scan of the destination,
         // can find: the same file, or one that differs in one attribute.
-        let changes: [fn(&mut Entry); 13] = [
+        let changes: [fn(&mut Entry); 15] = [
             |_| {},
             |e| e.size += 1,
             |e| e.mtime += 1,
             |e| e.mtime_nsec += 1,
             |e| e.kind = Kind::Symlink,
+            |e| (e.kind, e.link) = (Kind::Symlink, Some(b"elsewhere".to_vec())),
+            |e| (e.kind, e.rdev) = (Kind::BlockDev, 0x0801),
             |e| e.dev += 1,
             |e| e.ino += 1,
             |e| e.ctime += 1,
@@ -724,6 +726,41 @@ fn a_jobs_source_decides_as_its_scanned_entry_does() {
                     opts.itemized(update, &scanned, destination, b"f", contents_differ)
                 );
             }
+            // What a job keeps of the destination's entry decides as the
+            // entry does, for a job's source and for a scanned one.
+            let kept_other = Destination::from(other.clone());
+            assert_eq!(opts.metadata_matches(b"f", &kept, &kept_other), matches);
+            assert_eq!(opts.metadata_matches(b"f", &scanned, &kept_other), matches);
+            assert_eq!(
+                opts.metadata_fix_flags(b"f", &kept, &kept_other),
+                opts.metadata_fix_flags(b"f", &scanned, &other)
+            );
+            assert_eq!(
+                opts.inode_metadata_differs(b"f", &kept, &kept_other),
+                opts.inode_metadata_differs(b"f", &scanned, &other)
+            );
+            for (update, contents_differ) in [
+                (Update::Transfer, false),
+                (Update::Transfer, true),
+                (Update::Attributes, false),
+            ] {
+                assert_eq!(
+                    opts.itemized(update, &kept, Some(&kept_other), b"f", contents_differ),
+                    opts.itemized(update, &scanned, Some(&other), b"f", contents_differ)
+                );
+            }
+            // A symlink is itemized over a symlink by its target, and a
+            // device over a device by its number, kept or scanned.
+            for source in [&other, &scanned] {
+                assert_eq!(
+                    opts.itemized(Update::Local, source, Some(&kept_other), b"f", false),
+                    opts.itemized(Update::Local, source, Some(&other), b"f", false)
+                );
+            }
+            assert_eq!(
+                format!("{:?}", target_identity(&kept_other)),
+                format!("{:?}", target_identity(&other))
+            );
             decided.insert((changed, matches));
         }
         assert!(source_changed(&kept, None) && source_changed(&scanned, None));
@@ -1367,7 +1404,10 @@ fn changed_source_exhausts_retries_without_publishing() {
             );
         }
         let current = worker.job(0);
-        assert_eq!(current.dst_entry.as_ref().unwrap().mtime, destination.mtime);
+        assert_eq!(
+            current.dst_entry.as_ref().unwrap().mtime().0,
+            destination.mtime
+        );
         assert!(dst.lock().unwrap().requests.is_empty());
     }
     assert_eq!(src.lock().unwrap().requests.len(), MAX_ATTEMPTS as usize);

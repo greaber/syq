@@ -173,14 +173,11 @@ fn destination_snapshots_share_and_preserve_replaced_versions() {
     replacement.size = 11;
     jobs.set_destination(0, replacement);
     let latest = jobs.snapshot(0);
-    assert_eq!(first.dst_entry.as_ref().unwrap().size, 7);
-    assert_eq!(first.dst_entry.as_ref().unwrap().ino, 100);
-    assert_eq!(latest.dst_entry.as_ref().unwrap().size, 11);
+    assert_eq!(first.dst_entry.as_ref().unwrap().file.size, 7);
+    assert_eq!(first.dst_entry.as_ref().unwrap().file.ino, 100);
+    assert_eq!(latest.dst_entry.as_ref().unwrap().file.size, 11);
     jobs.release();
-    assert_eq!(latest.dst_entry.as_ref().unwrap().ino, 200);
-    // The job's paths name its destination: neither version keeps a copy.
-    assert_eq!(first.dst_entry.as_ref().unwrap().path.capacity(), 0);
-    assert_eq!(latest.dst_entry.as_ref().unwrap().path.capacity(), 0);
+    assert_eq!(latest.dst_entry.as_ref().unwrap().file.ino, 200);
     drop(first);
     assert!(old.upgrade().is_some());
     drop(second);
@@ -296,7 +293,7 @@ fn jobs_preserve_indexes_snapshots_retries_and_release_capacity() {
     assert_eq!(retry.entry.size, 99);
     assert_eq!(retry.attempt, 1);
     assert!(retry.inplace);
-    assert_eq!(retry.dst_entry.as_ref().unwrap().size, 7);
+    assert_eq!(retry.dst_entry.as_ref().unwrap().file.size, 7);
     // Every version of a job counts its progress together.
     assert_eq!(before.done().load(Relaxed), 3);
     assert_eq!(retry.done().load(Relaxed), 3);
@@ -404,7 +401,8 @@ fn queued_jobs_keep_no_copy_of_their_scanned_paths() {
     });
     job.entry.mtime = 11;
     job.entry.ino = 42;
-    // An entry that comes with a path, as a scanned one does.
+    // An entry that comes with a path, as a scanned one does: a queued
+    // job's `paths` spell its destination, and it keeps no other copy.
     let mut destination = job.entry.to_entry();
     destination.path = b"/dst/tree/dir/file".to_vec();
     destination.ino = 43;
@@ -427,20 +425,101 @@ fn queued_jobs_keep_no_copy_of_their_scanned_paths() {
         (7, 11, 42)
     );
     let kept = jobs.destination(idx).unwrap();
-    assert_eq!((kept.path.capacity(), kept.size, kept.ino), (0, 7, 43));
+    assert_eq!((kept.file.size, kept.file.ino), (7, 43));
     // A job changed for a retry, and the snapshot taken before, name the
     // same paths.
     let before = jobs.snapshot(idx);
     jobs[idx].attempt = 1;
     assert_eq!(paths_of(&jobs[idx]), planned);
     assert_eq!(paths_of(&before), planned);
-    assert_eq!(before.dst_entry.as_ref().unwrap().path.capacity(), 0);
-    // So does the file a retry finds its own earlier attempt published.
+    // The file a retry finds its own earlier attempt published replaces
+    // the destination for later snapshots only.
     destination.ino = 44;
     jobs.set_destination(idx, destination);
-    let kept = jobs.destination(idx).unwrap();
-    assert_eq!((kept.path.capacity(), kept.ino), (0, 44));
-    assert_eq!(before.dst_entry.as_ref().unwrap().ino, 43);
+    assert_eq!(jobs.destination(idx).unwrap().file.ino, 44);
+    assert_eq!(before.dst_entry.as_ref().unwrap().file.ino, 43);
+}
+
+#[test]
+fn a_job_keeps_all_that_is_read_of_its_destinations_entry() {
+    use crate::inode_metadata::{InodeMetadata, Timestamp};
+    let file = Entry {
+        path: b"/dst/dir/file".to_vec(),
+        kind: Kind::File,
+        size: 7,
+        mtime: 11,
+        mtime_nsec: 12,
+        mode: 0o100_640,
+        uid: 13,
+        gid: 14,
+        rdev: 0,
+        dev: 15,
+        ino: 16,
+        nlink: 2,
+        ctime: 17,
+        ctime_nsec: 18,
+        link: None,
+        atime: Default::default(),
+        inode_metadata: Some(Box::new(InodeMetadata {
+            atime: Some(Timestamp {
+                seconds: 19,
+                nanoseconds: 20,
+            }),
+            ..Default::default()
+        })),
+    };
+    let symlink = Entry {
+        kind: Kind::Symlink,
+        mode: 0o120_777,
+        link: Some(b"elsewhere/\xff".to_vec()),
+        inode_metadata: None,
+        ..file.clone()
+    };
+    let device = Entry {
+        kind: Kind::BlockDev,
+        mode: 0o060_660,
+        rdev: 0x0801,
+        inode_metadata: None,
+        ..file.clone()
+    };
+    let directory = Entry {
+        kind: Kind::Dir,
+        mode: 0o040_755,
+        inode_metadata: None,
+        ..file.clone()
+    };
+    for scanned in [&file, &symlink, &device, &directory] {
+        let kept = Destination::from(scanned.clone());
+        assert_eq!(kept.kind(), scanned.kind);
+        assert_eq!(ScannedFile::size(&kept), scanned.size);
+        assert_eq!(ScannedFile::mode(&kept), scanned.mode);
+        assert_eq!((kept.uid(), kept.gid()), (scanned.uid, scanned.gid));
+        assert_eq!(
+            ScannedFile::mtime(&kept),
+            (scanned.mtime, scanned.mtime_nsec)
+        );
+        assert_eq!(kept.identity(), ScannedFile::identity(scanned));
+        assert_eq!(kept.link(), scanned.link.as_deref());
+        assert_eq!(kept.rdev(), scanned.rdev);
+        assert_eq!(
+            ScannedFile::inode_metadata(&kept),
+            scanned.inode_metadata.as_deref()
+        );
+        assert_eq!(
+            format!("{:?}", ScannedFile::meta(&kept)),
+            format!("{:?}", scanned.meta())
+        );
+        // The link count, which only counting a file's names reads.
+        assert_eq!(kept.file.nlink, 2);
+        // Only a destination with a link target or a device number keeps
+        // more than a regular file does.
+        assert_eq!(
+            kept.other.is_some(),
+            matches!(scanned.kind, Kind::Symlink | Kind::BlockDev)
+        );
+    }
+    // A regular file's is little more than half its entry.
+    assert!(size_of::<Destination>() <= 88);
 }
 
 #[test]
