@@ -34,7 +34,7 @@ pub mod trace;
 
 use anyhow::{bail, Result};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Arguments;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -190,8 +190,34 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 10;
+pub const POLICY_VERSION: u32 = 11;
 const STARTUP_STEP: usize = 2;
+
+/// Minimum absolute queueing-delay increase (microseconds) before treating an
+/// inconclusive upward probe as delay-inflated. Floors out sub-millisecond LAN
+/// jitter and Darwin's 1 ms `tcpi_srtt` granularity.
+const MIN_QUEUE_DELAY_INFLATION_US: u64 = 5_000;
+/// Queueing delay must also rise by at least `min_rtt / 4` (25% of propagation RTT).
+const QUEUE_DELAY_MIN_RTT_FRACTION: u64 = 4;
+/// Relative queueing-delay growth factor required over the probe baseline.
+const QUEUE_DELAY_RATIO: f64 = 1.5;
+/// Minimum ECN CE marks in the probe window before checking rate surge.
+const MIN_ECN_CE_DELTA: u64 = 4;
+/// Minimum absolute increase in ECN CE mark fraction (0.1% of sent segments).
+const MIN_ECN_CE_RATE: f64 = 0.001;
+/// Relative ECN CE mark rate jump over the probe baseline.
+const ECN_SURGE_RATIO: f64 = 2.0;
+/// Minimum segment retransmits in the probe window before checking rate surge.
+const MIN_RETRANSMIT_DELTA: u64 = 4;
+/// Minimum byte retransmits fallback (used when segment retransmits are absent, e.g. macOS).
+const MIN_RETRANSMIT_BYTES_DELTA: u64 = 16 * 1024;
+/// Minimum absolute increase in retransmit fraction (0.2%).
+const MIN_RETRANSMIT_RATE: f64 = 0.002;
+/// Relative retransmit rate jump over the probe baseline.
+const RETRANSMIT_SURGE_RATIO: f64 = 2.0;
+/// Minimum segments / bytes sent in each window before evaluating rate deltas.
+const MIN_SEGMENTS_FOR_RATE: u64 = 64;
+const MIN_BYTES_FOR_RATE: u64 = 64 * 1024;
 
 /// Multiplicative step after discovery, or with a closely matched plateau hint.
 pub const STEP: f64 = 1.3;
@@ -388,6 +414,164 @@ impl Direction {
     }
 }
 
+/// Aggregated TCP congestion telemetry over one measurement window.
+/// Gracefully absent (`None`) for local, SSH, and other non-TCP transfers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct CongestionSignal {
+    /// Active TCP sockets represented in this snapshot.
+    pub sockets: usize,
+    /// Median smoothed RTT across active sockets, in microseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_us: Option<u64>,
+    /// Median of the sockets' baseline RTTs (kernel or observed minima), in microseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_rtt_us: Option<u64>,
+    /// Median per-socket queueing delay, in microseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queueing_delay_us: Option<u64>,
+    /// Sum of `send_cwnd_bytes` across active sockets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_cwnd_bytes: Option<u64>,
+    /// Sum of kernel `delivery_rate` across active sockets, in bytes/sec.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_rate: Option<u64>,
+    /// ECN Congestion Experienced (CE) marks delivered during this window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecn_ce_delivered: Option<u64>,
+    /// Segment retransmissions during this window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retransmits: Option<u64>,
+    /// Segments sent during this window (denominator for ECN/retransmit rates).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segments_sent: Option<u64>,
+    /// Bytes retransmitted during this window (fallback when segment retransmits are absent).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_retransmitted: Option<u64>,
+    /// Bytes sent during this window (denominator for byte-retransmit fallback).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_sent: Option<u64>,
+}
+
+/// Which congestion indicators fired when comparing an inconclusive upward
+/// probe against its baseline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CongestionAssessment {
+    pub queueing_delay: bool,
+    pub ecn_ce: bool,
+    pub retransmits: bool,
+}
+
+impl CongestionAssessment {
+    pub fn congested(self) -> bool {
+        self.queueing_delay || self.ecn_ce || self.retransmits
+    }
+
+    pub fn triggers(self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.queueing_delay {
+            out.push("queueing_delay");
+        }
+        if self.ecn_ce {
+            out.push("ecn_ce");
+        }
+        if self.retransmits {
+            out.push("retransmits");
+        }
+        out
+    }
+}
+
+fn queueing_delay_inflated(base: CongestionSignal, now: CongestionSignal) -> bool {
+    let (Some(mut q_base), Some(q_now)) = (base.queueing_delay_us, now.queueing_delay_us) else {
+        return false;
+    };
+    // A newly observed lower propagation time can raise reported queueing
+    // even with flat RTT. Discount that improvement from the apparent rise.
+    let ref_min_rtt = match (base.min_rtt_us, now.min_rtt_us) {
+        (Some(before), Some(after)) => {
+            q_base = q_base.saturating_add(before.saturating_sub(after));
+            before.min(after)
+        }
+        (before, after) => before.or(after).unwrap_or(0),
+    };
+    let min_delta = (ref_min_rtt / QUEUE_DELAY_MIN_RTT_FRACTION).max(MIN_QUEUE_DELAY_INFLATION_US);
+    q_now.saturating_sub(q_base) >= min_delta
+        && (q_now as f64) >= (q_base as f64) * QUEUE_DELAY_RATIO
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rate_surged(
+    base_events: Option<u64>,
+    now_events: Option<u64>,
+    base_denom: Option<u64>,
+    now_denom: Option<u64>,
+    min_delta: u64,
+    min_denom: u64,
+    min_rate: f64,
+    surge_ratio: f64,
+) -> bool {
+    let (Some(b), Some(n)) = (base_events, now_events) else {
+        return false;
+    };
+    if n < min_delta {
+        return false;
+    }
+    match (base_denom, now_denom) {
+        (Some(bd), Some(nd)) => {
+            if bd < min_denom || nd < min_denom {
+                return false;
+            }
+            let base_rate = b as f64 / bd as f64;
+            let now_rate = n as f64 / nd as f64;
+            now_rate - base_rate >= min_rate && now_rate >= base_rate * surge_ratio
+        }
+        (None, None) => n.saturating_sub(b) >= min_delta && (n as f64) >= (b as f64) * surge_ratio,
+        _ => false,
+    }
+}
+
+pub fn assess_congestion(base: CongestionSignal, now: CongestionSignal) -> CongestionAssessment {
+    let queueing_delay = queueing_delay_inflated(base, now);
+    let ecn_ce = rate_surged(
+        base.ecn_ce_delivered,
+        now.ecn_ce_delivered,
+        base.segments_sent,
+        now.segments_sent,
+        MIN_ECN_CE_DELTA,
+        MIN_SEGMENTS_FOR_RATE,
+        MIN_ECN_CE_RATE,
+        ECN_SURGE_RATIO,
+    );
+    let retransmits = if base.retransmits.is_some() && now.retransmits.is_some() {
+        rate_surged(
+            base.retransmits,
+            now.retransmits,
+            base.segments_sent,
+            now.segments_sent,
+            MIN_RETRANSMIT_DELTA,
+            MIN_SEGMENTS_FOR_RATE,
+            MIN_RETRANSMIT_RATE,
+            RETRANSMIT_SURGE_RATIO,
+        )
+    } else {
+        rate_surged(
+            base.bytes_retransmitted,
+            now.bytes_retransmitted,
+            base.bytes_sent,
+            now.bytes_sent,
+            MIN_RETRANSMIT_BYTES_DELTA,
+            MIN_BYTES_FOR_RATE,
+            MIN_RETRANSMIT_RATE,
+            RETRANSMIT_SURGE_RATIO,
+        )
+    };
+    CongestionAssessment {
+        queueing_delay,
+        ecn_ce,
+        retransmits,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 enum State {
     /// Waiting for the starting count's first useful measurement.
@@ -397,6 +581,8 @@ enum State {
     Explore {
         from: usize,
         base: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        base_congestion: Option<CongestionSignal>,
         direction: Direction,
     },
     /// The last decision is settled; wait until evidence in either direction
@@ -434,6 +620,10 @@ pub struct Policy {
     tick: usize,
     wall_clock: bool,
     last_observation: Option<(usize, f64)>,
+    // Compare each indicator against the cleanest recent window for that
+    // indicator. RTT, marks and loss need not reach their minima together.
+    congestion_windows: VecDeque<(usize, CongestionSignal)>,
+    last_congestion_rejection: Option<(CongestionSignal, CongestionAssessment)>,
     comparisons: usize,
     /// Counts actually activated, for --stats / debug.
     pub history: Vec<usize>,
@@ -445,6 +635,7 @@ impl Policy {
         self.state = State::Explore {
             from,
             base,
+            base_congestion: None,
             direction: Direction::Down,
         };
     }
@@ -467,6 +658,8 @@ impl Policy {
             tick: 0,
             wall_clock: false,
             last_observation: None,
+            congestion_windows: VecDeque::new(),
+            last_congestion_rejection: None,
             comparisons: 0,
             history: vec![n],
         }
@@ -623,22 +816,63 @@ impl Policy {
         }
     }
 
+    pub(crate) fn probe_base_congestion(&self) -> Option<CongestionSignal> {
+        match self.state {
+            State::Explore {
+                base_congestion, ..
+            } => base_congestion,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn last_congestion_rejection(&self) -> Option<CongestionAssessment> {
+        self.last_congestion_rejection
+            .map(|(_, assessment)| assessment)
+    }
+
+    fn remember_congestion(&mut self, congestion: Option<CongestionSignal>) {
+        if let Some(signal) = congestion {
+            self.congestion_windows.push_back((self.tick, signal));
+        }
+        while self
+            .congestion_windows
+            .front()
+            .is_some_and(|(tick, _)| self.tick.saturating_sub(*tick) > EVIDENCE_MAX_AGE)
+        {
+            self.congestion_windows.pop_front();
+        }
+    }
+
+    #[cfg(test)]
+    fn refresh_warming_baseline(&mut self, score: f64) -> bool {
+        self.refresh_warming_baseline_with_congestion(score, None)
+    }
+
     /// Refresh an upward probe's comparison while its extra workers warm. The
     /// settled count remains active, so this is baseline evidence rather than
     /// a new policy tick or worker-count comparison.
-    fn refresh_warming_baseline(&mut self, score: f64) -> bool {
+    fn refresh_warming_baseline_with_congestion(
+        &mut self,
+        score: f64,
+        congestion: Option<CongestionSignal>,
+    ) -> bool {
         let from = match &mut self.state {
             State::Explore {
                 from,
                 base,
+                base_congestion,
                 direction: Direction::Up,
             } if *from == self.active => {
                 *base = score;
+                if congestion.is_some() {
+                    *base_congestion = congestion;
+                }
                 Some(*from)
             }
             _ => None,
         };
         if let Some(from) = from {
+            self.remember_congestion(congestion);
             self.points.insert(
                 from,
                 Point {
@@ -782,7 +1016,12 @@ impl Policy {
         }
     }
 
-    fn begin(&mut self, direction: Direction, base: f64) -> bool {
+    fn begin(
+        &mut self,
+        direction: Direction,
+        base: f64,
+        base_congestion: Option<CongestionSignal>,
+    ) -> bool {
         if direction == Direction::Down {
             self.startup_doubling = false;
         }
@@ -799,12 +1038,13 @@ impl Policy {
         self.state = State::Explore {
             from,
             base,
+            base_congestion,
             direction,
         };
         true
     }
 
-    fn begin_due_probe(&mut self, base: f64) {
+    fn begin_due_probe(&mut self, base: f64, congestion: Option<CongestionSignal>) {
         let down = self.due[Direction::Down.index()] <= self.tick && self.n > self.min;
         let up = self.due[Direction::Up.index()] <= self.tick && self.n < self.max;
         // Up is the deterministic tie-break. It is a prior, not an invariant:
@@ -815,7 +1055,7 @@ impl Policy {
             (false, false) => None,
         };
         if let Some(direction) = direction {
-            self.begin(direction, base);
+            self.begin(direction, base, congestion);
         }
     }
 
@@ -830,10 +1070,21 @@ impl Policy {
     /// One stable measurement of the current count. Returns the worker count
     /// to prepare or apply next (`self.n` when nothing changes).
     pub fn observe(&mut self, score: f64) -> usize {
+        self.observe_with_congestion(score, None)
+    }
+
+    /// One stable measurement of the current count with an optional TCP
+    /// congestion snapshot for the same window.
+    pub fn observe_with_congestion(
+        &mut self,
+        score: f64,
+        congestion: Option<CongestionSignal>,
+    ) -> usize {
         debug_assert_eq!(
             self.active, self.n,
             "candidate must be active before measuring"
         );
+        self.last_congestion_rejection = None;
         if !self.wall_clock {
             self.tick += 1;
         }
@@ -845,19 +1096,22 @@ impl Policy {
             // Forget stale throughput brackets without allowing noisy scores
             // to bypass the retry deadlines established by failed probes.
             self.points.clear();
+            self.congestion_windows.clear();
         }
+        self.remember_congestion(congestion);
         self.last_observation = Some((self.n, score));
         self.record(self.n, score);
         match self.state {
             State::Initial => {
-                if score > 0.0 && !self.begin(Direction::Up, score) {
-                    self.begin(Direction::Down, score);
+                if score > 0.0 && !self.begin(Direction::Up, score, congestion) {
+                    self.begin(Direction::Down, score, congestion);
                 }
             }
-            State::Hold => self.begin_due_probe(score),
+            State::Hold => self.begin_due_probe(score, congestion),
             State::Explore {
                 from,
                 base,
+                base_congestion,
                 direction,
             } => {
                 if base <= 0.0 && score <= 0.0 {
@@ -879,14 +1133,32 @@ impl Policy {
                     && base > 0.0
                     && score >= base * (1.0 - NEAR_BEST_TOLERANCE)
                 {
-                    // Uncertainty is not evidence to remove workers, nor to
-                    // keep growing. Stop the ramp and wait before probing.
-                    self.startup_doubling = false;
-                    self.fails[idx] += 1;
-                    self.due[idx] = self.tick + self.retry_after(direction);
-                    self.due[inverse] = self.due[inverse].max(self.tick + PROBE_EVERY);
-                    self.state = State::Hold;
-                    return self.n;
+                    // When an inconclusive upward probe sharply inflates queue
+                    // delay, ECN CE marks, or retransmits, treat it as
+                    // unhelpful and step back down instead of locking in
+                    // bufferbloated sockets. The probe's own baseline window
+                    // is among `congestion_windows` while it is recent and
+                    // relevant; once it ages out or a throughput shift clears
+                    // the windows, it no longer describes this path.
+                    let rejection = congestion.and_then(|now| {
+                        self.congestion_windows
+                            .iter()
+                            .map(|&(_, before)| (before, assess_congestion(before, now)))
+                            .find(|(_, assessment)| assessment.congested())
+                    });
+                    if rejection.is_some() {
+                        self.last_congestion_rejection = rejection;
+                    } else {
+                        // Uncertainty without congestion is not evidence to
+                        // remove workers, nor to keep growing. Stop the ramp
+                        // and wait before probing.
+                        self.startup_doubling = false;
+                        self.fails[idx] += 1;
+                        self.due[idx] = self.tick + self.retry_after(direction);
+                        self.due[inverse] = self.due[inverse].max(self.tick + PROBE_EVERY);
+                        self.state = State::Hold;
+                        return self.n;
+                    }
                 }
                 if keep {
                     // Fresh gains override a historical plateau. Accelerate in
@@ -901,11 +1173,19 @@ impl Policy {
                     self.state = State::Hold;
                     // Success is direct evidence that there may be more gain
                     // in the same direction, so continue immediately.
-                    self.begin(direction, score);
+                    self.begin(direction, score, congestion);
                 } else {
                     self.startup_doubling = false;
                     self.fails[idx] += 1;
-                    self.due[idx] = self.tick + self.retry_after(direction);
+                    // A probe that actually congested the link has already
+                    // supplied strong evidence. Use the existing transport
+                    // backoff ceiling before reopening those connections.
+                    let retry = if self.last_congestion_rejection.is_some() {
+                        self.upward_max_backoff_ticks
+                    } else {
+                        self.retry_after(direction)
+                    };
+                    self.due[idx] = self.tick + retry;
                     // Do not mechanically bounce to the opposite side after
                     // a failed probe. Let current throughput settle first.
                     self.due[inverse] = self.due[inverse].max(self.tick + PROBE_EVERY);
@@ -914,7 +1194,7 @@ impl Policy {
                     if self.require_gain && direction == Direction::Up {
                         // An unhelpful increase is also a reason to check
                         // whether fewer workers improve throughput under contention.
-                        self.begin(Direction::Down, base);
+                        self.begin(Direction::Down, base, base_congestion);
                     }
                 }
             }
@@ -1345,6 +1625,13 @@ pub trait Meter: Send + Sync {
     fn bytes(&self) -> u64;
     fn files(&self) -> u64;
     fn set_active(&self, n: usize);
+    /// Sample aggregated TCP congestion telemetry across active workers for
+    /// the completed measurement window. Absent for local and SSH transfers.
+    fn sample_congestion(&self, _active: usize) -> Option<CongestionSignal> {
+        None
+    }
+    /// Reset per-socket delta baselines at the start of a fresh window.
+    fn reset_congestion(&self) {}
 }
 
 fn activity_rate(last: (u64, u64), now: (u64, u64), seconds: f64) -> Option<f64> {
@@ -1365,6 +1652,7 @@ struct Observations {
 
 impl Observations {
     fn new(meter: &dyn Meter, gate: &Gate, sched: &dyn WorkSource, active: usize) -> Self {
+        meter.reset_congestion();
         Self {
             start: Instant::now(),
             last: (meter.bytes(), meter.files()),
@@ -1383,7 +1671,7 @@ impl Observations {
         policy: &Policy,
         trace: &mut trace::Trace,
         sample: Duration,
-    ) -> Option<evidence::Score> {
+    ) -> Option<(evidence::Score, Option<CongestionSignal>)> {
         let end = Instant::now();
         let elapsed = end.duration_since(self.start);
         if elapsed < Duration::from_millis(500).min(sample) {
@@ -1404,8 +1692,10 @@ impl Observations {
                 .observe(rate, elapsed.as_secs_f64(), base.unwrap_or(0.0), sample)
         } else {
             self.evidence.clear();
+            meter.reset_congestion();
             None
         };
+        let congestion = score.as_ref().and_then(|_| meter.sample_congestion(active));
         if trace.recording() {
             let disposition = if !settled {
                 "active_workers_settling"
@@ -1416,11 +1706,16 @@ impl Observations {
             } else {
                 "measured"
             };
-            trace.observation(serde_json::json!({
-                "seconds":elapsed.as_secs_f64(),"cumulative_bytes":now.0,"cumulative_files":now.1,
-                "bytes":now.0.checked_sub(self.last.0),"files":now.1.checked_sub(self.last.1),"rate":rate,
-                "active":active,"usable":usable,"settled":settled,"work":work,"disposition":disposition
-            }), score.as_ref(), base);
+            trace.observation(
+                serde_json::json!({
+                    "seconds":elapsed.as_secs_f64(),"cumulative_bytes":now.0,"cumulative_files":now.1,
+                    "bytes":now.0.checked_sub(self.last.0),"files":now.1.checked_sub(self.last.1),"rate":rate,
+                    "active":active,"usable":usable,"settled":settled,"work":work,"disposition":disposition
+                }),
+                score.as_ref(),
+                base,
+                congestion.as_ref(),
+            );
         }
         self.last = now;
         self.start = end;
@@ -1429,7 +1724,7 @@ impl Observations {
             self.last_rate = Some(score.rate);
             self.evidence.clear();
         }
-        score
+        score.map(|score| (score, congestion))
     }
 }
 
@@ -1606,7 +1901,7 @@ pub fn run_with_interval<S: WorkSource>(
             sched.abort();
             break;
         }
-        if let Some(score) = observations.measure(
+        if let Some((score, congestion)) = observations.measure(
             meter.as_ref(),
             sched.as_ref(),
             &gate,
@@ -1615,9 +1910,29 @@ pub fn run_with_interval<S: WorkSource>(
             sample,
         ) {
             if active == policy.n {
-                trace.observe(&mut policy, score.rate, "sequential_evidence");
+                trace.observe_with_congestion(
+                    &mut policy,
+                    score.rate,
+                    congestion,
+                    "sequential_evidence",
+                );
                 if policy.n != active && crate::output::debug() {
-                    crate::output::diagnostic!("syq: tune: candidate {active} -> {} workers (measured {:.1} MB/s at {active}, state {:?})", policy.n, score.rate / 1e6, policy.state);
+                    if let Some(assessment) = policy.last_congestion_rejection() {
+                        crate::output::diagnostic!(
+                            "syq: tune: candidate {active} -> {} workers (measured {:.1} MB/s at {active}, congestion: {:?}, state {:?})",
+                            policy.n,
+                            score.rate / 1e6,
+                            assessment.triggers(),
+                            policy.state
+                        );
+                    } else {
+                        crate::output::diagnostic!(
+                            "syq: tune: candidate {active} -> {} workers (measured {:.1} MB/s at {active}, state {:?})",
+                            policy.n,
+                            score.rate / 1e6,
+                            policy.state
+                        );
+                    }
                 }
             } else if matches!(
                 policy.state,
@@ -1626,7 +1941,7 @@ pub fn run_with_interval<S: WorkSource>(
                     ..
                 }
             ) {
-                trace.refresh_baseline(&mut policy, score.rate);
+                trace.refresh_baseline_with_congestion(&mut policy, score.rate, congestion);
             }
         }
     }

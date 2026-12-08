@@ -1,13 +1,13 @@
 //! Root binary adapter around [`syq_tune`], connecting the adaptive tuner to
 //! [`crate::conn::Endpoint`], [`crate::sched::Sched`], user cache paths, build
 //! identity, and the `syq tuning-cache` CLI command.
-pub(crate) use syq_tune::{
-    run, start_local, trace, EndpointInfo, Gate, Meter, OverlapReservation, Policy, Sampler,
-    TransportProfile, TuningWork, WorkSource, FILE_CREDIT, MIN, POLICY_VERSION, SAMPLE, START_SSH,
-    START_TCP,
-};
 #[cfg(test)]
-pub(crate) use syq_tune::{run_with_interval, WorkGuard};
+pub(crate) use syq_tune::{assess_congestion, run_with_interval, WorkGuard};
+pub(crate) use syq_tune::{
+    run, start_local, trace, CongestionSignal, EndpointInfo, Gate, Meter, OverlapReservation,
+    Policy, Sampler, TransportProfile, TuningWork, WorkSource, FILE_CREDIT, MIN, POLICY_VERSION,
+    SAMPLE, START_SSH, START_TCP,
+};
 
 use crate::conn::Endpoint;
 use crate::sched::Sched;

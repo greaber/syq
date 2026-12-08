@@ -59,6 +59,11 @@ pub trait Conn: Send {
     /// Send unpaced again, and wait for replies after the copy is cancelled,
     /// as before `pace_outgoing`.
     fn end_outgoing_pacing(&mut self, _pacing: OutgoingPacing) {}
+    /// Weak handle to the underlying TCP data socket when this connection uses
+    /// direct TCP transport. Returns `None` for local and SSH transports.
+    fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
+        None
+    }
     fn observe(
         &mut self,
         _observations: &crate::transfer_observations::Observations,
@@ -1423,6 +1428,9 @@ impl Conn for RemoteConn {
     fn end_outgoing_pacing(&mut self, pacing: OutgoingPacing) {
         pacing.0.store(true, std::sync::atomic::Ordering::Release);
         self.transport_stop = None;
+    }
+    fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
+        self.tcp_socket.as_ref().map(std::sync::Arc::downgrade)
     }
     fn observe(
         &mut self,

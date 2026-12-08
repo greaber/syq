@@ -826,6 +826,12 @@ impl crate::tune::Meter for Progress {
     fn set_active(&self, n: usize) {
         self.active_workers.store(n as u64, Relaxed);
     }
+    fn sample_congestion(&self, active: usize) -> Option<crate::tune::CongestionSignal> {
+        self.observations.sample_congestion(active)
+    }
+    fn reset_congestion(&self) {
+        self.observations.reset_congestion_window();
+    }
 }
 
 #[cfg(test)]

@@ -48,13 +48,18 @@ impl Trace {
         mut data: Value,
         score: Option<&evidence::Score>,
         base: Option<f64>,
+        congestion: Option<&CongestionSignal>,
     ) {
         self.observation += 1;
         data["observation"] = json!(self.observation);
         let active = data["active"].clone();
         self.event("observation", data);
         if let Some(score) = score {
-            self.event("sequential_evidence", json!({"score":score,"ending_observation":self.observation,"active":active,"baseline":base}));
+            let mut payload = json!({"score":score,"ending_observation":self.observation,"active":active,"baseline":base});
+            if let Some(congestion) = congestion {
+                payload["congestion"] = json!(congestion);
+            }
+            self.event("sequential_evidence", payload);
         }
     }
 
@@ -104,13 +109,28 @@ impl Trace {
     }
 
     pub fn observe(&mut self, policy: &mut Policy, score: f64, trigger: &str) {
+        self.observe_with_congestion(policy, score, None, trigger);
+    }
+
+    pub fn observe_with_congestion(
+        &mut self,
+        policy: &mut Policy,
+        score: f64,
+        congestion: Option<CongestionSignal>,
+        trigger: &str,
+    ) {
         let before = self.recorder.as_ref().map(|_| snapshot(policy));
+        let baseline_congestion = policy.probe_base_congestion();
         let old_n = policy.n;
         let comparisons = policy.comparisons;
         let fails = policy.fails;
-        policy.observe(score);
+        policy.observe_with_congestion(score, congestion);
+        let rejection = policy.last_congestion_rejection();
         let reason = if comparisons != policy.comparisons {
-            if policy.fails != fails && policy.fails.iter().sum::<u32>() > fails.iter().sum::<u32>()
+            if rejection.is_some() {
+                "probe_rejected_congestion"
+            } else if policy.fails != fails
+                && policy.fails.iter().sum::<u32>() > fails.iter().sum::<u32>()
             {
                 if policy.n == old_n {
                     "probe_inconclusive"
@@ -126,19 +146,43 @@ impl Trace {
             "hold"
         };
         self.waiting = None;
-        self.event(
-            "decision",
-            json!({"reason":reason,"trigger":trigger,"score":score,"ending_observation":(trigger == "sequential_evidence").then_some(self.observation),
-            "sample_ids":if trigger == "sequential_evidence" { Vec::new() } else {self.recent_samples.iter().copied().collect::<Vec<_>>()},"before":before,"after":snapshot(policy),
-            "active":policy.active(),"requested":policy.n}),
-        );
+        let mut payload = json!({
+            "reason":reason,"trigger":trigger,"score":score,
+            "ending_observation":(trigger == "sequential_evidence").then_some(self.observation),
+            "sample_ids":if trigger == "sequential_evidence" { Vec::new() } else {self.recent_samples.iter().copied().collect::<Vec<_>>()},
+            "before":before,"after":snapshot(policy),
+            "active":policy.active(),"requested":policy.n
+        });
+        if let Some(congestion) = congestion {
+            payload["congestion"] = json!(congestion);
+        }
+        if let Some(baseline) = policy
+            .last_congestion_rejection
+            .map(|(signal, _)| signal)
+            .or(baseline_congestion)
+        {
+            payload["baseline_congestion"] = json!(baseline);
+        }
+        if let Some(rejection) = rejection {
+            payload["congestion_triggers"] = json!(rejection.triggers());
+        }
+        self.event("decision", payload);
     }
 
-    pub fn refresh_baseline(&mut self, policy: &mut Policy, score: f64) {
+    pub fn refresh_baseline_with_congestion(
+        &mut self,
+        policy: &mut Policy,
+        score: f64,
+        congestion: Option<CongestionSignal>,
+    ) {
         let before = self.recorder.as_ref().map(|_| snapshot(policy));
-        policy.refresh_warming_baseline(score);
-        self.event("baseline_refreshed",json!({"score":score,"ending_observation":self.observation,
-            "before":before,"after":snapshot(policy),"active":policy.active(),"requested":policy.n}));
+        policy.refresh_warming_baseline_with_congestion(score, congestion);
+        let mut payload = json!({"score":score,"ending_observation":self.observation,
+            "before":before,"after":snapshot(policy),"active":policy.active(),"requested":policy.n});
+        if let Some(congestion) = congestion {
+            payload["congestion"] = json!(congestion);
+        }
+        self.event("baseline_refreshed", payload);
     }
 
     pub fn waiting(&mut self, reason: &'static str, policy: &Policy) {

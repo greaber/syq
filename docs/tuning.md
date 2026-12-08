@@ -120,7 +120,10 @@ syq tuning-cache clear
 ```
 
 The HTML file plots worker counts and progress with the evidence for each
-decision, and `export` without an ID exports every recorded transfer. These
+decision, and `export` without an ID exports every recorded transfer. On
+direct TCP copies, that evidence includes queueing delay, ECN marks, and
+retransmissions: when more workers add these without speeding up the copy,
+syq returns to fewer workers and the viewer marks that step. These
 records can change between versions and are not part of the
 [automation results](automation.md) contract. Clearing history also resets
 remembered counts. When a server coordinates a copy, the history is on that

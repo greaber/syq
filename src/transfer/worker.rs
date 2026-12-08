@@ -182,6 +182,16 @@ impl Worker {
                     .observe(&self.progress.observations, &actor, false, self.id)?;
                 self.observation = Some(actor);
             }
+            if let Some(socket) = self.src.tcp_socket() {
+                self.progress
+                    .observations
+                    .register_tcp_socket(self.id, socket);
+            }
+            if let Some(socket) = self.dst.tcp_socket() {
+                self.progress
+                    .observations
+                    .register_tcp_socket(self.id, socket);
+            }
             // A prepared connection has sent its helper configuration before
             // the tuner can activate it or use its setup time as a forecast.
             self.gate.mark_ready(self.id);
@@ -418,6 +428,11 @@ impl Worker {
         self.on_shared_login = false;
         for (source, new) in [(true, src), (false, dst)] {
             if let Some(new) = new {
+                if let Some(socket) = new.tcp_socket() {
+                    self.progress
+                        .observations
+                        .register_tcp_socket(self.id, socket);
+                }
                 let old = if source { &mut self.src } else { &mut self.dst };
                 std::mem::replace(old, new).detach();
             }
