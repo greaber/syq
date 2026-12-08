@@ -34,6 +34,12 @@ pub(crate) fn answers(socket: &Path) -> bool {
     connect(socket).is_ok()
 }
 
+/// Whether a connection to `socket` actually completes now (unlike
+/// [`answers`], a stalled agent with a full listen queue returns `false`).
+pub(crate) fn accepts_connections(socket: &Path) -> bool {
+    matches!(connect(socket), Ok(Some(_)))
+}
+
 /// What the agent at a socket holds.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Agent {

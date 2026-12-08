@@ -1273,6 +1273,8 @@ mod differential;
 #[cfg(debug_assertions)]
 #[path = "local/directory_privacy.rs"]
 mod directory_privacy;
+#[path = "local/doctor.rs"]
+mod doctor;
 #[cfg(debug_assertions)]
 #[path = "local/early_lookups.rs"]
 mod early_lookups;

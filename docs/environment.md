@@ -68,6 +68,9 @@ shell itself, run `eval "$(tmux show-environment -s SSH_AUTH_SOCK)"`.
 
 Copies still work when caches cannot be written, but each machine needs a
 little space for the private sockets in `syq-persist-UID` and `syq-UID`.
+[`syq doctor`](commands/doctor.md) shows whether syq can write
+`XDG_RUNTIME_DIR` and the temporary directory, where these usually go; it
+doesn't check the private directories inside them.
 Without a private `XDG_RUNTIME_DIR`, these go in the temporary directory:
 `TMPDIR`, or `/tmp` when it is unset, except on macOS, where `syq-UID` then goes
 in your own temporary directory (the one `getconf DARWIN_USER_TEMP_DIR`

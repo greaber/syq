@@ -34,6 +34,7 @@ syq --self-update
 | [`completion`](completion.md) | Generate shell completion and manage cached endpoint suggestions |
 | [`tuning-cache`](tuning-cache.md) | Inspect and clear local transfer tuning history |
 | [`receiver`](receiver.md) | Manage restricted copying on server accounts |
+| [`doctor`](doctor.md) | Check how this machine is set up for syq: limits, SSH, caches, and filesystems |
 | [`help`](#syq-help) | Show help for any command or nested command |
 
 **Options**

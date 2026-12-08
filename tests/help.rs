@@ -69,6 +69,7 @@ fn short_and_long_help_spellings_are_identical_at_every_public_level() {
         vec!["receiver", "enroll"],
         vec!["receiver", "list"],
         vec!["receiver", "revoke"],
+        vec!["doctor"],
     ] {
         let page = |flag| {
             let mut args = path.clone();

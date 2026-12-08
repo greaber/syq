@@ -79,6 +79,7 @@ fn configure_at(mut command: Command, path: &str) -> Command {
                     "syq persist receive wait" | "syq persist destinations wait" => {
                         matches!(arg.get_id().as_str(), "timeout" | "name")
                     }
+                    "syq doctor" => matches!(arg.get_id().as_str(), "path" | "json"),
                     _ => false,
                 };
             arg.hide_short_help(!common)
@@ -435,6 +436,7 @@ pub(crate) fn root() -> Command {
         .subcommand(Command::new("completion").about("Generate shell completion and manage cached endpoint suggestions"))
         .subcommand(Command::new("tuning-cache").about("Inspect and clear local transfer tuning history"))
         .subcommand(Command::new("receiver").about("Set up, list, or revoke restricted copying on server accounts"))
+        .subcommand(Command::new("doctor").about("Check how this machine is set up for syq: limits, SSH, caches, and filesystems"))
         .subcommand(Command::new("help").about("Show help for a command, e.g. syq help cp")))
 }
 
@@ -518,6 +520,7 @@ pub(crate) fn show_topic(topics: &[std::ffi::OsString]) -> anyhow::Result<()> {
         Some("completion") => crate::completion::command_for_help(),
         Some("receiver") => receiver(),
         Some("tuning-cache") => crate::tune::history::command_for_help(),
+        Some("doctor") => crate::doctor::command_for_help(),
         Some("--self-update") => lifecycle(),
         Some(name) => crate::cli::command_for_completion(name)
             .ok_or_else(|| anyhow::anyhow!("unknown help topic {name:?}"))?,

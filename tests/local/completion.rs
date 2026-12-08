@@ -244,9 +244,11 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
             "tuning-cache",
             "clean-partials",
             "receiver",
+            "doctor",
             "--self-update",
         ],
     );
+    assert_completion_candidates(&t, &["syq", "doctor", "--path", "sc"], &["scope/"]);
     assert_completion_candidates(
         &t,
         &["syq", "tuning-cache", ""],
