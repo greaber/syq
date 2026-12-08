@@ -9,7 +9,7 @@ fn error_if_different_leaves_contents_and_metadata_alone() {
     set_mtime(&t.path("dst"), 456);
     fs::set_permissions(t.path("src"), fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(t.path("dst"), fs::Permissions::from_mode(0o640)).unwrap();
-    for extra in ["--hash", "--dry-run"] {
+    for extra in ["--compare=hash", "--dry-run"] {
         let output = native_syq(&[
             "cp",
             &t.s("src"),
@@ -62,7 +62,7 @@ fn update_if_older_keeps_newer_destinations_and_compares_ties() {
             "--as",
             &t.s("dst"),
             "--if-exists=update-if-older",
-            "--hash",
+            "--compare=hash",
         ]);
         assert_eq!(read(&t.path("dst")), b"old bytes");
     }
@@ -73,7 +73,7 @@ fn update_if_older_keeps_newer_destinations_and_compares_ties() {
         "--as",
         &t.s("dst"),
         "--if-exists=update-if-older",
-        "--hash",
+        "--compare=hash",
     ]);
     assert_eq!(read(&t.path("dst")), b"new bytes");
     // Different sizes do not need hashing to establish a difference on a tie.
@@ -182,7 +182,7 @@ fn hardlink_followers_reject_different_contents_in_preview_and_copy() {
             &src,
             "--into",
             &dst,
-            "--hash",
+            "--compare=hash",
             "--copy-metadata=hardlinks",
             "--if-exists=error-if-different",
         ];
@@ -341,7 +341,7 @@ fn previous_partials_remain_reusable_without_an_option() {
         &t.s("src"),
         "--as",
         &t.s("out"),
-        "--hash",
+        "--compare=hash",
         "--results",
         &t.s("results.jsonl"),
         "--performance-tuning=copy-path=ranges,request-size=1M",

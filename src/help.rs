@@ -216,7 +216,7 @@ pub(crate) fn filesystem(command: Command) -> Command {
                     | "ignore"
                     | "copy_metadata"
                     | "if_exists"
-                    | "hash"
+                    | "compare"
                     | "bwlimit"
                     | "no_progress"
                     | "follow"
@@ -256,7 +256,7 @@ pub(crate) fn filesystem(command: Command) -> Command {
                     "Object storage"
                 }
                 "resource_limits_arg" => "Resource limits",
-                "integrity_checking_arg" | "hash" => "Integrity checking",
+                "integrity_checking_arg" | "compare" => "Integrity checking",
                 "performance_tuning" | "block_size" | "whole_file" | "no_whole_file" => {
                     "Performance tuning"
                 }
@@ -374,7 +374,7 @@ fn copy_heading(id: &str) -> (&'static str, usize) {
         | "prune" | "prune_before" | "max_delete" => ("Updates and deletion", 2),
         "copy_metadata" | "widen_dirs" | "sparse" | "open_noatime" | "follow" | "follow_src"
         | "follow_dst" => ("Metadata and symlinks", 3),
-        "integrity_checking_arg" | "hash" | "hash_or_copy" => ("Verification", 4),
+        "integrity_checking_arg" | "compare" | "hash_or_copy" => ("Verification", 4),
         "auth_from"
         | "rsh"
         | "syq_path"

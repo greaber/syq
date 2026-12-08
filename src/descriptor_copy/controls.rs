@@ -16,13 +16,15 @@ pub(crate) fn validate_controls(args: &mut Args) -> Result<()> {
     if !s3 {
         tuning.check_route(crate::transfer_tuning::TuningRoute::Stream)?;
     }
-    if let Some(checks) = args.transfer.integrity_checking {
-        if checks.compare.is_some() {
-            bail!("descriptor copies always transfer the selected bytes; content comparison is not supported");
-        }
-        if s3 && checks.transfer.flatten().is_some() {
-            bail!("extra S3 stream verification is not supported: raw objects have no syq hash metadata");
-        }
+    if s3
+        && args
+            .transfer
+            .integrity_checking
+            .is_some_and(|checks| checks.transfer.is_some())
+    {
+        bail!(
+            "extra S3 stream verification is not supported: raw objects have no syq hash metadata"
+        );
     }
     if let Some(options) = &mut args.storage.options {
         let limits = args.transfer.resource_limits.clone().unwrap_or_default();

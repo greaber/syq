@@ -5,7 +5,9 @@ what it copied.
 
 ## Comparison
 
-By default, syq skips files whose size and modification time match. `syq cp`
+By default (`--compare metadata`), syq skips regular files whose size and
+modification time match. With `syq cp --compare size`, equal sizes are enough,
+even when the contents or timestamps differ. `syq cp`
 compares timestamps at the precision the destination keeps, so a destination
 that truncates fractions of a second still matches. `syq rsync` compares whole
 seconds, as rsync does. When the destination is on FAT, which keeps times in
@@ -18,11 +20,12 @@ Copies between local files and S3 compare timestamps exactly, using the time
 syq stores with each uploaded object. Downloads of objects without one use
 S3's modification time in whole seconds.
 
-To compare contents even when size and timestamp match, use `--hash` (`-c` or
-`--checksum` in rsync syntax), which uses BLAKE3:
+To compare contents even when size and timestamp match, use `--compare hash`
+(BLAKE3), or name the algorithm with `--compare blake3|sha256|md5|xxh3-128`.
+In rsync syntax, `-c` or `--checksum` selects BLAKE3.
 
 ```sh
-syq cp --hash --srcs-in project --into backup
+syq cp --compare hash --srcs-in project --into backup
 ```
 
 A file whose contents already match keeps its inode and any other hard links;
@@ -34,8 +37,9 @@ Syq stores a hash with each object it uploads. In copies between local files
 and S3, when sizes match but timestamps differ, syq compares the local file
 with that hash, if the object has one, instead of copying it. For an object
 without one, it uses a full-object checksum reported by S3, preferring CRC64NVME
-to SHA-256. With `--hash`, it compares every file whose size matches, reading any
-object that has no stored BLAKE3 hash. `--hash` and
+to SHA-256. With `--compare hash`, it compares every file whose size matches, reading any
+object without a stored BLAKE3 hash. Naming another digest uses the stored hash
+only when its algorithm matches. Digest comparisons and
 `--if-exists=error-if-different` never rely on checksums S3 reports, because
 an S3-compatible service need not have checked them against the data.
 
@@ -87,11 +91,11 @@ matches. Dry runs don't check expectations.
 
 ## Compare without copying
 
-Use `--dry-run --hash` to compare without copying, with `-v` to list each
+Use `--dry-run --compare hash` to compare without copying, with `-v` to list each
 difference:
 
 ```sh
-syq cp --dry-run -v --hash --srcs-in project --into backup
+syq cp --dry-run -v --compare hash --srcs-in project --into backup
 ```
 
 Each file whose contents differ is listed as a planned update. Add

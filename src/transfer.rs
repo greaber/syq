@@ -266,6 +266,7 @@ pub struct Opts {
     /// Don't trust matching size and time, but compare only the files block
     /// reuse would compare, and copy the rest.
     pub hash_or_copy: bool,
+    pub size_only: bool,
     pub precise_mtime: bool,
     /// The destination keeps modification times in two-second steps (FAT),
     /// so they are compared at that granularity. Set once the destination
@@ -355,7 +356,7 @@ impl Opts {
     }
 
     /// Whether a destination whose size and modification time match its
-    /// source counts as unchanged. --hash and --hash-or-copy both stop
+    /// source counts as unchanged. --compare hash and --hash-or-copy both stop
     /// trusting them.
     fn trusts_size_and_time(&self) -> bool {
         !self.checksum && !self.hash_or_copy
@@ -526,13 +527,18 @@ impl Opts {
     ) -> bool {
         // An earlier copy may have assigned this destination timestamp. Even
         // if the source now happens to match it, it is not content evidence.
-        self.mapping_metadata
-            .get(path)
-            .is_none_or(|m| m.mtime.is_none())
-            && destination.kind == Kind::File
+        destination.kind == Kind::File
             && destination.size == source.size()
-            && self.flags & flags::TIMES != 0
-            && self.mtime_matches(source.mtime(), (destination.mtime, destination.mtime_nsec))
+            && (self.size_only
+                || (self
+                    .mapping_metadata
+                    .get(path)
+                    .is_none_or(|m| m.mtime.is_none())
+                    && self.flags & flags::TIMES != 0
+                    && self.mtime_matches(
+                        source.mtime(),
+                        (destination.mtime, destination.mtime_nsec),
+                    )))
     }
 
     pub(crate) fn two_second_mtimes(&self) -> bool {
@@ -1204,6 +1210,7 @@ fn small_copy_eligible(
         && !args.update
         && !args.checksum
         && !args.hash_or_copy
+        && args.copy_policy.compare != crate::cli::CopyCompare::Size
         && !args.ignore_existing
         && !args.existing
         && args.files_from.is_none()
@@ -2982,6 +2989,7 @@ fn run_transfer(
         devices: args.devices,
         checksum: args.checksum,
         hash_or_copy: args.hash_or_copy && !args.checksum,
+        size_only: args.copy_policy.compare == crate::cli::CopyCompare::Size,
         precise_mtime: !matches!(args.native.placement, Placement::Rsync),
         two_second_mtimes: Default::default(),
         symlink_times: AtomicBool::new(true),

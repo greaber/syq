@@ -1908,8 +1908,8 @@ fn staging_recovery_preserves_patch_sources() {
 }
 
 /// A file whose block hashes do not fit one response is still compared
-/// whole, in windows: in place, with or without `--hash`, and against a
-/// protected destination. Under `--hash` a differing one is staged and
+/// whole, in windows: in place, with or without `--compare hash`, and against a
+/// protected destination. Under `--compare hash` a differing one is staged and
 /// compared in windows rather than seeded from all its hashes. Debug builds
 /// shrink the response to four blocks.
 #[cfg(debug_assertions)]
@@ -1919,10 +1919,10 @@ fn whole_file_comparisons_of_files_beyond_one_hash_response_use_windows() {
     let size = 10 * block + 17;
     for (options, differs) in [
         (&["--in-place=update"][..], true),
-        (&["--hash", "--in-place=update"][..], false),
-        (&["--hash", "--in-place=update"][..], true),
+        (&["--compare=hash", "--in-place=update"][..], false),
+        (&["--compare=hash", "--in-place=update"][..], true),
         (&["--if-exists=error-if-different"][..], false),
-        (&["--hash"][..], true),
+        (&["--compare=hash"][..], true),
     ] {
         let t = Tmp::new();
         let source = prng(size, 912);

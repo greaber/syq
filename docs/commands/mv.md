@@ -35,8 +35,8 @@ them, for example with `--copy-metadata=ownership,xattrs,acls,hardlinks`; see
 [Copy metadata](../copy-files.md#preserve-metadata).
 
 A destination file that already exists counts as copied only if its contents
-match, as with `--hash`, because a match of size and modification time is not
-enough once the source is gone. Between two places in S3, where the provider
+match. Use `--compare` to select a digest. A move refuses `size` and `metadata`
+because different files can have the same size and timestamp. Between two places in S3, where the provider
 copies objects without syq reading them, the match has to come from what the
 provider stores: syq's own hash or a whole-object checksum. An equal ETag is
 not enough. Otherwise the object is copied again. Copying into a new
@@ -94,7 +94,7 @@ syq mv [OPTIONS] SOURCE... PLACEMENT
 
 | Argument / option | Meaning |
 |---|---|
-| `--if-exists <POLICY>` | How to handle existing destination files<br><br>Possible values:<br>- error-if-different: Reject detected content differences; trusts matching size and mtime unless --hash is set<br>- error: Report an error for every existing destination file<br>- update: Update contents when they differ and apply requested metadata<br><br>[default: update] |
+| `--if-exists <POLICY>` | How to handle existing destination files<br><br>Possible values:<br>- error-if-different: Reject differences detected by the selected comparison<br>- error: Report an error for every existing destination file<br>- update: Update contents when they differ and apply requested metadata<br><br>[default: update] |
 | `--in-place <MODE>` | Write files directly at their final names, with no staging file; interruption can leave them incomplete<br><br>Possible values:<br>- new: Only files the copy creates; an existing file is still replaced through a staging file<br>- update: Also existing files that syq can update where they are, writing only what changed; others are replaced. Anyone who has such a file open can read its new contents, and an interruption leaves it partly updated |
 
 ## Metadata and symlinks
@@ -113,9 +113,9 @@ syq mv [OPTIONS] SOURCE... PLACEMENT
 
 | Argument / option | Meaning |
 |---|---|
-| `--hash` | Hash existing source and destination files instead of trusting size and modification time |
-| `--hash-or-copy` | Like --hash, but compare only where the transfer strategy reuses blocks (by default, between different machines) and copy other files whole, even if identical |
-| `--integrity-checking <KEY=VALUE,...>` | [Payload checks](../integrity-checking.md) |
+| `--compare <MODE>` | Compare existing files by digest before removing sources (default: BLAKE3; between buckets, any stored syq hash or whole-object checksum)<br><br>[possible values: hash, blake3, sha256, md5, xxh3-128] |
+| `--hash-or-copy` | Compare contents only where the transfer strategy reuses blocks (by default, between different machines) and copy other files whole, even if identical |
+| `--integrity-checking <transfer=ALGORITHM>` | [Payload checks](../integrity-checking.md) |
 
 ## Connections and remote execution
 

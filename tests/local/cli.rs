@@ -352,7 +352,7 @@ fn native_comparison_blocks_reuse_only_verified_matching_bytes() {
         .args([
             "cp",
             "--if-exists=update",
-            "--hash",
+            "--compare=hash",
             "--stats",
             "--performance-tuning=comparison-block-size=64K,request-size=4M,copy-path=ranges",
             "--transfer-strategy=aligned-block",
@@ -600,7 +600,7 @@ fn native_rejects_positional_destinations_implicit_verbs_and_compat_flags() {
         ["rm", "--syq-no-tcp", "source", "", ""].as_slice(),
         ["rm", "--bwlimit", "1M", "source", ""].as_slice(),
         ["rm", "--no-compress", "source", "", ""].as_slice(),
-        ["rm", "--hash", "source", "", ""].as_slice(),
+        ["rm", "--compare=hash", "source", "", ""].as_slice(),
         ["rm", "--stats", "source", "", ""].as_slice(),
     ] {
         let args: Vec<_> = args.iter().copied().filter(|arg| !arg.is_empty()).collect();
@@ -1978,9 +1978,9 @@ fn unsupported_copy_controls_warn_without_changing_behavior() {
     for (option, copied, unsupported) in [
         ("--only-existing", true, true),
         ("--if-exists=update-if-older", false, false),
-        ("--integrity-checking=compare=md5", true, true),
-        ("--integrity-checking=compare=size-mtime", true, true),
-        ("--hash", true, false),
+        ("--compare=md5", true, false),
+        ("--compare=metadata", true, false),
+        ("--compare=hash", true, false),
         ("--if-exists=keep", false, false),
         ("--integrity-checking=transfer=sha256", true, false),
     ] {

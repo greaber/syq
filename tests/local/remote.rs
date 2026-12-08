@@ -4239,7 +4239,7 @@ fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
         &["--if-exists=keep"],
         &["--if-exists=update-if-older"],
         &["--in-place=new"],
-        &["--hash"],
+        &["--compare=hash"],
     ];
     let mut cases = vec![("populated", &policies[0])];
     for destination in ["missing", "empty"] {

@@ -173,6 +173,8 @@ fn mv_refuses_options_that_could_leave_sources_uncopied() {
     write(&t.path("dest/tree/a"), b"old");
 
     for extra in [
+        vec!["--compare", "size"],
+        vec!["--compare", "metadata"],
         vec!["--where", "size > 0"],
         vec!["--ignore", "*.log"],
         vec!["--if-exists=keep"],

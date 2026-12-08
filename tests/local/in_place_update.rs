@@ -603,7 +603,7 @@ fn a_file_linked_after_its_comparison_is_replaced() {
 
 /// An unchanged file the receiver will not update in place, here because
 /// its ACL is not the one it would end with, is kept as it is, with its
-/// ACL and extended attributes, whether `--hash` compares it or
+/// ACL and extended attributes, whether `--compare hash` compares it or
 /// `--if-exists=error-if-different` does.
 #[cfg(target_os = "linux")]
 #[test]
@@ -616,7 +616,7 @@ fn unchanged_files_the_receiver_will_not_update_are_kept() {
         (32, 4, u32::MAX),
     ]);
     for route in ["local", "ssh"] {
-        for compare in ["--hash", "--if-exists=error-if-different"] {
+        for compare in ["--compare=hash", "--if-exists=error-if-different"] {
             let t = Tmp::new();
             let contents = prng(1 << 20, 690);
             write(&t.path("src/file"), &contents);
@@ -872,8 +872,8 @@ fn each_file_of_an_in_place_group_ends_on_its_own() {
     fs::hard_link(t.path("dst/linked"), t.path("outside")).unwrap();
     let replaced = serde_json::json!({"other_names": 1, "wider_permissions": 1});
     let summary = "existing files instead of updating them in place: 1 with other hard links, 1 with wider permissions";
-    // `--hash` lets a preview find the unchanged file as the copy does.
-    let args = ["--copy-metadata=permissions,mtime", "--hash"];
+    // `--compare hash` lets a preview find the unchanged file as the copy does.
+    let args = ["--copy-metadata=permissions,mtime", "--compare=hash"];
 
     let preview = t.path("preview.jsonl");
     let mut previewing = args.to_vec();

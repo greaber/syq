@@ -384,7 +384,7 @@ fn different_sized_files_get_metadata_with_the_required_body() {
     for options in [
         vec![],
         vec!["--copy-if", "src.size != dst.size"],
-        vec!["--hash"],
+        vec!["--compare=hash"],
         vec!["--copy-metadata=mtime,permissions"],
         vec!["--resource-limits=s3-requests=1,s3-objects=1"],
     ] {

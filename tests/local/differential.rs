@@ -750,7 +750,7 @@ fn generate_gen1_tree(root: &Path, rng: &mut SplitMix64, include_non_utf8: bool)
 /// Apply diverse gen-2 mutations to `root`.
 /// - When `same_mtime_hash_edits` is true, also mutate bytes in-place inside small,
 ///   medium-sparse, and hardlinked files WITHOUT changing their size or mtime so
-///   `--hash` is strictly required to notice those differences.
+///   `--compare hash` is strictly required to notice those differences.
 /// - When `include_dir_type_swaps` is true, also swap `dir <-> file/symlink` at the
 ///   same path; syq intentionally refuses directory/non-directory type replacements
 ///   with exit status 23 (`conflict`) and skips `--prune` deletions.
@@ -1487,7 +1487,7 @@ fn differential_native_hash_same_size_same_mtime_strategies() {
         verify_all_copy_paths(
             seed,
             "hash-aligned-block",
-            &["--hash", "--transfer-strategy=aligned-block"],
+            &["--compare=hash", "--transfer-strategy=aligned-block"],
             false,
             true,
             false,
@@ -1496,7 +1496,7 @@ fn differential_native_hash_same_size_same_mtime_strategies() {
         verify_all_copy_paths(
             seed,
             "hash-whole-file",
-            &["--hash", "--transfer-strategy=whole-file"],
+            &["--compare=hash", "--transfer-strategy=whole-file"],
             false,
             true,
             false,

@@ -77,7 +77,7 @@ class AsyncClientTests(unittest.IsolatedAsyncioTestCase):
             into_existing="out",
             dry_run=True,
             widen_dirs="all",
-            hash=True,
+            compare="hash",
             receiver_max_entries=100,
             receiver_max_bytes="2G",
             pscope="scope",
@@ -293,7 +293,7 @@ class AsyncClientTests(unittest.IsolatedAsyncioTestCase):
         await self.client.cp("source", into="destination", hash_or_copy=True)
         argv = self.argv()
         self.assertIn("--hash-or-copy", argv)
-        self.assertNotIn("--hash", argv)
+        self.assertNotIn("--compare", argv)
 
     async def test_cp_forwards_transfer_strategy(self) -> None:
         await self.client.cp("source", into="destination", transfer_strategy="aligned-block")

@@ -1709,14 +1709,9 @@ pub(crate) fn coordinator_arguments(
         remote.push("--hash-or-copy".into());
     }
     if args.checksum {
-        if args.hashing.algorithm == crate::hashing::HashAlgorithm::Blake3 {
-            remote.push("--hash".into());
-        } else {
-            remote.push(format!(
-                "--integrity-checking=compare={}",
-                args.hashing.algorithm
-            ));
-        }
+        remote.push(format!("--compare={}", args.hashing.algorithm));
+    } else if args.copy_policy.compare == crate::cli::CopyCompare::Size {
+        remote.push("--compare=size".into());
     }
     remote.push(format!(
         "--integrity-checking=transfer={}",

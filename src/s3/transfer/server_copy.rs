@@ -4,6 +4,7 @@ use super::super::{
     metadata_copy::{encode_tags, Condition, Desired, Prepared},
 };
 use super::*;
+use crate::cli::CopyCompare;
 use aws_sdk_s3::{
     operation::head_object::HeadObjectOutput,
     types::{ChecksumType, Tag, Tagging},
@@ -33,11 +34,16 @@ fn same_metadata(a: &HeadObjectOutput, b: &HeadObjectOutput) -> bool {
 
 /// Whether both objects carry a syq hash of the same kind, which then
 /// decides whether their contents match.
-fn syq_hashes<'a>(source: &'a Object, old: &'a Object) -> Option<(&'a str, &'a str)> {
+fn syq_hashes<'a>(
+    source: &'a Object,
+    old: &'a Object,
+    compare: CopyCompare,
+) -> Option<(&'a str, &'a str)> {
     let (a, b) = source.metadata.as_ref().zip(old.metadata.as_ref())?;
-    (a.hash_algorithm == b.hash_algorithm)
-        .then(|| a.hash.as_deref().zip(b.hash.as_deref()))
-        .flatten()
+    (a.hash_algorithm == b.hash_algorithm
+        && !matches!(compare, CopyCompare::Digest(alg) if alg != a.hash_algorithm))
+    .then(|| a.hash.as_deref().zip(b.hash.as_deref()))
+    .flatten()
 }
 
 /// Checksums the provider keeps for the whole object, rather than combined
@@ -56,11 +62,15 @@ fn full_object_checksums(head: &HeadObjectOutput) -> [Option<&str>; 2] {
 
 /// Whether provider checksums could decide a comparison, so the HEADs must
 /// ask for them.
-fn checksums_could_decide(source: &Object, old: &Object) -> bool {
+fn checksums_could_decide(source: &Object, old: &Object, compare: CopyCompare) -> bool {
     source.kind() == ObjectKind::File
         && old.kind() == ObjectKind::File
         && source.size == old.size
-        && syq_hashes(source, old).is_none()
+        && matches!(
+            compare,
+            CopyCompare::Metadata | CopyCompare::Digest(HashAlgorithm::Sha256)
+        )
+        && syq_hashes(source, old, compare).is_none()
 }
 
 /// Whether an existing destination object holds the source's contents.
@@ -72,17 +82,26 @@ fn checksums_could_decide(source: &Object, old: &Object) -> bool {
 fn same_contents(
     (source, source_head): (&Object, &HeadObjectOutput),
     (old, old_head): (&Object, &HeadObjectOutput),
+    compare: CopyCompare,
     etags: bool,
     quick_check: bool,
 ) -> bool {
     if source.kind() != old.kind() || source.size != old.size {
         return false;
     }
-    if source.kind() == ObjectKind::Dir {
+    if source.kind() == ObjectKind::Dir
+        || (source.kind() == ObjectKind::File && compare == CopyCompare::Size)
+    {
         return true;
     }
-    if let Some((a, b)) = syq_hashes(source, old) {
+    if let Some((a, b)) = syq_hashes(source, old, compare) {
         return a == b;
+    }
+    if let CopyCompare::Digest(algorithm) = compare {
+        return algorithm == HashAlgorithm::Sha256
+            && full_object_checksums(source_head)[0]
+                .zip(full_object_checksums(old_head)[0])
+                .is_some_and(|(a, b)| a == b);
     }
     let pairs = full_object_checksums(source_head)
         .into_iter()
@@ -442,7 +461,11 @@ impl Engine {
         }
         // Provider checksums can matter only against an existing destination
         // of the same size that is not kept regardless.
-        let comparable = !self.args.ignore_existing
+        let compare = self.args.copy_policy.compare;
+        let comparable = matches!(
+            compare,
+            CopyCompare::Metadata | CopyCompare::Digest(HashAlgorithm::Sha256)
+        ) && !self.args.ignore_existing
             && match listed {
                 Listed::Unknown => true,
                 Listed::Absent => false,
@@ -550,7 +573,7 @@ impl Engine {
             // decides nothing: compare without it.
             let rechecked = if planned
                 && !self.checksum_unsupported.load(Relaxed)
-                && checksums_could_decide(&source, old)
+                && checksums_could_decide(&source, old, compare)
                 && full_object_checksums(old_head).iter().any(Option::is_some)
             {
                 match self.source_head(&job.key, true).await {
@@ -565,6 +588,7 @@ impl Engine {
             matching_contents = same_contents(
                 (&source, rechecked.as_ref().unwrap_or(&source_head)),
                 (old, old_head),
+                compare,
                 // An ETag is the provider's tag for one object, which other
                 // services need not derive from its contents alone; a move
                 // deletes the source on the strength of the match. Two
@@ -1224,7 +1248,13 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                same_contents((&source.0, &source.1), (&old.0, &old.1), true, quick),
+                same_contents(
+                    (&source.0, &source.1),
+                    (&old.0, &old.1),
+                    CopyCompare::Metadata,
+                    true,
+                    quick
+                ),
                 same,
                 "{case}"
             );
@@ -1234,6 +1264,7 @@ mod tests {
         assert!(!same_contents(
             (&larger, &none),
             (&object("a", blake3("h")), &none),
+            CopyCompare::Metadata,
             true,
             true
         ));
@@ -1242,24 +1273,32 @@ mod tests {
         assert!(!same_contents(
             (&etag_only.0, &etag_only.1),
             (&etag_only.0, &etag_only.1),
+            CopyCompare::Metadata,
             false,
             false
         ));
         assert!(same_contents(
             (&object("a", None), &sha("x")),
             (&object("b", None), &sha("x")),
+            CopyCompare::Metadata,
             false,
             false
         ));
         // Checksums are worth asking for only when they could decide.
         assert!(checksums_could_decide(
             &object("a", None),
-            &object("b", blake3("h"))
+            &object("b", blake3("h")),
+            CopyCompare::Metadata
         ));
         assert!(!checksums_could_decide(
             &object("a", blake3("h")),
-            &object("b", blake3("i"))
+            &object("b", blake3("i")),
+            CopyCompare::Metadata
         ));
-        assert!(!checksums_could_decide(&larger, &object("b", None)));
+        assert!(!checksums_could_decide(
+            &larger,
+            &object("b", None),
+            CopyCompare::Metadata
+        ));
     }
 }

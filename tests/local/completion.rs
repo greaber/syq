@@ -383,6 +383,15 @@ fn completion_respects_conflicts_selection_modes_and_source_order() {
         &["syq", "cp", "source", "--into", "target", "--as"],
         &[],
     );
+    assert_completion_candidates(&t, &["syq", "cp", "--compare", "s"], &["sha256", "size"]);
+    assert_completion_candidates(&t, &["syq", "mv", "--compare", "s"], &["sha256"]);
+    assert_completion_candidates(&t, &["syq", "cp", "--compare=size", "--hash"], &[]);
+    assert_completion_candidates(
+        &t,
+        &["syq", "cp", "--integrity-checking", "transfer=s"],
+        &["transfer=sha256"],
+    );
+    assert_completion_candidates(&t, &["syq", "cp", "--integrity-checking", "compare"], &[]);
     assert_completion_candidates(&t, &["syq", "cp", "--cwd", ".", "--root"], &[]);
     assert_completion_candidates(&t, &["syq", "cp", "--root", ".", "--cwd"], &[]);
     assert_completion_candidates(&t, &["syq", "cp", "--mapping", "manifest", "--src"], &[]);
@@ -2076,7 +2085,7 @@ fn concurrent_identical_and_different_copies_publish_complete_files() {
                 .args([
                     "cp",
                     "--if-exists=update",
-                    "--hash",
+                    "--compare=hash",
                     "--no-tcp",
                     "--resource-limits",
                     "bandwidth=1G",
@@ -2108,7 +2117,7 @@ fn concurrent_identical_and_different_copies_publish_complete_files() {
                 .args([
                     "cp",
                     "--if-exists=update",
-                    "--hash",
+                    "--compare=hash",
                     "--no-tcp",
                     "--resource-limits",
                     "bandwidth=1G",

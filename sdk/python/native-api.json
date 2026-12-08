@@ -40,7 +40,7 @@
         "peer-auth",
         "receiver-max-entries",
         "receiver-max-bytes",
-        "hash",
+        "compare",
         "hash-or-copy",
         "if-exists",
         "only-existing",

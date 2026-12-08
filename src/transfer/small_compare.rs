@@ -57,7 +57,7 @@
 //! patch through a stage, as for any replaced file, and says why; the file
 //! is counted as replaced for that reason. A file whose write fails once the
 //! receiver began it fails, as on the per-file path. As there, only the
-//! blocks that differ are written with block reuse; `--hash` alone only
+//! blocks that differ are written with block reuse; `--compare hash` alone only
 //! decides whether the file is unchanged, and one that differs is copied
 //! whole on the per-file path; without either, the file is not compared,
 //! and its whole contents are sent in its group and written over it.
@@ -294,7 +294,7 @@ impl Worker {
     /// Whether the grouped comparison hashes `job`'s destination: always for
     /// a file it replaces, and for one `--in-place=update` writes in place
     /// when the per-file path would compare it, with block reuse or with
-    /// `--hash` at the same size. Another such file is sent whole, in its
+    /// `--compare hash` at the same size. Another such file is sent whole, in its
     /// group, and written over.
     fn hashes_destination(&self, job: &WorkerJob) -> bool {
         let existing = job.dst_entry.as_deref();
@@ -1190,7 +1190,7 @@ impl Worker {
                         }
                         _ => continue,
                     };
-                    // Without block reuse (--hash alone), a comparison only
+                    // Without block reuse (--compare hash alone), a comparison only
                     // decides whether the file is unchanged. A file updated
                     // in place without comparing it is sent whole.
                     let compare_only = !self.opts.reuses_blocks() && self.hashes_destination(job);

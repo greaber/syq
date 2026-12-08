@@ -196,7 +196,7 @@ def check():
                 assert actual.read_bytes() == path.read_bytes(), path.name
                 assert actual.stat().st_mode & 0o7777 == path.stat().st_mode & 0o7777
                 assert actual.stat().st_mtime_ns == path.stat().st_mtime_ns
-        run(['--from', remote, placement + '/source', '--into', dst, '--dry-run', '--hash', '--results', root / 'matching.ndjson'])
+        run(['--from', remote, placement + '/source', '--into', dst, '--dry-run', '--compare=hash', '--results', root / 'matching.ndjson'])
         assert_comparison(root / 'matching.ndjson', changed=0, unchanged=4)
         owned = root / 'owned'
         owned.mkdir()
@@ -217,7 +217,7 @@ def check():
         assert (restored / 'script').read_bytes() == b'local edits'
         run(['--from', remote, placement + '/source/script', '--as', restored / 'script', '--if-exists=keep'])
         assert (restored / 'script').read_bytes() == b'local edits'
-        run(['--from', remote, placement + '/source/script', '--as', restored / 'script', '--if-exists=update', '--dry-run', '--hash', '--results', root / 'different.ndjson'])
+        run(['--from', remote, placement + '/source/script', '--as', restored / 'script', '--if-exists=update', '--dry-run', '--compare=hash', '--results', root / 'different.ndjson'])
         changes = assert_comparison(root / 'different.ndjson', changed=1, unchanged=0)
         assert changes[0]['dst']['value'] == 'script', changes
         assert (restored / 'script').read_bytes() == b'local edits'
@@ -229,7 +229,7 @@ def check():
         request('PUT', foreign, b'foreign contents')
         run(['--from', remote, foreign, '--as', root / 'foreign'])
         assert (root / 'foreign').read_bytes() == b'foreign contents'
-        run(['--from', remote, foreign, '--as', root / 'foreign', '--hash'])
+        run(['--from', remote, foreign, '--as', root / 'foreign', '--compare=hash'])
         # Future metadata versions cannot be silently reinterpreted.
         request('PUT', PREFIX + '/future', b'x', headers={'x-amz-meta-syq-format': '999'})
         run(['--from', remote, PREFIX + '/future', '--as', root / 'future'], ok=False)

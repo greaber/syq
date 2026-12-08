@@ -134,7 +134,7 @@ to `0640` and the modification time to that Unix second. The fields are `mode`
 (Unix seconds), and `mtime_nsec` (requires `mtime`), all optional. They apply
 without `--copy-metadata`; S3 uploads store them, and downloads apply them. A
 supplied `mtime` turns off the size-and-time comparison for that entry, so add
-`--hash` when you repeat the copy.
+`--compare hash` when you repeat the copy.
 
 ## Mapping restrictions
 

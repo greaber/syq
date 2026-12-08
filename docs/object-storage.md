@@ -269,10 +269,13 @@ defaults unless overridden with `--s3-write-header` or, for bucket copies,
 `--copy-metadata=storage-class`. Copying a storage class can affect storage
 costs and require restoring an archived object first.
 
-Syq never downloads objects to compare them, so `--hash`, `--hash-or-copy`
-and expected hashes are unsupported here. It compares objects by their
-metadata, and `--if-exists=error-if-different` rejects copies whose contents
-can't be shown to match that way.
+Syq compares objects without downloading them. With `--compare size`, regular
+objects of the same size count as unchanged. With a digest such as
+`--compare hash` (BLAKE3), matching objects need a stored hash of that
+algorithm at both ends. For `--compare sha256`, matching full-object SHA-256
+checksums from the provider also count. Otherwise syq copies the object again,
+or reports an error with `--if-exists=error-if-different`. Server-side copies
+do not support `--hash-or-copy`, payload checks, or expected hashes.
 
 ### Copy between services
 
@@ -307,8 +310,7 @@ check, and a new hash uses that algorithm.
 A rerun compares objects without reading them. Matching sizes and stored
 modification times count as unchanged, as do syq's stored hashes or the
 provider's whole-object checksums; ETags don't count, since services need not
-compute them alike. `--hash` counts only the hashes and checksums and copies
-the object again otherwise. A destination object the listing shows absent needs
+compute them alike. An explicit `--compare` mode works as for copies within one service. A destination object the listing shows absent needs
 no HEAD request; an existing one of the same size needs one at each end.
 Mappings with expected hashes and `--auth-from` are unsupported here.
 

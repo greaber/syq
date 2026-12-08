@@ -104,29 +104,27 @@ class HashArgumentsTests(unittest.TestCase):
         self.client = syq.Client(executable=self.executable, env={**os.environ, "SYQ_FAKE_ARGV": str(self.log)})
 
     def test_unsupported_copy_controls_warn(self):
-        for options in ({"only_existing": True},
-                        {"integrity_checking": "compare=md5"}):
-            with self.subTest(options=options), self.assertWarnsRegex(FutureWarning, "unsupported.*removed"):
-                self.client.cp("source", as_="destination", **options)
+        with self.assertWarnsRegex(FutureWarning, "unsupported.*removed"):
+            self.client.cp("source", as_="destination", only_existing=True)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            self.client.cp("source", as_="destination", hash=True, integrity_checking="transfer=sha256")
+            self.client.cp("source", as_="destination", compare="hash", integrity_checking="transfer=sha256")
         self.assertEqual(caught, [])
 
     def test_choices_forward_independently_of_comparison_and_encryption(self):
-        self.client.cp("source", as_="destination", integrity_checking="compare=xxh3-128,transfer=sha256")
+        self.client.cp("source", as_="destination", compare="xxh3-128", integrity_checking="transfer=sha256")
         argv = json.loads(self.log.read_bytes())
-        self.assertNotIn("--hash", argv)
-        self.assertEqual(argv[argv.index("--integrity-checking") + 1], "compare=xxh3-128,transfer=sha256")
+        self.assertEqual(argv[argv.index("--compare") + 1], "xxh3-128")
+        self.assertEqual(argv[argv.index("--integrity-checking") + 1], "transfer=sha256")
         self.assertNotIn("--no-tcp-encryption", argv)
-        self.client.cp("source", as_="destination", integrity_checking="compare=sha256")
+        self.client.cp("source", as_="destination", compare="sha256")
         argv = json.loads(self.log.read_bytes())
-        self.assertNotIn("--hash", argv)
-        self.assertEqual(argv[argv.index("--integrity-checking") + 1], "compare=sha256")
+        self.assertNotIn("--integrity-checking", argv)
+        self.assertEqual(argv[argv.index("--compare") + 1], "sha256")
         self.assertNotIn("--expected-hash", argv)
 
     def test_invalid_options_fail_before_starting_process(self):
-        for options in ({"integrity_checking": False}, {"integrity_checking": ["compare=md5"]}):
+        for options in ({"integrity_checking": False}, {"compare": ["md5"]}, {"compare": "size", "hash_or_copy": True}):
             with self.subTest(options=options), self.assertRaises(syq.SyqInvocationError):
                 self.client.cp("source", as_="destination", **options)
             self.assertFalse(self.log.exists())
@@ -141,10 +139,10 @@ class AsyncHashArgumentsTests(unittest.IsolatedAsyncioTestCase):
             executable.chmod(0o755)
             log = root / "argv.json"
             client = syq.AsyncClient(executable=executable, env={**os.environ, "SYQ_FAKE_ARGV": str(log)})
-            with self.assertWarnsRegex(FutureWarning, "compare.*unsupported"):
-                await client.cp("source", as_="destination", integrity_checking="compare=md5,transfer=sha256")
+            await client.cp("source", as_="destination", compare="md5", integrity_checking="transfer=sha256")
             argv = json.loads(log.read_bytes())
-            self.assertEqual(argv[argv.index("--integrity-checking") + 1], "compare=md5,transfer=sha256")
+            self.assertEqual(argv[argv.index("--compare") + 1], "md5")
+            self.assertEqual(argv[argv.index("--integrity-checking") + 1], "transfer=sha256")
 
 
 @unittest.skipUnless(os.environ.get("SYQ_CANDIDATE_EXECUTABLE"), "candidate binary required")
@@ -157,7 +155,7 @@ class CandidateHashingTests(unittest.TestCase):
             client = syq.Client(executable=os.environ["SYQ_CANDIDATE_EXECUTABLE"], process_cwd=root)
             expected = syq.Hash("md5", hashlib.md5(b"abc").hexdigest())
             result = client.cp(mapping=[syq.MappingEntry("source", "destination", expected_hash=expected)], cwd="src", into=".",
-                               integrity_checking="compare=xxh3-128,transfer=sha256")
+                               compare="xxh3-128", integrity_checking="transfer=sha256")
             self.assertIs(result.status, syq.OperationStatus.SUCCESS)
             self.assertEqual((root / "destination").read_bytes(), b"abc")
             original = (root / "destination").stat()
@@ -200,7 +198,7 @@ class CandidateHashingTests(unittest.TestCase):
             os.utime(root / "destination", ns=(source.st_atime_ns, source.st_mtime_ns))
             client = syq.Client(executable=os.environ["SYQ_CANDIDATE_EXECUTABLE"], process_cwd=root)
             events = []
-            result = client.cp("source", as_="destination", if_exists="update", dry_run=True, hash=True,
+            result = client.cp("source", as_="destination", if_exists="update", dry_run=True, compare="hash",
                                on_event=events.append)
             self.assertEqual(result.files_unchanged, 1)
             self.assertEqual(result.files_transferred, 0)
@@ -208,7 +206,7 @@ class CandidateHashingTests(unittest.TestCase):
             (root / "destination").write_bytes(b"bad")
             os.utime(root / "destination", ns=(source.st_atime_ns, source.st_mtime_ns))
             events.clear()
-            result = client.cp("source", as_="destination", if_exists="update", dry_run=True, hash=True,
+            result = client.cp("source", as_="destination", if_exists="update", dry_run=True, compare="hash",
                                on_event=events.append)
             self.assertIs(result.status, syq.OperationStatus.SUCCESS)
             self.assertEqual(result.files_transferred, 1)

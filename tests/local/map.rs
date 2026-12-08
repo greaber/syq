@@ -661,7 +661,7 @@ fn native_map_exposes_source_and_manifest_options() {
         "--performance-tuning",
         "--progress",
         "--no-progress",
-        "--hash",
+        "--compare=hash",
         "--no-compress",
         "--resource-limits",
         "bandwidth=--stats",
@@ -1775,7 +1775,7 @@ fn native_mapping_destination_metadata_keeps_source_identity_and_repairs_attribu
     // Matching content still receives explicit permissions, including on reruns.
     fs::set_permissions(t.path("dst/large"), fs::Permissions::from_mode(0o600)).unwrap();
     let mut preview = args.to_vec();
-    preview.extend(["--dry-run", "--hash", "--results", "preview.jsonl"]);
+    preview.extend(["--dry-run", "--compare=hash", "--results", "preview.jsonl"]);
     assert_output_ok(&syq_cp_in(&t.path(""), &preview, Some(manifest.as_bytes())));
     let records = fs::read_to_string(t.path("preview.jsonl")).unwrap();
     assert!(records

@@ -445,6 +445,37 @@ fn stored_hashes_avoid_comparison_downloads() {
 }
 
 #[test]
+fn size_comparison_skips_different_same_sized_files_without_body_requests() {
+    for direction in ["upload", "download"] {
+        let temp = test_support::tempdir().unwrap();
+        let server = Server::start("existing-policy-foreign");
+        let local = temp.path().join("local");
+        file(&local, b"change", 20);
+        let mut args = if direction == "download" {
+            vec!["--from", "s3://bucket", "object", "--as", "local"]
+        } else {
+            vec!["local", "--to", "s3://bucket", "--as", "object"]
+        };
+        args.push("--compare=size");
+        let output = server.cp(temp.path(), &args);
+        assert!(
+            output.status.success(),
+            "{direction}: {}",
+            output_text(&output)
+        );
+        assert_eq!(std::fs::read(local).unwrap(), b"change");
+        assert!(
+            !server.gate.0.load(Ordering::Relaxed),
+            "{direction} read the object"
+        );
+        assert!(
+            !server.gate.1.load(Ordering::Relaxed),
+            "{direction} wrote the object"
+        );
+    }
+}
+
+#[test]
 fn default_upload_reuses_stored_hash_and_uploads_only_on_mismatch() {
     for fault in [
         "existing-policy-hash-blake3",
@@ -482,7 +513,14 @@ fn explicit_upload_hash_keeps_its_algorithm_when_stored_hash_differs() {
     file(&temp.path().join("local"), b"stored", 20);
     let output = server.cp(
         temp.path(),
-        &["local", "--to", "s3://bucket", "--as", "object", "--hash"],
+        &[
+            "local",
+            "--to",
+            "s3://bucket",
+            "--as",
+            "object",
+            "--compare=hash",
+        ],
     );
     assert!(output.status.success(), "{}", output_text(&output));
     assert!(
@@ -560,7 +598,7 @@ fn explicit_hash_uses_requested_algorithm_and_compares_only_once() {
                 "--as",
                 "local",
                 "--if-exists=error-if-different",
-                "--hash",
+                "--compare=hash",
             ],
         );
         assert!(!output.status.success(), "{}", output_text(&output));
@@ -741,7 +779,7 @@ fn replacements_check_the_file_before_copying_it() {
     }
 }
 
-/// A file just hashed to compare it with the object, whether by `--hash`
+/// A file just hashed to compare it with the object, whether by `--compare hash`
 /// or with a stored hash because the times differ, is not read again to
 /// check it before it is copied to replace it.
 #[cfg(debug_assertions)]
@@ -750,10 +788,7 @@ fn replacements_hash_a_compared_file_once() {
     for (fault, extra, time) in [
         (
             "existing-policy-hash-sha256",
-            &[
-                "--integrity-checking=compare=sha256",
-                "--copy-metadata=permissions",
-            ][..],
+            &["--compare=sha256", "--copy-metadata=permissions"][..],
             10,
         ),
         (
@@ -891,14 +926,14 @@ fn previews_create_nothing_to_learn_file_owners() {
 #[test]
 fn provider_full_object_sha256_only_decides_default_quick_checks() {
     for direction in ["download", "upload"] {
-        // --hash and --if-exists=error-if-different read the object rather
+        // --compare hash and --if-exists=error-if-different read the object rather
         // than trust a checksum the service may never have validated.
         for (extra, expect_get_on_match, expect_get_on_diff) in [
             (&[][..], false, direction == "download"),
             (&["--if-exists=error-if-different"][..], true, true),
-            (&["--hash"][..], true, true),
-            (&["--integrity-checking=compare=sha256"][..], true, true),
-            (&["--integrity-checking=compare=blake3"][..], true, true),
+            (&["--compare=hash"][..], true, true),
+            (&["--compare=sha256"][..], true, true),
+            (&["--compare=blake3"][..], true, true),
         ] {
             for different in [false, true] {
                 let temp = test_support::tempdir().unwrap();
@@ -967,8 +1002,8 @@ fn provider_full_object_crc64nvme_only_decides_default_timestamp_mismatch() {
             );
         }
 
-        // Neither --hash nor --if-exists=error-if-different trusts non-cryptographic CRC64NVME.
-        for flag in ["--hash", "--if-exists=error-if-different"] {
+        // Neither --compare hash nor --if-exists=error-if-different trusts non-cryptographic CRC64NVME.
+        for flag in ["--compare=hash", "--if-exists=error-if-different"] {
             let temp = test_support::tempdir().unwrap();
             let server = Server::start("existing-policy-provider-crc64");
             let local = temp.path().join("local");
@@ -987,15 +1022,29 @@ fn provider_full_object_crc64nvme_only_decides_default_timestamp_mismatch() {
             assert!(!server.gate.1.load(Ordering::Relaxed));
         }
 
-        // Composite checksums never satisfy --hash or default timestamp-mismatch checks.
+        // Composite checksums never satisfy --compare hash or default timestamp-mismatch checks.
         let temp = test_support::tempdir().unwrap();
         let server = Server::start("existing-policy-provider-composite");
         let local = temp.path().join("local");
         file(&local, b"stored", 20);
         let args = if direction == "download" {
-            vec!["--from", "s3://bucket", "object", "--as", "local", "--hash"]
+            vec![
+                "--from",
+                "s3://bucket",
+                "object",
+                "--as",
+                "local",
+                "--compare=hash",
+            ]
         } else {
-            vec!["local", "--to", "s3://bucket", "--as", "object", "--hash"]
+            vec![
+                "local",
+                "--to",
+                "s3://bucket",
+                "--as",
+                "object",
+                "--compare=hash",
+            ]
         };
         let output = server.cp(temp.path(), &args);
         assert!(output.status.success(), "{}", output_text(&output));

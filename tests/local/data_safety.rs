@@ -2184,7 +2184,7 @@ fn previews_name_directories_needing_access_for_compared_and_linked_files() {
              --widen-dirs=rsync may help"
         )
     };
-    // Equal sizes and times: only the --hash comparison finds the change.
+    // Equal sizes and times: only the --compare hash comparison finds the change.
     let t = Tmp::new();
     write(&t.path("src/ro/file"), b"new1");
     write(&t.path("dst/ro/file"), b"old1");
@@ -2195,14 +2195,21 @@ fn previews_name_directories_needing_access_for_compared_and_linked_files() {
     let (src, dst, ro) = (t.s("src"), t.s("dst"), t.s("dst/ro"));
     let out = native_syq(&[
         "cp",
-        "--hash",
+        "--compare=hash",
         "--dry-run",
         "--srcs-in",
         &src,
         "--into",
         &dst,
     ]);
-    let exact = native_syq(&["cp", "--hash", "--dry-run", &t.s("src/ro"), "--as", &ro]);
+    let exact = native_syq(&[
+        "cp",
+        "--compare=hash",
+        "--dry-run",
+        &t.s("src/ro"),
+        "--as",
+        &ro,
+    ]);
     fs::set_permissions(t.path("dst/ro"), fs::Permissions::from_mode(0o755)).unwrap();
     for out in [&out, &exact] {
         assert_output_ok(out);
@@ -2403,7 +2410,11 @@ fn unchanged_files_and_hard_links_do_not_suggest_temporary_access() {
         &dst,
     ]);
     fs::set_permissions(t.path("dst/ro"), fs::Permissions::from_mode(0o555)).unwrap();
-    for extra in [vec![], vec!["--hash"], vec!["--hash", "--dry-run"]] {
+    for extra in [
+        vec![],
+        vec!["--compare=hash"],
+        vec!["--compare=hash", "--dry-run"],
+    ] {
         let mut args = vec![
             "cp",
             "--copy-metadata=hardlinks,mtime",

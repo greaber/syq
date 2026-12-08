@@ -3403,7 +3403,7 @@ fn s3_one_request_slot_supports_multipart_and_content_verification() {
         for extra in [false, true] {
             let mut args = vec!["--from", "s3://bucket", "data", "--as", "result", control];
             if extra {
-                args.extend(["--dry-run", "--hash", "--results", "results.jsonl"]);
+                args.extend(["--dry-run", "--compare=hash", "--results", "results.jsonl"]);
             }
             let output = server.cp(temp.path(), &args);
             assert!(output.status.success(), "{}", output_text(&output));
@@ -4095,8 +4095,8 @@ fn s3_hash_comparison_reuses_only_the_selected_algorithm() {
         let output = server.cp(
             temp.path(),
             &[
-                "--integrity-checking",
-                &format!("compare={algorithm}"),
+                "--compare",
+                algorithm,
                 "--from",
                 "s3://bucket",
                 "object",
@@ -4189,8 +4189,8 @@ fn s3_review_upload_hash_compares_objects_without_matching_stored_digest() {
             temp.path(),
             &[
                 "--if-exists=update",
-                "--integrity-checking",
-                &format!("compare={algorithm}"),
+                "--compare",
+                algorithm,
                 "source",
                 "--to",
                 "s3://bucket",
@@ -4201,7 +4201,7 @@ fn s3_review_upload_hash_compares_objects_without_matching_stored_digest() {
         assert!(output.status.success(), "{fault}: {}", output_text(&output));
         assert!(
             server.gate.1.load(Ordering::Acquire),
-            "{fault}: --hash did not compare object contents"
+            "{fault}: --compare hash did not compare object contents"
         );
         assert_eq!(
             server.gate.0.load(Ordering::Acquire),
@@ -4516,7 +4516,7 @@ fn s3_unchanged_upload_does_not_read_body_unless_content_check_requested() {
     assert!(
         unsafe { libc::inotify_add_watch(watch.as_raw_fd(), name.as_ptr(), libc::IN_ACCESS) } >= 0
     );
-    for flag in [None, Some("--hash")] {
+    for flag in [None, Some("--compare=hash")] {
         let server = Server::start("single-upload-nohash");
         let mut args = vec!["source", "--to", "s3://bucket", "--as", "object"];
         if let Some(flag) = flag {
@@ -6368,8 +6368,8 @@ fn server_copy_rejects_metadata_headers_before_requests() {
 fn server_copy_rejects_content_hash_options_before_requests() {
     let server = Server::start("ok");
     let temp = crate::test_support::tempdir().unwrap();
-    // S3 treats --hash-or-copy as --hash, which would read object contents.
-    for option in ["--hash", "--hash-or-copy"] {
+    // S3 treats --hash-or-copy as --compare hash, which would read object contents.
+    for option in ["--integrity-checking=transfer=sha256", "--hash-or-copy"] {
         let output = server.cp(
             temp.path(),
             &[
@@ -6522,6 +6522,35 @@ fn server_copy_compares_hashes_checksums_etags_and_metadata_without_body_reads()
             output_text(&output)
         );
         assert_eq!(server.requests.load(Ordering::Relaxed), 2, "{fault}");
+    }
+}
+
+#[test]
+fn server_copy_uses_the_selected_comparison_without_reading_bodies() {
+    for (fault, mode, requests) in [
+        ("server-copy-compare-hash-differs", "size", 2),
+        ("server-copy-compare-hash", "blake3", 2),
+        ("server-copy-compare-hash-differs", "md5", 3),
+        ("server-copy-compare-checksum", "sha256", 3),
+    ] {
+        let temp = test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        let output = server.cp(
+            temp.path(),
+            &[
+                "--compare",
+                mode,
+                "--from",
+                "s3://source",
+                "original",
+                "--to",
+                "s3://destination",
+                "--as",
+                "copied",
+            ],
+        );
+        assert!(output.status.success(), "{mode}: {}", output_text(&output));
+        assert_eq!(server.requests.load(Ordering::Relaxed), requests, "{mode}");
     }
 }
 
@@ -7520,7 +7549,7 @@ fn s3_mapping_metadata_hash_rerun_avoids_upload_despite_overridden_time() {
             "results.jsonl",
         ];
         if round > 0 {
-            args.push("--hash");
+            args.push("--compare=hash");
         }
         let before = server.requests.load(Ordering::Relaxed);
         let out = server.cp(temp.path(), &args);
@@ -7578,7 +7607,7 @@ fn s3_mapping_metadata_dry_run_reports_repairs_on_unchanged_download() {
             "s3://bucket",
             "--into",
             ".",
-            "--hash",
+            "--compare=hash",
             "--results",
             "results.jsonl",
             "-v",

@@ -1300,7 +1300,7 @@ fn native_mtime_uses_destination_decimal_precision() {
             run_native_ok(&[
                 "cp",
                 "--if-exists=update",
-                "--hash",
+                "--compare=hash",
                 &t.s("src"),
                 "--as",
                 &t.s("dst"),
@@ -1992,7 +1992,13 @@ fn native_mtime_metadata_is_explicit_on_unchanged_files() {
     assert_eq!(fs::metadata(t.path("dst/file")).unwrap().mtime(), 123);
     set_mtime(&t.path("dst/file"), 456);
     let inode = fs::metadata(t.path("dst/file")).unwrap().ino();
-    run_native_ok(&["cp", &t.s("src/file"), "--as", &t.s("dst/file"), "--hash"]);
+    run_native_ok(&[
+        "cp",
+        &t.s("src/file"),
+        "--as",
+        &t.s("dst/file"),
+        "--compare=hash",
+    ]);
     assert_eq!(fs::metadata(t.path("dst/file")).unwrap().mtime(), 456);
     assert_eq!(fs::metadata(t.path("dst/file")).unwrap().ino(), inode);
     run_native_ok(&[
@@ -2000,7 +2006,7 @@ fn native_mtime_metadata_is_explicit_on_unchanged_files() {
         &t.s("src/file"),
         "--as",
         &t.s("dst/file"),
-        "--hash",
+        "--compare=hash",
         "--copy-metadata=mtime",
     ]);
     assert_eq!(fs::metadata(t.path("dst/file")).unwrap().mtime(), 123);

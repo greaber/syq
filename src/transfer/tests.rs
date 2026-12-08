@@ -577,6 +577,7 @@ fn pipeline_worker(
         devices: false,
         checksum: false,
         hash_or_copy: false,
+        size_only: false,
         precise_mtime: true,
         two_second_mtimes: Default::default(),
         destination_link_counts_trusted: std::sync::atomic::AtomicBool::new(true),

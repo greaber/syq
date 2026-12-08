@@ -103,37 +103,23 @@ impl ResourceLimits {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct IntegrityChecking {
-    pub compare: Option<Option<HashAlgorithm>>,
-    pub transfer: Option<Option<HashAlgorithm>>,
+    pub transfer: Option<HashAlgorithm>,
 }
 impl FromStr for IntegrityChecking {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
-        let mut result = Self::default();
-        for (key, value) in pairs(s)? {
-            match key {
-                "compare" => once(
-                    &mut result.compare,
-                    if value == "size-mtime" {
-                        None
-                    } else {
-                        Some(value.parse()?)
-                    },
-                    key,
-                )?,
-                "transfer" => once(
-                    &mut result.transfer,
-                    if value == "off" {
-                        None
-                    } else {
-                        Some(value.parse()?)
-                    },
-                    key,
-                )?,
-                _ => bail!("unknown integrity checking option {key:?}"),
-            }
+        if s.split(',').any(|part| part.trim().starts_with("compare=")) {
+            bail!("--integrity-checking compare=... was replaced by --compare");
         }
-        Ok(result)
+        let value = s
+            .strip_prefix("transfer=")
+            .ok_or_else(|| anyhow::anyhow!("expected transfer=ALGORITHM or transfer=off"))?;
+        let transfer = if value == "off" {
+            None
+        } else {
+            Some(value.parse()?)
+        };
+        Ok(Self { transfer })
     }
 }
 #[cfg(test)]
