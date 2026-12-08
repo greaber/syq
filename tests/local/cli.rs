@@ -664,39 +664,21 @@ fn rsync_rejects_invalid_comparison_blocks_before_reading_inputs() {
 }
 
 // Unsupported rsync flags get a helpful, specific error (not clap's generic
-// "unexpected argument"), and the filter family points at --syq-ignore.
+// "unexpected argument"), and per-directory filter files point at the
+// supported rule files.
 #[test]
 fn unsupported_rsync_flags_explain_themselves() {
     let t = Tmp::new();
     write(&t.path("src/f"), b"x");
 
-    let out = syq(&[
-        "-a",
-        "--exclude",
-        "node_modules",
-        &t.s("src/"),
-        &t.s("dst/"),
-    ]);
+    let out = syq(&["-aF", &t.s("src/"), &t.s("dst/")]);
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("--syq-ignore"),
-        "should point to --syq-ignore: {err}"
+        err.contains("--exclude-from"),
+        "should point to --exclude-from: {err}"
     );
-    assert!(err.contains("gitignore"), "should mention gitignore: {err}");
-
-    let out = syq(&["-a", "-i", &t.s("src/"), &t.s("itemized-dst/")]);
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("itemize-changes"),
-        "should explain rsync -i: {err}"
-    );
-    assert!(
-        err.contains("-n -c"),
-        "should name syq's nearest comparison operation: {err}"
-    );
-    assert!(!t.path("itemized-dst").exists());
+    assert!(!t.path("dst").exists());
 
     let out = syq(&["-a", "--delete-during", &t.s("src/"), &t.s("dst/")]);
     assert!(!out.status.success());

@@ -48,9 +48,15 @@ syq rsync [OPTIONS] SRC... [USER@]HOST:DEST
 | `--inplace` | Update existing files in place, writing only what changed, as syq cp --in-place=update does. Cannot be combined with -u or --ignore-existing, which would skip a file that an interrupted update left incomplete |
 | `--syq-ignore <PATTERN>` | Syq extension: skip paths matching a gitignore-style PATTERN (repeatable). Skipping a directory skips its whole subtree, so to copy only *.jpg use: --syq-ignore '*' --syq-ignore '!*/' --syq-ignore '!*.jpg' |
 | `--syq-ignore-from <FILE>` | Syq extension: read gitignore-style patterns from FILE (repeatable) |
+| `--exclude <PATTERN>` | Skip paths matching PATTERN, an rsync filter rule; the first matching rule decides (repeatable) |
+| `--include <PATTERN>` | Copy paths matching PATTERN even if a later rule excludes them (repeatable) |
+| `--exclude-from <FILE>` | Read exclude patterns from FILE, one per line; `-` reads stdin (repeatable) |
+| `--include-from <FILE>` | Read include patterns from FILE, one per line; `-` reads stdin (repeatable) |
+| `-f, --filter <RULE>` | Add an rsync filter rule: `- PATTERN`, `+ PATTERN`, `merge FILE`, or `!` to clear earlier rules (repeatable) |
+| `--remove-source-files` | After each regular file is copied or found already up to date, remove it from the source (local sources only) |
 | `--syq-widen-dirs <MODE>` | Syq extension: which directories you own may briefly get the owner permission the copy needs; each is restored afterwards<br><br>Possible values:<br>- none: Never change directory permissions<br>- rsync: Directories the copy includes, as rsync does, but not the directory it copies into<br>- all: Also the directory the copy goes into and the directories above it<br><br>[default: rsync] |
 | `--delete` | After copying, delete destination files the source does not have; skipped if scanning reported errors, and ignored paths are kept. Also accepted as --delete-after or --delete-delay. Cannot be combined with --files-from |
-| `--delete-excluded` | With --delete, also remove destination paths that the --syq-ignore patterns exclude |
+| `--delete-excluded` | With --delete, also remove destination paths that the filter rules or --syq-ignore patterns exclude |
 | `--max-delete <N>` | With --delete, refuse all deletions if more than N are planned (exit 25). Unlike positive rsync limits, this is atomic; 0 and -1 both prohibit deletion |
 | `-u, --update` | Skip regular files that are newer on the destination (directories, symlinks and specials are unaffected) |
 | `--ignore-existing` | Skip updating files that already exist on the destination |
@@ -67,6 +73,7 @@ syq rsync [OPTIONS] SRC... [USER@]HOST:DEST
 | `-v, --verbose...` | List files with -v; show connection details with -vv |
 | `-q, --quiet` | Suppress non-error messages |
 | `-n, --dry-run` | Show what would be transferred, skipped, and deleted without changing source or destination files (remote setup may still install syq) |
+| `-i, --itemize-changes...` | List each change as an rsync-style itemized line (YXcstpoguax PATH) |
 
 ## SSH and transport
 
@@ -117,6 +124,7 @@ syq rsync [OPTIONS] SRC... [USER@]HOST:DEST
 
 | Argument / option | Meaning |
 |---|---|
+| `-R, --relative` | Keep each source's path below the current directory (or below `/./` in it) at the destination, creating the directories it names |
 | `[PATH]...` | Source(s) and destination |
 
 ## Help and version

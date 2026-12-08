@@ -1319,9 +1319,11 @@ fn value_completion(
         },
         "rsync" => match option {
             b"--syq-auth-from" => Some(ValueCompletion::AuthFrom),
-            b"--files-from" | b"--syq-ignore-from" => Some(ValueCompletion::LocalPath {
-                directories_only: false,
-            }),
+            b"--files-from" | b"--syq-ignore-from" | b"--exclude-from" | b"--include-from" => {
+                Some(ValueCompletion::LocalPath {
+                    directories_only: false,
+                })
+            }
             b"--syq-pscope" => Some(ValueCompletion::LocalPath {
                 directories_only: true,
             }),

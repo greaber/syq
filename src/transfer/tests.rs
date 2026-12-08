@@ -608,6 +608,10 @@ fn pipeline_worker(
         operator_symlink_policy: OperatorSymlinkPolicy::Refuse,
         max_size: None,
         min_size: None,
+        rsync_filter: None,
+        itemize: false,
+        itemize_root_name: Vec::new(),
+        source_removals: None,
         inplace_update: false,
     });
     Worker {

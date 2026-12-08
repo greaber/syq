@@ -1158,7 +1158,12 @@ impl Planner<'_> {
                         self.opts.expected_for(&follower.rel),
                     );
                 }
-                if self.opts.verbose > 0 {
+                if self.opts.itemize {
+                    self.progress.println(&super::itemize::hardlink(
+                        &follower.rel,
+                        group.representative.rel(),
+                    ));
+                } else if self.opts.verbose > 0 {
                     self.progress.println(&format!(
                         "{} => {}",
                         display(&follower.rel),
@@ -1191,7 +1196,12 @@ impl Planner<'_> {
                 Some(0),
                 "metadata_differs",
             );
-            if self.opts.verbose > 0 {
+            if self.opts.itemize {
+                self.progress.println(&super::itemize::hardlink(
+                    &follower.rel,
+                    strip_dst_root(representative, &self.dst_root).unwrap_or(representative),
+                ));
+            } else if self.opts.verbose > 0 {
                 self.progress.println(&format!(
                     "link {} to {}",
                     display(&follower.dst),

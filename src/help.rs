@@ -187,6 +187,7 @@ pub(crate) fn filesystem(command: Command) -> Command {
                     | "quiet"
                     | "checksum"
                     | "ignore"
+                    | "exclude"
                     | "delete"
                     | "bwlimit"
                     | "no_progress"
@@ -229,7 +230,7 @@ pub(crate) fn filesystem(command: Command) -> Command {
         } else {
             match id {
                 "trees" | "on" | "paths" | "from" | "cwd" | "root" | "follow" | "follow_src"
-                | "src_fd" => "Sources and selection",
+                | "src_fd" | "relative" => "Sources and selection",
                 id if crate::cli::source_selector(id).is_some() => "Sources and selection",
                 "to" | "follow_dst" | "as_fd" => "Destination placement",
                 id if crate::cli::placement_option(id).is_some() => "Destination placement",
@@ -264,7 +265,7 @@ pub(crate) fn filesystem(command: Command) -> Command {
                 | "receiver_max_entries"
                 | "receiver_max_bytes" => "Remote-to-remote transfers",
                 "help" | "version" => "Help and version",
-                "dry_run" | "verbose" | "quiet" => "Preview and output",
+                "dry_run" | "verbose" | "quiet" | "itemize_changes" => "Preview and output",
                 _ => "Copy policy and filtering",
             }
         };

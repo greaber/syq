@@ -7,7 +7,7 @@ See [`syq rsync`](commands/rsync.md) for all accepted options.
 
 | Area | Syq behavior |
 |---|---|
-| Filters | Gitignore syntax via `--syq-ignore` / `--syq-ignore-from`; rsync filters are unsupported |
+| Filters | `--exclude`, `--include`, rule files, and `-f` work as in rsync, but per-directory rules and rule modifiers are refused ([details](#filter-rules)) |
 | Deletion timing | Extras are deleted after copying, and not at all after scan or copy errors; no delete-before or delete-during mode ([rules](copy-files.md#mirror-a-directory)) |
 | Positive `--max-delete N` | Deletes nothing if the plan exceeds N; rsync deletes up to N |
 | Destination collisions | Distinct sources claiming the same destination fail before copying |
@@ -19,6 +19,9 @@ See [`syq rsync`](commands/rsync.md) for all accepted options.
 | Existing files | Often replaced where rsync changes them in place; see [below](#existing-files) |
 | Delta transfer | Reuses matching blocks only at the same offsets in the destination file. Local copies default to whole-file and remote copies to block reuse; `-W` / `--whole-file` disables reuse and `--no-W` enables it |
 | `--rsync-path PATH` | Exact syq executable path, not a shell fragment |
+| `--remove-source-files` | Local sources only; removes regular files after the whole copy finishes ([details](#remove-source-files)) |
+| `-R` / `--relative` | All sources must share the directory before the kept path; can't be combined with `--delete` ([details](#relative-paths)) |
+| `-i` / `--itemize-changes` | `-ii` is refused; a few columns differ ([details](#itemized-changes)) |
 | Remote-to-remote | Refused; use native `syq cp` |
 
 ### Existing files
@@ -35,6 +38,125 @@ copies to, and other hard links keep the old file:
 - Symlinks, named pipes, and devices whose metadata changes.
 
 See [Copy metadata](copy-files.md#copy-metadata) for the details.
+
+### Filter rules
+
+Rules from `--exclude`, `--include`, `--exclude-from`, `--include-from`, and
+`-f`/`--filter` apply in command-line order, and the first rule that matches a
+path decides. An excluded directory is not scanned, so nothing below it can be
+included again; put `--include='*/'` before a final `--exclude='*'` to keep
+directories open:
+
+```sh
+# Copy only .jpg files, with the directories they are in.
+syq rsync -a --include='*/' --include='*.jpg' --exclude='*' photos/ backup/
+```
+
+Patterns match as in rsync. A leading `/` anchors a pattern to the top of the
+transfer, a trailing `/` matches only directories, and a pattern without a `/`
+matches a name at any depth. `*` and `?` stay within one name, `**` crosses
+directories, `[...]` is a character class, and `dir/***` matches a directory
+and everything in it. A source without a trailing slash is part of the paths,
+so `syq rsync -a --exclude=/src/build src backup/` skips `src/build`, and a
+rule can exclude that source itself.
+
+In rule files, blank lines and lines starting with `#` or `;` are skipped, and
+`-` reads standard input. A value or line may start with `+ ` or `- `, and `!`
+clears the rules before it. `-f` takes `+`/`include`, `-`/`exclude`,
+`.`/`merge FILE` (whose rules take its place), and `!`/`clear`. With
+`--delete`, excluded destination paths are kept; `--delete-excluded` removes
+them.
+
+Syq refuses these rather than approximating them:
+
+- Per-directory rules: `dir-merge` (`:`), `-F`, and `-C`/`--cvs-exclude`.
+- `hide`, `show`, `protect`, and `risk` rules, and rule modifiers such as
+  `-/` or `exclude,s`.
+- `**` inside a name (`a**b`), `**/**`, `[[:alpha:]]` and other classes
+  inside a class, non-ASCII characters in a class, and patterns that are not
+  UTF-8.
+- Filter rules with `--syq-ignore`, `--files-from`, or `-R`, and `-R` with
+  `--syq-ignore`.
+- Rules that mean different things for different sources, because they name
+  a source given without a trailing slash. Give each source a trailing slash,
+  or copy them separately.
+
+`--from0` applies only to `--files-from`, not to rule files.
+
+### Relative paths
+
+`-R` keeps each source's path at the destination, and gives the directories
+leading to it their source permissions and times:
+
+```sh
+syq rsync -aR photos/2024/june backup/          # creates backup/photos/2024/june
+syq rsync -aR /data/./photos/2024 backup/       # creates backup/photos/2024
+```
+
+`/./` marks where the kept path starts; without it, a relative path is kept
+from the current directory and an absolute one from `/`. All sources must
+share that starting directory on the same machine. A kept path can't contain
+`..`; put `/./` after it instead. `-R` can't be combined with `--delete`,
+`--files-from`, filter rules, or `--syq-ignore`, and syq refuses a
+destination where a kept path's copy would land inside a kept path. Without
+`-r`, a named directory is created without its contents, where rsync skips
+it.
+
+`-R` copies a kept symlink as a symlink. Rsync follows one named with a
+trailing slash (`link/`) and copies the directory it points to; syq reports
+that path as an error instead, and copies the rest.
+
+### Remove source files
+
+`--remove-source-files` removes each regular source file that the copy wrote
+to the destination or found already up to date there, as rsync does. Syq
+removes them once the whole copy has finished, and none if the copy stopped on
+an error. A file that was skipped, failed, or changed after the copy read it
+stays, as does one whose destination is the source file itself, reached
+through another name, `localhost:`, or another mount of the same storage
+that shows the same inode numbers, as NFS does; each such file, and each one
+syq can't remove, is an error (exit 23). Through a mount that shows other
+inode numbers, as many SMB, SSHFS, and other FUSE mounts do, syq can't tell
+that the destination is the source and removes it, so don't copy onto a
+source's own storage through one. A dry run removes nothing. Rsync also
+removes the symlinks and special files it copied; syq keeps them, and every
+directory.
+
+Just before removing a file, syq checks that it is still the file the copy
+read, finding it through the source directory it opened without following
+symlinks. Someone who can rename entries in that directory can still swap in
+another file between that check and the removal (see
+[Limits of path protection](security.md#limits-of-path-protection)), so use
+`--remove-source-files` on files nothing else is changing.
+
+Sources must be local: a pull with `--remove-source-files` is refused, as is
+`-H`. Like rsync without `--fsync`, syq doesn't wait for copied files to reach
+the destination's disk before removing their sources, so a crash or power
+loss soon after can lose them.
+
+### Itemized changes
+
+`-i` lists each change on standard output as rsync does, in place of `-v`'s
+file list:
+
+```text
+cd+++++++++ photos/
+>f+++++++++ photos/a.jpg
+>f.st...... notes.txt
+.f...p..... script.sh
+cL+++++++++ latest -> photos/a.jpg
+*deleting   old.txt
+```
+
+The first column is `>` for a file written locally, `<` for one sent to a
+server, `c` for a created directory, symlink, or special file, `.` when only
+attributes change, and `h` for a hard link. As in rsync, `c` in the third
+column marks a regular file only with `-c`; syq sets it only when it knows
+the contents differed. `u`, `n`, or `b` (access and creation times), `a`, and
+`x` show changes only for attributes the copy preserves. `-q` hides the list,
+and `-ii`, which also lists unchanged files, is refused. A control
+character (a tab too) or a byte that isn't UTF-8 in a name is shown as `\#`
+and its octal value, rsync's escape, so a name can't start a line of its own.
 
 ### Comparison
 
@@ -63,13 +185,13 @@ ranges into sparse holes. See the
 
 | Feature | Options or syntax |
 |---|---|
-| Rsync filter rules | `--exclude`, `--include`, `--filter` |
+| Per-directory and advanced filter rules | `-F`, `-C` / `--cvs-exclude`, `dir-merge`, `hide`, `show`, `protect`, `risk`, rule modifiers |
 | Backup and alternate destination trees | `--backup`, `--backup-dir`, `--suffix`, `--link-dest`, `--compare-dest`, `--copy-dest` |
 | Following descendant links | `-L`, `--copy-links`, `--copy-unsafe-links`, `-k`, `--copy-dirlinks`, `-K`, `--keep-dirlinks` |
 | Link filtering or rewriting | `--safe-links`, `--munge-links` |
-| Other placement and filesystem controls | `-R` / `--relative`, `--partial-dir`, `-x` / `--one-file-system` |
+| Other placement and filesystem controls | `--no-implied-dirs`, `--partial-dir`, `-x` / `--one-file-system` |
 | Early deletion | `--delete-before`, `--delete-during`, `--force` |
-| Other comparison and output controls | `--size-only`, `--modify-window` (FAT destinations are compared at two seconds automatically), `--chmod`, `--log-file`, `-i` / `--itemize-changes` |
+| Other comparison and output controls | `--size-only`, `--modify-window` (FAT destinations are compared at two seconds automatically), `--chmod`, `--log-file`, `--out-format` |
 | Daemon connections | `rsync://`, `host::module` |
 
 Symlinks are copied with their targets unchanged. `--insecure-links` only
@@ -97,9 +219,9 @@ Most syq-specific options carry a `--syq-` prefix. `syq rsync` also accepts
 syq's `--performance-tuning`, `--resource-limits`, and
 [`--integrity-checking`](integrity-checking.md) for extra payload checks.
 
-Filters are last-match-wins with `!` re-inclusion, unlike rsync's first-match
-rules. Check the [gitignore examples](copy-files.md#ignoring-paths) when
-converting a filtered command.
+`--syq-ignore` and `--syq-ignore-from` take
+[gitignore patterns](copy-files.md#ignoring-paths), where the last match wins
+and `!` re-includes a path; they can't be combined with rsync's filter rules.
 
 ## Compare without copying
 

@@ -25,5 +25,5 @@ servers, use [native `syq cp`](remote-to-remote.md).
 
 Before adapting an existing command or script, check
 [Rsync compatibility](rsync-compat.md): some options are unsupported, and
-filter rules and deletion limits differ. See [`syq rsync`](commands/rsync.md)
+some filter rules and deletion limits differ. See [`syq rsync`](commands/rsync.md)
 for all accepted options.

@@ -86,10 +86,10 @@ The baseline is the last reviewed observation, not a claim that rsync's behavior
 | `rsync-wire` | Exercises rsync's sender/receiver protocol or a malicious/legacy rsync peer; SYQ intentionally speaks a different protocol. |
 | `unsupported-alt-dest` | Requires rsync backup, link-dest, compare-dest, copy-dest, or alternate-basis behavior, which SYQ does not implement. |
 | `unsupported-batch` | Requires rsync batch-file behavior, which SYQ does not implement. |
-| `unsupported-filters` | Requires rsync's filter language; SYQ currently exposes gitignore-style filters instead. |
+| `unsupported-filters` | Requires rsync filter behavior SYQ refuses: per-directory rules (dir-merge, -F, -C), hide/show/protect/risk rules, rule modifiers, or patterns it cannot translate exactly. |
 | `unsupported-hardlinks` | Requires non-regular hardlinks or additional rsync hardlink options (alternate destinations and debug output). |
 | `unsupported-metadata` | Requires an rsync metadata option that SYQ does not implement yet. |
-| `unsupported-relative` | Requires rsync --relative/-R behavior, which SYQ does not implement. |
+| `unsupported-relative` | Requires rsync --relative/-R behavior SYQ refuses, such as --no-implied-dirs, -R with --delete or filter rules, or following a kept symlink named with a trailing slash. |
 | `unsupported-transfer-mode` | Requires an rsync transfer mode or output option that SYQ does not implement. |
 | `unsupported-xattrs` | Requires rsync-specific xattr filters, fake-super, protocol behavior, or fixtures not yet classified for SYQ. |
 
