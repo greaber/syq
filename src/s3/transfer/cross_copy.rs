@@ -552,6 +552,68 @@ impl Engine {
             relay_metadata(&relay.key, size, head, None, self.relay_hash())?;
         *kind = stored;
         let headers = self.relay_headers(&head, relay.tags.as_deref());
+        // A copy that keeps a recovery record continues the upload an
+        // interrupted run of it left, if the source is unchanged.
+        let checkpoint = self
+            .checkpoint
+            .get()
+            .filter(|checkpoint| checkpoint.active())
+            .cloned();
+        let resumed = match &checkpoint {
+            Some(checkpoint) => {
+                self.resumable_relay(checkpoint, &relay.key, &etag, size, part_size)
+                    .await
+            }
+            None => None,
+        };
+        let (upload_id, done) = match resumed {
+            Some(resumed) => resumed,
+            None => (self.start_relay(&relay, headers).await?, BTreeMap::new()),
+        };
+        let recorded = checkpoint.filter(|checkpoint| {
+            !done.is_empty()
+                || checkpoint.start_upload(
+                    &relay.key,
+                    &crate::s3::checkpoint::RelayUpload {
+                        upload_id: upload_id.clone(),
+                        source_etag: etag.clone(),
+                        size,
+                        part_size,
+                        parts: BTreeMap::new(),
+                    },
+                )
+        });
+        let result = self
+            .relay_upload(
+                source,
+                &relay,
+                &etag,
+                &upload_id,
+                part_size,
+                (first, first_buffer),
+                check,
+                &done,
+                recorded.as_deref(),
+            )
+            .await;
+        match (&result, &recorded) {
+            (Ok(()), Some(checkpoint)) => checkpoint.forget_upload(&relay.key),
+            // An interrupted copy keeps its upload for the rerun.
+            (Err(_), Some(_)) if self.cancelled.load(Relaxed) => {}
+            (Err(_), recorded) => {
+                self.abort_relay(&relay.key, &upload_id).await;
+                if let Some(checkpoint) = recorded {
+                    checkpoint.forget_upload(&relay.key);
+                }
+            }
+            (Ok(()), None) => {}
+        }
+        result.map(|()| size)
+    }
+
+    /// Start the multipart upload of `relay`, with the destination
+    /// attributes `headers` give it.
+    async fn start_relay(&self, relay: &Relay, headers: Vec<(String, String)>) -> Result<String> {
         let upload_id = {
             let _slot = self.tuning.requests.acquire().await;
             self.check_cancelled()?;
@@ -577,21 +639,100 @@ impl Engine {
                 .upload_id
                 .context("S3 omitted the multipart upload ID")?
         };
-        let result = self
-            .relay_upload(
-                source,
-                &relay,
-                &etag,
-                &upload_id,
-                part_size,
-                (first, first_buffer),
-                check,
-            )
-            .await;
-        if result.is_err() {
-            self.abort_relay(&relay.key, &upload_id).await;
+        Ok(upload_id)
+    }
+
+    /// The upload an earlier run of this copy left for `key`, and the parts
+    /// of it the destination still holds, when it copied the same source
+    /// object in the same parts. Otherwise remove what is left of it.
+    async fn resumable_relay(
+        &self,
+        checkpoint: &crate::s3::checkpoint::Checkpoint,
+        key: &str,
+        etag: &str,
+        size: u64,
+        part_size: u64,
+    ) -> Option<(String, BTreeMap<i32, CompletedPart>)> {
+        let recorded = checkpoint.upload(key)?;
+        let listed = if recorded.source_etag == etag
+            && recorded.size == size
+            && recorded.part_size == part_size
+        {
+            // An upload that expired or was aborted lists nothing.
+            self.relay_parts_listed(key, &recorded.upload_id).await.ok()
+        } else {
+            None
+        };
+        let Some(listed) = listed else {
+            self.abort_relay(key, &recorded.upload_id).await;
+            checkpoint.forget_upload(key);
+            return None;
+        };
+        let done: BTreeMap<_, _> = recorded
+            .parts
+            .into_iter()
+            .filter(|(number, part)| {
+                listed
+                    .get(number)
+                    .is_some_and(|(etag, length)| *etag == part.etag && *length == part.length)
+            })
+            .map(|(number, part)| {
+                let completed = CompletedPart::builder()
+                    .part_number(number)
+                    .e_tag(part.etag)
+                    .set_checksum_sha256(Some(part.checksum).filter(|sum| !sum.is_empty()))
+                    .build();
+                (number, completed)
+            })
+            .collect();
+        if self.args.verbose > 0 {
+            self.progress.println(&format!(
+                "continuing the upload of {key} with {} of its parts",
+                done.len()
+            ));
         }
-        result.map(|()| size)
+        Some((recorded.upload_id, done))
+    }
+
+    /// The parts the destination holds of an upload, with their ETags and
+    /// sizes.
+    async fn relay_parts_listed(
+        &self,
+        key: &str,
+        upload_id: &str,
+    ) -> Result<HashMap<i32, (String, u64)>> {
+        let mut parts = HashMap::new();
+        let mut marker: Option<String> = None;
+        loop {
+            let _slot = self.tuning.requests.acquire().await;
+            self.check_cancelled()?;
+            let page = self
+                .client
+                .list_parts()
+                .bucket(&self.options.bucket)
+                .key(key)
+                .upload_id(upload_id)
+                .set_part_number_marker(marker.clone())
+                .send()
+                .await
+                .map_err(|error| error.into_service_error())
+                .context("list the parts of an unfinished upload")?;
+            for part in page.parts() {
+                if let (Some(number), Some(etag), Some(length)) =
+                    (part.part_number(), part.e_tag(), part.size())
+                {
+                    parts.insert(number, (etag.to_owned(), length.max(0) as u64));
+                }
+            }
+            marker = match page.next_part_number_marker() {
+                Some(next)
+                    if page.is_truncated() == Some(true) && marker.as_deref() != Some(next) =>
+                {
+                    Some(next.to_owned())
+                }
+                _ => return Ok(parts),
+            };
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -604,6 +745,8 @@ impl Engine {
         part_size: u64,
         first: (bytes::Bytes, tokio::sync::OwnedSemaphorePermit),
         check: Option<Digest>,
+        done: &'a BTreeMap<i32, CompletedPart>,
+        record: Option<&'a crate::s3::checkpoint::Checkpoint>,
     ) -> Result<()> {
         use futures_util::{
             future::BoxFuture,
@@ -621,8 +764,11 @@ impl Engine {
                          bytes: bytes::Bytes,
                          buffer: tokio::sync::OwnedSemaphorePermit|
               -> BoxFuture<'a, Result<CompletedPart>> {
-            Box::pin(self.relay_part(relay, upload_id, index as i32 + 1, bytes, buffer))
+            Box::pin(self.relay_part(relay, upload_id, index as i32 + 1, bytes, buffer, record))
         };
+        // A part an earlier run uploaded is not sent again. It is read only
+        // when the whole contents must pass through a hash.
+        let earlier = |index: u64| done.get(&(index as i32 + 1));
         // Parts take their room in memory one at a time and in order, so
         // the earliest part an object waits for never waits behind its later
         // ones. They are read in parallel, hashed in order, and written in
@@ -632,11 +778,26 @@ impl Engine {
         let mut reads: FuturesOrdered<BoxFuture<'a, Result<Read>>> = FuturesOrdered::new();
         let mut writes: FuturesUnordered<BoxFuture<'a, Result<CompletedPart>>> =
             FuturesUnordered::new();
-        writes.push(part(0, first.0, first.1));
-        let mut next = 1;
         let mut parts = Vec::new();
+        match earlier(0) {
+            Some(completed) => {
+                parts.push(completed.clone());
+                self.progress.add_bytes(first.0.len() as u64);
+            }
+            None => writes.push(part(0, first.0, first.1)),
+        }
+        let mut next = 1;
         let mut failure = None;
         loop {
+            while hasher.is_none() && next < count {
+                let Some(completed) = earlier(next) else {
+                    break;
+                };
+                parts.push(completed.clone());
+                self.progress
+                    .add_bytes(part_size.min(size - next * part_size));
+                next += 1;
+            }
             if room.is_none()
                 && failure.is_none()
                 && next < count
@@ -674,7 +835,13 @@ impl Engine {
                         if let Some(hasher) = hasher.as_mut() {
                             hasher.update(&bytes);
                         }
-                        writes.push(part(index, bytes, buffer));
+                        match earlier(index) {
+                            Some(completed) => {
+                                parts.push(completed.clone());
+                                self.progress.add_bytes(bytes.len() as u64);
+                            }
+                            None => writes.push(part(index, bytes, buffer)),
+                        }
                     }
                     Err(error) => {
                         failure.get_or_insert(error);
@@ -746,6 +913,7 @@ impl Engine {
         number: i32,
         bytes: bytes::Bytes,
         _buffer: tokio::sync::OwnedSemaphorePermit,
+        record: Option<&crate::s3::checkpoint::Checkpoint>,
     ) -> Result<CompletedPart> {
         let length = bytes.len() as u64;
         let algorithm = self.relay_checksums();
@@ -789,10 +957,23 @@ impl Engine {
             .with_context(|| format!("upload part {number}"))?;
         slot.completed(length);
         self.progress.add_bytes(length);
+        let etag = output.e_tag().context("S3 part omitted ETag")?;
+        let checksum = algorithm.header(Algorithm::Sha256, checksum.as_deref());
+        if let Some(record) = record {
+            record.add_part(
+                &relay.key,
+                number,
+                &crate::s3::checkpoint::RecordedPart {
+                    etag: etag.to_owned(),
+                    length,
+                    checksum: checksum.clone().unwrap_or_default(),
+                },
+            );
+        }
         Ok(CompletedPart::builder()
             .part_number(number)
-            .e_tag(output.e_tag().context("S3 part omitted ETag")?)
-            .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum.as_deref()))
+            .e_tag(etag)
+            .set_checksum_sha256(checksum)
             .build())
     }
 

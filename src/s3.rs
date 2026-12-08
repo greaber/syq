@@ -3,6 +3,7 @@
 mod admission;
 pub(crate) mod authorization;
 mod cancel;
+mod checkpoint;
 mod checksum;
 mod client;
 mod delete;
@@ -12,6 +13,7 @@ mod dns;
 mod dst;
 mod file_body;
 pub(crate) mod find;
+mod inventory;
 pub(crate) mod listing;
 mod local;
 pub(crate) mod map;
@@ -24,6 +26,7 @@ pub(crate) use remove::RemoveFlags;
 mod prune;
 mod read_recovery;
 mod retry;
+pub(crate) mod shard;
 mod state;
 pub(crate) mod stream;
 mod transfer;
@@ -149,6 +152,12 @@ pub(crate) struct WriteFlags {
         help_heading = "Object storage"
     )]
     s3_directory_markers: DirectoryMarkers,
+    /// Copy only shard K of N between buckets: each name directly under the source prefix belongs to one shard, so N commands, on any machines, copy everything once together
+    #[arg(long, value_name = "K/N", help_heading = "Object storage")]
+    shard: Option<shard::Shard>,
+    /// Read the source's keys from an S3 Inventory report instead of listing the bucket: its CSV manifest.json, as a local file or PREFIX://BUCKET/KEY
+    #[arg(long, value_name = "MANIFEST", help_heading = "Object storage")]
+    s3_inventory: Option<String>,
 }
 
 /// Requests that create or replace an object and so carry its settings:
@@ -242,6 +251,10 @@ pub(crate) struct Options {
     pub credentials: Option<prefix::Credentials>,
     /// For a copy between two prefixes, the source's settings.
     pub source_service: Option<Box<prefix::Service>>,
+    /// With `--shard K/N`, the part of the source this copy covers.
+    pub shard: Option<shard::Shard>,
+    /// With `--s3-inventory`, the report that lists the source's keys.
+    pub inventory: Option<inventory::Location>,
 }
 impl Options {
     /// Settings for a client of the source bucket in a copy between two
@@ -261,6 +274,8 @@ impl Options {
             credentials: service.credentials.clone(),
             source_service: None,
             extra_destination_paths: Vec::new(),
+            shard: None,
+            inventory: None,
             ..self.clone()
         })
     }
@@ -398,6 +413,8 @@ impl Options {
                 "s3_write_header",
                 "s3_directory_markers",
                 "s3_retries",
+                "shard",
+                "s3_inventory",
             ]
             .iter()
             .any(|id| explicit(id))
@@ -473,6 +490,25 @@ impl Options {
             .flatten()
             .copied()
             .unwrap_or_default();
+        let shard = matches
+            .try_get_one::<shard::Shard>("shard")
+            .ok()
+            .flatten()
+            .copied();
+        let inventory = matches
+            .try_get_one::<String>("s3_inventory")
+            .ok()
+            .flatten()
+            .cloned();
+        for (given, flag) in [
+            (shard.is_some(), "--shard"),
+            (inventory.is_some(), "--s3-inventory"),
+        ] {
+            anyhow::ensure!(
+                !given || (from.is_some() && to.is_some() && !server),
+                "{flag} requires a copy between buckets: --from PREFIX://BUCKET and --to PREFIX://BUCKET"
+            );
+        }
         let parse_endpoint = |text: &str| {
             let endpoint = prefix::Endpoint::parse(text)?;
             anyhow::ensure!(
@@ -553,6 +589,9 @@ impl Options {
             }
             _ => None,
         };
+        let inventory = inventory
+            .map(|text| inventory::Location::parse(&text, &source.as_ref().unwrap().prefix))
+            .transpose()?;
         Ok(Some(Self {
             source_version,
             bucket: main.bucket.clone(),
@@ -572,6 +611,8 @@ impl Options {
             prefix: service.prefix,
             credentials: service.credentials,
             source_service,
+            shard,
+            inventory,
         }))
     }
 }

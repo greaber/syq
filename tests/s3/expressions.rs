@@ -52,7 +52,8 @@ impl ExpressionServer {
                 let path = parts.next().unwrap();
                 if path.contains("list-type=2") {
                     let mut contents = String::new();
-                    for (name, day) in [("keep", "01"), ("skip", "02"), ("link", "03")] {
+                    // In byte order, as stores list keys.
+                    for (name, day) in [("keep", "01"), ("link", "03"), ("skip", "02")] {
                         contents.push_str(&format!("<Contents><Key>tree/{name}</Key><Size>4</Size><LastModified>2026-01-{day}T00:00:00Z</LastModified></Contents>"));
                     }
                     let body = format!("<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>");

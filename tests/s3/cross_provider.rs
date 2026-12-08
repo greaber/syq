@@ -64,6 +64,8 @@ struct Faults {
     throttle_completion: bool,
     /// PutObject of this key fails with an error retries cannot fix.
     fail_put: Option<String>,
+    /// Listings return their first two entries swapped, out of byte order.
+    misorder_listing: bool,
 }
 
 /// Object requests in flight across the stores that share it, and the most
@@ -389,6 +391,9 @@ fn serve_store(
                 }
             }
             drop(state);
+            if faults.lock().unwrap().misorder_listing && items.len() >= 2 {
+                items.swap(0, 1);
+            }
             let start: usize = query
                 .get("continuation-token")
                 .map_or(0, |token| token.parse().unwrap());
@@ -438,6 +443,30 @@ fn serve_store(
                 }
                 None => not_found(&mut socket),
             }
+        }
+        "GET" if query.contains_key("uploadId") => {
+            let state = state.lock().unwrap();
+            let Some(upload) = state.uploads.get(&query["uploadId"]) else {
+                drop(state);
+                return reply(
+                    &mut socket,
+                    404,
+                    &[],
+                    b"<Error><Code>NoSuchUpload</Code></Error>",
+                    false,
+                );
+            };
+            let mut xml = String::from("<ListPartsResult><IsTruncated>false</IsTruncated>");
+            for (number, body) in &upload.parts {
+                xml.push_str(&format!(
+                    "<Part><PartNumber>{number}</PartNumber><ETag>&quot;{}&quot;</ETag><Size>{}</Size></Part>",
+                    md5_hex(body),
+                    body.len()
+                ));
+            }
+            xml.push_str("</ListPartsResult>");
+            drop(state);
+            reply(&mut socket, 200, &[], xml.as_bytes(), false);
         }
         "GET" if query.contains_key("tagging") => {
             reply(
@@ -1712,8 +1741,36 @@ fn one_request_ceiling_covers_both_services() {
     assert!(most <= 2, "{most} requests at once across both services");
 }
 
+/// Point the recovery records of `command` at a file, where none can be
+/// kept.
+fn without_records(command: &mut Command, temp: &Path) {
+    let file = temp.join("not-a-cache");
+    std::fs::write(&file, b"").unwrap();
+    command.env("XDG_CACHE_HOME", file);
+}
+
+/// What an interrupted copy leaves of its multipart upload: with a recovery
+/// record, the upload for a rerun to continue; without one, nothing.
+fn check_interrupted_upload(destination: &Store, recorded: bool) {
+    let state = destination.state.lock().unwrap();
+    if recorded {
+        assert!(state.aborted.is_empty(), "{:?}", state.aborted);
+        assert_eq!(state.uploads.len(), 1);
+    } else {
+        assert_eq!(state.aborted, ["big.bin"]);
+        assert!(state.uploads.is_empty());
+    }
+    assert!(!state.objects.keys().any(|(_, key)| key == "big.bin"));
+}
+
 #[test]
-fn cancelling_during_a_retry_wait_aborts_the_multipart_upload() {
+fn cancelling_during_a_retry_wait_stops_the_multipart_upload_promptly() {
+    for recorded in [true, false] {
+        cancel_during_a_retry_wait(recorded);
+    }
+}
+
+fn cancel_during_a_retry_wait(recorded: bool) {
     let temp = crate::test_support::tempdir().unwrap();
     let big = big();
     let source = source_store(&big);
@@ -1722,6 +1779,9 @@ fn cancelling_during_a_retry_wait_aborts_the_multipart_upload() {
     source.faults.lock().unwrap().throttle_range_from = Some(5 * 1024 * 1024);
     let mut command = syq(temp.path());
     configure(&mut command, &source, &destination);
+    if !recorded {
+        without_records(&mut command, temp.path());
+    }
     let mut child = command
         .env("SYQ_S3_RETRIES", "src=3|dst=0")
         .args([
@@ -1774,10 +1834,7 @@ fn cancelling_during_a_retry_wait_aborts_the_multipart_upload() {
     }
     assert!(!status.unwrap().success());
     assert!(interrupted.elapsed() < Duration::from_secs(8));
-    let state = destination.state.lock().unwrap();
-    assert_eq!(state.aborted, ["big.bin"]);
-    assert!(state.uploads.is_empty());
-    assert!(!state.objects.keys().any(|(_, key)| key == "big.bin"));
+    check_interrupted_upload(&destination, recorded);
 }
 
 #[test]
@@ -1875,7 +1932,13 @@ fn map_takes_the_contents_of_a_bucket_path() {
 }
 
 #[test]
-fn cancelling_while_completion_waits_to_retry_aborts_the_upload() {
+fn cancelling_while_completion_waits_to_retry_stops_promptly() {
+    for recorded in [true, false] {
+        cancel_while_completion_waits(recorded);
+    }
+}
+
+fn cancel_while_completion_waits(recorded: bool) {
     let temp = crate::test_support::tempdir().unwrap();
     let big = big();
     let source = source_store(&big);
@@ -1883,6 +1946,9 @@ fn cancelling_while_completion_waits_to_retry_aborts_the_upload() {
     destination.faults.lock().unwrap().throttle_completion = true;
     let mut command = syq(temp.path());
     configure(&mut command, &source, &destination);
+    if !recorded {
+        without_records(&mut command, temp.path());
+    }
     let mut child = command
         .env("SYQ_S3_RETRIES", "src=0|dst=3")
         .args([
@@ -1932,9 +1998,7 @@ fn cancelling_while_completion_waits_to_retry_aborts_the_upload() {
         panic!("the copy kept waiting after it was interrupted");
     }
     assert!(!status.unwrap().success());
-    let state = destination.state.lock().unwrap();
-    assert_eq!(state.aborted, ["big.bin"]);
-    assert!(state.uploads.is_empty());
+    check_interrupted_upload(&destination, recorded);
 }
 
 #[test]
@@ -1990,3 +2054,6 @@ fn a_failed_write_reports_the_kind_the_source_stored() {
         );
     }
 }
+
+#[path = "cross_provider/streaming.rs"]
+mod streaming;

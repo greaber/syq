@@ -55,7 +55,9 @@ pub(crate) fn command() -> clap::Command {
     for id in REFUSED {
         command = command.mut_arg(*id, |arg| arg.hide(true));
     }
-    command = command.mut_arg("s3_version_id", |arg| arg.hide(true));
+    for id in ["s3_version_id", "shard", "s3_inventory"] {
+        command = command.mut_arg(id, |arg| arg.hide(true));
+    }
     command = command.mut_arg("from", |arg| {
         arg.help("Source endpoint ([USER@]HOST[:PORT], or s3://BUCKET or another configured PREFIX://BUCKET); omitted means local")
     });
@@ -120,6 +122,11 @@ pub(crate) fn parse(argv: &[OsString]) -> Result<Request> {
     for id in INTERNAL {
         if given(id) {
             bail!("{} is not available", spelling(id));
+        }
+    }
+    for (id, flag) in [("shard", "--shard"), ("s3_inventory", "--s3-inventory")] {
+        if given(id) {
+            bail!("{flag} is not available: a move removes what it copied, so copy with syq cp and then remove the sources with syq rm");
         }
     }
     if given("s3_version_id") {

@@ -91,6 +91,68 @@ where
     error.map_or(Ok(()), Err)
 }
 
+/// As [`parallel`], for jobs that arrive while earlier ones run: the next
+/// job is taken from `jobs` only when there is room for it, so the sender
+/// stays at most the channel's capacity ahead. Stops taking jobs after the
+/// first error, and dropping `jobs` on return tells the sender to stop.
+pub(super) async fn parallel_stream<T, F, Fut>(
+    mut jobs: tokio::sync::mpsc::Receiver<T>,
+    first: Vec<T>,
+    concurrency: Concurrency,
+    mut work: F,
+) -> Result<()>
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    let mut limits = concurrency
+        .requests
+        .as_ref()
+        .map(|requests| requests.subscribe());
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut first = first.into_iter();
+    let mut open = true;
+    let mut error = None;
+    loop {
+        let limit = concurrency.limit();
+        while error.is_none() && tasks.len() < limit {
+            if let Some(job) = first.next() {
+                tasks.spawn(Box::pin(work(job)));
+                continue;
+            }
+            if !open {
+                break;
+            }
+            match jobs.try_recv() {
+                Ok(job) => {
+                    tasks.spawn(Box::pin(work(job)));
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => open = false,
+            }
+        }
+        let taking = error.is_none() && open && tasks.len() < limit && first.len() == 0;
+        if tasks.is_empty() && !taking {
+            break;
+        }
+        tokio::select! {
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                if let Err(e) = result.unwrap().map_err(anyhow::Error::from).and_then(|r| r) {
+                    error.get_or_insert(e);
+                }
+            }
+            job = jobs.recv(), if taking => match job {
+                Some(job) => {
+                    tasks.spawn(Box::pin(work(job)));
+                }
+                None => open = false,
+            },
+            () = changed(&mut limits), if error.is_none() && open => {}
+        }
+    }
+    error.map_or(Ok(()), Err)
+}
+
 /// Completes when the request limit changes.
 async fn changed(limits: &mut Option<watch::Receiver<usize>>) {
     let followed = match limits {

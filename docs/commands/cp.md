@@ -127,6 +127,8 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 | `--s3-version-id <ID>` | Read one exact source object at this S3 version |
 | `--s3-write-header <[PREFIX=]NAME: VALUE>` | Add a header to S3 requests that create or replace objects; PREFIX=NAME: VALUE adds it for PREFIX:// buckets (repeatable; also SYQ_S3_WRITE_HEADER; S3-to-S3 metadata/tag overrides are refused) |
 | `--s3-directory-markers <MODE>` | Which directories get 0-byte dir/ marker objects on an S3 destination<br><br>Possible values:<br>- all: Create 0-byte dir/ markers for every copied directory (preserves empty directories and directory metadata)<br>- empty: Create 0-byte dir/ markers only for copied directories with no selected entries beneath them (before --if-exists/--copy-if)<br>- none: Create no 0-byte dir/ markers<br><br>[default: all] |
+| `--shard <K/N>` | Copy only shard K of N between buckets: each name directly under the source prefix belongs to one shard, so N commands, on any machines, copy everything once together |
+| `--s3-inventory <MANIFEST>` | Read the source's keys from an S3 Inventory report instead of listing the bucket: its CSV manifest.json, as a local file or PREFIX://BUCKET/KEY |
 
 <a id="performance-tuning"></a>
 

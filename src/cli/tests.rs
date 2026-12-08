@@ -3020,6 +3020,10 @@ mod coordinator_argv_roundtrip {
             "s3-profile",
             "s3-header",
             "s3-write-header",
+            // Only copies between two buckets take these, and those never
+            // run through a server.
+            "shard",
+            "s3-inventory",
         ]
         .into_iter()
         .map(str::to_owned)

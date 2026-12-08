@@ -179,7 +179,7 @@ enum CopyPreparation {
 }
 
 impl Engine {
-    fn copy_error(&self, error: anyhow::Error) -> anyhow::Error {
+    pub(super) fn copy_error(&self, error: anyhow::Error) -> anyhow::Error {
         if self.options.route.is_server_copy()
             && error
                 .downcast_ref::<client::RequestFailure>()
@@ -281,10 +281,22 @@ impl Engine {
     }
 
     pub(super) async fn server_copy(self: Arc<Self>) -> Result<()> {
-        self.clone()
-            .server_copy_inner()
-            .await
-            .map_err(|error| self.copy_error(error))
+        let copied = async {
+            if self.streams()? && self.clone().stream_copy().await?.is_some() {
+                return Ok(());
+            }
+            self.clone().server_copy_inner().await?;
+            // A copy that began to plan as it went and then listed
+            // everything first is finished with its recovery record too.
+            if let Some(checkpoint) = self.checkpoint.get() {
+                if self.progress.errors.load(Relaxed) == 0 {
+                    checkpoint.finish();
+                }
+            }
+            Ok(())
+        }
+        .await;
+        copied.map_err(|error| self.copy_error(error))
     }
 
     async fn server_copy_inner(self: Arc<Self>) -> Result<()> {
@@ -831,7 +843,11 @@ impl Engine {
         (request, object)
     }
 
-    async fn copy_object(&self, job: &mut Download, listed: Listed) -> Result<Option<u64>> {
+    pub(super) async fn copy_object(
+        &self,
+        job: &mut Download,
+        listed: Listed,
+    ) -> Result<Option<u64>> {
         let work = self.prepare_copy(job, listed).await?;
         self.execute_copy(job, work).await
     }

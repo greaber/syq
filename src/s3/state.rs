@@ -122,11 +122,11 @@ impl std::fmt::Display for Blocked {
     }
 }
 impl std::error::Error for Blocked {}
-fn blocked(error: &anyhow::Error) -> bool {
+pub(super) fn blocked(error: &anyhow::Error) -> bool {
     // Also finds Blocked when it was attached as context.
     error.downcast_ref::<Blocked>().is_some()
 }
-fn warn(reason: &str) {
+pub(super) fn warn(reason: &str) {
     // Every multipart object opens its own record; say this once per process.
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Relaxed) {
@@ -142,49 +142,61 @@ struct PersistentState {
     name: String,
     _lock: LockFile,
 }
+/// Open the private recovery directory at `path`, creating it.
+pub(super) fn private_root(path: &std::path::Path) -> Result<Arc<Root>> {
+    std::fs::create_dir_all(path).context("create S3 recovery directory")?;
+    let m = std::fs::symlink_metadata(path)?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
+        bail!(
+            "{} is a symlink or is not a directory owned by this user",
+            path.display()
+        );
+    }
+    // A private, searchable cache can already be used read-only. Avoid
+    // chmod on every open: even an unchanged mode fails on a read-only FS.
+    if m.mode() & 0o777 != 0o700 && m.mode() & 0o777 != 0o500 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(Arc::new(Root::open(path)?))
+}
+
+/// Hold the lock `NAME.lock` in `root`, which keeps other syq processes
+/// from using the record `NAME` at the same time.
+pub(super) fn lock(root: &Root, name: &str) -> Result<LockFile> {
+    let lock_path = RelativePath::new(format!("{name}.lock").as_bytes())?;
+    let lock = match root.open_regular_read_write(&lock_path) {
+        Ok(file) => file,
+        Err(error) if is_kind(&error, std::io::ErrorKind::NotFound) => {
+            match root.create_file(&lock_path, 0o600) {
+                Ok(file) => file,
+                Err(error) if is_kind(&error, std::io::ErrorKind::AlreadyExists) => {
+                    root.open_regular_read(&lock_path)?
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // flock needs only a readable descriptor.
+        Err(_) => root.open_regular_read(&lock_path)?,
+    };
+    let m = lock.metadata()?;
+    if m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
+        bail!("S3 recovery lock is not a private file owned by this user");
+    }
+    let lock = LockFile::adopt(lock);
+    if !lock.try_exclusive().context("lock S3 recovery record")? {
+        return Err(Blocked(
+            "another S3 copy is using this recovery record; retry after it finishes".into(),
+        )
+        .into());
+    }
+    Ok(lock)
+}
+
 impl PersistentState {
     fn open(path: std::path::PathBuf, identity: &[u8]) -> Result<Self> {
-        std::fs::create_dir_all(&path).context("create S3 recovery directory")?;
-        let m = std::fs::symlink_metadata(&path)?;
-        if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
-            bail!(
-                "{} is a symlink or is not a directory owned by this user",
-                path.display()
-            );
-        }
-        // A private, searchable cache can already be used read-only. Avoid
-        // chmod on every open: even an unchanged mode fails on a read-only FS.
-        if m.mode() & 0o777 != 0o700 && m.mode() & 0o777 != 0o500 {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
-        }
-        let root = Arc::new(Root::open(&path)?);
+        let root = private_root(&path)?;
         let name = blake3::hash(identity).to_hex().to_string();
-        let lock_path = RelativePath::new(format!("{name}.lock").as_bytes())?;
-        let lock = match root.open_regular_read_write(&lock_path) {
-            Ok(file) => file,
-            Err(error) if is_kind(&error, std::io::ErrorKind::NotFound) => {
-                match root.create_file(&lock_path, 0o600) {
-                    Ok(file) => file,
-                    Err(error) if is_kind(&error, std::io::ErrorKind::AlreadyExists) => {
-                        root.open_regular_read(&lock_path)?
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            // flock needs only a readable descriptor.
-            Err(_) => root.open_regular_read(&lock_path)?,
-        };
-        let m = lock.metadata()?;
-        if m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
-            bail!("S3 recovery lock is not a private file owned by this user");
-        }
-        let lock = LockFile::adopt(lock);
-        if !lock.try_exclusive().context("lock S3 recovery record")? {
-            return Err(Blocked(
-                "another S3 copy is using this recovery record; retry after it finishes".into(),
-            )
-            .into());
-        }
+        let lock = lock(&root, &name)?;
         let state = Self {
             directory: path,
             root,

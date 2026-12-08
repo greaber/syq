@@ -83,6 +83,8 @@
       },
       "raw_only": [
         "s3-version-id",
+        "shard",
+        "s3-inventory",
         "verbose",
         "quiet",
         "progress",

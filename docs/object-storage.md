@@ -120,10 +120,12 @@ service is back.
 
 ### Listing large prefixes
 
-Before copying or removing a prefix, for `--prune`, and for `syq find` without
-`--depth`, syq lists the keys under it. On large prefixes, syq may divide the
-work into parallel listings, trading extra list requests (typically up to about
-a quarter more on large trees) for lower latency.
+Before copying a prefix to or from your machine or removing it, for
+`--prune`, and for `syq find` without `--depth`, syq lists the keys under it.
+On large prefixes, syq may divide the work into parallel listings, trading
+extra list requests (typically up to about a quarter more on large trees) for
+lower latency. Copies between buckets list as they copy instead; see
+[Large copies between buckets](#large-copies-between-buckets).
 
 When a bucket policy allows listing only the requested prefix and denies
 narrower prefixes, copies and removals fall back to a sequential listing.
@@ -226,7 +228,8 @@ also asks AWS where the bucket is, with one HEAD request for the bucket itself.
   `--if-exists=update-if-older` compares stored file times, falling back to S3
   Last-Modified, which is the upload time rather than the file's age.
   `--in-place` is unsupported.
-- **Recovery:** A rerun can resume interrupted uploads and downloads. A resumed
+- **Recovery:** A rerun can resume interrupted uploads, downloads and
+  [copies between buckets](#large-copies-between-buckets). A resumed
   download needs room for a second copy of its `.syq-s3-*.partial` file; to
   start over instead, remove the partial or run
   [`syq clean-partials`](commands/clean-partials.md) on the destination. If
@@ -292,7 +295,9 @@ An object of up to one part (16 MiB unless you set
 `--performance-tuning s3-part-size=SIZE`, at most `1G`) takes one GET and one
 PUT. Larger objects go in parts. Each part's read names the ETag of the source
 object's first, so an object that changes during the copy fails rather than
-mixing versions, and a failed or interrupted copy aborts its multipart upload.
+mixing versions, and a failed copy aborts its multipart upload. An interrupted
+copy keeps it for a rerun to continue; see
+[Large copies between buckets](#large-copies-between-buckets).
 
 The destination keeps the source's user metadata and content headers; tags
 and storage class are copied only when selected with `--copy-metadata`. Syq
@@ -315,6 +320,71 @@ Mappings with expected hashes and `--auth-from` are unsupported here.
 Two prefixes can name one bucket, when their endpoints reach the same service.
 Syq then refuses source and destination keys that overlap, as for buckets with
 one prefix.
+
+### Large copies between buckets
+
+A copy between buckets, inside one service or between two, lists the source
+and the destination side by side while it copies. Objects start copying once
+the first page of keys arrives, and memory use does not grow with the number
+of objects, apart from the destination objects `--prune` is to delete: syq
+deletes those only after the whole copy has succeeded, and keeps their keys
+in memory until then. Copies with `--mapping`, `--prune-before` or
+`--auth-from`, moves, and copies from or to S3 directory buckets list every
+key first. So does a copy whose storage service lists keys out of UTF-8 byte
+order, which syq says when it happens.
+
+**Interrupted copies.** While such a copy runs, syq records how far it has
+got in `syq/s3` under your cache directory (`$XDG_CACHE_HOME`, or
+`~/.cache`). Running the same command again from the same directory
+continues where the interrupted run stopped: the objects it finished are not
+checked or copied again. A copy between services also continues each unfinished
+multipart upload from the parts the destination already holds, unless the
+source object has changed since. The record is removed once the copy
+succeeds. If syq cannot write it, syq says so once and copies without it.
+Objects the interrupted run finished are checked again only by the next
+complete run. If you abandon an interrupted copy, remove its unfinished
+uploads with provider tools or a lifecycle rule.
+
+**Shards.** To divide a copy between machines, run the same command on each
+with `--shard K/N`, for each K from 1 to N:
+
+```sh
+# On machine 3 of 16:
+syq cp --from s3://data/logs --to r2://backup/logs --shard 3/16
+```
+
+Each name directly under the source prefix, an object or a subprefix with
+everything beneath it, belongs to one shard, chosen by a hash of the name.
+The N commands together copy every object once, whenever and wherever each
+runs, and need nothing from one another. A shard lists the names directly
+under the prefix, then only the subprefixes it owns; with `--prune` it
+deletes only destination objects under its own names. Shards are even when
+the prefix holds many names of similar size. A prefix with a few large
+subprefixes divides no further than they do, so name a deeper prefix and run
+one set of shards for each. Each shard keeps its own record for continuing
+it.
+
+**Inventory reports.** `--s3-inventory MANIFEST` takes the source's keys
+from an [S3 Inventory](https://docs.aws.amazon.com/AmazonS3/latest/userguide/storage-inventory.html)
+report instead of listing the source bucket, which can save hours on a
+bucket of many millions of objects:
+
+```sh
+syq cp --from s3://data --to r2://backup \
+  --s3-inventory s3://reports/data/daily/2026-12-01T01-00Z/manifest.json
+```
+
+`MANIFEST` is the report's `manifest.json`: in a bucket of the source's
+service, as `PREFIX://BUCKET/KEY`, whose data files syq reads from the same
+bucket, or a local file, whose data files syq reads from the same directory
+by their file names. The report must be in CSV format and include the `Size`
+field. Syq copies the latest version of each object it lists under the
+source prefix, skips delete markers, and reads the data files as they arrive,
+without writing them to disk. Objects created after the report was made are
+not copied. Inventory reports are not sorted by key, so each destination
+object is checked with a HEAD request, and `--prune` and
+`--s3-directory-markers=empty` are unavailable. With `--shard`, each shard
+reads the whole report and copies the objects under its own names.
 
 ## Copy between a server and a bucket
 

@@ -248,6 +248,8 @@ pub(crate) fn filesystem(command: Command) -> Command {
                 | "s3_retries"
                 | "s3_all_versions"
                 | "s3_version_id"
+                | "shard"
+                | "s3_inventory"
                     if map || rm =>
                 {
                     "Object storage"
@@ -394,7 +396,9 @@ fn copy_heading(id: &str) -> (&'static str, usize) {
         | "s3_write_header"
         | "s3_directory_markers"
         | "s3_retries"
-        | "s3_version_id" => ("S3 connection settings", 6),
+        | "s3_version_id"
+        | "shard"
+        | "s3_inventory" => ("S3 connection settings", 6),
         "performance_tuning"
         | "resource_limits_arg"
         | "transfer_strategy"

@@ -1,6 +1,7 @@
 //! ListObjectsV2 listings: `find` and `ls`, `map`, and copy, download and
 //! removal planning.
 pub(super) mod engine;
+pub(super) mod ordered;
 pub(super) mod pattern;
 #[cfg(test)]
 mod tests;
@@ -216,8 +217,8 @@ impl S3<'_> {
         max_keys: i32,
     ) -> Result<Page> {
         // Tigris returns nothing for a delimiter listing that starts after a
-        // key ending in '/'; syq never sends StartAfter with a delimiter.
-        debug_assert!(!(delimiter && start_after.is_some()));
+        // key ending in '/'; syq never sends such a StartAfter.
+        debug_assert!(!(delimiter && start_after.is_some_and(|after| after.ends_with('/'))));
         let response = self
             .client
             .list_objects_v2()

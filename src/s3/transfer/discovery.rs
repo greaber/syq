@@ -323,7 +323,7 @@ pub(super) fn first_pages<'a>(
 /// A key just below `key`: a listing that starts after it begins at `key`.
 /// Keys between the two are listed needlessly, so stay close without
 /// inventing characters a provider might reject in a request.
-fn predecessor(key: &str) -> String {
+pub(super) fn predecessor(key: &str) -> String {
     let mut bound = key.to_owned();
     if let Some(last) = bound.pop() {
         let lower = (last as u32).checked_sub(1).and_then(char::from_u32);
@@ -946,7 +946,7 @@ pub(super) fn known(
 /// follows must create its object, so a key it missed would fail the copy
 /// rather than be kept. Only a prefix shown empty, or a complete listing,
 /// spares that policy its HEAD.
-fn trusts_listed_absence_of(args: &Args, key: &str) -> bool {
+pub(super) fn trusts_listed_absence_of(args: &Args, key: &str) -> bool {
     !args.ignore_existing && trusts_absence_of(args, key)
 }
 

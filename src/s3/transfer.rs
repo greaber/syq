@@ -6,6 +6,7 @@ mod discovery;
 mod fast;
 mod pruning;
 mod server_copy;
+mod streaming;
 mod subtrees;
 mod upload_hashes;
 
@@ -134,6 +135,8 @@ pub(super) struct Engine {
     /// For a copy between two prefixes, the source service, with its own
     /// client, request limit and outage stop.
     source: Option<cross_copy::Source>,
+    /// A copy between buckets that plans as it goes keeps its progress here.
+    checkpoint: OnceLock<Arc<super::checkpoint::Checkpoint>>,
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -406,6 +409,7 @@ impl Engine {
             copy_tagging_unsupported: Default::default(),
             outage,
             source,
+            checkpoint: OnceLock::new(),
         }))
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -4618,6 +4622,7 @@ mod tests {
             copy_tagging_unsupported: Default::default(),
             outage,
             source: None,
+            checkpoint: OnceLock::new(),
             cancelled: Default::default(),
             cancel_wake: Default::default(),
             uploads: Default::default(),
