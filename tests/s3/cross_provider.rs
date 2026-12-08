@@ -318,20 +318,15 @@ fn serve_store(
         return;
     }
     state.lock().unwrap().log.push(request);
-    // Count the object requests in flight while this one is answered.
-    struct InFlight<'a>(Option<&'a Concurrency>);
-    impl Drop for InFlight<'_> {
-        fn drop(&mut self) {
-            if let Some(concurrency) = self.0 {
-                concurrency.current.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-    }
-    let _in_flight = InFlight(concurrency.filter(|_| !query.contains_key("list-type")));
-    if let Some(concurrency) = _in_flight.0 {
+    // Count the object requests in flight while each is held for a moment.
+    // The count drops before the response is written: once the client has
+    // the response it may send its next request, which could otherwise
+    // arrive before this thread got to count this one out.
+    if let Some(concurrency) = concurrency.filter(|_| !query.contains_key("list-type")) {
         let now = concurrency.current.fetch_add(1, Ordering::SeqCst) + 1;
         concurrency.most.fetch_max(now, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(40));
+        concurrency.current.fetch_sub(1, Ordering::SeqCst);
     }
     let not_found = |socket: &mut TcpStream| {
         reply(
