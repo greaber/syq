@@ -412,4 +412,5 @@ fn rejects_comparison_modes_outside_their_command() {
         &["manifest", "create", "digest", "--compare", "rehash"],
         2,
     );
+    run(&t, &["manifest", "create", "digest", ".", "--json"], 2);
 }

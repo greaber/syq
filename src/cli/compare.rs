@@ -8,13 +8,13 @@ struct Common {
     /// Resolve tree paths relative to this directory or S3 prefix
     #[arg(short = 'C', long)]
     cwd: Option<OsString>,
-    /// Compare the contents of this source directory
+    /// Select the contents of this directory
     #[arg(long, value_name = "DIR")]
     srcs_in: Option<OsString>,
     /// Follow symlinks in the filesystem paths you give
     #[arg(long)]
     follow: bool,
-    /// Select files matching a copy selection expression on each endpoint
+    /// Select files matching a copy selection expression
     #[arg(long = "where", value_name = "EXPR")]
     where_expression: Option<String>,
     /// Exclude matching paths (repeatable)
@@ -23,9 +23,6 @@ struct Common {
     /// Read ignore patterns from FILE (repeatable)
     #[arg(long, value_name = "FILE")]
     ignore_from: Vec<OsString>,
-    /// Write one JSON object per difference
-    #[arg(long)]
-    json: bool,
     /// Remote shell command
     #[arg(long)]
     rsh: Option<String>,
@@ -63,6 +60,9 @@ struct Diff {
     /// Compare metadata, size or content. Add ,rehash to a digest to read current S3 bytes
     #[arg(long, default_value="metadata", value_parser=["metadata","size","hash","blake3","sha256","hash,rehash","blake3,rehash","sha256,rehash"])]
     compare: String,
+    /// Write one JSON object per difference
+    #[arg(long)]
+    json: bool,
     #[command(flatten)]
     common: Common,
     /// Paths on the selected endpoints
@@ -96,6 +96,9 @@ enum Action {
         /// Read current S3 bytes using the manifest's digest algorithm
         #[arg(long, value_parser=["rehash","hash,rehash","blake3,rehash","sha256,rehash"])]
         compare: Option<String>,
+        /// Write one JSON object per difference
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         tree: Tree,
     },
@@ -212,7 +215,7 @@ impl Diff {
 pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
     let matches = command(name)
         .try_get_matches_from(std::iter::once(OsString::from(name)).chain(argv.iter().cloned()))?;
-    let (c, left, operation, compare, matches) = if name == "diff" {
+    let (c, left, operation, compare, json, matches) = if name == "diff" {
         let mut d = Diff::from_arg_matches(&matches)?;
         let (left, right) = d.paths()?;
         (
@@ -220,12 +223,18 @@ pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
             left,
             Operation::Pair(right),
             Some(d.compare),
+            d.json,
             &matches,
         )
     } else {
-        let (mut tree, checking, compare) = match Manifest::from_arg_matches(&matches)?.action {
-            Action::Create { tree, compare } => (tree, false, Some(compare)),
-            Action::Verify { tree, compare } => (tree, true, compare),
+        let (mut tree, checking, compare, json) = match Manifest::from_arg_matches(&matches)?.action
+        {
+            Action::Create { tree, compare } => (tree, false, Some(compare), false),
+            Action::Verify {
+                tree,
+                compare,
+                json,
+            } => (tree, true, compare, json),
         };
         apply_base_storage_path(&mut tree.on, &mut tree.common.cwd, false, "--on")?;
         let directory = tree.common.srcs_in.is_some();
@@ -249,6 +258,7 @@ pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
             },
             op,
             compare,
+            json,
             matches.subcommand().unwrap().1,
         )
     };
@@ -322,7 +332,7 @@ pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
         operation,
         mode,
         algorithm,
-        json: c.json,
+        json,
         rehash,
     })
 }

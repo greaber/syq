@@ -61,12 +61,11 @@ syq manifest create [OPTIONS] <FILE> [PATH]
 | `--compare <COMPARE>` | Digest to record. Add ,rehash to read current S3 bytes<br><br>[default: blake3] [possible values: blake3, sha256, hash, hash,rehash, blake3,rehash, sha256,rehash] |
 | `--on <ON>` | Endpoint holding the tree ([USER@]HOST[:PORT] or PREFIX://BUCKET[/PATH]) |
 | `-C, --cwd <CWD>` | Resolve tree paths relative to this directory or S3 prefix |
-| `--srcs-in <DIR>` | Compare the contents of this source directory |
+| `--srcs-in <DIR>` | Select the contents of this directory |
 | `--follow` | Follow symlinks in the filesystem paths you give |
-| `--where <EXPR>` | Select files matching a copy selection expression on each endpoint |
+| `--where <EXPR>` | Select files matching a copy selection expression |
 | `--ignore <IGNORE>` | Exclude matching paths (repeatable) |
 | `--ignore-from <FILE>` | Read ignore patterns from FILE (repeatable) |
-| `--json` | Write one JSON object per difference |
 | `--rsh <RSH>` | Remote shell command |
 | `--syq-path <PATH>` | Run the remote syq at PATH instead of syq's automatically installed copy |
 | `--no-bootstrap` | Run the syq found in the remote $PATH instead of syq's automatically installed copy |
@@ -115,14 +114,14 @@ syq manifest verify [OPTIONS] <FILE> [PATH]
 | Argument / option | Meaning |
 |---|---|
 | `--compare <COMPARE>` | Read current S3 bytes using the manifest's digest algorithm<br><br>[possible values: rehash, hash,rehash, blake3,rehash, sha256,rehash] |
+| `--json` | Write one JSON object per difference |
 | `--on <ON>` | Endpoint holding the tree ([USER@]HOST[:PORT] or PREFIX://BUCKET[/PATH]) |
 | `-C, --cwd <CWD>` | Resolve tree paths relative to this directory or S3 prefix |
-| `--srcs-in <DIR>` | Compare the contents of this source directory |
+| `--srcs-in <DIR>` | Select the contents of this directory |
 | `--follow` | Follow symlinks in the filesystem paths you give |
-| `--where <EXPR>` | Select files matching a copy selection expression on each endpoint |
+| `--where <EXPR>` | Select files matching a copy selection expression |
 | `--ignore <IGNORE>` | Exclude matching paths (repeatable) |
 | `--ignore-from <FILE>` | Read ignore patterns from FILE (repeatable) |
-| `--json` | Write one JSON object per difference |
 | `--rsh <RSH>` | Remote shell command |
 | `--syq-path <PATH>` | Run the remote syq at PATH instead of syq's automatically installed copy |
 | `--no-bootstrap` | Run the syq found in the remote $PATH instead of syq's automatically installed copy |

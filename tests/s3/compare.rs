@@ -31,21 +31,21 @@ pub(super) fn serve(
         }
         assert_eq!(url.path(), "/bucket/sub/file");
         let mut fields = vec![("ETag".into(), "\"object\"".into())];
+        for (name, value) in [
+            ("format", "1"),
+            ("kind", "file"),
+            ("mode", "420"),
+            ("uid", "0"),
+            ("gid", "0"),
+            ("mtime", "100"),
+            ("mtime-nsec", "0"),
+        ] {
+            fields.push((format!("x-amz-meta-syq-{name}"), value.into()));
+        }
+        // Both services carry the same stale digest with different bytes.
+        fields.push(("x-amz-meta-syq-blake3".into(), "0".repeat(64)));
         if method == "HEAD" {
             gate.0.store(true, Ordering::SeqCst);
-            for (name, value) in [
-                ("format", "1"),
-                ("kind", "file"),
-                ("mode", "420"),
-                ("uid", "0"),
-                ("gid", "0"),
-                ("mtime", "100"),
-                ("mtime-nsec", "0"),
-            ] {
-                fields.push((format!("x-amz-meta-syq-{name}"), value.into()));
-            }
-            // Both services carry the same stale digest with different bytes.
-            fields.push(("x-amz-meta-syq-blake3".into(), "0".repeat(64)));
             fields.push(("Content-Length".into(), "3".into()));
             return reply(socket, 200, &fields, b"", true);
         }
@@ -53,6 +53,53 @@ pub(super) fn serve(
         assert_eq!(headers["if-match"], "\"object\"");
         gate.1.store(true, Ordering::SeqCst);
         return reply(socket, 200, &fields, side.as_bytes(), false);
+    }
+    if fault == "compare-large-stored" {
+        let big = (5 << 20) + 1;
+        if target.contains("list-type=2") {
+            let listing = format!(
+                r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>big</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"big"</ETag><Size>{big}</Size></Contents></ListBucketResult>"#
+            );
+            return reply(socket, 200, &[], listing.as_bytes(), false);
+        }
+        let mut fields = vec![
+            ("ETag".into(), "\"big\"".into()),
+            ("x-amz-meta-syq-format".into(), "1".into()),
+            ("x-amz-meta-syq-kind".into(), "file".into()),
+            ("x-amz-meta-syq-mode".into(), "420".into()),
+            ("x-amz-meta-syq-uid".into(), "0".into()),
+            ("x-amz-meta-syq-gid".into(), "0".into()),
+            ("x-amz-meta-syq-mtime".into(), "100".into()),
+            ("x-amz-meta-syq-mtime-nsec".into(), "0".into()),
+            ("x-amz-meta-syq-blake3".into(), "0".repeat(64)),
+        ];
+        if method == "HEAD" {
+            gate.0.store(true, Ordering::SeqCst);
+            fields.push(("Content-Length".into(), big.to_string()));
+            return reply(socket, 200, &fields, b"", true);
+        }
+        gate.1.store(true, Ordering::SeqCst);
+        return reply(
+            socket,
+            500,
+            &[],
+            b"unexpected GET for large stored hash",
+            false,
+        );
+    }
+    if fault == "compare-small-foreign" {
+        if target.contains("list-type=2") {
+            let listing = r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>small</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"small"</ETag><Size>5</Size></Contents></ListBucketResult>"#;
+            return reply(socket, 200, &[], listing.as_bytes(), false);
+        }
+        let fields = vec![("ETag".into(), "\"small\"".into())];
+        if method == "HEAD" {
+            gate.0.store(true, Ordering::SeqCst);
+            return reply(socket, 500, &[], b"unexpected HEAD for small object", true);
+        }
+        assert_eq!(method, "GET");
+        gate.1.store(true, Ordering::SeqCst);
+        return reply(socket, 200, &fields, b"hello", false);
     }
     let length = match fault {
         "compare-kind" => 6,
@@ -473,7 +520,8 @@ fn diff_scopes_two_storage_services_and_manifest_uses_its_endpoint_prefix() {
     }
     run(&[&diff[..], &["--compare", "hash"]].concat(), &services, 0);
     for s in [&src, &dst] {
-        assert!(s.gate.0.load(Ordering::SeqCst) && !s.gate.1.load(Ordering::SeqCst));
+        // Small objects skip HEAD and read metadata + body in one GET.
+        assert!(!s.gate.0.load(Ordering::SeqCst) && s.gate.1.load(Ordering::SeqCst));
     }
     let out = run(
         &[&diff[..], &["--compare", "hash,rehash"]].concat(),
@@ -529,4 +577,30 @@ fn diff_scopes_two_storage_services_and_manifest_uses_its_endpoint_prefix() {
         &r2,
         0,
     );
+}
+
+#[test]
+fn small_objects_skip_head_while_large_stored_hashes_skip_get() {
+    let dir = test_support::tempdir().unwrap();
+    let small = Server::start("compare-small-foreign");
+    invoke(
+        &small,
+        dir.path(),
+        &["manifest", "create", "small.ndjson", "--on", "s3://bucket"],
+        0,
+    );
+    assert!(!small.gate.0.load(Ordering::SeqCst) && small.gate.1.load(Ordering::SeqCst));
+    let manifest = std::fs::read_to_string(dir.path().join("small.ndjson")).unwrap();
+    assert!(manifest.contains(&blake3::hash(b"hello").to_hex().to_string()));
+
+    let large = Server::start("compare-large-stored");
+    invoke(
+        &large,
+        dir.path(),
+        &["manifest", "create", "large.ndjson", "--on", "s3://bucket"],
+        0,
+    );
+    assert!(large.gate.0.load(Ordering::SeqCst) && !large.gate.1.load(Ordering::SeqCst));
+    let manifest = std::fs::read_to_string(dir.path().join("large.ndjson")).unwrap();
+    assert!(manifest.contains(&"0".repeat(64)));
 }

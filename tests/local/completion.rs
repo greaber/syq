@@ -3177,3 +3177,27 @@ fn approved_completion_explicit_scope_errors_remain_errors() {
     assert!(!output.stderr.is_empty(), "{output:?}");
     assert!(!t.path("rsh.log").exists());
 }
+
+#[test]
+fn manifest_completes_both_manifest_file_and_tree_path() {
+    let t = Tmp::new();
+    write(&t.path("digest.ndjson"), b"{}\n");
+    write(&t.path("base/inside.txt"), b"inside");
+    write(&t.path("base/inner-dir/nested.txt"), b"nested");
+    for action in ["create", "verify"] {
+        assert_completion_candidates(&t, &["syq", "manifest", action, "di"], &["digest.ndjson"]);
+        assert_completion_candidates(
+            &t,
+            &[
+                "syq",
+                "manifest",
+                action,
+                "digest.ndjson",
+                "-C",
+                "base",
+                "in",
+            ],
+            &["inner-dir/", "inside.txt"],
+        );
+    }
+}

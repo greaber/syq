@@ -812,7 +812,12 @@ fn management_candidates(
                 .collect());
         }
     }
-    if context.positional_count != 0 {
+    if context.positional_count != 0
+        && !matches!(
+            (command, meta.get_name()),
+            ("manifest", "create" | "verify")
+        )
+    {
         return Ok(Vec::new());
     }
     let subcommands = subcommand_candidates(&meta, current);

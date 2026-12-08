@@ -104,8 +104,9 @@ impl Stored {
         let mut reservation = None;
         let part_size = ranges.part;
         // A body read gives us the metadata and the bytes of the very same
-        // version. HEAD is useful only when its answer can avoid that read.
-        let (info, first) = if !rehash {
+        // version. HEAD is useful only when its answer can avoid that read
+        // (metadata-only checks, or objects larger than a single GET range).
+        let (info, first) = if !rehash && (mode != Mode::Content || size > part_size) {
             let _slot = s.budget.acquire().await;
             let info = client::head_with_checksums(
                 &s.client,
