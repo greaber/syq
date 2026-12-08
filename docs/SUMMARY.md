@@ -26,6 +26,8 @@
 # Reference
 
 - [Command reference](commands/index.md)
+  - [syq diff](commands/diff.md)
+  - [syq manifest](commands/manifest.md)
   - [cp](commands/cp.md)
   - [mv](commands/mv.md)
   - [rm](commands/rm.md)

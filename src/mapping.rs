@@ -62,6 +62,12 @@ pub(crate) struct WirePath {
 }
 impl WirePath {
     pub(crate) fn decode(self, which: &str) -> Result<PathBytes> {
+        let bytes = self.into_bytes(which)?;
+        validate_manifest_path(&bytes, which)?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn into_bytes(self, which: &str) -> Result<PathBytes> {
         use base64::Engine as _;
         let bytes = match self.encoding.as_str() {
             "utf-8" => self.value.into_bytes(),
@@ -70,7 +76,6 @@ impl WirePath {
                 .map_err(|e| anyhow::anyhow!("{which}: invalid base64 path: {e}"))?,
             other => bail!("{which}: unknown path encoding {other:?}"),
         };
-        validate_manifest_path(&bytes, which)?;
         Ok(bytes)
     }
 }

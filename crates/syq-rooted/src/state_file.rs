@@ -89,17 +89,31 @@ pub fn write_atomic_at(
     publish: Publish,
     durability: Durability,
 ) -> io::Result<bool> {
+    write_atomic_at_with(directory, name, mode, publish, durability, |file| {
+        file.write_all(contents)
+    })
+}
+
+/// Fill a temporary file before publishing it in its pinned directory.
+pub fn write_atomic_at_with<E: From<io::Error>>(
+    directory: &File,
+    name: &OsStr,
+    mode: u32,
+    publish: Publish,
+    durability: Durability,
+    write: impl FnOnce(&mut File) -> Result<(), E>,
+) -> Result<bool, E> {
     let destination = leaf(name)?;
     let (temporary_name, mut file) = create_temporary(directory, mode)?;
     // Whether the temporary name still exists once this is done.
     let mut temporary_remains = true;
-    let result = (|| -> io::Result<bool> {
+    let result = (|| -> Result<bool, E> {
         // The creation mode passed through the umask; the file gets
         // exactly `mode`, whatever the umask.
         if file.metadata()?.mode() & 0o7777 != mode {
             file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
-        file.write_all(contents)?;
+        write(&mut file)?;
         if durability != Durability::RenameOnly {
             file.sync_all()?;
         }
@@ -122,7 +136,7 @@ pub fn write_atomic_at(
                 match rename_no_replace(directory, &temporary_name, &destination) {
                     Ok(linked) => temporary_remains = linked,
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(error.into()),
                 }
             }
         }

@@ -16,6 +16,9 @@ mod mv;
 #[path = "s3/listing.rs"]
 mod listing;
 
+#[path = "s3/compare.rs"]
+mod compare;
+
 #[path = "s3/checking.rs"]
 mod checking;
 
@@ -339,6 +342,17 @@ fn serve(
             "object-writing header on {first}"
         );
         probes.fetch_add(1, Ordering::Relaxed);
+    }
+    if fault.starts_with("compare") {
+        compare::serve(
+            &mut socket,
+            fault,
+            method,
+            first.split_whitespace().nth(1).unwrap(),
+            &headers,
+            &gate,
+        );
+        return;
     }
     if fault == "checking" {
         checking::serve(

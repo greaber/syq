@@ -209,7 +209,7 @@ impl<'de> Deserialize<'de> for RegisteredPath {
     }
 }
 
-fn validate_relative_path(path: &[u8]) -> Result<()> {
+pub(crate) fn validate_relative_path(path: &[u8]) -> Result<()> {
     if path.starts_with(b"/") {
         bail!("registered path must be relative");
     }
@@ -1746,6 +1746,8 @@ pub enum WireRequest<Data> {
     /// Which snapshot fallbacks this receiver has met. Replies
     /// `SnapshotNotices`.
     SnapshotNotices,
+    /// Order registered source scans by relative path, for diff and verify.
+    ConfigureComparison,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1977,6 +1979,7 @@ impl Request {
         matches!(
             self,
             Request::ConfigureHashing(_)
+                | Request::ConfigureComparison
                 | Request::ConfigurePreservation { .. }
                 | Request::Scan { .. }
                 | Request::StatMany { .. }

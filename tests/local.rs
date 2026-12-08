@@ -1260,6 +1260,8 @@ mod bootstrap;
 mod capacity;
 #[path = "local/cli.rs"]
 mod cli;
+#[path = "local/comparison.rs"]
+mod comparison;
 #[path = "local/completion.rs"]
 mod completion;
 #[path = "local/confinement.rs"]
@@ -1285,6 +1287,7 @@ mod fifo;
 #[cfg(debug_assertions)]
 #[path = "local/filesystem_support.rs"]
 mod filesystem_support;
+
 #[path = "local/find.rs"]
 mod find;
 #[path = "local/hardlinks.rs"]

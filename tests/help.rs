@@ -33,6 +33,10 @@ fn short_and_long_help_spellings_are_identical_at_every_public_level() {
     for path in [
         vec![],
         vec!["cp"],
+        vec!["diff"],
+        vec!["manifest"],
+        vec!["manifest", "create"],
+        vec!["manifest", "verify"],
         vec!["ssh"],
         vec!["exec"],
         vec!["rm"],
@@ -137,6 +141,10 @@ fn lifecycle_and_root_help_describe_the_real_commands() {
     assert!(!run(&["--self-update", "unexpected"]).status.success());
     for path in [
         vec!["cp"],
+        vec!["diff"],
+        vec!["manifest"],
+        vec!["manifest", "create"],
+        vec!["manifest", "verify"],
         vec!["ssh"],
         vec!["exec"],
         vec!["receiver", "enroll"],
@@ -153,7 +161,7 @@ fn lifecycle_and_root_help_describe_the_real_commands() {
         assert_eq!(help(&direct), help(&topic));
     }
     assert!(!run(&["help", "unknown"]).status.success());
-    for removed in ["recv", "destination"] {
+    for removed in ["recv", "destination", "verify"] {
         assert!(!run(&[removed, "--help"]).status.success());
         assert!(!run(&["help", removed]).status.success());
     }

@@ -126,7 +126,7 @@ ignore = "0.4"
 globset.workspace = true
 regex.workspace = true
 time.workspace = true
-blake3.workspace = true
+blake3 = { workspace = true, features = ["rayon"] }
 xxhash-rust.workspace = true
 zstd.workspace = true
 libc.workspace = true

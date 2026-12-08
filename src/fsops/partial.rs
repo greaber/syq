@@ -3557,24 +3557,42 @@ impl FsOps {
             open_existing_regular(&resolve(path), false)?
         };
         check(&f, 0)?;
+        use std::os::unix::fs::MetadataExt;
+        let before = self.comparison.then(|| f.metadata()).transpose()?;
         crate::inode_metadata::prepare_read(&f, self.inode_preservation.open_noatime);
-        let mut h = self.hash_policy.algorithm.hasher();
-        let mut buf = vec![0u8; 1 << 20];
-        let mut size = 0u64;
-        loop {
-            check(&f, size)?;
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let (size, hash) = if let Some(size) = before.as_ref().map(|m| m.len()).filter(|&n| {
+            n >= 8 << 20 && self.hash_policy.algorithm == crate::hashing::HashAlgorithm::Blake3
+        }) {
+            (size, crate::hashing::parallel_file_hash(&f, size, check)?)
+        } else {
+            let mut h = self.hash_policy.algorithm.hasher();
+            let capacity = before
+                .as_ref()
+                .map_or(1 << 20, |m| m.len().clamp(1, 1 << 20) as usize);
+            let mut buf = vec![0u8; capacity];
+            let mut size = 0u64;
+            loop {
+                check(&f, size)?;
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                size += n as u64;
+                check(&f, size)?;
+                h.update(&buf[..n]);
             }
-            size += n as u64;
-            check(&f, size)?;
-            h.update(&buf[..n]);
+            (size, h.finalize())
+        };
+        if let Some(before) = before {
+            let after = f.metadata()?;
+            anyhow::ensure!(
+                size == after.len()
+                    && (before.len(), before.ctime(), before.ctime_nsec())
+                        == (after.len(), after.ctime(), after.ctime_nsec()),
+                "file changed while hashing"
+            );
         }
-        Ok(Response::FileHash {
-            size,
-            hash: h.finalize(),
-        })
+        Ok(Response::FileHash { size, hash })
     }
 
     // Borrowed test fixtures may be reused across calls. Production dispatch
@@ -3696,6 +3714,10 @@ impl FsOps {
                     }
                     Response::Ok
                 })
+            }
+            Request::ConfigureComparison => {
+                self.comparison = true;
+                Ok(Response::Ok)
             }
             Request::ConfigureHashing(policy) => {
                 self.hash_policy = *policy;

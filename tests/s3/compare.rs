@@ -1,0 +1,606 @@
+use super::*;
+use std::collections::HashMap;
+
+const LENGTH: usize = (9 << 20) + 17;
+fn data(start: usize, end: usize) -> Vec<u8> {
+    (start..end).map(|p| (p % 251) as u8).collect()
+}
+
+pub(super) fn serve(
+    socket: &mut TcpStream,
+    fault: &str,
+    method: &str,
+    target: &str,
+    headers: &HashMap<String, String>,
+    gate: &(AtomicBool, AtomicBool),
+) {
+    if let Some(side) = fault.strip_prefix("compare-prefix-") {
+        let url = url::Url::parse(&format!("http://fixture{target}")).unwrap();
+        let credential = format!("Credential={side}-key/");
+        assert!(
+            headers["authorization"].contains(&credential),
+            "wrong signing key for {side}"
+        );
+        assert_eq!(headers["x-syq-service"], side);
+        if target.contains("list-type=2") {
+            assert_eq!(url.path().trim_end_matches('/'), "/bucket");
+            let prefix = url.query_pairs().find(|(k, _)| k == "prefix").unwrap().1;
+            assert_eq!(prefix, "sub/", "requested the wrong prefix on {side}");
+            let listing = r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>sub/file</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"object"</ETag><Size>3</Size></Contents></ListBucketResult>"#;
+            return reply(socket, 200, &[], listing.as_bytes(), false);
+        }
+        assert_eq!(url.path(), "/bucket/sub/file");
+        let mut fields = vec![("ETag".into(), "\"object\"".into())];
+        for (name, value) in [
+            ("format", "1"),
+            ("kind", "file"),
+            ("mode", "420"),
+            ("uid", "0"),
+            ("gid", "0"),
+            ("mtime", "100"),
+            ("mtime-nsec", "0"),
+        ] {
+            fields.push((format!("x-amz-meta-syq-{name}"), value.into()));
+        }
+        // Both services carry the same stale digest with different bytes.
+        fields.push(("x-amz-meta-syq-blake3".into(), "0".repeat(64)));
+        if method == "HEAD" {
+            gate.0.store(true, Ordering::SeqCst);
+            fields.push(("Content-Length".into(), "3".into()));
+            return reply(socket, 200, &fields, b"", true);
+        }
+        assert_eq!(method, "GET");
+        assert_eq!(headers["if-match"], "\"object\"");
+        gate.1.store(true, Ordering::SeqCst);
+        return reply(socket, 200, &fields, side.as_bytes(), false);
+    }
+    if fault == "compare-large-stored" {
+        let big = (5 << 20) + 1;
+        if target.contains("list-type=2") {
+            let listing = format!(
+                r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>big</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"big"</ETag><Size>{big}</Size></Contents></ListBucketResult>"#
+            );
+            return reply(socket, 200, &[], listing.as_bytes(), false);
+        }
+        let mut fields = vec![
+            ("ETag".into(), "\"big\"".into()),
+            ("x-amz-meta-syq-format".into(), "1".into()),
+            ("x-amz-meta-syq-kind".into(), "file".into()),
+            ("x-amz-meta-syq-mode".into(), "420".into()),
+            ("x-amz-meta-syq-uid".into(), "0".into()),
+            ("x-amz-meta-syq-gid".into(), "0".into()),
+            ("x-amz-meta-syq-mtime".into(), "100".into()),
+            ("x-amz-meta-syq-mtime-nsec".into(), "0".into()),
+            ("x-amz-meta-syq-blake3".into(), "0".repeat(64)),
+        ];
+        if method == "HEAD" {
+            gate.0.store(true, Ordering::SeqCst);
+            fields.push(("Content-Length".into(), big.to_string()));
+            return reply(socket, 200, &fields, b"", true);
+        }
+        gate.1.store(true, Ordering::SeqCst);
+        return reply(
+            socket,
+            500,
+            &[],
+            b"unexpected GET for large stored hash",
+            false,
+        );
+    }
+    if fault == "compare-small-foreign" {
+        if target.contains("list-type=2") {
+            let listing = r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>small</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"small"</ETag><Size>5</Size></Contents></ListBucketResult>"#;
+            return reply(socket, 200, &[], listing.as_bytes(), false);
+        }
+        let fields = vec![("ETag".into(), "\"small\"".into())];
+        if method == "HEAD" {
+            gate.0.store(true, Ordering::SeqCst);
+            return reply(socket, 500, &[], b"unexpected HEAD for small object", true);
+        }
+        assert_eq!(method, "GET");
+        gate.1.store(true, Ordering::SeqCst);
+        return reply(socket, 200, &fields, b"hello", false);
+    }
+    let length = match fault {
+        "compare-kind" => 6,
+        "compare-head-batch" => 1,
+        "compare-wide-ranges" => (24 << 20) + 17,
+        _ => LENGTH,
+    };
+    if target.contains("list-type=2") {
+        let continued = target.contains("continuation-token=");
+        let page = if matches!(fault, "compare-out-of-order" | "compare-page-stream") && !continued
+        {
+            "<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>"
+        } else {
+            "<IsTruncated>false</IsTruncated>"
+        };
+        if fault == "compare-page-stream" && continued && !gate.1.load(Ordering::SeqCst) {
+            return reply(socket, 503, &[], b"first page was not consumed", false);
+        }
+        let keys: &[&str] = match fault {
+            "compare-page-stream" if continued => &[],
+            "compare-head-batch" => &["a", "b"],
+            "compare-out-of-order" if continued => &["a"],
+            "compare-out-of-order" => &["z"],
+            _ => &["dir/blob"],
+        };
+        let entries = keys.iter().map(|key| format!(r#"<Contents><Key>{key}</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"object"</ETag><Size>{length}</Size></Contents>"#)).collect::<String>();
+        let listing = format!("<ListBucketResult>{page}{entries}</ListBucketResult>");
+        return reply(socket, 200, &[], listing.as_bytes(), false);
+    }
+    if fault != "compare-head-batch" {
+        assert!(
+            target.split('?').next().unwrap().ends_with("/dir/blob"),
+            "{target}"
+        );
+    }
+    let mut fields = vec![("ETag".into(), "\"object\"".into())];
+    if method == "HEAD" || fault == "compare-kind" {
+        for (k, v) in [
+            ("syq-format", "1"),
+            (
+                "syq-kind",
+                if fault == "compare-kind" && target.starts_with("/first/") {
+                    "symlink"
+                } else {
+                    "file"
+                },
+            ),
+            ("syq-mode", "420"),
+            ("syq-uid", "0"),
+            ("syq-gid", "0"),
+            ("syq-mtime", "100"),
+            ("syq-mtime-nsec", "0"),
+        ] {
+            fields.push((format!("x-amz-meta-{k}"), v.into()));
+        }
+    }
+    if method == "HEAD" {
+        if fault == "compare-head-batch" && !gate.0.swap(true, Ordering::SeqCst) {
+            if !concurrent_request(&gate.1) {
+                return reply(socket, 503, &[], b"", true);
+            }
+        } else {
+            gate.0.store(true, Ordering::SeqCst);
+            gate.1
+                .fetch_or(fault == "compare-head-batch", Ordering::SeqCst);
+        }
+        fields.push(("Content-Length".into(), length.to_string()));
+        return reply(socket, 200, &fields, b"", true);
+    }
+    assert_eq!(method, "GET");
+    if fault != "compare-wide-ranges" {
+        gate.1.store(true, Ordering::SeqCst);
+    }
+    assert_eq!(
+        headers.get("if-match").map(String::as_str),
+        Some("\"object\"")
+    );
+    if fault == "compare-kind" {
+        return reply(socket, 200, &fields, b"target", false);
+    }
+    let (a, b) = headers["range"]
+        .strip_prefix("bytes=")
+        .unwrap()
+        .split_once('-')
+        .unwrap();
+    let (a, b) = (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap());
+    assert!(a <= b && b < length && b - a < 4 << 20);
+    if fault == "compare-wide-ranges" {
+        if a >= 5 * (4 << 20) {
+            gate.1.store(true, Ordering::SeqCst);
+        }
+        if a == 4 << 20 && !concurrent_request(&gate.1) {
+            return reply(socket, 503, &[], b"range window did not fill", false);
+        }
+    }
+    fields.push((
+        "Content-Range".into(),
+        if fault == "compare-bad-range" {
+            "bytes 0-5/6".into()
+        } else {
+            format!("bytes {a}-{b}/{length}")
+        },
+    ));
+    reply(socket, 206, &fields, &data(a, b + 1), false)
+}
+
+// Keep the first response pending until its independently scheduled peer
+// arrives. A serial implementation gets a bounded HTTP error.
+fn concurrent_request(flag: &AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !flag.load(Ordering::SeqCst) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+fn invoke(s: &Server, dir: &Path, args: &[&str], code: i32) -> Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(args)
+        .args([
+            "--s3-region",
+            "us-east-1",
+            "--s3-endpoint",
+            &s.address,
+            "--s3-retries",
+            "0",
+            "--s3-header",
+            "X-Tigris-Consistent: true",
+        ])
+        .env("RAYON_NUM_THREADS", "1")
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env_remove("AWS_SESSION_TOKEN")
+        .env("AWS_CONFIG_FILE", dir.join("no-config"))
+        .env("TMPDIR", dir.join("no-temp-directory"))
+        .current_dir(dir)
+        .capture_output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[test]
+fn bucket_comparison_lists_only_and_verification_streams_large_ranges() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare");
+    let endpoints = ["--from", "s3://first", ".", "--to", "s3://second", "."];
+    invoke(&s, dir.path(), &[&["diff"][..], &endpoints].concat(), 0);
+    assert!(!s.gate.0.load(Ordering::SeqCst) && !s.gate.1.load(Ordering::SeqCst));
+    invoke(
+        &s,
+        dir.path(),
+        &[&["diff", "--compare", "hash"][..], &endpoints].concat(),
+        0,
+    );
+    assert!(s.gate.1.load(Ordering::SeqCst));
+    invoke(
+        &s,
+        dir.path(),
+        &["manifest", "create", "--on", "s3://first", "digest", "."],
+        0,
+    );
+    let text = std::fs::read_to_string(dir.path().join("digest")).unwrap();
+    assert!(text.contains(&blake3::hash(&data(0, LENGTH)).to_hex().to_string()));
+    invoke(
+        &s,
+        dir.path(),
+        &["manifest", "verify", "--on", "s3://second", "digest", "."],
+        0,
+    );
+}
+
+#[test]
+fn local_and_s3_use_original_mtime_and_hash_content() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare");
+    let tree = dir.path().join("tree/dir");
+    std::fs::create_dir_all(&tree).unwrap();
+    let p = tree.join("blob");
+    std::fs::write(&p, data(0, LENGTH)).unwrap();
+    std::fs::File::open(&p)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(100))
+        .unwrap();
+    invoke(
+        &s,
+        dir.path(),
+        &["diff", "tree", "--to", "s3://bucket", "."],
+        0,
+    );
+    assert!(s.gate.0.load(Ordering::SeqCst) && !s.gate.1.load(Ordering::SeqCst));
+    invoke(
+        &s,
+        dir.path(),
+        &[
+            "diff",
+            "--compare",
+            "hash",
+            "tree",
+            "--to",
+            "s3://bucket",
+            ".",
+        ],
+        0,
+    );
+    let shell = dir.path().join("remote-shell");
+    executable::write_executable(
+        &shell,
+        br#"#!/bin/sh
+for last do :; done
+exec /bin/sh -c "$last"
+"#,
+        0o755,
+    );
+    invoke(
+        &s,
+        dir.path(),
+        &[
+            "diff",
+            "--compare",
+            "hash",
+            "--from",
+            "server",
+            "tree",
+            "--to",
+            "s3://bucket",
+            ".",
+            "--rsh",
+            shell.to_str().unwrap(),
+            "--no-tcp",
+            "--syq-path",
+            env!("CARGO_BIN_EXE_syq"),
+        ],
+        0,
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .write_all(b"changed")
+        .unwrap();
+    invoke(
+        &s,
+        dir.path(),
+        &[
+            "diff",
+            "--compare",
+            "hash",
+            "--from",
+            "s3://bucket",
+            ".",
+            "tree",
+        ],
+        1,
+    );
+    std::fs::write(&p, b"short").unwrap();
+    s.gate.0.store(false, Ordering::SeqCst);
+    invoke(
+        &s,
+        dir.path(),
+        &["diff", "--from", "s3://bucket", ".", "tree"],
+        1,
+    );
+    assert!(!s.gate.0.load(Ordering::SeqCst));
+}
+
+#[test]
+fn invalid_s3_range_is_operational_error_and_leaves_no_manifest() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-bad-range");
+    invoke(
+        &s,
+        dir.path(),
+        &[
+            "manifest",
+            "create",
+            "--on",
+            "s3://bucket",
+            "incomplete",
+            ".",
+        ],
+        2,
+    );
+    assert!(!dir.path().join("incomplete").exists());
+}
+
+#[test]
+fn same_s3_listing_can_describe_a_symlink_and_a_regular_file() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-kind");
+    let endpoints = ["--from", "s3://first", ".", "--to", "s3://second", "."];
+    invoke(&s, dir.path(), &[&["diff"][..], &endpoints].concat(), 0);
+    assert!(!s.gate.0.load(Ordering::SeqCst) && !s.gate.1.load(Ordering::SeqCst));
+    for cmd in [
+        &["diff", "--compare", "blake3"][..],
+        &["diff", "--compare", "blake3,rehash"][..],
+    ] {
+        let out = invoke(&s, dir.path(), &[cmd, &endpoints].concat(), 1);
+        assert_eq!(out.stdout, b"kind-changed\tdir/blob\n");
+    }
+}
+
+#[test]
+fn matching_mixed_files_issue_heads_concurrently_with_one_cpu_worker() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-head-batch");
+    let tree = dir.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    for name in ["a", "b"] {
+        let p = tree.join(name);
+        std::fs::write(&p, b"x").unwrap();
+        std::fs::File::open(p)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(100))
+            .unwrap();
+    }
+    invoke(
+        &s,
+        dir.path(),
+        &["diff", "tree", "--to", "s3://bucket", "."],
+        0,
+    );
+    assert!(s.gate.1.load(Ordering::SeqCst));
+}
+
+#[test]
+fn one_object_issues_more_than_four_ranges_before_first_tail_read_finishes() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-wide-ranges");
+    invoke(
+        &s,
+        dir.path(),
+        &["manifest", "create", "--on", "s3://bucket", "digest", "."],
+        0,
+    );
+    assert!(s.gate.1.load(Ordering::SeqCst));
+    let manifest = std::fs::read_to_string(dir.path().join("digest")).unwrap();
+    assert!(manifest.contains(blake3::hash(&data(0, (24 << 20) + 17)).to_hex().as_str()));
+}
+
+#[test]
+fn custom_endpoint_out_of_order_across_pages_is_an_error() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-out-of-order");
+    std::fs::create_dir(dir.path().join("empty")).unwrap();
+    let out = invoke(
+        &s,
+        dir.path(),
+        &["diff", "empty", "--to", "s3://bucket", "."],
+        2,
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("out-of-order S3 key"));
+}
+
+#[test]
+fn custom_endpoint_hashes_a_page_before_requesting_the_next() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-page-stream");
+    invoke(
+        &s,
+        dir.path(),
+        &["manifest", "create", "--on", "s3://bucket", "digest", "."],
+        0,
+    );
+    assert!(s.gate.1.load(Ordering::SeqCst));
+}
+
+#[test]
+fn diff_scopes_two_storage_services_and_manifest_uses_its_endpoint_prefix() {
+    let dir = test_support::tempdir().unwrap();
+    let src = Server::start("compare-prefix-src");
+    let dst = Server::start("compare-prefix-dst");
+    let run = |args: &[&str], services: &[(&str, &Server)], code| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.args(args);
+        for (prefix, server) in services {
+            command.args(["--s3-endpoint", &format!("{prefix}={}", server.address)]);
+        }
+        let output = command
+            .env("SYQ_S3_ACCESS_KEY_ID", "src=src-key|dst=dst-key|r2=dst-key")
+            .env("SYQ_S3_SECRET_ACCESS_KEY", "src=A|dst=B|r2=B")
+            .env("SYQ_S3_REGION", "src=us-east-1|dst=us-west-2|r2=us-west-2")
+            .env("SYQ_S3_HEADER", "src=X-Syq-Service: src|dst=X-Syq-Service: dst|r2=X-Syq-Service: dst|src=X-Tigris-Consistent: true|dst=X-Tigris-Consistent: true|r2=X-Tigris-Consistent: true")
+            .env("AWS_ACCESS_KEY_ID", "ambient-key")
+            .env("AWS_SECRET_ACCESS_KEY", "ambient-secret")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .current_dir(dir.path())
+            .capture_output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    let services = [("src", &src), ("dst", &dst)];
+    let diff = [
+        "diff",
+        "--from",
+        "src://bucket/sub",
+        "--to",
+        "dst://bucket/sub",
+    ];
+    run(&diff, &services, 0);
+    for s in [&src, &dst] {
+        assert!(s.requests.load(Ordering::SeqCst) > 0);
+        assert!(!s.gate.0.load(Ordering::SeqCst) && !s.gate.1.load(Ordering::SeqCst));
+    }
+    run(&[&diff[..], &["--compare", "hash"]].concat(), &services, 0);
+    for s in [&src, &dst] {
+        // Small objects skip HEAD and read metadata + body in one GET.
+        assert!(!s.gate.0.load(Ordering::SeqCst) && s.gate.1.load(Ordering::SeqCst));
+    }
+    let out = run(
+        &[&diff[..], &["--compare", "hash,rehash"]].concat(),
+        &services,
+        1,
+    );
+    assert_eq!(out.stdout, b"modified\tfile\n");
+    let r2 = [("r2", &dst)];
+    for action in ["create", "verify"] {
+        run(
+            &["manifest", action, "inventory", "--on", "r2://bucket/sub"],
+            &r2,
+            0,
+        );
+    }
+    let out = run(
+        &[
+            "manifest",
+            "verify",
+            "inventory",
+            "--on",
+            "r2://bucket/sub",
+            "--compare",
+            "rehash",
+        ],
+        &r2,
+        1,
+    );
+    assert_eq!(out.stdout, b"hash-mismatch\tfile\n");
+    run(
+        &[
+            "manifest",
+            "create",
+            "sha",
+            "--on",
+            "r2://bucket/sub",
+            "--compare",
+            "sha256",
+        ],
+        &r2,
+        0,
+    );
+    run(
+        &[
+            "manifest",
+            "verify",
+            "sha",
+            "--on",
+            "r2://bucket/sub",
+            "--compare",
+            "hash,rehash",
+        ],
+        &r2,
+        0,
+    );
+}
+
+#[test]
+fn small_objects_skip_head_while_large_stored_hashes_skip_get() {
+    let dir = test_support::tempdir().unwrap();
+    let small = Server::start("compare-small-foreign");
+    invoke(
+        &small,
+        dir.path(),
+        &["manifest", "create", "small.ndjson", "--on", "s3://bucket"],
+        0,
+    );
+    assert!(!small.gate.0.load(Ordering::SeqCst) && small.gate.1.load(Ordering::SeqCst));
+    let manifest = std::fs::read_to_string(dir.path().join("small.ndjson")).unwrap();
+    assert!(manifest.contains(&blake3::hash(b"hello").to_hex().to_string()));
+
+    let large = Server::start("compare-large-stored");
+    invoke(
+        &large,
+        dir.path(),
+        &["manifest", "create", "large.ndjson", "--on", "s3://bucket"],
+        0,
+    );
+    assert!(large.gate.0.load(Ordering::SeqCst) && !large.gate.1.load(Ordering::SeqCst));
+    let manifest = std::fs::read_to_string(dir.path().join("large.ndjson")).unwrap();
+    assert!(manifest.contains(&"0".repeat(64)));
+}

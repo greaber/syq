@@ -77,6 +77,9 @@ impl Bucket {
     }
 
     fn find(&self, temp: &Path, args: &[&str]) -> Output {
+        self.run(temp, args, false)
+    }
+    fn run(&self, temp: &Path, args: &[&str], ordered: bool) -> Output {
         Command::new(env!("CARGO_BIN_EXE_syq"))
             .args(args)
             .args([
@@ -93,7 +96,10 @@ impl Bucket {
             .env_remove("AWS_PROFILE")
             .env_remove("AWS_ENDPOINT_URL")
             .env_remove("AWS_ENDPOINT_URL_S3")
-            .env_remove("SYQ_TEST_S3_DIVIDE_LISTINGS")
+            .env(
+                "SYQ_TEST_S3_DIVIDE_LISTINGS",
+                if ordered { "1" } else { "0" },
+            )
             .env("AWS_CONFIG_FILE", temp.join("no-config"))
             .env("AWS_SHARED_CREDENTIALS_FILE", temp.join("no-credentials"))
             .env("AWS_EC2_METADATA_DISABLED", "true")
@@ -267,7 +273,14 @@ fn serve_bucket(
             None => items.push((key.clone(), false)),
         }
     }
-    let start: usize = token.map_or(0, |token| token.parse().unwrap());
+    let start: usize = token.map_or_else(
+        || {
+            query
+                .get("start-after")
+                .map_or(0, |lower| items.partition_point(|(key, _)| key <= lower))
+        },
+        |token| token.parse().unwrap(),
+    );
     let end = items.len().min(start + max);
     let truncated = end < items.len();
     let encode =
@@ -1492,4 +1505,50 @@ fn a_limit_stops_listing_while_lookups_are_pending() {
     assert_eq!(printed(&output), ["k/00"]);
     let requests = bucket.take();
     assert_eq!(requests, ["LIST ", "TAGS k/00"], "{requests:?}");
+}
+
+#[test]
+fn diff_streams_byte_order_across_pages_and_parallel_shards() {
+    let temp = test_support::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("empty")).unwrap();
+    let keys = [
+        ("-", "first"),
+        ("0-", "0"),
+        ("0/f", "1"),
+        ("6/x", "2"),
+        ("A", "3"),
+        ("C", "4"),
+        ("deep/", ""),
+        ("z", "5"),
+    ];
+    let args = ["diff", "--from", "s3://bucket", ".", "empty"];
+    let bucket = Bucket::start(
+        &keys,
+        Faults {
+            page: Some(1),
+            list_only: true,
+            ..Default::default()
+        },
+    );
+    let out = bucket.run(temp.path(), &args, true);
+    assert_eq!(out.status.code(), Some(1), "{}", output_text(&out));
+    let names = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        names
+            .lines()
+            .map(|l| l.strip_prefix("only-left\t").unwrap())
+            .collect::<Vec<_>>(),
+        ["-", "0", "0-", "0/f", "6", "6/x", "A", "C", "deep", "z"]
+    );
+    assert!(!bucket.take().iter().any(|r| r.starts_with("HEAD")));
+    let incomplete = Bucket::start(
+        &keys,
+        Faults {
+            partial: true,
+            page: Some(1),
+            ..Default::default()
+        },
+    );
+    let out = incomplete.run(temp.path(), &args, true);
+    assert_eq!(out.status.code(), Some(2), "{}", output_text(&out));
 }

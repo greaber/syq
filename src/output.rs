@@ -264,6 +264,25 @@ pub(crate) fn exit_on_error(error: &anyhow::Error, code: i32, context: &str) -> 
     exit(code)
 }
 
+/// A comparison reserves status 1 for differences. Incomplete output,
+/// including a closed pipe, cannot certify that the trees matched.
+pub(crate) fn exit_comparison_error(error: &anyhow::Error) -> ! {
+    if STREAM_ENDED.load(Relaxed) {
+        exit(2);
+    }
+    // The local resolver and wire errors use advice shared with cp. These
+    // comparison commands expose a single follow option for both endpoints.
+    if let Some(prefix) =
+        format!("{error:#}").strip_suffix(crate::rooted::OPERATOR_SYMLINK_FOLLOW_ADVICE)
+    {
+        emit_diagnostic(format_args!(
+            "syq: {prefix}pass --follow to follow symlinks in the paths you give"
+        ));
+        exit(2);
+    }
+    exit_on_error(error, 2, "syq")
+}
+
 /// Pass another process's human output through to ours. After a write
 /// fails, keep reading and drop the rest. Closing the pipe instead would fail
 /// the other process's writes, and an OpenSSH client that cannot write a
