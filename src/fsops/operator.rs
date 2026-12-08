@@ -101,7 +101,7 @@ pub(crate) fn prepare_destination_path(
         OperatorResolver::resolve_process_with_search(
             path.as_os_str().as_bytes(),
             symlink_policy,
-            OperatorFinalComponent::Entry {
+            OperatorFinalComponent::UnpinnedEntry {
                 follow_symlink: false,
             },
             true,
@@ -124,7 +124,7 @@ pub(crate) fn prepare_destination_path_beneath(
     prepare_resolved_path(create_missing, access, |search| {
         resolver.resolve_with_search(
             relative,
-            OperatorFinalComponent::Entry {
+            OperatorFinalComponent::UnpinnedEntry {
                 follow_symlink: false,
             },
             true,
@@ -798,7 +798,7 @@ pub(super) fn resolve_operator_entry(
                 follow_symlink: follow_final_symlink,
             }
         } else {
-            OperatorFinalComponent::Entry {
+            OperatorFinalComponent::UnpinnedEntry {
                 follow_symlink: follow_final_symlink,
             }
         },

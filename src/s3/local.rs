@@ -627,7 +627,7 @@ impl Destination {
         let final_component = if args.native.placement == Placement::Into {
             OperatorFinalComponent::Directory
         } else {
-            OperatorFinalComponent::Entry {
+            OperatorFinalComponent::UnpinnedEntry {
                 follow_symlink: false,
             }
         };

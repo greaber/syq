@@ -145,7 +145,7 @@ fn resolve_destination(
         if placement.name.is_some() {
             OperatorFinalComponent::Directory
         } else {
-            OperatorFinalComponent::Entry {
+            OperatorFinalComponent::UnpinnedEntry {
                 follow_symlink: false,
             }
         },
@@ -187,7 +187,7 @@ fn resolve_destination(
     };
     OperatorResolver::beneath(&directory, true, policy)?.resolve(
         name,
-        OperatorFinalComponent::Entry {
+        OperatorFinalComponent::UnpinnedEntry {
             follow_symlink: false,
         },
         true,
