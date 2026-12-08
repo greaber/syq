@@ -106,7 +106,7 @@ fn general_purpose_bucket(bucket: &str) -> bool {
 /// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/privatelink-interface-endpoints.html).
 /// Hosts that already name a bucket, access points, Object Lambda, Outposts,
 /// directory buckets (`s3express`) and multi-Region access points are not.
-fn aws_endpoint(endpoint: &str) -> bool {
+pub(super) fn aws_endpoint(endpoint: &str) -> bool {
     let Ok(url) = url::Url::parse(endpoint) else {
         return false;
     };

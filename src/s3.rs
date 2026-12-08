@@ -107,6 +107,56 @@ pub(crate) struct Flags {
     s3_retries: Vec<prefix::ScopedRetries>,
 }
 
+impl From<Flags> for prefix::Given {
+    fn from(flags: Flags) -> Self {
+        Self {
+            endpoint: flags.s3_endpoint,
+            region: flags.s3_region,
+            profile: flags.s3_profile,
+            retries: flags.s3_retries,
+            headers: flags.s3_header,
+            write_headers: Vec::new(),
+        }
+    }
+}
+
+impl Flags {
+    /// Resolve both sides together so scoped options and credentials name
+    /// exactly the same services as they do for a copy.
+    pub(crate) fn comparison_options(
+        self,
+        endpoints: [Option<&str>; 2],
+    ) -> Result<[Option<Options>; 2]> {
+        let parse = |ep: Option<&str>| {
+            ep.filter(|s| prefix::is_storage(s))
+                .map(prefix::Endpoint::parse)
+                .transpose()
+        };
+        let endpoints = [parse(endpoints[0])?, parse(endpoints[1])?];
+        let mut prefixes: Vec<_> = endpoints
+            .iter()
+            .flatten()
+            .map(|ep| ep.prefix.as_str())
+            .collect();
+        prefixes.dedup();
+        if prefixes.is_empty() {
+            anyhow::ensure!(
+                self.s3_endpoint.is_empty()
+                    && self.s3_region.is_empty()
+                    && self.s3_profile.is_empty()
+                    && self.s3_retries.is_empty()
+                    && self.s3_header.is_empty(),
+                "S3 options require a PREFIX://BUCKET endpoint"
+            );
+            return Ok([None, None]);
+        }
+        let resolved = prefix::resolve(&self.into(), &prefixes, &|name| std::env::var_os(name))?;
+        Ok(endpoints.map(|ep| {
+            ep.map(|ep| Options::for_bucket(ep.bucket, resolved.get(&ep.prefix).clone()))
+        }))
+    }
+}
+
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DirectoryMarkers {
     /// Create 0-byte dir/ markers for every copied directory (preserves empty directories and directory metadata)
@@ -245,6 +295,29 @@ pub(crate) struct Options {
     pub source_service: Option<Box<prefix::Service>>,
 }
 impl Options {
+    fn for_bucket(bucket: String, service: prefix::Service) -> Self {
+        Self {
+            source_version: None,
+            bucket,
+            route: Route::Download,
+            endpoint: service.endpoint,
+            region: service.region,
+            profile: service.profile,
+            headers: service.headers,
+            write_headers: service.write_headers,
+            automatic_concurrency: true,
+            automatic_part_size: true,
+            concurrency: 64,
+            part_size: 16 << 20,
+            retries: service.retries.unwrap_or(DEFAULT_RETRIES),
+            directory_markers: DirectoryMarkers::default(),
+            extra_destination_paths: Vec::new(),
+            prefix: service.prefix,
+            credentials: service.credentials,
+            source_service: None,
+        }
+    }
+
     /// Settings for a client of the source bucket in a copy between two
     /// prefixes, which reads objects as a download does.
     pub fn for_source(&self) -> Option<Self> {
@@ -491,12 +564,8 @@ impl Options {
             }
         }
         let given = prefix::Given {
-            endpoint: flags.s3_endpoint,
-            region: flags.s3_region,
-            profile: flags.s3_profile,
-            retries: flags.s3_retries,
-            headers: flags.s3_header,
             write_headers: given_write_headers,
+            ..flags.into()
         };
         let resolved = prefix::resolve(&given, &prefixes, env)?;
         if (server || started_elsewhere || explicit("auth_from"))
@@ -556,23 +625,14 @@ impl Options {
         };
         Ok(Some(Self {
             source_version,
-            bucket: main.bucket.clone(),
             route,
-            endpoint: service.endpoint,
-            region: service.region,
-            profile: service.profile,
-            headers: service.headers,
-            write_headers: service.write_headers,
+            source_service,
+            directory_markers,
             automatic_concurrency: tuning.s3_part_workers.is_none(),
             automatic_part_size: tuning.s3_part_size.is_none(),
             concurrency,
             part_size,
-            retries: service.retries.unwrap_or(DEFAULT_RETRIES),
-            directory_markers,
-            extra_destination_paths: Vec::new(),
-            prefix: service.prefix,
-            credentials: service.credentials,
-            source_service,
+            ..Self::for_bucket(main.bucket.clone(), service)
         }))
     }
 }

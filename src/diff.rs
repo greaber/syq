@@ -70,10 +70,19 @@ pub(crate) struct Operand {
     pub(crate) directory: bool,
 }
 
-pub(crate) enum Operation {
-    Pair(Box<Operand>),
+pub(crate) enum Operation<T = Box<Operand>> {
+    Pair(T),
     Write(PathBuf),
     Check(PathBuf),
+}
+
+impl<T> Operation<T> {
+    pub(crate) fn other_tree(&self) -> Option<&T> {
+        match self {
+            Self::Pair(tree) => Some(tree),
+            Self::Write(_) | Self::Check(_) => None,
+        }
+    }
 }
 
 pub(crate) struct Comparison {
@@ -82,8 +91,7 @@ pub(crate) struct Comparison {
     pub(crate) mode: Mode,
     pub(crate) algorithm: Option<HashAlgorithm>,
     pub(crate) json: bool,
-    pub(crate) summary: bool,
-    pub(crate) strict: bool,
+    pub(crate) rehash: bool,
 }
 
 impl Operand {
@@ -92,7 +100,7 @@ impl Operand {
         scope: &'scope std::thread::Scope<'scope, '_>,
         mode: Mode,
         algorithm: HashAlgorithm,
-        strict: bool,
+        rehash: bool,
         manifest_parent: Option<(u64, u64)>,
     ) -> Result<impl Iterator<Item = Result<Entry>> + 'scope> {
         let (tx, rx) = std::sync::mpsc::sync_channel(256);
@@ -104,7 +112,7 @@ impl Operand {
                         .map_err(|_| anyhow::anyhow!("comparison ended"))
                 };
                 if self.args.storage.options.is_some() {
-                    crate::s3::compare::scan(self, mode, algorithm, strict, send)
+                    crate::s3::compare::scan(self, mode, algorithm, rehash, send)
                 } else {
                     filesystem::scan(self, mode, algorithm, manifest_parent, send)
                 }
@@ -131,11 +139,12 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
         mode,
         algorithm,
         json,
-        summary,
-        strict,
+        rehash,
     } = crate::cli::compare::parse(name, argv)?;
     if left.args.native.locations[0].is_remote()
-        || matches!(&operation,Operation::Pair(other) if other.args.native.locations[0].is_remote())
+        || operation
+            .other_tree()
+            .is_some_and(|other| other.args.native.locations[0].is_remote())
     {
         crate::agent_socket::repair_from_tmux();
     }
@@ -156,11 +165,11 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
     std::thread::scope(|scope| {
         if let Operation::Write(path) = &operation {
             manifest::write(path, &left, algorithm, |parent| {
-                left.stream(scope, mode, algorithm, strict, parent)
+                left.stream(scope, mode, algorithm, rehash, parent)
             })?;
             return Ok(0);
         }
-        let a = left.stream(scope, mode, algorithm, strict, None)?;
+        let a = left.stream(scope, mode, algorithm, rehash, None)?;
         let mut out = BufWriter::new(crate::output::command_stdout());
         let check = manifest.is_some();
         let emit = |change: merge::Change, path: &[u8]| -> Result<()> {
@@ -174,32 +183,23 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
                 (_, merge::Change::Kind) => "kind-changed",
                 _ => "modified",
             };
-            if !summary {
-                if json {
-                    serde_json::to_writer(
-                        &mut out,
-                        &serde_json::json!({"status":status,"path":crate::results::tagged(path)}),
-                    )?;
-                    writeln!(out)?;
-                } else {
-                    writeln!(out, "{status}\t{}", display(path))?;
-                }
+            if json {
+                serde_json::to_writer(
+                    &mut out,
+                    &serde_json::json!({"status":status,"path":crate::results::tagged(path)}),
+                )?;
+                writeln!(out)?;
+            } else {
+                writeln!(out, "{status}\t{}", display(path))?;
             }
             Ok(())
         };
         let count = if let Operation::Pair(other) = &operation {
-            let b = other.stream(scope, mode, algorithm, strict, None)?;
+            let b = other.stream(scope, mode, algorithm, rehash, None)?;
             merge::compare(a, b, mode, emit)?
         } else {
             merge::compare(manifest.context("missing manifest")?, a, mode, emit)?
         };
-        if summary {
-            if json {
-                writeln!(out, "{}", serde_json::json!({"differences":count}))?;
-            } else {
-                writeln!(out, "{count} differences")?;
-            }
-        }
         out.flush()?;
         Ok(i32::from(count > 0))
     })

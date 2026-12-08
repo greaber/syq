@@ -29,8 +29,8 @@ fn metadata_content_and_output_status() {
     run(&t, &["diff", "one", "two"], 0);
     set_mtime(&t.path("two/a/f"), 6);
     run(&t, &["diff", "--srcs-in", "one", "--into", "two"], 1);
-    run(&t, &["diff", "--hash", "one", "two"], 0);
-    run(&t, &["diff", "--size-only", "one", "two"], 0);
+    run(&t, &["diff", "--compare", "hash", "one", "two"], 0);
+    run(&t, &["diff", "--compare", "size", "one", "two"], 0);
     write(&t.path("two/a-"), b"new");
     write(&t.path("one/a/left"), b"L");
     write(&t.path("two/right"), b"R");
@@ -38,7 +38,17 @@ fn metadata_content_and_output_status() {
     fs::create_dir(t.path("two/link")).unwrap();
     let out = run(
         &t,
-        &["verify", "-C", ".", "one", "--as", "two", "--json"],
+        &[
+            "diff",
+            "--compare",
+            "hash",
+            "-C",
+            ".",
+            "one",
+            "--as",
+            "two",
+            "--json",
+        ],
         1,
     );
     let rows: Vec<serde_json::Value> = String::from_utf8(out.stdout)
@@ -64,11 +74,6 @@ fn metadata_content_and_output_status() {
             ("only-right", "right")
         ]
     );
-    let out = run(&t, &["verify", "--summary", "--json", "one", "two"], 1);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["differences"],
-        4
-    );
     run(
         &t,
         &[
@@ -77,7 +82,8 @@ fn metadata_content_and_output_status() {
             "src.path = 'a/f'",
             "--ignore",
             "link",
-            "--hash",
+            "--compare",
+            "hash",
             "one",
             "two",
         ],
@@ -87,7 +93,9 @@ fn metadata_content_and_output_status() {
     run(
         &t,
         &[
-            "verify",
+            "diff",
+            "--compare",
+            "hash",
             "--ignore-from",
             "rules",
             "--ignore",
@@ -99,14 +107,23 @@ fn metadata_content_and_output_status() {
     );
     run(
         &t,
-        &["diff", "--hash", "--ignore", "a-", "one/a-", "two/a-"],
+        &[
+            "diff",
+            "--compare",
+            "hash",
+            "--ignore",
+            "a-",
+            "one/a-",
+            "two/a-",
+        ],
         0,
     );
     run(
         &t,
         &[
             "diff",
-            "--hash",
+            "--compare",
+            "hash",
             "--where",
             "src.path = 'a-'",
             "one/a-",
@@ -115,7 +132,19 @@ fn metadata_content_and_output_status() {
         1,
     );
     run(&t, &["diff", "missing", "one"], 2);
-    run(&t, &["diff", "--hash", "--size-only", "one", "two"], 2);
+    run(
+        &t,
+        &[
+            "diff",
+            "--compare",
+            "hash",
+            "--compare",
+            "size",
+            "one",
+            "two",
+        ],
+        2,
+    );
 }
 
 #[test]
@@ -125,14 +154,7 @@ fn streaming_manifest_detects_changes_and_truncation() {
     write(&t.path("src/big"), &data);
     write(&t.path("src/other"), b"other");
     for algo in ["blake3", "sha256"] {
-        let args = [
-            "verify",
-            "--write-manifest",
-            algo,
-            "--hash-algorithm",
-            algo,
-            "src",
-        ];
+        let args = ["manifest", "create", algo, "--compare", algo, "src"];
         run(&t, &args, 0);
         let text = fs::read_to_string(t.path(algo)).unwrap();
         let digest = if algo == "sha256" {
@@ -144,27 +166,48 @@ fn streaming_manifest_detects_changes_and_truncation() {
             blake3::hash(&data).to_hex().to_string()
         };
         assert!(text.contains(&digest));
-        run(&t, &["verify", "--manifest", algo, "src"], 0);
+        run(&t, &["manifest", "verify", algo, "src"], 0);
+        for compare in ["rehash", "hash,rehash", &format!("{algo},rehash")] {
+            run(
+                &t,
+                &["manifest", "verify", algo, "src", "--compare", compare],
+                0,
+            );
+        }
+        let other = if algo == "sha256" { "blake3" } else { "sha256" };
+        let out = run(
+            &t,
+            &[
+                "manifest",
+                "verify",
+                algo,
+                "src",
+                "--compare",
+                &format!("{other},rehash"),
+            ],
+            2,
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("differs from manifest"));
         run(&t, &args, 2);
         let truncated = text.rsplit_once("{\"entries\"").unwrap().0;
         write(&t.path("cut"), truncated.as_bytes());
-        let error = run(&t, &["verify", "--manifest", "cut", "src"], 2);
+        let error = run(&t, &["manifest", "verify", "cut", "src"], 2);
         assert!(String::from_utf8_lossy(&error.stderr).contains("manifest line 5"));
     }
     write(&t.path("src/big"), b"short");
     write(&t.path("src/other"), b"still");
     write(&t.path("src/extra"), b"x");
-    let out = run(&t, &["verify", "--manifest", "blake3", "src"], 1);
+    let out = run(&t, &["manifest", "verify", "blake3", "src"], 1);
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
         "size-mismatch\tbig\nextra\textra\nhash-mismatch\tother\n"
     );
     fs::remove_file(t.path("src/big")).unwrap();
-    let out = run(&t, &["verify", "--manifest", "blake3", "src"], 1);
+    let out = run(&t, &["manifest", "verify", "blake3", "src"], 1);
     assert!(out.stdout.starts_with(b"missing\tbig\n"));
-    run(&t, &["verify", "--write-manifest", "src/out", "src"], 2);
+    run(&t, &["manifest", "create", "src/out", "src"], 2);
     assert!(!t.path("src/out").exists());
-    run(&t, &["verify", "--write-manifest", "invalid/.", "src"], 2);
+    run(&t, &["manifest", "create", "invalid/.", "src"], 2);
     assert!(!t.path("invalid").exists());
 }
 
@@ -209,7 +252,9 @@ sys.exit(p.wait())
     };
     symlink("one", t.path("remote-link")).unwrap();
     call(&[
-        "verify",
+        "diff",
+        "--compare",
+        "hash",
         "--follow",
         "--from",
         "left",
@@ -218,15 +263,8 @@ sys.exit(p.wait())
         "right",
         "two",
     ]);
-    call(&[
-        "verify",
-        "--on",
-        "left",
-        "--write-manifest",
-        "inventory",
-        "one",
-    ]);
-    call(&["verify", "--on", "right", "--manifest", "inventory", "two"]);
+    call(&["manifest", "create", "--on", "left", "inventory", "one"]);
+    call(&["manifest", "verify", "--on", "right", "inventory", "two"]);
     let counts = fs::read_to_string(t.path("frames")).unwrap();
     let bytes: usize = counts.lines().map(|s| s.parse::<usize>().unwrap()).sum();
     assert!((1..100_000).contains(&bytes), "helpers sent {bytes} bytes");
@@ -253,7 +291,7 @@ fn cold_file_with_unaligned_tail_has_the_sequential_blake3_digest() {
         libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
     }
     drop(file);
-    run(&t, &["verify", "--write-manifest", "inventory", "large"], 0);
+    run(&t, &["manifest", "create", "inventory", "large"], 0);
     let bytes = fs::read_to_string(t.path("inventory")).unwrap();
     assert!(bytes.contains(digest.finalize().to_hex().as_str()));
 }
@@ -265,47 +303,66 @@ fn follow_resolves_only_operand_links_and_preserves_printable_names() {
     fs::create_dir(t.path("other")).unwrap();
     symlink("tree", t.path("alias")).unwrap();
     symlink("missing", t.path("tree/dir/dangling")).unwrap();
-    for cmd in ["diff", "verify"] {
-        let out = run(&t, &[cmd, "alias/dir", "tree/dir"], 2);
+    for mode in ["metadata", "hash"] {
+        let out = run(&t, &["diff", "--compare", mode, "alias/dir", "tree/dir"], 2);
         let msg = String::from_utf8_lossy(&out.stderr);
         assert!(
             msg.contains("--follow") && !msg.contains("--follow-src"),
             "{msg}"
         );
-        run(&t, &[cmd, "--follow", "alias/dir", "tree/dir"], 0);
-        let out = run(&t, &[cmd, "alias/", "tree"], 2);
+        run(
+            &t,
+            &[
+                "diff",
+                "--compare",
+                mode,
+                "--follow",
+                "alias/dir",
+                "tree/dir",
+            ],
+            0,
+        );
+        let out = run(&t, &["diff", "--compare", mode, "alias/", "tree"], 2);
         let msg = String::from_utf8_lossy(&out.stderr);
         assert!(
             msg.contains("symlink") && msg.contains("--follow") && !msg.contains("--srcs-in"),
             "{msg}"
         );
-        run(&t, &[cmd, "--follow", "alias/", "tree"], 0);
+        run(
+            &t,
+            &["diff", "--compare", mode, "--follow", "alias/", "tree"],
+            0,
+        );
     }
     let out = run(&t, &["diff", "--follow", "alias/dir", "other"], 1);
     assert_eq!(out.stdout, b"only-left\tdangling\nonly-left\tit's.txt\n");
     run(
         &t,
-        &["verify", "--follow", "--write-manifest", "digest", "alias"],
+        &["manifest", "create", "--follow", "digest", "alias"],
         0,
     );
     symlink("digest", t.path("manifest-link")).unwrap();
     run(
         &t,
-        &["verify", "--follow", "--manifest", "manifest-link", "alias"],
+        &["manifest", "verify", "--follow", "manifest-link", "alias"],
         0,
     );
     run(
         &t,
-        &[
-            "verify",
-            "--follow",
-            "--write-manifest",
-            "tree/bad",
-            "alias",
-        ],
+        &["manifest", "create", "--follow", "tree/bad", "alias"],
         2,
     );
-    for flag in ["--checksum", "--hash-algo"] {
+    for flag in [
+        "--checksum",
+        "--hash-algo",
+        "--hash",
+        "--hash-algorithm",
+        "--strict",
+        "--summary",
+        "--size-only",
+        "--write-manifest",
+        "--manifest",
+    ] {
         run(&t, &["diff", flag, "tree", "tree"], 2);
     }
 }
@@ -319,8 +376,8 @@ fn existing_manifest_fails_before_contacting_the_endpoint() {
     let out = run(
         &t,
         &[
-            "verify",
-            "--write-manifest",
+            "manifest",
+            "create",
             "manifest",
             "--on",
             "host",
@@ -333,4 +390,26 @@ fn existing_manifest_fails_before_contacting_the_endpoint() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
     assert!(!t.path("contacted").exists());
     assert_eq!(fs::read(t.path("manifest")).unwrap(), b"original");
+}
+
+#[test]
+fn rejects_comparison_modes_outside_their_command() {
+    let t = Tmp::new();
+    for mode in ["metadata,rehash", "size,rehash", "rehash", "md5"] {
+        run(&t, &["diff", ".", ".", "--compare", mode], 2);
+    }
+    for action in ["create", "verify"] {
+        for mode in ["metadata", "size"] {
+            run(
+                &t,
+                &["manifest", action, "digest", ".", "--compare", mode],
+                2,
+            );
+        }
+    }
+    run(
+        &t,
+        &["manifest", "create", "digest", "--compare", "rehash"],
+        2,
+    );
 }

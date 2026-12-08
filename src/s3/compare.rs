@@ -90,11 +90,11 @@ impl Ranges {
 }
 
 impl Stored {
-    async fn inspect(&self, mode: Mode, algo: HashAlgorithm, strict: bool) -> Result<Value> {
+    async fn inspect(&self, mode: Mode, algo: HashAlgorithm, rehash: bool) -> Result<Value> {
         let s = &self.storage;
         let size = self.object.size;
         let ask = mode == Mode::Content
-            && !strict
+            && !rehash
             && algo == HashAlgorithm::Sha256
             && s.provider_checksums;
         let ranges = Ranges::new(size, s.budget.limit());
@@ -105,7 +105,7 @@ impl Stored {
         let part_size = ranges.part;
         // A body read gives us the metadata and the bytes of the very same
         // version. HEAD is useful only when its answer can avoid that read.
-        let (info, first) = if mode == Mode::Metadata || ask {
+        let (info, first) = if !rehash {
             let _slot = s.budget.acquire().await;
             let info = client::head_with_checksums(
                 &s.client,
@@ -139,10 +139,18 @@ impl Stored {
             };
             return Ok(Value::Symlink { target });
         }
+        let provider_digest = if ask { info.checksums.sha256 } else { None };
+        let stored_digest = info
+            .metadata
+            .as_ref()
+            .filter(|m| m.hash_algorithm == algo)
+            .and_then(|m| m.hash.as_deref());
         let digest = if mode != Mode::Content {
             None
-        } else if ask && info.checksums.sha256.is_some() {
-            info.checksums.sha256
+        } else if let Some(value) = provider_digest {
+            Some(value)
+        } else if let Some(value) = stored_digest.filter(|_| !rehash) {
+            Some(value.to_ascii_lowercase())
         } else {
             let _reservation = match reservation {
                 Some(permit) => permit,
@@ -271,7 +279,7 @@ struct Scan<'a> {
     storage: Arc<Storage>,
     mode: Mode,
     algorithm: HashAlgorithm,
-    strict: bool,
+    rehash: bool,
     policy: &'a Policy,
     ignore: Option<ignore::gitignore::Gitignore>,
 }
@@ -332,7 +340,7 @@ impl Scan<'_> {
         }
         let value = if self.mode == Mode::Content {
             stored
-                .inspect(self.mode, self.algorithm, self.strict)
+                .inspect(self.mode, self.algorithm, self.rehash)
                 .await?
         } else {
             Value::File(File {
@@ -463,7 +471,7 @@ pub(crate) fn scan(
     operand: &Operand,
     mode: Mode,
     algorithm: HashAlgorithm,
-    strict: bool,
+    rehash: bool,
     mut send: impl FnMut(Entry) -> Result<()>,
 ) -> Result<()> {
     let runtime = Arc::new(
@@ -502,7 +510,7 @@ pub(crate) fn scan(
         let scan = Scan {
             mode,
             algorithm,
-            strict,
+            rehash,
             policy: &args.selection.expressions,
             ignore: crate::scan::build_ignore(&args.selection.ignore_lines)?,
             storage: Arc::new(Storage {
@@ -512,7 +520,10 @@ pub(crate) fn scan(
                 budget,
                 range_memory: tokio::sync::Semaphore::new(RANGE_MEMORY_MIB as usize),
                 checksum_unsupported: Default::default(),
-                provider_checksums: options.endpoint.is_none(),
+                provider_checksums: options
+                    .endpoint
+                    .as_deref()
+                    .is_none_or(listing::aws_endpoint),
             }),
         };
         if !base.is_empty() && crate::native_find::root_display(path).is_empty() {

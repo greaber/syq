@@ -409,7 +409,7 @@ fn run() {
             }
         }
     }
-    if let Some(name @ ("diff" | "verify")) = argv.get(1).and_then(|arg| arg.to_str()) {
+    if let Some(name @ ("diff" | "manifest")) = argv.get(1).and_then(|arg| arg.to_str()) {
         fsops::reserve_startup_descriptors();
         match diff::run(name, &argv[2..]) {
             Ok(code) => crate::output::exit(code),

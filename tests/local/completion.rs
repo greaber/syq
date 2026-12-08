@@ -236,7 +236,7 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
             "exec",
             "rm",
             "diff",
-            "verify",
+            "manifest",
             "find",
             "ls",
             "map",
@@ -250,6 +250,13 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
             "--self-update",
         ],
     );
+    assert_completion_candidates(&t, &["syq", "manifest", ""], &["create", "verify", "help"]);
+    assert_completion_candidates(
+        &t,
+        &["syq", "manifest", "verify", "--compare", "sha"],
+        &["sha256,rehash"],
+    );
+    assert_completion_candidates(&t, &["syq", "diff", "--compare", "si"], &["size"]);
     assert_completion_candidates(&t, &["syq", "doctor", "--path", "sc"], &["scope/"]);
     assert_completion_candidates(
         &t,

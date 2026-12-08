@@ -27,7 +27,7 @@ syq --self-update
 | [`rm`](rm.md) | Remove selected files and directory trees |
 | [`clean-partials`](clean-partials.md) | Delete partial files that interrupted syq copies left in directory trees |
 | [`diff`](diff.md) | Compare two files or directory trees |
-| [`verify`](verify.md) | Verify file contents against another tree or a manifest |
+| [`manifest`](manifest.md) | Create or verify a portable file manifest |
 | [`find`](find.md) | List files and directories beneath paths, locally, over SSH, or in S3 |
 | [`ls`](ls.md) | List the entries directly in a directory (find --depth 1) |
 | [`map`](map.md) | Print source-to-destination mappings as NDJSON |

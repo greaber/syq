@@ -1304,7 +1304,7 @@ pub(crate) fn command_for_completion(name: &str) -> Option<clap::Command> {
         "find" => Some(find_command(false)),
         "ls" => Some(find_command(true)),
         "mv" => Some(mv::command()),
-        "diff" | "verify" => Some(compare::command(name)),
+        "diff" | "manifest" => Some(compare::command(name)),
         _ => None,
     }
 }

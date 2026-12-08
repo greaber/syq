@@ -533,12 +533,12 @@ fn candidates(index: usize, words: &[OsString]) -> Result<Vec<Candidate>> {
     };
     let args_before = &words[2..index];
     match command {
-        "completion" | "persist" | "receiver" | "exec" | "ssh" | "tuning-cache" | "doctor" => {
-            management_candidates(command, args_before, current)
-        }
+        "completion" | "persist" | "receiver" | "exec" | "ssh" | "tuning-cache" | "doctor"
+        | "manifest" => management_candidates(command, args_before, current),
         "help" => Ok(help_candidates(args_before, current)),
-        "cp" | "mv" | "rm" | "clean-partials" | "map" | "diff" | "verify" | "find" | "ls"
-        | "rsync" => filesystem_command_candidates(command, args_before, current),
+        "cp" | "mv" | "rm" | "clean-partials" | "map" | "diff" | "find" | "ls" | "rsync" => {
+            filesystem_command_candidates(command, args_before, current)
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -684,7 +684,7 @@ fn root_candidates(current: &[u8]) -> Vec<Candidate> {
         "rm",
         "clean-partials",
         "diff",
-        "verify",
+        "manifest",
         "find",
         "ls",
         "map",
@@ -820,6 +820,20 @@ fn management_candidates(
         return Ok(subcommands);
     }
     match (command, meta.get_name()) {
+        ("manifest", "create" | "verify") => {
+            if context.positional_count == 0 {
+                Ok(local_path_candidates_at(
+                    current,
+                    false,
+                    None,
+                    path_policy(command, &context.options, true, true),
+                ))
+            } else if context.positional_count == 1 && !context.present.contains("srcs_in") {
+                complete_path_for(command, &context.options, current, true, false)
+            } else {
+                Ok(Vec::new())
+            }
+        }
         ("completion", "forget") => Ok(endpoint_candidates(current, EndpointSyntax::Native, None)),
         ("persist", "auth-from") => Ok(auth_from_candidates(
             current,
@@ -1155,11 +1169,11 @@ fn filesystem_command_candidates(
         }
     }
     match command {
-        "diff" | "verify" => {
+        "diff" => {
             if context.selector_count == 0 {
                 complete_path_for(command, &context.options, current, true, false)
             } else if context.selector_count == 1
-                && !["into", "as_path", "manifest", "write_manifest"]
+                && !["into", "as_path"]
                     .iter()
                     .any(|id| context.present.contains(*id))
             {
@@ -1264,16 +1278,9 @@ fn value_completion(
             }),
             _ => None,
         },
-        "diff" | "verify" if matches!(option, b"--manifest" | b"--write-manifest") => {
-            Some(ValueCompletion::LocalPath {
-                directories_only: false,
-            })
-        }
-        "diff" | "verify" if option == b"--to" => {
-            Some(ValueCompletion::Endpoint(EndpointSyntax::Native))
-        }
-        "verify" if option == b"--on" => Some(ValueCompletion::Endpoint(EndpointSyntax::Native)),
-        "cp" | "mv" | "diff" | "verify" => match option {
+        "diff" if option == b"--to" => Some(ValueCompletion::Endpoint(EndpointSyntax::Native)),
+        "manifest" if option == b"--on" => Some(ValueCompletion::Endpoint(EndpointSyntax::Native)),
+        "cp" | "mv" | "diff" | "manifest" => match option {
             b"--from" => Some(ValueCompletion::Endpoint(EndpointSyntax::Native)),
             b"--to" => Some(ValueCompletion::NamedOrSshDestination),
             b"--auth-from" => Some(ValueCompletion::AuthFrom),
@@ -1521,7 +1528,7 @@ fn complete_path_for(
             path_policy(command, args, false, true),
         ));
     };
-    if endpoint_text.starts_with("s3://") {
+    if crate::s3::prefix::is_storage(endpoint_text) {
         // S3 keys are not SSH paths. Tab must not open an SSH connection or
         // start a credential-provider process just to complete an object key.
         return Ok(Vec::new());
@@ -1566,9 +1573,10 @@ fn complete_source_path(
     let base = if apply_base { source_base(args) } else { None };
     let Some(endpoint_text) = find_option_value(
         args,
-        if matches!(command, "rm" | "clean-partials" | "find" | "ls")
-            || (command == "verify" && find_option_value(args, b"--on").is_some())
-        {
+        if matches!(
+            command,
+            "rm" | "clean-partials" | "find" | "ls" | "manifest"
+        ) {
             b"--on"
         } else {
             b"--from"
@@ -1581,7 +1589,7 @@ fn complete_source_path(
             policy,
         ));
     };
-    if endpoint_text.starts_with("s3://") {
+    if crate::s3::prefix::is_storage(endpoint_text) {
         // S3 keys are not SSH paths. Tab must not open an SSH connection or
         // start a credential-provider process just to complete an object key.
         return Ok(Vec::new());

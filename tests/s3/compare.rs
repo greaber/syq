@@ -14,6 +14,46 @@ pub(super) fn serve(
     headers: &HashMap<String, String>,
     gate: &(AtomicBool, AtomicBool),
 ) {
+    if let Some(side) = fault.strip_prefix("compare-prefix-") {
+        let url = url::Url::parse(&format!("http://fixture{target}")).unwrap();
+        let credential = format!("Credential={side}-key/");
+        assert!(
+            headers["authorization"].contains(&credential),
+            "wrong signing key for {side}"
+        );
+        assert_eq!(headers["x-syq-service"], side);
+        if target.contains("list-type=2") {
+            assert_eq!(url.path().trim_end_matches('/'), "/bucket");
+            let prefix = url.query_pairs().find(|(k, _)| k == "prefix").unwrap().1;
+            assert_eq!(prefix, "sub/", "requested the wrong prefix on {side}");
+            let listing = r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>sub/file</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"object"</ETag><Size>3</Size></Contents></ListBucketResult>"#;
+            return reply(socket, 200, &[], listing.as_bytes(), false);
+        }
+        assert_eq!(url.path(), "/bucket/sub/file");
+        let mut fields = vec![("ETag".into(), "\"object\"".into())];
+        if method == "HEAD" {
+            gate.0.store(true, Ordering::SeqCst);
+            for (name, value) in [
+                ("format", "1"),
+                ("kind", "file"),
+                ("mode", "420"),
+                ("uid", "0"),
+                ("gid", "0"),
+                ("mtime", "100"),
+                ("mtime-nsec", "0"),
+            ] {
+                fields.push((format!("x-amz-meta-syq-{name}"), value.into()));
+            }
+            // Both services carry the same stale digest with different bytes.
+            fields.push(("x-amz-meta-syq-blake3".into(), "0".repeat(64)));
+            fields.push(("Content-Length".into(), "3".into()));
+            return reply(socket, 200, &fields, b"", true);
+        }
+        assert_eq!(method, "GET");
+        assert_eq!(headers["if-match"], "\"object\"");
+        gate.1.store(true, Ordering::SeqCst);
+        return reply(socket, 200, &fields, side.as_bytes(), false);
+    }
     let length = match fault {
         "compare-kind" => 6,
         "compare-head-batch" => 1,
@@ -171,19 +211,17 @@ fn bucket_comparison_lists_only_and_verification_streams_large_ranges() {
     let endpoints = ["--from", "s3://first", ".", "--to", "s3://second", "."];
     invoke(&s, dir.path(), &[&["diff"][..], &endpoints].concat(), 0);
     assert!(!s.gate.0.load(Ordering::SeqCst) && !s.gate.1.load(Ordering::SeqCst));
-    invoke(&s, dir.path(), &[&["verify"][..], &endpoints].concat(), 0);
+    invoke(
+        &s,
+        dir.path(),
+        &[&["diff", "--compare", "hash"][..], &endpoints].concat(),
+        0,
+    );
     assert!(s.gate.1.load(Ordering::SeqCst));
     invoke(
         &s,
         dir.path(),
-        &[
-            "verify",
-            "--on",
-            "s3://first",
-            "--write-manifest",
-            "digest",
-            ".",
-        ],
+        &["manifest", "create", "--on", "s3://first", "digest", "."],
         0,
     );
     let text = std::fs::read_to_string(dir.path().join("digest")).unwrap();
@@ -191,7 +229,7 @@ fn bucket_comparison_lists_only_and_verification_streams_large_ranges() {
     invoke(
         &s,
         dir.path(),
-        &["verify", "--on", "s3://second", "--manifest", "digest", "."],
+        &["manifest", "verify", "--on", "s3://second", "digest", "."],
         0,
     );
 }
@@ -218,7 +256,15 @@ fn local_and_s3_use_original_mtime_and_hash_content() {
     invoke(
         &s,
         dir.path(),
-        &["diff", "--hash", "tree", "--to", "s3://bucket", "."],
+        &[
+            "diff",
+            "--compare",
+            "hash",
+            "tree",
+            "--to",
+            "s3://bucket",
+            ".",
+        ],
         0,
     );
     let shell = dir.path().join("remote-shell");
@@ -234,7 +280,9 @@ exec /bin/sh -c "$last"
         &s,
         dir.path(),
         &[
-            "verify",
+            "diff",
+            "--compare",
+            "hash",
             "--from",
             "server",
             "tree",
@@ -258,7 +306,15 @@ exec /bin/sh -c "$last"
     invoke(
         &s,
         dir.path(),
-        &["verify", "--from", "s3://bucket", ".", "tree"],
+        &[
+            "diff",
+            "--compare",
+            "hash",
+            "--from",
+            "s3://bucket",
+            ".",
+            "tree",
+        ],
         1,
     );
     std::fs::write(&p, b"short").unwrap();
@@ -280,10 +336,10 @@ fn invalid_s3_range_is_operational_error_and_leaves_no_manifest() {
         &s,
         dir.path(),
         &[
-            "verify",
+            "manifest",
+            "create",
             "--on",
             "s3://bucket",
-            "--write-manifest",
             "incomplete",
             ".",
         ],
@@ -299,7 +355,10 @@ fn same_s3_listing_can_describe_a_symlink_and_a_regular_file() {
     let endpoints = ["--from", "s3://first", ".", "--to", "s3://second", "."];
     invoke(&s, dir.path(), &[&["diff"][..], &endpoints].concat(), 0);
     assert!(!s.gate.0.load(Ordering::SeqCst) && !s.gate.1.load(Ordering::SeqCst));
-    for cmd in [&["verify"][..], &["diff", "--hash"][..]] {
+    for cmd in [
+        &["diff", "--compare", "blake3"][..],
+        &["diff", "--compare", "blake3,rehash"][..],
+    ] {
         let out = invoke(&s, dir.path(), &[cmd, &endpoints].concat(), 1);
         assert_eq!(out.stdout, b"kind-changed\tdir/blob\n");
     }
@@ -335,14 +394,7 @@ fn one_object_issues_more_than_four_ranges_before_first_tail_read_finishes() {
     invoke(
         &s,
         dir.path(),
-        &[
-            "verify",
-            "--on",
-            "s3://bucket",
-            "--write-manifest",
-            "digest",
-            ".",
-        ],
+        &["manifest", "create", "--on", "s3://bucket", "digest", "."],
         0,
     );
     assert!(s.gate.1.load(Ordering::SeqCst));
@@ -371,15 +423,110 @@ fn custom_endpoint_hashes_a_page_before_requesting_the_next() {
     invoke(
         &s,
         dir.path(),
-        &[
-            "verify",
-            "--on",
-            "s3://bucket",
-            "--write-manifest",
-            "digest",
-            ".",
-        ],
+        &["manifest", "create", "--on", "s3://bucket", "digest", "."],
         0,
     );
     assert!(s.gate.1.load(Ordering::SeqCst));
+}
+
+#[test]
+fn diff_scopes_two_storage_services_and_manifest_uses_its_endpoint_prefix() {
+    let dir = test_support::tempdir().unwrap();
+    let src = Server::start("compare-prefix-src");
+    let dst = Server::start("compare-prefix-dst");
+    let run = |args: &[&str], services: &[(&str, &Server)], code| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.args(args);
+        for (prefix, server) in services {
+            command.args(["--s3-endpoint", &format!("{prefix}={}", server.address)]);
+        }
+        let output = command
+            .env("SYQ_S3_ACCESS_KEY_ID", "src=src-key|dst=dst-key|r2=dst-key")
+            .env("SYQ_S3_SECRET_ACCESS_KEY", "src=A|dst=B|r2=B")
+            .env("SYQ_S3_REGION", "src=us-east-1|dst=us-west-2|r2=us-west-2")
+            .env("SYQ_S3_HEADER", "src=X-Syq-Service: src|dst=X-Syq-Service: dst|r2=X-Syq-Service: dst|src=X-Tigris-Consistent: true|dst=X-Tigris-Consistent: true|r2=X-Tigris-Consistent: true")
+            .env("AWS_ACCESS_KEY_ID", "ambient-key")
+            .env("AWS_SECRET_ACCESS_KEY", "ambient-secret")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .current_dir(dir.path())
+            .capture_output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    let services = [("src", &src), ("dst", &dst)];
+    let diff = [
+        "diff",
+        "--from",
+        "src://bucket/sub",
+        "--to",
+        "dst://bucket/sub",
+    ];
+    run(&diff, &services, 0);
+    for s in [&src, &dst] {
+        assert!(s.requests.load(Ordering::SeqCst) > 0);
+        assert!(!s.gate.0.load(Ordering::SeqCst) && !s.gate.1.load(Ordering::SeqCst));
+    }
+    run(&[&diff[..], &["--compare", "hash"]].concat(), &services, 0);
+    for s in [&src, &dst] {
+        assert!(s.gate.0.load(Ordering::SeqCst) && !s.gate.1.load(Ordering::SeqCst));
+    }
+    let out = run(
+        &[&diff[..], &["--compare", "hash,rehash"]].concat(),
+        &services,
+        1,
+    );
+    assert_eq!(out.stdout, b"modified\tfile\n");
+    let r2 = [("r2", &dst)];
+    for action in ["create", "verify"] {
+        run(
+            &["manifest", action, "inventory", "--on", "r2://bucket/sub"],
+            &r2,
+            0,
+        );
+    }
+    let out = run(
+        &[
+            "manifest",
+            "verify",
+            "inventory",
+            "--on",
+            "r2://bucket/sub",
+            "--compare",
+            "rehash",
+        ],
+        &r2,
+        1,
+    );
+    assert_eq!(out.stdout, b"hash-mismatch\tfile\n");
+    run(
+        &[
+            "manifest",
+            "create",
+            "sha",
+            "--on",
+            "r2://bucket/sub",
+            "--compare",
+            "sha256",
+        ],
+        &r2,
+        0,
+    );
+    run(
+        &[
+            "manifest",
+            "verify",
+            "sha",
+            "--on",
+            "r2://bucket/sub",
+            "--compare",
+            "hash,rehash",
+        ],
+        &r2,
+        0,
+    );
 }

@@ -46,7 +46,8 @@ fn configure_at(mut command: Command, path: &str) -> Command {
             | "syq clean-partials"
             | "syq map"
             | "syq diff"
-            | "syq verify"
+            | "syq manifest create"
+            | "syq manifest verify"
             | "syq find"
             | "syq ls"
             | "syq rsync"
@@ -431,7 +432,7 @@ pub(crate) fn root() -> Command {
         .subcommand(Command::new("rm").about("Remove selected files and directory trees"))
         .subcommand(Command::new("clean-partials").about("Delete partial files that interrupted syq copies left in directory trees"))
         .subcommand(Command::new("diff").about("Compare two files or directory trees"))
-        .subcommand(Command::new("verify").about("Verify file contents against another tree or a manifest"))
+        .subcommand(Command::new("manifest").about("Create or verify a portable file manifest"))
         .subcommand(Command::new("find").about("List files and directories beneath paths, locally, over SSH, or in S3"))
         .subcommand(Command::new("ls").about("List the entries directly in a directory (find --depth 1)"))
         .subcommand(Command::new("map").about("Print source-to-destination mappings as NDJSON"))
