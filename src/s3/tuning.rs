@@ -587,6 +587,10 @@ pub(super) struct Budget {
     changed: Notify,
     /// The current limit, for admission that follows it.
     limit: watch::Sender<usize>,
+    /// A ceiling this budget's requests share with another's, as the
+    /// clients of the two services in a copy between them share
+    /// `--resource-limits s3-requests`.
+    shared: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 /// One request's place in flight. A request that succeeds reports the bytes
 /// it moved; the permit accounts for them, with its response time, when it
@@ -596,6 +600,7 @@ pub(super) struct Permit {
     generation: u64,
     started: Instant,
     bytes: u64,
+    _shared: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl Permit {
     /// The request succeeded after moving `bytes`.
@@ -628,7 +633,13 @@ impl Budget {
             }),
             changed: Notify::new(),
             limit: watch::Sender::new(limit),
+            shared: std::sync::OnceLock::new(),
         }
+    }
+    /// Admit requests only within `ceiling` as well, which other budgets
+    /// may share.
+    pub fn share(&self, ceiling: Arc<tokio::sync::Semaphore>) {
+        let _ = self.shared.set(ceiling);
     }
     /// Start a batch at `initial` requests in flight, with `ceiling` as its
     /// most, growing by an eighth at a time rather than doubling when
@@ -699,7 +710,7 @@ impl Budget {
         self.publish(&state, change);
     }
     pub async fn acquire(self: &Arc<Self>) -> Permit {
-        loop {
+        let mut permit = loop {
             let ready = self.changed.notified();
             tokio::pin!(ready);
             ready.as_mut().enable();
@@ -709,16 +720,30 @@ impl Budget {
                 state.advance(now);
                 if state.active < state.limit {
                     state.active += 1;
-                    return Permit {
+                    break Permit {
                         budget: self.clone(),
                         generation: state.generation,
                         started: now,
                         bytes: 0,
+                        _shared: None,
                     };
                 }
             }
             ready.await;
+        };
+        // A shared place is taken after this budget's own, so that a request
+        // waiting for its own budget never holds one another budget needs.
+        if let Some(shared) = self.shared.get() {
+            permit._shared = Some(
+                shared
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("the shared request ceiling is never closed"),
+            );
+            permit.started = Instant::now();
         }
+        permit
     }
     fn release(&self, permit: &Permit) {
         let mut state = self.state.lock().unwrap();

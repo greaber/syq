@@ -103,6 +103,7 @@ async fn service(sim: &mut Sim) {
             retries,
             content_md5: &flag,
             outage: Some(&outage),
+            cancel: None,
         };
         let mut send = std::pin::pin!(upload.send(async { unreachable!() }, |_| {
             let n = attempts.get();

@@ -174,13 +174,16 @@ enum CopyPreparation {
         tags: Vec<Tag>,
         size: u64,
     },
+    /// A copy between services, through this machine.
+    Relay(Box<cross_copy::Relay>),
 }
 
 impl Engine {
     fn copy_error(&self, error: anyhow::Error) -> anyhow::Error {
-        if error
-            .downcast_ref::<client::RequestFailure>()
-            .is_some_and(|e| e.region_mismatch())
+        if self.options.route.is_server_copy()
+            && error
+                .downcast_ref::<client::RequestFailure>()
+                .is_some_and(|e| e.region_mismatch())
         {
             error.context(format!("S3-to-S3 source bucket {:?} and destination bucket {:?} are configured with region {}; --s3-region applies to both endpoints: use the reported region if both buckets are there; buckets in different regions are not supported by this route",
                 self.options.route.source_bucket().unwrap(), self.options.bucket,
@@ -228,7 +231,7 @@ impl Engine {
         key: &str,
         checksums: bool,
     ) -> Result<Option<(Object, HeadObjectOutput)>> {
-        let _slot = self.tuning.requests.acquire().await;
+        let _slot = self.source_requests().acquire().await;
         let bucket = self
             .options
             .route
@@ -240,11 +243,11 @@ impl Engine {
             client::HeadPurpose::Comparison
         };
         let output = client::version_head_output(
-            &self.client,
+            self.source_client(),
             bucket,
             key,
             self.options.source_version.as_deref(),
-            checksums.then_some(&self.checksum_unsupported),
+            checksums.then_some(self.source_checksum_unsupported()),
             purpose,
         )
         .await?;
@@ -269,7 +272,7 @@ impl Engine {
             .unwrap_or(&self.options.bucket);
         client::archive_error(
             error,
-            self.authorization.is_none().then_some(&self.client),
+            self.authorization.is_none().then_some(self.source_client()),
             bucket,
             key,
             self.options.source_version.as_deref(),
@@ -342,11 +345,11 @@ impl Engine {
                 return Err(error);
             }
             let workers = self.object_workers(prepared.iter().map(|(job, _)| job.size))?;
-            parallel(prepared, workers, |(job, work)| {
+            parallel(prepared, workers, |(mut job, work)| {
                 let engine = self.clone();
                 async move {
                     let result = engine
-                        .execute_copy(&job, work)
+                        .execute_copy(&mut job, work)
                         .await
                         .map_err(|e| engine.copy_error(e));
                     engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
@@ -389,6 +392,54 @@ impl Engine {
         let key = copy_destination_key(job).into_owned();
         local::key_path(key.trim_end_matches('/').as_bytes())?;
         anyhow::ensure!(key.len() <= 1024, "S3 key exceeds 1024 bytes");
+        let relay = self.options.route.is_relay();
+        // When the listing already decides the outcome, a copy between
+        // services needs nothing from a HEAD: its first GET brings the
+        // metadata to copy with it. The listing decides for a new object,
+        // and for an existing one of another size that the policy replaces
+        // whatever else it holds.
+        let decided = match listed {
+            Listed::Absent => true,
+            Listed::Present(size) => {
+                size != job.size
+                    && !self.args.ignore_existing
+                    && !self.args.update
+                    && matches!(
+                        self.args.copy_policy.if_exists,
+                        None | Some(crate::cli::IfExists::Update)
+                    )
+            }
+            Listed::Unknown => false,
+        };
+        if relay
+            && decided
+            && job.copy_source.is_none()
+            && !self.args.selection.expressions.active()
+            && !self.args.storage.metadata.active()
+            && job.metadata().is_none_or(|metadata| metadata.flags() == 0)
+        {
+            let absent = listed == Listed::Absent;
+            if self.args.existing && absent {
+                return Ok(CopyPreparation::Skipped);
+            }
+            if self.args.dry_run {
+                self.progress.bytes_done.fetch_add(job.size, Relaxed);
+                return Ok(CopyPreparation::Preview(job.size));
+            }
+            self.check_cancelled()?;
+            return Ok(CopyPreparation::Relay(Box::new(cross_copy::Relay {
+                key,
+                source_key: job.key.clone(),
+                version: self.options.source_version.clone(),
+                size: job.size,
+                etag: None,
+                head: None,
+                must_be_new: self.args.ignore_existing
+                    || self.args.native.target_existence == Existence::New
+                    || (self.args.protects_existing_contents() && absent),
+                tags: None,
+            })));
+        }
         // Provider checksums can matter only against an existing destination
         // of the same size that is not kept regardless.
         let comparable = !self.args.ignore_existing
@@ -516,10 +567,13 @@ impl Engine {
                 (old, old_head),
                 // An ETag is the provider's tag for one object, which other
                 // services need not derive from its contents alone; a move
-                // deletes the source on the strength of the match.
-                !self.args.copy_policy.moving,
+                // deletes the source on the strength of the match. Two
+                // services' ETags need not agree on the same contents.
+                !self.args.copy_policy.moving && !relay,
+                // A copy between services stores the source's time, or its
+                // Last-Modified time, with the destination object.
                 !self.args.checksum
-                    && source.metadata.is_some()
+                    && (source.metadata.is_some() || relay)
                     && old.metadata.is_some()
                     && source_time == old_time
                     && explicit.mtime.is_none(),
@@ -587,8 +641,8 @@ impl Engine {
                 }
                 if self.args.storage.metadata.tags {
                     let (source_tags, destination_tags) = tokio::try_join!(
-                        self.selected_tags(source_bucket, &source.key, &source_head),
-                        self.selected_tags(&self.options.bucket, &key, old_head),
+                        self.selected_tags(source_bucket, &source.key, &source_head, false),
+                        self.selected_tags(&self.options.bucket, &key, old_head, true),
                     )?;
                     tags_differ = source_tags != destination_tags;
                     selected_tags = Some(source_tags);
@@ -653,7 +707,9 @@ impl Engine {
         // Native COPY preserves even metadata omitted from HEAD. Only reject
         // an incomplete set when this request must reconstruct that metadata.
         if self.args.storage.metadata.user_metadata
-            && (explicit.flags() != 0 || source.size > self.copy_request_limit(source.size))
+            && (explicit.flags() != 0
+                || relay
+                || source.size > self.copy_request_limit(source.size))
         {
             anyhow::ensure!(source_head.missing_meta().unwrap_or(0) == 0,
                 "cannot copy user metadata: the service omitted source metadata (x-amz-missing-meta)");
@@ -661,6 +717,30 @@ impl Engine {
         let must_be_new = self.args.ignore_existing
             || self.args.native.target_existence == Existence::New
             || (self.args.protects_existing_contents() && existing.is_none());
+        if relay {
+            let tags = if self.args.storage.metadata.tags {
+                let tags = match selected_tags {
+                    Some(tags) => tags,
+                    None => {
+                        self.selected_tags(source_bucket, &source.key, &source_head, false)
+                            .await?
+                    }
+                };
+                Some(encode_tags(&tags))
+            } else {
+                None
+            };
+            return Ok(CopyPreparation::Relay(Box::new(cross_copy::Relay {
+                key,
+                source_key: source.key.clone(),
+                version: source.version.clone(),
+                size: source.size,
+                etag: Some(source.etag.clone()),
+                head: Some(desired_head),
+                must_be_new,
+                tags,
+            })));
+        }
         let (request, headers) = self.copy_request(
             &key,
             &source,
@@ -672,7 +752,7 @@ impl Engine {
         if source.size > self.copy_request_limit(source.size) {
             let selected_tags = if self.args.storage.metadata.tags {
                 Some(
-                    self.selected_tags(source_bucket, &source.key, &source_head)
+                    self.selected_tags(source_bucket, &source.key, &source_head, false)
                         .await?,
                 )
             } else {
@@ -756,10 +836,14 @@ impl Engine {
         self.execute_copy(job, work).await
     }
 
-    async fn execute_copy(&self, job: &Download, work: CopyPreparation) -> Result<Option<u64>> {
+    async fn execute_copy(&self, job: &mut Download, work: CopyPreparation) -> Result<Option<u64>> {
         let work = match work {
             CopyPreparation::Skipped => return Ok(None),
             CopyPreparation::Preview(size) => return Ok(Some(size)),
+            CopyPreparation::Relay(relay) => {
+                // A GET, not a HEAD, finds what syq stored at the source.
+                return Ok(Some(self.relay(*relay, &mut job.kind).await?));
+            }
             CopyPreparation::Ready(work) => work,
             CopyPreparation::Tags {
                 key,
@@ -848,19 +932,26 @@ impl Engine {
         }
     }
 
+    /// The tags of the source object, or with `destination`, of the
+    /// destination object.
     async fn selected_tags(
         &self,
         bucket: &str,
         key: &str,
         head: &HeadObjectOutput,
+        destination: bool,
     ) -> Result<Vec<Tag>> {
         if head.tag_count() == Some(0) {
             return Ok(Vec::new());
         }
-        let _slot = self.tuning.requests.acquire().await;
+        let (client, requests) = if destination {
+            (&self.client, &self.tuning.requests)
+        } else {
+            (self.source_client(), self.source_requests())
+        };
+        let _slot = requests.acquire().await;
         self.check_cancelled()?;
-        let mut tags = self
-            .client
+        let mut tags = client
             .get_object_tagging()
             .bucket(bucket)
             .key(key)
@@ -896,7 +987,7 @@ impl Engine {
         // A missing count is unknown. Only explicit lack of tagging support
         // permits copying without tags; permission failures remain fatal.
         match self
-            .client
+            .source_client()
             .get_object_tagging()
             .bucket(self.options.route.source_bucket().unwrap())
             .key(&source.key)

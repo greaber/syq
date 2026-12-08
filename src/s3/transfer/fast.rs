@@ -126,6 +126,7 @@ impl Engine {
         let (initial, gradual) =
             self.initial_requests(tiny, small_upload, single_request, capacity);
         self.tuning.configure(initial, capacity, gradual);
+        self.configure_source(initial, capacity, gradual);
         let objects = fixed_workers.unwrap_or(if single_request {
             capacity
         } else if tiny {
@@ -208,6 +209,8 @@ impl Engine {
             match self.options.route {
                 // No payload buffer: larger parts reduce provider round trips.
                 Route::ServerCopy { .. } => 256 * 1024 * 1024,
+                // Each part passes through memory on its way.
+                Route::Relay { .. } => 16 * 1024 * 1024,
                 Route::Upload if self.tuning.tigris() => 8 * 1024 * 1024,
                 Route::Upload => 16 * 1024 * 1024,
                 // A few large ranges fill a nearby endpoint's path, and each
@@ -226,6 +229,8 @@ impl Engine {
             match self.options.route {
                 // Every part still acquires a permit from the shared budget.
                 Route::ServerCopy { .. } => self.tuning.request_capacity(),
+                // The relay's buffer budget bounds the parts in memory.
+                Route::Relay { .. } => 32,
                 Route::Download if self.tuning.local() => 4,
                 Route::Upload if self.tuning.tigris() => 32,
                 Route::Download if self.tuning.tigris() => 8,

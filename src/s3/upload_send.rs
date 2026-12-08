@@ -19,9 +19,31 @@ pub(super) struct Upload<'a> {
     /// Set once Content-MD5 fixed a rejection, so later uploads send it.
     pub content_md5: &'a AtomicBool,
     pub outage: Option<&'a super::outage::Outage>,
+    /// The copy's cancellation flag and the notice that sets it: a wait
+    /// before the next attempt ends early once the copy is cancelled, so the
+    /// copy can still abort its uploads.
+    pub cancel: Option<(&'a AtomicBool, &'a tokio::sync::Notify)>,
 }
 
 impl Upload<'_> {
+    /// Wait `delay` before the next attempt, or less once the copy is
+    /// cancelled.
+    async fn wait(&self, delay: std::time::Duration) {
+        let Some((cancelled, notice)) = self.cancel else {
+            return tokio::time::sleep(delay).await;
+        };
+        let notified = notice.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if cancelled.load(Relaxed) {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = notified => {}
+        }
+    }
+
     /// Calls `send` for each attempt with the Content-MD5 header to set; its
     /// request must disable SDK retries, since this loop retries transient
     /// errors itself, resends corrupted uploads, and adds Content-MD5 when the
@@ -84,11 +106,11 @@ impl Upload<'_> {
                         self.key,
                         checksum::corrupted(&e).unwrap_or_default()
                     );
-                    super::backoff(attempt).await;
+                    self.wait(super::retry::delay(attempt, false)).await;
                     attempt += 1;
                 }
                 Err(e) if attempt < self.retries && super::transfer::retryable(&e) => {
-                    super::retry::after_error(attempt, &e).await;
+                    self.wait(super::retry::error_delay(attempt, &e)).await;
                     attempt += 1;
                 }
                 Err(e) => {
@@ -130,6 +152,7 @@ pub(super) mod tests {
             retries: 2,
             content_md5: flag,
             outage: Some(outage),
+            cancel: None,
         }
     }
 

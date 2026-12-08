@@ -26,7 +26,7 @@ pub(crate) fn request(args: &crate::cli::Args) -> Result<Request> {
         .clone()
         .context("a copy between a server and storage names s3://")?;
     anyhow::ensure!(
-        !args.native.rm && !options.route.is_server_copy() && args.streams.plan.is_none(),
+        !args.native.rm && !options.route.between_buckets() && args.streams.plan.is_none(),
         "this machine signs storage requests only for a file or tree copy between a server and a bucket"
     );
     refuse_customer_keys(&options)?;
@@ -73,12 +73,17 @@ pub(crate) fn receiving_machine(args: &crate::cli::Args) -> Option<&str> {
     }
 }
 
-/// A signer for [`request`], using this machine's storage credentials.
-pub(crate) fn signer(request: Request) -> Result<Signer> {
+/// A signer for [`request`], using this machine's storage credentials:
+/// `credentials` from its `SYQ_S3_*` variables, or else its AWS
+/// configuration.
+pub(crate) fn signer(
+    request: Request,
+    credentials: Option<crate::s3::prefix::Credentials>,
+) -> Result<Signer> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(Signer::new(request))
+        .block_on(Signer::with_credentials(request, credentials))
         .context("prepare to sign the server's storage requests with this machine's credentials")
 }
 
@@ -142,7 +147,7 @@ pub(crate) fn attach(args: &mut crate::cli::Args) -> Result<()> {
     let bucket = args
         .storage.options
         .as_ref()
-        .filter(|options| !options.route.is_server_copy())
+        .filter(|options| !options.route.between_buckets())
         .filter(|_| args.route.delegated && !args.native.rm && args.streams.plan.is_none())
         .map(|options| options.bucket.clone())
         .context("storage signing by the machine that started a copy is internal to a copy between a server and a bucket")?;

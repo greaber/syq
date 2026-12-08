@@ -517,7 +517,20 @@ pub(crate) struct Signer {
     deletions: std::sync::atomic::AtomicU64,
 }
 impl Signer {
+    /// A signer with this machine's storage credentials: access keys from
+    /// its `SYQ_S3_*` variables, or else its AWS configuration.
     pub(crate) async fn new(request: Request) -> Result<Self> {
+        let credentials = super::prefix::default_credentials(&|name| std::env::var_os(name))?;
+        Self::with_credentials(request, credentials).await
+    }
+
+    /// Like [`Self::new`], signing with `credentials` when given: the access
+    /// keys the signing machine's own `SYQ_S3_*` variables hold, which a
+    /// request never carries between machines.
+    pub(crate) async fn with_credentials(
+        request: Request,
+        credentials: Option<super::prefix::Credentials>,
+    ) -> Result<Self> {
         use aws_credential_types::provider::ProvideCredentials;
         request.validate()?;
         let mut options = super::Options {
@@ -536,6 +549,9 @@ impl Signer {
             automatic_part_size: false,
             directory_markers: super::DirectoryMarkers::default(),
             extra_destination_paths: Vec::new(),
+            prefix: super::prefix::DEFAULT.into(),
+            credentials,
+            source_service: None,
         };
         let (client, credentials) =
             super::client::connect_local(&mut options, Arc::default(), Arc::default()).await?;

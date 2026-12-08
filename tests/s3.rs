@@ -52,6 +52,9 @@ mod server_copies;
 #[path = "s3/directory_markers.rs"]
 mod directory_markers;
 
+#[path = "s3/cross_provider.rs"]
+mod cross_provider;
+
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -3542,7 +3545,18 @@ fn s3_usage_errors_do_not_contact_storage() {
             "--s3-header",
             "Authorization: secret",
         ],
-        vec!["--from", "s3://bucket/path", "data", "--as", "out"],
+        // A path after the bucket is a key prefix, but not an invalid one,
+        // and not alongside another.
+        vec!["--from", "s3://bucket/a//b", "data", "--as", "out"],
+        vec![
+            "--from",
+            "s3://bucket/path",
+            "-C",
+            "base",
+            "data",
+            "--as",
+            "out",
+        ],
         vec!["data", "--into", "out"],
         vec![
             "--from",

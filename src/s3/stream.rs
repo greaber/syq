@@ -145,6 +145,7 @@ impl Session {
             content_md5: &self.content_md5,
             // A stream is one object; a failing request already ends it.
             outage: None,
+            cancel: None,
         }
     }
     async fn pace(&self, length: u64) {

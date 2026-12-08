@@ -116,8 +116,17 @@ fn check_same_endpoint(copy: &Args) -> Result<()> {
     let Some(to) = target.host.as_deref() else {
         return Ok(());
     };
-    match (from.strip_prefix("s3://"), to.strip_prefix("s3://")) {
-        (Some(from), Some(to)) if from == to => {}
+    match (
+        crate::s3::prefix::host_bucket(from),
+        crate::s3::prefix::host_bucket(to),
+    ) {
+        (Some(from), Some(to))
+            if from == to
+                || copy
+                    .storage
+                    .options
+                    .as_ref()
+                    .is_some_and(crate::s3::Options::source_may_share_bucket) => {}
         (None, None) if same_server(from, to) => {
             bail!("files cannot be moved within one server; run mv there, for example with syq ssh {from} mv ...");
         }
@@ -1104,6 +1113,12 @@ fn removal(request: &Request, socket: Option<RawFd>) -> Result<signals::Running>
     }
     arguments.extend(crate::cli::mv::removal_arguments(request));
     let mut command = child(arguments, socket.into_iter().collect())?;
+    for (name, value) in crate::cli::mv::removal_environment(request)? {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
     signals::Running::start(&mut command, signals::REMOVAL).context("start syq rm")
 }
 

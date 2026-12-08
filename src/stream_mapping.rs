@@ -441,7 +441,7 @@ fn validate(args: &Args, manifest: &manifest::Manifest) -> Result<()> {
             if location
                 .host
                 .as_deref()
-                .is_some_and(|host| host.starts_with("s3://"))
+                .is_some_and(crate::s3::prefix::is_storage)
             {
                 if let Some(path) = endpoint.path() {
                     crate::s3::stream::source_key(path, base)?;
@@ -495,18 +495,16 @@ impl Sessions {
             if location
                 .host
                 .as_deref()
-                .is_some_and(|h| h.starts_with("s3://"))
+                .is_some_and(crate::s3::prefix::is_storage)
             {
                 if self.objects.contains_key(&id) {
                     continue;
                 }
                 let mut entry_args = entry_args(args);
                 let mut options = args.storage.options.clone().context("missing S3 options")?;
-                options.bucket = location
-                    .host
-                    .as_deref()
-                    .unwrap()
-                    .trim_start_matches("s3://")
+                options.bucket = crate::s3::prefix::host_bucket(location.host.as_deref().unwrap())
+                    .context("S3 location without a bucket")?
+                    .1
                     .into();
                 entry_args.storage.options = Some(options.clone());
                 copy::validate_controls(&mut entry_args)?;

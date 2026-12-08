@@ -2,7 +2,8 @@
 
 Syq has no configuration file of its own: it uses your SSH configuration for
 SSH and your AWS configuration for S3 (see
-[S3 options](object-storage.md#s3-options)). Commands without an `--rsh`
+[S3 options](object-storage.md#s3-options)), and `SYQ_S3_*` variables for
+[other storage services](object-storage.md#other-storage-services). Commands without an `--rsh`
 option, such as `syq rm`, `syq receiver`, and `syq persist`, as well as
 completion and [receiving](receive.md), always run your `ssh`, so put per-host
 keys, ports, and jump hosts in your SSH configuration.
@@ -36,6 +37,8 @@ variables too.
 | `SYQ_TUNING_HISTORY_SIZE` | Size to keep tuning history to; default and minimum `10M` |
 | `SYQ_DEBUG` | Add internal diagnostics to stderr |
 | `SYQ_S3_DIAGNOSTICS=1` | Add S3 request diagnostics to stderr |
+| `SYQ_S3_ENDPOINT`, `SYQ_S3_REGION`, `SYQ_S3_PROFILE`, `SYQ_S3_RETRIES`, `SYQ_S3_HEADER`, `SYQ_S3_WRITE_HEADER` | S3 settings, as `PREFIX=VALUE` entries separated by `\|`, for buckets named with each prefix; see [Other storage services](object-storage.md#other-storage-services) |
+| `SYQ_S3_ACCESS_KEY_ID`, `SYQ_S3_SECRET_ACCESS_KEY`, `SYQ_S3_SESSION_TOKEN` | Access keys in the same form; for `s3://` they replace the AWS credentials |
 | `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR` | Move cache, preference, and runtime files, but not [stored releases](#stored-releases-and-helpers); relative values are ignored |
 
 Diagnostic output can change between versions; scripts should use

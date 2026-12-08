@@ -1,5 +1,6 @@
 use super::Route;
 mod authorization;
+mod cross_copy;
 mod directory_permissions;
 mod discovery;
 mod fast;
@@ -130,6 +131,9 @@ pub(super) struct Engine {
     /// Destinations a preview found unchanged that the copy would replace
     /// to change their metadata (`replace_from_local`), for their reason.
     metadata_replacements: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// For a copy between two prefixes, the source service, with its own
+    /// client, request limit and outage stop.
+    source: Option<cross_copy::Source>,
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -345,10 +349,41 @@ impl Engine {
         if let Some(note) = note.filter(|_| args.verbose > 0) {
             progress.println(&note);
         }
+        anyhow::ensure!(
+            authorization.is_none() || (options.ambient() && options.source_service.is_none()),
+            "only s3:// buckets can be used with --auth-from"
+        );
+        let source = match options.for_source() {
+            Some(source_options) => {
+                // Each part of a copy between services is held in memory.
+                anyhow::ensure!(
+                    options.automatic_part_size || options.part_size <= cross_copy::BUFFER_BYTES,
+                    "copies between services hold each part in memory; set s3-part-size to at most 1G"
+                );
+                Some(
+                    cross_copy::Source::connect(source_options, &args, &progress, uploads.clone())
+                        .await?,
+                )
+            }
+            None => None,
+        };
+        let tuning = super::tuning::Tuning::new(&options, &args, control, outage.clone());
+        // The two services' requests count against one ceiling together.
+        if let (Some(source), Some(ceiling)) = (
+            &source,
+            args.transfer
+                .resource_limits
+                .as_ref()
+                .and_then(|limits| limits.s3_requests),
+        ) {
+            let shared = Arc::new(tokio::sync::Semaphore::new(ceiling));
+            tuning.requests.share(shared.clone());
+            source.tuning.requests.share(shared);
+        }
         super::diagnostics::elapsed(setup, "client_setup", 0);
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
         Ok(Arc::new(Self {
-            tuning: super::tuning::Tuning::new(&options, &args, control, outage.clone()),
+            tuning,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_wake: tokio::sync::Notify::new(),
             uploads,
@@ -370,6 +405,7 @@ impl Engine {
             metadata_replacements: Default::default(),
             copy_tagging_unsupported: Default::default(),
             outage,
+            source,
         }))
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -378,6 +414,13 @@ impl Engine {
         let (sigint, terminate) = &mut *signals;
         tokio::pin!(work);
         let outage = self.outage.clone();
+        let source_outage = self.source.as_ref().map(|source| source.outage.clone());
+        let source_stopped = async {
+            match &source_outage {
+                Some(outage) => outage.stopped().await,
+                None => std::future::pending().await,
+            }
+        };
         let interrupted = tokio::select! {
             result = &mut work => return result.and_then(|()| {
                 if self.progress.deletions_blocked.load(Relaxed) > 0 {
@@ -387,6 +430,7 @@ impl Engine {
             _ = sigint.recv() => Some("interrupted"),
             _ = terminate.recv() => Some("terminated"),
             _ = outage.stopped() => None,
+            _ = source_stopped => None,
         };
         self.cancelled.store(true, Relaxed);
         self.cancel_wake.notify_waiters();
@@ -417,11 +461,12 @@ impl Engine {
             retries: self.options.retries,
             content_md5: &self.content_md5,
             outage: Some(&self.outage),
+            cancel: Some((&self.cancelled, &self.cancel_wake)),
         }
     }
 
     async fn copy(self: Arc<Self>) -> Result<()> {
-        if self.options.route.is_server_copy() {
+        if self.options.route.between_buckets() {
             return self.server_copy().await;
         }
         if self.options.route == Route::Upload {
@@ -2213,7 +2258,7 @@ impl Engine {
         } else {
             None
         };
-        if self.options.route.is_server_copy()
+        if self.options.route.between_buckets()
             && manifest.as_ref().is_some_and(|manifest| {
                 manifest
                     .entries
@@ -2295,15 +2340,22 @@ impl Engine {
         let mut out = Vec::new();
         let mut undecided_where = Vec::new();
         let mut selected_paths = Vec::new();
-        let track_empty_markers = self.options.route.is_server_copy()
+        let track_empty_markers = self.options.route.between_buckets()
             && self.options.directory_markers == super::DirectoryMarkers::Empty;
         let mut selector_count = 0usize;
         let mut first_exact_non_dir = false;
         let mut service_times = Vec::new();
-        let retain_times = !self.options.route.is_server_copy()
+        let retain_times = !self.options.route.between_buckets()
             && self.args.selection.expressions.uses_source_s3_time();
         let mut claims = BTreeMap::new();
-        let same_bucket = self.options.route.source_bucket() == Some(self.options.bucket.as_str());
+        // Two prefixes can name one bucket of one service. The clients know
+        // the endpoints they actually reach.
+        let same_bucket = self.options.route.source_bucket() == Some(self.options.bucket.as_str())
+            && (self.options.route.is_server_copy()
+                || super::prefix::same_storage(
+                    self.source_endpoint(),
+                    self.options.endpoint.as_deref(),
+                ));
         let mut copy_sources = Vec::new();
         let mut copy_targets = Vec::new();
         // Keep selector order for claims, but overlap bounded source metadata reads.
@@ -2322,12 +2374,12 @@ impl Engine {
                     // A download compares the exact source with an existing
                     // file; a server copy reads its checksums later if needed.
                     let ask_checksums =
-                        !self.options.route.is_server_copy() && self.uses_provider_checksums();
+                        !self.options.route.between_buckets() && self.uses_provider_checksums();
                     let mut source = self.source_head(&selector.0, ask_checksums).await?;
                     if source.is_none() && self.args.mapping.path.is_some() {
                         source = self.source_head(&format!("{}/", selector.0), false).await?;
                     }
-                    if self.options.route.is_server_copy() {
+                    if self.options.route.between_buckets() {
                         exact = source.as_ref().map(|(object, _)| object.clone());
                         copy_source = source;
                     } else {
@@ -2360,7 +2412,7 @@ impl Engine {
             };
             let exact = async {
                 let exact = if !key.is_empty() && directory && self.args.mapping.path.is_none() {
-                    client::head(&self.client, source_bucket, &key).await?
+                    client::head(self.source_client(), source_bucket, &key).await?
                 } else {
                     exact
                 };
@@ -2376,8 +2428,8 @@ impl Engine {
                 let (exact, listed) = tokio::try_join!(
                     exact,
                     client::list_with_times(
-                        &self.client,
-                        self.options.endpoint.as_deref(),
+                        self.source_client(),
+                        self.source_endpoint(),
                         source_bucket,
                         &prefix,
                         matcher.as_ref(),
@@ -2441,8 +2493,8 @@ impl Engine {
                         Some(listed) => listed,
                         None => {
                             client::list_with_times(
-                                &self.client,
-                                self.options.endpoint.as_deref(),
+                                self.source_client(),
+                                self.source_endpoint(),
                                 source_bucket,
                                 &prefix,
                                 matcher.as_ref(),
@@ -2482,7 +2534,7 @@ impl Engine {
                                 if suffix.is_empty()
                                     && (contents
                                         || (directory
-                                            && self.options.route.is_server_copy()
+                                            && self.options.route.between_buckets()
                                             && path.is_empty()))
                                 {
                                     return Ok(None);
@@ -2546,7 +2598,7 @@ impl Engine {
                 if self.args.delete {
                     if directory {
                         prune.claim(path.as_bytes());
-                    } else if self.options.route.is_server_copy()
+                    } else if self.options.route.between_buckets()
                         && !self.args.ignore_existing
                         && !self.args.existing
                         && !self.args.selection.expressions.active()
@@ -2657,7 +2709,7 @@ impl Engine {
                         })
                     }),
                     copy_source: copy_source.take().map(Box::new),
-                    source_object: if self.options.route.is_server_copy() {
+                    source_object: if self.options.route.between_buckets() {
                         None
                     } else {
                         source_object.map(Box::new)
@@ -2668,7 +2720,7 @@ impl Engine {
         if same_bucket {
             server_copy::check_overlap(&copy_sources, &copy_targets)?;
         }
-        if self.options.route.is_server_copy() {
+        if self.options.route.between_buckets() {
             if track_empty_markers && undecided_where.iter().any(|&undecided| undecided) {
                 self.resolve_empty_marker_candidates(
                     &mut out,
@@ -4565,6 +4617,7 @@ mod tests {
             metadata_replacements: Default::default(),
             copy_tagging_unsupported: Default::default(),
             outage,
+            source: None,
             cancelled: Default::default(),
             cancel_wake: Default::default(),
             uploads: Default::default(),

@@ -2016,11 +2016,12 @@ fn run_remote(
             let request = crate::s3::authorization::started::request(args)?;
             let name =
                 crate::s3::authorization::started::receiving_machine(args).map(str::to_owned);
+            let credentials = storage.and_then(|options| options.credentials.clone());
             let signer = std::sync::Arc::new(StorageSigner::default());
             let prepared = signer.clone();
             std::thread::Builder::new()
                 .name("storage-signer".into())
-                .spawn(move || prepared.prepare(request, name))
+                .spawn(move || prepared.prepare(request, name, credentials))
                 .context("start the storage signer")?;
             anyhow::Ok(signer)
         })
@@ -3284,10 +3285,15 @@ struct StorageSigner {
 impl StorageSigner {
     /// Prepare the signer for `request`, or record why this machine cannot
     /// sign, and wake whoever waits for it.
-    fn prepare(&self, request: crate::s3::authorization::Request, name: Option<String>) {
+    fn prepare(
+        &self,
+        request: crate::s3::authorization::Request,
+        name: Option<String>,
+        credentials: Option<crate::s3::prefix::Credentials>,
+    ) {
         let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match name {
-                None => crate::s3::authorization::started::signer(request)
+                None => crate::s3::authorization::started::signer(request, credentials)
                     .map(|signer| StorageAuthority::Here(Box::new(signer))),
                 Some(name) => crate::destination::storage::connect(&name, request).map(
                     |(connection, configuration)| StorageAuthority::Named {

@@ -147,7 +147,7 @@ impl Serialize for EndpointRecord {
         Endpoint {
             role: self.role,
             kind: match self.host.as_deref() {
-                Some(host) if host.starts_with("s3://") => "s3",
+                Some(host) if crate::s3::prefix::is_storage(host) => "s3",
                 Some(_) => "ssh",
                 None => "local",
             },
@@ -655,7 +655,7 @@ fn run_endpoints(args: &Args, include_destination: bool) -> Vec<EndpointRecord> 
                         args.storage
                             .options
                             .as_ref()
-                            .map(|s3| format!("s3://{}", s3.bucket))
+                            .map(|s3| format!("{}://{}", s3.prefix, s3.bucket))
                             .or_else(|| {
                                 plan.location
                                     .as_ref()
