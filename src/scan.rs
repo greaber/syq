@@ -6,7 +6,8 @@ use crate::fsops::{
 #[cfg(test)]
 use crate::process::CommandExt as _;
 use crate::proto::{Entry, PathBytes, ScanWarning, SourceLeafIdentity};
-use crate::rooted::{RelativePath, Root, RootMetadata};
+use crate::rooted::{RelativePath, Root, RootDirectoryEntry, RootMetadata};
+use crate::sys::MODE_DIRECTORY;
 use anyhow::{Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::VecDeque;
@@ -101,24 +102,30 @@ fn send_scan_chunk(
         .is_ok()
 }
 
-/// Stat `names` in an open directory, in order, each with its path beneath
-/// `parent`. Large listings are inspected on a shared pool when `parallel`.
-pub(crate) fn inspect_descriptor_children(
+/// Inspect `entries` in an open directory, in order, each with its path beneath
+/// `parent`. Entries carrying macOS `getattrlistbulk` metadata skip `fstatat`;
+/// symlinks still read and confirm their targets when `read_symlink_target` is
+/// set. Only batches with enough entries requiring syscalls enter the shared
+/// stat pool.
+pub(crate) fn inspect_descriptor_entries(
     root: &Root,
     directory: &File,
     parent: &[u8],
-    names: &[PathBytes],
+    entries: &[RootDirectoryEntry],
     parallel: bool,
     read_symlink_target: bool,
 ) -> Vec<(PathBytes, Result<(Entry, RootMetadata)>)> {
-    let inspect = |name: &PathBytes| {
-        let relative = join(parent, name);
+    let inspect = |entry: &RootDirectoryEntry| {
+        let relative = join(parent, &entry.name);
         let result = (|| {
-            let metadata = root.metadata_in_directory(directory, name)?;
+            let metadata = match entry.metadata() {
+                Some(metadata) => metadata,
+                None => root.metadata_in_directory(directory, &entry.name)?,
+            };
             let entry = rooted_entry_in_directory(
                 root,
                 directory,
-                name,
+                &entry.name,
                 relative.clone(),
                 metadata,
                 read_symlink_target,
@@ -127,39 +134,59 @@ pub(crate) fn inspect_descriptor_children(
         })();
         (relative, result)
     };
-    if !parallel || names.len() < DESCRIPTOR_STAT_PAR_MIN {
-        return names.iter().map(inspect).collect();
+    let needs_syscall = parallel
+        && entries
+            .iter()
+            .filter(|entry| match entry.metadata() {
+                None => true,
+                Some(metadata) => read_symlink_target && metadata.is_symlink(),
+            })
+            .take(DESCRIPTOR_STAT_PAR_MIN)
+            .count()
+            >= DESCRIPTOR_STAT_PAR_MIN;
+    if !needs_syscall {
+        return entries.iter().map(inspect).collect();
     }
-    let chunk = names.len().div_ceil(DESCRIPTOR_STAT_THREADS).max(1);
+    let chunk = entries.len().div_ceil(DESCRIPTOR_STAT_THREADS).max(1);
     use rayon::prelude::*;
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     let Some(pool) = POOL
         .get_or_init(|| crate::resources::optional_pool("syq-scan-stat", DESCRIPTOR_STAT_THREADS))
         .as_ref()
     else {
-        return names.iter().map(inspect).collect();
+        return entries.iter().map(inspect).collect();
     };
     pool.install(|| {
-        names
+        entries
             .par_chunks(chunk)
-            .flat_map_iter(|names| names.iter().map(&inspect))
+            .flat_map_iter(|entries| entries.iter().map(&inspect))
             .collect()
     })
 }
 
-// Concurrent directory updates can make readdir return the same name twice.
-// Look each name up once against the open directory.
-fn sorted_directory_names(mut names: Vec<PathBytes>) -> std::vec::IntoIter<PathBytes> {
-    names.sort();
-    names.dedup();
-    names.into_iter()
+// Concurrent directory updates can make enumeration return the same name twice.
+// Look each name up once against the open directory, clearing cached hints on
+// duplicates so `fstatat` fetches a fresh snapshot.
+fn sorted_directory_entries(
+    mut entries: Vec<RootDirectoryEntry>,
+) -> std::vec::IntoIter<RootDirectoryEntry> {
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.dedup_by(|duplicate, kept| {
+        if duplicate.name == kept.name {
+            kept.clear_hints();
+            true
+        } else {
+            false
+        }
+    });
+    entries.into_iter()
 }
 
 struct DescriptorDirectory {
     relative: PathBytes,
     expected: RootMetadata,
     opened: Option<File>,
-    names: Option<std::vec::IntoIter<PathBytes>>,
+    entries: Option<std::vec::IntoIter<RootDirectoryEntry>>,
 }
 
 /// Hold a destination scan, or with `source` a source scan, before it reads
@@ -209,7 +236,7 @@ impl DescriptorScan<'_> {
         retain: usize,
         parallel_stats: bool,
     ) -> Result<DirectoryStep> {
-        if directory.names.is_none() {
+        if directory.entries.is_none() {
             hold_descriptor_directory_for_test(
                 &directory.relative,
                 !self.hold_destination_for_test,
@@ -222,23 +249,75 @@ impl DescriptorScan<'_> {
                 .root
                 .open_directory_verified(&rooted_directory, directory.expected)?,
         };
-        let mut names = match directory.names.take() {
-            Some(names) => names,
-            None => sorted_directory_names(self.root.read_open_directory(&opened)?),
+        let mut entries = match directory.entries.take() {
+            Some(entries) => entries,
+            None => sorted_directory_entries(self.root.read_open_directory_entries(&opened)?),
         };
-        let batch: Vec<_> = names.by_ref().take(FIRST_BATCH).collect();
+        let batch: Vec<_> = entries.by_ref().take(FIRST_BATCH).collect();
         let mut events = Vec::with_capacity(batch.len());
         let mut children = Vec::new();
         let mut retained = 0;
         let mut ignored = 0;
-        for (name, (relative, result)) in batch.iter().zip(inspect_descriptor_children(
+        // Skip `fstatat` (and `readlinkat`) for entries already classified by
+        // `d_type` / `ATTR_CMN_OBJTYPE` that match an ignore rule, preserving
+        // exact sorted event order. `DT_UNKNOWN` (`file_type == None`) falls
+        // through to `fstatat` before matching.
+        enum BatchItem {
+            Ignored(PathBytes),
+            Inspect,
+        }
+        let mut order = Vec::new();
+        let mut to_inspect = Vec::new();
+        let inspected_slice: &[RootDirectoryEntry] = if let Some(matcher) = self.ignore {
+            order.reserve(batch.len());
+            to_inspect.reserve(batch.len());
+            for entry in batch {
+                if let Some(file_type) = entry.file_type {
+                    let relative = join(&directory.relative, &entry.name);
+                    if matcher
+                        .matched(
+                            Path::new(std::ffi::OsStr::from_bytes(&relative)),
+                            file_type == MODE_DIRECTORY,
+                        )
+                        .is_ignore()
+                    {
+                        order.push(BatchItem::Ignored(relative));
+                        continue;
+                    }
+                }
+                order.push(BatchItem::Inspect);
+                to_inspect.push(entry);
+            }
+            &to_inspect
+        } else {
+            &batch
+        };
+        let mut inspected = inspect_descriptor_entries(
             self.root,
             &opened,
             &directory.relative,
-            &batch,
+            inspected_slice,
             parallel_stats,
             true,
-        )) {
+        )
+        .into_iter();
+        let mut inspected_entries = inspected_slice.iter();
+        let total_items = if self.ignore.is_some() {
+            order.len()
+        } else {
+            inspected_slice.len()
+        };
+        let mut order = order.into_iter();
+        for _ in 0..total_items {
+            if let Some(BatchItem::Ignored(relative)) = order.next() {
+                ignored += 1;
+                if self.report_ignored {
+                    events.push(ScanEvent::Ignored(relative));
+                }
+                continue;
+            }
+            let dir_entry = inspected_entries.next().expect("matching entry");
+            let (relative, result) = inspected.next().expect("matching inspection");
             let (entry, metadata) = match result {
                 Ok(result) => result,
                 Err(error) => {
@@ -254,14 +333,16 @@ impl DescriptorScan<'_> {
                 }
             };
             let is_directory = entry.kind == crate::proto::Kind::Dir;
-            if self.ignore.is_some_and(|matcher| {
-                matcher
-                    .matched(
-                        Path::new(std::ffi::OsStr::from_bytes(&relative)),
-                        is_directory,
-                    )
-                    .is_ignore()
-            }) {
+            if dir_entry.file_type != Some(metadata.file_type())
+                && self.ignore.is_some_and(|matcher| {
+                    matcher
+                        .matched(
+                            Path::new(std::ffi::OsStr::from_bytes(&relative)),
+                            is_directory,
+                        )
+                        .is_ignore()
+                })
+            {
                 ignored += 1;
                 if self.report_ignored {
                     events.push(ScanEvent::Ignored(relative));
@@ -271,10 +352,11 @@ impl DescriptorScan<'_> {
             events.push(ScanEvent::Entry(entry));
             if is_directory {
                 let child = if retained < retain {
-                    match self
-                        .root
-                        .open_child_directory_verified(&opened, name, metadata)
-                    {
+                    match self.root.open_child_directory_verified(
+                        &opened,
+                        &dir_entry.name,
+                        metadata,
+                    ) {
                         Ok(child) => {
                             retained += 1;
                             Some(child)
@@ -298,15 +380,15 @@ impl DescriptorScan<'_> {
                     relative,
                     expected: metadata,
                     opened: child,
-                    names: None,
+                    entries: None,
                 });
             }
         }
-        let remainder = if names.len() == 0 {
+        let remainder = if entries.len() == 0 {
             None
         } else {
             directory.opened = Some(opened);
-            directory.names = Some(names);
+            directory.entries = Some(entries);
             Some(directory)
         };
         Ok(DirectoryStep {
@@ -728,7 +810,7 @@ pub(crate) fn scan_descriptor_ahead(
                     relative: Vec::new(),
                     expected: metadata,
                     opened: None,
-                    names: None,
+                    entries: None,
                 }],
                 hold_destination_for_test,
                 matcher,
@@ -777,7 +859,7 @@ pub(crate) fn scan_descriptor_selected(
                 relative: relative.clone(),
                 expected: metadata,
                 opened: None,
-                names: None,
+                entries: None,
             });
         }
     }
@@ -824,11 +906,21 @@ mod tests {
 
     #[test]
     fn duplicate_directory_names_leave_each_distinct_name_to_be_scanned() {
-        let names = [b"b", b"a", b"b", b"c", b"a"].map(|name| name.to_vec());
+        let entries = [b"b", b"a", b"b", b"c", b"a"].map(|name| {
+            RootDirectoryEntry::from_name(name.to_vec(), Some(crate::sys::MODE_REGULAR))
+        });
+        let sorted: Vec<_> = sorted_directory_entries(entries.into()).collect();
         assert_eq!(
-            sorted_directory_names(names.into()).collect::<Vec<_>>(),
+            sorted
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect::<Vec<_>>(),
             [b"a", b"b", b"c"].map(|name| name.to_vec())
         );
+        // Duplicates clear cached hints so `fstatat` fetches a fresh snapshot.
+        assert_eq!(sorted[0].file_type, None);
+        assert_eq!(sorted[1].file_type, None);
+        assert_eq!(sorted[2].file_type, Some(crate::sys::MODE_REGULAR));
     }
 
     fn entry() -> Entry {
@@ -1069,6 +1161,92 @@ mod tests {
             assert_eq!(paths.len(), 81);
             assert_eq!(ignored_paths.len(), if report_ignored { 160 } else { 0 });
         }
+    }
+
+    #[test]
+    fn ignored_entries_preserve_sorted_order_with_and_without_type_hints() {
+        let temp = crate::test_support::tempdir().unwrap();
+        fs::write(temp.path().join("a.keep"), b"a").unwrap();
+        fs::write(temp.path().join("b.tmp"), b"b").unwrap();
+        fs::create_dir(temp.path().join("c_skip")).unwrap();
+        fs::write(temp.path().join("d.keep"), b"d").unwrap();
+        fs::write(temp.path().join("e.tmp"), b"e").unwrap();
+        // A regular file matching a directory-only pattern must not be ignored.
+        fs::write(temp.path().join("onlydir"), b"file").unwrap();
+        // A symlink to a directory must also NOT match a directory-only pattern.
+        std::os::unix::fs::symlink(temp.path().join("c_skip"), temp.path().join("linkdir"))
+            .unwrap();
+        let root = Root::open(temp.path()).unwrap();
+        let opened = root
+            .open_directory(&RelativePath::new(b"").unwrap())
+            .unwrap();
+        let matcher = build_ignore(&[
+            "*.tmp".into(),
+            "c_skip/".into(),
+            "onlydir/".into(),
+            "linkdir/".into(),
+        ])
+        .unwrap();
+        let scan = DescriptorScan {
+            root: &root,
+            scan_root: b"",
+            hold_destination_for_test: false,
+            ignore: matcher.as_ref(),
+            report_ignored: true,
+        };
+        let root_meta = root.metadata(&RelativePath::new(b"").unwrap()).unwrap();
+        // Mix known type hints with `None` (`DT_UNKNOWN` fallback) and verify identical output.
+        let hinted = vec![
+            RootDirectoryEntry::from_name(b"a.keep".to_vec(), Some(crate::sys::MODE_REGULAR)),
+            RootDirectoryEntry::from_name(b"b.tmp".to_vec(), Some(crate::sys::MODE_REGULAR)),
+            RootDirectoryEntry::from_name(b"c_skip".to_vec(), Some(crate::sys::MODE_DIRECTORY)),
+            RootDirectoryEntry::from_name(b"d.keep".to_vec(), None),
+            RootDirectoryEntry::from_name(b"e.tmp".to_vec(), None),
+            RootDirectoryEntry::from_name(b"linkdir".to_vec(), Some(crate::sys::MODE_SYMLINK)),
+            RootDirectoryEntry::from_name(b"onlydir".to_vec(), Some(crate::sys::MODE_REGULAR)),
+        ];
+        let unknown: Vec<_> = hinted
+            .iter()
+            .map(|e| RootDirectoryEntry::from_name(e.name.clone(), None))
+            .collect();
+        let run = |entries: Vec<RootDirectoryEntry>| {
+            let step = scan
+                .step(
+                    DescriptorDirectory {
+                        relative: Vec::new(),
+                        expected: root_meta,
+                        opened: Some(opened.try_clone().unwrap()),
+                        entries: Some(entries.into_iter()),
+                    },
+                    0,
+                    false,
+                )
+                .unwrap();
+            let labels: Vec<_> = step
+                .events
+                .into_iter()
+                .map(|event| match event {
+                    ScanEvent::Entry(e) => (true, e.path),
+                    ScanEvent::Ignored(p) => (false, p),
+                    ScanEvent::Warning(w) => panic!("unexpected warning: {w}"),
+                })
+                .collect();
+            (step.ignored, labels)
+        };
+        let expected = (
+            3u64,
+            vec![
+                (true, b"a.keep".to_vec()),
+                (false, b"b.tmp".to_vec()),
+                (false, b"c_skip".to_vec()),
+                (true, b"d.keep".to_vec()),
+                (false, b"e.tmp".to_vec()),
+                (true, b"linkdir".to_vec()),
+                (true, b"onlydir".to_vec()),
+            ],
+        );
+        assert_eq!(run(hinted), expected);
+        assert_eq!(run(unknown), expected);
     }
 
     #[test]

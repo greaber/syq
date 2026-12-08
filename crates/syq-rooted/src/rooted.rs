@@ -27,10 +27,12 @@
 //! descriptor-based traversal, an already-open descendant remains the selected
 //! object if another process subsequently renames it.
 
+#[cfg(target_os = "macos")]
+use crate::sys::read_directory_bulk;
 use crate::sys::{
-    absent_or_nondirectory, directory_is_empty, directory_names, get_errno, open_at, retry_zero,
-    set_errno, stat_dev, stat_mode, COMMON_NAME_MAX, MODE_DIRECTORY, MODE_FIFO, MODE_REGULAR,
-    MODE_SYMLINK, MODE_TYPE_MASK, NAME_MAX_CACHE_CAP,
+    absent_or_nondirectory, directory_entries, directory_is_empty, directory_names, get_errno,
+    open_at, retry_zero, set_errno, stat_dev, stat_mode, DirectoryEntry, COMMON_NAME_MAX,
+    MODE_DIRECTORY, MODE_FIFO, MODE_REGULAR, MODE_SYMLINK, MODE_TYPE_MASK, NAME_MAX_CACHE_CAP,
 };
 #[cfg(all(target_os = "macos", any(test, feature = "test-hooks")))]
 use crate::CopyLocalOutcome;
@@ -49,6 +51,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::{Arc, Weak};
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(all(test, target_os = "macos"))]
@@ -121,6 +125,74 @@ impl RootMetadata {
 
     pub fn file_type(self) -> u32 {
         self.mode & MODE_TYPE_MASK
+    }
+}
+
+/// One entry returned by [`Root::read_open_directory_entries`], carrying any
+/// file-type hint (`d_type` / `ATTR_CMN_OBJTYPE`) and, on macOS, bulk metadata
+/// fetched by `getattrlistbulk(2)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RootDirectoryEntry {
+    pub name: Vec<u8>,
+    pub file_type: Option<u32>,
+    #[cfg(target_os = "macos")]
+    metadata: Option<RootMetadata>,
+}
+
+impl RootDirectoryEntry {
+    fn from_sys(entry: DirectoryEntry) -> Self {
+        Self {
+            name: entry.name,
+            file_type: entry.file_type,
+            #[cfg(target_os = "macos")]
+            metadata: entry.metadata.map(|md| RootMetadata {
+                dev: md.dev,
+                ino: md.ino,
+                mode: md.mode,
+                nlink: md.nlink,
+                len: md.len,
+                mtime: md.mtime,
+                mtime_nsec: md.mtime_nsec,
+                atime: crate::inode_metadata::Timestamp {
+                    seconds: md.atime,
+                    nanoseconds: md.atime_nsec,
+                },
+                ctime: md.ctime,
+                ctime_nsec: md.ctime_nsec,
+                uid: md.uid,
+                gid: md.gid,
+                rdev: md.rdev,
+            }),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn from_name(name: Vec<u8>, file_type: Option<u32>) -> Self {
+        Self {
+            name,
+            file_type,
+            #[cfg(target_os = "macos")]
+            metadata: None,
+        }
+    }
+
+    pub fn metadata(&self) -> Option<RootMetadata> {
+        #[cfg(target_os = "macos")]
+        {
+            self.metadata
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    pub fn clear_hints(&mut self) {
+        self.file_type = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.metadata = None;
+        }
     }
 }
 
@@ -223,6 +295,11 @@ pub struct Root {
     /// layer's device (kernels before 5.7, without `xino`).
     #[cfg(target_os = "linux")]
     type_facts: OnceLock<&'static crate::fs_caps::TypeFacts>,
+    /// Whether the root's own held filesystem is APFS, once queried. Because
+    /// `directory` pins that mount for the lifetime of `Root`, its device
+    /// number cannot be reassigned to another volume beneath this handle.
+    #[cfg(target_os = "macos")]
+    root_is_apfs: OnceLock<bool>,
     network: OnceLock<bool>,
     /// Whether a close on the root's filesystem reports no write error
     /// (`TypeFacts::quiet_close`), read when a written file first asks.
@@ -301,6 +378,8 @@ impl Root {
             partial_name_limits: OnceLock::new(),
             #[cfg(target_os = "linux")]
             type_facts: OnceLock::new(),
+            #[cfg(target_os = "macos")]
+            root_is_apfs: OnceLock::new(),
             network: OnceLock::new(),
             quiet_close: OnceLock::new(),
             root_profile: AtomicU16::new(0),
@@ -860,7 +939,10 @@ impl Root {
         if !metadata.is_file() {
             bail!("confined path {} is not a regular file", path.label());
         }
-        clear_nonblocking(&file)
+        // Keep O_NONBLOCK cleared even after verifying S_ISREG: filesystems
+        // such as Lustre (HSM restore) and FUSE can honor O_NONBLOCK on
+        // regular files, and rooted paths can cross mounts onto them.
+        clear_nonblocking_after_open(&file, access, &path.bytes)
             .with_context(|| format!("normalize confined file flags for {}", path.label()))?;
         Ok((file, metadata))
     }
@@ -925,7 +1007,7 @@ impl Root {
         #[cfg(any(target_os = "linux", test))]
         drop(permit);
         let metadata = file.metadata()?;
-        clear_nonblocking(&file)
+        clear_nonblocking_after_open(&file, access, &path.bytes)
             .with_context(|| format!("normalize confined file flags for {}", path.label()))?;
         Ok((file, metadata))
     }
@@ -1067,6 +1149,20 @@ impl Root {
         )
     }
 
+    /// Whether `parent` (on `dev`) lies on APFS, caching only the root's own
+    /// pinned filesystem so a remounted descendant cannot reuse a stale answer.
+    #[cfg(target_os = "macos")]
+    fn parent_is_apfs(&self, dev: u64, parent: &File) -> io::Result<bool> {
+        if dev == self.identity.dev {
+            if let Some(&cached) = self.root_is_apfs.get() {
+                return Ok(cached);
+            }
+            let apfs = filesystem_is(&self.directory, b"apfs")?;
+            return Ok(*self.root_is_apfs.get_or_init(|| apfs));
+        }
+        filesystem_is(parent, b"apfs")
+    }
+
     /// The same, returning the clone published at `path`, opened for reading
     /// and writing; None when the file is not cloned.
     #[cfg(target_os = "macos")]
@@ -1076,6 +1172,22 @@ impl Root {
         source_metadata: &std::fs::Metadata,
         path: &RelativePath,
         size: u64,
+    ) -> Result<Option<File>> {
+        self.clone_file_open_cached(source, source_metadata, path, size, None)
+    }
+
+    /// Like [`Self::clone_file_open`], optionally reusing a verified private `0700`
+    /// staging directory parked in `cache` for the same `(dev, ino)` parent.
+    /// The caller must flush `cache` before finalizing directories or ending
+    /// the copy so deferred `rmdir` failures stay visible.
+    #[cfg(target_os = "macos")]
+    pub fn clone_file_open_cached(
+        &self,
+        source: &File,
+        source_metadata: &std::fs::Metadata,
+        path: &RelativePath,
+        size: u64,
+        cache: Option<&CloneStagingCache>,
     ) -> Result<Option<File>> {
         if !clone_flags_can_be_removed(source_metadata) {
             return Ok(None);
@@ -1106,11 +1218,13 @@ impl Root {
             Ok(metadata) => metadata,
             Err(error) => return fallback(error.into()),
         };
-        if source_metadata.dev() != parent_metadata.dev() {
+        let parent_dev = parent_metadata.dev();
+        let parent_ino = parent_metadata.ino();
+        if source_metadata.dev() != parent_dev {
             return Ok(None);
         }
         // Reject non-APFS destinations before inspecting ACLs or staging data.
-        let supported = match filesystem_is(&parent.directory, b"apfs") {
+        let supported = match self.parent_is_apfs(parent_dev, &parent.directory) {
             Ok(supported) => supported,
             Err(error) => {
                 return fallback(anyhow::Error::new(error).context("inspect clone filesystem"));
@@ -1125,64 +1239,148 @@ impl Root {
         // An extra staging directory must not change destination ACL inheritance.
         match clone_directory_has_no_inheritable_acl(&parent.directory) {
             Ok(true) => {}
-            Ok(false) => return Ok(None),
+            Ok(false) => {
+                if let Some(evicted) = cache.and_then(|c| c.take_if_parent(parent_dev, parent_ino))
+                {
+                    remove_verified_clone_staging_dir(&evicted)?;
+                }
+                return Ok(None);
+            }
             Err(error) => return fallback(error),
         }
-        let temporary = match create_temporary(&parent, |fd, name| {
-            #[cfg(debug_assertions)]
-            fail_clone_for_test("SYQ_TEST_CLONE_MKDIR_ERROR")?;
-            retry_zero(|| unsafe { libc::mkdirat(fd, name.as_ptr(), 0o700) })
-        }) {
-            Ok(temporary) => temporary,
-            Err(error) => return fallback(error.context("create private clone directory")),
-        };
+        let euid = unsafe { libc::geteuid() };
+        let mut reused: Option<CloneStagingDir> = None;
+        if let Some(cache) = cache {
+            let (matched, other_parent) = cache.take_for_parent(parent_dev, parent_ino);
+            if let Some(stale) = other_parent {
+                // Evict before creating another staging directory so each
+                // connection holds at most one directory and its two FDs.
+                remove_verified_clone_staging_dir(&stale)?;
+            }
+            if let Some(slot) = matched {
+                // The descriptor pins the inode, but it may have been renamed
+                // out of this parent. Check the name before using the descriptor.
+                match metadata_at(parent.directory.as_raw_fd(), &slot.name) {
+                    Ok(meta) if (meta.dev, meta.ino) == (slot.dev, slot.ino) => {
+                        if !meta.is_dir()
+                            || meta.uid != euid
+                            || meta.gid != parent_metadata.gid()
+                            || meta.mode & 0o7777 != slot.private_mode
+                            || meta.nlink < 2
+                            || !crate::inode_metadata::staging_acl_is_empty(&slot.directory)
+                                .unwrap_or(false)
+                        {
+                            remove_verified_clone_staging_dir(&slot)?;
+                            return Ok(None);
+                        }
+                        reused = Some(slot);
+                    }
+                    // Replaced or already gone. Allocate a fresh directory.
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        remove_verified_clone_staging_dir(&slot)?;
+                        return fallback(
+                            anyhow::Error::new(error).context("verify private clone directory"),
+                        );
+                    }
+                }
+            }
+        }
+        let mut temporary: Option<CString> = None;
         let leaf = c"data";
-        let mut trusted_directory = None;
-        let result = (|| -> Result<Option<File>> {
+        let mut fresh_directory: Option<(File, u64, u64, u32)> = None;
+        let mut created_leaf = false;
+        let create_and_verify_fresh = |temporary: &mut Option<CString>,
+                                       fresh_directory: &mut Option<(File, u64, u64, u32)>|
+         -> Result<bool> {
+            let name = create_temporary(&parent, |fd, name| {
+                #[cfg(debug_assertions)]
+                fail_clone_for_test("SYQ_TEST_CLONE_MKDIR_ERROR")?;
+                retry_zero(|| unsafe { libc::mkdirat(fd, name.as_ptr(), 0o700) })
+            })
+            .context("create private clone directory")?;
+            *temporary = Some(name);
             #[cfg(debug_assertions)]
             fail_clone_for_test("SYQ_TEST_FAIL_CLONE_AFTER_MKDIR")
                 .context("test clone directory failure")?;
             // Open with search access, then restore owner permissions on the
-            // empty directory. If umask also removed search access, opening can
-            // fail; cleanup below still removes it before byte copying begins.
-            let directory = open_directory_at(&parent.directory, temporary.as_bytes())
-                .context("open private clone directory")?;
+            // empty directory when umask cleared any. If umask also removed
+            // search access, opening can fail; cleanup below still removes it
+            // before byte copying begins.
+            let directory =
+                open_directory_at(&parent.directory, temporary.as_ref().unwrap().as_bytes())
+                    .context("open private clone directory")?;
             let metadata = directory.metadata()?;
-            if metadata.uid() != unsafe { libc::geteuid() } {
-                return Ok(None);
+            if metadata.uid() != euid {
+                return Ok(false);
             }
-            // Preserve inherited setgid while restoring owner access.
+            // Preserve inherited setgid while keeping group/other bits zero.
             let private_mode = 0o700 | (metadata.mode() as libc::mode_t & 0o2000);
-            retry_zero(|| unsafe { libc::fchmod(directory.as_raw_fd(), private_mode) })
-                .context("set private clone directory permissions")?;
+            let expected_mode = u32::from(private_mode);
             #[cfg(debug_assertions)]
-            make_clone_directory_public_for_test(&directory)?;
-            if directory.metadata()?.mode() & 0o7777 != u32::from(private_mode) {
-                // Some filesystems synthesize permissions. Fall back without
-                // putting source data into a directory we cannot keep private.
+            let force_chmod = std::env::var_os("SYQ_TEST_CLONE_PUBLIC_DIRECTORY").is_some();
+            #[cfg(not(debug_assertions))]
+            let force_chmod = false;
+            if force_chmod || metadata.mode() & 0o7777 != expected_mode {
+                retry_zero(|| unsafe { libc::fchmod(directory.as_raw_fd(), private_mode) })
+                    .context("set private clone directory permissions")?;
+                #[cfg(debug_assertions)]
+                make_clone_directory_public_for_test(&directory)?;
+                if directory.metadata()?.mode() & 0o7777 != expected_mode {
+                    // Some filesystems synthesize permissions. Fall back without
+                    // putting source data into a directory we cannot keep private.
+                    return Ok(false);
+                }
+            }
+            *fresh_directory = Some((directory, metadata.dev(), metadata.ino(), expected_mode));
+            Ok(true)
+        };
+        let result = (|| -> Result<Option<File>> {
+            if reused.is_none() && !create_and_verify_fresh(&mut temporary, &mut fresh_directory)? {
                 return Ok(None);
             }
-            trusted_directory = Some(directory);
-            let directory = trusted_directory.as_ref().unwrap();
             // CLONE_NOOWNERCOPY from <sys/clonefile.h>; libc exposes the
             // function but not this constant. Do not request source ACLs.
             const CLONE_NOOWNERCOPY: u32 = 0x0002;
             #[cfg(debug_assertions)]
             record_clone_attempt_for_test().context("clone local file")?;
-            let cloned = unsafe {
-                libc::fclonefileat(
-                    source.as_raw_fd(),
-                    directory.as_raw_fd(),
-                    leaf.as_ptr(),
-                    CLONE_NOOWNERCOPY,
-                )
+            let clone_into = |dir_fd: RawFd| unsafe {
+                libc::fclonefileat(source.as_raw_fd(), dir_fd, leaf.as_ptr(), CLONE_NOOWNERCOPY)
             };
-            if cloned != 0 {
-                // The device/filesystem probe established volume eligibility.
-                // Even an unsupported errno here may describe just this inode;
-                // it must not disable cloning for other files on the volume.
-                return Err(io::Error::last_os_error()).context("clone local file");
+            let directory_fd = reused
+                .as_ref()
+                .map(|slot| slot.directory.as_raw_fd())
+                .unwrap_or_else(|| fresh_directory.as_ref().unwrap().0.as_raw_fd());
+            if clone_into(directory_fd) != 0 {
+                let error = io::Error::last_os_error();
+                // APFS keeps `st_nlink == 2` on an open directory descriptor
+                // even after `rmdir`, so a concurrently removed parked
+                // directory surfaces here as `ENOENT`. Retry once with a fresh
+                // staging directory.
+                if reused.is_some()
+                    && matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESTALE))
+                {
+                    let _ = reused.take();
+                    if !create_and_verify_fresh(&mut temporary, &mut fresh_directory)? {
+                        return Ok(None);
+                    }
+                    let fresh_fd = fresh_directory.as_ref().unwrap().0.as_raw_fd();
+                    if clone_into(fresh_fd) != 0 {
+                        return Err(io::Error::last_os_error()).context("clone local file");
+                    }
+                } else {
+                    // The device/filesystem probe established volume eligibility.
+                    // Even an unsupported errno here may describe just this inode;
+                    // it must not disable cloning for other files on the volume.
+                    return Err(error).context("clone local file");
+                }
             }
+            let directory = reused
+                .as_ref()
+                .map(|slot| &slot.directory)
+                .unwrap_or_else(|| &fresh_directory.as_ref().unwrap().0);
+            created_leaf = true;
             // Clear inherited flags before chmod or opening another descriptor:
             // descriptor pressure must not leave an immutable, undeletable clone.
             // The private directory and fixed leaf keep this operation confined.
@@ -1232,26 +1430,80 @@ impl Root {
             }
             Ok(Some(file))
         })();
+        // Only park an empty, verified staging directory after a successful
+        // publication; any fallback or error cleans up immediately.
+        if let (Ok(Some(file)), Some(cache)) = (&result, cache) {
+            let _ = file;
+            let to_park = if let Some(slot) = reused.take() {
+                Some(slot)
+            } else if let Some((directory, dev, ino, private_mode)) = fresh_directory.take() {
+                let parent_fd = match parent.directory {
+                    DirectoryHandle::Owned(ref owned) => owned.try_clone().ok(),
+                    DirectoryHandle::Borrowed(_) => self.directory.try_clone().ok(),
+                };
+                if let Some(parent_file) = parent_fd {
+                    Some(CloneStagingDir {
+                        parent: parent_file,
+                        parent_dev,
+                        parent_ino,
+                        name: temporary
+                            .take()
+                            .expect("fresh clone staging directory name"),
+                        directory,
+                        dev,
+                        ino,
+                        private_mode,
+                    })
+                } else {
+                    fresh_directory = Some((directory, dev, ino, private_mode));
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(slot) = to_park {
+                if let Some(displaced) = cache.park(slot) {
+                    remove_verified_clone_staging_dir(&displaced)?;
+                }
+                return result;
+            }
+        }
         let cleanup = (|| -> Result<()> {
-            if let Some(directory) = trusted_directory.filter(|_| !matches!(result, Ok(Some(_)))) {
-                match unlink_at(directory.as_raw_fd(), leaf, 0) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error).context("remove unpublished clone"),
+            if created_leaf && !matches!(result, Ok(Some(_))) {
+                let dir_fd = reused
+                    .as_ref()
+                    .map(|slot| slot.directory.as_raw_fd())
+                    .or_else(|| fresh_directory.as_ref().map(|(dir, ..)| dir.as_raw_fd()));
+                if let Some(dir_fd) = dir_fd {
+                    match unlink_at(dir_fd, leaf, 0) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error).context("remove unpublished clone"),
+                    }
                 }
             }
+            if let Some(slot) = reused.as_ref() {
+                return remove_verified_clone_staging_dir(slot);
+            }
+            let Some(temporary) = temporary.as_ref() else {
+                return Ok(());
+            };
             // Also runs when opening or checking the new directory failed.
             // rmdir cannot traverse a replacement or delete its contents.
             #[cfg(debug_assertions)]
             fail_clone_for_test("SYQ_TEST_FAIL_CLONE_RMDIR")
                 .context("test clone staging rmdir failure")?;
-            unlink_at(parent.directory.as_raw_fd(), &temporary, libc::AT_REMOVEDIR)
-                .context("remove private clone directory")
+            if let Some((_, dev, ino, _)) = fresh_directory.as_ref() {
+                remove_verified_clone_dir_at(parent.directory.as_raw_fd(), temporary, *dev, *ino)?;
+            } else {
+                unlink_at(parent.directory.as_raw_fd(), temporary, libc::AT_REMOVEDIR)
+                    .context("remove private clone directory")?;
+            }
+            #[cfg(debug_assertions)]
+            fail_clone_for_test("SYQ_TEST_FAIL_CLONE_CLEANUP")
+                .context("test clone cleanup failure")?;
+            Ok(())
         })();
-        #[cfg(debug_assertions)]
-        let cleanup = cleanup.and_then(|()| {
-            fail_clone_for_test("SYQ_TEST_FAIL_CLONE_CLEANUP").context("test clone cleanup failure")
-        });
         match (result, cleanup) {
             (Err(copy_error), Err(cleanup_error)) => {
                 let original = format!("{copy_error:#}");
@@ -1484,6 +1736,42 @@ impl Root {
         let readable = open_readable_directory_at(directory, b".")
             .context("open readable confined directory")?;
         directory_names(readable).context("read confined directory")
+    }
+
+    /// List entries from a retained directory with optional file-type hints
+    /// (`getdents64` `d_type` on Linux, `ATTR_CMN_OBJTYPE` on macOS) and, on
+    /// macOS, bulk non-directory metadata via `getattrlistbulk(2)`. Falls back
+    /// to a fresh readable descriptor with `readdir(3)` when bulk attributes
+    /// are unsupported or incomplete.
+    pub fn read_open_directory_entries(&self, directory: &File) -> Result<Vec<RootDirectoryEntry>> {
+        let readable = open_readable_directory_at(directory, b".")
+            .context("open readable confined directory")?;
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(entries) =
+                read_directory_bulk(&readable).context("read confined directory")?
+            {
+                return Ok(entries
+                    .into_iter()
+                    .map(RootDirectoryEntry::from_sys)
+                    .collect());
+            }
+            // Never mix getattrlistbulk(2) and readdir(3) on one open directory fd.
+            drop(readable);
+            let readable = open_readable_directory_at(directory, b".")
+                .context("open readable confined directory")?;
+            Ok(directory_entries(readable)
+                .context("read confined directory")?
+                .into_iter()
+                .map(RootDirectoryEntry::from_sys)
+                .collect())
+        }
+        #[cfg(not(target_os = "macos"))]
+        Ok(directory_entries(readable)
+            .context("read confined directory")?
+            .into_iter()
+            .map(RootDirectoryEntry::from_sys)
+            .collect())
     }
 
     /// Whether a retained directory has no entries, reading only as far as
@@ -3188,6 +3476,219 @@ impl ResolvedParent<'_> {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct CloneStagingDir {
+    parent: File,
+    parent_dev: u64,
+    parent_ino: u64,
+    name: CString,
+    directory: File,
+    dev: u64,
+    ino: u64,
+    private_mode: u32,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct CloneStagingState {
+    closed: bool,
+    slot: Option<CloneStagingDir>,
+}
+
+/// One-slot reusable private `0700` staging directory cache for APFS
+/// `fclonefileat` cloning on one receiver connection. Holding at most one
+/// directory keeps descriptor and crash-residual footprints identical to
+/// per-file staging (one `.syq-swap-*` directory per active worker) while
+/// eliminating repeated `mkdirat`/`rmdir` mutations across sibling files.
+#[cfg(target_os = "macos")]
+pub struct CloneStagingCache {
+    state: Mutex<CloneStagingState>,
+}
+
+#[cfg(target_os = "macos")]
+fn clone_staging_registry() -> &'static Mutex<Vec<Weak<CloneStagingCache>>> {
+    static REGISTRY: OnceLock<Mutex<Vec<Weak<CloneStagingCache>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(target_os = "macos")]
+impl CloneStagingCache {
+    fn new() -> Arc<Self> {
+        let cache = Arc::new(Self {
+            state: Mutex::new(CloneStagingState::default()),
+        });
+        let mut registry = clone_staging_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.retain(|entry| entry.strong_count() > 0);
+        registry.push(Arc::downgrade(&cache));
+        cache
+    }
+
+    fn take_for_parent(
+        &self,
+        parent_dev: u64,
+        parent_ino: u64,
+    ) -> (Option<CloneStagingDir>, Option<CloneStagingDir>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(existing) = state.slot.take() else {
+            return (None, None);
+        };
+        if existing.parent_dev == parent_dev && existing.parent_ino == parent_ino {
+            (Some(existing), None)
+        } else {
+            (None, Some(existing))
+        }
+    }
+
+    fn take_if_parent(&self, parent_dev: u64, parent_ino: u64) -> Option<CloneStagingDir> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state
+            .slot
+            .as_ref()
+            .is_some_and(|dir| dir.parent_dev == parent_dev && dir.parent_ino == parent_ino)
+        {
+            state.slot.take()
+        } else {
+            None
+        }
+    }
+
+    fn park(&self, dir: CloneStagingDir) -> Option<CloneStagingDir> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return Some(dir);
+        }
+        state.slot.replace(dir)
+    }
+
+    /// Remove any parked staging directory now, surfacing `rmdir` errors.
+    fn flush(&self) -> Result<()> {
+        let parked = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .slot
+            .take();
+        match parked {
+            Some(dir) => remove_verified_clone_staging_dir(&dir),
+            None => Ok(()),
+        }
+    }
+
+    fn close_and_take(&self) -> Option<CloneStagingDir> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed = true;
+        state.slot.take()
+    }
+}
+
+/// Owning handle stored in `FsOps`; best-effort removes any parked staging
+/// directory when a connection ends without an explicit flush.
+#[cfg(target_os = "macos")]
+pub struct CloneStagingHandle(Arc<CloneStagingCache>);
+
+#[cfg(target_os = "macos")]
+impl Default for CloneStagingHandle {
+    fn default() -> Self {
+        Self(CloneStagingCache::new())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl CloneStagingHandle {
+    pub fn cache(&self) -> &CloneStagingCache {
+        &self.0
+    }
+
+    pub fn flush(&self) -> Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CloneStagingHandle {
+    fn drop(&mut self) {
+        let _ = self.0.flush();
+    }
+}
+
+/// Close all live clone-staging caches in this process and remove parked empty
+/// directories until `deadline` (invoked from `sidecars::sweep` on interruption
+/// or connection loss).
+#[cfg(target_os = "macos")]
+pub fn sweep_clone_staging(deadline: std::time::Instant) {
+    let caches: Vec<Arc<CloneStagingCache>> = {
+        let mut registry = clone_staging_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut live = Vec::new();
+        registry.retain(|weak| match weak.upgrade() {
+            Some(cache) => {
+                live.push(cache);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    for cache in caches {
+        let Some(dir) = cache.close_and_take() else {
+            continue;
+        };
+        if std::time::Instant::now() >= deadline {
+            continue;
+        }
+        let _ = remove_verified_clone_staging_dir(&dir);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn remove_verified_clone_dir_at(
+    parent_fd: RawFd,
+    name: &CStr,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> Result<()> {
+    match metadata_at(parent_fd, name) {
+        Ok(actual)
+            if actual.is_dir() && actual.dev == expected_dev && actual.ino == expected_ino =>
+        {
+            match unlink_at(parent_fd, name, libc::AT_REMOVEDIR) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error).context("remove private clone directory"),
+            }
+        }
+        // Already gone or replaced by another writer; never unlink a replacement.
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("inspect private clone directory before removal"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn remove_verified_clone_staging_dir(dir: &CloneStagingDir) -> Result<()> {
+    #[cfg(debug_assertions)]
+    fail_clone_for_test("SYQ_TEST_FAIL_CLONE_RMDIR").context("test clone staging rmdir failure")?;
+    remove_verified_clone_dir_at(dir.parent.as_raw_fd(), &dir.name, dir.dev, dir.ino)?;
+    #[cfg(debug_assertions)]
+    fail_clone_for_test("SYQ_TEST_FAIL_CLONE_CLEANUP").context("test clone cleanup failure")?;
+    Ok(())
+}
+
 #[cfg(all(target_os = "macos", debug_assertions))]
 fn fail_clone_for_test(variable: &str) -> io::Result<()> {
     let Some(name) = std::env::var_os(variable) else {
@@ -3566,6 +4067,34 @@ fn open_readable_directory_at(parent: &File, component: &[u8]) -> io::Result<Fil
     )
 }
 
+fn clear_nonblocking_after_open(file: &File, access: libc::c_int, _path: &[u8]) -> io::Result<()> {
+    debug_assert!(matches!(
+        access,
+        libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR
+    ));
+    // Darwin opens a numeric /dev/fd leaf by duplicating its description.
+    // The pinned parent can itself be /dev/fd, so only the leaf spelling is
+    // known. All callers open it with O_NOFOLLOW.
+    #[cfg(target_os = "macos")]
+    if split_leaf(_path).1.iter().all(u8::is_ascii_digit) {
+        return clear_nonblocking(file);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // On freshly opened descriptors carrying no other F_SETFL-mutable
+        // status flags (O_APPEND, O_ASYNC, O_DIRECT, O_NOATIME, O_DSYNC),
+        // setting `access` directly clears O_NONBLOCK without a preceding
+        // F_GETFL syscall.
+        retry_zero(|| unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, access) })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = access;
+        clear_nonblocking(file)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn clear_nonblocking(file: &File) -> io::Result<()> {
     let flags = loop {
         let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };

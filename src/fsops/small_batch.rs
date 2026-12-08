@@ -1819,6 +1819,9 @@ impl FsOps {
             // A turn only schedules. If it cannot be taken, the operations
             // themselves report what is wrong with the path.
             let _turn = root.mutation_turn(&directory).ok();
+            let reuse_clone_staging = run.len() > 1;
+            #[cfg(target_os = "macos")]
+            let first_index = run[0].0;
             let mut remaining = run.into_iter();
             while let Some((index, target)) = remaining.next() {
                 #[cfg(debug_assertions)]
@@ -1832,11 +1835,18 @@ impl FsOps {
                     Err(std::io::Error::from_raw_os_error(libc::EMFILE).into())
                 } else {
                     let mode = staged_file_mode(&puts[index].meta, puts[index].flags);
-                    self.create_stage(&puts[index], source(index), target, mode, false)
-                        .map(|mut stage| {
-                            stage.replaced = replaced(index);
-                            stage
-                        })
+                    self.create_stage(
+                        &puts[index],
+                        source(index),
+                        target,
+                        mode,
+                        false,
+                        reuse_clone_staging,
+                    )
+                    .map(|mut stage| {
+                        stage.replaced = replaced(index);
+                        stage
+                    })
                 };
                 match created {
                     Ok(stage) => stages.push((index, stage)),
@@ -1859,6 +1869,24 @@ impl FsOps {
                         break;
                     }
                     Err(error) => results[index] = Err(wire_error(&error)),
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if reuse_clone_staging {
+                if let Err(error) = self.clone_staging.flush() {
+                    // This slot can come from an earlier request. Stop before
+                    // publication or single-file retries, even for plain puts.
+                    let cleanup = wire_error(&error);
+                    if let Err(stage_error) = &results[first_index] {
+                        // Keep both diagnostics even if every stage failed.
+                        results[first_index] = Err(wire_error(
+                            &error.context(format!("staging also failed: {stage_error}")),
+                        ));
+                    }
+                    for index in stages.into_iter().map(|(index, _)| index).chain(retry) {
+                        results[index] = Err(cleanup.clone());
+                    }
+                    return;
                 }
             }
         }
@@ -1998,7 +2026,7 @@ impl FsOps {
             self.small_target(put)?
         };
         let mode = staged_file_mode(&put.meta, put.flags);
-        let mut stage = self.create_stage(put, source, target, mode, false)?;
+        let mut stage = self.create_stage(put, source, target, mode, false, false)?;
         stage.replaced = replaced;
         self.write_small_stage(put, source, &stage, None)?;
         let published = self.publish_small_stage(put, &stage)?;
@@ -2028,11 +2056,16 @@ impl FsOps {
         target: RootedTarget,
         mode: u32,
         fresh: bool,
+        reuse_clone_staging: bool,
     ) -> Result<SmallStage> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = reuse_clone_staging;
         #[cfg(target_os = "macos")]
         if let Some(source) = source {
             let creation = sidecars::begin()?;
-            if let Some((partial, label, file)) = self.clone_patch_stage(put, source, &target)? {
+            if let Some((partial, label, file)) =
+                self.clone_patch_stage(put, source, &target, reuse_clone_staging)?
+            {
                 let created = file.metadata()?;
                 let stage = SmallStage {
                     target,
@@ -2095,6 +2128,7 @@ impl FsOps {
         put: &SmallPut,
         source: &PatchSource<'_>,
         target: &RootedTarget,
+        reuse_clone_staging: bool,
     ) -> Result<Option<(RelativePath, PathBuf, File)>> {
         #[cfg(debug_assertions)]
         if std::env::var_os("SYQ_TEST_BASIS_CLONE_UNSUPPORTED").is_some() {
@@ -2104,11 +2138,16 @@ impl FsOps {
         let metadata = source.old.metadata()?;
         let (partial, label, clone) = with_rooted_partial(target, &put.copy_id, |relative, _| {
             self.uncache_rooted(&target.root, relative);
+            let cache = reuse_clone_staging.then(|| self.clone_staging.cache());
             // A clone of a different length fails here; the stage then
             // assembles the file, which reads its reused blocks again.
-            target
-                .root
-                .clone_file_open(&source.old, &metadata, relative, source.basis.len)
+            target.root.clone_file_open_cached(
+                &source.old,
+                &metadata,
+                relative,
+                source.basis.len,
+                cache,
+            )
         })?;
         let Some(file) = clone else {
             return Ok(None);
@@ -2125,7 +2164,7 @@ impl FsOps {
         target: RootedTarget,
     ) -> Result<SmallStage> {
         let mode = staged_file_mode(&put.meta, put.flags);
-        self.create_stage(put, None, target, mode, false)
+        self.create_stage(put, None, target, mode, false, false)
     }
 
     /// Write a staged file's data and metadata, from a patch source when
@@ -2287,6 +2326,48 @@ mod tests {
         ops.install_destination(File::open(directory).unwrap(), b"logical")
             .unwrap();
         ops
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plain_small_batch_reports_cleanup_failure_from_an_earlier_clone() {
+        let tree = crate::test_support::tempdir().unwrap();
+        fs::write(tree.path().join("source"), b"original").unwrap();
+        let source = File::open(tree.path().join("source")).unwrap();
+        let mut ops = receiver(tree.path());
+        let root = ops.destination_root.as_ref().unwrap();
+        if !crate::rooted::filesystem_is(&source, b"apfs").unwrap() {
+            return;
+        }
+        assert!(root
+            .clone_file_open_cached(
+                &source,
+                &source.metadata().unwrap(),
+                &RelativePath::new(b"clone").unwrap(),
+                8,
+                Some(ops.clone_staging.cache()),
+            )
+            .unwrap()
+            .is_some());
+        let staging = fs::read_dir(tree.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .as_bytes()
+                    .starts_with(b".syq-swap-")
+            })
+            .unwrap();
+        fs::write(staging.join("keep"), b"occupied").unwrap();
+
+        let results = ops.put_small_batch(&mut [put("a", b"a"), put("b", b"b")]);
+        for result in results {
+            assert_eq!(result.unwrap_err().raw_os_error, Some(libc::ENOTEMPTY));
+        }
+        assert!(!tree.path().join("a").exists());
+        assert!(!tree.path().join("b").exists());
+        assert!(staging.join("keep").exists());
     }
 
     #[test]

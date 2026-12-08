@@ -426,25 +426,25 @@ fn push_directory_children(
 ) -> Result<()> {
     let directory_relative = RelativePath::new(root_relative)?;
     let directory = root.open_directory_verified(&directory_relative, expected)?;
-    let mut names = root.read_open_directory(&directory)?;
-    names.sort();
+    let mut entries = root.read_open_directory_entries(&directory)?;
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
     let start = pending.len();
-    pending.reserve(names.len());
+    pending.reserve(entries.len());
     // Inspect a bounded chunk at a time, so a wide directory holds one
     // chunk's results beside its pending entries rather than a second copy.
-    for names in names.chunks(crate::scan::FIRST_BATCH) {
-        let inspected = crate::scan::inspect_descriptor_children(
+    for chunk in entries.chunks(crate::scan::FIRST_BATCH) {
+        let inspected = crate::scan::inspect_descriptor_entries(
             root,
             &directory,
             output_relative,
-            names,
+            chunk,
             true,
             read_symlink_target,
         );
-        for (name, (_, inspected)) in names.iter().zip(inspected) {
+        for (dir_entry, (_, inspected)) in chunk.iter().zip(inspected) {
             let (entry, metadata) = inspected?;
             pending.push(PendingMapEntry {
-                root_relative: join_rel(root_relative, name),
+                root_relative: join_rel(root_relative, &dir_entry.name),
                 entry,
                 metadata,
             });

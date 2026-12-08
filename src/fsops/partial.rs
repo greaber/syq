@@ -2255,7 +2255,16 @@ impl FsOps {
             }
         }
         let creation = sidecars::begin()?;
-        let outcome = match root.clone_file_open(&source, &source_metadata, &partial, size)? {
+        let staging_cache = policy
+            .allow_sequential_local_fallback
+            .then(|| self.clone_staging.cache());
+        let outcome = match root.clone_file_open_cached(
+            &source,
+            &source_metadata,
+            &partial,
+            size,
+            staging_cache,
+        )? {
             Some(clone) => {
                 // As on Linux, a later copy on this machine clones the file
                 // again rather than resuming this partial.
@@ -3908,7 +3917,15 @@ impl FsOps {
                     },
                 )))
             }
-            Request::Apply { ops } => Ok(Response::Applied(self.apply(ops))),
+            Request::Apply { ops } => {
+                #[cfg(target_os = "macos")]
+                match self.clone_staging.flush() {
+                    Ok(()) => Ok(Response::Applied(self.apply(ops))),
+                    Err(error) => Err(error),
+                }
+                #[cfg(not(target_os = "macos"))]
+                Ok(Response::Applied(self.apply(ops)))
+            }
             Request::ProbePartial { path, copy_id } => self.probe_partial(path, copy_id),
             Request::Prepare {
                 path,

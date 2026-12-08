@@ -429,7 +429,10 @@ pub(crate) fn track() {
 /// Remove the sidecars this process created and has not published; see
 /// `Registry::sweep`. After the first sweep the process creates no more.
 pub(crate) fn sweep(partials: bool, deadline: Instant) -> Swept {
-    SIDECARS.sweep(partials, deadline)
+    let swept = SIDECARS.sweep(partials, deadline);
+    #[cfg(target_os = "macos")]
+    crate::rooted::sweep_clone_staging(deadline);
+    swept
 }
 
 #[cfg(test)]
