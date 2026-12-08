@@ -3,6 +3,7 @@ use anyhow::bail;
 use serde::de::DeserializeOwned;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 use std::path::Path;
 
@@ -50,6 +51,12 @@ pub(super) fn write<I: Iterator<Item = Result<Entry>>>(
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
         .open(parent)?;
+    let leaf = std::ffi::CString::new(leaf)?;
+    match crate::rooted::metadata_at(dir.as_raw_fd(), &leaf) {
+        Ok(_) => bail!("manifest {path:?} already exists"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspect manifest {path:?}")),
+    }
     let loc = &operand.args.native.locations[0];
     let mut output_parent = None;
     if operand.args.storage.options.is_none() && !loc.is_remote() {
@@ -57,7 +64,11 @@ pub(super) fn write<I: Iterator<Item = Result<Entry>>>(
         let cwd = operand.args.native.source_cwd.as_deref().unwrap_or(b".");
         let src = Path::new(std::ffi::OsStr::from_bytes(cwd))
             .join(std::ffi::OsStr::from_bytes(&loc.path));
-        let root = std::fs::symlink_metadata(&src)?;
+        let root = if operand.args.native.follow {
+            std::fs::metadata(&src)?
+        } else {
+            std::fs::symlink_metadata(&src)?
+        };
         if root.is_dir() {
             let mut ancestor = dir.try_clone()?;
             let parent = ancestor.metadata()?;
@@ -126,6 +137,7 @@ pub(super) struct Reader {
     count: u64,
     done: bool,
     buffer: Vec<u8>,
+    previous: Option<Vec<u8>>,
 }
 fn next_line<T: DeserializeOwned>(file: &mut impl BufRead, buf: &mut Vec<u8>) -> Result<T> {
     buf.clear();
@@ -138,10 +150,12 @@ fn next_line<T: DeserializeOwned>(file: &mut impl BufRead, buf: &mut Vec<u8>) ->
     Ok(serde_json::from_slice(buf)?)
 }
 impl Reader {
-    pub(super) fn open(path: &Path) -> Result<Self> {
+    pub(super) fn open(path: &Path, follow: bool) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .custom_flags(
+                (if follow { 0 } else { libc::O_NOFOLLOW }) | libc::O_NONBLOCK | libc::O_NOCTTY,
+            )
             .open(path)
             .with_context(|| format!("open manifest {path:?}"))?;
         ensure!(
@@ -150,10 +164,10 @@ impl Reader {
         );
         let mut file = BufReader::new(file);
         let mut buffer = Vec::new();
-        let header: Header = next_line(&mut file, &mut buffer)?;
+        let header: Header = next_line(&mut file, &mut buffer).context("manifest line 1")?;
         ensure!(
             header.syq_manifest == 1,
-            "unsupported manifest version {}",
+            "manifest line 1: unsupported manifest version {}",
             header.syq_manifest
         );
         ensure!(
@@ -161,13 +175,14 @@ impl Reader {
                 header.hash_algorithm,
                 HashAlgorithm::Sha256 | HashAlgorithm::Blake3
             ),
-            "unsupported manifest algorithm"
+            "manifest line 1: unsupported manifest algorithm"
         );
         Ok(Self {
             algorithm: header.hash_algorithm,
             file,
             count: 0,
             done: false,
+            previous: None,
             buffer,
         })
     }
@@ -185,6 +200,11 @@ impl Reader {
                     let digest = file.digest.take().context("manifest file lacks digest")?;
                     file.digest = Some(crate::hashing::Digest::new(self.algorithm, digest)?.value);
                 }
+                ensure!(
+                    self.previous.as_ref().is_none_or(|p| p < &entry.path),
+                    "duplicate or out-of-order manifest path"
+                );
+                self.previous = Some(entry.path.clone());
                 self.count += 1;
                 Ok(Some(entry))
             }
@@ -207,7 +227,11 @@ impl Iterator for Reader {
         if self.done {
             return None;
         }
-        let row = self.row().transpose();
+        let line = self.count + 2;
+        let row = self
+            .row()
+            .with_context(|| format!("manifest line {line}"))
+            .transpose();
         self.done = !matches!(row, Some(Ok(_)));
         row
     }

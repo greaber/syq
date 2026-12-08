@@ -41,7 +41,7 @@ fn display(path: &[u8]) -> String {
     if path.is_empty() {
         ".".to_owned()
     } else {
-        String::from_utf8_lossy(path).escape_debug().to_string()
+        crate::completion_details::display_bytes(path)
     }
 }
 
@@ -140,7 +140,7 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
         crate::agent_socket::repair_from_tmux();
     }
     let manifest = if let Operation::Check(path) = &operation {
-        Some(manifest::Reader::open(path)?)
+        Some(manifest::Reader::open(path, left.args.native.follow)?)
     } else {
         None
     };

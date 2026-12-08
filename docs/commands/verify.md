@@ -2,7 +2,8 @@
 
 Verify two paths by content, or save a manifest to verify a tree later. A
 manifest lives on the machine running the command and can describe a local
-tree, an SSH host or an S3 prefix.
+tree, an SSH host or an S3 prefix. Use `--follow` to resolve symlinks in
+operand paths. Restricted helper endpoints reject listing and cannot be verified.
 
 ```sh
 syq verify --from nas /archive/photos --to s3://backup photos
@@ -52,7 +53,8 @@ syq verify [OPTIONS] [PATH]...
 | `--srcs-in <DIR>` | Compare the contents of this source directory |
 | `--into <INTO>` | Compare the source with its name inside DIR, or compare --srcs-in with DIR itself |
 | `--as <PATH>` | Compare with this exact destination path |
-| `--hash-algorithm <HASH_ALGORITHM>` | Digest for content comparisons and manifests<br><br>[alias: --hash-algo] [possible values: blake3, sha256] |
+| `--follow` | Follow symlinks in the filesystem paths you give |
+| `--hash-algorithm <HASH_ALGORITHM>` | Digest for content comparisons and manifests<br><br>[possible values: blake3, sha256] |
 | `--strict` | Read and digest every selected object's current bytes |
 | `--where <EXPR>` | Select files matching a copy selection expression on each endpoint |
 | `--ignore <IGNORE>` | Exclude matching paths on both sides (repeatable) |

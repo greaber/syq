@@ -29,7 +29,7 @@ fn metadata_content_and_output_status() {
     run(&t, &["diff", "one", "two"], 0);
     set_mtime(&t.path("two/a/f"), 6);
     run(&t, &["diff", "--srcs-in", "one", "--into", "two"], 1);
-    run(&t, &["diff", "--checksum", "one", "two"], 0);
+    run(&t, &["diff", "--hash", "one", "two"], 0);
     run(&t, &["diff", "--size-only", "one", "two"], 0);
     write(&t.path("two/a-"), b"new");
     write(&t.path("one/a/left"), b"L");
@@ -148,7 +148,8 @@ fn streaming_manifest_detects_changes_and_truncation() {
         run(&t, &args, 2);
         let truncated = text.rsplit_once("{\"entries\"").unwrap().0;
         write(&t.path("cut"), truncated.as_bytes());
-        run(&t, &["verify", "--manifest", "cut", "src"], 2);
+        let error = run(&t, &["verify", "--manifest", "cut", "src"], 2);
+        assert!(String::from_utf8_lossy(&error.stderr).contains("manifest line 5"));
     }
     write(&t.path("src/big"), b"short");
     write(&t.path("src/other"), b"still");
@@ -206,7 +207,17 @@ sys.exit(p.wait())
             .unwrap();
         assert_output_ok(&out);
     };
-    call(&["verify", "--from", "left", "one", "--to", "right", "two"]);
+    symlink("one", t.path("remote-link")).unwrap();
+    call(&[
+        "verify",
+        "--follow",
+        "--from",
+        "left",
+        "remote-link",
+        "--to",
+        "right",
+        "two",
+    ]);
     call(&[
         "verify",
         "--on",
@@ -245,4 +256,81 @@ fn cold_file_with_unaligned_tail_has_the_sequential_blake3_digest() {
     run(&t, &["verify", "--write-manifest", "inventory", "large"], 0);
     let bytes = fs::read_to_string(t.path("inventory")).unwrap();
     assert!(bytes.contains(digest.finalize().to_hex().as_str()));
+}
+
+#[test]
+fn follow_resolves_only_operand_links_and_preserves_printable_names() {
+    let t = Tmp::new();
+    write(&t.path("tree/dir/it's.txt"), b"x");
+    fs::create_dir(t.path("other")).unwrap();
+    symlink("tree", t.path("alias")).unwrap();
+    symlink("missing", t.path("tree/dir/dangling")).unwrap();
+    for cmd in ["diff", "verify"] {
+        let out = run(&t, &[cmd, "alias/dir", "tree/dir"], 2);
+        let msg = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            msg.contains("--follow") && !msg.contains("--follow-src"),
+            "{msg}"
+        );
+        run(&t, &[cmd, "--follow", "alias/dir", "tree/dir"], 0);
+        let out = run(&t, &[cmd, "alias/", "tree"], 2);
+        let msg = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            msg.contains("symlink") && msg.contains("--follow") && !msg.contains("--srcs-in"),
+            "{msg}"
+        );
+        run(&t, &[cmd, "--follow", "alias/", "tree"], 0);
+    }
+    let out = run(&t, &["diff", "--follow", "alias/dir", "other"], 1);
+    assert_eq!(out.stdout, b"only-left\tdangling\nonly-left\tit's.txt\n");
+    run(
+        &t,
+        &["verify", "--follow", "--write-manifest", "digest", "alias"],
+        0,
+    );
+    symlink("digest", t.path("manifest-link")).unwrap();
+    run(
+        &t,
+        &["verify", "--follow", "--manifest", "manifest-link", "alias"],
+        0,
+    );
+    run(
+        &t,
+        &[
+            "verify",
+            "--follow",
+            "--write-manifest",
+            "tree/bad",
+            "alias",
+        ],
+        2,
+    );
+    for flag in ["--checksum", "--hash-algo"] {
+        run(&t, &["diff", flag, "tree", "tree"], 2);
+    }
+}
+
+#[test]
+fn existing_manifest_fails_before_contacting_the_endpoint() {
+    let t = Tmp::new();
+    write(&t.path("manifest"), b"original");
+    let shell = t.path("unexpected-rsh");
+    executable(&shell, b"#!/bin/sh\ntouch contacted\nexit 1\n");
+    let out = run(
+        &t,
+        &[
+            "verify",
+            "--write-manifest",
+            "manifest",
+            "--on",
+            "host",
+            "--rsh",
+            shell.to_str().unwrap(),
+            ".",
+        ],
+        2,
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
+    assert!(!t.path("contacted").exists());
+    assert_eq!(fs::read(t.path("manifest")).unwrap(), b"original");
 }

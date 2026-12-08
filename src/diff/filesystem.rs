@@ -43,9 +43,16 @@ pub(super) fn scan(
             let mut rows = Vec::with_capacity(batch.len());
             for entry in batch {
                 if entry.path.is_empty() && operand.directory {
+                    if entry.kind == Kind::Symlink {
+                        bail!(
+                            "{} is a symlink; pass --follow to compare its directory",
+                            display(&location.path)
+                        );
+                    }
                     ensure!(
                         entry.kind == Kind::Dir,
-                        "--srcs-in requires two directories"
+                        "expected a directory at {}",
+                        display(&location.path)
                     );
                 }
                 if entry.kind == Kind::Dir {
@@ -92,60 +99,82 @@ pub(super) fn scan(
                 });
             }
             if mode == Mode::Content && !rows.is_empty() {
-                let width = rows.len().div_ceil(count).max(1);
-                rows.par_chunks_mut(width)
-                    .zip(workers.par_iter_mut())
-                    .try_for_each(|(rows, worker)| -> Result<()> {
-                        let files: Vec<_> = rows
-                            .iter_mut()
-                            .filter(|row| matches!(row.value, Value::File(_)))
-                            .collect();
-                        if files.is_empty() {
-                            return Ok(());
+                let mut files: Vec<_> = rows
+                    .iter_mut()
+                    .filter_map(|row| {
+                        if let Value::File(file) = &mut row.value {
+                            Some((&row.path, file))
+                        } else {
+                            None
                         }
-                        if worker.is_none() {
-                            let mut conn =
-                                endpoint.connect_with_sources(false, roots.clone(), false, None)?;
-                            let mut policy = args.hashing;
-                            policy.algorithm = algorithm;
-                            conn.send_expecting_ok(
-                                Request::ConfigureHashing(policy),
-                                "select comparison digest",
-                            )?;
-                            conn.send_expecting_ok(
-                                Request::ConfigureComparison,
-                                "configure parallel hashing",
-                            )?;
-                            *worker = Some(conn);
-                        }
-                        let conn = worker.as_mut().unwrap();
-                        let depth = conn.reply_queue().unwrap_or(16).clamp(1, 32);
-                        let mut files = files;
-                        for group in files.chunks_mut(depth) {
-                            for row in group.iter() {
-                                conn.send(Request::FileHash {
-                                    path: crate::fsops::join(&location.path, &row.path),
-                                    source: Some(selection.join(&row.path)?),
-                                })?;
-                            }
-                            for row in group {
-                                let Response::FileHash { size, hash } =
-                                    ok(conn.recv()?, "hash source")?
-                                else {
-                                    bail!("unexpected FileHash reply");
+                    })
+                    .collect();
+                // Start expensive files first, without changing output order.
+                files.sort_unstable_by_key(|(_, file)| std::cmp::Reverse(file.size));
+                let lanes = count.min(files.len());
+                let width = files.len().div_ceil(count).clamp(1, 32);
+                let queue = std::sync::Mutex::new(files.as_mut_slice());
+                workers[..lanes]
+                    .par_iter_mut()
+                    .try_for_each(|worker| -> Result<()> {
+                        loop {
+                            let files = {
+                                let mut pending = queue.lock().unwrap();
+                                let Some((_, first)) = pending.first() else {
+                                    return Ok(());
                                 };
-                                let Value::File(file) = &mut row.value else {
-                                    unreachable!()
+                                // Pipeline small files to amortize SSH round trips. Hand
+                                // larger files out individually, including sequential SHA-256.
+                                let n = if first.size >= 64 << 10 {
+                                    1
+                                } else {
+                                    width.min(pending.len())
                                 };
-                                ensure!(
-                                    size == file.size,
-                                    "size changed while hashing {}",
-                                    display(&row.path)
-                                );
-                                file.digest = Some(Digest::from_hash(algorithm, &hash).value);
+                                pending.split_off_mut(..n).unwrap()
+                            };
+                            if worker.is_none() {
+                                let mut conn = endpoint.connect_with_sources(
+                                    false,
+                                    roots.clone(),
+                                    false,
+                                    None,
+                                )?;
+                                let mut policy = args.hashing;
+                                policy.algorithm = algorithm;
+                                conn.send_expecting_ok(
+                                    Request::ConfigureHashing(policy),
+                                    "select comparison digest",
+                                )?;
+                                conn.send_expecting_ok(
+                                    Request::ConfigureComparison,
+                                    "configure parallel hashing",
+                                )?;
+                                *worker = Some(conn);
+                            }
+                            let conn = worker.as_mut().unwrap();
+                            let depth = conn.reply_queue().unwrap_or(16).clamp(1, 32);
+                            for group in files.chunks_mut(depth) {
+                                for (path, _) in group.iter() {
+                                    conn.send(Request::FileHash {
+                                        path: crate::fsops::join(&location.path, path),
+                                        source: Some(selection.join(path)?),
+                                    })?;
+                                }
+                                for (path, file) in group {
+                                    let Response::FileHash { size, hash } =
+                                        ok(conn.recv()?, "hash source")?
+                                    else {
+                                        bail!("unexpected FileHash reply");
+                                    };
+                                    ensure!(
+                                        size == file.size,
+                                        "size changed while hashing {}",
+                                        display(path)
+                                    );
+                                    file.digest = Some(Digest::from_hash(algorithm, &hash).value);
+                                }
                             }
                         }
-                        Ok(())
                     })?;
             }
             for row in rows {

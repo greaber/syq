@@ -23,8 +23,11 @@ struct Common {
     /// Compare with this exact destination path
     #[arg(long = "as", value_name = "PATH")]
     as_path: Option<OsString>,
+    /// Follow symlinks in the filesystem paths you give
+    #[arg(long)]
+    follow: bool,
     /// Digest for content comparisons and manifests
-    #[arg(long, visible_alias="hash-algo", value_parser=["blake3","sha256"])]
+    #[arg(long, value_parser=["blake3","sha256"])]
     hash_algorithm: Option<String>,
     /// Read and digest every selected object's current bytes
     #[arg(long)]
@@ -71,7 +74,7 @@ struct Diff {
     #[command(flatten)]
     common: Common,
     /// Compare file contents by cryptographic digest
-    #[arg(long, visible_alias = "checksum", conflicts_with = "size_only")]
+    #[arg(long, conflicts_with = "size_only")]
     hash: bool,
     /// Compare file sizes and ignore modification times
     #[arg(long, conflicts_with_all=["strict","hash_algorithm"])]
@@ -140,12 +143,17 @@ pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
     args.rsh = c.rsh;
     args.syq_path = c.helper.syq_path;
     args.no_bootstrap = c.helper.no_bootstrap;
+    args.native.follow = c.follow;
     args.no_tcp = c.no_tcp;
     args.route.auth_from_explicit = c.auth_from.is_some();
     args.auth_from = c.auth_from.unwrap_or_default();
     args.selection.ignore_lines = read_ignore_inputs(
         ordered_ignore_inputs(&c.ignore, &c.ignore_from, &matches),
-        OperatorSymlinkPolicy::Refuse,
+        if c.follow {
+            OperatorSymlinkPolicy::FollowAll
+        } else {
+            OperatorSymlinkPolicy::Refuse
+        },
         "--ignore-from",
     )?;
     crate::scan::build_ignore(&args.selection.ignore_lines)?;

@@ -27,6 +27,8 @@ struct Storage {
     client: aws_sdk_s3::Client,
     bucket: String,
     budget: Arc<Budget>,
+    // Permits count MiB reserved for in-flight range bodies across the scan.
+    range_memory: tokio::sync::Semaphore,
     checksum_unsupported: AtomicBool,
     provider_checksums: bool,
 }
@@ -43,13 +45,51 @@ impl std::fmt::Debug for Stored {
     }
 }
 
-impl Stored {
-    pub(crate) fn metadata(&self) -> Result<Value> {
-        self.storage
-            .runtime
-            .block_on(self.inspect(Mode::Metadata, HashAlgorithm::Blake3, false))
-    }
+// A mixed filesystem/S3 comparison has exactly one object-store runtime.
+// Poll the batch together; its shared adaptive budget admits each request.
+pub(crate) fn metadata(queries: &[&Stored]) -> Result<Vec<Value>> {
+    let Some(first) = queries.first() else {
+        return Ok(Vec::new());
+    };
+    first
+        .storage
+        .runtime
+        .block_on(futures_util::future::try_join_all(queries.iter().map(
+            |stored| stored.inspect(Mode::Metadata, HashAlgorithm::Blake3, false),
+        )))
+}
 
+const MIB: u64 = 1 << 20;
+const RANGE_MEMORY_MIB: u32 = 256;
+
+struct Ranges {
+    part: u64,
+    window: usize,
+    memory_mib: u32,
+}
+impl Ranges {
+    fn new(size: u64, requests: usize) -> Self {
+        let lanes = requests.clamp(1, 32);
+        // Keep smaller objects divisible, then amortize large GETs over 8 MiB.
+        let part = if size.div_ceil(lanes as u64) >= 16 * MIB {
+            8 * MIB
+        } else {
+            4 * MIB
+        };
+        let memory_limit = u64::from(RANGE_MEMORY_MIB) * MIB / part;
+        let window = size
+            .div_ceil(part)
+            .clamp(1, (lanes as u64).min(memory_limit)) as usize;
+        let memory_mib = size.min(part * window as u64).div_ceil(MIB) as u32;
+        Self {
+            part,
+            window,
+            memory_mib,
+        }
+    }
+}
+
+impl Stored {
     async fn inspect(&self, mode: Mode, algo: HashAlgorithm, strict: bool) -> Result<Value> {
         let s = &self.storage;
         let size = self.object.size;
@@ -57,7 +97,12 @@ impl Stored {
             && !strict
             && algo == HashAlgorithm::Sha256
             && s.provider_checksums;
-        const PART: u64 = 4 << 20;
+        let ranges = Ranges::new(size, s.budget.limit());
+        // Reserve the entire ordered window before starting any GET. A later
+        // range cannot hold the last permit needed by an earlier range.
+        let reserve = || s.range_memory.acquire_many(ranges.memory_mib);
+        let mut reservation = None;
+        let part_size = ranges.part;
         // A body read gives us the metadata and the bytes of the very same
         // version. HEAD is useful only when its answer can avoid that read.
         let (info, first) = if mode == Mode::Metadata || ask {
@@ -72,7 +117,8 @@ impl Stored {
             .with_context(|| format!("object disappeared after listing: {:?}", self.object.key))?;
             (info, None)
         } else {
-            let (info, bytes) = self.range(0, size.min(PART), None).await?;
+            reservation = Some(reserve().await?);
+            let (info, bytes) = self.range(0, size.min(part_size), None).await?;
             (info.context("first S3 range lacks metadata")?, Some(bytes))
         };
         ensure!(
@@ -98,6 +144,10 @@ impl Stored {
         } else if ask && info.checksums.sha256.is_some() {
             info.checksums.sha256
         } else {
+            let _reservation = match reservation {
+                Some(permit) => permit,
+                None => reserve().await?,
+            };
             let mut hasher = algo.hasher();
             let pool = crate::hashing::comparison_pool()?;
             let mut update = |bytes: &[u8]| match &mut hasher {
@@ -112,12 +162,16 @@ impl Stored {
             if let Some(bytes) = first {
                 update(&bytes);
             }
-            let ranges = stream::iter(start..size.div_ceil(PART).max(1))
+            let ranges = stream::iter(start..size.div_ceil(part_size).max(1))
                 .map(|part| {
-                    let offset = part * PART;
-                    self.range(offset, (size - offset).min(PART), info.version.as_deref())
+                    let offset = part * part_size;
+                    self.range(
+                        offset,
+                        (size - offset).min(part_size),
+                        info.version.as_deref(),
+                    )
                 })
-                .buffered(4);
+                .buffered(ranges.window);
             tokio::pin!(ranges);
             while let Some((_, bytes)) = ranges.try_next().await? {
                 update(&bytes);
@@ -311,10 +365,6 @@ impl Scan<'_> {
                 .key
                 .strip_prefix(prefix)
                 .context("key outside comparison prefix")?;
-            if raw.is_empty() {
-                ensure!(obj.size == 0, "nonempty object at directory marker");
-                continue;
-            }
             ensure!(
                 last.as_deref()
                     .or(state.after.as_deref())
@@ -323,6 +373,10 @@ impl Scan<'_> {
                 obj.key
             );
             last = Some(raw.to_owned());
+            if raw.is_empty() {
+                ensure!(obj.size == 0, "nonempty object at directory marker");
+                continue;
+            }
             let marker = client::is_directory_marker(&obj.key, obj.size);
             let path = if marker {
                 raw.strip_suffix('/').unwrap()
@@ -456,6 +510,7 @@ pub(crate) fn scan(
                 client,
                 bucket: options.bucket.clone(),
                 budget,
+                range_memory: tokio::sync::Semaphore::new(RANGE_MEMORY_MIB as usize),
                 checksum_unsupported: Default::default(),
                 provider_checksums: options.endpoint.is_none(),
             }),
@@ -468,7 +523,11 @@ pub(crate) fn scan(
         }
         let prefix = match find::resolve(&store, &base, path).await? {
             find::Root::Object { entry, .. } => {
-                ensure!(!operand.directory, "--srcs-in requires two directories");
+                ensure!(
+                    !operand.directory,
+                    "expected an S3 directory at {}",
+                    String::from_utf8_lossy(path)
+                );
                 if let Some(row) = scan.row(Vec::new(), Some(entry)).await? {
                     send(row)?;
                 }
@@ -480,7 +539,8 @@ pub(crate) fn scan(
             send(root)?;
         }
         let mut state = Order::default();
-        if !divides {
+        if store.slash_only() {
+            // AWS directory buckets explicitly return unordered pages.
             let mut all = Vec::new();
             engine::enumerate_prefix(
                 &Complete(&store),
@@ -498,6 +558,28 @@ pub(crate) fn scan(
                 .page(&store, &prefix, all, false, &mut state, &mut send)
                 .await;
         }
+        if !divides {
+            // Without a documented order, StartAfter shards could omit keys
+            // outside their intervals. Follow every continuation and check it.
+            let mut token = None;
+            loop {
+                let page =
+                    engine::read(&Complete(&store), &prefix, false, token.as_deref()).await?;
+                token = page.next;
+                scan.page(
+                    &store,
+                    &prefix,
+                    page.entries,
+                    token.is_some(),
+                    &mut state,
+                    &mut send,
+                )
+                .await?;
+                if token.is_none() {
+                    return Ok(());
+                }
+            }
+        }
         let mut pages = ordered::pages(&store, &prefix).await?;
         while let Some((objects, more)) = pages.next().await? {
             scan.page(&store, &prefix, objects, more, &mut state, &mut send)
@@ -507,3 +589,26 @@ pub(crate) fn scan(
     })
 }
 mod ordered;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn large_object_ranges_follow_request_and_memory_limits() {
+        let small = Ranges::new(9 * MIB, 32);
+        assert_eq!(
+            (small.part, small.window, small.memory_mib),
+            (4 * MIB, 3, 9)
+        );
+        for n in [2, 16, 32, 64] {
+            let large = Ranges::new(8 << 30, n);
+            assert_eq!(large.part, 8 * MIB);
+            assert_eq!(large.window, n.min(32));
+            assert!(large.memory_mib <= RANGE_MEMORY_MIB);
+            assert_eq!(
+                large.memory_mib as u64 * MIB,
+                large.part * large.window as u64
+            );
+        }
+    }
+}

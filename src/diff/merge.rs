@@ -41,11 +41,14 @@ fn difference(a: &Value, b: &Value, mode: Mode) -> Result<Option<Change>> {
                 if let Some((a, b)) = a.etag.as_ref().zip(b.etag.as_ref()) {
                     (a != b).then_some(Change::Modified)
                 } else {
-                    ensure!(
-                        a.mtime.is_some() && b.mtime.is_some(),
-                        "missing modification time"
-                    );
-                    (a.mtime != b.mtime).then_some(Change::Modified)
+                    let ((a_secs, a_frac), (b_secs, b_frac)) = a
+                        .mtime
+                        .zip(b.mtime)
+                        .ok_or_else(|| anyhow::anyhow!("missing modification time"))?;
+                    let same = a_secs == b_secs
+                        && (crate::fsops::destination_fraction_matches(a_frac, b_frac)
+                            || crate::fsops::destination_fraction_matches(b_frac, a_frac));
+                    (!same).then_some(Change::Modified)
                 }
             }
             Mode::Content => {
@@ -67,14 +70,14 @@ enum Pair {
 }
 
 impl Pair {
-    fn lookup(&self, mode: Mode) -> Option<(&crate::s3::compare::Stored, bool)> {
+    fn lookup(&mut self, mode: Mode) -> Option<(&crate::s3::compare::Stored, &mut Value)> {
         if mode != Mode::Metadata {
             return None;
         }
         let Self::Both(a, b) = self else { return None };
-        let (stored, s3, fs, left) = match (&a.storage, &b.storage) {
-            (Some(stored), None) => (stored, &a.value, &b.value, true),
-            (None, Some(stored)) => (stored, &b.value, &a.value, false),
+        let (stored, s3, fs) = match (&a.storage, &b.storage) {
+            (Some(stored), None) => (stored, &mut a.value, &b.value),
+            (None, Some(stored)) => (stored, &mut b.value, &a.value),
             _ => return None,
         };
         let Value::File(listed) = s3 else { return None };
@@ -83,24 +86,13 @@ impl Pair {
             Value::Symlink { target } => target.len() as u64 == listed.size,
             Value::Directory => false,
         };
-        needed.then_some((stored.as_ref(), left))
+        needed.then_some((stored.as_ref(), s3))
     }
     fn compare(&self, mode: Mode) -> Result<Option<Change>> {
         match self {
             Self::Left(_) => Ok(Some(Change::Left)),
             Self::Right(_) => Ok(Some(Change::Right)),
-            Self::Both(a, b) => {
-                if let Some((stored, left)) = self.lookup(mode) {
-                    let actual = stored.metadata()?;
-                    if left {
-                        difference(&actual, &b.value, mode)
-                    } else {
-                        difference(&a.value, &actual, mode)
-                    }
-                } else {
-                    difference(&a.value, &b.value, mode)
-                }
-            }
+            Self::Both(a, b) => difference(&a.value, &b.value, mode),
         }
     }
     fn path(&self) -> &[u8] {
@@ -129,7 +121,6 @@ pub(super) fn compare(
     mode: Mode,
     mut emit: impl FnMut(Change, &[u8]) -> Result<()>,
 ) -> Result<u64> {
-    use rayon::prelude::*;
     let mut a = left.next().transpose()?;
     let mut b = right.next().transpose()?;
     let mut count = 0;
@@ -155,17 +146,49 @@ pub(super) fn compare(
             }
             batch.push(pair);
         }
-        let results: Vec<_> = if batch.iter().any(|pair| pair.lookup(mode).is_some()) {
-            batch.par_iter().map(|pair| pair.compare(mode)).collect()
-        } else {
-            batch.iter().map(|pair| pair.compare(mode)).collect()
-        };
-        for (pair, result) in batch.iter().zip(results) {
-            if let Some(change) = result? {
+        let (queries, targets): (Vec<_>, Vec<_>) = batch
+            .iter_mut()
+            .filter_map(|pair| pair.lookup(mode))
+            .unzip();
+        for (target, value) in targets
+            .into_iter()
+            .zip(crate::s3::compare::metadata(&queries)?)
+        {
+            *target = value;
+        }
+        for pair in &batch {
+            if let Some(change) = pair.compare(mode)? {
                 emit(change, pair.path())?;
                 count += 1;
             }
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn compares_at_the_coarser_fraction_in_either_direction() {
+        let file = |secs, nanos| {
+            Value::File(super::super::File {
+                size: 2,
+                mtime: Some((secs, nanos)),
+                etag: None,
+                digest: None,
+            })
+        };
+        let precise = file(20, 123456789);
+        for other in [file(20, 123456700), file(20, 0)] {
+            assert_eq!(difference(&precise, &other, Mode::Metadata).unwrap(), None);
+            assert_eq!(difference(&other, &precise, Mode::Metadata).unwrap(), None);
+        }
+        for other in [file(21, 0), file(20, 123456800)] {
+            assert_eq!(
+                difference(&other, &precise, Mode::Metadata).unwrap(),
+                Some(Change::Modified)
+            );
+        }
+    }
 }

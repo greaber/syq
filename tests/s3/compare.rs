@@ -14,17 +14,40 @@ pub(super) fn serve(
     headers: &HashMap<String, String>,
     gate: &(AtomicBool, AtomicBool),
 ) {
-    let length = if fault == "compare-kind" { 6 } else { LENGTH };
+    let length = match fault {
+        "compare-kind" => 6,
+        "compare-head-batch" => 1,
+        "compare-wide-ranges" => (24 << 20) + 17,
+        _ => LENGTH,
+    };
     if target.contains("list-type=2") {
-        let listing = format!(
-            r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>dir/blob</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"object"</ETag><Size>{length}</Size></Contents></ListBucketResult>"#
-        );
+        let continued = target.contains("continuation-token=");
+        let page = if matches!(fault, "compare-out-of-order" | "compare-page-stream") && !continued
+        {
+            "<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>"
+        } else {
+            "<IsTruncated>false</IsTruncated>"
+        };
+        if fault == "compare-page-stream" && continued && !gate.1.load(Ordering::SeqCst) {
+            return reply(socket, 503, &[], b"first page was not consumed", false);
+        }
+        let keys: &[&str] = match fault {
+            "compare-page-stream" if continued => &[],
+            "compare-head-batch" => &["a", "b"],
+            "compare-out-of-order" if continued => &["a"],
+            "compare-out-of-order" => &["z"],
+            _ => &["dir/blob"],
+        };
+        let entries = keys.iter().map(|key| format!(r#"<Contents><Key>{key}</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"object"</ETag><Size>{length}</Size></Contents>"#)).collect::<String>();
+        let listing = format!("<ListBucketResult>{page}{entries}</ListBucketResult>");
         return reply(socket, 200, &[], listing.as_bytes(), false);
     }
-    assert!(
-        target.split('?').next().unwrap().ends_with("/dir/blob"),
-        "{target}"
-    );
+    if fault != "compare-head-batch" {
+        assert!(
+            target.split('?').next().unwrap().ends_with("/dir/blob"),
+            "{target}"
+        );
+    }
     let mut fields = vec![("ETag".into(), "\"object\"".into())];
     if method == "HEAD" || fault == "compare-kind" {
         for (k, v) in [
@@ -47,12 +70,22 @@ pub(super) fn serve(
         }
     }
     if method == "HEAD" {
-        gate.0.store(true, Ordering::SeqCst);
+        if fault == "compare-head-batch" && !gate.0.swap(true, Ordering::SeqCst) {
+            if !concurrent_request(&gate.1) {
+                return reply(socket, 503, &[], b"", true);
+            }
+        } else {
+            gate.0.store(true, Ordering::SeqCst);
+            gate.1
+                .fetch_or(fault == "compare-head-batch", Ordering::SeqCst);
+        }
         fields.push(("Content-Length".into(), length.to_string()));
         return reply(socket, 200, &fields, b"", true);
     }
     assert_eq!(method, "GET");
-    gate.1.store(true, Ordering::SeqCst);
+    if fault != "compare-wide-ranges" {
+        gate.1.store(true, Ordering::SeqCst);
+    }
     assert_eq!(
         headers.get("if-match").map(String::as_str),
         Some("\"object\"")
@@ -66,16 +99,37 @@ pub(super) fn serve(
         .split_once('-')
         .unwrap();
     let (a, b) = (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap());
-    assert!(a <= b && b < LENGTH && b - a < 4 << 20);
+    assert!(a <= b && b < length && b - a < 4 << 20);
+    if fault == "compare-wide-ranges" {
+        if a >= 5 * (4 << 20) {
+            gate.1.store(true, Ordering::SeqCst);
+        }
+        if a == 4 << 20 && !concurrent_request(&gate.1) {
+            return reply(socket, 503, &[], b"range window did not fill", false);
+        }
+    }
     fields.push((
         "Content-Range".into(),
         if fault == "compare-bad-range" {
             "bytes 0-5/6".into()
         } else {
-            format!("bytes {a}-{b}/{LENGTH}")
+            format!("bytes {a}-{b}/{length}")
         },
     ));
     reply(socket, 206, &fields, &data(a, b + 1), false)
+}
+
+// Keep the first response pending until its independently scheduled peer
+// arrives. A serial implementation gets a bounded HTTP error.
+fn concurrent_request(flag: &AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !flag.load(Ordering::SeqCst) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
 }
 
 fn invoke(s: &Server, dir: &Path, args: &[&str], code: i32) -> Output {
@@ -91,6 +145,7 @@ fn invoke(s: &Server, dir: &Path, args: &[&str], code: i32) -> Output {
             "--s3-header",
             "X-Tigris-Consistent: true",
         ])
+        .env("RAYON_NUM_THREADS", "1")
         .env("AWS_ACCESS_KEY_ID", "test")
         .env("AWS_SECRET_ACCESS_KEY", "test")
         .env("AWS_EC2_METADATA_DISABLED", "true")
@@ -248,4 +303,83 @@ fn same_s3_listing_can_describe_a_symlink_and_a_regular_file() {
         let out = invoke(&s, dir.path(), &[cmd, &endpoints].concat(), 1);
         assert_eq!(out.stdout, b"kind-changed\tdir/blob\n");
     }
+}
+
+#[test]
+fn matching_mixed_files_issue_heads_concurrently_with_one_cpu_worker() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-head-batch");
+    let tree = dir.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    for name in ["a", "b"] {
+        let p = tree.join(name);
+        std::fs::write(&p, b"x").unwrap();
+        std::fs::File::open(p)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(100))
+            .unwrap();
+    }
+    invoke(
+        &s,
+        dir.path(),
+        &["diff", "tree", "--to", "s3://bucket", "."],
+        0,
+    );
+    assert!(s.gate.1.load(Ordering::SeqCst));
+}
+
+#[test]
+fn one_object_issues_more_than_four_ranges_before_first_tail_read_finishes() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-wide-ranges");
+    invoke(
+        &s,
+        dir.path(),
+        &[
+            "verify",
+            "--on",
+            "s3://bucket",
+            "--write-manifest",
+            "digest",
+            ".",
+        ],
+        0,
+    );
+    assert!(s.gate.1.load(Ordering::SeqCst));
+    let manifest = std::fs::read_to_string(dir.path().join("digest")).unwrap();
+    assert!(manifest.contains(blake3::hash(&data(0, (24 << 20) + 17)).to_hex().as_str()));
+}
+
+#[test]
+fn custom_endpoint_out_of_order_across_pages_is_an_error() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-out-of-order");
+    std::fs::create_dir(dir.path().join("empty")).unwrap();
+    let out = invoke(
+        &s,
+        dir.path(),
+        &["diff", "empty", "--to", "s3://bucket", "."],
+        2,
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("out-of-order S3 key"));
+}
+
+#[test]
+fn custom_endpoint_hashes_a_page_before_requesting_the_next() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-page-stream");
+    invoke(
+        &s,
+        dir.path(),
+        &[
+            "verify",
+            "--on",
+            "s3://bucket",
+            "--write-manifest",
+            "digest",
+            ".",
+        ],
+        0,
+    );
+    assert!(s.gate.1.load(Ordering::SeqCst));
 }

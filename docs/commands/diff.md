@@ -2,7 +2,9 @@
 
 Compare two files or directory trees without changing them. Give two paths,
 or use `--srcs-in` and `--into` to compare directory contents. Each path is
-local unless you give its endpoint.
+local unless you give its endpoint. Use `--follow` to resolve symlinks in
+the paths you give. Symlinks discovered inside a tree are compared by target.
+Restricted helper endpoints reject listing and cannot be used for comparison.
 
 ```sh
 syq diff photos backup/photos
@@ -11,7 +13,7 @@ syq diff --from s3://original . --to s3://replica . --summary
 ```
 
 By default, filesystem files match when their sizes and modification times
-match down to the nanosecond. Directories match by kind and symlinks by target,
+match at the coarser fractional precision of the two timestamps. Directories match by kind and symlinks by target,
 including dangling links. Between S3 buckets, files match by listed size and
 ETag. This avoids reading each object's metadata. Objects with identical
 contents can have different ETags, and an S3 symlink can have the same ETag as
@@ -36,9 +38,10 @@ newline-delimited JSON, with a tagged UTF-8 or base64 path for each change.
 Exit status **0** means identical, **1** means different, and **2** means
 the comparison failed. Read the exit status even if some output arrived.
 
-A filesystem scan sorts each directory's children. S3 listings that guarantee
-byte order can be compared a page at a time. On other stores, syq sorts the
-selected prefix in memory. Selecting a narrower prefix reduces memory use.
+A filesystem scan sorts each directory's children. Syq streams S3 listings a page at a time
+and reports an error if a compatible store returns keys out of byte order.
+AWS directory buckets allow unordered listings, so syq sorts their selected
+prefix in memory.
 
 <!-- CLI: diff -->
 ```text
@@ -61,7 +64,8 @@ syq diff [OPTIONS] [PATH]...
 | `--srcs-in <DIR>` | Compare the contents of this source directory |
 | `--into <INTO>` | Compare the source with its name inside DIR, or compare --srcs-in with DIR itself |
 | `--as <PATH>` | Compare with this exact destination path |
-| `--hash-algorithm <HASH_ALGORITHM>` | Digest for content comparisons and manifests<br><br>[alias: --hash-algo] [possible values: blake3, sha256] |
+| `--follow` | Follow symlinks in the filesystem paths you give |
+| `--hash-algorithm <HASH_ALGORITHM>` | Digest for content comparisons and manifests<br><br>[possible values: blake3, sha256] |
 | `--strict` | Read and digest every selected object's current bytes |
 | `--where <EXPR>` | Select files matching a copy selection expression on each endpoint |
 | `--ignore <IGNORE>` | Exclude matching paths on both sides (repeatable) |
@@ -73,7 +77,7 @@ syq diff [OPTIONS] [PATH]...
 | `--no-bootstrap` | Run the syq found in the remote $PATH instead of syq's automatically installed copy |
 | `--auth-from <AUTH_FROM>` | Whose SSH access to use |
 | `--no-tcp` | Use SSH for every helper connection |
-| `--hash` | Compare file contents by cryptographic digest<br><br>[alias: --checksum] |
+| `--hash` | Compare file contents by cryptographic digest |
 | `--size-only` | Compare file sizes and ignore modification times |
 
 ## Object storage
