@@ -23,7 +23,7 @@ use aws_smithy_runtime_api::{
 };
 use aws_smithy_types::config_bag::ConfigBag;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -741,6 +741,7 @@ pub(super) struct Object {
     pub etag: String,
     pub version: Option<String>,
     pub metadata: Option<Metadata>,
+    pub checksums: super::checksum::ProviderChecksums,
     pub mtime: i64,
 }
 pub(super) fn is_directory_marker(key: &str, size: u64) -> bool {
@@ -793,55 +794,89 @@ impl Object {
 }
 
 pub(super) async fn head(client: &Client, bucket: &str, key: &str) -> Result<Option<Object>> {
-    head_output(client, bucket, key, None)
+    head_with_checksums(client, bucket, key, None).await
+}
+
+pub(super) async fn head_with_checksums(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    unsupported: Option<&AtomicBool>,
+) -> Result<Option<Object>> {
+    head_output(client, bucket, key, unsupported)
         .await?
         .map(|output| from_head(key, &output))
         .transpose()
 }
 
-/// Read metadata, optionally probing checksum support for server-copy comparisons.
-/// Admission is controlled by the caller so ordinary HEAD behavior is unchanged.
+/// Read metadata, optionally asking for full-object checksums for comparisons.
+/// A checksum-mode HEAD can require KMS permissions that a plain HEAD does
+/// not. After a successful fallback, subsequent comparisons use plain HEADs.
 pub(super) async fn head_output(
     client: &Client,
     bucket: &str,
     key: &str,
-    unsupported: Option<&std::sync::atomic::AtomicBool>,
+    unsupported: Option<&AtomicBool>,
+) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
+    send_head(client, bucket, key, unsupported, HeadPurpose::Comparison).await
+}
+
+pub(super) async fn copy_head_output(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    unsupported: Option<&AtomicBool>,
+) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
+    send_head(client, bucket, key, unsupported, HeadPurpose::ServerCopy).await
+}
+
+enum HeadPurpose {
+    Comparison,
+    ServerCopy,
+}
+
+async fn send_head(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    unsupported: Option<&AtomicBool>,
+    purpose: HeadPurpose,
 ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
     use aws_sdk_s3::types::ChecksumMode;
     use std::sync::atomic::Ordering::Relaxed;
+
     let request = client.head_object().bucket(bucket).key(key);
-    let checksums = unsupported.is_some_and(|flag| !flag.load(Relaxed));
-    let result = if checksums {
-        request
+    let result = if let Some(flag) = unsupported.filter(|flag| !flag.load(Relaxed)) {
+        let result = request
             .clone()
             .checksum_mode(ChecksumMode::Enabled)
             .send()
-            .await
-    } else {
-        request.clone().send().await
-    };
-    let result = match result {
-        Err(e)
-            if checksums
-                && e.raw_response()
-                    .is_some_and(|r| matches!(r.status().as_u16(), 400 | 403 | 501)) =>
-        {
-            // Only NotImplemented establishes an unsupported capability. Generic
-            // bad requests and access denials can depend on the object or request.
-            if e.raw_response().is_some_and(|r| r.status().as_u16() == 501) {
-                if let Some(flag) = unsupported {
-                    flag.store(true, Relaxed);
-                }
+            .await;
+        let status = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.raw_response())
+            .map(|r| r.status().as_u16());
+        if matches!(status, Some(400 | 403 | 501)) {
+            let plain = request.send().await;
+            // A server copy may still need checksums from other keys or buckets.
+            // Only 501 rules out that capability across a server copy.
+            if status == Some(501) || (matches!(purpose, HeadPurpose::Comparison) && plain.is_ok())
+            {
+                flag.store(true, Relaxed);
             }
-            request.send().await
+            plain
+        } else {
+            result
         }
-        result => result,
+    } else {
+        request.send().await
     };
     match result {
         Ok(output) => Ok(Some(output)),
         Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 404) => Ok(None),
         Err(e) => {
-            let operation = if unsupported.is_some() {
+            let operation = if unsupported.is_some() && matches!(purpose, HeadPurpose::ServerCopy) {
                 "S3 copy HEAD"
             } else {
                 "S3 HEAD"
@@ -870,6 +905,7 @@ pub(super) fn from_head(
         etag,
         version: output.version_id().map(str::to_owned),
         metadata,
+        checksums: super::checksum::ProviderChecksums::from_head(output),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
     })
 }
@@ -1273,6 +1309,7 @@ pub(super) fn from_get(
         etag: output.e_tag().context("S3 GET omitted ETag")?.into(),
         version: output.version_id().map(str::to_owned),
         metadata: Metadata::decode(output.metadata())?,
+        checksums: Default::default(),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
     };
     check_marker_kind(key, size, object.metadata.as_ref())?;

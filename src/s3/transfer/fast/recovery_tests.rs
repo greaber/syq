@@ -211,6 +211,7 @@ async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool,
         etag: "\"fixture-v1\"".into(),
         version: None,
         metadata: None,
+        checksums: Default::default(),
         mtime: metadata.mtime,
     };
     let root = Arc::new(Root::open(dir.path()).unwrap());
@@ -393,6 +394,7 @@ async fn memory_sink_transport_retry_clears_flushed_batches() {
         etag: "\"fixture-v1\"".into(),
         version: None,
         metadata: None,
+        checksums: Default::default(),
         mtime: metadata.mtime,
     };
     let initial = ByteStream::new(SdkBody::from_body_1_x(FailingAfterBatch {
@@ -453,6 +455,7 @@ fn inline_download_cancelled_while_placement_queued_does_not_publish() {
             etag: "\"fixture-v1\"".into(),
             version: None,
             metadata: None,
+            checksums: Default::default(),
             mtime: metadata.mtime,
         };
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -542,6 +545,7 @@ async fn direct_download_can_resume_after_a_long_pause_within_one_read() {
         etag: "fixture".into(),
         version: None,
         metadata: None,
+        checksums: Default::default(),
         mtime: 0,
     };
     let engine = super::buffer_tests::planning_engine(&["--s3-retries", "0"]);
@@ -615,6 +619,7 @@ async fn permanent_get_failures_are_not_retried() {
         etag: "fixture".into(),
         version: None,
         metadata: None,
+        checksums: Default::default(),
         mtime: 0,
     };
     for permanent in [true, false] {

@@ -5,22 +5,68 @@ use aws_smithy_runtime_api::client::dns::{
 use std::{
     collections::HashMap,
     net::{IpAddr, ToSocketAddrs},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
     time::Duration,
 };
 use tokio::{sync::OnceCell, time::Instant};
 
-type Lookup = OnceCell<Result<Vec<IpAddr>, Arc<ResolveDnsError>>>;
+type Lookup = OnceCell<Result<Arc<Resolved>, Arc<ResolveDnsError>>>;
 
 const MAX_CONCURRENT_LOOKUPS: usize = 8;
 const CACHE_CAPACITY: usize = 64;
 // The system resolver does not expose record TTLs.
 const CACHE_TTL: Duration = Duration::from_secs(5);
 
+/// One answer, handed out with each address family's addresses in turn, so
+/// connections spread over a service's addresses. Each position keeps the
+/// family the resolver gave it: the connector prefers the first address's
+/// family (Happy Eyeballs), which rotation must not change.
+#[derive(Debug)]
+struct Resolved {
+    addresses: Vec<IpAddr>,
+    v4: Vec<IpAddr>,
+    v6: Vec<IpAddr>,
+    next: AtomicUsize,
+}
+
+impl Resolved {
+    fn new(addresses: Vec<IpAddr>) -> Self {
+        let (v4, v6) = addresses.iter().partition(|ip| ip.is_ipv4());
+        Self {
+            addresses,
+            v4,
+            v6,
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    fn rotated(&self) -> Vec<IpAddr> {
+        if self.v4.len() <= 1 && self.v6.len() <= 1 {
+            return self.addresses.clone();
+        }
+        fn rotate(family: &[IpAddr], turn: usize) -> impl Iterator<Item = IpAddr> + '_ {
+            let (front, back) = family.split_at(turn % family.len().max(1));
+            back.iter().chain(front).copied()
+        }
+        let turn = self.next.fetch_add(1, Ordering::Relaxed);
+        let (mut v4, mut v6) = (rotate(&self.v4, turn), rotate(&self.v6, turn));
+        self.addresses
+            .iter()
+            .map(|ip| {
+                let family = if ip.is_ipv4() { &mut v4 } else { &mut v6 };
+                family.next().expect("one address per position")
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Default)]
 struct Lookups {
     inflight: HashMap<String, Weak<Lookup>>,
-    cached: HashMap<String, (Instant, Vec<IpAddr>)>,
+    cached: HashMap<String, (Instant, Arc<Resolved>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,51 +93,64 @@ impl CoalescingDns {
 impl ResolveDns for CoalescingDns {
     fn resolve_dns<'a>(&'a self, name: &'a str) -> DnsFuture<'a> {
         DnsFuture::new(async move {
-            let lookup = {
+            let cached = {
                 let mut lookups = self.lookups.lock().expect("DNS lookup lock poisoned");
                 let now = Instant::now();
-                if let Some((expires, addresses)) = lookups.cached.get(name) {
+                if let Some((expires, resolved)) = lookups.cached.get(name) {
                     if now < *expires {
-                        return Ok(addresses.clone());
+                        Ok(Arc::clone(resolved))
+                    } else {
+                        lookups.cached.remove(name);
+                        lookups.inflight.retain(|_, value| value.strong_count() > 0);
+                        Err(inflight_lookup(&mut lookups.inflight, name))
                     }
-                    lookups.cached.remove(name);
-                }
-                lookups.inflight.retain(|_, value| value.strong_count() > 0);
-                if let Some(lookup) = lookups.inflight.get(name).and_then(Weak::upgrade) {
-                    lookup
                 } else {
-                    let lookup = Arc::new(OnceCell::new());
-                    lookups
-                        .inflight
-                        .insert(name.into(), Arc::downgrade(&lookup));
-                    lookup
+                    lookups.inflight.retain(|_, value| value.strong_count() > 0);
+                    Err(inflight_lookup(&mut lookups.inflight, name))
                 }
             };
-            lookup
-                .get_or_init(|| async {
-                    let addresses = self.resolver.resolve_dns(name).await.map_err(Arc::new)?;
-                    if !addresses.is_empty() {
-                        let mut lookups = self.lookups.lock().expect("DNS lookup lock poisoned");
-                        if lookups.cached.len() == CACHE_CAPACITY {
-                            let oldest = lookups
-                                .cached
-                                .iter()
-                                .min_by_key(|(_, (expires, _))| expires)
-                                .map(|(name, _)| name.clone())
-                                .unwrap();
-                            lookups.cached.remove(&oldest);
+            let resolved = match cached {
+                Ok(resolved) => resolved,
+                Err(lookup) => lookup
+                    .get_or_init(|| async {
+                        let addresses = self.resolver.resolve_dns(name).await.map_err(Arc::new)?;
+                        let resolved = Arc::new(Resolved::new(addresses));
+                        if !resolved.addresses.is_empty() {
+                            let mut lookups =
+                                self.lookups.lock().expect("DNS lookup lock poisoned");
+                            if lookups.cached.len() == CACHE_CAPACITY {
+                                let oldest = lookups
+                                    .cached
+                                    .iter()
+                                    .min_by_key(|(_, (expires, _))| expires)
+                                    .map(|(name, _)| name.clone())
+                                    .unwrap();
+                                lookups.cached.remove(&oldest);
+                            }
+                            lookups.cached.insert(
+                                name.into(),
+                                (Instant::now() + CACHE_TTL, Arc::clone(&resolved)),
+                            );
+                            lookups.inflight.remove(name);
                         }
-                        lookups
-                            .cached
-                            .insert(name.into(), (Instant::now() + CACHE_TTL, addresses.clone()));
-                        lookups.inflight.remove(name);
-                    }
-                    Ok(addresses)
-                })
-                .await
-                .clone()
-                .map_err(ResolveDnsError::new)
+                        Ok(resolved)
+                    })
+                    .await
+                    .clone()
+                    .map_err(ResolveDnsError::new)?,
+            };
+            Ok(resolved.rotated())
         })
+    }
+}
+
+fn inflight_lookup(inflight: &mut HashMap<String, Weak<Lookup>>, name: &str) -> Arc<Lookup> {
+    if let Some(lookup) = inflight.get(name).and_then(Weak::upgrade) {
+        lookup
+    } else {
+        let lookup = Arc::new(OnceCell::new());
+        inflight.insert(name.into(), Arc::downgrade(&lookup));
+        lookup
     }
 }
 
@@ -293,6 +352,198 @@ mod tests {
         );
         assert!(a.is_ok());
         assert!(b.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[derive(Debug)]
+    struct MultiResolver {
+        calls: Arc<AtomicUsize>,
+        answers: Mutex<Vec<Vec<IpAddr>>>,
+    }
+    impl MultiResolver {
+        fn new(answers: Vec<Vec<IpAddr>>) -> (Self, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    calls: calls.clone(),
+                    answers: Mutex::new(answers),
+                },
+                calls,
+            )
+        }
+    }
+    impl ResolveDns for MultiResolver {
+        fn resolve_dns<'a>(&'a self, _: &'a str) -> DnsFuture<'a> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let answer = {
+                let answers = self.answers.lock().unwrap();
+                answers[call.min(answers.len() - 1)].clone()
+            };
+            DnsFuture::new(async move {
+                tokio::task::yield_now().await;
+                Ok(answer)
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rotates_cached_and_coalesced_multi_ip_answers_keeping_all_addresses() {
+        let ips: Vec<IpAddr> = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+            .into_iter()
+            .map(|ip| ip.parse().unwrap())
+            .collect();
+        let (inner, calls) = MultiResolver::new(vec![ips.clone()]);
+        let resolver = CoalescingDns::new(SharedDnsResolver::new(inner));
+
+        // Coalesced cold-start callers share one lookup and spread evenly across all VIPs.
+        let burst = futures_util::future::join_all((0..12).map(|_| resolver.resolve_dns("bucket")))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let mut first_counts = [0usize; 3];
+        for list in &burst {
+            assert_eq!(list.len(), 3);
+            let start = ips.iter().position(|ip| *ip == list[0]).unwrap();
+            assert_eq!(list[1], ips[(start + 1) % 3]);
+            assert_eq!(list[2], ips[(start + 2) % 3]);
+            first_counts[start] += 1;
+        }
+        assert_eq!(first_counts, [4, 4, 4]);
+
+        // Sequential cache hits rotate round-robin without skew from other hostnames.
+        assert_eq!(
+            resolver.resolve_dns("bucket").await.unwrap(),
+            vec![ips[0], ips[1], ips[2]]
+        );
+        assert_eq!(
+            resolver.resolve_dns("other").await.unwrap(),
+            vec![ips[0], ips[1], ips[2]]
+        );
+        assert_eq!(
+            resolver.resolve_dns("bucket").await.unwrap(),
+            vec![ips[1], ips[2], ips[0]]
+        );
+        assert_eq!(
+            resolver.resolve_dns("bucket").await.unwrap(),
+            vec![ips[2], ips[0], ips[1]]
+        );
+        assert_eq!(
+            resolver.resolve_dns("bucket").await.unwrap(),
+            vec![ips[0], ips[1], ips[2]]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn mixed_family_answers_rotate_within_each_family_in_place() {
+        let ips =
+            |list: &[&str]| -> Vec<IpAddr> { list.iter().map(|ip| ip.parse().unwrap()).collect() };
+        // IPv6 first, as getaddrinfo commonly sorts them: the first address
+        // stays IPv6 and each family's addresses take turns at its positions.
+        let resolved = Resolved::new(ips(&[
+            "2001:db8::1",
+            "2001:db8::2",
+            "10.0.0.1",
+            "10.0.0.2",
+            "10.0.0.3",
+        ]));
+        let turns: Vec<_> = (0..6).map(|_| resolved.rotated()).collect();
+        assert_eq!(turns[0], resolved.addresses);
+        assert_eq!(
+            turns[1],
+            ips(&[
+                "2001:db8::2",
+                "2001:db8::1",
+                "10.0.0.2",
+                "10.0.0.3",
+                "10.0.0.1"
+            ])
+        );
+        assert_eq!(
+            turns[2],
+            ips(&[
+                "2001:db8::1",
+                "2001:db8::2",
+                "10.0.0.3",
+                "10.0.0.1",
+                "10.0.0.2"
+            ])
+        );
+        let mut first_v6 = HashMap::new();
+        let mut first_v4 = HashMap::new();
+        for turn in &turns {
+            let mut sorted = turn.clone();
+            sorted.sort();
+            let mut all = resolved.addresses.clone();
+            all.sort();
+            assert_eq!(sorted, all);
+            for (ip, original) in turn.iter().zip(&resolved.addresses) {
+                assert_eq!(ip.is_ipv4(), original.is_ipv4());
+            }
+            *first_v6.entry(turn[0]).or_insert(0) += 1;
+            *first_v4.entry(turn[2]).or_insert(0) += 1;
+        }
+        assert!(first_v6.values().all(|&n| n == 3), "{first_v6:?}");
+        assert!(first_v4.values().all(|&n| n == 2), "{first_v4:?}");
+
+        // Interleaved families and one IPv4 first keep that pattern too.
+        let resolved = Resolved::new(ips(&["10.0.0.1", "2001:db8::1", "10.0.0.2", "2001:db8::2"]));
+        assert_eq!(resolved.rotated(), resolved.addresses);
+        assert_eq!(
+            resolved.rotated(),
+            ips(&["10.0.0.2", "2001:db8::2", "10.0.0.1", "2001:db8::1"])
+        );
+
+        // One address per family has nothing to rotate.
+        let resolved = Resolved::new(ips(&["2001:db8::1", "10.0.0.1"]));
+        for _ in 0..3 {
+            assert_eq!(resolved.rotated(), resolved.addresses);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_ip_and_empty_answers_preserve_fast_path_and_cache_rules() {
+        let ip: IpAddr = "10.0.0.9".parse().unwrap();
+        let (single, single_calls) = MultiResolver::new(vec![vec![ip]]);
+        let single_resolver = CoalescingDns::new(SharedDnsResolver::new(single));
+        for _ in 0..4 {
+            assert_eq!(single_resolver.resolve_dns("one").await.unwrap(), vec![ip]);
+        }
+        assert_eq!(single_calls.load(Ordering::SeqCst), 1);
+
+        let (empty, empty_calls) = MultiResolver::new(vec![Vec::new()]);
+        let empty_resolver = CoalescingDns::new(SharedDnsResolver::new(empty));
+        assert!(empty_resolver.resolve_dns("none").await.unwrap().is_empty());
+        assert!(empty_resolver.resolve_dns("none").await.unwrap().is_empty());
+        assert_eq!(empty_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ttl_expiry_refreshes_and_rotates_new_addresses() {
+        let first: Vec<IpAddr> = vec!["10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap()];
+        let second: Vec<IpAddr> = vec!["10.0.1.1".parse().unwrap(), "10.0.1.2".parse().unwrap()];
+        let (inner, calls) = MultiResolver::new(vec![first.clone(), second.clone()]);
+        let resolver = CoalescingDns::new(SharedDnsResolver::new(inner));
+
+        assert_eq!(resolver.resolve_dns("bucket").await.unwrap(), first);
+        assert_eq!(
+            resolver.resolve_dns("bucket").await.unwrap(),
+            vec![first[1], first[0]]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::advance(CACHE_TTL).await;
+        assert_eq!(resolver.resolve_dns("bucket").await.unwrap(), second);
+        assert_eq!(
+            resolver.resolve_dns("bucket").await.unwrap(),
+            vec![second[1], second[0]]
+        );
+        assert_eq!(
+            resolver.resolve_dns("bucket").await.unwrap(),
+            vec![second[0], second[1]]
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

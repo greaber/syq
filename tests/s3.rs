@@ -4812,7 +4812,8 @@ fn s3_head_throttling_uses_the_retry_budget_and_keeps_permanent_errors_final() {
         ("single-transient-once", 2, 0, 2),
         ("single-throttle-once", 0, 23, 1),
         ("single-throttle-always", 2, 23, 3),
-        ("head-denied", 2, 23, 1),
+        // Both the checksum-mode probe and its plain HEAD fallback are denied.
+        ("head-denied", 2, 23, 2),
     ] {
         let temp = crate::test_support::tempdir().unwrap();
         let path = temp.path().join("source");

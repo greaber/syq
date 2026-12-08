@@ -443,9 +443,9 @@ impl Engine {
                     DownloadSink::Memory(_) => unreachable!("memory sink is never direct"),
                 };
                 let mut body = body.into_async_read();
-                let mut buffer = writer::Aligned::new(1024 * 1024)?;
+                let mut buffer = writer::Aligned::pooled()?;
                 while done < length {
-                    let want = (length - done).min(1024 * 1024) as usize;
+                    let want = (length - done).min(writer::DIRECT_CHUNK as u64) as usize;
                     read_body(
                         body.read_exact(&mut buffer.bytes_mut()[..want]),
                         &mut waited,
@@ -465,6 +465,9 @@ impl Engine {
                         tree.update(&buffer.bytes()[..want]);
                     }
                     let padded = want.next_multiple_of(4096);
+                    debug_assert!(padded <= buffer.bytes().len());
+                    // Reused pool buffers keep earlier bytes; zero partial-block
+                    // padding so stale data is never written before finish() truncates.
                     buffer.bytes_mut()[want..padded].fill(0);
                     self.pace(want as u64).await?;
                     buffer = writer.write_direct(buffer, offset + done, padded).await?;
