@@ -266,29 +266,13 @@ pub(super) fn allocate(file: &File, size: u64) -> Result<()> {
 fn direct_file(file: &File, size: u64) -> Result<Option<File>> {
     #[cfg(target_os = "linux")]
     if size >= 256 * 1024 * 1024 {
-        use std::os::{
-            fd::AsRawFd,
-            unix::fs::{MetadataExt, OpenOptionsExt},
-        };
-        let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
-        let rc = unsafe {
-            libc::statx(
-                file.as_raw_fd(),
-                c"".as_ptr(),
-                libc::AT_EMPTY_PATH,
-                libc::STATX_DIOALIGN,
-                stat.as_mut_ptr(),
-            )
-        };
-        let stat = unsafe { stat.assume_init() };
-        let reported = rc == 0 && stat.stx_mask & libc::STATX_DIOALIGN != 0;
-        if reported {
-            let mem = stat.stx_dio_mem_align;
-            let off = stat.stx_dio_offset_align;
-            if mem == 0 || off == 0 || 4096 % mem != 0 || 4096 % off != 0 {
-                return Ok(None);
-            }
-        } else {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let alignment = crate::sys::direct_io_supported(file);
+        let reported = alignment.is_some();
+        if alignment == Some(false) {
+            return Ok(None);
+        }
+        if !reported {
             // Linux before 6.1 lacks STATX_DIOALIGN. Restrict the probe to the
             // two filesystems exercised by this implementation, on our new file.
             if !crate::fsops::file_system_of(file)

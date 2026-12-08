@@ -26,6 +26,9 @@ pub(crate) fn comparison_pool() -> anyhow::Result<&'static rayon::ThreadPool> {
     .map_err(|e| anyhow::anyhow!("start comparison hashing threads: {e}"))
 }
 
+#[cfg(target_os = "linux")]
+mod direct;
+
 /// BLAKE3's native tree hash over bounded, concurrently read extents. A
 /// truncation is an I/O error, even if another thread has already read EOF.
 pub(crate) fn parallel_file_hash(
@@ -36,25 +39,38 @@ pub(crate) fn parallel_file_hash(
     use rayon::prelude::*;
     use std::os::unix::fs::FileExt;
     const STRIPE: usize = 1 << 20;
-    let mut buffer = vec![0; 8 * STRIPE];
-    let mut hash = blake3::Hasher::new();
-    let mut offset = 0;
+    const BUFFER: usize = 8 * STRIPE;
     let pool = comparison_pool()?;
-    while offset < size {
-        let n = (size - offset).min(buffer.len() as u64) as usize;
-        check(file, offset)?;
-        pool.install(|| -> std::io::Result<()> {
-            buffer[..n]
-                .par_chunks_mut(STRIPE)
-                .enumerate()
-                .try_for_each(|(i, stripe)| {
-                    file.read_exact_at(stripe, offset + (i * STRIPE) as u64)
-                })?;
-            hash.update_rayon(&buffer[..n]);
-            Ok(())
-        })?;
-        offset += n as u64;
-        check(file, offset)?;
+    let mut read = |input: &std::fs::File, buffer: &mut [u8]| -> anyhow::Result<[u8; 32]> {
+        let mut hash = blake3::Hasher::new();
+        let mut offset = 0;
+        while offset < size {
+            let n = (size - offset).min(buffer.len() as u64) as usize;
+            check(file, offset)?;
+            pool.install(|| -> std::io::Result<()> {
+                buffer[..n]
+                    .par_chunks_mut(STRIPE)
+                    .enumerate()
+                    .try_for_each(|(i, stripe)| {
+                        // The last partial block may be unaligned for direct I/O.
+                        let source = if stripe.len().is_multiple_of(4096) {
+                            input
+                        } else {
+                            file
+                        };
+                        source.read_exact_at(stripe, offset + (i * STRIPE) as u64)
+                    })?;
+                hash.update_rayon(&buffer[..n]);
+                Ok(())
+            })?;
+            offset += n as u64;
+            check(file, offset)?;
+        }
+        Ok(*hash.finalize().as_bytes())
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(input) = direct::cold_input(file, size)? {
+        return read(&input, direct::Buffer::new(BUFFER)?.as_mut());
     }
-    Ok(*hash.finalize().as_bytes())
+    read(file, &mut vec![0; BUFFER])
 }

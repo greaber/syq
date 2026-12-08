@@ -220,3 +220,29 @@ sys.exit(p.wait())
     let bytes: usize = counts.lines().map(|s| s.parse::<usize>().unwrap()).sum();
     assert!((1..100_000).contains(&bytes), "helpers sent {bytes} bytes");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cold_file_with_unaligned_tail_has_the_sequential_blake3_digest() {
+    use std::os::fd::AsRawFd;
+    let t = Tmp::new();
+    let mut file = fs::File::create(t.path("large")).unwrap();
+    let block: Vec<u8> = (0..1 << 20).map(|p| (p % 251) as u8).collect();
+    let mut digest = blake3::Hasher::new();
+    for _ in 0..64 {
+        file.write_all(&block).unwrap();
+        digest.update(&block);
+    }
+    file.write_all(b"tail").unwrap();
+    digest.update(b"tail");
+    file.sync_all().unwrap();
+    // Discard only this test file's cache, exercising aligned direct reads
+    // where the test filesystem supports them.
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+    drop(file);
+    run(&t, &["verify", "--write-manifest", "inventory", "large"], 0);
+    let bytes = fs::read_to_string(t.path("inventory")).unwrap();
+    assert!(bytes.contains(digest.finalize().to_hex().as_str()));
+}
