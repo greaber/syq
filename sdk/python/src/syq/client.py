@@ -667,18 +667,10 @@ def _s3_write_arguments(
         argv.append(f"--s3-directory-markers={directory_markers}")
 
 
-def _warn_unsupported_copy_options(*, only_existing=False,
-                                   integrity_checking=None) -> None:
-    options = []
+def _warn_only_existing(only_existing: bool) -> None:
     if only_existing:
-        options.append("only_existing")
-    if isinstance(integrity_checking, str) and any(
-        pair.partition("=")[0] == "compare" for pair in integrity_checking.split(",")
-    ):
-        options.append("integrity_checking compare")
-    if options:
         warnings.warn(
-            f"{', '.join(options)}: unsupported and may be removed without notice",
+            "only_existing: unsupported and may be removed without notice",
             FutureWarning,
             stacklevel=3,
         )
@@ -731,7 +723,7 @@ def _copy_arguments(
     as_existing: PathArgument | None,
     prune: bool,
     dry_run: bool,
-    hash: bool,
+    compare: str | None,
     if_exists: str | None,
     only_existing: bool,
     no_compress: bool,
@@ -829,13 +821,13 @@ def _copy_arguments(
         argv.append("--prune-before" if prune_before else "--prune")
     if dry_run:
         argv.append("--dry-run")
-    if hash:
-        argv.append("--hash")
+    if compare is not None and hash_or_copy:
+        raise SyqInvocationError("compare conflicts with hash_or_copy")
+    _append_text(argv, "--compare", compare)
     if hash_or_copy:
         argv.append("--hash-or-copy")
     _append_text(argv, "--integrity-checking", integrity_checking)
-    _warn_unsupported_copy_options(only_existing=only_existing,
-                                   integrity_checking=integrity_checking)
+    _warn_only_existing(only_existing)
     if if_exists is not None and if_exists not in {"error-if-different", "error", "keep", "update", "update-if-older"}:
         raise SyqInvocationError("if_exists must be error-if-different, error, keep, update, or update-if-older")
     if only_existing and (into_new is not None or as_new is not None):
@@ -1544,7 +1536,7 @@ class Client:
         prune_before: bool = False,
         widen_dirs: str | None = None,
         dry_run: bool = False,
-        hash: bool = False,
+        compare: str | None = None,
         hash_or_copy: bool = False,
         integrity_checking: str | None = None,
         if_exists: str | None = None,
@@ -1618,7 +1610,7 @@ class Client:
             prune_before=prune_before,
             widen_dirs=widen_dirs,
             dry_run=dry_run,
-            hash=hash,
+            compare=compare,
             hash_or_copy=hash_or_copy,
             integrity_checking=integrity_checking,
             if_exists=if_exists,
@@ -1853,7 +1845,7 @@ class Client:
             as_existing=None,
             prune=False,
             dry_run=False,
-            hash=False,
+            compare=None,
             if_exists=None,
             only_existing=False,
             no_compress=False,

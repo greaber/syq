@@ -667,7 +667,7 @@ fn sparse_updates_recover_batched_reads_and_writes_without_losing_unchanged_byte
         write(&t.path("dst"), &original);
         let marker = t.path("drop-once");
         let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-        command.args(["cp", "--if-exists=update", "--hash", "--stats", "--no-progress", "--rsh", rsh.to_str().unwrap(), "--syq-path", env!("CARGO_BIN_EXE_syq"), "--no-tcp", "--performance-tuning=comparison-block-size=64K,request-size=4M,copy-path=ranges,workers=1"]);
+        command.args(["cp", "--if-exists=update", "--compare=hash", "--stats", "--no-progress", "--rsh", rsh.to_str().unwrap(), "--syq-path", env!("CARGO_BIN_EXE_syq"), "--no-tcp", "--performance-tuning=comparison-block-size=64K,request-size=4M,copy-path=ranges,workers=1"]);
         if pull {
             command.args(["--from", "fake"]);
         }
@@ -715,7 +715,7 @@ fn copy_paths_copy_and_update_with_both_interfaces() {
                 ]);
                 if interface == "cp" {
                     command.args([
-                        "--hash",
+                        "--compare=hash",
                         "--if-exists=update",
                         "--copy-metadata=permissions,mtime",
                     ]);

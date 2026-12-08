@@ -949,7 +949,7 @@ case "$ssh_copy_summary" in
         exit 1
         ;;
 esac
-ssh source 'syq cp --dry-run --hash --srcs-in /tmp/syq-real-ssh/return-source --to @laptop --into first --results-fd 3 3>&1 1>/dev/null' > /tmp/syq-return-preview.ndjson
+ssh source 'syq cp --dry-run --compare hash --srcs-in /tmp/syq-real-ssh/return-source --to @laptop --into first --results-fd 3 3>&1 1>/dev/null' > /tmp/syq-return-preview.ndjson
 # Earlier cases may add files to the source; every one of them was copied.
 return_files=$(ssh source 'find /tmp/syq-real-ssh/return-source -type f | wc -l')
 assert_preview_counts /tmp/syq-return-preview.ndjson 0 "$return_files"
@@ -2088,7 +2088,7 @@ syq rm --on source --root /tmp/syq-real-ssh/rm-policy --src-dir tree
 ssh source 'test ! -e /tmp/syq-real-ssh/rm-policy/tree'
 
 printf 'case: comparison results and restricted receiver overwrite policies\n'
-syq cp --dry-run --hash --no-progress --performance-tuning workers=2 \
+syq cp --dry-run --compare hash --no-progress --performance-tuning workers=2 \
     --from source --srcs-in /tmp/syq-real-ssh/direct-source \
     --to destination --into /tmp/syq-real-ssh/direct-destination --coordinate-at local \
     --results /tmp/syq-matching-preview.ndjson
@@ -2108,7 +2108,7 @@ syq cp --if-exists=update --only-existing --no-progress --performance-tuning wor
     --from source --srcs-in /tmp/syq-real-ssh/direct-source \
     --to destination --into /tmp/syq-real-ssh/direct-destination
 ssh destination 'test "$(cat /tmp/syq-real-ssh/direct-destination/policy-file)" = source; test ! -e /tmp/syq-real-ssh/direct-destination/policy-new'
-syq cp --dry-run --hash --no-progress --performance-tuning workers=2 \
+syq cp --dry-run --compare hash --no-progress --performance-tuning workers=2 \
     --from source --srcs-in /tmp/syq-real-ssh/direct-source \
     --to destination --into /tmp/syq-real-ssh/direct-destination --coordinate-at local \
     --results /tmp/syq-missing-preview.ndjson

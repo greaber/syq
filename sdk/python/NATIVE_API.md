@@ -89,11 +89,12 @@ what they do.
 | `mapping` | `Mapping`, `MapStream`, manifest path, or iterable of `MappingEntry`, instead of selectors; conflicts with `as_*`, `prune`, and `prune_before`. Async clients also accept `AsyncMapping` and async iterables |
 | `stream_concurrency` | Most callback entries active at once; default `4`, range `1..256` |
 | `follow_dst` | Follow destination symlinks |
-| `prune`, `dry_run`, `hash` | Mirror, preview, or compare contents |
+| `prune`, `dry_run` | Mirror or preview the copy |
+| `compare` | `"metadata"` (size and modification time, the default), `"size"`, `"hash"` (BLAKE3), `"blake3"`, `"sha256"`, `"md5"`, or `"xxh3-128"` |
 | `prune_before` | Like `prune`, but remove extras before copying, to free space; a later failure does not restore them |
 | `max_delete` | Refuse all deletions if more than this many are planned; requires `prune` or `prune_before` |
-| `hash_or_copy` | Like `hash`, but compare only where blocks can be reused and copy other files whole; cannot combine with `hash` |
-| `integrity_checking` | String such as `"transfer=sha256"`; default: size and time comparison, no extra checks |
+| `hash_or_copy` | Compare where blocks can be reused and copy other files whole. Conflicts with `compare` |
+| `integrity_checking` | Payload check such as `"transfer=sha256"` (default `"transfer=off"`) |
 | `if_exists` | `"error-if-different"`, `"error"`, `"keep"`, `"update"` (default), or `"update-if-older"` |
 | `where`, `copy_if` | [Expressions](https://greaber.github.io/syq/expressions.html): `where` selects non-directory sources; `copy_if` decides which entries may be created or updated |
 | `ignore` | Pattern, `IgnoreFrom(path)`, or an ordered iterable of both |
@@ -410,7 +411,7 @@ the entry before publication; `MappingEntry.size` stays informational.
 destination's attributes without `copy_metadata`.
 
 A skip policy or dry run never calls the callbacks of entries it excludes,
-but a selected callback always transfers. Callback mappings cannot use `hash`,
+but a selected callback always transfers. Callback mappings cannot use size or digest comparison,
 content comparison, `in_place`, pruning, or ignore rules; leave unwanted
 entries out instead. Callbacks run on this machine, so a mapping that also
 copies paths between two SSH servers needs `coordinate_at="local"`.

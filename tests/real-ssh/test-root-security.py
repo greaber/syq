@@ -225,7 +225,7 @@ def root_metadata_by_the_change(root):
         # name, copy metadata, extra options, source mode, source time,
         # destination owner, destination capability, kept, final owner
         ("mode", "permissions,mtime", (), 0o600, 1_700_000_000, 1001, False, True, 1001),
-        ("time", "permissions,mtime", ("--hash",), 0o644, 1_700_000_100, 1001, False, True, 1001),
+        ("time", "permissions,mtime", ("--compare=hash",), 0o644, 1_700_000_100, 1001, False, True, 1001),
         ("owner", "ownership,permissions,mtime", (), 0o644, 1_700_000_000, 1001, False, False, 1000),
         ("setid", "permissions,mtime", (), 0o4755, 1_700_000_000, 1001, False, False, 0),
         ("capability", "permissions,mtime,xattrs", (), 0o644, 1_700_000_000, 1001, True, False, 0),

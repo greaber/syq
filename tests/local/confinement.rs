@@ -1919,7 +1919,7 @@ fn partial_candidates_do_not_break_empty_replacement_or_unchanged_files() {
                     if empty { b"old contents" } else { &source },
                 );
                 if !empty {
-                    // Without --hash, unchanged means size and mtime agree.
+                    // Without --compare hash, unchanged means size and mtime agree.
                     set_mtime(&t.path("src"), 1_600_000_000);
                     set_mtime(&t.path("out"), 1_600_000_000);
                 }
@@ -1929,7 +1929,7 @@ fn partial_candidates_do_not_break_empty_replacement_or_unchanged_files() {
                 let dst = t.s("out");
                 let mut args = vec!["cp", "--if-exists=update", &src, "--as", &dst];
                 if checksum {
-                    args.push("--hash");
+                    args.push("--compare=hash");
                 }
                 run_native_ok(&args);
                 assert_eq!(read(&t.path("out")), source);

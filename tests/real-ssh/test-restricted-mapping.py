@@ -19,7 +19,7 @@ def run(argv, *, data=None, expected=0):
 def matching_preview(argv, *, data, files):
     with tempfile.TemporaryDirectory(prefix="syq-mapping-preview-") as temporary:
         path = Path(temporary) / "results.ndjson"
-        run(argv + ["--dry-run", "--hash", "--results", str(path)], data=data)
+        run(argv + ["--dry-run", "--compare=hash", "--results", str(path)], data=data)
         records = [json.loads(line) for line in path.read_text().splitlines()]
         terminal = records[-1]
         assert terminal["type"] == "result" and terminal["status"] == "success", records
@@ -56,7 +56,7 @@ def hashing(root, source, temporary):
         print(f"hash policy: ordinary {name} TCP", flush=True)
         destination = root + "/hash-" + name
         command = ["syq", "cp", "--if-exists=update", "--no-progress", "--performance-tuning", "workers=1", "-C", str(local.parent), "--mapping", "-", "--to", "destination", "--into", root,
-                   "--integrity-checking", "compare=xxh3-128", "--integrity-checking=transfer=blake3", "--performance-tuning", "copy-path=ranges"] + flags
+                   "--compare", "xxh3-128", "--integrity-checking=transfer=blake3", "--performance-tuning", "copy-path=ranges"] + flags
         run(command, data=manifest([(local.name, "hash-" + name, "file")], {"algorithm": "sha256", "value": sha256}))
         results = str(Path(temporary) / ("hash-repeat-" + name + ".ndjson"))
         run(command + ["--results", results], data=manifest([(local.name, "hash-" + name, "file")], {"algorithm": "sha256", "value": sha256}))
@@ -89,7 +89,7 @@ def hashing(root, source, temporary):
     selected = [("file", "checked", "file")]
     command = ["syq", "cp", "--if-exists=update", "--no-progress", "--performance-tuning", "workers=1", "--from", "source", "-C", source,
                "--mapping", "-", "--to", "destination", "--into", destination,
-               "--integrity-checking", "compare=xxh3-128", "--integrity-checking=transfer=blake3"]
+               "--compare", "xxh3-128", "--integrity-checking=transfer=blake3"]
     run(command, data=manifest(selected, expected))
     results = str(Path(temporary) / "hash-repeat-signed.ndjson")
     inode_query = f"from pathlib import Path; print((Path({destination!r})/'checked').stat().st_ino)"

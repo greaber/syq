@@ -247,7 +247,11 @@ fn transfer_strategies_select_payloads_for_local_and_remote_replacements() {
                             }
                         }
                         if hash {
-                            command.arg(if native { "--hash" } else { "--checksum" });
+                            command.arg(if native {
+                                "--compare=hash"
+                            } else {
+                                "--checksum"
+                            });
                         }
                         if native {
                             command.arg("--results").arg(&result);

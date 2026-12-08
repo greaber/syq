@@ -121,7 +121,13 @@ fn link_dest_hash_rejects_same_time_and_size_and_keeps_equal_destination() {
     let tree = Tmp::new();
     fixture(&tree, "src/item", b"right");
     fixture(&tree, "old/item", b"wrong");
-    let args = ["--hash", "--link-dest=old", "src/item", "--into", "dst"];
+    let args = [
+        "--compare=hash",
+        "--link-dest=old",
+        "src/item",
+        "--into",
+        "dst",
+    ];
     copy(&tree, &args);
     assert_eq!(read(&tree.path("dst/item")), b"right");
     assert_ne!(inode(&tree, "dst/item"), inode(&tree, "old/item"));
@@ -375,7 +381,7 @@ fn snapshot_completions_remove_partials_earlier_copies_left() {
         &tree.0,
         &[
             "--link-dest=old",
-            "--hash",
+            "--compare=hash",
             "--no-progress",
             "src/big.bin",
             "--into",

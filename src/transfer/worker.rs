@@ -753,7 +753,7 @@ impl Worker {
     /// Whether to compare a file with its destination before copying it:
     /// with block reuse, when the destination can hold any of its blocks
     /// (its size matches, or the file spans more than one comparison block);
-    /// with --hash, when the destination could be identical (its size
+    /// with --compare hash, when the destination could be identical (its size
     /// matches).
     fn compares_first(&self, job: &FileJobData, existing: &Entry) -> bool {
         let same_size = existing.size == job.entry.size;
@@ -762,7 +762,7 @@ impl Worker {
                 || (self.opts.checksum && same_size))
     }
 
-    /// Whether --hash compares a file on the per-file path: on the same
+    /// Whether --compare hash compares a file on the per-file path: on the same
     /// host without block reuse, that path reads both files a window at a
     /// time, stops at the first difference and copies a differing file in
     /// the kernel. A grouped comparison would first hash the whole
@@ -3546,7 +3546,7 @@ impl Worker {
 
     // Keep digest reads in workers so one large file cannot stall directory
     // planning. A failed check takes the normal repair path; publication still
-    // validates the expected digest. Explicit --hash continues to compare both
+    // validates the expected digest. Explicit --compare hash continues to compare both
     // endpoints regardless of matching metadata or an expected digest. A
     // hardlink representative without an expected digest is otherwise kept
     // on matching size and time alone, which --hash-or-copy does not trust.

@@ -605,7 +605,12 @@ fn small_push_mtime_precision_matches_stats_dry_run_and_hash() {
         (11, 123_456_789, 120_000_000, true, false),
         (10, 123_456_789, 120_000_000, false, false),
     ] {
-        for option in [None, Some("--stats"), Some("--dry-run"), Some("--hash")] {
+        for option in [
+            None,
+            Some("--stats"),
+            Some("--dry-run"),
+            Some("--compare=hash"),
+        ] {
             let t = Tmp::new();
             let ssh = fake_ssh(&t);
             write(&t.path("source"), b"new");
@@ -678,7 +683,7 @@ fn small_push_mtime_precision_matches_stats_dry_run_and_hash() {
                 );
                 assert!(stdout.contains("timing: setup"), "{stdout}");
             }
-            let skipped = matches && option != Some("--hash");
+            let skipped = matches && option != Some("--compare=hash");
             let unchanged = skipped || option == Some("--dry-run");
             assert_eq!(read(&t.path("remote-home/dest/source")), if unchanged { old } else { b"new" },
                 "option={option:?}, source={source_seconds}.{source_nsec:09}, destination=10.{destination_nsec:09}");

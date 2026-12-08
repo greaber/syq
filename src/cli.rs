@@ -25,6 +25,30 @@ pub enum Placement {
     As,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CopyCompare {
+    #[default]
+    Metadata,
+    Size,
+    Digest(crate::hashing::HashAlgorithm),
+}
+
+impl CopyCompare {
+    fn parser(moving: bool) -> impl clap::builder::TypedValueParser<Value = Self> {
+        use clap::builder::{PossibleValuesParser, TypedValueParser};
+        let modes = ["metadata", "size"]
+            .into_iter()
+            .filter(move |_| !moving)
+            .chain(["hash", "blake3", "sha256", "md5", "xxh3-128"]);
+        PossibleValuesParser::new(modes).try_map(|value: String| match value.as_str() {
+            "metadata" => Ok(Self::Metadata),
+            "size" => Ok(Self::Size),
+            "hash" => Ok(Self::Digest(crate::hashing::HashAlgorithm::Blake3)),
+            algorithm => algorithm.parse().map(Self::Digest),
+        })
+    }
+}
+
 /// How a filesystem copy transfers the contents of selected files.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum TransferStrategy {
@@ -94,7 +118,7 @@ pub enum SourceSelection {
     Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, serde::Serialize, serde::Deserialize,
 )]
 pub enum IfExists {
-    /// Reject detected content differences; trusts matching size and mtime unless --hash is set.
+    /// Reject differences detected by the selected comparison
     ErrorIfDifferent,
     /// Report an error for every existing destination file.
     Error,
@@ -809,17 +833,8 @@ impl Args {
                 .unwrap_or(0);
         }
         if let Some(checks) = self.transfer.integrity_checking {
-            if let Some(compare) = checks.compare {
-                if self.checksum && compare != Some(crate::hashing::HashAlgorithm::Blake3) {
-                    bail!("--hash/--checksum conflicts with integrity-checking compare");
-                }
-                self.checksum = compare.is_some();
-                self.hashing.algorithm = compare.unwrap_or_default();
-            }
-            if let Some(transfer) = checks.transfer {
-                self.hashing.transfer_integrity = transfer.is_some();
-                self.hashing.transfer_hash_type = transfer;
-            }
+            self.hashing.transfer_integrity = checks.transfer.is_some();
+            self.hashing.transfer_hash_type = checks.transfer;
         }
         self.check_unencrypted_tcp();
         self.transfer.connections_default = self.transfer.connections_opt.is_none();
@@ -831,33 +846,16 @@ impl Args {
     /// payload check catches corruption unless `transfer` was chosen, including
     /// `transfer=off`; it cannot stop tampering on an untrusted network.
     fn check_unencrypted_tcp(&mut self) {
-        if self.no_tcp_encryption
-            && self
-                .transfer
-                .integrity_checking
-                .is_none_or(|checks| checks.transfer.is_none())
-        {
+        if self.no_tcp_encryption && self.transfer.integrity_checking.is_none() {
             self.hashing.transfer_integrity = true;
             self.hashing.transfer_hash_type = Some(crate::hashing::HashAlgorithm::Xxh3);
         }
     }
 
     pub(crate) fn warn_unsupported_options(&self) {
-        let mut options = Vec::new();
         if self.native.interface == Interface::NativeCp && self.existing {
-            options.push("--only-existing");
-        }
-        if self
-            .transfer
-            .integrity_checking
-            .is_some_and(|checks| checks.compare.is_some())
-        {
-            options.push("--integrity-checking compare");
-        }
-        if !options.is_empty() {
             crate::output::diagnostic!(
-                "syq: warning: {}: unsupported and may be removed without notice",
-                options.join(", ")
+                "syq: warning: --only-existing: unsupported and may be removed without notice"
             );
         }
     }
@@ -1614,13 +1612,13 @@ struct NativeResultsArgs {
 struct NativeCopyOperationalArgs {
     #[command(flatten)]
     common: NativeOperationalArgs,
-    /// Hash existing source and destination files instead of trusting size and modification time
-    #[arg(long)]
-    hash: bool,
+    /// Compare existing files by size and modification time (metadata), size alone, or digest (hash means blake3)
+    #[arg(long, default_value = "metadata", value_parser = CopyCompare::parser(false), value_name = "MODE")]
+    compare: CopyCompare,
     #[command(flatten)]
     snapshots: crate::fsops::snapshots::Options,
-    /// Like --hash, but compare only where the transfer strategy reuses blocks (by default, between different machines) and copy other files whole, even if identical
-    #[arg(long, conflicts_with = "hash")]
+    /// Compare contents only where the transfer strategy reuses blocks (by default, between different machines) and copy other files whole, even if identical
+    #[arg(long, conflicts_with = "compare")]
     hash_or_copy: bool,
     /// Choose a file transfer strategy (default: locality)
     #[arg(long, value_enum, value_name = "STRATEGY", long_help = TRANSFER_STRATEGY_HELP)]
@@ -1856,7 +1854,7 @@ struct NativeCopyFields {
     /// it, as lines marked with its internal token.
     #[arg(long, hide = true)]
     relay_results: bool,
-    /// Internal, for `syq mv`: like --hash unless --hash-or-copy is given,
+    /// Internal, for `syq mv`: like --compare hash unless --hash-or-copy is given,
     /// never count an existing destination file as unchanged from its size
     /// and time alone. A copy between S3 locations, which never reads
     /// objects, then counts only syq's stored hashes or the provider's
@@ -3183,8 +3181,7 @@ fn parse_native_copy_with_env(
         if args.devices {
             bail!("--copy-metadata=specials is not supported for S3 copies");
         }
-        if options.route.is_server_copy()
-            && (args.checksum || args.hash_or_copy || args.hashing.transfer_integrity)
+        if options.route.is_server_copy() && (args.hash_or_copy || args.hashing.transfer_integrity)
         {
             bail!("S3-to-S3 copies stay server-side; content hash and verification options require reading object contents and are not supported");
         }
@@ -3895,7 +3892,7 @@ fn apply_native_copy_operational(
 ) -> Result<()> {
     let NativeCopyOperationalArgs {
         common,
-        hash,
+        compare,
         snapshots,
         hash_or_copy,
         transfer_strategy,
@@ -3952,7 +3949,11 @@ fn apply_native_copy_operational(
             "--link-dest and --dedupe require a named filesystem source and a local filesystem destination"
         );
     }
-    args.checksum = hash;
+    args.copy_policy.compare = compare;
+    if let CopyCompare::Digest(algorithm) = compare {
+        args.checksum = true;
+        args.hashing.algorithm = algorithm;
+    }
     args.hash_or_copy = hash_or_copy;
     args.transfer.strategy = transfer_strategy;
     args.copy_policy.if_exists = Some(if_exists);

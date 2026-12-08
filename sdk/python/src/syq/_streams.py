@@ -21,7 +21,7 @@ Argument = str | bytes
 def arguments(*, executable: str, writing: bool, path: PathArgument | None,
               endpoint: str | None, options: Mapping[str, object]) -> list[Argument]:
     from .client import (
-        _append_path_option, _argument, _s3_retries, _text_arg, _warn_unsupported_copy_options,
+        _append_path_option, _argument, _s3_retries, _text_arg, _warn_only_existing,
     )
     argv: list[Argument] = [executable, "cp"]
     if writing:
@@ -73,8 +73,7 @@ def arguments(*, executable: str, writing: bool, path: PathArgument | None,
             argv.append(option)
         else:
             _append_path_option(argv, option, _argument(value, label=name))
-    _warn_unsupported_copy_options(only_existing=options.get("only_existing"),
-                                   integrity_checking=options.get("integrity_checking"))
+    _warn_only_existing(options.get("only_existing", False))
     return argv
 
 

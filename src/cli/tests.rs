@@ -439,7 +439,8 @@ fn advanced_groups_separate_limits_tuning_and_integrity() {
             "object",
             "--resource-limits=bandwidth=1M",
             "--performance-tuning=s3-objects=3,s3-requests=4,s3-parts-per-object=2,s3-part-size=8M",
-            "--integrity-checking=compare=blake3,transfer=sha256",
+            "--compare=blake3",
+            "--integrity-checking=transfer=sha256",
         ]
         .map(OsString::from),
     )
@@ -466,7 +467,10 @@ fn advanced_groups_separate_limits_tuning_and_integrity() {
     assert_eq!(options.part_size, 8 << 20);
     for flags in [
         vec!["--resource-limits=connections=2"],
-        vec!["--hash", "--integrity-checking=compare=sha256"],
+        vec!["--hash"],
+        vec!["--integrity-checking=compare=sha256"],
+        vec!["--integrity-checking=transfer=md5,compare=sha256"],
+        vec!["--hash-or-copy", "--compare=size"],
         vec![
             "--performance-tuning=workers=2",
             "--performance-tuning=workers=3",
@@ -498,8 +502,7 @@ fn advanced_groups_separate_limits_tuning_and_integrity() {
 fn rsync_hash_controls_use_syq_prefix() {
     let mut parsed = Args::try_parse_from([
         "syq",
-        "--integrity-checking",
-        "compare=xxh3-128",
+        "--checksum",
         "--integrity-checking=transfer=blake3",
         "source",
         "destination",
@@ -508,8 +511,9 @@ fn rsync_hash_controls_use_syq_prefix() {
     parsed.apply_advanced().unwrap();
     assert_eq!(
         parsed.hashing.algorithm,
-        crate::hashing::HashAlgorithm::Xxh3
+        crate::hashing::HashAlgorithm::Blake3
     );
+    assert!(parsed.checksum);
     assert!(parsed.hashing.transfer_integrity);
     for option in [
         "--hash-algorithm=md5",
@@ -522,7 +526,7 @@ fn rsync_hash_controls_use_syq_prefix() {
 
 #[test]
 fn native_hash_selects_content_comparison() {
-    let argv = ["--hash", "source", "--into", "destination"].map(std::ffi::OsString::from);
+    let argv = ["--compare=hash", "source", "--into", "destination"].map(std::ffi::OsString::from);
     let args = parse_native_copy(&argv).unwrap();
     assert!(args.checksum);
 }
@@ -568,7 +572,7 @@ fn unencrypted_tcp_checks_payloads_unless_transfer_is_chosen() {
         "--into",
         "destination",
         "--no-tcp-encryption",
-        "--integrity-checking=compare=xxh3-128",
+        "--compare=xxh3-128",
     ]))
     .unwrap();
     assert!(args.checksum);
@@ -2197,6 +2201,7 @@ mod coordinator_argv_roundtrip {
                 state::CopyPolicy {
                     if_exists,
                     in_place_update,
+                    compare,
                     copy_mtime_metadata,
                     prune_before,
                     moving,
@@ -2322,6 +2327,7 @@ mod coordinator_argv_roundtrip {
         assert_eq!(*verbose, original.verbose, "{}", ctx());
         assert_eq!(*compress, original.compress, "{}", ctx());
         assert_eq!(*no_compress, original.no_compress, "{}", ctx());
+        assert_eq!(*compare, original.copy_policy.compare, "{}", ctx());
         assert_eq!(*checksum, original.checksum, "{}", ctx());
         assert_eq!(
             *hash_or_copy,
@@ -2576,7 +2582,7 @@ mod coordinator_argv_roundtrip {
         assert_eq!(*suppress_summary, topology.suppress_summary, "{}", ctx());
         assert_eq!(*relay_results, topology.relay_results, "{}", ctx());
         // A move's copy stays on the invoking machine; its coordinator gets
-        // the comparison as --hash.
+        // the comparison as --compare hash.
         assert!(!*moving);
         assert_eq!(
             results_token.as_deref(),
@@ -2680,7 +2686,7 @@ mod coordinator_argv_roundtrip {
             "-n",
             "-vv",
             "--no-compress",
-            "--hash",
+            "--compare=hash",
             "--integrity-checking=transfer=sha256",
             "--resource-limits=bandwidth=10M,workers=6",
             "--performance-tuning=request-size=2M,pipeline-depth=6,comparison-block-size=1M,copy-path=ranges,batch-files=512,batch-bytes=8M,split-min-size=64M",
@@ -2772,7 +2778,8 @@ mod coordinator_argv_roundtrip {
         record(round_trip_case(
             &os(&[
                 "cp",
-                "--integrity-checking=compare=sha256,transfer=xxh3-128",
+                "--compare=sha256",
+                "--integrity-checking=transfer=xxh3-128",
                 "--if-exists=update-if-older",
                 "--from",
                 "hosta",
@@ -2789,11 +2796,12 @@ mod coordinator_argv_roundtrip {
             },
         ));
 
-        // 4. --if-exists=keep with --as.
+        // 4. Size-only comparison and --if-exists=keep with --as.
         record(round_trip_case(
             &os(&[
                 "cp",
                 "--if-exists=keep",
+                "--compare=size",
                 "--from",
                 "hosta",
                 "--src",
@@ -2990,7 +2998,7 @@ mod coordinator_argv_roundtrip {
             "srcs",
             "src-dirs",
             "src-non-dirs",
-            // `syq mv`'s comparison, forwarded as --hash.
+            // `syq mv`'s comparison, forwarded as --compare hash.
             "compare-contents",
             // Deprecated hidden flag refused during parse.
             "inplace",

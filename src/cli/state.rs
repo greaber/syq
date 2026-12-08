@@ -81,6 +81,7 @@ pub(crate) struct SelectionInputs {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CopyPolicy {
+    pub(crate) compare: super::CopyCompare,
     pub(crate) if_exists: Option<IfExists>,
     /// Existing files are updated in place too (`--in-place=update`, and
     /// `syq rsync --inplace`), where the receiver can vouch for them.

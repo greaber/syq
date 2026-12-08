@@ -168,8 +168,8 @@ update only older ones, choose another policy with `--if-exists`:
 | `update` (default) | Update differing contents and apply requested metadata |
 | `update-if-older` | Keep newer destinations; otherwise update differing contents |
 
-A file counts as unchanged when its size and modification time match, unless
-you add [`--hash`](#check-file-contents). `error-if-different` compares
+By default, a file counts as unchanged when its size and modification time
+match. Use [`--compare`](#check-file-contents) to choose another comparison. `error-if-different` compares
 contents before rejecting a file whose time differs, so it accepts identical
 files, except between S3 buckets (see
 [Copies between S3 buckets](object-storage.md#copies-between-s3-buckets)).
@@ -226,7 +226,7 @@ with `--follow-dst` or `--follow`, as in the destination path. Syq never
 follows symlinks inside the earlier snapshot.
 
 A regular file with the same size, modification time and required metadata
-can be hardlinked into the new snapshot. Add `--hash` to check the contents
+can be hardlinked into the new snapshot. Add `--compare hash` to check the contents
 before sharing a file. Treat hardlinked snapshots as read-only. Editing a
 shared file through either name changes both. When a snapshot file needs
 different permissions or other requested metadata, has extended attributes or
@@ -247,7 +247,7 @@ destinations and `--in-place` do not support them.
 ## Preview changes
 
 Add `--dry-run -v` to list planned changes without copying or deleting files.
-Include `--hash` to compare file contents during the preview:
+Include `--compare hash` to compare file contents during the preview:
 
 ```sh
 syq cp --dry-run -v --srcs-in project --into backup
@@ -363,12 +363,13 @@ removal.
 
 ## Check file contents
 
-By default, syq skips files whose size and modification time match. If a file
-could change without changing either, use `--hash` to compare contents
-instead; a file whose contents already match is left alone:
+With `--compare metadata` (the default), syq skips files whose size and
+modification time match. Use `--compare size` to skip regular files of equal
+size even if their timestamps or contents differ. To detect edits that preserve
+both size and time, select a digest:
 
 ```sh
-syq cp --hash --srcs-in project --into backup
+syq cp --compare hash --srcs-in project --into backup
 ```
 
 `--hash-or-copy` also rechecks those files, but compares contents only where

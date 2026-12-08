@@ -472,7 +472,7 @@ class CopyPolicyCandidateTests(unittest.TestCase):
                     result = client.cp(srcs_in="src", into="dst", **options)
                     return asyncio.run(result) if asynchronous else result
 
-                different = copy(dry_run=True, hash=True, on_event=events.append)
+                different = copy(dry_run=True, compare="hash", on_event=events.append)
                 self.assertEqual(different.exit_code, 0)
                 self.assertEqual(different.files_transferred, 2)
                 self.assertEqual(different.bytes_transferred, 9)
@@ -489,7 +489,7 @@ class CopyPolicyCandidateTests(unittest.TestCase):
                 copy(only_existing=True)
                 self.assertEqual((root / "dst/file").read_bytes(), b"source")
                 self.assertFalse((root / "dst/new").exists())
-                matched = copy(dry_run=True, hash=True, ignore="new")
+                matched = copy(dry_run=True, compare="hash", ignore="new")
                 self.assertEqual(matched.files_unchanged, 1)
                 self.assertEqual(matched.bytes_unchanged, 6)
                 self.assertEqual(matched.files_transferred, 0)

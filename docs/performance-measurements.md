@@ -7,7 +7,7 @@ see [Diagnose a slow copy](speed.md#diagnose-a-slow-copy).
 ## Read the summary
 
 At the end of a copy, `--stats` prints a summary like this one, from
-`syq cp --stats --hash` between two local directories (shortened to one of two
+`syq cp --stats --compare hash` between two local directories (shortened to one of two
 workers):
 
 ```text

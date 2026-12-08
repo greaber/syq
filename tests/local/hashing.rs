@@ -9,7 +9,7 @@ fn native_hash_repairs_equal_metadata_content_mismatches() {
     write(&t.path("src/file"), &expected);
     set_mtime(&t.path("src/file"), 1_600_000_000);
 
-    for (prune, destination) in [(false, "copied"), (true, "pruned")] {
+    for (prune, destination, algorithm) in [(false, "copied", "hash"), (true, "pruned", "sha256")] {
         write(&t.path(&format!("{destination}/file")), &corrupted);
         set_mtime(&t.path(&format!("{destination}/file")), 1_600_000_000);
         if prune {
@@ -29,12 +29,43 @@ fn native_hash_repairs_equal_metadata_content_mismatches() {
             write(&t.path(&format!("{destination}/extra")), b"remove");
         }
 
-        args.extend(["--hash", "--if-exists=update"]);
+        args.extend(["--compare", algorithm, "--if-exists=update"]);
         run_native_ok(&args);
         assert_eq!(read(&t.path(&format!("{destination}/file"))), expected);
         if prune {
             assert!(!t.path(&format!("{destination}/extra")).exists());
         }
+    }
+}
+
+#[test]
+fn size_comparison_skips_only_equal_sized_files_locally_and_over_ssh() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    write(&t.path("src"), b"new");
+    set_mtime(&t.path("src"), 1_600_000_000);
+    for endpoint in [None, Some("--to"), Some("--from")] {
+        let src = t.s("src");
+        let dst = t.s("dst");
+        let mut args = vec!["cp", "--compare", "size", &src, "--as", &dst];
+        if let Some(flag) = endpoint {
+            args.extend([
+                flag,
+                "fake",
+                "--rsh",
+                rsh.to_str().unwrap(),
+                "--no-tcp",
+                "--syq-path",
+                env!("CARGO_BIN_EXE_syq"),
+            ]);
+        }
+        write(&t.path("dst"), b"old");
+        set_mtime(&t.path("dst"), 1_500_000_000);
+        run_native_ok(&args);
+        assert_eq!(read(&t.path("dst")), b"old");
+        write(&t.path("dst"), b"longer");
+        run_native_ok(&args);
+        assert_eq!(read(&t.path("dst")), b"new");
     }
 }
 
@@ -92,7 +123,8 @@ fn hash_policy_independent_compare_and_payload_hashes_cross_transports() {
                 env!("CARGO_BIN_EXE_syq"),
                 "--performance-tuning",
                 &format!("workers=2,copy-path={path}"),
-                "--integrity-checking=compare=xxh3-128,transfer=sha256",
+                "--compare=xxh3-128",
+                "--integrity-checking=transfer=sha256",
                 "--tcp-ports",
                 EPHEMERAL_TCP_PORTS,
                 "--no-progress",
@@ -126,7 +158,8 @@ fn hash_policy_independent_hashes_reuse_unchanged_blocks() {
             &t.s("destination"),
             "--transfer-strategy=aligned-block",
             "--performance-tuning=workers=1,copy-path=ranges",
-            &format!("--integrity-checking=compare={compare},transfer={transfer}"),
+            &format!("--compare={compare}"),
+            &format!("--integrity-checking=transfer={transfer}"),
             "--results",
             &results,
         ]);
@@ -185,14 +218,14 @@ fn hash_policy_expected_match_skips_copy_and_repairs_corruption() {
     let summary = copy("repair.jsonl");
     assert_eq!(summary["bytes_transferred"], 3);
     assert_eq!(read(&t.path("destination")), b"abc");
-    // --hash must still compare source contents even when the expectation
+    // --compare hash must still compare source contents even when the expectation
     // matches the destination and metadata agrees.
     write(&t.path("src/source"), b"bad");
     set_mtime(&t.path("src/source"), 1_700_000_000);
     let output = native_syq(&[
         "cp",
         "--if-exists=update",
-        "--hash",
+        "--compare=hash",
         "--mapping",
         &expected_mapping(
             &t,
@@ -329,8 +362,8 @@ fn hash_policy_expected_empty_file_is_checked_before_publication() {
         &t.s("src"),
         "--into",
         &t.s(""),
-        "--integrity-checking",
-        "compare=xxh3-128",
+        "--compare",
+        "xxh3-128",
         "--integrity-checking=transfer=blake3",
     ]);
     assert_eq!(read(&t.path("good")), b"");
@@ -382,8 +415,8 @@ fn hash_policy_xxh3_compares_repairs_and_previews() {
         &t.s("src/source"),
         "--as",
         &t.s("destination"),
-        "--integrity-checking",
-        "compare=xxh3-128",
+        "--compare",
+        "xxh3-128",
         "--integrity-checking=transfer=blake3",
     ]);
     assert_eq!(read(&t.path("destination")), contents);
@@ -396,8 +429,8 @@ fn hash_policy_xxh3_compares_repairs_and_previews() {
             &t.s("src/source"),
             "--as",
             &t.s("destination"),
-            "--integrity-checking",
-            "compare=xxh3-128",
+            "--compare",
+            "xxh3-128",
             "--results",
             &t.s(name),
         ]);
@@ -689,7 +722,7 @@ fn dry_run_hash_compares_contents_and_metadata_without_writing() {
             "cp",
             "--if-exists=update",
             "--dry-run",
-            "--hash",
+            "--compare=hash",
             "--copy-metadata=permissions",
             "--ignore=ignored",
             "--performance-tuning=workers=2",
@@ -794,7 +827,7 @@ fn dry_run_hash_mapping_reports_source_names_and_timestamp_only_changes() {
             &results,
         ];
         if hash {
-            args.push("--integrity-checking=compare=md5");
+            args.push("--compare=md5");
         }
         let output = native_syq(&args);
         assert_output_ok(&output);
@@ -1093,7 +1126,7 @@ fn native_hash_or_copy_repairs_and_conflicts_with_hash() {
     }
     let out = native_syq(&[
         "cp",
-        "--hash",
+        "--compare=hash",
         "--hash-or-copy",
         "--srcs-in",
         &source,
@@ -1213,7 +1246,7 @@ fn hash_keeps_hard_linked_destinations_that_already_match() {
         if native {
             run_native_ok(&[
                 "cp",
-                "--hash",
+                "--compare=hash",
                 "--performance-tuning",
                 "workers=1",
                 "--srcs-in",
@@ -1268,7 +1301,7 @@ fn hash_replaces_a_matching_empty_destination_with_another_name() {
         if native {
             run_native_ok(&[
                 "cp",
-                "--hash",
+                "--compare=hash",
                 "--copy-metadata=mtime",
                 "--srcs-in",
                 &t.s("src"),

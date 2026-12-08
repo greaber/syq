@@ -319,8 +319,8 @@ fn metadata_only_upload_refreshes_attributes_changed_during_checksum_comparison(
             "s3://destination",
             "--as",
             "copied",
-            "--integrity-checking",
-            "compare=blake3",
+            "--compare",
+            "blake3",
             "--copy-metadata=permissions",
         ],
     );

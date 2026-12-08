@@ -52,6 +52,11 @@ pub(crate) fn command() -> clap::Command {
         .long_about("Move files and directories locally, over SSH, or to, from, and between S3 buckets.\n\nWhen the sources and the destination are on the same local filesystem and no destination entry exists yet, syq renames each source, keeping everything about it. Otherwise syq copies as syq cp does, with the same options, and then removes the sources. It removes nothing unless the whole copy succeeded with nothing left out; after a failure, fix the problem and run the same command again. It removes only what the sources held when the move began: entries added while the copy runs stay where they are.\n\nPlacement works as in syq cp: --into DIR puts selected names inside DIR; --as PATH moves one named object to that exact path. Existing destination files are replaced when their contents differ, which syq checks by comparing contents; --if-exists=error or error-if-different refuses that. Name S3 sources with --src-dir, --src-non-dir, or --srcs-in.")
         .before_help("Examples:\n  syq mv report.txt --into archive\n  syq mv photos --to nas --into /backup\n  syq mv --from nas --src-dir old-logs --into logs\n  syq mv results --to s3://bucket --into runs")
         .override_usage("syq mv [OPTIONS] SOURCE... PLACEMENT");
+    command = command.mut_arg("compare", |arg| {
+        arg.value_parser(super::CopyCompare::parser(true))
+            .default_value("hash")
+            .help("Compare existing files by digest before removing sources (hash means blake3)")
+    });
     for id in REFUSED {
         command = command.mut_arg(*id, |arg| arg.hide(true));
     }

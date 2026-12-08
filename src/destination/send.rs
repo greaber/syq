@@ -1178,7 +1178,7 @@ mod tests {
             &["tree", "--ignore", "*.log", "--ignore-from", ignore],
             &["--mapping", mapping, "--into", "out"],
             &["tree", "--copy-metadata", "xattrs,acls"],
-            &["tree", "--open-noatime", "--sparse", "--hash"],
+            &["tree", "--open-noatime", "--sparse", "--compare=hash"],
             &["tree", "--no-compress", "--dry-run"],
             &[
                 "tree",

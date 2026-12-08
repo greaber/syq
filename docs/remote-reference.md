@@ -288,6 +288,6 @@ then needs
 ## Verification
 
 To compare files on two servers without enrolling either, use
-`--dry-run --hash --coordinate-at local`. The servers hash their own files and
+`--dry-run --compare hash --coordinate-at local`. The servers hash their own files and
 send your machine hashes, listings, and results, so you can add
 `--results FILE`. Syq still installs itself on the servers if needed.

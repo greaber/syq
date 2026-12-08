@@ -1300,9 +1300,12 @@ impl Engine {
         object.kind() == source.kind()
             && object.size == size
             && (source.kind() == ObjectKind::Dir
-                || object.metadata.as_ref().is_some_and(|m| {
-                    (m.mtime, m.nsec) == (source.meta.mtime, source.meta.mtime_nsec)
-                }))
+                || (source.kind() == ObjectKind::File
+                    && self.args.copy_policy.compare == crate::cli::CopyCompare::Size)
+                || (source.metadata.is_none_or(|m| m.mtime.is_none())
+                    && object.metadata.as_ref().is_some_and(|m| {
+                        (m.mtime, m.nsec) == (source.meta.mtime, source.meta.mtime_nsec)
+                    })))
     }
 
     fn upload_requested_metadata_matches(&self, source: &Source, object: &Object) -> bool {
@@ -1549,9 +1552,7 @@ impl Engine {
                 None
             }
         });
-        let can_compare_time = source.metadata.is_none_or(|m| m.mtime.is_none());
         if requested_algorithm.is_none()
-            && can_compare_time
             && existing
                 .as_ref()
                 .is_some_and(|o| self.upload_contents_match(&source, size, o))
@@ -1699,15 +1700,9 @@ impl Engine {
             metadata.hash_algorithm = whole_algorithm;
         }
         let digest = upload_identity(algorithm, size, part_size, &checksums, &metadata);
-        let mut same_contents = existing.as_ref().is_some_and(|o| {
-            o.kind() == source.kind()
-                && o.size == size
-                && (source.kind() == ObjectKind::Dir
-                    || (can_compare_time
-                        && o.metadata.as_ref().is_some_and(|m| {
-                            (m.mtime, m.nsec) == (source.meta.mtime, source.meta.mtime_nsec)
-                        })))
-        });
+        let mut same_contents = existing
+            .as_ref()
+            .is_some_and(|object| self.upload_contents_match(&source, size, object));
         if self.args.checksum || !same_contents {
             if let (Some(object), Some(algorithm), Some(source_hash)) =
                 (comparable, comparison_algorithm, comparison_digest)
@@ -3164,8 +3159,8 @@ impl Engine {
         let mut checked: Option<Hashed> = None;
         if let Some(m) = existing.filter(|m| m.is_file() && m.len == object.size) {
             unchanged = !self.args.checksum
-                && explicit.mtime.is_none()
-                && (m.mtime, m.mtime_nsec) == source_time;
+                && (self.args.copy_policy.compare == crate::cli::CopyCompare::Size
+                    || (explicit.mtime.is_none() && (m.mtime, m.mtime_nsec) == source_time));
             let requested = self.args.checksum || self.args.protects_existing_contents();
             if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
                 checked = match self.verify_download(root, &path, &object).await {
@@ -4091,11 +4086,12 @@ impl Engine {
     /// object without a stored syq hash. S3-compatible services need not check
     /// such a checksum against the bytes they store, so only the default
     /// quick-check, which already trusts size and timestamp, relies on one.
-    /// `--hash` and `--if-exists=error-if-different` read the object instead.
+    /// `--compare hash` and `--if-exists=error-if-different` read the object instead.
     fn uses_provider_checksums(&self) -> bool {
         self.authorization.is_none()
             && !self.args.ignore_existing
             && !self.args.checksum
+            && self.args.copy_policy.compare != crate::cli::CopyCompare::Size
             && !self.args.protects_existing_contents()
     }
 
@@ -4103,7 +4099,7 @@ impl Engine {
         &self,
         object: &'a Object,
     ) -> Option<(ComparisonAlgorithm, &'a str)> {
-        // Explicit --hash selects the comparison algorithm. Automatic comparisons
+        // Explicit --compare hash selects the comparison algorithm. Automatic comparisons
         // can reuse any supported stored whole-file hash.
         if let Some(metadata) = object.metadata.as_ref() {
             if let Some(hash) = metadata.hash.as_deref() {
@@ -4778,13 +4774,13 @@ mod tests {
         };
         let default = engine_with(&[]);
         let error_if_diff = engine_with(&["--if-exists=error-if-different"]);
-        let hash = engine_with(&["--hash"]);
-        let compare_blake3 = engine_with(&["--integrity-checking=compare=blake3"]);
-        let compare_sha256 = engine_with(&["--integrity-checking=compare=sha256"]);
+        let hash = engine_with(&["--compare=hash"]);
+        let compare_blake3 = engine_with(&["--compare=blake3"]);
+        let compare_sha256 = engine_with(&["--compare=sha256"]);
 
         let strict = [&error_if_diff, &hash, &compare_blake3, &compare_sha256];
 
-        // A stored syq hash wins over provider checksums; --hash still needs
+        // A stored syq hash wins over provider checksums; --compare hash still needs
         // the algorithm it compares with.
         let both = make_object(
             Some((HashAlgorithm::Blake3, "b3")),

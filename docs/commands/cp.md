@@ -62,7 +62,7 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 
 | Argument / option | Meaning |
 |---|---|
-| `--if-exists <POLICY>` | How to handle existing destination files<br><br>Possible values:<br>- error-if-different: Reject detected content differences; trusts matching size and mtime unless --hash is set<br>- error: Report an error for every existing destination file<br>- keep: Leave existing entries and their metadata alone<br>- update: Update contents when they differ and apply requested metadata<br>- update-if-older: Keep newer destinations; otherwise update differing contents<br><br>[default: update] |
+| `--if-exists <POLICY>` | How to handle existing destination files<br><br>Possible values:<br>- error-if-different: Reject differences detected by the selected comparison<br>- error: Report an error for every existing destination file<br>- keep: Leave existing entries and their metadata alone<br>- update: Update contents when they differ and apply requested metadata<br>- update-if-older: Keep newer destinations; otherwise update differing contents<br><br>[default: update] |
 | `--copy-if <EXPR>` | Update only entries satisfying a source/destination expression |
 | `--in-place <MODE>` | Write files directly at their final names, with no staging file; interruption can leave them incomplete<br><br>Possible values:<br>- new: Only files the copy creates; an existing file is still replaced through a staging file<br>- update: Also existing files that syq can update where they are, writing only what changed; others are replaced. Anyone who has such a file open can read its new contents, and an interruption leaves it partly updated |
 | `--prune` | After copying, remove destination entries the source does not have, within the copied directories; ignored paths are kept |
@@ -87,8 +87,8 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 
 | Argument / option | Meaning |
 |---|---|
-| `--hash` | Hash existing source and destination files instead of trusting size and modification time |
-| `--hash-or-copy` | Like --hash, but compare only where the transfer strategy reuses blocks (by default, between different machines) and copy other files whole, even if identical |
+| `--compare <MODE>` | Compare existing files by size and modification time (metadata), size alone, or digest (hash means blake3)<br><br>[default: metadata] [possible values: metadata, size, hash, blake3, sha256, md5, xxh3-128] |
+| `--hash-or-copy` | Compare contents only where the transfer strategy reuses blocks (by default, between different machines) and copy other files whole, even if identical |
 | `--integrity-checking <KEY=VALUE,...>` | [Payload checks](../integrity-checking.md) |
 
 <a id="ssh-and-transport"></a>
@@ -314,7 +314,7 @@ check a payload hash or a pipe's length. `--results` reports one
 
 ### Transport and limits
 
-Descriptor copies refuse options for file trees, such as `--hash`, `--prune`,
+Descriptor copies refuse options for file trees, such as `--compare hash`, `--prune`,
 `--where`, and `--detach`, and cannot use a receiving name (`@NAME`). An
 interrupted one starts over. Filesystem descriptor copies accept only the
 `workers`, `request-size`, and `pipeline-depth`

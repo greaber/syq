@@ -178,7 +178,7 @@ fn dry_run_and_hash_comparison_respect_eligibility() {
         &t.s("dst"),
         "--copy-if",
         "false",
-        "--hash",
+        "--compare=hash",
     ]);
     assert_eq!(read(&t.path("dst/a")), b"old");
     let out = native_syq(&[
@@ -190,7 +190,7 @@ fn dry_run_and_hash_comparison_respect_eligibility() {
         &t.s("dst"),
         "--copy-if",
         "true",
-        "--hash",
+        "--compare=hash",
         "--dry-run",
         "-v",
     ]);
@@ -205,7 +205,7 @@ fn dry_run_and_hash_comparison_respect_eligibility() {
         &t.s("dst"),
         "--copy-if",
         "true",
-        "--hash",
+        "--compare=hash",
     ]);
     assert_eq!(read(&t.path("dst/a")), b"new");
 }
