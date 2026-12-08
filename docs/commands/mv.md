@@ -115,7 +115,7 @@ syq mv [OPTIONS] SOURCE... PLACEMENT
 |---|---|
 | `--compare <MODE>` | Compare existing files by digest before removing sources (hash means blake3)<br><br>[default: hash] [possible values: hash, blake3, sha256, md5, xxh3-128] |
 | `--hash-or-copy` | Compare contents only where the transfer strategy reuses blocks (by default, between different machines) and copy other files whole, even if identical |
-| `--integrity-checking <KEY=VALUE,...>` | [Payload checks](../integrity-checking.md) |
+| `--integrity-checking <transfer=ALGORITHM>` | [Payload checks](../integrity-checking.md) |
 
 ## Connections and remote execution
 

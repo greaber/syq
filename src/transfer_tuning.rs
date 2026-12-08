@@ -154,7 +154,7 @@ impl TransferTuning {
     }
 }
 
-/// Split comma-separated `KEY=VALUE` pairs, as `--performance-tuning`,
+/// Split comma-separated `KEY=VALUE` pairs, as `--performance-tuning`
 /// and `--resource-limits` take them.
 pub(crate) fn pairs(s: &str) -> Result<Vec<(&str, &str)>> {
     s.split(',')

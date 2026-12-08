@@ -337,7 +337,7 @@ pub struct Args {
     #[arg(
         long = "integrity-checking",
         long_help = crate::advanced::INTEGRITY_HELP,
-        value_name = "KEY=VALUE,...",
+        value_name = "transfer=ALGORITHM",
         help_heading = "Advanced controls"
     )]
     pub integrity_checking_arg: Vec<String>,
@@ -1650,7 +1650,7 @@ struct NativeCopyOperationalArgs {
     #[arg(
         long = "integrity-checking",
         long_help = crate::advanced::INTEGRITY_HELP,
-        value_name = "KEY=VALUE,...",
+        value_name = "transfer=ALGORITHM",
         help_heading = "Advanced controls"
     )]
     integrity_checking_arg: Vec<String>,
@@ -2895,6 +2895,7 @@ fn parse_native_copy_with_env(
                 error.get(clap::error::ContextKind::InvalidArg)
             {
                 let message = match argument.as_str() {
+                    "--hash" => Some("use --compare hash to compare existing files by BLAKE3"),
                     "--only-new" => Some("--only-new is not a syq cp option; use --if-exists=keep to leave existing files unchanged"),
                     "--skip-newer" => Some("--skip-newer is not a syq cp option; use --if-exists=update-if-older to keep newer destination files"),
                     "--preserve" if argv.iter().any(|arg| arg == "--preserve=-mtime")
@@ -3183,7 +3184,7 @@ fn parse_native_copy_with_env(
         }
         if options.route.is_server_copy() && (args.hash_or_copy || args.hashing.transfer_integrity)
         {
-            bail!("S3-to-S3 copies stay server-side; content hash and verification options require reading object contents and are not supported");
+            bail!("S3-to-S3 copies stay server-side; --hash-or-copy and payload verification require reading object contents");
         }
     }
     // After the check above: a server-side copy compares only the evidence

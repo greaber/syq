@@ -47,11 +47,9 @@ fn size_comparison_skips_only_equal_sized_files_locally_and_over_ssh() {
     for endpoint in [None, Some("--to"), Some("--from")] {
         let src = t.s("src");
         let dst = t.s("dst");
-        let mut args = vec!["cp", "--compare", "size", &src, "--as", &dst];
-        if let Some(flag) = endpoint {
+        let mut args = vec!["cp", "--compare", "size"];
+        if endpoint.is_some() {
             args.extend([
-                flag,
-                "fake",
                 "--rsh",
                 rsh.to_str().unwrap(),
                 "--no-tcp",
@@ -59,12 +57,29 @@ fn size_comparison_skips_only_equal_sized_files_locally_and_over_ssh() {
                 env!("CARGO_BIN_EXE_syq"),
             ]);
         }
+        if endpoint == Some("--from") {
+            args.extend(["--from", "fake"]);
+        }
+        args.push(&src);
+        if endpoint == Some("--to") {
+            args.extend(["--to", "fake"]);
+        }
+        args.extend(["--as", &dst]);
+        let run = || {
+            let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .args(&args)
+                .env("FAKE_REMOTE_HOME", t.path("."))
+                .env("FAKE_RSH_LOG", t.path("rsh.log"))
+                .run()
+                .unwrap();
+            assert_output_ok(&output);
+        };
         write(&t.path("dst"), b"old");
         set_mtime(&t.path("dst"), 1_500_000_000);
-        run_native_ok(&args);
+        run();
         assert_eq!(read(&t.path("dst")), b"old");
         write(&t.path("dst"), b"longer");
-        run_native_ok(&args);
+        run();
         assert_eq!(read(&t.path("dst")), b"new");
     }
 }

@@ -110,7 +110,7 @@ syq rsync [OPTIONS] SRC... [USER@]HOST:DEST
 
 | Argument / option | Meaning |
 |---|---|
-| `--integrity-checking <KEY=VALUE,...>` | [Payload checks](../integrity-checking.md) |
+| `--integrity-checking <transfer=ALGORITHM>` | [Payload checks](../integrity-checking.md) |
 
 ## Progress and results
 

@@ -1224,6 +1224,19 @@ fn complete_argument(
             })
             .collect());
     }
+    if arg.get_id() == "integrity_checking_arg" {
+        use crate::hashing::HashAlgorithm;
+        return Ok(std::iter::once("off")
+            .chain(
+                HashAlgorithm::value_variants()
+                    .iter()
+                    .map(|algorithm| algorithm.as_str()),
+            )
+            .map(|value| format!("transfer={value}"))
+            .filter(|value| value.as_bytes().starts_with(current))
+            .map(|value| Candidate::text(value.into_bytes()))
+            .collect());
+    }
     let name = option_name(arg);
     let kind = value_completion(command, &name, meta).unwrap_or(ValueCompletion::None);
     let directories_only = directories_only_id(arg.get_id().as_str());
