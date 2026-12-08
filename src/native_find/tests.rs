@@ -342,9 +342,13 @@ fn a_limit_reports_only_inspection_errors_reached_in_walk_order() {
     for index in 0..LIMIT_BATCH {
         std::fs::write(temp.path().join(format!("a{index:02}")), "").unwrap();
     }
-    for name in ["b", "c", "d"] {
-        std::fs::write(temp.path().join(name), "").unwrap();
+    // Use symlinks for `b` and `d` so inspection reads their link targets on
+    // both Linux and macOS (where `getattrlistbulk` caches stat metadata for
+    // regular files during enumeration).
+    for name in ["b", "d"] {
+        std::os::unix::fs::symlink("target", temp.path().join(name)).unwrap();
     }
+    std::fs::write(temp.path().join("c"), "").unwrap();
     let mut opts = options(temp.path());
     opts.limit = Some(2);
     opts.where_expression = Some("name = 'a00' or name = 'c'".into());
