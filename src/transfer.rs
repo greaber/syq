@@ -6486,7 +6486,8 @@ fn ancestor_prefixes(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// sharing extents that could not be done copies the whole file instead.
 fn report_snapshot_notices(dst: &mut dyn Conn, progress: &Progress) {
     use crate::fsops::snapshots::{
-        NOTICE_DEDUPE_UNSUPPORTED, NOTICE_LINK_LIMIT, NOTICE_OTHER_FILESYSTEM,
+        NOTICE_DEDUPE_UNSUPPORTED, NOTICE_LINKS_UNAVAILABLE, NOTICE_LINK_LIMIT,
+        NOTICE_OTHER_FILESYSTEM,
     };
     let notices = match dst
         .call(Request::SnapshotNotices)
@@ -6499,6 +6500,10 @@ fn report_snapshot_notices(dst: &mut dyn Conn, progress: &Progress) {
         (
             NOTICE_OTHER_FILESYSTEM,
             "syq: a --link-dest directory is on another filesystem than the destination, so its files were copied rather than linked",
+        ),
+        (
+            NOTICE_LINKS_UNAVAILABLE,
+            "syq: --link-dest files could not be hard linked into the destination, so they were copied rather than linked",
         ),
         (
             NOTICE_LINK_LIMIT,

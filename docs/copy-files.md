@@ -230,7 +230,7 @@ can be hardlinked into the new snapshot. Add `--hash` to check the contents
 before sharing a file. Treat hardlinked snapshots as read-only. Editing a
 shared file through either name changes both. When a snapshot file needs
 different permissions or other requested metadata, has extended attributes or
-file flags that a new copy wouldn't get, or lacks a security label a new copy
+macOS file flags that a new copy wouldn't get, or lacks a security label a new copy
 would get, syq creates an independent file. Attributes your account can't
 read, such as `trusted.*` attributes without root, aren't compared. With a local source,
 syq checks that the snapshot file and the source are distinct. On Linux, add `--dedupe` to let

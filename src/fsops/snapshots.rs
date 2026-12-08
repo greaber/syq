@@ -82,6 +82,7 @@ impl Options {
 pub(crate) const NOTICE_OTHER_FILESYSTEM: u8 = 1;
 pub(crate) const NOTICE_LINK_LIMIT: u8 = 2;
 pub(crate) const NOTICE_DEDUPE_UNSUPPORTED: u8 = 4;
+pub(crate) const NOTICE_LINKS_UNAVAILABLE: u8 = 8;
 static NOTICES: AtomicU8 = AtomicU8::new(0);
 
 fn notice(bits: u8) {
@@ -210,7 +211,7 @@ impl FsOps {
             return unused(match cause {
                 Some(libc::EMLINK) => NOTICE_LINK_LIMIT,
                 Some(libc::EXDEV) => NOTICE_OTHER_FILESYSTEM,
-                _ => 0,
+                _ => NOTICE_LINKS_UNAVAILABLE,
             });
         }
         // A file created at the name since it was found absent is kept, as
@@ -296,6 +297,7 @@ impl FsOps {
             return Ok(None);
         }
         if !profile.hard_links || !profile.link_counts_trusted {
+            *passed_over |= NOTICE_LINKS_UNAVAILABLE;
             return Ok(None);
         }
         let mut meta = plan.meta.clone();
