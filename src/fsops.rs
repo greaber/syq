@@ -1070,7 +1070,7 @@ impl FsOps {
             #[cfg(target_os = "linux")]
             listing_requests: HashMap::new(),
             #[cfg(target_os = "macos")]
-            clone_staging: crate::rooted::CloneStagingHandle::new(),
+            clone_staging: crate::rooted::CloneStagingHandle::default(),
         }
     }
 

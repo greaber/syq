@@ -136,7 +136,7 @@ pub struct RootDirectoryEntry {
     pub name: Vec<u8>,
     pub file_type: Option<u32>,
     #[cfg(target_os = "macos")]
-    pub metadata: Option<RootMetadata>,
+    metadata: Option<RootMetadata>,
 }
 
 impl RootDirectoryEntry {
@@ -1176,7 +1176,7 @@ impl Root {
         self.clone_file_open_cached(source, source_metadata, path, size, None)
     }
 
-    /// Like [`clone_file_open`], optionally reusing a verified private `0700`
+    /// Like [`Self::clone_file_open`], optionally reusing a verified private `0700`
     /// staging directory parked in `cache` for the same `(dev, ino)` parent.
     /// The caller must flush `cache` before finalizing directories or ending
     /// the copy so deferred `rmdir` failures stay visible.
@@ -1743,10 +1743,7 @@ impl Root {
     /// macOS, bulk non-directory metadata via `getattrlistbulk(2)`. Falls back
     /// to a fresh readable descriptor with `readdir(3)` when bulk attributes
     /// are unsupported or incomplete.
-    pub fn read_open_directory_entries(
-        &self,
-        directory: &File,
-    ) -> Result<Vec<RootDirectoryEntry>> {
+    pub fn read_open_directory_entries(&self, directory: &File) -> Result<Vec<RootDirectoryEntry>> {
         let readable = open_readable_directory_at(directory, b".")
             .context("open readable confined directory")?;
         #[cfg(target_os = "macos")]
@@ -3516,7 +3513,7 @@ fn clone_staging_registry() -> &'static Mutex<Vec<Weak<CloneStagingCache>>> {
 
 #[cfg(target_os = "macos")]
 impl CloneStagingCache {
-    pub fn new() -> Arc<Self> {
+    fn new() -> Arc<Self> {
         let cache = Arc::new(Self {
             state: Mutex::new(CloneStagingState::default()),
         });
@@ -3575,7 +3572,7 @@ impl CloneStagingCache {
     }
 
     /// Remove any parked staging directory now, surfacing `rmdir` errors.
-    pub fn flush(&self) -> Result<()> {
+    fn flush(&self) -> Result<()> {
         let parked = self
             .state
             .lock()
@@ -3604,11 +3601,14 @@ impl CloneStagingCache {
 pub struct CloneStagingHandle(Arc<CloneStagingCache>);
 
 #[cfg(target_os = "macos")]
-impl CloneStagingHandle {
-    pub fn new() -> Self {
+impl Default for CloneStagingHandle {
+    fn default() -> Self {
         Self(CloneStagingCache::new())
     }
+}
 
+#[cfg(target_os = "macos")]
+impl CloneStagingHandle {
     pub fn cache(&self) -> &CloneStagingCache {
         &self.0
     }

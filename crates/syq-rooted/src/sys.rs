@@ -201,32 +201,32 @@ const DIRECTORY_READ_BUFFER: usize = 64 << 10;
 /// the `stat(2)` representation used by `RootMetadata`.
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BulkMetadata {
-    pub dev: u64,
-    pub ino: u64,
-    pub mode: u32,
-    pub nlink: u64,
-    pub len: u64,
-    pub mtime: i64,
-    pub mtime_nsec: u32,
-    pub atime: i64,
-    pub atime_nsec: u32,
-    pub ctime: i64,
-    pub ctime_nsec: u32,
-    pub uid: u32,
-    pub gid: u32,
-    pub rdev: u64,
+pub(crate) struct BulkMetadata {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) mode: u32,
+    pub(crate) nlink: u64,
+    pub(crate) len: u64,
+    pub(crate) mtime: i64,
+    pub(crate) mtime_nsec: u32,
+    pub(crate) atime: i64,
+    pub(crate) atime_nsec: u32,
+    pub(crate) ctime: i64,
+    pub(crate) ctime_nsec: u32,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) rdev: u64,
 }
 
 /// One directory entry returned by enumeration, without `.` or `..`.
 /// `file_type` holds `MODE_*` type bits when supplied by the kernel (`d_type`
 /// or `ATTR_CMN_OBJTYPE`), and `None` when unknown (`DT_UNKNOWN` or omitted).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DirectoryEntry {
-    pub name: Vec<u8>,
-    pub file_type: Option<u32>,
+pub(crate) struct DirectoryEntry {
+    pub(crate) name: Vec<u8>,
+    pub(crate) file_type: Option<u32>,
     #[cfg(target_os = "macos")]
-    pub metadata: Option<BulkMetadata>,
+    pub(crate) metadata: Option<BulkMetadata>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -263,7 +263,7 @@ pub fn directory_names(directory: File) -> io::Result<Vec<Vec<u8>>> {
 
 /// Entry names and optional `d_type` file types of a directory, without `.`
 /// and `..`. Takes over `directory`'s open file description and read offset.
-pub fn directory_entries(directory: File) -> io::Result<Vec<DirectoryEntry>> {
+pub(crate) fn directory_entries(directory: File) -> io::Result<Vec<DirectoryEntry>> {
     let mut entries = Vec::new();
     #[cfg(target_os = "linux")]
     read_directory_in_steps(&directory, DIRECTORY_READ_BUFFER, |name, file_type| {
@@ -297,7 +297,7 @@ pub fn directory_entries(directory: File) -> io::Result<Vec<DirectoryEntry>> {
 /// `.`/`..` and differs from POSIX `st_nlink`, and `fstatat` also resolves
 /// mount-point roots and APFS firmlink targets.
 #[cfg(target_os = "macos")]
-pub fn read_directory_bulk(directory: &File) -> io::Result<Option<Vec<DirectoryEntry>>> {
+pub(crate) fn read_directory_bulk(directory: &File) -> io::Result<Option<Vec<DirectoryEntry>>> {
     let mut attr_list = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,

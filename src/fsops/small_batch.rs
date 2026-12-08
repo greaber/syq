@@ -1843,10 +1843,10 @@ impl FsOps {
                         false,
                         reuse_clone_staging,
                     )
-                        .map(|mut stage| {
-                            stage.replaced = replaced(index);
-                            stage
-                        })
+                    .map(|mut stage| {
+                        stage.replaced = replaced(index);
+                        stage
+                    })
                 };
                 match created {
                     Ok(stage) => stages.push((index, stage)),

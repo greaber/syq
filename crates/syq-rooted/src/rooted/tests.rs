@@ -146,7 +146,7 @@ fn apfs_clone_staging_cache_reuses_evicts_validates_and_sweeps() {
     let sub_entry = dir_entries.iter().find(|e| e.name == b"a").unwrap();
     assert_eq!(sub_entry.file_type, Some(MODE_DIRECTORY));
     assert_eq!(sub_entry.metadata(), None);
-    let cache = CloneStagingHandle::new();
+    let cache = CloneStagingHandle::default();
 
     // Two clones into the same parent reuse one private 0700 staging directory.
     assert!(root
@@ -358,7 +358,7 @@ fn apfs_clone_staging_cache_reuses_evicts_validates_and_sweeps() {
     assert!(swap_dirs(&t.path().join("a")).is_empty());
 
     // Dropping a handle removes any remaining parked directory automatically.
-    let drop_cache = CloneStagingHandle::new();
+    let drop_cache = CloneStagingHandle::default();
     assert!(root
         .clone_file_open_cached(
             &source,
