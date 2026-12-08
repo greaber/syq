@@ -13,14 +13,16 @@ struct Parser {
     at: usize,
     depth: usize,
     fields: Fields,
+    requirements: Requirements,
 }
-pub(super) fn parse(text: &str, fields: Fields) -> Result<Node> {
+pub(super) fn parse(text: &str, fields: Fields) -> Result<(Node, Requirements)> {
     require(text.len() <= 65536, "expression exceeds 64 KiB")?;
     let mut p = Parser {
         tokens: lex(text)?,
         at: 0,
         depth: 0,
         fields,
+        requirements: Requirements::default(),
     };
     let result = p
         .expression(0)
@@ -29,7 +31,7 @@ pub(super) fn parse(text: &str, fields: Fields) -> Result<Node> {
         p.peek() == &Token::End,
         "unexpected tokens after expression",
     )?;
-    Ok(result)
+    Ok((result, p.requirements))
 }
 impl Parser {
     fn peek(&self) -> &Token {
@@ -172,6 +174,43 @@ impl Parser {
             glob.then(|| pattern.into_boxed_str()),
         ))
     }
+    fn listing_attribute(&mut self, field: &str) -> Result<Option<Attribute>> {
+        let key = |p: &mut Self| -> Result<Vec<u8>> {
+            p.expect("(")?;
+            let Token::String(key) = p.take() else {
+                bail!("{field} requires a quoted key")
+            };
+            p.expect(")")?;
+            Ok(key)
+        };
+        let attr = match field {
+            "etag" => Attribute::Etag,
+            "storage_class" => Attribute::StorageClass,
+            "xattr" | "has_xattr" => {
+                let key = key(self)?;
+                require(
+                    !key.is_empty() && !key.contains(&0),
+                    "invalid extended attribute name",
+                )?;
+                self.requirements.needs_xattrs = true;
+                Attribute::Xattr(key, field == "has_xattr")
+            }
+            "s3_tag" | "has_s3_tag" => {
+                self.requirements.needs_s3_tags = true;
+                Attribute::Tag(String::from_utf8(key(self)?)?, field == "has_s3_tag")
+            }
+            "s3_meta" => {
+                self.requirements.needs_s3_head = true;
+                Attribute::Meta(String::from_utf8(key(self)?)?.to_ascii_lowercase())
+            }
+            _ => return Ok(None),
+        };
+        require(
+            self.fields == Fields::Listing,
+            "this field is available in find and ls",
+        )?;
+        Ok(Some(attr))
+    }
     fn prefix(&mut self) -> Result<Node> {
         Ok(match self.take() {
             Token::String(v) => Node::Literal(Value::String(v)),
@@ -224,7 +263,10 @@ impl Parser {
                     // Listed entries have no destination: a bare name is
                     // the entry's own field.
                     None if self.fields == Fields::Listing => ("src", w.as_str()),
-                    None => bail!("expected src.FIELD, dst.FIELD, or a quoted string"),
+                    None => {
+                        self.listing_attribute(&w)?;
+                        bail!("expected src.FIELD, dst.FIELD, or a quoted string")
+                    }
                 };
                 require(
                     side == "src" || side == "dst",
@@ -241,7 +283,16 @@ impl Parser {
                     )?,
                     Fields::SourceAndDestination => {}
                 }
-                Node::Field(side == "dst", Field::parse(field)?)
+                if let Some(attribute) = self.listing_attribute(field)? {
+                    Node::Attribute(attribute)
+                } else {
+                    let field = Field::parse(field)?;
+                    self.requirements.needs_s3_head |= matches!(
+                        field,
+                        Field::Kind | Field::Mtime | Field::Mode | Field::Uid | Field::Gid
+                    );
+                    Node::Field(side == "dst", field)
+                }
             }
             _ => bail!("expected a value, field, or parenthesized expression"),
         })

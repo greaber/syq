@@ -112,6 +112,9 @@ fn eval_const(node: &Node, now: i128) -> Option<Value<&[u8]>> {
 fn never_fails(node: &Node, now: i128) -> bool {
     match node {
         Node::Literal(_) | Node::Now => true,
+        Node::Attribute(attr) => {
+            !matches!(attr, super::Attribute::Meta(_) | super::Attribute::Tag(..))
+        }
         Node::Field(_, field) => matches!(
             field,
             Field::Path

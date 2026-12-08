@@ -342,7 +342,7 @@ fn find_heading(id: &str) -> (bool, &'static str) {
     match id {
         "paths" | "on" | "cwd" => (true, "What to list"),
         "root" | "follow" | "follow_src" => (false, "What to list"),
-        "depth" | "where_expression" | "ignore" => (true, "Selection"),
+        "depth" | "sort" | "limit" | "where_expression" | "ignore" => (true, "Selection"),
         "ignore_from" => (false, "Selection"),
         "long" | "json" | "null" => (true, "Output"),
         "include" => (false, "Output"),

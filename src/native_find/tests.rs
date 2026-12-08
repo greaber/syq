@@ -8,6 +8,8 @@ fn options(base: &Path) -> Options {
         paths: Vec::new(),
         follow: false,
         depth: None,
+        sort: None,
+        limit: None,
         ignore: Vec::new(),
         where_expression: None,
         expression_now: 0,
@@ -45,10 +47,14 @@ fn tree() -> tempfile::TempDir {
 struct Captured {
     out: Vec<u8>,
     skipped: Vec<String>,
+    remove_on_first_write: Vec<std::path::PathBuf>,
 }
 
 impl Write for Captured {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        for path in self.remove_on_first_write.drain(..) {
+            std::fs::remove_file(path)?;
+        }
         self.out.write(data)
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -328,6 +334,38 @@ fn names_that_are_not_utf8_print_raw_but_not_as_json() {
     assert!(format!("{error:#}").contains("--null"), "{error:#}");
 }
 
+/// Remove two names after enumeration but before the next batch is inspected.
+/// The error before the last match counts, and the one after it does not.
+#[test]
+fn a_limit_reports_only_inspection_errors_reached_in_walk_order() {
+    let temp = crate::test_support::tempdir().unwrap();
+    for index in 0..LIMIT_BATCH {
+        std::fs::write(temp.path().join(format!("a{index:02}")), "").unwrap();
+    }
+    // Use symlinks for `b` and `d` so inspection reads their link targets on
+    // both Linux and macOS (where `getattrlistbulk` caches stat metadata for
+    // regular files during enumeration).
+    for name in ["b", "d"] {
+        std::os::unix::fs::symlink("target", temp.path().join(name)).unwrap();
+    }
+    std::fs::write(temp.path().join("c"), "").unwrap();
+    let mut opts = options(temp.path());
+    opts.limit = Some(2);
+    opts.where_expression = Some("name = 'a00' or name = 'c'".into());
+    let mut sink = Captured {
+        remove_on_first_write: vec![temp.path().join("b"), temp.path().join("d")],
+        ..Captured::default()
+    };
+    assert_eq!(write_local(&opts, &mut sink).unwrap(), 1);
+    assert_eq!(sink.out, b"a00\nc\n");
+    assert_eq!(sink.skipped.len(), 1);
+    assert!(
+        sink.skipped[0].starts_with("cannot read b:"),
+        "{:?}",
+        sink.skipped
+    );
+}
+
 #[test]
 fn an_unreadable_directory_is_reported_and_skipped() {
     use std::os::unix::fs::PermissionsExt;
@@ -420,4 +458,109 @@ fn helper_refuses_bad_roots_and_fields() {
     options.root = None;
     options.include = Some(vec![Field::S3LastModified]);
     assert!(list(&options).is_err());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn xattrs_read_the_selected_inode_and_preserve_binary_values() {
+    use std::os::fd::AsRawFd;
+    let temp = tree();
+    let dir = std::fs::File::open(temp.path().join("src")).unwrap();
+    let name = c"user.syq-test";
+    let bytes = b"\xff\0";
+    #[cfg(target_os = "linux")]
+    let status = unsafe {
+        libc::fsetxattr(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            0,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let status = unsafe {
+        libc::fsetxattr(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            0,
+            0,
+        )
+    };
+    if status < 0 {
+        let error = std::io::Error::last_os_error();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTSUP), "{error}");
+        return;
+    }
+    let mut opts = options(temp.path());
+    opts.where_expression =
+        Some(r"has_xattr('user.syq-test') and xattr('user.syq-test') = '\xff\x00'".to_owned());
+    assert_eq!(lines(&opts), ["src"]);
+    opts.paths = vec![b"link".to_vec()];
+    opts.where_expression =
+        Some("not has_xattr('user.syq-test') and s3_tag('a') is null and etag is null".into());
+    assert_eq!(lines(&opts), ["link"]);
+}
+
+/// Set `user.syq-test` on `path`, or return false where the filesystem
+/// keeps no extended attributes.
+#[cfg(target_os = "linux")]
+fn set_test_xattr(path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(path).unwrap();
+    let name = c"user.syq-test";
+    let status =
+        unsafe { libc::fsetxattr(file.as_raw_fd(), name.as_ptr(), b"x".as_ptr().cast(), 1, 0) };
+    if status < 0 {
+        let error = std::io::Error::last_os_error();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTSUP), "{error}");
+        return false;
+    }
+    true
+}
+
+/// An entry whose attributes cannot be read is reported and skipped, and
+/// the walk goes on. Linux refuses to read the user attributes of a file
+/// that its owner cannot read.
+#[cfg(target_os = "linux")]
+#[test]
+fn unreadable_xattrs_are_reported_and_the_walk_goes_on() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temp = crate::test_support::tempdir().unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(temp.path().join(name), "").unwrap();
+        if !set_test_xattr(&temp.path().join(name)) {
+            return;
+        }
+    }
+    let locked = temp.path().join("a");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let mut opts = options(temp.path());
+    opts.where_expression = Some("has_xattr('user.syq-test')".into());
+    let result = list(&opts);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (out, skipped) = result.unwrap();
+    assert_eq!(out, "b\n");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(
+        skipped[0].starts_with("cannot read extended attributes of a:"),
+        "{skipped:?}"
+    );
+}
+
+/// A socket's attributes read as absent on every platform, though macOS
+/// cannot open one to read them.
+#[test]
+fn a_socket_has_no_attributes() {
+    let temp = crate::test_support::short_tempdir().unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(temp.path().join("s")).unwrap();
+    let mut opts = options(temp.path());
+    opts.where_expression =
+        Some("not has_xattr('user.syq-test') and xattr('user.syq-test') is null".into());
+    assert_eq!(lines(&opts), ["s"]);
 }

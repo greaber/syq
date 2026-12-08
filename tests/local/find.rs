@@ -150,6 +150,7 @@ fn find_and_ls_over_ssh_match_a_local_listing() {
     for args in [
         vec!["find", "-C", &root],
         vec!["ls", "-C", &root, "--json"],
+        vec!["find", "-C", &root, "--sort", "depth:desc", "--limit", "3"],
         vec![
             "find",
             "-C",
@@ -217,4 +218,111 @@ fn find_and_ls_over_ssh_match_a_local_listing() {
         assert_output_ok(&out);
         assert!(out.stdout.windows(4).any(|w| w == b"bad\xff"));
     }
+}
+
+#[test]
+fn find_orders_and_limits_across_paths() {
+    let t = Tmp::new();
+    for (name, size, seconds) in [
+        ("a/same", 2, 6),
+        ("b/same", 2, 5),
+        ("a/z", 9, 4),
+        ("a/w", 1, 3),
+        ("b/y", 8, 2),
+        ("b/x", 7, 1),
+    ] {
+        let path = t.path(name);
+        write(&path, &vec![0; size]);
+        set_mtime(&path, seconds + 1_000_000);
+    }
+    let find = |args: &[&str]| {
+        let mut options = vec!["find", "--where", "kind = 'file'"];
+        options.extend(args);
+        find_in(&t.0, &options)
+    };
+    let top = lines(&find(&[
+        "--json",
+        "--sort",
+        "size:desc",
+        "--limit",
+        "5",
+        "b",
+        "a",
+    ]));
+    let paths = top
+        .iter()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["path"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["a/z", "b/y", "b/x", "a/same", "b/same"]);
+    assert_eq!(
+        lines(&find(&["--sort", "mtime:asc"])),
+        ["b/x", "b/y", "a/w", "a/z", "b/same", "a/same"]
+    );
+    assert_eq!(
+        lines(&find(&["--sort", "name", "--limit", "2"])),
+        ["a/same", "b/same"]
+    );
+    assert_eq!(
+        lines(&find(&["--sort", "depth:desc", "a/z", "b"])),
+        ["a/z", "b/same", "b/x", "b/y"]
+    );
+    assert_eq!(lines(&find(&["--limit", "1", "b", "a"])), ["b/same"]);
+    for options in [vec!["--limit", "0"], vec!["--sort", "size", "--limit", "0"]] {
+        assert!(lines(&find(&options)).is_empty());
+    }
+    let out = find(&["--sort", "path:desc", "--limit", "2", "--print0"]);
+    assert_output_ok(&out);
+    assert_eq!(out.stdout, b"b/y\0b/x\0");
+    assert_eq!(
+        lines(&find_in(&t.0, &["find", "--sort", "depth", "--limit", "2"])),
+        ["a", "b"]
+    );
+    let early = find_in(
+        &t.0,
+        &["find", "--where", "path = 'a' or 1 / 0 = 0", "--limit", "1"],
+    );
+    assert_eq!(lines(&early), ["a"]);
+    if filesystem_accepts_non_utf8_names() {
+        let name = std::ffi::OsString::from_vec(b"b/\xff".to_vec());
+        write(&t.0.join(name), b"");
+        let out = find(&["--sort", "path:desc", "--limit", "1", "--print0"]);
+        assert_output_ok(&out);
+        assert_eq!(out.stdout, b"b/\xff\0");
+        assert_eq!(
+            lines(&find(&["--sort", "path:asc", "--limit", "1", "--json"])).len(),
+            1
+        );
+    }
+}
+
+/// Under a streaming limit, partly inspected directories wait on a stack;
+/// only some keep a descriptor, so a deep tree still finds its match under
+/// a low descriptor limit. Each level holds more names than one batch.
+#[test]
+fn a_limit_finds_a_deep_match_with_few_descriptors() {
+    let t = Tmp::new();
+    let mut directory = t.path("tree");
+    for _ in 0..45 {
+        for index in 0..34 {
+            write(&directory.join(format!("f{index:02}")), b"");
+        }
+        directory.push("0");
+    }
+    write(&directory.join("match"), b"");
+    write(&t.path("tree/z/match"), b"");
+    let args = ["find", "--where", "name = 'match'"];
+    let unlimited = lines(&find_in(&t.path("tree"), &args));
+    assert_eq!(unlimited.len(), 2);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args(args)
+        .args(["--limit", "2"])
+        .current_dir(t.path("tree"));
+    set_child_nofile_limit(&mut command, 16);
+    assert_eq!(lines(&command.run().unwrap()), unlimited);
 }

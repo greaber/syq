@@ -7,6 +7,9 @@
 //! plain paths, `--long` lines, `--json` objects, or `--null`-terminated raw
 //! paths.
 
+mod order;
+pub(crate) use order::{Matches, Sort};
+
 use anyhow::{bail, Context, Result};
 use std::ffi::OsStr;
 use std::io::Write;
@@ -92,6 +95,8 @@ pub struct Options {
     pub follow: bool,
     /// The deepest level listed beneath each root; direct children are 1.
     pub depth: Option<u32>,
+    pub(crate) sort: Option<Sort>,
+    pub limit: Option<usize>,
     /// Gitignore-style lines from `--ignore` and `--ignore-from`, in order.
     pub ignore: Vec<String>,
     pub where_expression: Option<String>,
@@ -406,18 +411,45 @@ struct Selection {
 
 /// How long output may wait in a buffer while a walk goes on.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+/// The fewest children inspected at a time under a streaming limit, so that
+/// a selective filter still inspects names in batches.
+const LIMIT_BATCH: usize = 32;
+/// Directories partly inspected under a streaming limit that stay open;
+/// the others are opened again, and verified, when the walk returns to them.
+const RETAINED_DIRECTORIES: usize = 16;
 
 struct Walk<'a, W> {
     out: &'a mut W,
-    printer: Printer,
+    matches: Matches,
     policy: crate::expression::Policy,
     ignore: Option<ignore::gitignore::Gitignore>,
     depth: Option<u32>,
     read_link_targets: bool,
     skipped: usize,
+    /// Pending `Children` that hold their directory open.
+    retained: usize,
+    /// Computed only when a batch first leaves more children to inspect.
+    retain_limit: Option<usize>,
     /// When output was last flushed, and whether any was written since.
     flushed: Instant,
     unflushed: bool,
+}
+
+enum Work {
+    Entry(Pending),
+    Children(Children),
+    Unreadable(String),
+}
+
+/// Uninspected siblings left when a streaming limit may stop this directory.
+struct Children {
+    /// The directory, while it stays open (`RETAINED_DIRECTORIES`).
+    directory: Option<std::fs::File>,
+    metadata: crate::rooted::RootMetadata,
+    root_relative: Vec<u8>,
+    output_relative: Vec<u8>,
+    entries: std::vec::IntoIter<crate::rooted::RootDirectoryEntry>,
+    depth: u32,
 }
 
 struct Pending {
@@ -451,7 +483,7 @@ pub fn write_local(options: &Options, out: &mut impl Sink) -> Result<usize> {
     policy.now = options.expression_now;
     let mut walk = Walk {
         out,
-        printer: Printer::new(options, false),
+        matches: Matches::new(options, false),
         read_link_targets: options.format == Format::Long
             || policy.selection.is_some()
             || options
@@ -462,6 +494,8 @@ pub fn write_local(options: &Options, out: &mut impl Sink) -> Result<usize> {
         ignore: crate::scan::build_ignore(&options.ignore)?,
         depth: options.depth,
         skipped: 0,
+        retained: 0,
+        retain_limit: None,
         flushed: Instant::now(),
         unflushed: false,
     };
@@ -472,9 +506,13 @@ pub fn write_local(options: &Options, out: &mut impl Sink) -> Result<usize> {
         select(&selector, path, options.follow)?;
     }
     for path in &paths {
+        if walk.matches.full() {
+            break;
+        }
         let selection = select(&selector, path, options.follow)?;
         walk.root(selection)?;
     }
+    walk.matches.finish(walk.out)?;
     Ok(walk.skipped)
 }
 
@@ -530,9 +568,16 @@ impl<W: Sink> Walk<'_, W> {
             if !self.read_link_targets {
                 entry.link = None;
             }
-            return self.emit(&selection.display, &entry);
+            return self.emit(
+                &selection.root,
+                &selection.relative,
+                &selection.display,
+                &entry,
+                1,
+            );
         }
         let mut pending = Vec::new();
+        self.retained = 0;
         self.push_children(
             &selection.root,
             (&selection.relative, &selection.display),
@@ -541,14 +586,67 @@ impl<W: Sink> Walk<'_, W> {
             0,
             &mut pending,
         )?;
-        while let Some(Pending {
-            root_relative,
-            entry,
-            metadata,
-            depth,
-        }) = pending.pop()
-        {
-            self.emit(&join(&selection.display, &entry.path), &entry)?;
+        while let Some(work) = pending.pop() {
+            let item = match work {
+                Work::Entry(item) => item,
+                Work::Unreadable(message) => {
+                    self.report_unreadable(message)?;
+                    continue;
+                }
+                Work::Children(mut children) => {
+                    let directory = match children.directory.take() {
+                        Some(directory) => {
+                            self.retained -= 1;
+                            directory
+                        }
+                        None => {
+                            let reopened =
+                                RelativePath::new(&children.root_relative).and_then(|path| {
+                                    selection
+                                        .root
+                                        .open_directory_verified(&path, children.metadata)
+                                });
+                            match reopened {
+                                Ok(directory) => directory,
+                                Err(error) => {
+                                    self.report_unreadable(format!(
+                                        "cannot read directory {}: {error:#}",
+                                        display(&join(
+                                            &selection.display,
+                                            &children.output_relative
+                                        ))
+                                    ))?;
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    self.inspect_children(
+                        &selection.root,
+                        &selection.display,
+                        directory,
+                        children,
+                        &mut pending,
+                    )?;
+                    continue;
+                }
+            };
+            let Pending {
+                root_relative,
+                entry,
+                metadata,
+                depth,
+            } = item;
+            self.emit(
+                &selection.root,
+                &root_relative,
+                &join(&selection.display, &entry.path),
+                &entry,
+                depth,
+            )?;
+            if self.matches.full() {
+                break;
+            }
             self.pace()?;
             if entry.kind == Kind::Dir && self.depth.is_none_or(|max| depth < max) {
                 self.push_children(
@@ -575,7 +673,7 @@ impl<W: Sink> Walk<'_, W> {
         output_relative: &[u8],
         expected: crate::rooted::RootMetadata,
         depth: u32,
-        pending: &mut Vec<Pending>,
+        pending: &mut Vec<Work>,
     ) -> Result<()> {
         let shown = |relative: &[u8]| match join(shown_root, relative) {
             path if path.is_empty() => ".".to_owned(),
@@ -591,11 +689,10 @@ impl<W: Sink> Walk<'_, W> {
         let (directory, mut entries) = match entries {
             Ok(found) => found,
             Err(error) if depth > 0 => {
-                self.out.unreadable(format!(
+                self.report_unreadable(format!(
                     "cannot read directory {}: {error:#}",
                     shown(output_relative)
                 ))?;
-                self.skipped += 1;
                 return Ok(());
             }
             Err(error) => {
@@ -618,7 +715,39 @@ impl<W: Sink> Walk<'_, W> {
                     .is_ignore()
             });
         }
+        self.inspect_children(
+            root,
+            shown_root,
+            directory,
+            Children {
+                directory: None,
+                metadata: expected,
+                root_relative: root_relative.to_vec(),
+                output_relative: output_relative.to_vec(),
+                entries: entries.into_iter(),
+                depth,
+            },
+            pending,
+        )
+    }
+
+    /// Queue the children of `directory` that `children` has left, or under
+    /// a streaming limit a batch of them, and then the rest.
+    fn inspect_children(
+        &mut self,
+        root: &Root,
+        shown_root: &[u8],
+        directory: std::fs::File,
+        mut children: Children,
+        pending: &mut Vec<Work>,
+    ) -> Result<()> {
         let start = pending.len();
+        let count = self
+            .matches
+            .streaming_limit()
+            .map_or(usize::MAX, |remaining| remaining.max(LIMIT_BATCH))
+            .min(children.entries.len());
+        let entries = &children.entries.as_slice()[..count];
         pending.reserve(entries.len());
         // Inspect a bounded chunk at a time, so a wide directory holds one
         // chunk's results beside its pending entries rather than a second copy.
@@ -626,7 +755,7 @@ impl<W: Sink> Walk<'_, W> {
             let inspected = crate::scan::inspect_descriptor_entries(
                 root,
                 &directory,
-                output_relative,
+                &children.output_relative,
                 chunk,
                 true,
                 self.read_link_targets,
@@ -635,9 +764,16 @@ impl<W: Sink> Walk<'_, W> {
                 let (entry, metadata) = match inspected {
                     Ok(inspected) => inspected,
                     Err(error) => {
-                        self.out
-                            .unreadable(format!("cannot read {}: {error:#}", shown(&relative)))?;
-                        self.skipped += 1;
+                        let message = format!(
+                            "cannot read {}: {error:#}",
+                            display(&join(shown_root, &relative))
+                        );
+                        if self.matches.streaming_limit().is_some() {
+                            // The walk may reach its last match before this name.
+                            pending.push(Work::Unreadable(message));
+                        } else {
+                            self.report_unreadable(message)?;
+                        }
                         continue;
                     }
                 };
@@ -651,15 +787,39 @@ impl<W: Sink> Walk<'_, W> {
                         }
                     }
                 }
-                pending.push(Pending {
-                    root_relative: join(root_relative, &dir_entry.name),
+                pending.push(Work::Entry(Pending {
+                    root_relative: join(&children.root_relative, &dir_entry.name),
                     entry,
                     metadata,
-                    depth: depth + 1,
-                });
+                    depth: children.depth + 1,
+                }));
             }
         }
+        if count < children.entries.len() {
+            children.entries.nth(count - 1);
+            let limit = self.retain_limit.get_or_insert_with(|| {
+                // Leave headroom for root-relative opens, readdir and attribute
+                // reads, accounting for descriptors inherited by the process.
+                crate::resources::Descriptors::current().map_or(0, |fds| {
+                    fds.limit
+                        .saturating_sub(fds.open)
+                        .saturating_sub(8)
+                        .min(RETAINED_DIRECTORIES as u64) as usize
+                })
+            });
+            if self.retained < *limit {
+                self.retained += 1;
+                children.directory = Some(directory);
+            }
+            pending.push(Work::Children(children));
+        }
         pending[start..].reverse();
+        Ok(())
+    }
+
+    fn report_unreadable(&mut self, message: String) -> Result<()> {
+        self.out.unreadable(message)?;
+        self.skipped += 1;
         Ok(())
     }
 
@@ -674,21 +834,98 @@ impl<W: Sink> Walk<'_, W> {
         Ok(())
     }
 
-    fn emit(&mut self, path: &[u8], entry: &Entry) -> Result<()> {
-        if self.policy.selection.is_some()
-            && !self
-                .policy
-                .selects_listing(&crate::expression::file_from_entry(entry), path)?
-        {
-            return Ok(());
+    /// Whether `--where` selects an entry whose filter reads extended
+    /// attributes, or `None` when they could not be read; that is reported
+    /// and the entry is skipped.
+    fn match_xattrs(
+        &mut self,
+        root: &Root,
+        relative: &[u8],
+        path: &[u8],
+        file: &crate::expression::File,
+        entry: &Entry,
+    ) -> Result<Option<bool>> {
+        use crate::expression::{Facts, ListingFields, Need, Xattrs};
+        use std::os::unix::fs::MetadataExt;
+        let mut xattrs = Xattrs::default();
+        let mut handle = None;
+        loop {
+            let error = match self.policy.listing_match(
+                Facts::Complete(file),
+                path,
+                ListingFields::Local(&xattrs),
+            ) {
+                Ok(selected) => return Ok(Some(selected)),
+                Err(error) => error,
+            };
+            let (name, presence) = match error.downcast::<Need>()? {
+                Need::Xattr(name) => (name, false),
+                Need::HasXattr(name) => (name, true),
+                need => bail!("internal error: {need} for a filesystem entry"),
+            };
+            let read = (|| {
+                // macOS cannot open a socket, so its attributes read as
+                // absent there.
+                let socket = cfg!(target_os = "macos") && entry.kind == Kind::Socket;
+                if handle.is_none() && !socket {
+                    let opened = root.open_metadata(&RelativePath::new(relative)?)?;
+                    let stat = opened.metadata()?;
+                    anyhow::ensure!(
+                        (stat.dev(), stat.ino()) == (entry.dev, entry.ino),
+                        "changed while listing"
+                    );
+                    handle = Some(opened);
+                }
+                let Some(file) = &handle else {
+                    xattrs.values.insert(name, None);
+                    return Ok(());
+                };
+                if presence {
+                    let present = crate::inode_metadata::has_xattr(file, &name)?;
+                    xattrs.present.insert(name, present);
+                } else {
+                    let value = crate::inode_metadata::read_xattr(file, &name)?;
+                    xattrs.values.insert(name, value);
+                }
+                Ok::<_, anyhow::Error>(())
+            })();
+            if let Err(error) = read {
+                self.report_unreadable(format!(
+                    "cannot read extended attributes of {}: {error:#}",
+                    display(path)
+                ))?;
+                return Ok(None);
+            }
+        }
+    }
+
+    fn emit(
+        &mut self,
+        root: &Root,
+        relative: &[u8],
+        path: &[u8],
+        entry: &Entry,
+        depth: u32,
+    ) -> Result<()> {
+        if self.policy.selection.is_some() {
+            let file = crate::expression::file_from_entry(entry);
+            let selected = if self.policy.requirements().needs_xattrs {
+                self.match_xattrs(root, relative, path, &file, entry)?
+            } else {
+                Some(self.policy.selects_listing(&file, path)?)
+            };
+            if selected != Some(true) {
+                return Ok(());
+            }
         }
         self.unflushed = true;
-        self.printer.write(
+        let size = (entry.kind == Kind::File).then_some(entry.size);
+        self.matches.push(
             self.out,
             &Record {
                 path,
                 kind: kind_name(entry.kind),
-                size: (entry.kind == Kind::File).then_some(entry.size),
+                size,
                 mtime: Some(entry.mtime),
                 s3_last_modified: None,
                 etag: None,
@@ -698,6 +935,9 @@ impl<W: Sink> Walk<'_, W> {
                 ctime: Some(entry.ctime),
                 link_target: entry.link.as_deref(),
             },
+            || depth as usize,
+            size,
+            Some((entry.mtime, entry.mtime_nsec)),
         )
     }
 }

@@ -107,10 +107,11 @@ listing. On S3 directory buckets whose names end with `--x-s3` or `--xa-s3`,
 `syq ls` and `--depth` can also show a prefix that holds only an in-progress
 multipart upload.
 
-Conditions on `path`, `name`, `extension`, `size`, `s3_last_modified`, a
-directory's `kind`, and whether `kind` is `"dir"` use the listing alone. Other
-fields of an object, including whether it is a file or a symlink that syq
-stored, need a HEAD request for each object the listed fields haven't ruled
+Conditions on `path`, `name`, `extension`, `size`, `s3_last_modified`,
+`etag`, `storage_class`, a
+directory's `kind`, and whether `kind` is `"dir"` use the listing alone. Tag conditions use `GetObjectTagging` and need
+`s3:GetObjectTagging` permission. User metadata and stored Unix fields,
+including whether the object is a file or a symlink that syq stored, need a HEAD request for each object the listed fields haven't ruled
 out, as do `--include` `kind`, `mtime`, `mode`, `uid` and `gid`; syq sends
 those requests in parallel. `--long` and the default `--json` fields do not
 need a HEAD request on their own; without one, objects (including symlinks)

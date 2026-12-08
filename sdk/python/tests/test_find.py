@@ -32,6 +32,7 @@ class S3ListingServer:
 
     def __init__(self, objects: dict[str, bytes]) -> None:
         self.objects = dict(objects)
+        self.page_size = 1000
         self.requests: list[tuple[str, str, dict[str, str]]] = []
         owner = self
 
@@ -86,12 +87,17 @@ class S3ListingServer:
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
                 query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                if "tagging" in query:
+                    self.reply(200, b"<Tagging><TagSet><Tag><Key>Project</Key>"
+                               b"<Value>archive</Value></Tag></TagSet></Tagging>")
+                    return
                 if "list-type" not in query:
                     self.reply(404)
                     return
                 prefix = query.get("prefix", [""])[0]
                 delimiter = query.get("delimiter", [None])[0]
-                max_keys = int(query.get("max-keys", ["1000"])[0])
+                max_keys = min(owner.page_size, int(query.get("max-keys", ["1000"])[0]))
+                start = int(query.get("continuation-token", ["0"])[0])
                 matching = sorted(
                     key for key in owner.objects if key.startswith(prefix)
                 )
@@ -111,8 +117,9 @@ class S3ListingServer:
                     else:
                         items.append(("key", key))
                 items.sort(key=lambda item: item[1])
-                truncated = len(items) > max_keys
-                for kind, value in items[:max_keys]:
+                end = start + max_keys
+                truncated = len(items) > end
+                for kind, value in items[start:end]:
                     if kind == "prefix":
                         prefixes.append(value)
                     else:
@@ -124,14 +131,14 @@ class S3ListingServer:
                     f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>",
                 ]
                 if truncated:
-                    body_parts.append("<NextContinuationToken>next</NextContinuationToken>")
+                    body_parts.append(f"<NextContinuationToken>{end}</NextContinuationToken>")
                 for key in contents:
                     size = len(owner.objects[key])
                     quoted = urllib.parse.quote(key, safe="")
                     body_parts.append(
                         f"<Contents><Key>{quoted}</Key>"
                         "<LastModified>2026-01-01T00:00:00.000Z</LastModified>"
-                        '<ETag>"list-etag"</ETag>'
+                        '<ETag>"list-etag"</ETag><StorageClass>STANDARD_IA</StorageClass>'
                         f"<Size>{size}</Size></Contents>"
                     )
                 for child_prefix in prefixes:
@@ -267,6 +274,8 @@ class FakeFindTests(unittest.TestCase):
             follow=True,
             follow_src=True,
             depth=2,
+            sort="name:desc",
+            limit=3,
             ignore=[syq.IgnoreFrom("-rules"), "-keep.tmp"],
             ignore_from=["more.rules"],
             where="-1 < size",
@@ -291,6 +300,10 @@ class FakeFindTests(unittest.TestCase):
             "--follow-src",
             "--depth",
             "2",
+            "--limit",
+            "3",
+            "--sort",
+            "name:desc",
             "--ignore-from=-rules",
             "--ignore=-keep.tmp",
             "--ignore-from",
@@ -814,6 +827,31 @@ class CandidateFindTests(unittest.TestCase):
             self.assertTrue(
                 all(headers.get("x-listing") == "yes" for _, _, headers in server.requests)
             )
+
+            for predicate, expected_heads, expected_tags in (
+                ("""storage_class = 'STANDARD_IA' and etag = '"list-etag"'""", 0, 0),
+                ("size > 0B or has_s3_tag('Project')", 0, 0),
+                ("has_s3_tag('Project') and s3_tag('Project') = 'archive'", 0, 2),
+                ("s3_meta('SYQ-KIND') = 'file' and mode = 0o640", 2, 0),
+                ("s3_meta('syq-kind') = 'file' and s3_tag('Project') = 'archive'", 2, 2),
+                ("s3_tag('Project') = 'archive' and s3_meta('syq-kind') = 'file'", 2, 2),
+            ):
+                with self.subTest(predicate=predicate):
+                    server.requests.clear()
+                    with s3_client.find("photos/", on="s3://bucket", s3_endpoint=server.endpoint,
+                                        s3_region="us-east-1", where=predicate, sort="size:desc", limit=1) as found:
+                        self.assertEqual([entry.path for entry in found], ["photos/a.jpg"])
+                    self.assertEqual(sum(m == "HEAD" for m, _, _ in server.requests), expected_heads)
+                    self.assertEqual(sum("tagging" in path for _, path, _ in server.requests), expected_tags)
+
+            server.page_size = 1
+            server.requests.clear()
+            with s3_client.find(on="s3://bucket", s3_endpoint=server.endpoint,
+                                s3_region="us-east-1", where="size > 0B", limit=1,
+                                performance_tuning="s3-requests=1") as found:
+                self.assertEqual([entry.path for entry in found], ["photos/2026/b.jpg"])
+            self.assertEqual(len(server.requests), 1, server.requests)
+            server.page_size = 1000
 
             server.requests.clear()
 

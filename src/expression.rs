@@ -1,5 +1,7 @@
 //! Root binary adapter around [`syq_expr`].
-pub(crate) use syq_expr::{source_path, Expression, Facts, File, PathToken, Policy};
+pub(crate) use syq_expr::{
+    source_path, Expression, Facts, File, ListingFields, Need, PathToken, Policy, Xattrs,
+};
 
 use crate::proto::{Entry, Kind};
 

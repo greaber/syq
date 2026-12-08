@@ -256,6 +256,7 @@ impl S3<'_> {
                     .last_modified()
                     .map(|time| (time.secs(), time.subsec_nanos())),
                 etag: object.e_tag().map(str::to_owned),
+                storage_class: object.storage_class().cloned(),
             });
         }
         let prefixes = response
