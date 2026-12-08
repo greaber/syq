@@ -565,6 +565,7 @@ fn pipeline_worker(
         perms: false,
         rsync_creation: false,
         widen_dirs: crate::cli::WidenDirs::None,
+        snapshots: Default::default(),
         hardlinks: false,
         sparse: false,
         inode_preservation: Default::default(),

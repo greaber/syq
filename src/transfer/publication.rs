@@ -50,7 +50,7 @@ enum Stage {
 }
 
 /// The request that checks the source again before publication.
-fn source_recheck_request(job: &WorkerJob) -> Request {
+pub(super) fn source_recheck_request(job: &WorkerJob) -> Request {
     Request::StatMany {
         paths: vec![job.src()],
         sources: Some(vec![job.source()]),
@@ -58,7 +58,7 @@ fn source_recheck_request(job: &WorkerJob) -> Request {
     }
 }
 
-fn source_recheck_reply(response: Response) -> Result<Option<Entry>> {
+pub(super) fn source_recheck_reply(response: Response) -> Result<Option<Entry>> {
     match ok(response, "stat")? {
         Response::Stats(mut entries) if entries.len() == 1 => Ok(entries.pop().flatten()),
         other => bail!("unexpected response {other:?}"),

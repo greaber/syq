@@ -703,7 +703,7 @@ impl Worker {
     pub(super) fn fast_eligible(&self, idx: usize) -> bool {
         let jobs = self.sched.jobs.lock().unwrap();
         let j = &jobs[idx];
-        !self.opts.dry_run
+        !self.opts.snapshots.enabled() && !self.opts.dry_run
             // A source-change retry may have a completed partial to reuse,
             // even when the new source is small enough for a batch.
             && j.attempt == 0
@@ -788,7 +788,7 @@ impl Worker {
         }
         let jobs = self.sched.jobs.lock().unwrap();
         let j = &jobs[idx];
-        !j.compared
+        !self.opts.snapshots.enabled() && !j.compared
             && !self.opts.dry_run
             && j.attempt == 0
             && !self.opts.has_expected_for(j)
@@ -1536,6 +1536,7 @@ impl Worker {
             /// The receiver copied every byte itself, already counted as
             /// copied; the file still needs `Finalize`.
             Copied,
+            Linked,
             /// A verified content match whose metadata is already applied:
             /// only the source check remains.
             Matched,
@@ -1573,6 +1574,49 @@ impl Worker {
 
             if self.try_expected_match(idx, &job)? {
                 return Ok(Plan::Matched);
+            }
+
+            if opts.snapshots.enabled()
+                && !job.resume_partial
+                && !self.sched.is_aborted()
+                && opts.expected_hashes_for(&job).is_none()
+                && !matches!(
+                    job.target_condition,
+                    TargetCondition::MatchesFingerprint { .. }
+                )
+            {
+                if !job.replace
+                    && self.opts.checksum
+                    && job
+                        .dst_entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.kind == Kind::File && entry.size == size)
+                {
+                    let diff = self.diff_final_and_hold(&job)?;
+                    if diff.ranges.is_empty() && diff.held_len == Some(size) {
+                        self.finish_matched_basis(idx, &job)?;
+                        return Ok(Plan::Matched);
+                    }
+                }
+                match self.try_snapshot(&job)? {
+                    SnapshotReply::Linked {
+                        dev,
+                        ino,
+                        partials_remain,
+                    } => {
+                        if partials_remain {
+                            self.progress
+                                .earlier_partials
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .insert(idx);
+                        }
+                        self.record_hardlink_identity(idx, &job, Some((dev, ino)))?;
+                        return Ok(Plan::Linked);
+                    }
+                    SnapshotReply::Unused => {}
+                    other => bail!("unexpected snapshot reply {other:?}"),
+                }
             }
 
             // Only a new file is written in place (`--in-place=new`).
@@ -1809,6 +1853,13 @@ impl Worker {
         let (ranges, matched) = match plan {
             Plan::Send(ranges) => (ranges, false),
             Plan::Matched => (Vec::new(), true),
+            Plan::Linked => {
+                self.sched.ranges_ready(idx, vec![]);
+                job.done().store(size, Relaxed);
+                self.progress.bytes_total.fetch_sub(size, Relaxed);
+                self.progress.bytes_unchanged.fetch_add(size, Relaxed);
+                return self.complete_file(job, false);
+            }
             Plan::Copied => {
                 self.sched.ranges_ready(idx, vec![]);
                 return self.publish(idx, false);
@@ -1841,6 +1892,82 @@ impl Worker {
             None => self.publish(idx, matched)?,
         }
         Ok(())
+    }
+
+    /// Link a matching snapshot file. Hash the source only when a candidate
+    /// has passed the metadata checks and the copy requires equal contents.
+    fn try_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
+        let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
+        meta.mode = self.create_mode(job);
+        let mut plan = SnapshotPlan {
+            size: job.entry.size,
+            source_time: (job.entry.mtime, job.entry.mtime_nsec),
+            meta,
+            flags: self.publication_flags(job),
+            scanned: job.scanned,
+            condition: job.target_condition,
+            lookup: snapshot_lookup(job),
+            // A destination `--if-exists=error-if-different` found equal is
+            // replaced only by a donor with the same contents.
+            hash_required: self.opts.checksum
+                || self.opts.hash_or_copy
+                || (self.opts.protects_existing_contents() && job.dst_entry.is_some()),
+            hash: None,
+            source: (!self.opts.src_remote).then_some((job.entry.dev, job.entry.ino)),
+        };
+        let mut reply = self.snapshot_request(Request::TrySnapshot {
+            path: job.dst(),
+            plan: Box::new(plan.clone()),
+        })?;
+        if reply == SnapshotReply::NeedsHash {
+            let response = self.src.call(Request::FileHash {
+                path: job.src(),
+                source: self.source_reference(job),
+            })?;
+            let Response::FileHash { size, hash } = ok(response, "hash snapshot source")? else {
+                bail!("unexpected source hash response");
+            };
+            if size != job.entry.size {
+                return Ok(SnapshotReply::Unused);
+            }
+            plan.hash = Some(crate::hashing::Digest::from_hash(
+                self.opts.hash_policy.algorithm,
+                &hash,
+            ));
+            reply = self.snapshot_request(Request::TrySnapshot {
+                path: job.dst(),
+                plan: Box::new(plan),
+            })?;
+            ensure!(
+                reply != SnapshotReply::NeedsHash,
+                "receiver asked again for the source hash"
+            );
+        }
+        if reply != SnapshotReply::Ready {
+            return Ok(reply);
+        }
+        let now = super::publication::source_recheck_reply(
+            self.src
+                .call(super::publication::source_recheck_request(job))?,
+        )?;
+        if self.sched.is_aborted() || source_changed(&job.entry, now.as_ref()) {
+            return Ok(SnapshotReply::Unused);
+        }
+        // As in `publication_checks`: a source file this copy writes named
+        // as one of this file's partials is not an earlier copy's.
+        let dst = job.dst();
+        let remove_partials = !self.writes_partial_named_payload_for(&dst);
+        self.snapshot_request(Request::PublishSnapshot {
+            path: dst,
+            remove_partials,
+        })
+    }
+
+    fn snapshot_request(&mut self, request: Request) -> Result<SnapshotReply> {
+        match change_ok(self.dst.call(request)?, "snapshot basis")? {
+            Response::Snapshot(reply) => Ok(reply),
+            other => bail!("unexpected snapshot response {other:?}"),
+        }
     }
 
     /// Whether `error` asks for the file at `idx` to be replaced rather than
@@ -3630,5 +3757,17 @@ impl Worker {
             });
         }
         Ok(())
+    }
+}
+
+/// Where snapshot directories hold `job`'s file: its path in the copy's
+/// destination, or, for a file copied to an exact name, that name.
+fn snapshot_lookup(job: &WorkerJob) -> PathBytes {
+    if job.rel_bytes().is_empty() {
+        let dst = job.dst();
+        let leaf = dst.rsplit(|byte| *byte == b'/').next().unwrap_or(&dst);
+        leaf.to_vec()
+    } else {
+        job.rel_bytes().to_vec()
     }
 }

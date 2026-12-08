@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 mod apply;
 mod basis_copy;
+pub(crate) mod snapshots;
 #[cfg(test)]
 pub(crate) use fs_caps::distrust_owners_for_test;
 pub(crate) use fs_caps::file_system_of;
@@ -664,6 +665,7 @@ pub struct FsOps {
     /// One final-file descriptor retained between the hash response and the
     /// controller's decision to repair or accept that exact inode.
     held_basis: Option<HeldBasis>,
+    snapshot_link: Option<Box<snapshots::PendingLink>>,
     /// The copy whose stages and in-place files this connection's requests
     /// write (`stages`): its own in a process that serves several copies.
     stage_scope: u64,
@@ -1054,6 +1056,7 @@ impl FsOps {
             fds: HashMap::new(),
             fd_order: Vec::new(),
             held_basis: None,
+            snapshot_link: None,
             stage_scope: 0,
             stage_connection: stages::new_connection(),
             finalize_repeated: false,
@@ -2165,6 +2168,8 @@ impl FsOps {
                 | Request::StageBasis { .. }
                 | Request::ReuseComparedRange { .. }
                 | Request::FinishBasis { .. }
+                | Request::TrySnapshot { .. }
+                | Request::PublishSnapshot { .. }
                 | Request::WriteRange { .. }
                 | Request::WriteSparseRange { .. }
                 | Request::Finalize { .. }
@@ -2509,6 +2514,8 @@ impl FsOps {
             | Request::Prepare { path, .. }
             | Request::HashAndHold { path, .. }
             | Request::FinishBasis { path, .. }
+            | Request::TrySnapshot { path, .. }
+            | Request::PublishSnapshot { path, .. }
             | Request::SeedBasis { path, .. }
             | Request::StageBasis { path, .. }
             | Request::ReuseComparedRange { path, .. }
@@ -2580,6 +2587,7 @@ impl FsOps {
             | Request::CreateSendBudget { .. }
             | Request::PatchData { .. }
             | Request::PatchEnd { .. }
+            | Request::SnapshotNotices
             | Request::StopReadStream => {}
         }
         Ok(())

@@ -1,0 +1,476 @@
+//! Optional bases on the receiving machine. Only the local child process's
+//! command line can register a snapshot root. Requests carry destination names.
+use super::*;
+use clap::Parser;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+#[derive(Clone, Debug, Default, Parser)]
+pub(crate) struct Options {
+    /// Link matching files from an earlier snapshot (repeatable, up to 20 directories)
+    #[arg(long, value_name = "DIR")]
+    pub link_dest: Vec<PathBuf>,
+    /// Share identical extents with a link-dest file when it cannot be hardlinked (Linux)
+    #[arg(long, requires = "link_dest")]
+    pub dedupe: bool,
+    /// Resolve the directories through symlinks, as `--follow` and
+    /// `--follow-dst` let destination paths be.
+    #[arg(skip)]
+    pub follow: bool,
+}
+
+/// The local receiver's arguments: the copy's options, and how its
+/// directories are resolved.
+#[derive(Parser)]
+struct ReceiverOptions {
+    #[command(flatten)]
+    options: Options,
+    #[arg(long)]
+    follow_link_dest: bool,
+}
+
+impl Options {
+    pub fn enabled(&self) -> bool {
+        !self.link_dest.is_empty()
+    }
+
+    pub fn receiver_args(&self, command: &mut std::process::Command) {
+        for dir in &self.link_dest {
+            let mut arg = OsString::from("--link-dest=");
+            arg.push(dir);
+            command.arg(arg);
+        }
+        if self.dedupe {
+            command.arg("--dedupe");
+        }
+        if self.follow && self.enabled() {
+            command.arg("--follow-link-dest");
+        }
+    }
+
+    /// Open each directory as a destination path is opened: through a
+    /// symlink only with `follow`. The copy opens them before it starts its
+    /// receiver, which opens them again, so that a missing one is reported
+    /// as such.
+    pub fn open_directories(&self) -> Result<Vec<File>> {
+        let policy = if self.follow {
+            OperatorSymlinkPolicy::FollowAll
+        } else {
+            OperatorSymlinkPolicy::Refuse
+        };
+        self.link_dest
+            .iter()
+            .map(|dir| {
+                let pinned = OperatorResolver::resolve_process(
+                    dir.as_os_str().as_bytes(),
+                    policy,
+                    OperatorFinalComponent::Directory,
+                    false,
+                    &mut Vec::new(),
+                )
+                .with_context(|| format!("open --link-dest directory {}", dir.display()))?;
+                let PinnedPath::Directory(directory) = pinned else {
+                    bail!("--link-dest {} is not a directory", dir.display())
+                };
+                Ok(directory.into_parts().0)
+            })
+            .collect()
+    }
+}
+
+/// Fallbacks that cost the copy disk space, raised once each in this
+/// receiver and reported by the copy when it ends (`Request::SnapshotNotices`).
+pub(crate) const NOTICE_OTHER_FILESYSTEM: u8 = 1;
+pub(crate) const NOTICE_LINK_LIMIT: u8 = 2;
+pub(crate) const NOTICE_DEDUPE_UNSUPPORTED: u8 = 4;
+pub(crate) const NOTICE_LINKS_UNAVAILABLE: u8 = 8;
+static NOTICES: AtomicU8 = AtomicU8::new(0);
+
+fn notice(bits: u8) {
+    if bits != 0 {
+        NOTICES.fetch_or(bits, Relaxed);
+    }
+}
+
+pub(super) fn notices() -> u8 {
+    NOTICES.load(Relaxed)
+}
+
+struct Snapshots {
+    roots: Vec<Root>,
+    #[cfg(target_os = "linux")]
+    dedupe: bool,
+    /// What request paths add before a snapshot path: the `--as` name of a
+    /// directory copy. Learned from the first plan, for `dedupe`, whose
+    /// request has none.
+    prefix: OnceLock<PathBytes>,
+}
+
+static SNAPSHOTS: OnceLock<Snapshots> = OnceLock::new();
+
+pub(crate) fn configure(argv: &[OsString]) -> Result<()> {
+    let ReceiverOptions {
+        options: mut opts,
+        follow_link_dest,
+    } = ReceiverOptions::try_parse_from(
+        std::iter::once(OsStr::new("local receiver")).chain(argv.iter().map(OsString::as_os_str)),
+    )?;
+    opts.follow = follow_link_dest;
+    anyhow::ensure!(opts.link_dest.len() <= 20, "too many snapshot directories");
+    let roots = opts
+        .open_directories()?
+        .into_iter()
+        .map(Root::from_directory)
+        .collect::<Result<_>>()?;
+    SNAPSHOTS
+        .set(Snapshots {
+            roots,
+            #[cfg(target_os = "linux")]
+            dedupe: opts.dedupe,
+            prefix: OnceLock::new(),
+        })
+        .map_err(|_| anyhow!("snapshot directories already configured"))
+}
+
+pub(super) struct PendingLink {
+    root: &'static Root,
+    /// The donor's path in `root`, which macOS links by name.
+    donor: RelativePath,
+    file: File,
+    checked: RootMetadata,
+    preserve_atime: bool,
+    target: RootedTarget,
+    condition: TargetCondition,
+    /// Notices earlier snapshot directories raised, which stand only if
+    /// this link is not made.
+    passed_over: u8,
+}
+
+/// What a same-name snapshot file offers.
+enum Candidate {
+    /// It can be linked, as `RootMetadata` showed it.
+    Link(RootMetadata),
+    /// Its contents are all that is left to compare.
+    NeedsHash,
+}
+
+impl FsOps {
+    /// Link the donor `try_snapshot` holds. Partials earlier copies left for
+    /// the name are removed with `remove_partials`, which the copy withholds,
+    /// as it does for an ordinary completion, when it writes a file named as
+    /// one of them.
+    pub(super) fn publish_snapshot(
+        &mut self,
+        path: &[u8],
+        remove_partials: bool,
+    ) -> Result<Response> {
+        let pending = self
+            .snapshot_link
+            .take()
+            .context("no snapshot link prepared")?;
+        let target = self.destination_mutation_target(path)?;
+        anyhow::ensure!(
+            target.location() == pending.target.location(),
+            "prepared snapshot target changed"
+        );
+        // Whatever stops the link, the file is copied instead.
+        let unused = |raised: u8| {
+            notice(pending.passed_over | raised);
+            Ok(Response::Snapshot(SnapshotReply::Unused))
+        };
+        // The source was rechecked while we kept this exact candidate open.
+        // Fall back to copying if the candidate changed during that round trip.
+        let current = root_metadata_from_std(&pending.file.metadata()?)?;
+        if !pending.checked.same_except_access_time(current)
+            || (pending.preserve_atime && pending.checked.atime != current.atime)
+        {
+            return unused(0);
+        }
+        let identity = (pending.checked.dev, pending.checked.ino);
+        let linked = target.root.publish_open_hardlink(
+            (pending.root, &pending.donor, &pending.file),
+            &target.relative,
+            identity,
+            pending.condition,
+            true,
+        );
+        let Err(error) = linked else {
+            let partials_remain = remove_partials && self.remove_earlier_partials(&target);
+            return Ok(Response::Snapshot(SnapshotReply::Linked {
+                dev: identity.0,
+                ino: identity.1,
+                partials_remain,
+            }));
+        };
+        let cause = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<io::Error>())
+            .and_then(io::Error::raw_os_error);
+        // Nothing was published: the file is copied instead. The second
+        // link macOS makes can reach the link limit the first did not.
+        if error.is::<crate::rooted::LinkUnavailable>() || cause == Some(libc::EMLINK) {
+            return unused(match cause {
+                Some(libc::EMLINK) => NOTICE_LINK_LIMIT,
+                Some(libc::EXDEV) => NOTICE_OTHER_FILESYSTEM,
+                _ => NOTICE_LINKS_UNAVAILABLE,
+            });
+        }
+        // A file created at the name since it was found absent is kept, as
+        // the existing-file policy keeps one found there.
+        if pending.condition == TargetCondition::Absent && cause == Some(libc::EEXIST) {
+            return Err(crate::fsops::condition_not_met(format!(
+                "destination {} already exists",
+                target.label.display()
+            )));
+        }
+        Err(error)
+    }
+
+    pub(super) fn try_snapshot(&mut self, path: &[u8], plan: &SnapshotPlan) -> Result<Response> {
+        let snapshots = SNAPSHOTS
+            .get()
+            .context("snapshot lookup requires a configured local receiver")?;
+        let target = self.destination_mutation_target(path)?;
+        self.snapshot_link = None;
+        let lookup = snapshot_path(snapshots, &target, &plan.lookup);
+        // Notices for directories passed over, raised only if no later one
+        // gives the link.
+        let mut passed_over = 0;
+        for root in &snapshots.roots {
+            let Some(mut file) = open_donor(root, &lookup) else {
+                continue;
+            };
+            if self.owned.is_none() {
+                match self.match_snapshot(root, &target, &mut file, plan, &mut passed_over) {
+                    Ok(Some(Candidate::Link(checked))) => {
+                        self.snapshot_link = Some(Box::new(PendingLink {
+                            root,
+                            donor: lookup,
+                            file,
+                            checked,
+                            target,
+                            condition: plan.condition,
+                            preserve_atime: plan
+                                .meta
+                                .inode_metadata
+                                .as_deref()
+                                .is_some_and(|m| m.atime.is_some()),
+                            passed_over,
+                        }));
+                        return Ok(Response::Snapshot(SnapshotReply::Ready));
+                    }
+                    // Asked again with the hash, the lookup raises them again.
+                    Ok(Some(Candidate::NeedsHash)) => {
+                        return Ok(Response::Snapshot(SnapshotReply::NeedsHash));
+                    }
+                    Ok(None) | Err(_) => {}
+                }
+            }
+        }
+        notice(passed_over);
+        Ok(Response::Snapshot(SnapshotReply::Unused))
+    }
+
+    fn match_snapshot(
+        &mut self,
+        root: &Root,
+        target: &RootedTarget,
+        file: &mut File,
+        plan: &SnapshotPlan,
+        passed_over: &mut u8,
+    ) -> Result<Option<Candidate>> {
+        let metadata = file.metadata()?;
+        let before = root_metadata_from_std(&metadata)?;
+        if before.len != plan.size
+            || (before.mtime, before.mtime_nsec) != plan.source_time
+            || (before.mtime, before.mtime_nsec) != (plan.meta.mtime, plan.meta.mtime_nsec)
+            // The source itself, named as its own earlier snapshot: a link
+            // would let edits to the source change the copy.
+            || plan.source == Some((before.dev, before.ino))
+        {
+            return Ok(None);
+        }
+        let profile = root.profile_on(before.dev, file);
+        let parent = target.root.parent_directory(&target.relative)?;
+        let parent_metadata = parent.metadata()?;
+        if parent_metadata.dev() != before.dev {
+            *passed_over |= NOTICE_OTHER_FILESYSTEM;
+            return Ok(None);
+        }
+        if !profile.hard_links || !profile.link_counts_trusted {
+            *passed_over |= NOTICE_LINKS_UNAVAILABLE;
+            return Ok(None);
+        }
+        let mut meta = plan.meta.clone();
+        let mut flags = plan.flags;
+        let replaced =
+            self.resolve_publication(target, &mut meta, &mut flags, &mut None, plan.scanned)?;
+        meta.mode = receiver_mode::with_kept_set_id(file, meta.mode, replaced)?;
+        let inode = meta.inode_metadata.as_deref();
+        if before.mode & 0o7777 != meta.mode & 0o7777
+            || !vouch::owner_vouches(target.into(), &metadata, &meta, flags)
+            || (flags & flags::OWNER != 0 && before.uid != meta.uid)
+            || (flags & flags::GROUP != 0 && before.gid != meta.gid)
+            || (flags & flags::GROUP == 0
+                && apply::new_file_group_may_differ(target, before.gid, None))
+            || crate::inode_metadata::has_file_capability(file)?
+            || crate::inode_metadata::acl_differs_from_final(
+                file,
+                inode,
+                || crate::inode_metadata::inherited_acl(&parent),
+                meta.mode,
+            )?
+            || crate::inode_metadata::would_change_besides_atime(file, inode, meta.mode)?
+            || crate::inode_metadata::donor_only_attributes(file, inode, &mut || {
+                new_file_attributes(&parent, &parent_metadata)
+            })?
+        {
+            return Ok(None);
+        }
+        if plan.hash_required {
+            let Some(hash) = &plan.hash else {
+                return Ok(Some(Candidate::NeedsHash));
+            };
+            crate::inode_metadata::prepare_read(file, self.inode_preservation.open_noatime);
+            if hash.verify_reader(file).is_err() {
+                return Ok(None);
+            }
+        }
+        let after = root_metadata_from_std(&file.metadata()?)?;
+        if !before.same_except_access_time(after)
+            || inode
+                .and_then(|m| m.atime)
+                .is_some_and(|time| time != after.atime)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Candidate::Link(after)))
+    }
+}
+
+/// What a probe in each directory, by its identity, showed a new file gets:
+/// its extended attributes, or None where none could be created.
+type NewFileAttributes = HashMap<(u64, u64), Option<crate::inode_metadata::AttributeList>>;
+
+/// The extended attributes a new file gets in each directory, as
+/// `new_file_attributes` learned them. Every connection of the receiver
+/// shares them, as a directory's files go to all of them.
+static NEW_FILE_ATTRIBUTES: Mutex<Option<NewFileAttributes>> = Mutex::new(None);
+const NEW_FILE_ATTRIBUTES_MAX: usize = 4096;
+
+/// The extended attributes a new file in `directory` gets, from one created
+/// there once (`rooted::with_new_file`); None where none can be created.
+fn new_file_attributes(
+    directory: &File,
+    metadata: &fs::Metadata,
+) -> Option<crate::inode_metadata::AttributeList> {
+    let key = (metadata.dev(), metadata.ino());
+    let cache = || {
+        NEW_FILE_ATTRIBUTES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    };
+    let known = cache().as_ref().and_then(|known| known.get(&key).cloned());
+    if let Some(attributes) = known {
+        return attributes;
+    }
+    let attributes = crate::rooted::with_new_file(directory, |file| {
+        crate::inode_metadata::attributes(file).ok()
+    })
+    .ok()
+    .flatten();
+    let mut cache = cache();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if cache.len() >= NEW_FILE_ATTRIBUTES_MAX {
+        cache.clear();
+    }
+    cache.insert(key, attributes.clone());
+    attributes
+}
+
+/// Where snapshot directories hold `target`: `lookup`, its path in the
+/// copy's destination, where the request path ends with it. A directory
+/// copied with `--as` is anchored at the directory that holds that name, so
+/// its request paths start with it, and a snapshot of it does not.
+fn snapshot_path(snapshots: &Snapshots, target: &RootedTarget, lookup: &[u8]) -> RelativePath {
+    let relative = target.relative.as_bytes();
+    let prefix = relative
+        .strip_suffix(lookup)
+        .filter(|prefix| prefix.is_empty() || prefix.ends_with(b"/"));
+    match (prefix, RelativePath::new(lookup)) {
+        (Some(prefix), Ok(path)) if !path.is_empty() => {
+            let _ = snapshots.prefix.set(prefix.to_vec());
+            path
+        }
+        _ => target.relative.clone(),
+    }
+}
+
+// Skip visible FIFOs and devices before opening anything. The no-follow open
+// checks the held descriptor again in case a directory entry was replaced.
+fn open_donor(root: &Root, name: &RelativePath) -> Option<File> {
+    if !root.metadata(name).ok()?.is_file() {
+        return None;
+    }
+    root.open_regular_read(name).ok()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn dedupe(target: &RootedTarget, file: &File) {
+    let Some(snapshots) = SNAPSHOTS.get().filter(|s| s.dedupe) else {
+        return;
+    };
+    let Ok(size) = file.metadata().map(|m| m.len()) else {
+        return;
+    };
+    let lookup = snapshots
+        .prefix
+        .get()
+        .and_then(|prefix| target.relative.as_bytes().strip_prefix(prefix.as_slice()))
+        .and_then(|lookup| RelativePath::new(lookup).ok())
+        .filter(|lookup| !lookup.is_empty())
+        .unwrap_or_else(|| target.relative.clone());
+    for root in &snapshots.roots {
+        let Some(donor) = open_donor(root, &lookup) else {
+            continue;
+        };
+        match crate::local_copy::dedupe(&donor, file, size) {
+            Ok(shared) if shared == size => break,
+            Ok(_) => {}
+            Err(error) => match error.raw_os_error() {
+                Some(libc::EXDEV) => notice(NOTICE_OTHER_FILESYSTEM),
+                Some(libc::EOPNOTSUPP | libc::ENOTTY) => notice(NOTICE_DEDUPE_UNSUPPORTED),
+                _ => {}
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_path_drops_the_as_name_of_a_directory_copy() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let snapshots = Snapshots {
+            roots: Vec::new(),
+            #[cfg(target_os = "linux")]
+            dedupe: false,
+            prefix: OnceLock::new(),
+        };
+        let target = |relative: &[u8]| RootedTarget {
+            root: Arc::new(Root::open(tree.path()).unwrap()),
+            relative: RelativePath::new(relative).unwrap(),
+            label: tree.path().join(OsStr::from_bytes(relative)),
+            create_missing_parents: false,
+        };
+        let path = |relative: &[u8], lookup: &[u8]| {
+            snapshot_path(&snapshots, &target(relative), lookup).to_bytes()
+        };
+        // A plan that does not end the request path is not trusted.
+        assert_eq!(path(b"today/report", b"other"), b"today/report");
+        assert_eq!(path(b"today/xreport", b"report"), b"today/xreport");
+        assert_eq!(path(b"today/sub/report", b"sub/report"), b"sub/report");
+        assert_eq!(snapshots.prefix.get().unwrap(), b"today/");
+    }
+}

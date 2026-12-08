@@ -856,6 +856,7 @@ impl Planner<'_> {
             return Ok((mapping, true));
         }
         if root.kind == Kind::Dir {
+            self.refuse_pruning_snapshots(&join(dst_root, sub))?;
             self.delete_roots.push((join(dst_root, sub), sub.clone()));
         }
         Ok((mapping, false))
@@ -4619,6 +4620,39 @@ impl Planner<'_> {
         false
     }
 
+    /// Refuse to prune a destination directory that holds a `--link-dest`
+    /// directory: the copy would delete the snapshot it links from. Both
+    /// are on this machine, as snapshot directories need a local
+    /// destination. Directories are compared by identity, so that a bind
+    /// mount does not hide one inside the other.
+    fn refuse_pruning_snapshots(&self, root: &[u8]) -> Result<()> {
+        if !self.opts.delete || self.opts.snapshots.link_dest.is_empty() {
+            return Ok(());
+        }
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Path;
+        let identity = |path: &Path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+        let Ok(pruned) = identity(Path::new(OsStr::from_bytes(root))) else {
+            return Ok(());
+        };
+        for directory in &self.opts.snapshots.link_dest {
+            let Ok(snapshot) = std::fs::canonicalize(directory) else {
+                continue;
+            };
+            if snapshot
+                .ancestors()
+                .any(|ancestor| identity(ancestor).is_ok_and(|found| found == pruned))
+            {
+                bail!(
+                    "--prune would remove --link-dest directory {} inside {}",
+                    directory.display(),
+                    display(root)
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn enqueue(
         &mut self,
         source_path: (PathBytes, RegisteredPath),
@@ -5714,6 +5748,17 @@ impl Planner<'_> {
     ) -> bool {
         if destination.kind != Kind::File {
             return false;
+        }
+        if !self.opts.snapshots.link_dest.is_empty()
+            && destination.nlink > 1
+            && source
+                .inode_metadata
+                .as_deref()
+                .and_then(|m| m.atime)
+                .is_some_and(|time| time != destination.atime)
+        {
+            // Restoring access time on a shared snapshot would change the donor too.
+            return true;
         }
         let representative = self.opts.hardlinks && source.nlink > 1;
         // Access times are restored in place on any file: a file that was

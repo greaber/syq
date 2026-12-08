@@ -199,6 +199,13 @@ fn changes<'a>(file: &File, attributes: &'a ExtendedAttributes) -> Result<Vec<Ch
     Ok(changes)
 }
 
+/// Whether `file` has any attribute this module copies: one a new file
+/// lacks.
+pub(super) fn has_any(file: &File) -> Result<bool> {
+    let compressed = compressed(file)?;
+    Ok(names(file)?.iter().any(|name| selected(name, compressed)))
+}
+
 /// Whether `apply` would change any of `file`'s attributes.
 pub(super) fn would_change(file: &File, attributes: &ExtendedAttributes) -> Result<bool> {
     Ok(!changes(file, attributes)?.is_empty())

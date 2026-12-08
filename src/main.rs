@@ -334,7 +334,13 @@ fn run() {
         fsops::reserve_startup_descriptors();
         let local_receiver = argv.get(1).and_then(|arg| arg.to_str()) == Some("--server")
             && argv.get(2).and_then(|arg| arg.to_str()) == Some("--local-receiver");
-        if let Err(e) = server::run(local_receiver) {
+        let run = || {
+            if local_receiver && argv.len() > 3 {
+                fsops::snapshots::configure(&argv[3..])?;
+            }
+            server::run(local_receiver)
+        };
+        if let Err(e) = run() {
             if e.is::<server::ClientGone>() {
                 crate::output::exit(1);
             }

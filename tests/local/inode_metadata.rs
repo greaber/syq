@@ -1585,3 +1585,70 @@ fn files_from_reports_earlier_missing_path_before_later_source_stat_failure() {
         .unwrap_or_else(|| panic!("{err}"));
     assert!(after_missing.contains("Permission denied"), "{err}");
 }
+
+#[test]
+fn snapshots_with_different_xattrs_or_acls_keep_their_metadata() {
+    let tree = Tmp::new();
+    for name in ["xattr", "acl"] {
+        for dir in ["src", "old"] {
+            let path = tree.path(&format!("{dir}/{name}"));
+            write(&path, b"content");
+            set_mtime(&path, 1_700_000_000);
+        }
+    }
+    set_attr(&tree.path("old/xattr"), "user.version", b"old");
+    set_attr(&tree.path("src/xattr"), "user.version", b"new");
+    set_attr(&tree.path("old/acl"), "system.posix_acl_access", &acl(4, 5));
+    set_attr(&tree.path("src/acl"), "system.posix_acl_access", &acl(5, 5));
+    let output = syq_cp_in(
+        &tree.0,
+        &[
+            "--copy-metadata=permissions,xattrs,acls",
+            "--link-dest=old",
+            "--srcs-in",
+            "src",
+            "--into",
+            "dst",
+        ],
+        None,
+    );
+    assert_output_ok(&output);
+    for (name, attribute) in [
+        ("xattr", "user.version"),
+        ("acl", "system.posix_acl_access"),
+    ] {
+        let old = tree.path(&format!("old/{name}"));
+        let src = tree.path(&format!("src/{name}"));
+        let dst = tree.path(&format!("dst/{name}"));
+        assert_ne!(old.metadata().unwrap().ino(), dst.metadata().unwrap().ino());
+        assert_eq!(attr(&src, attribute), attr(&dst, attribute));
+        assert_ne!(attr(&old, attribute), attr(&dst, attribute));
+    }
+}
+
+/// A copy that does not copy extended attributes writes none, so a link
+/// must not bring the earlier snapshot's: they can hold data, or grant
+/// access, the source never had.
+#[test]
+fn link_dest_does_not_link_a_file_with_attributes_a_copy_would_not_have() {
+    let tree = Tmp::new();
+    for name in ["plain", "tagged"] {
+        for dir in ["src", "old"] {
+            let path = tree.path(&format!("{dir}/{name}"));
+            write(&path, b"content");
+            set_mtime(&path, 1_700_000_000);
+        }
+    }
+    set_attr(&tree.path("old/tagged"), "user.secret", b"old");
+    let output = syq_cp_in(
+        &tree.0,
+        &["--link-dest=old", "--srcs-in", "src", "--into", "dst"],
+        None,
+    );
+    assert_output_ok(&output);
+    let inode = |path: &str| tree.path(path).metadata().unwrap().ino();
+    assert_eq!(inode("old/plain"), inode("dst/plain"));
+    assert_ne!(inode("old/tagged"), inode("dst/tagged"));
+    assert_eq!(attr(&tree.path("dst/tagged"), "user.secret"), None);
+    assert_eq!(read(&tree.path("dst/tagged")), b"content");
+}

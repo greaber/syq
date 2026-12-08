@@ -370,6 +370,8 @@ pub struct Args {
     /// Preserve hard links between selected regular files
     #[arg(short = 'H', long = "hard-links")]
     pub hardlinks: bool,
+    #[arg(skip)]
+    pub(crate) snapshots: crate::fsops::snapshots::Options,
     /// Preserve native Linux or macOS ACLs; implies permissions
     #[arg(short = 'A', long)]
     pub acls: bool,
@@ -1868,6 +1870,8 @@ struct NativeCopyOperationalArgs {
     /// Hash existing source and destination files instead of trusting size and modification time
     #[arg(long)]
     hash: bool,
+    #[command(flatten)]
+    snapshots: crate::fsops::snapshots::Options,
     /// Like --hash, but compare only where the transfer strategy reuses blocks (by default, between different machines) and copy other files whole, even if identical
     #[arg(long, conflicts_with = "hash")]
     hash_or_copy: bool,
@@ -1927,7 +1931,12 @@ struct NativeCopyOperationalArgs {
     #[arg(long)]
     sparse: bool,
     /// Write files directly at their final names, with no staging file; interruption can leave them incomplete
-    #[arg(long = "in-place", value_enum, value_name = "MODE")]
+    #[arg(
+        long = "in-place",
+        value_enum,
+        value_name = "MODE",
+        conflicts_with = "link_dest"
+    )]
     in_place: Option<InPlace>,
     /// Replaced by --in-place=new
     #[arg(long, hide = true)]
@@ -3998,6 +4007,7 @@ fn apply_native_copy_operational(
     let NativeCopyOperationalArgs {
         common,
         hash,
+        snapshots,
         hash_or_copy,
         transfer_strategy,
         where_expression,
@@ -4031,6 +4041,22 @@ fn apply_native_copy_operational(
     args.copy_if = copy_if;
     args.receiver_max_entries = receiver_max_entries;
     args.receiver_max_bytes = receiver_max_bytes.as_deref().map(parse_size).transpose()?;
+    args.snapshots = snapshots;
+    if args.snapshots.enabled() {
+        anyhow::ensure!(
+            args.snapshots.link_dest.len() <= 20,
+            "--link-dest accepts at most 20 directories"
+        );
+        anyhow::ensure!(
+            !args.snapshots.dedupe || cfg!(target_os = "linux"),
+            "--dedupe requires Linux"
+        );
+        anyhow::ensure!(
+            args.s3.is_none() && args.descriptor_copy.is_none() && args.stream_mapping_fd.is_none()
+                && args.locations.last().is_some_and(|location| !location.is_remote()),
+            "--link-dest and --dedupe require a named filesystem source and a local filesystem destination"
+        );
+    }
     args.checksum = hash;
     args.hash_or_copy = hash_or_copy;
     args.transfer_strategy = transfer_strategy;

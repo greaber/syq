@@ -1731,6 +1731,59 @@ pub enum WireRequest<Data> {
         follow_symlinks: bool,
         workers: usize,
     },
+    /// A local receiver can use only the snapshot directories opened at launch.
+    /// Replies `Snapshot`.
+    TrySnapshot {
+        path: PathBytes,
+        plan: Box<SnapshotPlan>,
+    },
+    /// Link the file `TrySnapshot` holds ready, and remove the partials
+    /// earlier copies left for it when `remove_partials`. Replies `Snapshot`.
+    PublishSnapshot {
+        path: PathBytes,
+        remove_partials: bool,
+    },
+    /// Which snapshot fallbacks this receiver has met. Replies
+    /// `SnapshotNotices`.
+    SnapshotNotices,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SnapshotPlan {
+    pub size: u64,
+    pub source_time: (i64, u32),
+    pub meta: Meta,
+    pub flags: u8,
+    pub scanned: ScannedDestination,
+    pub condition: TargetCondition,
+    /// Where snapshot directories hold this file: its path in the copy's
+    /// destination, which `path` may place under the `--as` name.
+    pub lookup: PathBytes,
+    /// A link also needs equal contents; `hash` is the source's, once read.
+    pub hash_required: bool,
+    pub hash: Option<crate::hashing::Digest>,
+    /// The source file's identity, when it is on this machine: never linked.
+    pub source: Option<(u64, u64)>,
+}
+
+/// What `TrySnapshot` or `PublishSnapshot` found.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotReply {
+    /// Nothing to use: the file is copied as usual.
+    Unused,
+    /// A same-name file passed every check but its contents: ask again with
+    /// the source's hash.
+    NeedsHash,
+    /// A matching file is held open: check the source again, then
+    /// `PublishSnapshot`.
+    Ready,
+    /// The name now links to this inode. Partials earlier copies left for it
+    /// remain beside it when `partials_remain`.
+    Linked {
+        dev: u64,
+        ino: u64,
+        partials_remain: bool,
+    },
 }
 
 /// A non-fatal scan problem. `path` is where it happened, relative to the
@@ -2148,6 +2201,8 @@ pub enum WireResponse<Data> {
         hash: ContentDigest,
         extents: Vec<SparseExtent>,
     },
+    Snapshot(SnapshotReply),
+    SnapshotNotices(u8),
 }
 
 /// Who a file the receiver creates in the destination belongs to.

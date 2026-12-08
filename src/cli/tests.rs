@@ -2079,6 +2079,7 @@ mod coordinator_argv_roundtrip {
             open_noatime,
             crtimes,
             atimes,
+            snapshots,
             hardlinks,
             perms,
             owner,
@@ -2299,6 +2300,10 @@ mod coordinator_argv_roundtrip {
         );
         assert_eq!(*crtimes, original.crtimes, "{}", ctx());
         assert_eq!(*atimes, u8::from(original.atimes > 0), "{}", ctx());
+        assert!(
+            !snapshots.enabled(),
+            "snapshot directories stay on the invoking machine"
+        );
         assert_eq!(*hardlinks, original.hardlinks, "{}", ctx());
         assert_eq!(*perms, original.perms, "{}", ctx());
         assert_eq!(*owner, original.owner || original.group, "{}", ctx());
@@ -2897,6 +2902,10 @@ mod coordinator_argv_roundtrip {
             "stream-commit-fd",
             "stream-mapping-fd",
             "stream-concurrency",
+            // Snapshot bases need a local destination, which remote-to-remote
+            // copies never have.
+            "dedupe",
+            "link-dest",
             // Kept on the invoking machine's S3 signer, never sent to the server.
             "s3-endpoint",
             "s3-region",

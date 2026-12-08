@@ -243,6 +243,7 @@ pub struct Opts {
     pub rsync_creation: bool,
     pub widen_dirs: WidenDirs,
     pub hardlinks: bool,
+    snapshots: crate::fsops::snapshots::Options,
     pub sparse: bool,
     pub inode_preservation: crate::inode_metadata::Selection,
     hardlink_completions: Mutex<std::collections::HashMap<usize, Option<(u64, u64)>>>,
@@ -2846,6 +2847,11 @@ fn run_transfer(
     // the receiver itself has no child-process launch paths on that platform.
     if matches!(dst_ep, Endpoint::Local { .. }) {
         let mut receiver = RemoteSpec::local_receiver(args.quiet);
+        receiver.snapshots = args.snapshots.clone();
+        receiver.snapshots.follow = args.follows_native_destination_paths();
+        // The receiver opens these again; a missing one is reported here,
+        // before the receiver starts.
+        receiver.snapshots.open_directories()?;
         receiver.read_ahead = args.tuning_options.unwrap_or_default().pipeline_depth();
         dst_ep = Endpoint::Remote(receiver);
     }
@@ -2923,6 +2929,7 @@ fn run_transfer(
         rsync_creation: args.interface == Interface::Rsync,
         widen_dirs: args.widen_dirs,
         hardlinks: args.hardlinks,
+        snapshots: args.snapshots.clone(),
         sparse: args.sparse,
         inode_preservation: crate::inode_metadata::Selection {
             acls: args.acls,
@@ -5603,6 +5610,10 @@ fn run_transfer(
         }
     }
 
+    if opts.snapshots.enabled() && !opts.dry_run && !args.quiet {
+        report_snapshot_notices(&mut *dst_ctl, &progress);
+    }
+
     // The destination's own directories are restored; its ancestors last.
     if destination_path_prepared {
         let restored = dst_ctl
@@ -6469,6 +6480,44 @@ fn ancestor_prefixes(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     path.iter()
         .enumerate()
         .filter_map(|(index, byte)| (*byte == b'/').then_some(&path[..index]))
+}
+
+/// Say which fallbacks cost this snapshot copy disk space: linking or
+/// sharing extents that could not be done copies the whole file instead.
+fn report_snapshot_notices(dst: &mut dyn Conn, progress: &Progress) {
+    use crate::fsops::snapshots::{
+        NOTICE_DEDUPE_UNSUPPORTED, NOTICE_LINKS_UNAVAILABLE, NOTICE_LINK_LIMIT,
+        NOTICE_OTHER_FILESYSTEM,
+    };
+    let notices = match dst
+        .call(Request::SnapshotNotices)
+        .and_then(|response| ok(response, "snapshot notices"))
+    {
+        Ok(Response::SnapshotNotices(notices)) => notices,
+        _ => return,
+    };
+    for (bit, message) in [
+        (
+            NOTICE_OTHER_FILESYSTEM,
+            "syq: a --link-dest directory is on another filesystem than the destination, so its files were copied rather than linked",
+        ),
+        (
+            NOTICE_LINKS_UNAVAILABLE,
+            "syq: --link-dest files could not be hard linked into the destination, so they were copied rather than linked",
+        ),
+        (
+            NOTICE_LINK_LIMIT,
+            "syq: some --link-dest files had reached their filesystem's hard link limit, so they were copied rather than linked",
+        ),
+        (
+            NOTICE_DEDUPE_UNSUPPORTED,
+            "syq: the destination filesystem cannot share extents, so --dedupe saved no space",
+        ),
+    ] {
+        if notices & bit != 0 {
+            progress.eprintln(message);
+        }
+    }
 }
 
 /// Tell the user that partial files an earlier copy left beside `files`

@@ -17,6 +17,8 @@ const REFUSED: &[&str] = &[
     "mapping",
     "prune",
     "prune_before",
+    "link_dest",
+    "dedupe",
     "max_delete",
     "where_expression",
     "copy_if",

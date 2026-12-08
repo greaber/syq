@@ -91,6 +91,8 @@
         "detach",
         "src-fd",
         "as-fd",
+        "link-dest",
+        "dedupe",
         "inplace"
       ],
       "follow_up": []
