@@ -101,6 +101,10 @@ pub(crate) struct SourceAuthority {
     /// The approved selections, resolved before the receiver confined itself
     /// (`pin_selections`), for the control connection's registration.
     pinned: Mutex<Pins>,
+    /// Anonymous backing file for a rate-limited source's shared pacing
+    /// counter, opened before Landlock confinement so temporary-file fallback
+    /// works even when an outer service blocks `memfd_create`.
+    prepared_budget_file: Mutex<Option<std::fs::File>>,
 }
 
 /// How far a source's approved selections were resolved in advance.
@@ -200,6 +204,7 @@ impl SourceAuthority {
                 open_channels: 0,
             }),
             pinned: Mutex::new(Pins::Unresolved),
+            prepared_budget_file: Mutex::new(None),
         }))
     }
 
@@ -283,6 +288,22 @@ impl SourceAuthority {
         self.check_open(&self.state.lock().unwrap()).is_ok()
     }
 
+    /// Open the backing file for a rate-limited source's pacing counter before
+    /// Landlock confinement so that temporary-file fallback works even when an
+    /// outer syscall filter refuses `memfd_create`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_send_budget(&self) {
+        if self.policy.send_rate.is_none() {
+            return;
+        }
+        let mut slot = self.prepared_budget_file.lock().unwrap();
+        if slot.is_none() {
+            if let Ok(file) = crate::bwlimit::transport::Budget::prepare_shared_file() {
+                *slot = Some(file);
+            }
+        }
+    }
+
     /// The descriptor session owns one rate and one budget across TCP and SSH
     /// workers. Worker omission of a ticket never disables the approved rate.
     pub(crate) fn sending_budget(
@@ -294,7 +315,8 @@ impl SourceAuthority {
         let Some(rate) = self.policy.send_rate else {
             return Ok(None);
         };
-        let (budget, ticket) = session.send_budget(rate)?;
+        let prepared = self.prepared_budget_file.lock().unwrap().take();
+        let (budget, ticket) = session.send_budget_with_file(rate, prepared)?;
         state.send_budget = Some(ticket.clone());
         Ok(Some((budget, ticket)))
     }

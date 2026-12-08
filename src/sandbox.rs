@@ -886,6 +886,10 @@ mod linux {
 
         match checker {
             Checker::Destination(authority) => {
+                // Cache `/proc/self/{uid,gid}_map` and overflow IDs before
+                // Landlock blocks procfs reads, so replacing a same-owner
+                // set-ID file still keeps its permitted set-ID bits.
+                crate::fsops::warm_unmapped_ids();
                 let (root_fd, hardlinks) = authority
                     .sandbox_root()
                     .map_err(|error| format!("open destination sandbox root: {error:#}"))?;
@@ -902,8 +906,10 @@ mod linux {
                 // `BrokerBase::Account` (`$XDG_RUNTIME_DIR/syq-<uid>` or
                 // `$TMPDIR/syq-<uid>`). Prepare it before locking so only that
                 // private directory (not all of `/tmp`) needs socket creation.
-                // A bandwidth-limited source's shared pacing counter is an
-                // anonymous memory file, which needs no filesystem rule.
+                // Also pre-open a rate-limited source's pacing counter backing
+                // file so temporary-file fallback succeeds even when an outer
+                // service blocks `memfd_create`.
+                authority.prepare_send_budget();
                 let account_dir = crate::private_broker::prepare_account_directory()
                     .map_err(|error| format!("prepare account broker directory: {error:#}"))?;
                 let account_fd = open_opath(&account_dir, true).map_err(|error| {
@@ -1844,6 +1850,11 @@ mod tests {
                 Err(error) => panic!("unexpected Landlock probe failure: {error}"),
             };
 
+            // Warm set-ID ownership maps and prepare a temporary-file pacing
+            // counter before Landlock blocks procfs and temp-file creation.
+            crate::fsops::warm_unmapped_ids();
+            let prepared_budget_file = tempfile::tempfile().unwrap();
+
             set_no_new_privs().unwrap();
             let rules = vec![
                 PathRule {
@@ -1876,6 +1887,29 @@ mod tests {
             assert_eq!(status, LandlockStatus::Enforced { abi: expected_abi });
             eprintln!("landlock={status}");
 
+            // Confirm procfs uid_map and temp-file creation are blocked under
+            // Landlock while the pre-warmed set-ID check and pre-opened
+            // temporary-file pacing counter both succeed.
+            assert_eq!(
+                std::fs::read("/proc/self/uid_map")
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EACCES)
+            );
+            assert_eq!(
+                tempfile::tempfile().unwrap_err().raw_os_error(),
+                Some(libc::EACCES)
+            );
+            let (budget, budget_file) =
+                crate::bwlimit::transport::Budget::shared_in(prepared_budget_file, 4096).unwrap();
+            assert_eq!(budget.rate(), 4096);
+            assert_eq!(
+                crate::bwlimit::transport::Budget::from_shared(&budget_file)
+                    .unwrap()
+                    .rate(),
+                4096
+            );
+
             // Allowed RW: create, write, truncate, read, rename, remove.
             let staged = allowed_rw.join("sub1").join(".a.syq-tmp.1");
             let file_a = allowed_rw.join("sub1").join("a");
@@ -1886,6 +1920,18 @@ mod tests {
                     .open(&staged)
                     .unwrap();
                 f.set_len(5).unwrap();
+                use std::os::unix::fs::MetadataExt as _;
+                let meta = f.metadata().unwrap();
+                let replaced = crate::fsops::Replaced {
+                    mode: 0o4755,
+                    uid: meta.uid(),
+                    gid: meta.gid(),
+                };
+                assert_eq!(
+                    crate::fsops::with_kept_set_id(&f, 0o0755, Some(replaced)).unwrap(),
+                    0o4755,
+                    "pre-warmed ownership check must preserve setuid under Landlock"
+                );
             }
             std::fs::rename(&staged, &file_a).unwrap();
             assert_eq!(std::fs::read(&file_a).unwrap(), b"hello");

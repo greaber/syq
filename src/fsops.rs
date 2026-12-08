@@ -116,6 +116,8 @@ pub(crate) use limits::*;
 pub(crate) use operator::*;
 pub(crate) use partial::*;
 pub(crate) use paths::*;
+#[cfg(target_os = "linux")]
+pub(crate) use receiver_mode::warm_unmapped_ids;
 pub(crate) use receiver_mode::{with_kept_set_id, Replaced};
 use sidecars::Sidecar;
 pub(crate) use sidecars::{

@@ -29,7 +29,7 @@ impl Shared {
         Self::create_in(anonymous_file()?, rate)
     }
 
-    fn create_in(file: File, rate: u64) -> io::Result<(Self, File)> {
+    pub(super) fn create_in(file: File, rate: u64) -> io::Result<(Self, File)> {
         file.set_len(size_of::<Layout>() as u64)?;
         let mapping = Self::map(&file)?;
         unsafe {
@@ -97,7 +97,7 @@ impl Shared {
 /// service's syscall filter refuses it, an unlinked temporary file serves
 /// instead; a kernel with Landlock always has `memfd_create`.
 #[cfg(target_os = "linux")]
-fn anonymous_file() -> io::Result<File> {
+pub(super) fn anonymous_file() -> io::Result<File> {
     or_temporary_file(memory_file())
 }
 
