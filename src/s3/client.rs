@@ -432,7 +432,7 @@ pub(super) async fn connect_authorized(
             .behavior_version(aws_config::BehaviorVersion::latest())
             .build()
     } else {
-        local_config(options).await
+        local_config(options).await?
     };
     connect_with(
         options,
@@ -456,13 +456,13 @@ pub(super) async fn connect_local(
     Client,
     Option<aws_credential_types::provider::SharedCredentialsProvider>,
 )> {
-    let shared = local_config(options).await;
+    let shared = local_config(options).await?;
     let credentials = shared.credentials_provider();
     let (client, _, _) = connect_with(options, shared, control, uploads, None, None, true).await?;
     Ok((client, credentials))
 }
 
-async fn local_config(options: &Options) -> aws_types::SdkConfig {
+async fn local_config(options: &Options) -> Result<aws_types::SdkConfig> {
     if !options.ambient() {
         return isolated_config(options).await;
     }
@@ -476,24 +476,27 @@ async fn local_config(options: &Options) -> aws_types::SdkConfig {
     if let Some(credentials) = &options.credentials {
         loader = loader.credentials_provider(credentials.provider());
     }
-    loader.load().await
+    Ok(loader.load().await)
 }
 
 /// A prefix other than `s3` uses only its own settings: its access keys or
 /// its profile, and its region, or the profile's. Nothing comes from the AWS
 /// environment variables or the default profile, so that one service's
 /// endpoint or credentials never reach another.
-async fn isolated_config(options: &Options) -> aws_types::SdkConfig {
+async fn isolated_config(options: &Options) -> Result<aws_types::SdkConfig> {
     use aws_config::meta::region::ProvideRegion;
     let credentials = match (&options.credentials, &options.profile) {
         (Some(credentials), _) => Some(credentials.provider()),
-        (None, Some(profile)) => Some(
-            aws_credential_types::provider::SharedCredentialsProvider::new(
-                aws_config::profile::ProfileFileCredentialsProvider::builder()
-                    .profile_name(profile)
-                    .build(),
-            ),
-        ),
+        (None, Some(profile)) => {
+            check_isolated_profile(&options.prefix, profile).await?;
+            Some(
+                aws_credential_types::provider::SharedCredentialsProvider::new(
+                    aws_config::profile::ProfileFileCredentialsProvider::builder()
+                        .profile_name(profile)
+                        .build(),
+                ),
+            )
+        }
         (None, None) => None,
     };
     let region = match (&options.region, &options.profile) {
@@ -511,7 +514,43 @@ async fn isolated_config(options: &Options) -> aws_types::SdkConfig {
         aws_types::SdkConfig::builder().behavior_version(aws_config::BehaviorVersion::latest());
     config.set_region(region);
     config.set_credentials_provider(credentials);
-    config.build()
+    Ok(config.build())
+}
+
+/// Refuse a profile whose credentials come from the AWS environment
+/// variables, itself or through the profiles it takes credentials from
+/// (`credential_source = Environment`): the profile provider would read the
+/// process environment, which only `s3://` buckets use.
+async fn check_isolated_profile(prefix: &str, profile: &str) -> Result<()> {
+    use aws_types::os_shim_internal::{Env, Fs};
+    let profiles = aws_config::profile::load(
+        &Fs::real(),
+        &Env::real(),
+        &aws_runtime::env_config::file::EnvConfigFiles::default(),
+        Some(profile.to_owned().into()),
+    )
+    .await
+    .with_context(|| format!("read AWS profile {profile:?} for {prefix}://"))?;
+    let mut name = profile.to_owned();
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(name.clone()) {
+        let Some(section) = profiles.get_profile(&name) else {
+            break;
+        };
+        if section
+            .get("credential_source")
+            .is_some_and(|source| source.eq_ignore_ascii_case("Environment"))
+        {
+            bail!(
+                "AWS profile {name:?} takes credentials from the AWS environment variables (credential_source = Environment), which {prefix}:// buckets never use; set SYQ_S3_ACCESS_KEY_ID and SYQ_S3_SECRET_ACCESS_KEY for {prefix}, or choose a profile with its own credentials"
+            );
+        }
+        match section.get("source_profile") {
+            Some(next) => name = next.to_owned(),
+            None => break,
+        }
+    }
+    Ok(())
 }
 
 pub(super) type DiscoveredRegion = std::sync::Arc<std::sync::OnceLock<String>>;
@@ -787,7 +826,7 @@ pub(super) fn is_directory_marker(key: &str, size: u64) -> bool {
 
 /// syq stores directories only as markers, and files and symlinks never under
 /// marker-shaped keys. Listings rely on this to classify markers without HEAD.
-fn check_marker_kind(key: &str, size: u64, metadata: Option<&Metadata>) -> Result<()> {
+pub(super) fn check_marker_kind(key: &str, size: u64, metadata: Option<&Metadata>) -> Result<()> {
     match (metadata.map(|m| m.kind), is_directory_marker(key, size)) {
         (Some(ObjectKind::Dir), false) => bail!("invalid syq directory marker"),
         (Some(kind @ (ObjectKind::File | ObjectKind::Symlink)), true) => {

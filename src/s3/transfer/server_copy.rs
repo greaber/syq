@@ -345,11 +345,11 @@ impl Engine {
                 return Err(error);
             }
             let workers = self.object_workers(prepared.iter().map(|(job, _)| job.size))?;
-            parallel(prepared, workers, |(job, work)| {
+            parallel(prepared, workers, |(mut job, work)| {
                 let engine = self.clone();
                 async move {
                     let result = engine
-                        .execute_copy(&job, work)
+                        .execute_copy(&mut job, work)
                         .await
                         .map_err(|e| engine.copy_error(e));
                     engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
@@ -836,11 +836,16 @@ impl Engine {
         self.execute_copy(job, work).await
     }
 
-    async fn execute_copy(&self, job: &Download, work: CopyPreparation) -> Result<Option<u64>> {
+    async fn execute_copy(&self, job: &mut Download, work: CopyPreparation) -> Result<Option<u64>> {
         let work = match work {
             CopyPreparation::Skipped => return Ok(None),
             CopyPreparation::Preview(size) => return Ok(Some(size)),
-            CopyPreparation::Relay(relay) => return self.relay(*relay).await,
+            CopyPreparation::Relay(relay) => {
+                // A GET, not a HEAD, found what syq stored at the source.
+                let (size, kind) = self.relay(*relay).await?;
+                job.kind = kind;
+                return Ok(Some(size));
+            }
             CopyPreparation::Ready(work) => work,
             CopyPreparation::Tags {
                 key,

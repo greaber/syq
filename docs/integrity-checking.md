@@ -64,8 +64,11 @@ check of a local copy, use an [expected hash](#expected-hashes).
 For S3, HTTPS protects uploads, and uploads to a plain `http://` endpoint send
 Content-MD5 so that the service rejects data changed in transit. With a
 `transfer` algorithm, downloads also check the object's stored hash when it has
-one. Copies between buckets keep stored hashes without reading the objects, and
-no descriptor copy reads back what it wrote.
+one. Copies between buckets of one service keep stored hashes without reading
+the objects. Copies between services check a hash the source stores, and with
+a `transfer` algorithm send checksums the destination checks; see
+[Copy between services](object-storage.md#copy-between-services). No
+descriptor copy reads back what it wrote.
 
 <a id="expected-digests"></a>
 

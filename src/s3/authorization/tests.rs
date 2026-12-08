@@ -1297,3 +1297,26 @@ fn pinned_download_and_copy_sign_only_the_selected_source_version() {
         );
     }
 }
+
+/// The machine that starts a copy on a server signs with the access keys its
+/// own SYQ_S3_* variables hold, not only with its AWS configuration.
+#[tokio::test]
+async fn a_signer_uses_the_access_keys_it_is_given() {
+    let request = Request {
+        endpoint: Some("https://storage.example".into()),
+        region: Some("auto".into()),
+        ..approval()
+    };
+    let signer = Signer::with_credentials(
+        request,
+        Some(crate::s3::prefix::Credentials {
+            access_key_id: "syq-variable-key".into(),
+            secret_access_key: "c2VjcmV0==".into(),
+            session_token: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(signer.credentials.access_key_id(), "syq-variable-key");
+    assert_eq!(signer.credentials.secret_access_key(), "c2VjcmV0==");
+}

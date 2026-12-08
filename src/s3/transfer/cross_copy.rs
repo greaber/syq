@@ -110,15 +110,19 @@ fn head_from_get(output: &GetObjectOutput) -> HeadObjectOutput {
 /// object without it, what downloading and uploading it would store, with
 /// its Last-Modified time as the modification time. Later copies compare
 /// these. With the contents in `body`, also check them against a hash the
-/// source stores, or add their hash. Returns the head to write and, without
-/// `body`, the stored hash the whole contents must match.
+/// source stores, or add a file's hash, with `algorithm`. Returns the head
+/// to write, without `body` the stored hash the whole contents must match,
+/// and the kind of object syq stored.
 pub(super) fn relay_metadata(
     key: &str,
     size: u64,
     mut head: HeadObjectOutput,
     body: Option<&[u8]>,
-) -> Result<(HeadObjectOutput, Option<Digest>)> {
-    let mut metadata = match Metadata::decode(head.metadata())? {
+    algorithm: HashAlgorithm,
+) -> Result<(HeadObjectOutput, Option<Digest>, ObjectKind)> {
+    let stored = Metadata::decode(head.metadata())?;
+    client::check_marker_kind(key, size, stored.as_ref())?;
+    let mut metadata = match stored {
         Some(metadata) => metadata,
         None => {
             let directory = client::is_directory_marker(key, size);
@@ -139,7 +143,7 @@ pub(super) fn relay_metadata(
         }
     };
     let mut check = None;
-    if metadata.kind == ObjectKind::File {
+    if matches!(metadata.kind, ObjectKind::File | ObjectKind::Symlink) {
         match (&metadata.hash, body) {
             (Some(stored), Some(body)) => {
                 let algorithm = metadata.hash_algorithm;
@@ -156,20 +160,32 @@ pub(super) fn relay_metadata(
                     value: stored.clone(),
                 });
             }
-            (None, Some(body)) => {
-                metadata.hash = Some(
-                    Digest::from_hash(HashAlgorithm::Blake3, &HashAlgorithm::Blake3.hash(body))
-                        .value,
-                );
-                metadata.hash_algorithm = HashAlgorithm::Blake3;
+            (None, Some(body)) if metadata.kind == ObjectKind::File => {
+                metadata.hash = Some(Digest::from_hash(algorithm, &algorithm.hash(body)).value);
+                metadata.hash_algorithm = algorithm;
             }
-            (None, None) => {}
+            (None, _) => {}
         }
     }
+    let kind = metadata.kind;
     let fields = head.metadata.get_or_insert_with(Default::default);
     fields.retain(|name, _| !name.starts_with("syq-"));
     fields.extend(metadata.encode());
-    Ok((head, check))
+    Ok((head, check, kind))
+}
+
+/// Read a response body of `length` bytes into one buffer of that size,
+/// failing as soon as it holds more.
+async fn read_body(mut body: ByteStream, length: u64) -> Result<bytes::Bytes> {
+    let mut buffer = Vec::with_capacity(length as usize);
+    while let Some(chunk) = body.try_next().await? {
+        anyhow::ensure!(
+            buffer.len() + chunk.len() <= length as usize,
+            "S3 GET returned more than the {length} bytes it announced"
+        );
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(buffer.into())
 }
 
 fn content_md5(bytes: &[u8]) -> String {
@@ -218,21 +234,26 @@ impl Engine {
         }
     }
 
-    /// Copy one object between services. Boxed, so that its futures are
-    /// known to be `Send` where copies of many objects run at once.
+    /// Copy one object between services, returning its size and the kind
+    /// of object syq stored. Boxed, so that its futures are known to be
+    /// `Send` where copies of many objects run at once.
     pub(super) fn relay(
         &self,
         relay: Relay,
-    ) -> futures_util::future::BoxFuture<'_, Result<Option<u64>>> {
+    ) -> futures_util::future::BoxFuture<'_, Result<(u64, ObjectKind)>> {
         Box::pin(self.relay_object(relay))
     }
 
-    async fn relay_object(&self, relay: Relay) -> Result<Option<u64>> {
+    async fn relay_object(&self, relay: Relay) -> Result<(u64, ObjectKind)> {
         let source = self
             .source
             .as_ref()
             .context("a copy between services needs its source client")?;
         let part_size = self.part_size(relay.size);
+        anyhow::ensure!(
+            part_size <= BUFFER_BYTES,
+            "parts of {part_size} bytes do not fit the {BUFFER_BYTES}-byte memory budget of a copy between services"
+        );
         let _interval = self.progress.copying_interval();
         let result = if relay.size <= part_size {
             self.relay_single(source, relay).await
@@ -241,8 +262,44 @@ impl Engine {
         };
         match result {
             Err((error, key)) => Err(self.archive_error(&key, error).await),
-            Ok(size) => Ok(Some(size)),
+            Ok(copied) => Ok(copied),
         }
+    }
+
+    /// Wait `delay`, or less once the copy is cancelled, so that a cancelled
+    /// copy still aborts its multipart uploads within the grace that
+    /// cancellation leaves them.
+    async fn wait_unless_cancelled(&self, delay: std::time::Duration) {
+        let notified = self.cancel_wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.cancelled.load(Relaxed) {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = notified => {}
+        }
+    }
+
+    /// The checksum each write sends: none over HTTPS unless
+    /// `--integrity-checking` asks for a transfer check, as for uploads that
+    /// another machine signs. Plain HTTP sends Content-MD5 regardless.
+    fn relay_checksums(&self) -> Algorithm {
+        if self.args.hashing.transfer_integrity {
+            Algorithm::cryptographic(self.options.endpoint.as_deref())
+        } else {
+            Algorithm::None
+        }
+    }
+
+    /// The algorithm of the hash stored with a file whose source has none.
+    fn relay_hash(&self) -> HashAlgorithm {
+        self.args
+            .hashing
+            .transfer_hash_type
+            .filter(|_| self.args.hashing.transfer_integrity)
+            .unwrap_or(HashAlgorithm::Blake3)
     }
 
     /// Read `length` bytes of the source object from `offset`, or with
@@ -291,22 +348,22 @@ impl Engine {
                         );
                     }
                     let body = std::mem::replace(&mut output.body, ByteStream::from_static(b""));
-                    match body.collect().await {
-                        Ok(data) => {
-                            let bytes = data.into_bytes();
-                            if bytes.len() as u64 == length {
-                                slot.completed(length);
-                                source.outage.responded();
-                                return Ok((output, bytes));
-                            }
-                            anyhow::anyhow!(
-                                "S3 GET returned {} bytes of {length} for {:?}",
-                                bytes.len(),
-                                relay.source_key
-                            )
+                    // One buffer of the expected length, which the memory
+                    // budget counts, holds the body as it arrives.
+                    match read_body(body, length).await {
+                        Ok(bytes) if bytes.len() as u64 == length => {
+                            slot.completed(length);
+                            source.outage.responded();
+                            return Ok((output, bytes));
                         }
-                        Err(error) => anyhow::Error::new(error)
-                            .context(format!("S3 GET of {:?} failed", relay.source_key)),
+                        Ok(bytes) => anyhow::anyhow!(
+                            "S3 GET returned {} bytes of {length} for {:?}",
+                            bytes.len(),
+                            relay.source_key
+                        ),
+                        Err(error) => {
+                            error.context(format!("S3 GET of {:?} failed", relay.source_key))
+                        }
                     }
                 }
                 Err(error) => {
@@ -319,7 +376,8 @@ impl Engine {
                         );
                     }
                     if attempt < self.source_retries() && retryable(&error) {
-                        crate::s3::retry::after_error(attempt, &error).await;
+                        self.wait_unless_cancelled(crate::s3::retry::error_delay(attempt, &error))
+                            .await;
                         attempt += 1;
                         continue;
                     }
@@ -334,7 +392,8 @@ impl Engine {
                 source.outage.exhausted();
                 return Err(failure);
             }
-            crate::s3::backoff(attempt).await;
+            self.wait_unless_cancelled(crate::s3::retry::delay(attempt, false))
+                .await;
             attempt += 1;
         }
     }
@@ -372,14 +431,18 @@ impl Engine {
         &self,
         source: &Source,
         relay: Relay,
-    ) -> std::result::Result<u64, (anyhow::Error, String)> {
+    ) -> std::result::Result<(u64, ObjectKind), (anyhow::Error, String)> {
         let source_key = relay.source_key.clone();
         self.relay_single_inner(source, relay)
             .await
             .map_err(|error| (error, source_key))
     }
 
-    async fn relay_single_inner(&self, source: &Source, mut relay: Relay) -> Result<u64> {
+    async fn relay_single_inner(
+        &self,
+        source: &Source,
+        mut relay: Relay,
+    ) -> Result<(u64, ObjectKind)> {
         let size = relay.size;
         let _buffer = source.buffer(size).await?;
         let etag = relay.etag.take();
@@ -392,15 +455,19 @@ impl Engine {
         };
         let key = relay.key.clone();
         let hashed = body.clone();
-        let (head, _) =
-            tokio::task::spawn_blocking(move || relay_metadata(&key, size, head, Some(&hashed)))
-                .await??;
+        let (algorithm, hash) = (self.relay_checksums(), self.relay_hash());
+        let (head, kind, checksum) = tokio::task::spawn_blocking(move || {
+            let (head, _, kind) = relay_metadata(&key, size, head, Some(&hashed), hash)?;
+            Ok::<_, anyhow::Error>((head, kind, algorithm.digest(&hashed)))
+        })
+        .await??;
         let headers = Arc::new(self.relay_headers(&head, relay.tags.as_deref()));
         let mut slot = self.tuning.requests.acquire().await;
         let md5_body = body.clone();
-        self.upload_request(&relay.key, None, Algorithm::None, None)
+        self.upload_request(&relay.key, None, algorithm, checksum.as_deref())
             .send(async move { Ok(content_md5(&md5_body)) }, |content_md5| {
                 let (body, headers, relay) = (body.clone(), headers.clone(), &relay);
+                let checksum = checksum.as_deref();
                 async move {
                     self.check_cancelled()?;
                     self.pace(size).await?;
@@ -411,6 +478,7 @@ impl Engine {
                         .key(&relay.key)
                         .body(ByteStream::from(body))
                         .content_length(size as i64)
+                        .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum))
                         .set_content_md5(content_md5)
                         .set_if_none_match(relay.must_be_new.then(|| "*".into()))
                         .customize()
@@ -430,7 +498,7 @@ impl Engine {
             .context("S3 PUT failed")?;
         slot.completed(size);
         self.progress.add_bytes(size);
-        Ok(size)
+        Ok((size, kind))
     }
 
     /// Copy an object in parts: its first part brings the attributes the
@@ -440,7 +508,7 @@ impl Engine {
         source: &Source,
         relay: Relay,
         part_size: u64,
-    ) -> std::result::Result<u64, (anyhow::Error, String)> {
+    ) -> std::result::Result<(u64, ObjectKind), (anyhow::Error, String)> {
         let source_key = relay.source_key.clone();
         self.relay_parts_inner(source, relay, part_size)
             .await
@@ -452,7 +520,7 @@ impl Engine {
         source: &Source,
         mut relay: Relay,
         part_size: u64,
-    ) -> Result<u64> {
+    ) -> Result<(u64, ObjectKind)> {
         let size = relay.size;
         let count = size.div_ceil(part_size);
         anyhow::ensure!(
@@ -472,7 +540,7 @@ impl Engine {
             Some(head) => head,
             None => head_from_get(&output),
         };
-        let (head, check) = relay_metadata(&relay.key, size, head, None)?;
+        let (head, check, kind) = relay_metadata(&relay.key, size, head, None, self.relay_hash())?;
         let headers = self.relay_headers(&head, relay.tags.as_deref());
         let upload_id = {
             let _slot = self.tuning.requests.acquire().await;
@@ -481,6 +549,11 @@ impl Engine {
                 .create_multipart_upload()
                 .bucket(&self.options.bucket)
                 .key(&relay.key)
+                .set_checksum_algorithm(
+                    self.relay_checksums()
+                        .is_sha256()
+                        .then_some(aws_sdk_s3::types::ChecksumAlgorithm::Sha256),
+                )
                 .customize()
                 .mutate_request(move |request| {
                     for (name, value) in &headers {
@@ -508,7 +581,7 @@ impl Engine {
         if result.is_err() {
             self.abort_relay(&relay.key, &upload_id).await;
         }
-        result.map(|()| size)
+        result.map(|()| (size, kind))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -653,12 +726,21 @@ impl Engine {
         _buffer: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<CompletedPart> {
         let length = bytes.len() as u64;
+        let algorithm = self.relay_checksums();
+        let checksum = match algorithm {
+            Algorithm::None => None,
+            _ => {
+                let hashed = bytes.clone();
+                tokio::task::spawn_blocking(move || algorithm.digest(&hashed)).await?
+            }
+        };
         let mut slot = self.tuning.requests.acquire().await;
         let md5_bytes = bytes.clone();
         let output = self
-            .upload_request(&relay.key, Some(number), Algorithm::None, None)
+            .upload_request(&relay.key, Some(number), algorithm, checksum.as_deref())
             .send(async move { Ok(content_md5(&md5_bytes)) }, |content_md5| {
                 let body = bytes.clone();
+                let checksum = checksum.as_deref();
                 async move {
                     self.check_cancelled()?;
                     self.pace(length).await?;
@@ -671,6 +753,7 @@ impl Engine {
                         .part_number(number)
                         .body(ByteStream::from(body))
                         .content_length(length as i64)
+                        .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum))
                         .set_content_md5(content_md5)
                         .customize()
                         .config_override(client::without_sdk_retries())
@@ -687,6 +770,7 @@ impl Engine {
         Ok(CompletedPart::builder()
             .part_number(number)
             .e_tag(output.e_tag().context("S3 part omitted ETag")?)
+            .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum.as_deref()))
             .build())
     }
 
@@ -727,10 +811,26 @@ mod tests {
             .build()
     }
 
+    fn stored(kind: ObjectKind, algorithm: HashAlgorithm, body: &[u8]) -> Metadata {
+        Metadata {
+            kind,
+            mode: 0o600,
+            uid: 7,
+            gid: 8,
+            mtime: 5,
+            nsec: 6,
+            hash: Some(Digest::from_hash(algorithm, &algorithm.hash(body)).value),
+            hash_algorithm: algorithm,
+        }
+    }
+
     #[test]
     fn objects_without_syq_metadata_get_their_time_and_hash() {
-        let (written, check) = relay_metadata("a/file", 3, head(None), Some(b"abc")).unwrap();
+        let blake3 = HashAlgorithm::Blake3;
+        let (written, check, kind) =
+            relay_metadata("a/file", 3, head(None), Some(b"abc"), blake3).unwrap();
         assert!(check.is_none());
+        assert_eq!(kind, ObjectKind::File);
         let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
         assert_eq!(metadata.kind, ObjectKind::File);
         assert_eq!(metadata.mode, 0o644);
@@ -739,49 +839,65 @@ mod tests {
             metadata.hash.as_deref(),
             Some(blake3::hash(b"abc").to_hex().as_str())
         );
+        // A requested transfer algorithm chooses the hash a file gets.
+        let (written, _, _) =
+            relay_metadata("a/file", 3, head(None), Some(b"abc"), HashAlgorithm::Sha256).unwrap();
+        let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
+        assert_eq!(metadata.hash_algorithm, HashAlgorithm::Sha256);
+        assert_eq!(
+            metadata.hash,
+            Some(Digest::hash_bytes(HashAlgorithm::Sha256, b"abc").value)
+        );
         // A part-by-part copy cannot know the hash before it starts.
-        let (written, check) = relay_metadata("a/file", 3, head(None), None).unwrap();
+        let (written, check, _) = relay_metadata("a/file", 3, head(None), None, blake3).unwrap();
         assert!(check.is_none());
         assert!(Metadata::decode(written.metadata())
             .unwrap()
             .unwrap()
             .hash
             .is_none());
-        let (written, _) = relay_metadata("a/dir/", 0, head(None), Some(b"")).unwrap();
+        let (written, _, kind) =
+            relay_metadata("a/dir/", 0, head(None), Some(b""), blake3).unwrap();
         let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
-        assert_eq!((metadata.kind, metadata.mode), (ObjectKind::Dir, 0o755));
+        assert_eq!(
+            (metadata.kind, metadata.mode, kind),
+            (ObjectKind::Dir, 0o755, ObjectKind::Dir)
+        );
         assert!(metadata.hash.is_none());
     }
 
     #[test]
     fn stored_hashes_are_kept_and_checked() {
-        let stored = |algorithm: HashAlgorithm, body: &[u8]| Metadata {
-            kind: ObjectKind::File,
-            mode: 0o600,
-            uid: 7,
-            gid: 8,
-            mtime: 5,
-            nsec: 6,
-            hash: Some(Digest::from_hash(algorithm, &algorithm.hash(body)).value),
-            hash_algorithm: algorithm,
-        };
         for algorithm in [HashAlgorithm::Blake3, HashAlgorithm::Sha256] {
-            let source = stored(algorithm, b"contents");
-            let (written, check) =
-                relay_metadata("k", 8, head(Some(source.clone())), Some(b"contents")).unwrap();
+            let source = stored(ObjectKind::File, algorithm, b"contents");
+            let (written, check, _) = relay_metadata(
+                "k",
+                8,
+                head(Some(source.clone())),
+                Some(b"contents"),
+                HashAlgorithm::Blake3,
+            )
+            .unwrap();
             assert!(check.is_none());
             assert_eq!(Metadata::decode(written.metadata()).unwrap(), Some(source));
             let error = relay_metadata(
                 "k",
                 8,
-                head(Some(stored(algorithm, b"other"))),
+                head(Some(stored(ObjectKind::File, algorithm, b"other"))),
                 Some(b"contents"),
+                HashAlgorithm::Blake3,
             )
             .unwrap_err();
             assert!(error.to_string().contains("do not match"), "{error:#}");
             // In parts, the hash is checked once every part has been read.
-            let (_, check) =
-                relay_metadata("k", 8, head(Some(stored(algorithm, b"contents"))), None).unwrap();
+            let (_, check, _) = relay_metadata(
+                "k",
+                8,
+                head(Some(stored(ObjectKind::File, algorithm, b"contents"))),
+                None,
+                HashAlgorithm::Blake3,
+            )
+            .unwrap();
             let check = check.unwrap();
             assert_eq!(check.algorithm, algorithm);
             let mut hasher = algorithm.hasher();
@@ -790,6 +906,76 @@ mod tests {
             assert_eq!(
                 Digest::from_hash(algorithm, &hasher.finalize()).value,
                 check.value
+            );
+        }
+    }
+
+    #[test]
+    fn symlinks_keep_their_kind_and_have_their_targets_checked() {
+        let link = stored(ObjectKind::Symlink, HashAlgorithm::Blake3, b"target");
+        let (written, _, kind) = relay_metadata(
+            "link",
+            6,
+            head(Some(link.clone())),
+            Some(b"target"),
+            HashAlgorithm::Blake3,
+        )
+        .unwrap();
+        assert_eq!(kind, ObjectKind::Symlink);
+        assert_eq!(
+            Metadata::decode(written.metadata()).unwrap(),
+            Some(link.clone())
+        );
+        let changed = relay_metadata(
+            "link",
+            6,
+            head(Some(stored(
+                ObjectKind::Symlink,
+                HashAlgorithm::Blake3,
+                b"other",
+            ))),
+            Some(b"target"),
+            HashAlgorithm::Blake3,
+        )
+        .unwrap_err();
+        assert!(changed.to_string().contains("do not match"), "{changed:#}");
+        // A symlink without a stored hash gets none.
+        let mut unhashed = link;
+        unhashed.hash = None;
+        let (written, _, _) = relay_metadata(
+            "link",
+            6,
+            head(Some(unhashed)),
+            Some(b"target"),
+            HashAlgorithm::Blake3,
+        )
+        .unwrap();
+        assert!(Metadata::decode(written.metadata())
+            .unwrap()
+            .unwrap()
+            .hash
+            .is_none());
+        // syq never stores a file or symlink under a marker key, nor a
+        // directory under another.
+        for (key, kind) in [
+            ("a/", ObjectKind::File),
+            ("a/", ObjectKind::Symlink),
+            ("a", ObjectKind::Dir),
+        ] {
+            let mut metadata = stored(kind, HashAlgorithm::Blake3, b"");
+            if kind == ObjectKind::Dir {
+                metadata.hash = None;
+            }
+            assert!(
+                relay_metadata(
+                    key,
+                    0,
+                    head(Some(metadata)),
+                    Some(b""),
+                    HashAlgorithm::Blake3
+                )
+                .is_err(),
+                "{key} {kind:?}"
             );
         }
     }

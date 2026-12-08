@@ -45,6 +45,32 @@ pub(crate) fn host_bucket(host: &str) -> Option<(&str, &str)> {
     split(host)
 }
 
+/// Whether two endpoints reach the same storage service, so that buckets
+/// of the same name behind two prefixes are one bucket. No endpoint means
+/// AWS, as does an AWS S3 endpoint URL: bucket names are unique across AWS.
+/// Other URLs match when their scheme, host, port and path do.
+pub(crate) fn same_storage(a: Option<&str>, b: Option<&str>) -> bool {
+    fn service(endpoint: Option<&str>) -> Option<String> {
+        let endpoint = endpoint?;
+        let Ok(url) = url::Url::parse(endpoint) else {
+            return Some(endpoint.to_owned());
+        };
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        let aws = host == "s3.amazonaws.com"
+            || (host.ends_with(".amazonaws.com")
+                && (host.starts_with("s3.") || host.starts_with("s3-")));
+        (!aws).then(|| {
+            format!(
+                "{}://{host}:{}{}",
+                url.scheme(),
+                url.port_or_known_default().unwrap_or_default(),
+                url.path().trim_end_matches('/')
+            )
+        })
+    }
+    service(a) == service(b)
+}
+
 /// `PREFIX://BUCKET[/PATH]`, as given to `--from`, `--to` or `--on`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Endpoint {
@@ -102,7 +128,7 @@ pub(crate) struct Credentials {
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Credentials")
-            .field("access_key_id", &self.access_key_id)
+            .field("access_key_id", &"[redacted]")
             .field("secret_access_key", &"[redacted]")
             .field(
                 "session_token",
@@ -361,9 +387,11 @@ pub(crate) fn resolve(
                 None => single || prefixes.contains(&DEFAULT),
             };
             if used {
-                let header = text
-                    .parse::<Header>()
-                    .map_err(|error| anyhow::anyhow!("{name}: {text:?}: {error}"))?;
+                // Header values can be secrets, such as encryption keys.
+                let header = text.parse::<Header>().map_err(|error| {
+                    let header_name = text.split_once(':').map_or("", |(name, _)| name.trim());
+                    anyhow::anyhow!("{name}: header {header_name:?}: {error}")
+                })?;
                 headers.push((prefix, header));
             }
         }

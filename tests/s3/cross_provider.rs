@@ -29,6 +29,8 @@ struct State {
     /// Each request: method, key and query names, and notable headers.
     log: Vec<Request>,
     aborted: Vec<String>,
+    /// The bodies of CompleteMultipartUpload requests.
+    completions: Vec<String>,
     /// Requests signed with another access key.
     foreign: Vec<String>,
 }
@@ -56,6 +58,17 @@ struct Faults {
     fail_part: Option<u32>,
     /// After the first GET of this key, the object changes.
     change_after_get: Option<String>,
+    /// A ranged GET from this offset is throttled, asking for a long wait.
+    throttle_range_from: Option<usize>,
+}
+
+/// Object requests in flight across the stores that share it, and the most
+/// seen at once. Each such request takes a little while, so that requests
+/// sent together overlap.
+#[derive(Default)]
+struct Concurrency {
+    current: AtomicUsize,
+    most: AtomicUsize,
 }
 
 struct Store {
@@ -116,6 +129,14 @@ fn object_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String
 
 impl Store {
     fn start(access_key: &'static str, objects: &[Seed<'_>]) -> Self {
+        Self::start_counting(access_key, objects, None)
+    }
+
+    fn start_counting(
+        access_key: &'static str,
+        objects: &[Seed<'_>],
+        concurrency: Option<Arc<Concurrency>>,
+    ) -> Self {
         let mut state = State::default();
         for &(bucket, key, body, headers) in objects {
             state.objects.insert(
@@ -138,14 +159,16 @@ impl Store {
         listener.set_nonblocking(true).unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let (worker_state, worker_faults, stopping) = (state.clone(), faults.clone(), stop.clone());
+        let worker_concurrency = concurrency.clone();
         let worker = thread::spawn(move || {
             let mut connections = Vec::new();
             while !stopping.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((socket, _)) => {
                         let (state, faults) = (worker_state.clone(), worker_faults.clone());
+                        let concurrency = worker_concurrency.clone();
                         connections.push(thread::spawn(move || {
-                            serve_store(socket, access_key, &state, &faults)
+                            serve_store(socket, access_key, &state, &faults, concurrency.as_deref())
                         }));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -227,6 +250,7 @@ fn serve_store(
     access_key: &str,
     state: &Mutex<State>,
     faults: &Mutex<Faults>,
+    concurrency: Option<&Concurrency>,
 ) {
     socket.set_nonblocking(false).unwrap();
     socket
@@ -290,6 +314,21 @@ fn serve_store(
         return;
     }
     state.lock().unwrap().log.push(request);
+    // Count the object requests in flight while this one is answered.
+    struct InFlight<'a>(Option<&'a Concurrency>);
+    impl Drop for InFlight<'_> {
+        fn drop(&mut self) {
+            if let Some(concurrency) = self.0 {
+                concurrency.current.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+    let _in_flight = InFlight(concurrency.filter(|_| !query.contains_key("list-type")));
+    if let Some(concurrency) = _in_flight.0 {
+        let now = concurrency.current.fetch_add(1, Ordering::SeqCst) + 1;
+        concurrency.most.fetch_max(now, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(40));
+    }
     let not_found = |socket: &mut TcpStream| {
         reply(
             socket,
@@ -432,6 +471,19 @@ fn serve_store(
                     false,
                 );
                 return;
+            }
+            let throttled = faults.lock().unwrap().throttle_range_from;
+            if let (Some(from), Some(range)) = (throttled, headers.get("range")) {
+                if range.starts_with(&format!("bytes={from}-")) {
+                    reply(
+                        &mut socket,
+                        503,
+                        &[("Retry-After".into(), "15".into())],
+                        b"<Error><Code>SlowDown</Code></Error>",
+                        false,
+                    );
+                    return;
+                }
             }
             let mut fields = object_fields(&stored);
             let size = stored.body.len();
@@ -581,6 +633,7 @@ fn serve_store(
         }
         "POST" if query.contains_key("uploadId") => {
             let xml = String::from_utf8(body).unwrap();
+            state.lock().unwrap().completions.push(xml.clone());
             let numbers: Vec<u32> = xml
                 .split("<PartNumber>")
                 .skip(1)
@@ -1320,4 +1373,477 @@ fn unconfigured_prefixes_and_ambiguous_options_are_refused() {
         );
     }
     assert!(source.log().is_empty() && destination.log().is_empty());
+}
+
+fn base64_sha256(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(bytes))
+}
+
+#[test]
+fn moves_between_prefixes_remove_sources_with_the_settings_the_copy_used() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let seeds: [Seed<'_>; 3] = [
+        ("data", "logs/a.txt", b"alpha", &[]),
+        ("data", "logs/sub/b.txt", b"bravo", &[]),
+        ("data", "keep.txt", b"keep", &[]),
+    ];
+    // Options naming the destination's prefix do not reach the removal,
+    // which names only the source's.
+    let source = Store::start("source-key", &seeds);
+    let destination = Store::start("destination-key", &[]);
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let output = command
+        .args([
+            "mv",
+            "--no-progress",
+            "--from",
+            "src://data",
+            "--src-dir",
+            "logs",
+        ])
+        .args(["--to", "dst://backup", "--into", "moved"])
+        .args(["--s3-region", "src=us-east-1", "--s3-region", "dst=auto"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(source.keys("data"), BTreeSet::from(["keep.txt".to_owned()]));
+    assert_eq!(
+        destination.keys("backup"),
+        BTreeSet::from(["moved/logs/a.txt", "moved/logs/sub/b.txt"].map(String::from))
+    );
+    source.assert_only_own_credentials();
+    destination.assert_only_own_credentials();
+
+    // Unprefixed variables that configure s3:// in the copy must not
+    // configure the source's prefix in the removal, which names only it:
+    // here they would replace the source profile's keys with another
+    // account's.
+    let source = Store::start("source-key", &seeds);
+    let aws = Store::start("aws-key", &[]);
+    let config = temp.path().join("aws-config");
+    std::fs::write(
+        &config,
+        "[profile source-account]\naws_access_key_id = source-key\naws_secret_access_key = source-secret\n",
+    )
+    .unwrap();
+    let output = syq(temp.path())
+        .env("AWS_CONFIG_FILE", &config)
+        .env(
+            "SYQ_S3_ENDPOINT",
+            format!("src={}|{}", source.address, aws.address),
+        )
+        .env("SYQ_S3_REGION", "us-east-1")
+        .env("SYQ_S3_ACCESS_KEY_ID", "aws-key")
+        .env("SYQ_S3_SECRET_ACCESS_KEY", "YXdzLXNlY3JldA==")
+        .env("SYQ_S3_PROFILE", "src=source-account")
+        .args([
+            "mv",
+            "--no-progress",
+            "--from",
+            "src://data",
+            "--src-dir",
+            "logs",
+        ])
+        .args(["--to", "s3://backup", "--into", "moved"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(source.keys("data"), BTreeSet::from(["keep.txt".to_owned()]));
+    assert_eq!(
+        aws.keys("backup"),
+        BTreeSet::from(["moved/logs/a.txt", "moved/logs/sub/b.txt"].map(String::from))
+    );
+    source.assert_only_own_credentials();
+    aws.assert_only_own_credentials();
+}
+
+#[test]
+fn two_prefixes_naming_one_bucket_cannot_overlap() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let store = Store::start(
+        "one-key",
+        &[
+            ("data", "logs/a.txt", b"alpha", &[]),
+            ("data", "logs/b.txt", b"bravo", &[]),
+        ],
+    );
+    let run = |args: &[&str]| {
+        syq(temp.path())
+            .env(
+                "SYQ_S3_ENDPOINT",
+                format!("a={}|b={}/", store.address, store.address),
+            )
+            .env("SYQ_S3_ACCESS_KEY_ID", "a=one-key|b=one-key")
+            .env("SYQ_S3_SECRET_ACCESS_KEY", "a=c2VjcmV0|b=c2VjcmV0")
+            .args(args)
+            .capture_output()
+            .unwrap()
+    };
+    let before = store.keys("data");
+    for args in [
+        &[
+            "cp",
+            "--no-progress",
+            "--from",
+            "a://data/logs",
+            "--to",
+            "b://data/logs/inner",
+        ][..],
+        &[
+            "cp",
+            "--no-progress",
+            "--from",
+            "a://data",
+            "logs",
+            "--to",
+            "b://data",
+            "--into",
+            "logs",
+            "--prune",
+        ],
+        &[
+            "mv",
+            "--no-progress",
+            "--from",
+            "a://data",
+            "--src-dir",
+            "logs",
+            "--to",
+            "b://data",
+            "--into",
+            "logs/inner",
+        ],
+    ] {
+        let output = run(args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            output_text(&output).contains("overlap"),
+            "{args:?}: {}",
+            output_text(&output)
+        );
+        assert_eq!(store.keys("data"), before, "{args:?}");
+    }
+    assert!(
+        !store.log().iter().any(Request::writes),
+        "{:?}",
+        store.log()
+    );
+    // Keys that do not overlap still copy, within the one bucket.
+    let output = run(&[
+        "cp",
+        "--no-progress",
+        "--from",
+        "a://data/logs",
+        "--to",
+        "b://data/copy",
+    ]);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(store.object("data", "copy/a.txt").unwrap().body, b"alpha");
+}
+
+#[test]
+fn profiles_of_other_prefixes_never_take_credentials_from_the_aws_environment() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = Store::start("source-key", &[("data", "a.txt", b"alpha", &[])]);
+    let config = temp.path().join("aws-config");
+    std::fs::write(
+        &config,
+        "[profile ambient]\ncredential_source = Environment\nrole_arn = arn:aws:iam::123456789012:role/copy\n\
+         [profile chained]\nsource_profile = ambient\nrole_arn = arn:aws:iam::123456789012:role/copy\n",
+    )
+    .unwrap();
+    for profile in ["src=ambient", "src=chained"] {
+        let output = syq(temp.path())
+            .env("AWS_CONFIG_FILE", &config)
+            .env("AWS_ACCESS_KEY_ID", "source-key")
+            .env("AWS_SECRET_ACCESS_KEY", "source-secret")
+            .env("SYQ_S3_ENDPOINT", format!("src={}", source.address))
+            .args(["ls", "--on", "src://data", "--s3-profile", profile])
+            .capture_output()
+            .unwrap();
+        assert!(!output.status.success(), "{profile}");
+        assert!(
+            output_text(&output).contains("credential_source = Environment"),
+            "{profile}: {}",
+            output_text(&output)
+        );
+    }
+    assert!(source.log().is_empty());
+}
+
+#[test]
+fn transfer_checks_send_checksums_and_choose_the_stored_hash() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let big = big();
+    let source = source_store(&big);
+    let destination = Store::start("destination-key", &[]);
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let output = command
+        .args([
+            "cp",
+            "--no-progress",
+            "--performance-tuning",
+            "s3-part-size=5M",
+        ])
+        .args(["--integrity-checking=transfer=sha256"])
+        .args([
+            "--from",
+            "src://data/logs",
+            "a.txt",
+            "big.bin",
+            "--to",
+            "dst://backup",
+        ])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let log = destination.log();
+    let put = log
+        .iter()
+        .find(|r| r.method == "PUT" && r.key == "a.txt")
+        .unwrap();
+    assert_eq!(
+        put.headers["x-amz-checksum-sha256"],
+        base64_sha256(b"alpha")
+    );
+    let stored = destination.object("backup", "a.txt").unwrap();
+    let metadata = syq_metadata(&stored);
+    assert_eq!(metadata["hash-algorithm"], "sha256");
+    let sha256: String = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(b"alpha")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    assert_eq!(metadata["hash"], sha256);
+    let start = log
+        .iter()
+        .find(|r| r.method == "POST" && r.query.contains_key("uploads"))
+        .unwrap();
+    assert_eq!(start.headers["x-amz-checksum-algorithm"], "SHA256");
+    let parts: Vec<_> = log
+        .iter()
+        .filter(|r| r.query.contains_key("partNumber"))
+        .collect();
+    assert_eq!(parts.len(), 3);
+    for part in parts {
+        let number: usize = part.query["partNumber"].parse().unwrap();
+        let start = (number - 1) * 5 * 1024 * 1024;
+        let end = (start + 5 * 1024 * 1024).min(big.len());
+        assert_eq!(
+            part.headers["x-amz-checksum-sha256"],
+            base64_sha256(&big[start..end]),
+            "part {number}"
+        );
+    }
+    let completion = destination.state.lock().unwrap().completions[0].clone();
+    assert_eq!(
+        completion.matches("<ChecksumSHA256>").count(),
+        3,
+        "{completion}"
+    );
+    assert!(destination.object("backup", "big.bin").unwrap().body == big);
+}
+
+#[test]
+fn one_request_ceiling_covers_both_services() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let keys: Vec<String> = (0..16).map(|i| format!("small/{i:02}")).collect();
+    let seeds: Vec<Seed<'_>> = keys
+        .iter()
+        .map(|key| ("data", key.as_str(), &b"tiny"[..], &[][..]))
+        .collect();
+    let copy = |limit: Option<&str>| {
+        let concurrency = Arc::new(Concurrency::default());
+        let source = Store::start_counting("source-key", &seeds, Some(concurrency.clone()));
+        let destination = Store::start_counting("destination-key", &[], Some(concurrency.clone()));
+        let mut command = syq(temp.path());
+        configure(&mut command, &source, &destination);
+        let output = command
+            .args([
+                "cp",
+                "--no-progress",
+                "--from",
+                "src://data/small",
+                "--to",
+                "dst://backup",
+            ])
+            .args(limit.map(|limit| format!("--resource-limits=s3-requests={limit}")))
+            .capture_output()
+            .unwrap();
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert_eq!(destination.keys("backup").len(), 16);
+        concurrency.most.load(Ordering::SeqCst)
+    };
+    // Without a ceiling, reads and writes overlap freely.
+    assert!(copy(None) > 2);
+    let most = copy(Some("2"));
+    assert!(most <= 2, "{most} requests at once across both services");
+}
+
+#[test]
+fn cancelling_during_a_retry_wait_aborts_the_multipart_upload() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let big = big();
+    let source = source_store(&big);
+    let destination = Store::start("destination-key", &[]);
+    // The second part's read is throttled with a 15-second Retry-After.
+    source.faults.lock().unwrap().throttle_range_from = Some(5 * 1024 * 1024);
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let mut child = command
+        .env("SYQ_S3_RETRIES", "src=3|dst=0")
+        .args([
+            "cp",
+            "--no-progress",
+            "--performance-tuning",
+            "s3-part-size=5M",
+        ])
+        .args([
+            "--from",
+            "src://data/logs",
+            "big.bin",
+            "--to",
+            "dst://backup",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn_guarded()
+        .unwrap();
+    let throttled = || {
+        source.log().iter().any(|r| {
+            r.headers
+                .get("range")
+                .is_some_and(|range| range.starts_with("bytes=5242880-"))
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !throttled() && std::time::Instant::now() < deadline {
+        assert!(child.try_wait().unwrap().is_none(), "the copy ended early");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(throttled(), "the second part was never read");
+    // Let the copy settle into its wait before interrupting it.
+    thread::sleep(Duration::from_millis(300));
+    let interrupted = std::time::Instant::now();
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if interrupted.elapsed() > Duration::from_secs(10) {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    if status.is_none() {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("the copy kept waiting after it was interrupted");
+    }
+    assert!(!status.unwrap().success());
+    assert!(interrupted.elapsed() < Duration::from_secs(8));
+    let state = destination.state.lock().unwrap();
+    assert_eq!(state.aborted, ["big.bin"]);
+    assert!(state.uploads.is_empty());
+    assert!(!state.objects.keys().any(|(_, key)| key == "big.bin"));
+}
+
+#[test]
+fn copied_symlinks_report_their_kind() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let link: &[(&str, &str)] = &[
+        ("x-amz-meta-syq-format", "1"),
+        ("x-amz-meta-syq-kind", "symlink"),
+        ("x-amz-meta-syq-mode", "511"),
+        ("x-amz-meta-syq-uid", "1000"),
+        ("x-amz-meta-syq-gid", "1000"),
+        ("x-amz-meta-syq-mtime", "1700000000"),
+        ("x-amz-meta-syq-mtime-nsec", "0"),
+    ];
+    let source = Store::start(
+        "source-key",
+        &[
+            ("data", "tree/link", b"target", link),
+            ("data", "tree/file", b"contents", &[]),
+        ],
+    );
+    let destination = Store::start("destination-key", &[]);
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let output = command
+        .args(["cp", "--no-progress", "--results", "results.jsonl"])
+        .args(["--from", "src://data/tree", "--to", "dst://backup/tree"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let records = parsed_results(temp.path());
+    let kind = |dst: &str| {
+        records
+            .iter()
+            .find(|r| r["type"] == "operation_result" && r["dst"]["value"] == dst)
+            .map(|r| (r["kind"].clone(), r["action"].clone()))
+            .unwrap_or_else(|| panic!("{dst}: {records:?}"))
+    };
+    assert_eq!(
+        kind("tree/link"),
+        ("symlink".into(), "create_symlink".into())
+    );
+    assert_eq!(kind("tree/file"), ("file".into(), "transfer_file".into()));
+    assert_eq!(
+        syq_metadata(&destination.object("backup", "tree/link").unwrap())["kind"],
+        "symlink"
+    );
+}
+
+#[test]
+fn parts_beyond_the_memory_budget_are_refused() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = source_store(b"");
+    let destination = Store::start("destination-key", &[]);
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let output = command
+        .args([
+            "cp",
+            "--no-progress",
+            "--performance-tuning",
+            "s3-part-size=2G",
+        ])
+        .args(["--from", "src://data/logs", "--to", "dst://backup"])
+        .capture_output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        output_text(&output).contains("set s3-part-size to at most 1G"),
+        "{}",
+        output_text(&output)
+    );
+    assert!(destination.log().is_empty());
+}
+
+#[test]
+fn map_takes_the_contents_of_a_bucket_path() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = source_store(b"");
+    let destination = Store::start("destination-key", &[]);
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let output = command
+        .args(["map", "--from", "src://data/logs/sub"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let entries: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["dst"]["value"], "b.txt");
 }

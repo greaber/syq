@@ -2796,28 +2796,12 @@ fn take_storage_path(endpoint: &mut Option<String>) -> Result<Option<String>> {
 /// without source operands, and `-C PATH` with them; `--to
 /// PREFIX://BUCKET/PATH` is `--to PREFIX://BUCKET --into PATH`.
 fn apply_copy_storage_paths(copy: &mut NativeCopyFields) -> Result<()> {
-    if let Some(path) = take_storage_path(&mut copy.selection.from)? {
-        let bucket = copy.selection.from.clone().unwrap_or_default();
-        let source = &mut copy.selection.source;
-        if source.cwd.is_some() || source.root.is_some() {
-            bail!(
-                "--from {bucket}/{path} already sets the key prefix {path:?}; pass -C or --root with --from {bucket} instead"
-            );
-        }
-        if !source.srcs_in.is_empty() {
-            bail!(
-                "--from {bucket}/{path} already selects the contents of {path:?}; pass --srcs-in with --from {bucket} instead"
-            );
-        }
-        let operands = source.selectors().iter().any(|paths| !paths.is_empty())
-            || copy.mapping.is_some()
-            || copy.src_fd.is_some();
-        if operands {
-            source.cwd = Some(path.into());
-        } else {
-            source.srcs_in.push(path.into());
-        }
-    }
+    let other_operands = copy.mapping.is_some() || copy.src_fd.is_some();
+    apply_source_storage_path(
+        &mut copy.selection.from,
+        &mut copy.selection.source,
+        other_operands,
+    )?;
     if let Some(path) = take_storage_path(&mut copy.to)? {
         let bucket = copy.to.clone().unwrap_or_default();
         if let Some((option, _)) = PLACEMENT_OPTIONS
@@ -2831,6 +2815,36 @@ fn apply_copy_storage_paths(copy: &mut NativeCopyFields) -> Result<()> {
             );
         }
         copy.into = Some(path.into());
+    }
+    Ok(())
+}
+
+/// `--from PREFIX://BUCKET/PATH` is `--from PREFIX://BUCKET --srcs-in PATH`
+/// without source operands, and `-C PATH` with them, which include
+/// `other_operands`.
+fn apply_source_storage_path(
+    endpoint: &mut Option<String>,
+    source: &mut NativeSourceArgs,
+    other_operands: bool,
+) -> Result<()> {
+    let Some(path) = take_storage_path(endpoint)? else {
+        return Ok(());
+    };
+    let bucket = endpoint.clone().unwrap_or_default();
+    if source.cwd.is_some() || source.root.is_some() {
+        bail!(
+            "--from {bucket}/{path} already sets the key prefix {path:?}; pass -C or --root with --from {bucket} instead"
+        );
+    }
+    if !source.srcs_in.is_empty() {
+        bail!(
+            "--from {bucket}/{path} already selects the contents of {path:?}; pass --srcs-in with --from {bucket} instead"
+        );
+    }
+    if other_operands || source.selectors().iter().any(|paths| !paths.is_empty()) {
+        source.cwd = Some(path.into());
+    } else {
+        source.srcs_in.push(path.into());
     }
     Ok(())
 }
@@ -3214,12 +3228,7 @@ fn parse_native_map(argv: &[OsString]) -> Result<Args> {
         .try_get_matches_from(full_argv)
         .unwrap_or_else(|error| crate::output::exit_with(error));
     let mut parsed = NativeMapCommand::from_arg_matches(&matches)?;
-    apply_base_storage_path(
-        &mut parsed.from,
-        &mut parsed.source.cwd,
-        parsed.source.root.is_some(),
-        "--from",
-    )?;
+    apply_source_storage_path(&mut parsed.from, &mut parsed.source, false)?;
 
     // Keep `-C` out of selector paths so emitted `src` values stay relative
     // to it; the walk joins it back.

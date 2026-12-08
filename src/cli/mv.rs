@@ -216,14 +216,9 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
     ];
     // The removal runs where the sources are; `syq rm` refuses connection
     // options for a local endpoint, so they go along only with a remote one.
+    // A bucket's settings go in the environment (`removal_environment`).
     match request.from() {
-        Some(from) if crate::s3::prefix::is_storage(from) => ids.extend([
-            ("s3_endpoint", "s3-endpoint"),
-            ("s3_region", "s3-region"),
-            ("s3_profile", "s3-profile"),
-            ("s3_header", "s3-header"),
-            ("s3_retries", "s3-retries"),
-        ]),
+        Some(from) if crate::s3::prefix::is_storage(from) => {}
         Some(_) => {
             // Toward a bucket, --auth-from @NAME authorizes only the
             // bucket: the copy reaches the server with this machine's own
@@ -254,6 +249,94 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
         &ids,
     ));
     forwarded
+}
+
+/// The `SYQ_S3_*` variables for the `syq rm` that removes the sources from
+/// a bucket: the settings the copy resolved for the source's prefix, each
+/// naming that prefix, and nothing else. The removal names one prefix where
+/// the copy may name two, so it must not resolve the command's options and
+/// variables again: an entry without a prefix that applied only to `s3://`
+/// in the copy would apply to the source's prefix too, and an option for the
+/// destination's prefix would be refused. Values stay out of the command
+/// line, where other users could read keys.
+pub(crate) fn removal_environment(
+    request: &Request,
+) -> Result<Vec<(&'static str, Option<String>)>> {
+    const VARIABLES: [&str; 9] = [
+        "SYQ_S3_ENDPOINT",
+        "SYQ_S3_REGION",
+        "SYQ_S3_PROFILE",
+        "SYQ_S3_RETRIES",
+        "SYQ_S3_HEADER",
+        "SYQ_S3_WRITE_HEADER",
+        "SYQ_S3_ACCESS_KEY_ID",
+        "SYQ_S3_SECRET_ACCESS_KEY",
+        "SYQ_S3_SESSION_TOKEN",
+    ];
+    let Some(options) = request
+        .copy
+        .storage
+        .options
+        .as_ref()
+        .filter(|_| request.from().is_some_and(crate::s3::prefix::is_storage))
+    else {
+        return Ok(Vec::new());
+    };
+    let service = match &options.source_service {
+        Some(service) => (**service).clone(),
+        None => crate::s3::prefix::Service {
+            prefix: options.prefix.clone(),
+            endpoint: options.endpoint.clone(),
+            region: options.region.clone(),
+            profile: options.profile.clone(),
+            headers: options.headers.clone(),
+            write_headers: Vec::new(),
+            retries: Some(options.retries),
+            credentials: options.credentials.clone(),
+        },
+    };
+    let prefix = &service.prefix;
+    let scoped = |value: &str| -> Result<String> {
+        anyhow::ensure!(
+            !value.contains('|'),
+            "syq mv cannot pass an S3 setting for {prefix}:// that contains | to its removal; run syq cp and then syq rm"
+        );
+        Ok(format!("{prefix}={value}"))
+    };
+    let mut values: std::collections::BTreeMap<&str, String> = Default::default();
+    let mut set = |name, value: Option<String>| -> Result<()> {
+        if let Some(value) = value {
+            values.insert(name, scoped(&value)?);
+        }
+        Ok(())
+    };
+    set("SYQ_S3_ENDPOINT", service.endpoint.clone())?;
+    set("SYQ_S3_REGION", service.region.clone())?;
+    set("SYQ_S3_PROFILE", service.profile.clone())?;
+    set("SYQ_S3_RETRIES", service.retries.map(|n| n.to_string()))?;
+    if let Some(credentials) = &service.credentials {
+        set(
+            "SYQ_S3_ACCESS_KEY_ID",
+            Some(credentials.access_key_id.clone()),
+        )?;
+        set(
+            "SYQ_S3_SECRET_ACCESS_KEY",
+            Some(credentials.secret_access_key.clone()),
+        )?;
+        set("SYQ_S3_SESSION_TOKEN", credentials.session_token.clone())?;
+    }
+    let headers = service
+        .headers
+        .iter()
+        .map(|crate::s3::Header(name, value)| scoped(&format!("{name}: {value}")))
+        .collect::<Result<Vec<_>>>()?;
+    if !headers.is_empty() {
+        values.insert("SYQ_S3_HEADER", headers.join("|"));
+    }
+    Ok(VARIABLES
+        .into_iter()
+        .map(|name| (name, values.remove(name)))
+        .collect())
 }
 
 #[cfg(test)]
@@ -328,6 +411,88 @@ mod tests {
             to_bucket_default.contains(&"--auth-from=ssh".to_owned()),
             "{to_bucket_default:?}"
         );
+    }
+
+    /// The removal gets the settings the copy resolved for the source's
+    /// prefix, each naming it, and none of the command's own options or
+    /// variables, which it would resolve for one prefix rather than two.
+    #[test]
+    fn the_removal_takes_only_the_source_settings_the_copy_resolved() {
+        let request = request(&[
+            "--from",
+            "src://data",
+            "--src-dir",
+            "logs",
+            "--to",
+            "dst://backup",
+            "--into",
+            "moved",
+            "--s3-profile",
+            "src=source-account",
+            "--s3-profile",
+            "dst=destination-account",
+            "--s3-region",
+            "src=us-east-1",
+            "--s3-region",
+            "dst=auto",
+            "--s3-header",
+            "src=X-Source: 1",
+            "--s3-retries",
+            "dst=3",
+        ])
+        .unwrap();
+        let arguments = removal_arguments(&request);
+        assert!(
+            !arguments
+                .iter()
+                .any(|argument| argument.to_string_lossy().starts_with("--s3-")),
+            "{arguments:?}"
+        );
+        let environment: std::collections::BTreeMap<_, _> =
+            removal_environment(&request).unwrap().into_iter().collect();
+        assert_eq!(
+            environment.len(),
+            9,
+            "every SYQ_S3_ variable is set or removed"
+        );
+        assert_eq!(
+            environment["SYQ_S3_PROFILE"].as_deref(),
+            Some("src=source-account")
+        );
+        assert_eq!(
+            environment["SYQ_S3_REGION"].as_deref(),
+            Some("src=us-east-1")
+        );
+        assert_eq!(
+            environment["SYQ_S3_HEADER"].as_deref(),
+            Some("src=x-source: 1")
+        );
+        // The source's retries were not set; neither are the destination's.
+        for removed in [
+            "SYQ_S3_ENDPOINT",
+            "SYQ_S3_RETRIES",
+            "SYQ_S3_WRITE_HEADER",
+            "SYQ_S3_ACCESS_KEY_ID",
+            "SYQ_S3_SECRET_ACCESS_KEY",
+            "SYQ_S3_SESSION_TOKEN",
+        ] {
+            assert_eq!(environment[removed], None, "{removed}");
+        }
+        // A local source's removal needs no storage settings.
+        let local = request_from(&[
+            "tree",
+            "--to",
+            "dst://backup",
+            "--into",
+            "moved",
+            "--s3-profile",
+            "dst=one",
+        ]);
+        assert!(removal_environment(&local).unwrap().is_empty());
+    }
+
+    fn request_from(arguments: &[&str]) -> Request {
+        request(arguments).unwrap()
     }
 
     /// Sources in a bucket would need the receiving machine's approval three

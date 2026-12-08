@@ -980,3 +980,32 @@ async fn quick_checks_beside_long_transfers_do_not_drive_growth() {
     assert!(peak < 256, "{peak}");
     assert!(rate >= 0.8 * 2048.0 * mib, "{}", rate / mib);
 }
+
+/// Budgets that share a ceiling admit no more requests together than it
+/// allows, each still within its own limit.
+#[tokio::test]
+async fn budgets_sharing_a_ceiling_stay_within_it_together() {
+    let shared = Arc::new(tokio::sync::Semaphore::new(3));
+    let (a, b) = (
+        Arc::new(Budget::new(Some(2), None)),
+        Arc::new(Budget::new(Some(2), None)),
+    );
+    a.share(shared.clone());
+    b.share(shared.clone());
+    let first = [a.acquire().await, a.acquire().await, b.acquire().await];
+    assert_eq!(shared.available_permits(), 0);
+    let waiting = tokio::spawn({
+        let b = b.clone();
+        async move { b.acquire().await }
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !waiting.is_finished(),
+        "a fourth request waits for the shared ceiling"
+    );
+    drop(first);
+    let fourth = waiting.await.unwrap();
+    assert_eq!(shared.available_permits(), 2);
+    drop(fourth);
+    assert_eq!(shared.available_permits(), 3);
+}

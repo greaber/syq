@@ -73,12 +73,17 @@ pub(crate) fn receiving_machine(args: &crate::cli::Args) -> Option<&str> {
     }
 }
 
-/// A signer for [`request`], using this machine's storage credentials.
-pub(crate) fn signer(request: Request) -> Result<Signer> {
+/// A signer for [`request`], using this machine's storage credentials:
+/// `credentials` from its `SYQ_S3_*` variables, or else its AWS
+/// configuration.
+pub(crate) fn signer(
+    request: Request,
+    credentials: Option<crate::s3::prefix::Credentials>,
+) -> Result<Signer> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(Signer::new(request))
+        .block_on(Signer::with_credentials(request, credentials))
         .context("prepare to sign the server's storage requests with this machine's credentials")
 }
 

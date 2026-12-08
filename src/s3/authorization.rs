@@ -518,6 +518,16 @@ pub(crate) struct Signer {
 }
 impl Signer {
     pub(crate) async fn new(request: Request) -> Result<Self> {
+        Self::with_credentials(request, None).await
+    }
+
+    /// Like [`Self::new`], signing with `credentials` when given: the access
+    /// keys the signing machine's own `SYQ_S3_*` variables hold, which a
+    /// request never carries between machines.
+    pub(crate) async fn with_credentials(
+        request: Request,
+        credentials: Option<super::prefix::Credentials>,
+    ) -> Result<Self> {
         use aws_credential_types::provider::ProvideCredentials;
         request.validate()?;
         let mut options = super::Options {
@@ -537,7 +547,7 @@ impl Signer {
             directory_markers: super::DirectoryMarkers::default(),
             extra_destination_paths: Vec::new(),
             prefix: super::prefix::DEFAULT.into(),
-            credentials: None,
+            credentials,
             source_service: None,
         };
         let (client, credentials) =

@@ -354,16 +354,36 @@ impl Engine {
             "only s3:// buckets can be used with --auth-from"
         );
         let source = match options.for_source() {
-            Some(source_options) => Some(
-                cross_copy::Source::connect(source_options, &args, &progress, uploads.clone())
-                    .await?,
-            ),
+            Some(source_options) => {
+                // Each part of a copy between services is held in memory.
+                anyhow::ensure!(
+                    options.automatic_part_size || options.part_size <= cross_copy::BUFFER_BYTES,
+                    "copies between services hold each part in memory; set s3-part-size to at most 1G"
+                );
+                Some(
+                    cross_copy::Source::connect(source_options, &args, &progress, uploads.clone())
+                        .await?,
+                )
+            }
             None => None,
         };
+        let tuning = super::tuning::Tuning::new(&options, &args, control, outage.clone());
+        // The two services' requests count against one ceiling together.
+        if let (Some(source), Some(ceiling)) = (
+            &source,
+            args.transfer
+                .resource_limits
+                .as_ref()
+                .and_then(|limits| limits.s3_requests),
+        ) {
+            let shared = Arc::new(tokio::sync::Semaphore::new(ceiling));
+            tuning.requests.share(shared.clone());
+            source.tuning.requests.share(shared);
+        }
         super::diagnostics::elapsed(setup, "client_setup", 0);
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
         Ok(Arc::new(Self {
-            tuning: super::tuning::Tuning::new(&options, &args, control, outage.clone()),
+            tuning,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_wake: tokio::sync::Notify::new(),
             uploads,
@@ -441,6 +461,7 @@ impl Engine {
             retries: self.options.retries,
             content_md5: &self.content_md5,
             outage: Some(&self.outage),
+            cancel: Some((&self.cancelled, &self.cancel_wake)),
         }
     }
 
@@ -2327,8 +2348,14 @@ impl Engine {
         let retain_times = !self.options.route.between_buckets()
             && self.args.selection.expressions.uses_source_s3_time();
         let mut claims = BTreeMap::new();
-        let same_bucket = self.options.route.is_server_copy()
-            && self.options.route.source_bucket() == Some(self.options.bucket.as_str());
+        // Two prefixes can name one bucket of one service. The clients know
+        // the endpoints they actually reach.
+        let same_bucket = self.options.route.source_bucket() == Some(self.options.bucket.as_str())
+            && (self.options.route.is_server_copy()
+                || super::prefix::same_storage(
+                    self.source_endpoint(),
+                    self.options.endpoint.as_deref(),
+                ));
         let mut copy_sources = Vec::new();
         let mut copy_targets = Vec::new();
         // Keep selector order for claims, but overlap bounded source metadata reads.

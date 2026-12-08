@@ -270,6 +270,34 @@ impl Options {
         self.prefix == prefix::DEFAULT
     }
 
+    /// Whether a copy between two prefixes may read and write one bucket,
+    /// as far as the settings show before connecting: their endpoints
+    /// reach the same service and the buckets have one name. For `s3://`
+    /// without an endpoint of its own, the AWS environment's counts.
+    pub fn source_may_share_bucket(&self) -> bool {
+        let (Some(service), Some(source_bucket)) =
+            (self.source_service.as_deref(), self.route.source_bucket())
+        else {
+            return false;
+        };
+        let endpoint = |prefix: &str, endpoint: Option<&str>| {
+            endpoint.map(str::to_owned).or_else(|| {
+                (prefix == prefix::DEFAULT)
+                    .then(|| {
+                        std::env::var("AWS_ENDPOINT_URL_S3")
+                            .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
+                            .ok()
+                    })
+                    .flatten()
+            })
+        };
+        source_bucket == self.bucket
+            && prefix::same_storage(
+                endpoint(&service.prefix, service.endpoint.as_deref()).as_deref(),
+                endpoint(&self.prefix, self.endpoint.as_deref()).as_deref(),
+            )
+    }
+
     pub fn is_tigris(&self) -> bool {
         self.endpoint
             .as_deref()

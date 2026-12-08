@@ -357,4 +357,67 @@ fn invalid_variable_values_are_reported_for_used_prefixes() {
     };
     let debug = format!("{credentials:?}");
     assert!(!debug.contains("hidden"), "{debug}");
+    let credentials = Credentials {
+        access_key_id: "hidden-key".into(),
+        ..credentials
+    };
+    let debug = format!("{credentials:?}");
+    assert!(!debug.contains("hidden"), "{debug}");
+    // A header's value can be a secret, such as an encryption key; an error
+    // names the variable and the header only.
+    let secret = env(&[(
+        "SYQ_S3_HEADER",
+        "x-amz-server-side-encryption-customer-key: hidden-value\u{1}",
+    )]);
+    let error = resolve(&Given::default(), &["s3"], &secret)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("SYQ_S3_HEADER: header \"x-amz-server-side-encryption-customer-key\""),
+        "{error}"
+    );
+    assert!(!error.contains("hidden"), "{error}");
+}
+
+#[test]
+fn endpoints_reach_one_service_when_their_urls_agree() {
+    for (a, b, same) in [
+        (None, None, true),
+        (None, Some("https://s3.amazonaws.com"), true),
+        (Some("https://s3.us-west-2.amazonaws.com/"), None, true),
+        (Some("https://s3-fips.us-east-1.amazonaws.com"), None, true),
+        (
+            Some("https://ACCOUNT.r2.cloudflarestorage.com"),
+            Some("https://account.r2.cloudflarestorage.com/"),
+            true,
+        ),
+        (
+            Some("http://127.0.0.1:9000"),
+            Some("http://127.0.0.1:9000/"),
+            true,
+        ),
+        (
+            Some("https://minio.example"),
+            Some("https://minio.example:443"),
+            true,
+        ),
+        (
+            Some("http://127.0.0.1:9000"),
+            Some("http://127.0.0.1:9001"),
+            false,
+        ),
+        (
+            Some("https://a.r2.cloudflarestorage.com"),
+            Some("https://b.r2.cloudflarestorage.com"),
+            false,
+        ),
+        (Some("https://minio.example"), None, false),
+        (
+            Some("https://minio.example/one"),
+            Some("https://minio.example/two"),
+            false,
+        ),
+    ] {
+        assert_eq!(same_storage(a, b), same, "{a:?} {b:?}");
+    }
 }

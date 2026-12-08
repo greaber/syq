@@ -70,8 +70,10 @@ A prefix other than `s3` uses only its own settings. Nothing from the AWS
 environment variables or default profile reaches it, so one command can copy
 between `s3://` and `r2://` with different credentials for each. Such a
 prefix needs credentials: access keys, or a profile selected with
-`--s3-profile r2=NAME`, of which syq reads only the credentials and region.
-Syq refuses a prefix with neither before sending any request.
+`--s3-profile r2=NAME`, of which syq reads only the credentials and region; a
+profile that takes its credentials from the environment
+(`credential_source = Environment`) is refused. Syq refuses a prefix with
+neither before sending any request.
 
 | Variable | Option | Setting |
 |---|---|---|
@@ -279,17 +281,18 @@ When the buckets have different prefixes, as in
 own credentials, endpoint, region, retries and request limit, and syq copies
 each object through the machine where it runs. The data crosses that
 machine's network twice but never touches its disk, and at most 1 GiB of it is
-in memory at once.
+in memory at once. `--resource-limits s3-requests=N` limits both services'
+requests together.
 
 ```sh
 syq cp --from s3://data/logs --to r2://backup/logs
 ```
 
 An object of up to one part (16 MiB unless you set
-`--performance-tuning s3-part-size=SIZE`) takes one GET and one PUT. Larger
-objects go in parts. Each part's read names the ETag of the source object's
-first, so an object that changes during the copy fails rather than mixing
-versions, and a failed copy aborts its multipart upload.
+`--performance-tuning s3-part-size=SIZE`, at most `1G`) takes one GET and one
+PUT. Larger objects go in parts. Each part's read names the ETag of the source
+object's first, so an object that changes during the copy fails rather than
+mixing versions, and a failed or interrupted copy aborts its multipart upload.
 
 The destination keeps the source's user metadata and content headers; tags
 and storage class are copied only when selected with `--copy-metadata`. Syq
@@ -297,7 +300,9 @@ also stores its own metadata with each object: the source's, or for an object
 without it, the source's Last-Modified time as its modification time. An
 object copied in one request also gets the hash of its contents, checked
 against a hash the source stores; a larger object keeps the source's hash,
-checked as its parts arrive.
+checked as its parts arrive. With `--integrity-checking transfer=ALGORITHM`,
+each request also sends a checksum of what it writes for the destination to
+check, and a new hash uses that algorithm.
 
 A rerun compares objects without reading them. Matching sizes and stored
 modification times count as unchanged, as do syq's stored hashes or the
@@ -306,6 +311,10 @@ compute them alike. `--hash` counts only the hashes and checksums and copies
 the object again otherwise. A destination object the listing shows absent needs
 no HEAD request; an existing one of the same size needs one at each end.
 Mappings with expected hashes and `--auth-from` are unsupported here.
+
+Two prefixes can name one bucket, when their endpoints reach the same service.
+Syq then refuses source and destination keys that overlap, as for buckets with
+one prefix.
 
 ## Copy between a server and a bucket
 
