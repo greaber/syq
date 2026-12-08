@@ -83,7 +83,7 @@ pub(super) fn one_line(message: &str) -> String {
 }
 
 pub(super) fn interface_option<'a>(args: &Args, native: &'a str, rsync: &'a str) -> &'a str {
-    if args.interface == Interface::Rsync {
+    if args.native.interface == Interface::Rsync {
         rsync
     } else {
         native
@@ -125,7 +125,7 @@ pub(super) fn print_remote_control_diagnostics(spec: &RemoteSpec, args: &Args) {
         if let Some(version) = crate::conn::openssh_version(&spec.rsh[0]) {
             crate::output::diagnostic!("  ssh client: {version}");
         }
-        let helper_mode = remote_helper_mode(spec, args.interface);
+        let helper_mode = remote_helper_mode(spec, args.native.interface);
         // The wire preamble already required the helper's build to match ours.
         crate::output::diagnostic!("  helper: {} ({helper_mode})", crate::identity::build());
     }
@@ -210,10 +210,10 @@ pub(super) fn print_remote_diagnostics(spec: &RemoteSpec, args: &Args) {
             }
         }
     }
-    if args.transfer_integrity {
+    if args.hashing.transfer_integrity {
         crate::output::diagnostic!(
             "  payload checks: {}",
-            args.transfer_hash_type.unwrap_or_default().as_str()
+            args.hashing.transfer_hash_type.unwrap_or_default().as_str()
         );
     }
 }
@@ -230,13 +230,13 @@ pub(super) fn print_transport_diagnostics(args: &Args, src: &Endpoint, dst: &End
         }
     }
     let remote = src.is_remote() || dst.is_remote();
-    let unit = match (remote, args.connections) {
+    let unit = match (remote, args.transfer.connections) {
         (true, 1) => "connection",
         (true, _) => "connections",
         (false, 1) => "worker",
         (false, _) => "workers",
     };
-    let policy = if args.connections_default {
+    let policy = if args.transfer.connections_default {
         "auto-tuned"
     } else {
         "fixed"
@@ -244,7 +244,7 @@ pub(super) fn print_transport_diagnostics(args: &Args, src: &Endpoint, dst: &End
     if !remote {
         crate::output::diagnostic!("syq: transport: local filesystem");
     }
-    let automatic_ssh = args.connections_default
+    let automatic_ssh = args.transfer.connections_default
         && [src, dst]
             .into_iter()
             .filter_map(real_remote_spec)
@@ -257,17 +257,17 @@ pub(super) fn print_transport_diagnostics(args: &Args, src: &Endpoint, dst: &End
         };
         crate::output::diagnostic!(
             "syq: concurrency: target {} {unit} ({policy}){dry}",
-            args.connections
+            args.transfer.connections
         );
     } else if args.dry_run {
         crate::output::diagnostic!(
             "syq: concurrency: a real transfer would start with {} {unit} ({policy}); dry-run starts no workers",
-            args.connections
+            args.transfer.connections
         );
     } else {
         crate::output::diagnostic!(
             "syq: concurrency: starting with {} {unit} ({policy})",
-            args.connections
+            args.transfer.connections
         );
     }
 }

@@ -199,7 +199,7 @@ pub(crate) fn run(
     placement: crate::descriptor_copy::StreamPlacement,
     controls: &crate::descriptor_copy::controls::Controls,
 ) -> Result<i32> {
-    let options = args.s3.clone().unwrap();
+    let options = args.storage.options.clone().unwrap();
     let target = key.clone();
     let key = match &placement.name {
         Some(name) => super::local::join(

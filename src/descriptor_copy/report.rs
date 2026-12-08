@@ -28,7 +28,7 @@ pub(crate) struct Report {
 }
 impl Report {
     pub fn start(args: &Args) -> Result<Self> {
-        let plan = args.descriptor_copy.as_ref().unwrap();
+        let plan = args.streams.plan.as_ref().unwrap();
         let named = || {
             let mut path = plan
                 .key

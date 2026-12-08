@@ -33,8 +33,12 @@ pub(super) fn target_endpoint(target: &str) -> Result<crate::cli::NativeEndpoint
 
 pub(crate) fn eligible_target(args: &crate::cli::Args) -> Result<String> {
     use crate::route::Route;
-    let destination = args.locations.last().context("copy endpoints missing")?;
-    if args.interface != crate::cli::Interface::NativeCp
+    let destination = args
+        .native
+        .locations
+        .last()
+        .context("copy endpoints missing")?;
+    if args.native.interface != crate::cli::Interface::NativeCp
         || crate::route::classify(args) != Route::Upload
     {
         bail!("--auth-from requires syq cp with local sources and an SSH --to destination");
@@ -151,9 +155,9 @@ pub(super) fn select_for_server(
         // This must precede reading stdin and opening result files, because
         // selecting a receiving machine can exec its build-pinned helper.
         let server = if download {
-            args.locations.first()
+            args.native.locations.first()
         } else {
-            args.locations.last()
+            args.native.locations.last()
         };
         let crate::conn::Endpoint::Remote(spec) =
             crate::transfer::endpoint(server.context("copy endpoints missing")?, args)?
@@ -165,9 +169,9 @@ pub(super) fn select_for_server(
                 *spec.primed_control.lock().unwrap() =
                     crate::conn::PrimedControl::Checked(Some(Box::new(connection)));
                 *if download {
-                    &mut args.direct_source
+                    &mut args.route.direct_source
                 } else {
-                    &mut args.direct_destination
+                    &mut args.route.direct_destination
                 } = Some(Box::new(spec));
                 return Ok(None);
             }
@@ -379,8 +383,8 @@ pub(super) fn ask_provider(
 pub(super) fn approving_provider(args: &crate::cli::Args) -> Option<crate::auth_from::Provider> {
     match &args.auth_from {
         crate::cli::AuthFrom::Provider(provider @ crate::auth_from::Provider::Ssh { .. })
-            if args.interface == crate::cli::Interface::NativeCp
-                && args.coordinate_at != crate::cli::CoordinateAt::Local
+            if args.native.interface == crate::cli::Interface::NativeCp
+                && args.route.coordinate_at != crate::cli::CoordinateAt::Local
                 && between_servers(args) =>
         {
             Some(provider.clone())
@@ -412,7 +416,7 @@ pub(super) fn apply_coordinated(
     let endpoint = target_endpoint(source)?;
     let receiver = access.connect(&endpoint, &format!("checking {source}'s"), args.quiet)?;
     destination.notice(&format!("{source} checks {target}'s"), args.quiet);
-    args.coordinated_copy = Some(Arc::new(crate::remote_to_remote::CoordinatedCopy {
+    args.route.coordinated_copy = Some(Arc::new(crate::remote_to_remote::CoordinatedCopy {
         receiver,
         login: access.login.clone(),
         host: endpoint.host,
@@ -427,7 +431,7 @@ pub(super) fn apply_coordinated(
                 grant_digest: results.digest,
             },
             secret,
-            records: args.native_results.is_some() || args.native_results_fd.is_some(),
+            records: args.output.results.is_some() || args.output.results_fd.is_some(),
         })),
     }));
     Ok(())
@@ -450,15 +454,15 @@ pub(super) fn apply_upload(
     let endpoint = target_endpoint(target)?;
     let receiver = access.connect(&endpoint, "checking the destination's", args.quiet)?;
     super::apply_deletion_limit(args, Some(issued.max_delete));
-    let destination = args.locations.last_mut().unwrap();
+    let destination = args.native.locations.last_mut().unwrap();
     destination.path = issued.path;
     destination.host = Some(endpoint.host);
     destination.user = Some(access.login);
     destination.port = endpoint.port;
-    args.restricted_grant = Some(access.directive);
-    args.receiver_host = Some(receiver.receiver_host);
+    args.receiver.restricted_grant = Some(access.directive);
+    args.receiver.host = Some(receiver.receiver_host);
     args.rsh = Some(shell_words::join(receiver.remote_shell));
-    args.receiver_keys = Some(Arc::new(receiver.directory));
+    args.receiver.keys = Some(Arc::new(receiver.directory));
     Ok(())
 }
 
@@ -1121,12 +1125,12 @@ mod tests {
         let root = crate::test_support::tempdir().unwrap();
         let mut args = args(root.path(), "output");
         for workers in [1, 32, 64, 128] {
-            args.connections_opt = Some(workers);
-            args.connections = workers;
+            args.transfer.connections_opt = Some(workers);
+            args.transfer.connections = workers;
             assert_eq!(eligible_target(&args).unwrap(), "server");
         }
-        args.connections_opt = Some(129);
-        args.connections = 129;
+        args.transfer.connections_opt = Some(129);
+        args.transfer.connections = 129;
         assert!(eligible_target(&args).is_err());
     }
 

@@ -78,9 +78,14 @@ impl Engine {
             } else {
                 self.part_size(largest)
             };
-        let fixed_workers = self.args.tuning_options.and_then(|t| t.s3_object_workers);
+        let fixed_workers = self
+            .args
+            .transfer
+            .tuning_options
+            .and_then(|t| t.s3_object_workers);
         let object_limit = self
             .args
+            .transfer
             .resource_limits
             .as_ref()
             .and_then(|limits| limits.s3_object_workers)
@@ -230,6 +235,7 @@ impl Engine {
         };
         workers.min(
             self.args
+                .transfer
                 .resource_limits
                 .as_ref()
                 .and_then(|limits| limits.s3_part_workers)

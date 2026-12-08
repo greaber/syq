@@ -977,7 +977,7 @@ pub(crate) fn apply_deletion_limit(args: &mut crate::cli::Args, max_delete: Opti
     };
     if args.max_delete.is_none_or(|stated| limit < stated) {
         args.max_delete = Some(limit);
-        args.max_delete_from_approver = true;
+        args.receiver.max_delete_from_approver = true;
     }
 }
 
@@ -989,9 +989,9 @@ pub(crate) fn apply_deletion_limit(args: &mut crate::cli::Args, max_delete: Opti
 pub(crate) fn check_to_named(args: &crate::cli::Args) -> Result<()> {
     use crate::route::Route;
     anyhow::ensure!(
-        args.interface == crate::cli::Interface::NativeCp
+        args.native.interface == crate::cli::Interface::NativeCp
             && crate::route::classify(args) == Route::ToNamed
-            && args.locations[..args.locations.len() - 1]
+            && args.native.locations[..args.native.locations.len() - 1]
                 .iter()
                 .all(|l| !l.is_remote()),
         "named destinations require syq cp with local sources"
@@ -1011,10 +1011,10 @@ pub(crate) fn is_named(grant: &Option<String>) -> bool {
 /// reads its output but its log. A copy to a receiving machine, or one a
 /// server started itself, is coordinated by the syq that reads every reply.
 pub(crate) fn reports_results(args: &crate::cli::Args) -> bool {
-    args.delegated
-        && args.results_token.is_some()
-        && args.restricted_grant.is_some()
-        && !is_named(&args.restricted_grant)
+    args.route.delegated
+        && args.output.results_token.is_some()
+        && args.receiver.restricted_grant.is_some()
+        && !is_named(&args.receiver.restricted_grant)
 }
 
 fn select_copy(
@@ -1023,7 +1023,7 @@ fn select_copy(
 ) -> Result<Option<handoff::Selection>> {
     // Other operation interfaces select account authorization at their
     // transport boundary; native copies select it here before reading inputs.
-    if args.interface != crate::cli::Interface::NativeCp {
+    if args.native.interface != crate::cli::Interface::NativeCp {
         return Ok(None);
     }
     use crate::route::Route;
@@ -1033,7 +1033,7 @@ fn select_copy(
     if let Some(selection) = send::select(args)? {
         return Ok(Some(selection));
     }
-    if args.coordinate_at == crate::cli::CoordinateAt::Local {
+    if args.route.coordinate_at == crate::cli::CoordinateAt::Local {
         return Ok(None);
     }
     // A helper handoff carries the already selected, identity-checked receiver.
@@ -1056,7 +1056,7 @@ fn select_copy(
     match &args.auth_from {
         crate::cli::AuthFrom::Provider(_) => return forward::select(args, progress),
         crate::cli::AuthFrom::Ssh => {
-            let sources = &args.locations[..args.locations.len().saturating_sub(1)];
+            let sources = &args.native.locations[..args.native.locations.len().saturating_sub(1)];
             return match route {
                 Route::Upload => Ok(None),
                 Route::Between if sources.iter().all(|source| source.is_remote()) => Ok(None),
@@ -1067,7 +1067,7 @@ fn select_copy(
         }
         crate::cli::AuthFrom::Auto => {}
     }
-    let destination = args.locations.last().and_then(|l| l.host.as_deref());
+    let destination = args.native.locations.last().and_then(|l| l.host.as_deref());
     let name = match (route, destination) {
         (Route::ToNamed, Some(host)) => host
             .strip_prefix('@')
@@ -1091,7 +1091,7 @@ fn select_copy(
 }
 
 pub(crate) fn prepare(args: &mut crate::cli::Args) -> Result<()> {
-    let selection = match args.return_selection.take() {
+    let selection = match args.route.return_selection.take() {
         Some(selection) => selection,
         None => select_copy(args, None)?,
     };
@@ -1122,10 +1122,10 @@ fn apply_to_named(
     approved: Approved,
 ) -> Result<()> {
     apply_deletion_limit(args, approved.max_delete);
-    let destination = args.locations.last_mut().unwrap();
+    let destination = args.native.locations.last_mut().unwrap();
     destination.path = approved.destination;
     destination.host = Some(format!("@{name}"));
-    args.restricted_grant = Some(format!(
+    args.receiver.restricted_grant = Some(format!(
         "{PREFIX}{}",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Route {
             registration,

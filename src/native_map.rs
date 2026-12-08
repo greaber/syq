@@ -57,10 +57,11 @@ pub struct Options {
 impl Options {
     pub fn from_args(args: &Args) -> Self {
         Self {
-            cwd: args.native_map_cwd.clone(),
-            root: args.native_map_root.clone(),
-            target: args.native_map_target.clone(),
+            cwd: args.native.map_cwd.clone(),
+            root: args.native.map_root.clone(),
+            target: args.native.map_target.clone(),
             sources: args
+                .native
                 .locations
                 .iter()
                 .map(|location| Source {
@@ -69,9 +70,9 @@ impl Options {
                 })
                 .collect(),
             follow: args.follows_native_source_paths(),
-            include: args.native_map_include.clone(),
-            where_expression: args.where_expression.clone(),
-            expression_now: args.expressions.now,
+            include: args.native.map_include.clone(),
+            where_expression: args.selection.where_expression.clone(),
+            expression_now: args.selection.expressions.now,
         }
     }
 
@@ -174,10 +175,10 @@ struct PendingMapEntry {
 pub fn run(args: &Args) -> Result<i32> {
     let options = Options::from_args(args);
     let mut out = std::io::BufWriter::new(crate::output::command_stdout());
-    if args.s3.is_some() {
+    if args.storage.options.is_some() {
         crate::s3::map::run(args, &options, &mut out)?;
-    } else if args.locations[0].is_remote() {
-        let endpoint = crate::transfer::endpoint(&args.locations[0], args)?;
+    } else if args.native.locations[0].is_remote() {
+        let endpoint = crate::transfer::endpoint(&args.native.locations[0], args)?;
         let mut connection = crate::transfer::connect_ctl(&endpoint, args)?;
         connection.send(crate::proto::Request::NativeMap(options))?;
         loop {

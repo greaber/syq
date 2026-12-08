@@ -1348,7 +1348,7 @@ fn a_coordinating_source_is_admitted_only_with_its_own_destination_directive() {
 
     let valid = frame(valid_source.clone(), signed_destination(&destination));
     let ((args, peer, caps), _) = verify_coordination(&state, &config, receiver, &valid).unwrap();
-    assert_eq!(args.ignore_lines, ["*.tmp"]);
+    assert_eq!(args.selection.ignore_lines, ["*.tmp"]);
     assert_eq!(peer.destination, b"/home/backup/archive");
     assert!(caps.is_none());
     assert_ne!(recorded(), 0);
@@ -2123,7 +2123,7 @@ fn receivers_refuse_protected_paths_beneath_a_recursive_destination_only() {
     let authority = |source: &str, placement: Placement, destination: &Path| {
         let mut args = Args::try_parse_from(["syq rsync", "-r", source, "host-b:/unused"]).unwrap();
         args.normalize();
-        args.placement = placement;
+        args.native.placement = placement;
         let location = Location::parse(source).unwrap();
         let named = destination.as_os_str().as_bytes();
         let grant = copy_operation(&args, std::slice::from_ref(&location), named).unwrap();
@@ -2183,7 +2183,7 @@ fn named_entries_are_checked_where_they_really_are() {
     let authority = |protected: &[ReceiverControlPath], source: &str, destination: &Path| {
         let mut args = Args::try_parse_from(["syq rsync", "-r", source, "host-b:/unused"]).unwrap();
         args.normalize();
-        args.placement = Placement::Into;
+        args.native.placement = Placement::Into;
         let location = Location::parse(source).unwrap();
         let named = destination.as_os_str().as_bytes();
         let grant = copy_operation(&args, std::slice::from_ref(&location), named).unwrap();
@@ -2268,7 +2268,7 @@ fn the_copys_lookups_reuse_the_authoritys_directory_listings() {
     argv.push("host-b:/unused".into());
     let mut args = Args::try_parse_from(&argv).unwrap();
     args.normalize();
-    args.placement = Placement::Into;
+    args.native.placement = Placement::Into;
     let named = destination.as_os_str().as_bytes();
     let grant = copy_operation(&args, &sources, named).unwrap();
     let protected = Vec::new();
@@ -4677,7 +4677,7 @@ fn mixed_filter_mappings_keep_an_explicit_named_source_root() {
     ])
     .unwrap();
     args.normalize();
-    args.placement = Placement::Into;
+    args.native.placement = Placement::Into;
     let sources = [
         Location::parse("host-a:tree/").unwrap(),
         Location::parse("host-a:cache").unwrap(),
@@ -8015,10 +8015,10 @@ fn in_place_publication_honors_every_existing_object_policy() {
     .unwrap();
     args.normalize();
     validate_restricted_args(&args).unwrap();
-    args.placement = Placement::As;
-    args.target_existence = Existence::New;
+    args.native.placement = Placement::As;
+    args.native.target_existence = Existence::New;
     validate_restricted_args(&args).unwrap();
-    args.target_existence = Existence::Any;
+    args.native.target_existence = Existence::Any;
     args.existing = true;
     validate_restricted_args(&args).unwrap();
 }
@@ -8473,7 +8473,7 @@ fn signed_hash_block_and_response_bounds_are_enforced() {
 fn command_restricted_validation_accepts_a_bandwidth_limit() {
     let mut args = Args::try_parse_from(["syq", "source", "destination"]).unwrap();
     args.normalize();
-    args.bwlimit_bytes = 1024;
+    args.transfer.bwlimit_bytes = 1024;
     validate_restricted_args(&args).unwrap();
 }
 
@@ -9068,12 +9068,12 @@ fn ceiling_ranges_are_checked_before_any_enrollment_side_effect() {
     // the enrollment lookup or installation.
     let mut args = parse(&[]);
     validate_restricted_args(&args).unwrap();
-    args.receiver_max_entries = Some(0);
+    args.receiver.max_entries = Some(0);
     assert!(validate_restricted_args(&args).is_err());
-    args.receiver_max_entries = Some(delegation::MAX_ENTRIES + 1);
+    args.receiver.max_entries = Some(delegation::MAX_ENTRIES + 1);
     assert!(validate_restricted_args(&args).is_err());
     let mut args = parse(&[]);
-    args.receiver_max_bytes = Some(0);
+    args.receiver.max_bytes = Some(0);
     assert!(validate_restricted_args(&args).is_err());
     validate_restricted_args(&parse(&["--delete"])).unwrap();
     validate_restricted_args(&parse(&["--delete", "--max-delete", "0"])).unwrap();
@@ -9114,7 +9114,7 @@ fn restricted_routes_accept_a_persistence_scope_and_a_zero_size_limit() {
     };
     let mut scoped = parse(&[]);
     scoped.pscope = Some(PathBuf::from("/tmp/scope"));
-    scoped.pscope_explicit = true;
+    scoped.route.pscope_explicit = true;
     validate_restricted_args(&scoped).unwrap();
     let empty_only = parse(&["--max-size", "0"]);
     validate_restricted_args(&empty_only).unwrap();
@@ -9276,8 +9276,8 @@ fn explicit_ceilings_are_signed_and_deletion_defaults_to_the_entry_ceiling() {
     // Explicit ceilings land in the signed limits; the per-file bound
     // never exceeds the total, and the validity shrinks to the runtime.
     let mut ceilings = parse(&["--max-size", "3M"]);
-    ceilings.receiver_max_entries = Some(12);
-    ceilings.receiver_max_bytes = Some(2 << 20);
+    ceilings.receiver.max_entries = Some(12);
+    ceilings.receiver.max_bytes = Some(2 << 20);
     let grant = copy_operation(&ceilings, std::slice::from_ref(&source), b"/backup").unwrap();
     let copy = &grant;
     assert_eq!(copy.limits.max_entries, 12);
@@ -9292,13 +9292,13 @@ fn explicit_ceilings_are_signed_and_deletion_defaults_to_the_entry_ceiling() {
     // may touch; a stated budget is capped by the entry ceiling so the
     // grant stays self-consistent.
     let mut unbounded = parse(&["--delete"]);
-    unbounded.receiver_max_entries = Some(30);
+    unbounded.receiver.max_entries = Some(30);
     let grant = copy_operation(&unbounded, std::slice::from_ref(&source), b"/backup").unwrap();
     let copy = &grant;
     assert_eq!(copy.policy.deletion, DeletionPolicy::DeleteDestinationOnly);
     assert_eq!(copy.limits.max_deletions, 30);
     let mut bounded = parse(&["--delete", "--max-delete", "40"]);
-    bounded.receiver_max_entries = Some(30);
+    bounded.receiver.max_entries = Some(30);
     let grant = copy_operation(&bounded, std::slice::from_ref(&source), b"/backup").unwrap();
     let copy = &grant;
     assert_eq!(copy.policy.deletion, DeletionPolicy::DeleteDestinationOnly);
@@ -13965,7 +13965,7 @@ fn follow_dst_is_signed_for_the_receiver() {
         argv.extend(options.iter().map(std::ffi::OsString::from));
         let args = Args::parse_args(&argv).unwrap();
         validate_restricted_args(&args).unwrap();
-        let copy = copy_operation(&args, &args.locations[..1], b"/backup").unwrap();
+        let copy = copy_operation(&args, &args.native.locations[..1], b"/backup").unwrap();
         assert_eq!(copy.options.follow_dst, follow, "{options:?}");
     }
     let args = Args::parse_args(

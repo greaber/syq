@@ -104,9 +104,9 @@ pub(crate) use file::{resolve_source, write_local_stream, FileWorker, Session};
 pub(crate) fn run(mut args: Args) -> Result<i32> {
     crate::process::signals::mark_operation_cancels_on_signals();
     let report = report::Report::start(&args)?;
-    let plan = args.descriptor_copy.take().unwrap();
+    let plan = args.streams.plan.take().unwrap();
     let controls = Arc::new(Controls::new(&args, report));
-    if args.s3.is_some() {
+    if args.storage.options.is_some() {
         let ticker = controls.progress.spawn_ticker();
         let result = crate::s3::stream::run(
             &args,

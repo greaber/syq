@@ -469,6 +469,7 @@ impl Preview {
             destination,
             request: Box::new(CopyRequest {
                 destination: args
+                    .native
                     .locations
                     .last()
                     .context("copy destination missing")?
@@ -555,6 +556,7 @@ impl Receiver {
             .then(home_directory)
             .flatten();
         let named = args
+            .native
             .locations
             .last()
             .context("copy destination missing")?
@@ -568,7 +570,9 @@ impl Receiver {
             home.as_ref()
                 .map(|(named, real)| (named.as_path(), real.as_path())),
         )?;
-        if self.root.as_ref() == Some(&destination) && args.placement == crate::cli::Placement::As {
+        if self.root.as_ref() == Some(&destination)
+            && args.native.placement == crate::cli::Placement::As
+        {
             bail!("cannot replace the receiving root itself; use --into . or a child path");
         }
         // The coordinator on the requesting server reads every reply itself,

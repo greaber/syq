@@ -400,8 +400,13 @@ mod tests {
                 .map(std::ffi::OsString::from),
         )
         .unwrap();
-        let (client, note, discovered) =
-            connect_region(builder, &args.s3.unwrap(), Some(&region), false).await;
+        let (client, note, discovered) = connect_region(
+            builder,
+            &args.storage.options.unwrap(),
+            Some(&region),
+            false,
+        )
+        .await;
         assert!(note.is_none());
         (client, discovered.unwrap())
     }

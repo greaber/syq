@@ -285,7 +285,7 @@ impl Engine {
     }
 
     async fn server_copy_inner(self: Arc<Self>) -> Result<()> {
-        let target = local::key_path(&self.args.locations.last().unwrap().path)?;
+        let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
         let DownloadPlan {
             jobs: mut plan,
             mut prune,
@@ -327,7 +327,7 @@ impl Engine {
             let finish = async {
                 self.prepare_pruning(&prune).await?;
                 self.finish_authorization().await?;
-                if self.args.prune_before {
+                if self.args.copy_policy.prune_before {
                     self.prune(std::mem::take(&mut prune), None).await?;
                 }
                 Ok::<_, anyhow::Error>(())
@@ -355,7 +355,7 @@ impl Engine {
             })
             .await?;
         } else {
-            if self.args.prune_before {
+            if self.args.copy_policy.prune_before {
                 self.prune(std::mem::take(&mut prune), None).await?;
             }
             let mut position = 0..;
@@ -378,7 +378,7 @@ impl Engine {
             .await?;
         }
         self.progress.finish_transfer();
-        if !self.args.prune_before {
+        if !self.args.copy_policy.prune_before {
             self.prune(prune, None).await?;
         }
         Ok(())
@@ -413,13 +413,14 @@ impl Engine {
         };
         let (source, existing) = tokio::try_join!(source, destination)?;
         let (source, source_head) = source.context("S3 copy source disappeared")?;
-        if self.args.expressions.active() {
+        if self.args.selection.expressions.active() {
             let source_file = source.expression_file();
             if !self
                 .args
+                .selection
                 .expressions
                 .selects(&source_file, job.expression_path.as_bytes())?
-                || !self.args.expressions.permits(
+                || !self.args.selection.expressions.permits(
                     &source_file,
                     job.expression_path.as_bytes(),
                     &existing
@@ -474,7 +475,7 @@ impl Engine {
         anyhow::ensure!(
             source.kind() == ObjectKind::Dir
                 || existing.is_none()
-                || self.args.if_exists != Some(crate::cli::IfExists::Error),
+                || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
             "destination already exists: {key} (--if-exists=error)"
         );
         let source_time = source
@@ -516,7 +517,7 @@ impl Engine {
                 // An ETag is the provider's tag for one object, which other
                 // services need not derive from its contents alone; a move
                 // deletes the source on the strength of the match.
-                !self.args.moving,
+                !self.args.copy_policy.moving,
                 !self.args.checksum
                     && source.metadata.is_some()
                     && old.metadata.is_some()
@@ -558,7 +559,7 @@ impl Engine {
                             metadata.gid = src.gid;
                         }
                     }
-                    if self.args.copy_mtime_metadata {
+                    if self.args.copy_policy.copy_mtime_metadata {
                         metadata.mtime = source_time.0;
                         metadata.nsec = source_time.1;
                     }
@@ -569,11 +570,12 @@ impl Engine {
                         .extend(metadata.encode());
                 }
                 self.args
-                    .s3_metadata
+                    .storage
+                    .metadata
                     .apply(&source_head, &mut desired_head)?;
                 // The command's storage class replaces the copied one in every
                 // request, so expect it, or each run would rewrite the object.
-                if self.args.s3_metadata.storage_class {
+                if self.args.storage.metadata.storage_class {
                     let added = self
                         .options
                         .headers_for("PUT", [])
@@ -583,7 +585,7 @@ impl Engine {
                         desired_head.storage_class = Some(class.as_str().into());
                     }
                 }
-                if self.args.s3_metadata.tags {
+                if self.args.storage.metadata.tags {
                     let (source_tags, destination_tags) = tokio::try_join!(
                         self.selected_tags(source_bucket, &source.key, &source_head),
                         self.selected_tags(&self.options.bucket, &key, old_head),
@@ -650,14 +652,14 @@ impl Engine {
         }
         // Native COPY preserves even metadata omitted from HEAD. Only reject
         // an incomplete set when this request must reconstruct that metadata.
-        if self.args.s3_metadata.user_metadata
+        if self.args.storage.metadata.user_metadata
             && (explicit.flags() != 0 || source.size > self.copy_request_limit(source.size))
         {
             anyhow::ensure!(source_head.missing_meta().unwrap_or(0) == 0,
                 "cannot copy user metadata: the service omitted source metadata (x-amz-missing-meta)");
         }
         let must_be_new = self.args.ignore_existing
-            || self.args.target_existence == Existence::New
+            || self.args.native.target_existence == Existence::New
             || (self.args.protects_existing_contents() && existing.is_none());
         let (request, headers) = self.copy_request(
             &key,
@@ -668,7 +670,7 @@ impl Engine {
         );
         let mut copy = Prepared::new(request, source.size, must_be_new.then_some(Condition::New));
         if source.size > self.copy_request_limit(source.size) {
-            let selected_tags = if self.args.s3_metadata.tags {
+            let selected_tags = if self.args.storage.metadata.tags {
                 Some(
                     self.selected_tags(source_bucket, &source.key, &source_head)
                         .await?,
@@ -708,7 +710,7 @@ impl Engine {
         must_be_new: bool,
     ) -> (Unsigned, BTreeMap<String, String>) {
         let mut object = super::super::metadata_copy::object_headers(desired);
-        if self.args.s3_metadata.storage_class {
+        if self.args.storage.metadata.storage_class {
             object.insert(
                 "x-amz-storage-class".into(),
                 super::super::metadata_fields::storage_class(desired).into(),

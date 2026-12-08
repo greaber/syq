@@ -54,17 +54,20 @@ impl Resources {
     pub fn new(args: &Args) -> Arc<Self> {
         Arc::new(Self {
             workers: Arc::new(Semaphore::new(
-                (if args.connections_default {
+                (if args.transfer.connections_default {
                     args.automatic_worker_limit()
                 } else {
-                    args.connections
+                    args.transfer.connections
                 })
                 .min(Semaphore::MAX_PERMITS),
             )),
             budget: Arc::new(Semaphore::new(BUFFER_BYTES / GRANULE)),
             buffers: Mutex::new(VecDeque::new()),
-            bandwidth: (args.bwlimit_bytes != 0)
-                .then(|| Arc::new(crate::bwlimit::BandwidthLimit::new(args.bwlimit_bytes))),
+            bandwidth: (args.transfer.bwlimit_bytes != 0).then(|| {
+                Arc::new(crate::bwlimit::BandwidthLimit::new(
+                    args.transfer.bwlimit_bytes,
+                ))
+            }),
         })
     }
     pub fn bandwidth(&self) -> Option<Arc<crate::bwlimit::BandwidthLimit>> {
@@ -397,7 +400,8 @@ mod tests {
         .unwrap();
         let session = Session::connect(
             &args,
-            args.descriptor_copy
+            args.streams
+                .plan
                 .as_ref()
                 .unwrap()
                 .location

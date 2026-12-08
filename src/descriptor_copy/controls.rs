@@ -8,15 +8,15 @@ use std::{
 };
 
 pub(crate) fn validate_controls(args: &mut Args) -> Result<()> {
-    let tuning = args.tuning_options.unwrap_or_default();
+    let tuning = args.transfer.tuning_options.unwrap_or_default();
     tuning.validate()?;
-    let s3 = args.s3.is_some();
+    let s3 = args.storage.options.is_some();
     // `Args::apply_advanced` checked the keys of S3 and filesystem copies;
     // a filesystem stream uses fewer.
     if !s3 {
         tuning.check_route(crate::transfer_tuning::TuningRoute::Stream)?;
     }
-    if let Some(checks) = args.integrity_checking {
+    if let Some(checks) = args.transfer.integrity_checking {
         if checks.compare.is_some() {
             bail!("descriptor copies always transfer the selected bytes; content comparison is not supported");
         }
@@ -24,8 +24,8 @@ pub(crate) fn validate_controls(args: &mut Args) -> Result<()> {
             bail!("extra S3 stream verification is not supported: raw objects have no syq hash metadata");
         }
     }
-    if let Some(options) = &mut args.s3 {
-        let limits = args.resource_limits.clone().unwrap_or_default();
+    if let Some(options) = &mut args.storage.options {
+        let limits = args.transfer.resource_limits.clone().unwrap_or_default();
         options.concurrency = options
             .concurrency
             .min(tuning.s3_requests.unwrap_or(usize::MAX))
@@ -53,14 +53,17 @@ pub(crate) struct Controls {
 }
 impl Controls {
     pub fn new(args: &Args, report: super::report::Report) -> Self {
-        let tuning = args.tuning_options.unwrap_or_default();
-        let limit = (args.bwlimit_bytes != 0)
-            .then(|| Arc::new(crate::bwlimit::BandwidthLimit::new(args.bwlimit_bytes)));
+        let tuning = args.transfer.tuning_options.unwrap_or_default();
+        let limit = (args.transfer.bwlimit_bytes != 0).then(|| {
+            Arc::new(crate::bwlimit::BandwidthLimit::new(
+                args.transfer.bwlimit_bytes,
+            ))
+        });
         let settings = Settings {
             request_size: tuning.streaming_request_size(super::CHUNK as u64, limit.as_deref())
                 as usize,
-            algorithm: args.transfer_hash_type.unwrap_or_default(),
-            verify: args.transfer_integrity,
+            algorithm: args.hashing.transfer_hash_type.unwrap_or_default(),
+            verify: args.hashing.transfer_integrity,
         };
         let mut progress = Progress::new(!args.quiet && !args.no_progress, args.progress, None);
         Arc::get_mut(&mut progress).unwrap().stream = true;
@@ -68,20 +71,20 @@ impl Controls {
             progress.set_results(writer.clone());
         }
         progress.files_total.store(1, Relaxed);
-        if args.s3.is_none() && !args.dry_run {
+        if args.storage.options.is_none() && !args.dry_run {
             if let Some(history) = crate::tune::history::start_recorder(
                 progress.start,
                 serde_json::json!({
-                    "policy_version":crate::tune::POLICY_VERSION,"driver":"descriptor","automatic":args.connections_default,
-                    "configured_workers":(!args.connections_default).then_some(args.connections),"worker_limit":(args.automatic_worker_limit() != usize::MAX).then(|| args.automatic_worker_limit()),
-                    "bandwidth_limit":args.bwlimit_bytes,"request_size":settings.request_size
+                    "policy_version":crate::tune::POLICY_VERSION,"driver":"descriptor","automatic":args.transfer.connections_default,
+                    "configured_workers":(!args.transfer.connections_default).then_some(args.transfer.connections),"worker_limit":(args.automatic_worker_limit() != usize::MAX).then(|| args.automatic_worker_limit()),
+                    "bandwidth_limit":args.transfer.bwlimit_bytes,"request_size":settings.request_size
                 }),
             ) {
                 let _ = progress.tuning_history.set(history);
             }
         }
         if args.verbose > 0 && !args.quiet {
-            if let Some(options) = &args.s3 {
+            if let Some(options) = &args.storage.options {
                 crate::output::diagnostic!(
                     "stream: one object, up to {} concurrent parts, {} bytes per part",
                     options.concurrency,
@@ -98,10 +101,10 @@ impl Controls {
                     }
                 );
             }
-            if args.bwlimit_bytes > 0 {
+            if args.transfer.bwlimit_bytes > 0 {
                 crate::output::diagnostic!(
                     "stream bandwidth limit: {} bytes/s",
-                    args.bwlimit_bytes
+                    args.transfer.bwlimit_bytes
                 );
             }
         }
@@ -114,10 +117,16 @@ impl Controls {
             s3_requests: tuning
                 .s3_requests
                 .into_iter()
-                .chain(args.resource_limits.as_ref().and_then(|l| l.s3_requests))
+                .chain(
+                    args.transfer
+                        .resource_limits
+                        .as_ref()
+                        .and_then(|l| l.s3_requests),
+                )
                 .min(),
             s3_objects: tuning.s3_object_workers.unwrap_or(32).min(
-                args.resource_limits
+                args.transfer
+                    .resource_limits
                     .as_ref()
                     .and_then(|l| l.s3_object_workers)
                     .unwrap_or(usize::MAX),

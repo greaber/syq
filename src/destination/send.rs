@@ -37,7 +37,7 @@ impl SendApproved {
 
 /// The receiving name a copy's sources are on, when they are on one.
 pub(crate) fn source_name(args: &crate::cli::Args) -> Option<&str> {
-    let (_, sources) = args.locations.split_last()?;
+    let (_, sources) = args.native.locations.split_last()?;
     sources
         .iter()
         .find_map(|source| source.host.as_deref()?.strip_prefix('@'))
@@ -53,11 +53,12 @@ pub(crate) fn check_endpoints(args: &crate::cli::Args) -> Result<String> {
     );
     let name = source_name(args).expect("a source on a receiving machine");
     let (destination, sources) = args
+        .native
         .locations
         .split_last()
         .context("copy endpoints missing")?;
     anyhow::ensure!(
-        args.interface == crate::cli::Interface::NativeCp && args.s3.is_none(),
+        args.native.interface == crate::cli::Interface::NativeCp && args.storage.options.is_none(),
         "copies from receiving machine @{name} must use syq cp"
     );
     anyhow::ensure!(
@@ -81,7 +82,7 @@ pub(crate) fn eligible(args: &crate::cli::Args) -> Result<String> {
     let name = check_endpoints(args)?;
     crate::route::refuse_options(crate::route::Route::FromNamed, args)?;
     anyhow::ensure!(
-        args.descriptor_copy.is_none(),
+        args.streams.plan.is_none(),
         "copies from receiving machines take named files; --src-fd and --as-fd are not supported with them"
     );
     anyhow::ensure!(
@@ -121,7 +122,8 @@ pub(super) fn check_sending(args: &crate::cli::Args, name: &str) -> Result<()> {
 
 pub(super) fn select(args: &crate::cli::Args) -> Result<Option<handoff::Selection>> {
     // A copy already approved has its route.
-    if crate::route::classify(args) != crate::route::Route::FromNamed || args.named_source.is_some()
+    if crate::route::classify(args) != crate::route::Route::FromNamed
+        || args.receiver.named_source.is_some()
     {
         return Ok(None);
     }
@@ -157,19 +159,19 @@ pub(super) fn apply(
         .zip(approved.selections)
         .map(|(requested, approved)| (requested.path.clone(), approved.path))
         .collect();
-    let count = args.locations.len() - 1;
-    for source in &mut args.locations[..count] {
+    let count = args.native.locations.len() - 1;
+    for source in &mut args.native.locations[..count] {
         source.path = resolved
             .get(&source.path)
             .context("the receiving machine did not approve every source")?
             .clone();
     }
-    (args.native_source_root, args.native_source_cwd) = if approved.base.confined {
+    (args.native.source_root, args.native.source_cwd) = if approved.base.confined {
         (approved.base.path, None)
     } else {
         (None, approved.base.path)
     };
-    args.named_source = Some(format!(
+    args.receiver.named_source = Some(format!(
         "{PREFIX}{}",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Route {
             registration,
@@ -474,9 +476,9 @@ mod tests {
         let mut args = crate::approval_command::parse(&command).unwrap();
         let request = request(&args).unwrap();
         apply(&mut args, &request, approved.clone(), registration.clone()).unwrap();
-        assert!(args.named_source.is_some());
+        assert!(args.receiver.named_source.is_some());
         let (base, selections, symlink_policy) =
-            crate::transfer::source_registration(&args.locations[..1], &args);
+            crate::transfer::source_registration(&args.native.locations[..1], &args);
         let (mut control, hello) =
             Channel::open(&registration, &approved.token, ConnectionRole::Control).unwrap();
         assert!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");
@@ -575,9 +577,9 @@ mod tests {
         let mut args = crate::approval_command::parse(&command)?;
         let request = request(&args)?;
         apply(&mut args, &request, approved.clone(), registration.clone())?;
-        let count = args.locations.len() - 1;
+        let count = args.native.locations.len() - 1;
         let (base, selections, symlink_policy) =
-            crate::transfer::source_registration(&args.locations[..count], &args);
+            crate::transfer::source_registration(&args.native.locations[..count], &args);
         let (mut control, hello) =
             Channel::open(registration, &approved.token, ConnectionRole::Control)?;
         anyhow::ensure!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");

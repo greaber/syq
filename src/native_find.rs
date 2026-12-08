@@ -327,19 +327,21 @@ pub(crate) fn root_display(path: &[u8]) -> &[u8] {
 
 pub fn run(args: &crate::cli::Args) -> Result<i32> {
     let options = args
-        .native_find
+        .native
+        .find
         .as_deref()
         .context("find options were not parsed")?;
     let mut out = std::io::BufWriter::new(crate::output::command_stdout());
-    let unreadable = if args.s3.is_some() {
+    let unreadable = if args.storage.options.is_some() {
         crate::s3::find::run(args, options, &mut out)?;
         0
     } else if args
+        .native
         .locations
         .first()
         .is_some_and(|location| location.is_remote())
     {
-        let endpoint = crate::transfer::endpoint(&args.locations[0], args)?;
+        let endpoint = crate::transfer::endpoint(&args.native.locations[0], args)?;
         let mut connection = crate::transfer::connect_ctl(&endpoint, args)?;
         connection.send(crate::proto::Request::NativeFind(options.clone()))?;
         let mut unreadable = 0;

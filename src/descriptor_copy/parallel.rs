@@ -123,7 +123,7 @@ fn prepare(
         Endpoint::Remote(_) => tune::START_SSH,
         _ => tune::start_local(),
     };
-    let worker_limit = if args.connections_default {
+    let worker_limit = if args.transfer.connections_default {
         // A download's complete range count is known. More workers cannot
         // take useful work, even if a slow consumer keeps the tuner running.
         let ranges = size.map_or(usize::MAX, |size| {
@@ -133,14 +133,14 @@ fn prepare(
         });
         args.automatic_worker_limit().min(ranges)
     } else {
-        args.connections
+        args.transfer.connections
     };
-    let workers = if args.connections_default {
+    let workers = if args.transfer.connections_default {
         start.min(worker_limit)
     } else {
         worker_limit
     };
-    if !args.connections_default {
+    if !args.transfer.connections_default {
         crate::fsops::require_source_descriptor_capacity(1, workers, 0, 0)?;
     }
     if args.tcp_congestion.is_some() && !endpoint.is_remote() {
@@ -150,7 +150,7 @@ fn prepare(
         crate::output::diagnostic!(
             "stream: {workers} data worker{}{}",
             if workers == 1 { "" } else { "s" },
-            if args.connections_default {
+            if args.transfer.connections_default {
                 " (automatic)"
             } else {
                 ""
@@ -188,7 +188,7 @@ impl Workers {
         let mut worker = self.session.worker(
             self.ticket.clone(),
             self.controls.settings,
-            self.args.connections_default && id < 2,
+            self.args.transfer.connections_default && id < 2,
             &self.cancelled,
             permit,
         )?;
@@ -237,6 +237,7 @@ impl Workers {
     fn write(&self, connection: &mut dyn Conn, id: usize) -> Result<()> {
         let streaming = self
             .args
+            .transfer
             .tuning_options
             .unwrap_or_default()
             .pipeline_depth
@@ -521,7 +522,7 @@ pub(crate) async fn execute(
     let gate = tune::Gate::new(prepared.workers);
     if let Some(history) = controls.progress.tuning_history.get() {
         gate.set_history(history.clone());
-        history.event("workers_start",serde_json::json!({"workers":prepared.workers,"active":prepared.workers,"automatic":args.connections_default}));
+        history.event("workers_start",serde_json::json!({"workers":prepared.workers,"active":prepared.workers,"automatic":args.transfer.connections_default}));
     }
     let draining = Arc::new(AtomicBool::new(false));
     let ready = Arc::new(tokio::sync::Notify::new());
@@ -692,7 +693,7 @@ pub(crate) async fn execute(
             tokio::select! {
                 value = &mut transfer => break value?,
                 value = tasks.join_next(), if !tasks.is_empty() => { value.unwrap()??; }
-                _ = interval.tick(), if args.connections_default => {
+                _ = interval.tick(), if args.transfer.connections_default => {
                     let now = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
                     let elapsed = now.0.duration_since(last.0).as_secs_f64();
                     if !gate.ready_through(policy.n) {

@@ -228,23 +228,24 @@ async fn plan(
     progress: &Progress,
     summary: &mut RmResultRecord,
 ) -> Result<Vec<Entry>> {
-    let bucket = &args.s3.as_ref().unwrap().bucket;
+    let bucket = &args.storage.options.as_ref().unwrap().bucket;
     let base = local::key_path(
-        args.native_rm_root
+        args.native
+            .rm_root
             .as_deref()
-            .or(args.native_rm_cwd.as_deref())
+            .or(args.native.rm_cwd.as_deref())
             .unwrap_or(b"."),
     )?;
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
-    for (index, location) in args.locations.iter().enumerate() {
-        let exact_version = args.s3_remove.s3_version_id.as_deref();
+    for (index, location) in args.native.locations.iter().enumerate() {
+        let exact_version = args.storage.remove.s3_version_id.as_deref();
         let key = selector_key(&base, location, exact_version.is_some())?;
         let directory = matches!(
             location.selection,
             SourceSelection::Directory | SourceSelection::Contents
         );
-        let use_versions = args.s3_remove.s3_all_versions || exact_version.is_some();
+        let use_versions = args.storage.remove.s3_all_versions || exact_version.is_some();
         let mut listed = if use_versions && !key.is_empty() && !directory {
             versions(client, bucket, &key, true).await?
         } else {
@@ -286,7 +287,7 @@ async fn plan(
                     endpoint,
                     bucket,
                     &prefix,
-                    args.s3.as_ref().unwrap().concurrency,
+                    args.storage.options.as_ref().unwrap().concurrency,
                 )
                 .await?
                 .into_objects()
@@ -430,19 +431,19 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<HashSet<String>>> {
         .enable_all()
         .build()?;
     let keys = runtime.block_on(async {
-        let mut options = args.s3.clone().unwrap();
+        let mut options = args.storage.options.clone().unwrap();
         let control = std::sync::Arc::<super::tuning::ControlSamples>::default();
         let uploads = std::sync::Arc::new(super::cancel::Cancellation::default());
         let authorization = super::authorization::connect(args, &options).await?;
         let (client, _, _) =
             client::connect_authorized(&mut options, control, uploads, authorization.clone(), None)
                 .await?;
-        let progress = Progress::new(false, false, args.width);
+        let progress = Progress::new(false, false, args.output.width);
         let mut summary = RmResultRecord {
             status: crate::results::Status::Success,
             exit_code: 0,
             dry_run: true,
-            selectors_total: args.locations.len() as u64,
+            selectors_total: args.native.locations.len() as u64,
             selectors_resolved: 0,
             selectors_missing: 0,
             entries_planned: 0,
@@ -490,7 +491,7 @@ fn split_listed(entries: Vec<Entry>, listed: &HashSet<String>) -> (Vec<Entry>, V
 }
 
 pub(super) fn run(args: Args) -> Result<i32> {
-    let listed = match args.move_fd {
+    let listed = match args.native.move_fd {
         Some(fd) => match list_for_move(&args, fd)? {
             Some(listed) => Some(listed),
             None => return Ok(0),
@@ -502,7 +503,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
     let mut progress = Progress::new(
         !args.quiet && !args.no_progress && !args.dry_run,
         args.progress,
-        args.width,
+        args.output.width,
     );
     std::sync::Arc::get_mut(&mut progress).unwrap().rm = true;
     if let Some(writer) = writer {
@@ -512,7 +513,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
         status: crate::results::Status::Success,
         exit_code: 0,
         dry_run: args.dry_run,
-        selectors_total: args.locations.len() as u64,
+        selectors_total: args.native.locations.len() as u64,
         selectors_resolved: 0,
         selectors_missing: 0,
         entries_planned: 0,
@@ -532,7 +533,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
         let deleting = std::cell::Cell::new(false);
         let outage = std::sync::Arc::new(super::outage::Outage::default());
         let work = async {
-            let mut options = args.s3.clone().unwrap();
+            let mut options = args.storage.options.clone().unwrap();
             let control = std::sync::Arc::<super::tuning::ControlSamples>::default();
             let uploads = std::sync::Arc::new(super::cancel::Cancellation::default());
             let authorization = super::authorization::connect(&args, &options).await?;
@@ -585,7 +586,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 client: &client,
                 bucket: &options.bucket,
                 concurrency: crate::deletion::Concurrency::s3(&args),
-                individual: args.s3_remove.individual_deletes(&options, authorization.is_some()),
+                individual: args.storage.remove.individual_deletes(&options, authorization.is_some()),
                 retries: options.retries,
             };
             let identify = |entry: &Entry| delete::Target {

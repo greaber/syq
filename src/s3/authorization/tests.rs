@@ -1246,7 +1246,7 @@ fn pinned_download_and_copy_sign_only_the_selected_source_version() {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        request_for(&args, args.s3.as_ref().unwrap()).unwrap()
+        request_for(&args, args.storage.options.as_ref().unwrap()).unwrap()
     };
     let download = parse(&[
         "cp",

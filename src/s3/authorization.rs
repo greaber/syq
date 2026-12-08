@@ -1054,7 +1054,7 @@ pub(crate) async fn connect(
     args: &crate::cli::Args,
     options: &super::Options,
 ) -> Result<Option<Arc<Authorization>>> {
-    if let Some(authorization) = &args.storage_authorization {
+    if let Some(authorization) = &args.storage.authorization {
         return Ok(Some(authorization.clone()));
     }
     let crate::cli::AuthFrom::Provider(crate::auth_from::Provider::Return(name)) = &args.auth_from
@@ -1062,7 +1062,7 @@ pub(crate) async fn connect(
         return Ok(None);
     };
     anyhow::ensure!(
-        args.descriptor_copy.is_none(),
+        args.streams.plan.is_none(),
         "storage authorization currently requires a file or tree upload/download"
     );
     let request = request_for(args, options)?;
@@ -1076,12 +1076,13 @@ pub(crate) fn request_for(args: &crate::cli::Args, options: &super::Options) -> 
     // Every location but the last, as keys under the source's base.
     let source_scopes = || -> Result<Vec<Scope>> {
         let base = super::local::key_path(
-            args.native_source_root
+            args.native
+                .source_root
                 .as_deref()
-                .or(args.native_source_cwd.as_deref())
+                .or(args.native.source_cwd.as_deref())
                 .unwrap_or(b"."),
         )?;
-        args.locations[..args.locations.len() - 1]
+        args.native.locations[..args.native.locations.len() - 1]
             .iter()
             .map(|source| {
                 Ok(Scope {
@@ -1091,21 +1092,23 @@ pub(crate) fn request_for(args: &crate::cli::Args, options: &super::Options) -> 
             })
             .collect()
     };
-    let scopes = if args.rm {
+    let scopes = if args.native.rm {
         let base = super::local::key_path(
-            args.native_rm_root
+            args.native
+                .rm_root
                 .as_deref()
-                .or(args.native_rm_cwd.as_deref())
+                .or(args.native.rm_cwd.as_deref())
                 .unwrap_or(b"."),
         )?;
-        args.locations
+        args.native
+            .locations
             .iter()
             .map(|source| {
                 Ok(Scope {
                     key: super::remove::selector_key(
                         &base,
                         source,
-                        args.s3_remove.s3_version_id.is_some(),
+                        args.storage.remove.s3_version_id.is_some(),
                     )?,
                     descendants: true,
                 })
@@ -1141,18 +1144,19 @@ pub(crate) fn request_for(args: &crate::cli::Args, options: &super::Options) -> 
         source,
         source_version: options.source_version.clone(),
         acl: acl_headers(options),
-        removal: args.rm.then(|| {
-            if args.s3_remove.s3_all_versions {
+        removal: args.native.rm.then(|| {
+            if args.storage.remove.s3_all_versions {
                 Removal::AllVersions
-            } else if let Some(id) = &args.s3_remove.s3_version_id {
+            } else if let Some(id) = &args.storage.remove.s3_version_id {
                 Removal::Version(id.clone())
             } else {
                 Removal::Current
             }
         }),
         upload: upload && !args.dry_run,
-        delete: (args.rm || (upload && args.delete)) && !args.dry_run,
-        create_only: args.ignore_existing || args.target_existence == crate::cli::Existence::New,
+        delete: (args.native.rm || (upload && args.delete)) && !args.dry_run,
+        create_only: args.ignore_existing
+            || args.native.target_existence == crate::cli::Existence::New,
         lifetime: DEFAULT_LIFETIME,
         headers: command_headers(options),
         max_delete: args
@@ -1184,13 +1188,14 @@ pub(crate) fn upload_roots(
     options: &super::Options,
 ) -> Result<Vec<String>> {
     let (target, sources) = args
+        .native
         .locations
         .split_last()
         .context("storage destination missing")?;
     let target = super::local::key_path(&target.path)?;
     let named = options.route == super::Route::Upload
-        && args.native_mapping.is_none()
-        && args.target_existence == crate::cli::Existence::Any;
+        && args.mapping.path.is_none()
+        && args.native.target_existence == crate::cli::Existence::Any;
     if !named {
         return Ok(vec![target]);
     }

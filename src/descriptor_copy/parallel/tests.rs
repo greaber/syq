@@ -50,7 +50,7 @@ async fn copy(
     };
     execute(
         session,
-        args.descriptor_copy.unwrap(),
+        args.streams.plan.unwrap(),
         controls,
         cancelled,
         input,
@@ -76,7 +76,8 @@ async fn entries_reuse_connections_release_tickets_and_abort_independently() {
     let args = arguments(&target, true);
     let session = Session::connect(
         &args,
-        args.descriptor_copy
+        args.streams
+            .plan
             .as_ref()
             .unwrap()
             .location
@@ -131,7 +132,8 @@ async fn overlapping_entries_share_workers_and_a_small_payload_budget() {
     let args = arguments(&targets[0], true);
     let mut session = Session::connect(
         &args,
-        args.descriptor_copy
+        args.streams
+            .plan
             .as_ref()
             .unwrap()
             .location
@@ -182,10 +184,11 @@ async fn cancelling_quiet_owned_payload_retires_io_and_keeps_the_session_usable(
     let target = dir.path().join("target");
     std::fs::write(&target, b"old").unwrap();
     let mut args = arguments(&target, true);
-    args.connections = 1;
+    args.transfer.connections = 1;
     let session = Session::connect(
         &args,
-        args.descriptor_copy
+        args.streams
+            .plan
             .as_ref()
             .unwrap()
             .location
@@ -214,7 +217,7 @@ async fn cancelling_quiet_owned_payload_retires_io_and_keeps_the_session_usable(
         } else {
             dir.path().join(format!("pending-{i}"))
         };
-        let plan = arguments(&path, true).descriptor_copy.unwrap();
+        let plan = arguments(&path, true).streams.plan.unwrap();
         transfers.spawn(execute(
             session.clone(),
             plan,
@@ -260,12 +263,13 @@ async fn cancelling_full_upload_queue_retires_input_and_releases_budget() {
     let target = dir.path().join("target");
     std::fs::write(&target, b"old").unwrap();
     let mut args = arguments(&target, true);
-    args.connections = 1;
+    args.transfer.connections = 1;
     // Let the producer fill the queue before the sole worker drains it.
-    args.bwlimit_bytes = 1024 * 1024;
+    args.transfer.bwlimit_bytes = 1024 * 1024;
     let session = Session::connect(
         &args,
-        args.descriptor_copy
+        args.streams
+            .plan
             .as_ref()
             .unwrap()
             .location
@@ -281,7 +285,7 @@ async fn cancelling_full_upload_queue_retires_input_and_releases_budget() {
     let retirement = descriptor.retirement().unwrap();
     let transfer = execute(
         session.clone(),
-        args.descriptor_copy.clone().unwrap(),
+        args.streams.plan.clone().unwrap(),
         controls.clone(),
         cancelled.clone(),
         Some(descriptor),

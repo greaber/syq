@@ -44,7 +44,7 @@ enum Root {
 }
 
 pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Result<()> {
-    let mut storage = args.s3.clone().context("S3 listing options")?;
+    let mut storage = args.storage.options.clone().context("S3 listing options")?;
     options.check_fields(true)?;
     if options.depth == Some(0) {
         bail!("--depth must be at least 1");
@@ -57,6 +57,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
             .unwrap_or(b"."),
     ))?;
     let concurrency = args
+        .transfer
         .tuning_options
         .and_then(|tuning| tuning.s3_requests)
         .unwrap_or(client::LISTING_REQUESTS)

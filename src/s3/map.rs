@@ -8,7 +8,7 @@ use futures_util::{stream, StreamExt, TryStreamExt};
 use std::{collections::HashSet, io::Write, sync::Arc};
 
 pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Result<()> {
-    let mut storage = args.s3.clone().expect("S3 map options");
+    let mut storage = args.storage.options.clone().expect("S3 map options");
     let destinations = options.destinations()?;
     let base = local::key_path(
         options
@@ -35,7 +35,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
             let mut emitter = Emitter {
                 out,
                 fields: &options.include,
-                policy: args.expressions.clone(),
+                policy: args.selection.expressions.clone(),
             };
             let mut claims = HashSet::new();
             let details = options
@@ -43,7 +43,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                 .iter()
                 .any(|field| matches!(field, Field::Kind | Field::Mtime));
             let service_time = options.include.contains(&Field::S3LastModified)
-                || args.expressions.uses_source_s3_time();
+                || args.selection.expressions.uses_source_s3_time();
             // Check every selector before writing anything: a mapping cut
             // short by a later selector's error still reads as complete to
             // `syq cp --mapping -` when the shell ignores the producer's
@@ -119,7 +119,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                         )?;
                         let object_time = output.last_modified().map(|time| (time.secs(), time.subsec_nanos()));
                         let expression_path = crate::expression::source_path(&source.path, b"");
-                        let selected = args.expressions.selects_known(
+                        let selected = args.selection.expressions.selects_known(
                             crate::expression::Facts::S3Listing {
                                 size,
                                 directory_marker: client::is_directory_marker(&key, size),
@@ -128,7 +128,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                         if selected == Some(false) { continue; }
                         let object = (details || selected.is_none())
                             .then(|| client::from_head(&key, &output)).transpose()?;
-                        if selected.is_none() && !args.expressions.selects(
+                        if selected.is_none() && !args.selection.expressions.selects(
                             &object.as_ref().expect("expression metadata").expression_file(), expression_path)? {
                             continue;
                         }
@@ -174,7 +174,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                             let dst = local::join(std::str::from_utf8(destination)?, suffix);
                             let object_time = entry.last_modified.filter(|_| service_time);
                             let expression_path = crate::expression::source_path(source_path.as_bytes(), suffix.as_bytes());
-                            let selected = args.expressions.selects_known(
+                            let selected = args.selection.expressions.selects_known(
                                 crate::expression::Facts::S3Listing { size: entry.size, directory_marker: marker, last_modified: object_time },
                                 expression_path)?;
                             if selected == Some(false) { return Ok(None); }
@@ -182,7 +182,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                                 Some(client::head(client, bucket, &entry.key).await?
                                     .context("S3 source disappeared during mapping generation")?)
                             } else { None };
-                            if selected.is_none() && !args.expressions.selects(
+                            if selected.is_none() && !args.selection.expressions.selects(
                                 &object.as_ref().expect("expression metadata").expression_file(), expression_path)? {
                                 return Ok(None);
                             }

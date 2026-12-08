@@ -21,11 +21,12 @@ const LINE_BYTES: usize = 48 * 1024;
 /// long as those signed for any `--auth-from` copy ([`DEFAULT_LIFETIME`]).
 pub(crate) fn request(args: &crate::cli::Args) -> Result<Request> {
     let mut options = args
-        .s3
+        .storage
+        .options
         .clone()
         .context("a copy between a server and storage names s3://")?;
     anyhow::ensure!(
-        !args.rm && !options.route.is_server_copy() && args.descriptor_copy.is_none(),
+        !args.native.rm && !options.route.is_server_copy() && args.streams.plan.is_none(),
         "this machine signs storage requests only for a file or tree copy between a server and a bucket"
     );
     refuse_customer_keys(&options)?;
@@ -129,7 +130,7 @@ pub(crate) fn line_prefix(token: &str) -> String {
 /// and take the endpoint, region and headers that machine chose. Does
 /// nothing for any other copy.
 pub(crate) fn attach(args: &mut crate::cli::Args) -> Result<()> {
-    let Some(identity) = args.storage_signing.clone() else {
+    let Some(identity) = args.storage.signing.clone() else {
         return Ok(());
     };
     // Nothing of the session is read or written for another build.
@@ -139,13 +140,14 @@ pub(crate) fn attach(args: &mut crate::cli::Args) -> Result<()> {
         crate::identity::build()
     );
     let bucket = args
-        .s3
+        .storage.options
         .as_ref()
         .filter(|options| !options.route.is_server_copy())
-        .filter(|_| args.delegated && !args.rm && args.descriptor_copy.is_none())
+        .filter(|_| args.route.delegated && !args.native.rm && args.streams.plan.is_none())
         .map(|options| options.bucket.clone())
         .context("storage signing by the machine that started a copy is internal to a copy between a server and a bucket")?;
     let token = args
+        .output
         .results_token
         .clone()
         .context("storage signing needs its internal output token")?;
@@ -164,10 +166,10 @@ pub(crate) fn attach(args: &mut crate::cli::Args) -> Result<()> {
         })
         .context("start the storage signing channel")?;
     let (authorization, headers, write_headers) = open(bucket, local)?;
-    let options = args.s3.as_mut().expect("checked above");
+    let options = args.storage.options.as_mut().expect("checked above");
     options.headers = headers;
     options.write_headers = write_headers;
-    args.storage_authorization = Some(Arc::new(authorization));
+    args.storage.authorization = Some(Arc::new(authorization));
     Ok(())
 }
 
@@ -690,21 +692,21 @@ mod tests {
     #[test]
     fn another_build_is_refused_before_the_session_is_touched() {
         let mut args = command(&["cp", "x", "--to", "s3://bucket", "--into", "y"]);
-        args.delegated = true;
-        args.requester_stdin = Some(0);
-        args.results_token = Some("0123456789abcdef0123456789abcdef".into());
-        args.storage_signing = Some(format!("{}-other", crate::identity::build()));
+        args.route.delegated = true;
+        args.route.requester_stdin = Some(0);
+        args.output.results_token = Some("0123456789abcdef0123456789abcdef".into());
+        args.storage.signing = Some(format!("{}-other", crate::identity::build()));
         let error = attach(&mut args).unwrap_err().to_string();
         assert!(
             error.contains("needs the same syq build on both machines"),
             "{error}"
         );
         // Standard input was not taken, and nothing was attached.
-        assert!(args.storage_authorization.is_none());
+        assert!(args.storage.authorization.is_none());
         // A copy nobody else started is left alone.
-        args.storage_signing = None;
+        args.storage.signing = None;
         attach(&mut args).unwrap();
-        assert!(args.storage_authorization.is_none());
+        assert!(args.storage.authorization.is_none());
     }
 
     #[test]

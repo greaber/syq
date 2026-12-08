@@ -3448,9 +3448,9 @@ fn suppressed_summary_does_not_hide_coordinator_statistics() {
     ])
     .unwrap();
     assert!(show_statistics(&args));
-    args.suppress_summary = true;
+    args.output.suppress_summary = true;
     assert!(!show_statistics(&args));
-    args.restricted_grant = Some("coordinator grant".into());
+    args.receiver.restricted_grant = Some("coordinator grant".into());
     assert!(show_statistics(&args));
 }
 
@@ -8418,13 +8418,13 @@ fn a_copy_to_a_receiving_machine_says_where_its_files_are() {
         .map(|arg| arg.as_bytes().to_vec())
         .collect();
     let mut args = crate::approval_command::parse(&command).unwrap();
-    let mut dst = args.locations.last().unwrap().clone();
+    let mut dst = args.native.locations.last().unwrap().clone();
     // Before the approval, nothing says where the copy goes.
     assert_eq!(received_at(&args, &dst, false), "");
     // As `destination::prepare` leaves them with the machine's approval.
     dst.host = Some("@laptop".into());
     dst.path = b"/home/alice/Downloads/server/x".to_vec();
-    args.restricted_grant = Some("named-v2:route".into());
+    args.receiver.restricted_grant = Some("named-v2:route".into());
     assert_eq!(
         received_at(&args, &dst, false),
         " to @laptop:/home/alice/Downloads/server/x"

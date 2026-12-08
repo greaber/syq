@@ -136,12 +136,12 @@ fn receiving_pins_preserve_native_identity_and_certificate_alias_tokens() {
 fn an_approved_source_presents_its_directive_on_a_private_connection() {
     let directory = crate::test_support::tempdir().unwrap();
     let mut args = args(directory.path(), "target");
-    args.locations[0].host = Some("source".into());
-    args.locations.last_mut().unwrap().host = None;
-    args.source_directive = Some("signed".into());
+    args.native.locations[0].host = Some("source".into());
+    args.native.locations.last_mut().unwrap().host = None;
+    args.receiver.source_directive = Some("signed".into());
     args.rsh = Some(crate::remote_to_remote::receiver_rsh(None));
     let crate::conn::Endpoint::Remote(source) =
-        crate::transfer::endpoint(&args.locations[0], &args).unwrap()
+        crate::transfer::endpoint(&args.native.locations[0], &args).unwrap()
     else {
         panic!("source must remain remote");
     };
@@ -172,7 +172,7 @@ fn an_approved_source_presents_its_directive_on_a_private_connection() {
         .any(|option| option.starts_with("Control")));
     // It does not make this copy's local destination restricted.
     assert!(
-        crate::transfer::endpoint(args.locations.last().unwrap(), &args)
+        crate::transfer::endpoint(args.native.locations.last().unwrap(), &args)
             .is_ok_and(|endpoint| !endpoint.is_remote())
     );
 }
@@ -454,14 +454,14 @@ fn partial_writes_do_not_renew_the_exchange_deadline() {
 
 pub(super) fn args(source: &Path, destination: &str) -> Args {
     let mut args = Args::try_parse_from(["syq", "-rlt", "--no-progress", "src", "dst"]).unwrap();
-    args.interface = Interface::NativeCp;
-    args.placement = Placement::Into;
-    args.locations = vec![
+    args.native.interface = Interface::NativeCp;
+    args.native.placement = Placement::Into;
+    args.native.locations = vec![
         Location::parse(source.to_str().unwrap()).unwrap(),
         Location::parse(&format!("server:{destination}")).unwrap(),
     ];
-    args.connections_opt = Some(2);
-    args.connections = 2;
+    args.transfer.connections_opt = Some(2);
+    args.transfer.connections = 2;
     args.normalize();
     args
 }
@@ -1183,9 +1183,9 @@ fn named_copy_with_transport(tcp: bool) {
     // the profile's directory for `--into .`; the server's summary shows it.
     assert_eq!(approved.destination, root.as_os_str().as_bytes());
     // The route below replaces discovery of the named receiver.
-    args.locations.last_mut().unwrap().host = Some("server".into());
-    args.locations.last_mut().unwrap().path = approved.destination.clone();
-    args.restricted_grant = Some(route(registration, &approved));
+    args.native.locations.last_mut().unwrap().host = Some("server".into());
+    args.native.locations.last_mut().unwrap().path = approved.destination.clone();
+    args.receiver.restricted_grant = Some(route(registration, &approved));
     args.no_tcp = !tcp;
     assert_eq!(crate::transfer::run(args).unwrap(), 0);
     assert_eq!(
@@ -1237,9 +1237,9 @@ fn named_copy_takes_1024_sources_with_long_names() {
     let (_broker, _receiver, registration, _) =
         broker_with_limits(&root, Approval::Always, 0, 10_000);
     let approved = approve(&registration, command, Default::default());
-    args.locations.last_mut().unwrap().host = Some("server".into());
-    args.locations.last_mut().unwrap().path = approved.destination.clone();
-    args.restricted_grant = Some(route(registration, &approved));
+    args.native.locations.last_mut().unwrap().host = Some("server".into());
+    args.native.locations.last_mut().unwrap().path = approved.destination.clone();
+    args.receiver.restricted_grant = Some(route(registration, &approved));
     assert_eq!(crate::transfer::run(args).unwrap(), 0);
     for name in &names {
         assert!(root.join(name).is_dir(), "{name}");
@@ -1276,7 +1276,7 @@ fn a_named_copy_the_receiving_machine_would_refuse_fails_before_asking() {
         (many, "its approval can list"),
     ] {
         let mut args = crate::approval_command::parse(&command).unwrap();
-        args.return_selection = Some(Some(handoff::Selection::new(
+        args.route.return_selection = Some(Some(handoff::Selection::new(
             "laptop".into(),
             registration.clone(),
             handoff::Kind::Copy,
@@ -1311,7 +1311,7 @@ fn a_named_copy_takes_ignore_rules_larger_than_a_signed_directive() {
     ignore.push("*.tmp".into());
     let (command, _) = requested(&source, &[]);
     let mut args = crate::approval_command::parse(&command).unwrap();
-    args.ignore_lines = ignore.clone();
+    args.selection.ignore_lines = ignore.clone();
     let approved = approve(
         &registration,
         command,
@@ -1320,9 +1320,9 @@ fn a_named_copy_takes_ignore_rules_larger_than_a_signed_directive() {
             mapping: None,
         },
     );
-    args.locations.last_mut().unwrap().host = Some("server".into());
-    args.locations.last_mut().unwrap().path = approved.destination.clone();
-    args.restricted_grant = Some(route(registration, &approved));
+    args.native.locations.last_mut().unwrap().host = Some("server".into());
+    args.native.locations.last_mut().unwrap().path = approved.destination.clone();
+    args.receiver.restricted_grant = Some(route(registration, &approved));
     assert_eq!(crate::transfer::run(args).unwrap(), 0);
     assert_eq!(fs::read(root.join("source/kept")).unwrap(), b"kept");
     assert!(!root.join("source/skip.tmp").exists());
@@ -1410,9 +1410,9 @@ fn named_copy_accepts_ownership_and_special_files() {
     let (command, inputs) = requested(&source, &options);
     let mut args = crate::approval_command::parse(&command).unwrap();
     let approved = approve(&registration, command, inputs);
-    args.locations.last_mut().unwrap().host = Some("server".into());
-    args.locations.last_mut().unwrap().path = approved.destination.clone();
-    args.restricted_grant = Some(route(registration, &approved));
+    args.native.locations.last_mut().unwrap().host = Some("server".into());
+    args.native.locations.last_mut().unwrap().path = approved.destination.clone();
+    args.receiver.restricted_grant = Some(route(registration, &approved));
     assert_eq!(crate::transfer::run(args).unwrap(), 0);
     assert_eq!(
         fs::read(root.join("source/hello")).unwrap(),
@@ -1478,10 +1478,13 @@ fn named_requests_accept_in_place_new_and_prune_within_the_machines_limit() {
         let mut approved = approved.clone();
         approved.max_delete = machine;
         pruning.max_delete = stated;
-        pruning.max_delete_from_approver = false;
+        pruning.receiver.max_delete_from_approver = false;
         apply_deletion_limit(&mut pruning, approved.max_delete);
         assert_eq!(
-            (pruning.max_delete, pruning.max_delete_from_approver),
+            (
+                pruning.max_delete,
+                pruning.receiver.max_delete_from_approver
+            ),
             (planned, from_machine),
             "{stated:?} {machine:?}"
         );
@@ -1638,9 +1641,9 @@ fn a_copy_to_a_receiving_machine_is_paced_by_its_sender_on_network_bytes() {
             requested(&source, &["--resource-limits", "workers=2,bandwidth=1M"]);
         let mut args = crate::approval_command::parse(&command).unwrap();
         let approved = approve(&registration, command, inputs);
-        args.locations.last_mut().unwrap().host = Some("server".into());
-        args.locations.last_mut().unwrap().path = approved.destination.clone();
-        args.restricted_grant = Some(route(registration, &approved));
+        args.native.locations.last_mut().unwrap().host = Some("server".into());
+        args.native.locations.last_mut().unwrap().path = approved.destination.clone();
+        args.receiver.restricted_grant = Some(route(registration, &approved));
         args.no_tcp = !tcp;
         let started = Instant::now();
         assert_eq!(crate::transfer::run(args).unwrap(), 0);
@@ -1715,9 +1718,9 @@ fn capped_small_copy_to_a_receiving_machine(rate: &str, one_turn: bool, least: D
     let (_broker, receiver, registration, _) = broker(&root, Approval::Always);
     let approved = approve(&registration, command, Default::default());
     let channels = Arc::clone(&receiver.sessions.lock().unwrap()[&approved.token].channels);
-    args.locations.last_mut().unwrap().host = Some("server".into());
-    args.locations.last_mut().unwrap().path = approved.destination.clone();
-    args.restricted_grant = Some(route(registration, &approved));
+    args.native.locations.last_mut().unwrap().host = Some("server".into());
+    args.native.locations.last_mut().unwrap().path = approved.destination.clone();
+    args.receiver.restricted_grant = Some(route(registration, &approved));
     // Over SSH alone, the ordinary engine's workers would open channels too.
     args.no_tcp = true;
     let started = Instant::now();
@@ -1760,9 +1763,9 @@ fn named_copy(registration: &Registration, source: &Path, options: &[&str]) -> i
     let approved = approve(registration, command, inputs);
     // As `prepare` does with the approval.
     apply_deletion_limit(&mut args, approved.max_delete);
-    args.locations.last_mut().unwrap().host = Some("server".into());
-    args.locations.last_mut().unwrap().path = approved.destination.clone();
-    args.restricted_grant = Some(route(registration.clone(), &approved));
+    args.native.locations.last_mut().unwrap().host = Some("server".into());
+    args.native.locations.last_mut().unwrap().path = approved.destination.clone();
+    args.receiver.restricted_grant = Some(route(registration.clone(), &approved));
     crate::transfer::run(args).unwrap()
 }
 
@@ -1862,9 +1865,9 @@ fn named_mapping_creates_nested_new_parents() {
             mapping: Some(crate::mapping::Authorization::from_contents(&manifest)),
         },
     );
-    args.locations.last_mut().unwrap().host = Some("server".into());
-    args.locations.last_mut().unwrap().path = approved.destination.clone();
-    args.restricted_grant = Some(route(registration, &approved));
+    args.native.locations.last_mut().unwrap().host = Some("server".into());
+    args.native.locations.last_mut().unwrap().path = approved.destination.clone();
+    args.receiver.restricted_grant = Some(route(registration, &approved));
     assert_eq!(crate::transfer::run(args).unwrap(), 0);
     for (destination, contents) in expected {
         assert_eq!(

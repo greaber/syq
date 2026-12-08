@@ -51,9 +51,10 @@ impl Concurrency {
     }
 
     pub fn s3(args: &crate::cli::Args) -> Self {
-        let fixed = args.tuning_options.and_then(|t| t.s3_requests);
+        let fixed = args.transfer.tuning_options.and_then(|t| t.s3_requests);
         let maximum = fixed.unwrap_or(256).min(
-            args.resource_limits
+            args.transfer
+                .resource_limits
                 .as_ref()
                 .and_then(|l| l.s3_requests)
                 .unwrap_or(usize::MAX),

@@ -1439,8 +1439,8 @@ fn receiver_ssh_uses_the_entry_key_first_and_checks_host_keys_as_this_machine_do
     use clap::Parser;
     use std::os::unix::fs::PermissionsExt as _;
     let mut args = Args::parse_from(["syq", "src", "dst"]);
-    args.restricted_grant = Some("signed-grant".into());
-    args.locations = vec![Location::parse("backup:/archive").unwrap()];
+    args.receiver.restricted_grant = Some("signed-grant".into());
+    args.native.locations = vec![Location::parse("backup:/archive").unwrap()];
     let stand_in = crate::test_support::tempdir().unwrap();
     let ssh = stand_in_ssh(stand_in.path(), RECEIVER_CONFIG);
     let mut words = shell_words::split(&receiver_rsh(Some(2222))).unwrap();
@@ -1538,7 +1538,7 @@ fn receiver_ssh_uses_the_entry_key_first_and_checks_host_keys_as_this_machine_do
     );
     // The copy's TCP data goes to the host this inspection resolved, and a
     // refused key names the approving machine's own name for the host.
-    let (dialed, receiver) = args.receiver_host.take().unwrap();
+    let (dialed, receiver) = args.receiver.host.take().unwrap();
     assert_eq!(dialed, "backup");
     assert_eq!(receiver.hostname, "backup.example.net");
     assert_eq!(
@@ -1564,7 +1564,7 @@ fn receiver_ssh_uses_the_entry_key_first_and_checks_host_keys_as_this_machine_do
     assert!(!command.iter().any(|argument| {
         argument.starts_with("GlobalKnownHostsFile") || argument.starts_with("KnownHostsCommand")
     }));
-    assert_eq!(args.receiver_host.take().unwrap().1.approving, None);
+    assert_eq!(args.receiver.host.take().unwrap().1.approving, None);
     drop(guard);
     // Without them, a key the approving machine revokes could be trusted
     // here, so the copy is refused.
@@ -1618,7 +1618,7 @@ fn receiver_ssh_uses_the_entry_key_first_and_checks_host_keys_as_this_machine_do
     )
     .unwrap();
     assert_eq!(
-        args.receiver_host.take().unwrap().1.approving,
+        args.receiver.host.take().unwrap().1.approving,
         Some(("KnownHostsCommand-", "backup".to_owned()))
     );
     drop(guard);
@@ -1661,8 +1661,8 @@ fn an_interrupted_coordinator_removes_its_entry_key() {
     const STAND_IN: &str = "SYQ_TEST_ENTRY_KEY_SSH";
     if let Some(report) = std::env::var_os(CHILD) {
         let mut args = Args::parse_from(["syq", "src", "dst"]);
-        args.restricted_grant = Some("signed-grant".into());
-        args.locations = vec![Location::parse("backup:/archive").unwrap()];
+        args.receiver.restricted_grant = Some("signed-grant".into());
+        args.native.locations = vec![Location::parse("backup:/archive").unwrap()];
         // A stand-in `ssh`, so the developer's own configuration plays no
         // part.
         let mut words = shell_words::split(&receiver_rsh(Some(2222))).unwrap();
@@ -1763,25 +1763,25 @@ fn the_coordinator_reads_the_entry_key_and_directive_from_its_input() {
         )
         .unwrap();
         let mut args = Args::parse_from(["syq", "src", "dst"]);
-        args.delegated = true;
-        args.entry_key_stdin = Some(
+        args.route.delegated = true;
+        args.receiver.entry_key_stdin = Some(
             std::env::var("SYQ_TEST_ENTRY_KEY_LENGTH")
                 .unwrap()
                 .parse()
                 .unwrap(),
         );
-        args.directive_stdin = Some(directive.len());
-        args.receiver_known_hosts = Some(format!(
+        args.receiver.directive_stdin = Some(directive.len());
+        args.receiver.known_hosts = Some(format!(
             "backup {}\n",
             host.public_key().to_openssh().unwrap()
         ));
         args.rsh = Some(receiver_rsh(Some(2222)));
         // The coordinator reads its own SSH configuration for the receiver,
         // here from the stand-in `ssh` the parent put first on PATH.
-        args.locations = vec![Location::parse("backup:/archive").unwrap()];
+        args.native.locations = vec![Location::parse("backup:/archive").unwrap()];
         let _directory = prepare_receiver_ssh(&mut args).unwrap().unwrap();
         assert_eq!(
-            args.restricted_grant.as_deref(),
+            args.receiver.restricted_grant.as_deref(),
             Some(
                 base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .encode(directive)
@@ -1863,7 +1863,7 @@ fn only_detached_and_other_build_coordinators_keep_their_sources_on_the_command_
     let parse = || Args::parse_from(["syq", "src", "dst"]);
     assert_eq!(sources_kept_on_command_line(&parse()), None);
     let mut args = parse();
-    args.detach = true;
+    args.route.detach = true;
     assert_eq!(sources_kept_on_command_line(&args), Some("--detach"));
     let mut args = parse();
     args.syq_path = Some("/opt/syq".into());
@@ -1932,7 +1932,7 @@ fn a_coordinator_without_its_sources_names_their_input_in_their_place() {
     .map(|arg| arg.as_bytes().to_vec())
     .collect();
     let args = crate::approval_command::parse(&command).unwrap();
-    let (dst, srcs) = args.locations.split_last().unwrap();
+    let (dst, srcs) = args.native.locations.split_last().unwrap();
     let command = CoordinatorCommand {
         relay_results: false,
         destination_results: false,
@@ -2084,7 +2084,7 @@ fn coordinating(
 ) -> crate::restricted::Coordinating {
     let command: Vec<Vec<u8>> = command.iter().map(|arg| arg.as_bytes().to_vec()).collect();
     let mut args = crate::approval_command::parse(&command).unwrap();
-    args.ignore_lines = vec!["*.tmp".into()];
+    args.selection.ignore_lines = vec!["*.tmp".into()];
     crate::restricted::Coordinating {
         args,
         peer: crate::directive::Peer {
@@ -2517,7 +2517,7 @@ mod storage_signing {
             "--rsh",
             "ssh -v",
         ]);
-        let (dst, srcs) = args.locations.split_last().unwrap();
+        let (dst, srcs) = args.native.locations.split_last().unwrap();
         let remote = coordinator_arguments(
             &args,
             (srcs, dst, dst),
@@ -2531,7 +2531,7 @@ mod storage_signing {
                 destination_path: None,
                 mapping: false,
                 sources_on_input: None,
-                storage: args.s3.as_ref(),
+                storage: args.storage.options.as_ref(),
             },
         )
         .unwrap();
@@ -2569,7 +2569,7 @@ mod storage_signing {
             "--into",
             "/data",
         ]);
-        let (dst, srcs) = args.locations.split_last().unwrap();
+        let (dst, srcs) = args.native.locations.split_last().unwrap();
         let remote = coordinator_arguments(
             &args,
             (srcs, dst, &srcs[0]),
@@ -2583,7 +2583,7 @@ mod storage_signing {
                 destination_path: None,
                 mapping: false,
                 sources_on_input: None,
-                storage: args.s3.as_ref(),
+                storage: args.storage.options.as_ref(),
             },
         )
         .unwrap()

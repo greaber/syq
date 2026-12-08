@@ -196,8 +196,8 @@ fn a_coordinating_source_runs_only_the_destination_directive_approved_with_it() 
     let encoded = signed(&source);
     assert_eq!(Signed::decode(&encoded).unwrap().directive, source);
     let args = coordination(&source, &destination).unwrap();
-    assert_eq!(args.locations[0].host.as_deref(), Some("host-b"));
-    assert_eq!(args.locations[1].host.as_deref(), Some("host-c"));
+    assert_eq!(args.native.locations[0].host.as_deref(), Some("host-b"));
+    assert_eq!(args.native.locations[1].host.as_deref(), Some("host-c"));
 
     type Change = Box<dyn Fn(&mut Directive)>;
     let cases: Vec<(&str, Change)> = vec![

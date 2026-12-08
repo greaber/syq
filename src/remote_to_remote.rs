@@ -1101,9 +1101,10 @@ pub(crate) fn prepare_receiver_ssh(
     args: &mut Args,
 ) -> Result<Option<crate::private_broker::SignalCleanedDir>> {
     let entry_key = args
+        .receiver
         .entry_key_stdin
         .take()
-        .filter(|_| args.delegated)
+        .filter(|_| args.route.delegated)
         .map(|length| read_input("entry key", length, MAX_ENTRY_KEY_BYTES))
         .transpose()?;
     if let Some(key) = &entry_key {
@@ -1111,14 +1112,15 @@ pub(crate) fn prepare_receiver_ssh(
         // The copy's directive follows the key; this coordinator presents
         // it to the receiver as the first frame of its control connection.
         let length = args
+            .receiver
             .directive_stdin
             .take()
             .context("an entry key comes with the copy's directive")?;
         let directive = read_input("directive", length, crate::directive::MAX_SIGNED_BYTES)?;
-        args.restricted_grant =
+        args.receiver.restricted_grant =
             Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(directive.as_slice()));
     }
-    let Some(known_hosts) = args.receiver_known_hosts.take() else {
+    let Some(known_hosts) = args.receiver.known_hosts.take() else {
         anyhow::ensure!(
             entry_key.is_none(),
             "an entry key needs the receiver's host keys"
@@ -1163,13 +1165,18 @@ pub(crate) fn prepare_receiver_ssh_with(
     entry_key: &[u8],
 ) -> Result<crate::private_broker::SignalCleanedDir> {
     anyhow::ensure!(
-        args.restricted_grant.is_some() && !crate::destination::is_named(&args.restricted_grant),
+        args.receiver.restricted_grant.is_some()
+            && !crate::destination::is_named(&args.receiver.restricted_grant),
         "receiver host keys require an enrolled copy grant"
     );
     // This machine checks the receiver's host key as its own `ssh` would:
     // with its configuration for the destination, as this connection names
     // it and logs in.
-    let destination = args.locations.last().context("copy destination missing")?;
+    let destination = args
+        .native
+        .locations
+        .last()
+        .context("copy destination missing")?;
     let host = destination
         .host
         .clone()
@@ -1181,7 +1188,7 @@ pub(crate) fn prepare_receiver_ssh_with(
         entry_key,
         args.quiet,
     )?;
-    args.receiver_host = Some(ssh.receiver_host);
+    args.receiver.host = Some(ssh.receiver_host);
     args.rsh = Some(shell_words::join(ssh.remote_shell));
     Ok(ssh.directory)
 }
@@ -1471,7 +1478,7 @@ fn ensure_coordinator_command_fits(length: usize, sources: CommandSources) -> Re
 /// build reads them from its input, which a coordinator chosen by
 /// `--syq-path` or `--no-bootstrap` may not be.
 fn sources_kept_on_command_line(args: &Args) -> Option<&'static str> {
-    if args.detach {
+    if args.route.detach {
         Some("--detach")
     } else if args.syq_path.is_some() {
         Some("--syq-path")
@@ -1592,15 +1599,17 @@ fn endpoint_display(location: &Location) -> String {
 }
 
 fn native_placement_arg(args: &Args) -> Result<&'static str> {
-    Ok(match (args.placement, args.target_existence) {
-        (Placement::Into, Existence::Any) => "--into",
-        (Placement::Into, Existence::New) => "--into-new",
-        (Placement::Into, Existence::Existing) => "--into-existing",
-        (Placement::As, Existence::Any) => "--as",
-        (Placement::As, Existence::New) => "--as-new",
-        (Placement::As, Existence::Existing) => "--as-existing",
-        (Placement::Rsync, _) => bail!("native transfer is missing explicit placement"),
-    })
+    Ok(
+        match (args.native.placement, args.native.target_existence) {
+            (Placement::Into, Existence::Any) => "--into",
+            (Placement::Into, Existence::New) => "--into-new",
+            (Placement::Into, Existence::Existing) => "--into-existing",
+            (Placement::As, Existence::Any) => "--as",
+            (Placement::As, Existence::New) => "--as-new",
+            (Placement::As, Existence::Existing) => "--as-existing",
+            (Placement::Rsync, _) => bail!("native transfer is missing explicit placement"),
+        },
+    )
 }
 
 /// The command that starts `remote_command` in the background on a server,
@@ -1663,7 +1672,7 @@ pub(crate) fn coordinator_arguments(
     (coordinator_at_dst, same_host): (bool, bool),
     command: CoordinatorCommand<'_>,
 ) -> Result<Vec<String>> {
-    let mut remote: Vec<String> = vec![match args.interface {
+    let mut remote: Vec<String> = vec![match args.native.interface {
         Interface::Rsync => bail!("syq rsync does not support remote-to-remote transfers"),
         Interface::NativeCp => "cp",
         Interface::NativeRm => bail!("native rm cannot be a remote-to-remote transfer"),
@@ -1700,67 +1709,70 @@ pub(crate) fn coordinator_arguments(
         remote.push("--hash-or-copy".into());
     }
     if args.checksum {
-        if args.hash_algorithm == crate::hashing::HashAlgorithm::Blake3 {
+        if args.hashing.algorithm == crate::hashing::HashAlgorithm::Blake3 {
             remote.push("--hash".into());
         } else {
             remote.push(format!(
                 "--integrity-checking=compare={}",
-                args.hash_algorithm
+                args.hashing.algorithm
             ));
         }
     }
     remote.push(format!(
         "--integrity-checking=transfer={}",
-        if args.transfer_integrity {
-            args.transfer_hash_type.unwrap_or_default().to_string()
+        if args.hashing.transfer_integrity {
+            args.hashing
+                .transfer_hash_type
+                .unwrap_or_default()
+                .to_string()
         } else {
             "off".into()
         }
     ));
-    let mut limits = args.resource_limits.clone().unwrap_or_default();
+    let mut limits = args.transfer.resource_limits.clone().unwrap_or_default();
     // The rsync-compatible --bwlimit also lowers to the native coordinator group.
     limits.bandwidth = args.bwlimit.clone();
     if limits != crate::advanced::ResourceLimits::default() {
         remote.push(format!("--resource-limits={limits}"));
     }
 
-    if let Some(policy) = args.if_exists {
+    if let Some(policy) = args.copy_policy.if_exists {
         remote.push(format!("--if-exists={}", policy.as_str()));
     }
     if args.existing {
         remote.push("--only-existing".into());
     }
-    if let Some(expression) = &args.where_expression {
+    if let Some(expression) = &args.selection.where_expression {
         remote.push(format!("--where={expression}"));
     }
-    if let Some(expression) = &args.copy_if {
+    if let Some(expression) = &args.selection.copy_if {
         remote.push(format!("--copy-if={expression}"));
     }
-    if args.native_follow {
+    if args.native.follow {
         remote.push("--follow".into());
     } else {
-        if args.native_follow_src {
+        if args.native.follow_src {
             remote.push("--follow-src".into());
         }
-        if args.native_follow_dst {
+        if args.native.follow_dst {
             remote.push("--follow-dst".into());
         }
     }
     remote.push(format!("--widen-dirs={}", args.widen_dirs.as_str()));
-    if args.prune_before {
+    if args.copy_policy.prune_before {
         remote.push("--prune-before".into());
     } else if args.delete {
         remote.push("--prune".into());
     }
-    if args.in_place_update {
+    if args.copy_policy.in_place_update {
         remote.push("--in-place=update".into());
     } else if args.inplace {
         remote.push("--in-place=new".into());
     }
-    for line in &args.ignore_lines {
+    for line in &args.selection.ignore_lines {
         remote.push(format!("--ignore={line}"));
     }
-    if args.copy_mtime_metadata {
+    if args.copy_policy.copy_mtime_metadata {
         remote.push("--copy-metadata=mtime".into());
     }
     if args.acls {
@@ -1794,10 +1806,10 @@ pub(crate) fn coordinator_arguments(
     if args.devices {
         remote.push("--copy-metadata=specials".into());
     }
-    if let Some(tuning) = args.tuning_options {
+    if let Some(tuning) = args.transfer.tuning_options {
         remote.push(format!("--performance-tuning={tuning}"));
     }
-    if let Some(strategy) = args.transfer_strategy {
+    if let Some(strategy) = args.transfer.strategy {
         remote.push(format!("--transfer-strategy={}", strategy.as_str()));
     }
     if args.stats {
@@ -1866,10 +1878,10 @@ pub(crate) fn coordinator_arguments(
             )
         }));
     }
-    if let Some(path) = &args.native_source_root {
+    if let Some(path) = &args.native.source_root {
         remote.push("--root".into());
         remote.push(delegated_operand(path));
-    } else if let Some(path) = &args.native_source_cwd {
+    } else if let Some(path) = &args.native.source_cwd {
         remote.push("--cwd".into());
         remote.push(delegated_operand(path));
     }
@@ -1901,7 +1913,7 @@ pub fn run(
     dst: &Location,
     results: Option<std::sync::Arc<crate::results::ResultsWriter>>,
 ) -> Result<i32> {
-    if args.interface == Interface::Rsync {
+    if args.native.interface == Interface::Rsync {
         bail!("syq rsync does not support remote-to-remote transfers");
     }
     run_remote(args, srcs, dst, false, results)
@@ -1913,10 +1925,11 @@ pub fn coordinate_at_dst(
     dst: &Location,
     results: Option<std::sync::Arc<crate::results::ResultsWriter>>,
 ) -> Result<i32> {
-    if args.interface == Interface::Rsync {
+    if args.native.interface == Interface::Rsync {
         bail!("--coordinate-at dst is available only through native copy syntax");
     }
-    if !srcs[0].same_host(dst) && args.rsh.is_none() && args.peer_auth == PeerAuth::Restricted {
+    if !srcs[0].same_host(dst) && args.rsh.is_none() && args.route.peer_auth == PeerAuth::Restricted
+    {
         bail!(
             "--coordinate-at dst requires a read-restricted source enrollment, which is not implemented yet; use --peer-auth broker, --peer-auth own-credentials with the coordinator's own credentials for the peer, or an explicit --rsh policy"
         );
@@ -1933,13 +1946,14 @@ pub(crate) fn run_storage(
     results: Option<std::sync::Arc<crate::results::ResultsWriter>>,
 ) -> Result<i32> {
     let (dst, srcs) = args
+        .native
         .locations
         .split_last()
         .context("storage copy has no destination")?;
     let server_is_destination = dst.is_ssh_server();
     anyhow::ensure!(
-        args.s3.is_some()
-            && args.interface == Interface::NativeCp
+        args.storage.options.is_some()
+            && args.native.interface == Interface::NativeCp
             && srcs
                 .iter()
                 .all(|source| source.is_ssh_server() != server_is_destination),
@@ -1966,7 +1980,7 @@ fn run_remote(
     crate::fsops::ensure_source_count(srcs.len())?;
     // A copy a receiving machine approved runs on the source's receiver,
     // which gives its coordinator the sources as separate arguments.
-    if let Some(copy) = &args.coordinated_copy {
+    if let Some(copy) = &args.route.coordinated_copy {
         anyhow::ensure!(
             !coordinator_at_dst,
             "a copy between two servers approved by another machine runs on its source"
@@ -1976,7 +1990,7 @@ fn run_remote(
     // Sources too many for the coordinator's command line go on its input,
     // unless an option keeps them on the command line. Refuse those that
     // cannot fit there before asking for any approval or signature.
-    if let (None, Some(option)) = (&args.mapping_contents, sources_kept_on_command_line(args)) {
+    if let (None, Some(option)) = (&args.mapping.contents, sources_kept_on_command_line(args)) {
         ensure_coordinator_command_fits(
             srcs.iter()
                 .flat_map(source_words)
@@ -1992,7 +2006,7 @@ fn run_remote(
     let same_host = srcs[0].same_host(dst);
     // A copy between the coordinator and a bucket: it reaches no other
     // server, and this machine signs its storage requests.
-    let storage = args.s3.as_ref();
+    let storage = args.storage.options.as_ref();
     // What the command lets the server ask for signatures of, settled
     // before anything is started there, and who signs it, prepared while
     // the SSH session starts: this machine, or the receiving machine the
@@ -2026,12 +2040,12 @@ fn run_remote(
     let mut destination_results = None;
     let default_ssh_agent_policy = if args.rsh.is_some() {
         None
-    } else if same_host || storage.is_some() || args.peer_auth == PeerAuth::OwnCredentials {
+    } else if same_host || storage.is_some() || args.route.peer_auth == PeerAuth::OwnCredentials {
         Some(AgentForwarding::Disabled)
-    } else if args.peer_auth == PeerAuth::FullAgent {
+    } else if args.route.peer_auth == PeerAuth::FullAgent {
         Some(AgentForwarding::Unrestricted)
     } else {
-        if args.peer_auth == PeerAuth::Broker || coordinator_at_dst {
+        if args.route.peer_auth == PeerAuth::Broker || coordinator_at_dst {
             crate::conn::require_constrained_openssh(&rsh[0], "on this machine")?;
         }
         // The login, address and agent for each server, and what this
@@ -2054,7 +2068,7 @@ fn run_remote(
         peer_connection_host = Some(peer_policy.connection_host().to_owned());
         // A command too long to sign is refused as such, before anything
         // is set up, rather than as an enrollment that failed.
-        let command = (!coordinator_at_dst && args.peer_auth != PeerAuth::Broker)
+        let command = (!coordinator_at_dst && args.route.peer_auth != PeerAuth::Broker)
             .then(|| crate::approval_command::copy_command(args))
             .transpose()?;
         // Native new/existing placement forms travel in the signed grant as the
@@ -2067,7 +2081,7 @@ fn run_remote(
                     command,
                     cwd: crate::approval_command::current_directory(),
                     inputs: crate::directive::Inputs {
-                        ignore: args.ignore_lines.clone(),
+                        ignore: args.selection.ignore_lines.clone(),
                         mapping: crate::directive::mapping_authorization(args)?,
                     },
                     caps: None,
@@ -2109,7 +2123,7 @@ fn run_remote(
             signed_enrollment = Some(prepared.enrollment_id);
             // A detached copy has no one to relay the destination's results
             // to: its log on the coordinator is its record.
-            destination_results = (!args.detach)
+            destination_results = (!args.route.detach)
                 .then(|| {
                     anyhow::Ok(crate::destination_results::Expectation {
                         public_key: prepared.results_public_key.clone(),
@@ -2143,7 +2157,7 @@ fn run_remote(
             // The broker runs in this process, so it serves only an attached
             // copy.
             anyhow::ensure!(
-                !args.detach,
+                !args.route.detach,
                 "--detach cannot use the authentication broker, which exists only while syq stays attached"
             );
             coordinator_policy.require_exact_host_keys()?;
@@ -2154,8 +2168,9 @@ fn run_remote(
                     host_key_algorithms: &peer_policy.host_key_algorithms(),
                 },
             ));
-            let limit = broker_connection_limit(args.connections_opt.or_else(|| {
-                args.resource_limits
+            let limit = broker_connection_limit(args.transfer.connections_opt.or_else(|| {
+                args.transfer
+                    .resource_limits
                     .as_ref()
                     .and_then(|limits| limits.workers)
             }))?;
@@ -2170,7 +2185,7 @@ fn run_remote(
             })
         }
     };
-    if (args.receiver_max_entries.is_some() || args.receiver_max_bytes.is_some())
+    if (args.receiver.max_entries.is_some() || args.receiver.max_bytes.is_some())
         && restricted_grant.is_none()
     {
         bail!(
@@ -2236,14 +2251,14 @@ fn run_remote(
         peer_login_user: peer_login_user.as_deref(),
         peer_connection_host: peer_connection_host.as_deref(),
         destination_path: restricted_destination_path.as_deref(),
-        mapping: args.mapping_contents.is_some(),
+        mapping: args.mapping.contents.is_some(),
         sources_on_input: None,
         storage,
     };
     // A detached launcher returns before the background syq execs, so a
     // missing helper could otherwise look like a successful start.  Validate
     // and, in automatic mode, install it before detaching.
-    if args.detach {
+    if args.route.detach {
         drop(spec.connect(false)?);
     }
     let dbg = if crate::output::debug() {
@@ -2257,11 +2272,11 @@ fn run_remote(
     // input, so only this exact build, which reads just the manifest, can
     // share it.
     let follow_requester =
-        !args.detach && (args.mapping_contents.is_none() || spec.runs_this_build());
+        !args.route.detach && (args.mapping.contents.is_none() || spec.runs_this_build());
     if storage.is_some() {
         // The signing session follows the marker on the coordinator's input.
         anyhow::ensure!(
-            follow_requester && args.mapping_contents.is_none(),
+            follow_requester && args.mapping.contents.is_none(),
             "a copy between an SSH server and S3 stays attached and takes no mapping"
         );
         // The coordinator refuses the session unless it is this build, before
@@ -2274,7 +2289,8 @@ fn run_remote(
     if follow_requester {
         internal_environment.push((
             REQUESTER_STDIN,
-            args.mapping_contents
+            args.mapping
+                .contents
                 .as_ref()
                 .map_or(0, |mapping| mapping.contents.len())
                 .to_string(),
@@ -2336,7 +2352,7 @@ fn run_remote(
             coordinator_target.clone(),
         ));
     }
-    if args.moving {
+    if args.copy_policy.moving {
         // A move's copy runs as this machine's syq planned it: options a
         // server's environment adds, such as --dry-run or --where, would
         // change it unseen before `syq mv` removes the sources. Empty values
@@ -2366,7 +2382,7 @@ fn run_remote(
             (coordinator_at_dst, same_host),
             command,
         )?;
-        if args.detach {
+        if args.route.detach {
             // Detached: keep a text log without a live progress display.
             remote.retain(|a| {
                 a != "--progress" && a != "--no-progress" && !a.starts_with("--width=")
@@ -2378,7 +2394,7 @@ fn run_remote(
             "{dbg}{environment}{separator}{}",
             spec.program_command(&remote)
         );
-        if !args.detach {
+        if !args.route.detach {
             return Ok(remote_cmd);
         }
         // Survive the loss of this ssh session: new session, no controlling
@@ -2417,7 +2433,7 @@ fn run_remote(
         ))
     };
     let mut remote_cmd = coordinator_command(command.clone())?;
-    let mut command_sources = if args.mapping_contents.is_some() {
+    let mut command_sources = if args.mapping.contents.is_some() {
         CommandSources::OnInput
     } else {
         CommandSources::Listed(srcs.len(), sources_kept_on_command_line(args))
@@ -2454,12 +2470,12 @@ fn run_remote(
             default_ssh_agent_policy.as_ref(),
         )
     };
-    if args.peer_auth == PeerAuth::FullAgent {
+    if args.route.peer_auth == PeerAuth::FullAgent {
         crate::output::diagnostic!(
             "syq: warning: --peer-auth full-agent exposes every capability in your SSH agent to {coordinator_host} for this transfer"
         );
     }
-    if args.detach {
+    if args.route.detach {
         // A restricted copy's coordinator reads the entry key and the
         // directive from its input before it says it is ready, as an
         // attached one does; the launcher passes the input on to it.
@@ -2573,7 +2589,7 @@ fn run_remote(
         let mut cmd = make_command();
         cmd.stdin(
             if follow_requester
-                || args.mapping_contents.is_some()
+                || args.mapping.contents.is_some()
                 || entry_key.is_some()
                 || sources_input.is_some()
             {
@@ -2594,7 +2610,7 @@ fn run_remote(
         // When the coordinator follows this process, keep its input open
         // after the marker until the coordinator has exited.
         let input = child.stdin.take().map(|mut stdin| {
-            let mapping = args.mapping_contents.clone();
+            let mapping = args.mapping.contents.clone();
             let entry_key = entry_key.clone();
             let directive = directive.clone();
             let sources = sources_input.clone();
@@ -2759,7 +2775,7 @@ fn run_remote(
         // the results as failed.
         Some(c @ (1 | 23 | 25)) => Ok(c),
         Some(c) => {
-            if args.rsh.is_none() && args.peer_auth == PeerAuth::Broker && !same_host {
+            if args.rsh.is_none() && args.route.peer_auth == PeerAuth::Broker && !same_host {
                 bail!("remote-to-remote transfer on {coordinator_host} failed (exit {c}); constrained authentication permits only {}@{} and requires OpenSSH session-bind/host-bound authentication. Use --peer-auth own-credentials with coordinator-host credentials, or explicitly accept full agent exposure with --peer-auth full-agent", peer_login_user.as_deref().unwrap_or("the peer user"), peer.host.as_deref().unwrap_or("the peer"))
             }
             if storage.is_some() {
@@ -2990,6 +3006,7 @@ pub(crate) fn coordination_command(
         crate::destination::apply_deletion_limit(&mut args, Some(ceiling));
     }
     let (dst, sources) = args
+        .native
         .locations
         .split_last()
         .context("the command names no destination")?;
@@ -2999,7 +3016,7 @@ pub(crate) fn coordination_command(
         (&srcs, dst, dst),
         (false, false),
         CoordinatorCommand {
-            relay_results: args.native_results.is_some() || args.native_results_fd.is_some(),
+            relay_results: args.output.results.is_some() || args.output.results_fd.is_some(),
             destination_results: true,
             remote_shell: Some(receiver_rsh(dst.port)),
             peer_login_user: Some(&peer.account),
@@ -3030,7 +3047,7 @@ pub(crate) fn coordination_command(
             endpoint_display(&srcs[0]),
         ));
     }
-    if args.max_delete_from_approver {
+    if args.receiver.max_delete_from_approver {
         // Its messages name the approving machine's limit, not an option
         // the command did not give.
         environment.push((MAX_DELETE_FROM_APPROVER, "1".to_owned()));
@@ -3145,7 +3162,7 @@ pub(crate) fn follow_requester_signing(
     session: std::os::unix::net::UnixStream,
 ) -> Result<()> {
     anyhow::ensure!(
-        args.delegated && args.requester_stdin == Some(0),
+        args.route.delegated && args.route.requester_stdin == Some(0),
         "storage signing needs the attached syq that started this copy"
     );
     follow(args, Some(session))
@@ -3153,7 +3170,7 @@ pub(crate) fn follow_requester_signing(
 
 fn follow(args: &mut Args, session: Option<std::os::unix::net::UnixStream>) -> Result<()> {
     use std::os::fd::{AsFd, AsRawFd};
-    let Some(manifest_bytes) = args.requester_stdin.filter(|_| args.delegated) else {
+    let Some(manifest_bytes) = args.route.requester_stdin.filter(|_| args.route.delegated) else {
         return Ok(());
     };
     let mut input = std::fs::File::from(
@@ -3167,7 +3184,7 @@ fn follow(args: &mut Args, session: Option<std::os::unix::net::UnixStream>) -> R
     if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
         return Err(std::io::Error::last_os_error()).context("replace standard input");
     }
-    if args.native_mapping.as_deref() == Some(b"-".as_slice()) {
+    if args.mapping.path.as_deref() == Some(b"-".as_slice()) {
         let mut contents = Vec::new();
         (&mut input)
             .take(manifest_bytes)
@@ -3177,7 +3194,7 @@ fn follow(args: &mut Args, session: Option<std::os::unix::net::UnixStream>) -> R
             contents.len() as u64 == manifest_bytes,
             "--mapping -: the requesting syq ended before sending the whole manifest"
         );
-        args.parsed_mapping = Some(std::sync::Arc::new(crate::mapping::read_mapping_manifest(
+        args.mapping.parsed = Some(std::sync::Arc::new(crate::mapping::read_mapping_manifest(
             contents,
         )?));
     } else {

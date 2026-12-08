@@ -538,21 +538,23 @@ pub enum RunMode {
 /// native commands use this path so descriptor ownership, symlink policy,
 /// fresh-file semantics, and run identity cannot drift.
 pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
-    if let Some(writer) = &args.results_override {
+    if let Some(writer) = &args.output.results_override {
         return Ok(Some(writer.clone()));
     }
-    let requested =
-        args.native_results.is_some() || args.native_results_fd.is_some() || args.relay_results;
+    let requested = args.output.results.is_some()
+        || args.output.results_fd.is_some()
+        || args.output.relay_results;
     if !requested {
         return Ok(None);
     }
-    let out: Box<dyn std::io::Write + Send> = if args.relay_results {
+    let out: Box<dyn std::io::Write + Send> = if args.output.relay_results {
         Box::new(crate::destination_results::relay::CoordinatorLines::new(
-            args.results_token
+            args.output
+                .results_token
                 .as_deref()
                 .context("relayed results need their internal token")?,
         ))
-    } else if let Some(fd) = args.native_results_fd {
+    } else if let Some(fd) = args.output.results_fd {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if flags == -1 {
             bail!(
@@ -571,11 +573,11 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
         // to syq. The operation owns it until the writer is dropped.
         Box::new(unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) })
     } else {
-        let results = args.native_results.as_deref().expect("results requested");
+        let results = args.output.results.as_deref().expect("results requested");
         let path = std::path::PathBuf::from(OsStr::from_bytes(results).to_os_string());
-        let policy = if args.interface == Interface::Rsync {
+        let policy = if args.native.interface == Interface::Rsync {
             OperatorSymlinkPolicy::TrustedOwner
-        } else if args.native_follow {
+        } else if args.native.follow {
             OperatorSymlinkPolicy::FollowAll
         } else {
             OperatorSymlinkPolicy::Refuse
@@ -597,10 +599,11 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
         Box::new(file)
     };
     let mut writer = ResultsWriter::new(out);
-    if args.stream_mapping_fd.is_some() {
+    if args.streams.mapping_fd.is_some() {
         writer.schema_version = 5;
     }
-    writer.destination_reports = args.relay_results && crate::destination::reports_results(args);
+    writer.destination_reports =
+        args.output.relay_results && crate::destination::reports_results(args);
     let writer = Arc::new(writer);
     let run_id = {
         let mut bytes = [0u8; 16];
@@ -637,7 +640,7 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
 }
 
 fn run_endpoints(args: &Args, include_destination: bool) -> Vec<EndpointRecord> {
-    if let Some(plan) = &args.descriptor_copy {
+    if let Some(plan) = &args.streams.plan {
         let upload = plan.source.is_some();
         return ["source", "destination"]
             .into_iter()
@@ -649,7 +652,8 @@ fn run_endpoints(args: &Args, include_destination: bool) -> Vec<EndpointRecord> 
                 };
                 let host = named
                     .then(|| {
-                        args.s3
+                        args.storage
+                            .options
                             .as_ref()
                             .map(|s3| format!("s3://{}", s3.bucket))
                             .or_else(|| {
@@ -670,7 +674,7 @@ fn run_endpoints(args: &Args, include_destination: bool) -> Vec<EndpointRecord> 
             })
             .collect();
     }
-    let locations = &args.locations;
+    let locations = &args.native.locations;
     let mut endpoints = Vec::new();
     if let Some(source) = locations.first() {
         endpoints.push(EndpointRecord {

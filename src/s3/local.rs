@@ -196,7 +196,7 @@ pub(super) fn upload_destination(
     target: &str,
     location: &crate::cli::Location,
 ) -> Result<String> {
-    if args.placement == Placement::As || location.copies_contents() {
+    if args.native.placement == Placement::As || location.copies_contents() {
         return Ok(target.to_owned());
     }
     let name = crate::cli::native_basename(&location.path).with_context(|| {
@@ -266,12 +266,13 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
     let mut ignored_count = 0;
     let mut excluded = 0;
     let mut prune = super::prune::Plan::default();
-    let count = args.locations.len() - 1;
-    let target = key_path(&args.locations[count].path)?;
+    let count = args.native.locations.len() - 1;
+    let target = key_path(&args.native.locations[count].path)?;
     let base_path = crate::fsops::resolve(
-        args.native_source_root
+        args.native
+            .source_root
             .as_deref()
-            .or(args.native_source_cwd.as_deref())
+            .or(args.native.source_cwd.as_deref())
             .unwrap_or(b"."),
     );
     let policy = if args.follows_native_source_paths() {
@@ -289,7 +290,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
         PinnedPath::Directory(d) => d.into_parts().0,
         _ => bail!("source base is not a directory"),
     };
-    let matcher = crate::scan::build_ignore(&args.ignore_lines)?;
+    let matcher = crate::scan::build_ignore(&args.selection.ignore_lines)?;
     let min = args
         .min_size
         .as_deref()
@@ -303,7 +304,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
         .transpose()?
         .unwrap_or(u64::MAX);
     let mut selectors = Vec::new();
-    if args.native_mapping.is_some() {
+    if args.mapping.path.is_some() {
         let manifest = crate::mapping::load(args)?;
         for (_, entry) in &manifest.entries {
             selectors.push((
@@ -316,7 +317,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
             ));
         }
     } else {
-        for location in &args.locations[..count] {
+        for location in &args.native.locations[..count] {
             let destination = upload_destination(args, &target, location)?;
             selectors.push((
                 location.path.clone(),
@@ -338,7 +339,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
     for (path, destination, selection, declared_kind, expected_hash, metadata) in selectors {
         let resolved = crate::fsops::resolve(&path);
         let pinned = if resolved.is_absolute() {
-            if args.native_source_root.is_some() {
+            if args.native.source_root.is_some() {
                 bail!("absolute source beneath --root");
             }
             OperatorResolver::resolve_process(
@@ -351,7 +352,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                 &mut Vec::new(),
             )?
         } else {
-            OperatorResolver::beneath(&base, args.native_source_root.is_some(), policy)?.resolve(
+            OperatorResolver::beneath(&base, args.native.source_root.is_some(), policy)?.resolve(
                 resolved.as_os_str().as_bytes(),
                 OperatorFinalComponent::Entry {
                     follow_symlink: args.follows_native_source_paths(),
@@ -370,7 +371,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                     meta,
                     key: destination,
                     label: path,
-                    mapped: args.native_mapping.is_some(),
+                    mapped: args.mapping.path.is_some(),
                     expected_hash,
                     metadata,
                     _pin: None,
@@ -384,7 +385,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                     meta,
                     key: destination,
                     label: path,
-                    mapped: args.native_mapping.is_some(),
+                    mapped: args.mapping.path.is_some(),
                     expected_hash,
                     metadata,
                     _pin: pin.map(Arc::new),
@@ -487,7 +488,10 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
             if args.delete {
                 if source.kind() == ObjectKind::Dir {
                     prune.claim(source.key.as_bytes());
-                } else if args.existing || args.ignore_existing || args.expressions.active() {
+                } else if args.existing
+                    || args.ignore_existing
+                    || args.selection.expressions.active()
+                {
                     prune.protect(source.key.as_bytes());
                 } else {
                     prune.claim_file(source.key.as_bytes());
@@ -495,7 +499,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
             }
             if source.kind() == ObjectKind::Dir {
                 let rel = RelativePath::new(&source.path)?;
-                for name in if args.native_mapping.is_none() {
+                for name in if args.mapping.path.is_none() {
                     source.root.read_directory(&rel)?
                 } else {
                     Vec::new()
@@ -526,8 +530,9 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                 }
                 source.key.push('/');
             }
-            if args.expressions.selection.is_some()
+            if args.selection.expressions.selection.is_some()
                 && !args
+                    .selection
                     .expressions
                     .selects(&source.expression_file()?, source.expression_path())
                     .with_context(|| format!("source {}", String::from_utf8_lossy(&source.label)))?
@@ -552,7 +557,8 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
         }
     }
     let (mode, extra_paths) = args
-        .s3
+        .storage
+        .options
         .as_ref()
         .map_or((super::DirectoryMarkers::All, &[][..]), |s3| {
             (s3.directory_markers, s3.extra_destination_paths.as_slice())
@@ -616,9 +622,9 @@ impl Destination {
     }
 
     pub fn open(args: &Args) -> Result<Self> {
-        let path = crate::fsops::resolve(&args.locations.last().unwrap().path);
+        let path = crate::fsops::resolve(&args.native.locations.last().unwrap().path);
         let policy = Self::symlink_policy(args);
-        let final_component = if args.placement == Placement::Into {
+        let final_component = if args.native.placement == Placement::Into {
             OperatorFinalComponent::Directory
         } else {
             OperatorFinalComponent::Entry {
@@ -633,8 +639,8 @@ impl Destination {
             &mut Vec::new(),
         )?;
         let exists = !matches!(&pinned, PinnedPath::Missing(_));
-        if (args.target_existence == Existence::New && exists)
-            || (args.target_existence == Existence::Existing && !exists)
+        if (args.native.target_existence == Existence::New && exists)
+            || (args.native.target_existence == Existence::Existing && !exists)
         {
             bail!("destination existence condition failed");
         }
@@ -811,7 +817,7 @@ pub(super) fn apply_directory_metadata(
     if copied || args.perms {
         selected |= flags::MODE;
     }
-    if (copied && args.times) || args.copy_mtime_metadata {
+    if (copied && args.times) || args.copy_policy.copy_mtime_metadata {
         selected |= flags::TIMES;
     }
     if selected == 0 {
@@ -866,7 +872,7 @@ pub(super) fn symlink_metadata(
     if explicit.gid.is_some() {
         selected |= flags::REQUIRE_GROUP;
     }
-    if (copied && args.times) || args.copy_mtime_metadata || explicit.mtime.is_some() {
+    if (copied && args.times) || args.copy_policy.copy_mtime_metadata || explicit.mtime.is_some() {
         selected |= flags::TIMES;
     }
     (

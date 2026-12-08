@@ -143,34 +143,36 @@ pub(crate) fn parse(argv: &[OsString]) -> Result<Request> {
         bail!("--auth-from cannot move sources out of S3: listing, copying, and removing them would each need the receiving machine's approval; copy them with syq cp and then remove them with syq rm, or run syq mv where storage credentials are available");
     }
     let copy = parse_native_copy(argv)?;
-    if copy.http_source.is_some() {
+    if copy.streams.http_source.is_some() {
         bail!("HTTP(S) URLs cannot be moved; download them with syq cp");
     }
     // The destination server would reach the source as its own SSH
     // configuration says, which can be another account or server than the
     // one this machine removes the sources from. A brokered login is bound
     // to the account and host key this machine resolved.
-    if copy.coordinate_at == CoordinateAt::Dst
+    if copy.route.coordinate_at == CoordinateAt::Dst
         && matches!(
-            copy.peer_auth,
+            copy.route.peer_auth,
             PeerAuth::OwnCredentials | PeerAuth::FullAgent
         )
     {
         bail!(
             "--coordinate-at dst cannot be used with --peer-auth {}: the destination server would reach the source through its own SSH configuration, possibly as another account or on another server than the one syq mv removes the sources from; use --peer-auth broker, or let the source coordinate",
-            copy.peer_auth
+            copy.route
+                .peer_auth
                 .to_possible_value()
                 .map_or_else(String::new, |value| value.get_name().to_owned())
         );
     }
     if copy
-        .s3
+        .storage
+        .options
         .as_ref()
         .is_some_and(|s3| s3.directory_markers == crate::s3::DirectoryMarkers::None)
     {
         bail!("--s3-directory-markers=none is not available: empty source directories would not reach the bucket, and the removal would still delete them");
     }
-    if copy.descriptor_copy.is_some() {
+    if copy.streams.plan.is_some() {
         bail!("named pipes and descriptors cannot be moved; syq mv moves files and directories");
     }
     super::reject_receiving_names("mv", &copy)?;
@@ -220,7 +222,7 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
             // bucket: the copy reaches the server with this machine's own
             // SSH access, and so must the removal (ignoring SYQ_AUTH_FROM or
             // a saved SSH account preference).
-            if request.copy.s3.is_none() {
+            if request.copy.storage.options.is_none() {
                 ids.push(("auth_from", "auth-from"));
             }
             ids.extend([
@@ -235,7 +237,7 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
     if request
         .from()
         .is_some_and(|from| !from.starts_with("s3://"))
-        && request.copy.s3.is_some()
+        && request.copy.storage.options.is_some()
     {
         forwarded.push(OsString::from("--auth-from=ssh"));
     }

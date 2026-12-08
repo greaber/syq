@@ -316,7 +316,7 @@ pub(crate) fn copy(
     args: &mut crate::cli::Args,
     progress: &crate::progress::Progress,
 ) -> Result<()> {
-    if args.interface != crate::cli::Interface::NativeCp {
+    if args.native.interface != crate::cli::Interface::NativeCp {
         return Ok(());
     }
     if let Some(guard) = ACCEPTED.get() {
@@ -336,7 +336,7 @@ pub(crate) fn copy(
     }
     // Some(None) records ordinary SSH/local copying; prepare must not discover
     // a different authorizer after output files or stdin have been consumed.
-    args.return_selection = Some(selection);
+    args.route.return_selection = Some(selection);
     finish_account_preflight();
     Ok(())
 }

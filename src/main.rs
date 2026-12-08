@@ -185,9 +185,10 @@ fn max_files_per_process() -> Option<libc::rlim_t> {
 /// SSH login.
 fn reaches_ssh(args: &cli::Args) -> bool {
     let ssh = cli::Location::is_ssh_server;
-    args.locations.iter().any(ssh)
+    args.native.locations.iter().any(ssh)
         || args
-            .descriptor_copy
+            .streams
+            .plan
             .as_ref()
             .and_then(|plan| plan.location.as_ref())
             .is_some_and(ssh)
@@ -500,7 +501,7 @@ fn run() {
     if let Err(error) = destination::account_copy::prepare_handoff(&args) {
         crate::output::exit_on_error(&error, 2, "syq");
     }
-    if args.interface != cli::Interface::NativeCp && args.s3.is_none() {
+    if args.native.interface != cli::Interface::NativeCp && args.storage.options.is_none() {
         if let Err(error) = destination::prepare(&mut args) {
             crate::output::exit_on_error(&error, 2, "syq");
         }
@@ -517,21 +518,21 @@ fn run() {
     // started reports a destination's receiver of another build by its
     // status, so that the syq that started it can mark its record of the
     // enrollment out of date and the next copy updates the receiver.
-    let reports_other_build = args.delegated
+    let reports_other_build = args.route.delegated
         && std::env::var_os(remote_to_remote::REPORT_OTHER_BUILD).is_some_and(|value| value == "1");
-    let result = if let Some(plan) = args.http_source.take() {
+    let result = if let Some(plan) = args.streams.http_source.take() {
         http_source::download(plan, &args)
-    } else if args.stream_mapping_fd.is_some() {
+    } else if args.streams.mapping_fd.is_some() {
         stream_mapping::run(args)
-    } else if args.descriptor_copy.is_some() {
+    } else if args.streams.plan.is_some() {
         descriptor_copy::run(args)
-    } else if args.interface == cli::Interface::NativeMap {
+    } else if args.native.interface == cli::Interface::NativeMap {
         native_map::run(&args)
-    } else if args.interface == cli::Interface::NativeFind {
+    } else if args.native.interface == cli::Interface::NativeFind {
         native_find::run(&args)
-    } else if args.s3.is_some() {
+    } else if args.storage.options.is_some() {
         s3::run(args)
-    } else if args.rm {
+    } else if args.native.rm {
         rm::run(args)
     } else {
         transfer::run(args)

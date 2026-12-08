@@ -164,8 +164,9 @@ async fn tigris_version_deletion_uses_individual_requests_and_other_deletion_sta
                     retries: 2,
                     concurrency: crate::deletion::Concurrency::s3(&args),
                     individual: args
-                        .s3_remove
-                        .individual_deletes(args.s3.as_ref().unwrap(), authorized),
+                        .storage
+                        .remove
+                        .individual_deletes(args.storage.options.as_ref().unwrap(), authorized),
                 };
                 let mut completed = 0;
                 deleter
