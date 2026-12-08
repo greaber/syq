@@ -108,6 +108,9 @@ pub(crate) struct IntegrityChecking {
 impl FromStr for IntegrityChecking {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
+        if s.split(',').any(|part| part.trim().starts_with("compare=")) {
+            bail!("--integrity-checking compare=... was replaced by --compare");
+        }
         let value = s
             .strip_prefix("transfer=")
             .ok_or_else(|| anyhow::anyhow!("expected transfer=ALGORITHM or transfer=off"))?;

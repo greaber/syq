@@ -55,7 +55,8 @@ pub(crate) fn command() -> clap::Command {
     command = command.mut_arg("compare", |arg| {
         arg.value_parser(super::CopyCompare::parser(true))
             .default_value("hash")
-            .help("Compare existing files by digest before removing sources (hash means blake3)")
+            .hide_default_value(true)
+            .help("Compare existing files by digest before removing sources (default: BLAKE3; between buckets, any stored syq hash or whole-object checksum)")
     });
     for id in REFUSED {
         command = command.mut_arg(*id, |arg| arg.hide(true));
