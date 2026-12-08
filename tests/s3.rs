@@ -4095,8 +4095,8 @@ fn s3_hash_comparison_reuses_only_the_selected_algorithm() {
         let output = server.cp(
             temp.path(),
             &[
-                "--integrity-checking",
-                &format!("compare={algorithm}"),
+                "--compare",
+                algorithm,
                 "--from",
                 "s3://bucket",
                 "object",
@@ -4189,8 +4189,8 @@ fn s3_review_upload_hash_compares_objects_without_matching_stored_digest() {
             temp.path(),
             &[
                 "--if-exists=update",
-                "--integrity-checking",
-                &format!("compare={algorithm}"),
+                "--compare",
+                algorithm,
                 "source",
                 "--to",
                 "s3://bucket",
