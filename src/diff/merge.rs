@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     Metadata,
+    Listing,
     Size,
     Content,
 }
@@ -36,7 +37,7 @@ fn difference(a: &Value, b: &Value, mode: Mode) -> Result<Option<Change>> {
         (Value::File(a), Value::File(b)) if a.size != b.size => Some(Change::Size),
         (Value::File(a), Value::File(b)) => match mode {
             Mode::Size => None,
-            Mode::Metadata => {
+            Mode::Metadata | Mode::Listing => {
                 if let Some((a, b)) = a.etag.as_ref().zip(b.etag.as_ref()) {
                     (a != b).then_some(Change::Modified)
                 } else {

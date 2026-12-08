@@ -11,6 +11,7 @@ pub(super) fn scan(
     operand: &Operand,
     mode: Mode,
     algorithm: HashAlgorithm,
+    manifest_parent: Option<(u64, u64)>,
     mut send: impl FnMut(Entry) -> Result<()>,
 ) -> Result<()> {
     let args = &operand.args;
@@ -28,6 +29,7 @@ pub(super) fn scan(
         count,
     )?;
     let selection = &roots[0].selection;
+    let ignore = crate::scan::build_ignore(&args.selection.ignore_lines)?;
     let mut workers: Vec<Option<Box<dyn Conn>>> = (0..count).map(|_| None).collect();
     let mut warning = None;
     ctl.send_expecting_ok(Request::ConfigureComparison, "configure ordered scan")?;
@@ -46,10 +48,24 @@ pub(super) fn scan(
                         "--srcs-in requires two directories"
                     );
                 }
+                if entry.kind == Kind::Dir {
+                    ensure!(
+                        manifest_parent != Some((entry.dev, entry.ino)),
+                        "write the manifest outside the tree it describes"
+                    );
+                }
+                let selected = if entry.path.is_empty() && entry.kind != Kind::Dir {
+                    if crate::scan::selected_file_is_ignored(ignore.as_ref(), &location.path) {
+                        continue;
+                    }
+                    crate::cli::native_basename(&location.path).unwrap_or(&entry.path)
+                } else {
+                    &entry.path
+                };
                 if !args
                     .selection
                     .expressions
-                    .selects(&crate::expression::file_from_entry(&entry), &entry.path)?
+                    .selects(&crate::expression::file_from_entry(&entry), selected)?
                 {
                     continue;
                 }

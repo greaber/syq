@@ -231,6 +231,15 @@ pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
         None
     };
     let sides = std::iter::once(&left).chain(right);
+    let mode = if mode == Mode::Metadata
+        && sides
+            .clone()
+            .all(|side| side.args.storage.options.is_some())
+    {
+        Mode::Listing
+    } else {
+        mode
+    };
     let s3 = sides
         .clone()
         .any(|side| side.args.storage.options.is_some());

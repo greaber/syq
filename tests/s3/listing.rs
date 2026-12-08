@@ -1512,6 +1512,7 @@ fn diff_streams_byte_order_across_pages_and_parallel_shards() {
     let temp = test_support::tempdir().unwrap();
     std::fs::create_dir(temp.path().join("empty")).unwrap();
     let keys = [
+        ("-", "first"),
         ("0-", "0"),
         ("0/f", "1"),
         ("6/x", "2"),
@@ -1537,7 +1538,7 @@ fn diff_streams_byte_order_across_pages_and_parallel_shards() {
             .lines()
             .map(|l| l.strip_prefix("only-left\t").unwrap())
             .collect::<Vec<_>>(),
-        ["0", "0-", "0/f", "6", "6/x", "A", "C", "deep", "z"]
+        ["-", "0", "0-", "0/f", "6", "6/x", "A", "C", "deep", "z"]
     );
     assert!(!bucket.take().iter().any(|r| r.starts_with("HEAD")));
     let incomplete = Bucket::start(

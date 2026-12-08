@@ -166,6 +166,34 @@ fn local_and_s3_use_original_mtime_and_hash_content() {
         &["diff", "--hash", "tree", "--to", "s3://bucket", "."],
         0,
     );
+    let shell = dir.path().join("remote-shell");
+    executable::write_executable(
+        &shell,
+        br#"#!/bin/sh
+for last do :; done
+exec /bin/sh -c "$last"
+"#,
+        0o755,
+    );
+    invoke(
+        &s,
+        dir.path(),
+        &[
+            "verify",
+            "--from",
+            "server",
+            "tree",
+            "--to",
+            "s3://bucket",
+            ".",
+            "--rsh",
+            shell.to_str().unwrap(),
+            "--no-tcp",
+            "--syq-path",
+            env!("CARGO_BIN_EXE_syq"),
+        ],
+        0,
+    );
     std::fs::OpenOptions::new()
         .write(true)
         .open(&p)

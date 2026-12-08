@@ -14,7 +14,10 @@ Direct verification compares each regular file by size and BLAKE3 digest.
 Use `--hash-algorithm sha256` for SHA-256. Symlinks match by target and
 directories by kind. Modification times and permission bits do not affect
 the result. The two-path form takes the same endpoints, paths, filters and
-output options as [syq diff](diff.md).
+output options as [syq diff](diff.md). Syq reads S3 object bytes unless AWS
+supplies a full-object SHA-256 for the requested algorithm. `--strict` always
+reads the bytes. A copied checksum in user metadata is insufficient to verify
+the current object.
 
 Write the manifest outside the tree it describes, using a new filename.
 Syq publishes it after the scan completes. It records relative path bytes,

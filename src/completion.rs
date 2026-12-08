@@ -1155,7 +1155,20 @@ fn filesystem_command_candidates(
         }
     }
     match command {
-        "cp" | "mv" | "rm" | "clean-partials" | "map" | "diff" | "verify" | "find" | "ls"
+        "diff" | "verify" => {
+            if context.selector_count == 0 {
+                complete_path_for(command, &context.options, current, true, false)
+            } else if context.selector_count == 1
+                && !["into", "as_path", "manifest", "write_manifest"]
+                    .iter()
+                    .any(|id| context.present.contains(*id))
+            {
+                complete_path_for(command, &context.options, current, false, false)
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        "cp" | "mv" | "rm" | "clean-partials" | "map" | "find" | "ls"
             if context.sources_allowed(command) =>
         {
             complete_path_for(command, &context.options, current, true, false)
@@ -1255,6 +1268,9 @@ fn value_completion(
             Some(ValueCompletion::LocalPath {
                 directories_only: false,
             })
+        }
+        "diff" | "verify" if option == b"--to" => {
+            Some(ValueCompletion::Endpoint(EndpointSyntax::Native))
         }
         "verify" if option == b"--on" => Some(ValueCompletion::Endpoint(EndpointSyntax::Native)),
         "cp" | "mv" | "diff" | "verify" => match option {
@@ -1550,7 +1566,9 @@ fn complete_source_path(
     let base = if apply_base { source_base(args) } else { None };
     let Some(endpoint_text) = find_option_value(
         args,
-        if matches!(command, "rm" | "clean-partials" | "find" | "ls") {
+        if matches!(command, "rm" | "clean-partials" | "find" | "ls")
+            || (command == "verify" && find_option_value(args, b"--on").is_some())
+        {
             b"--on"
         } else {
             b"--from"

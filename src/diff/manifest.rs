@@ -25,19 +25,25 @@ fn line(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn write(
+pub(super) fn write<I: Iterator<Item = Result<Entry>>>(
     path: &Path,
     operand: &Operand,
     algorithm: HashAlgorithm,
-    rows: impl Iterator<Item = Result<Entry>>,
+    scan: impl FnOnce(Option<(u64, u64)>) -> Result<I>,
 ) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let name = path.file_name().context("manifest needs a filename")?;
+    let leaf = path
+        .as_os_str()
+        .as_bytes()
+        .rsplit(|b| *b == b'/')
+        .next()
+        .unwrap_or_default();
+    let name = std::ffi::OsStr::from_bytes(leaf);
     ensure!(
-        !path.as_os_str().as_bytes().ends_with(b"/"),
+        !matches!(leaf, b"" | b"." | b".."),
         "manifest needs a filename"
     );
     let dir = OpenOptions::new()
@@ -45,15 +51,31 @@ pub(super) fn write(
         .custom_flags(libc::O_DIRECTORY)
         .open(parent)?;
     let loc = &operand.args.native.locations[0];
+    let mut output_parent = None;
     if operand.args.storage.options.is_none() && !loc.is_remote() {
+        use std::os::unix::fs::MetadataExt;
         let cwd = operand.args.native.source_cwd.as_deref().unwrap_or(b".");
         let src = Path::new(std::ffi::OsStr::from_bytes(cwd))
             .join(std::ffi::OsStr::from_bytes(&loc.path));
-        if std::fs::symlink_metadata(&src)?.is_dir() {
-            ensure!(
-                !parent.canonicalize()?.starts_with(src.canonicalize()?),
-                "write the manifest outside the tree it describes"
-            );
+        let root = std::fs::symlink_metadata(&src)?;
+        if root.is_dir() {
+            let mut ancestor = dir.try_clone()?;
+            let parent = ancestor.metadata()?;
+            let mut id = (parent.dev(), parent.ino());
+            output_parent = Some(id);
+            loop {
+                ensure!(
+                    id != (root.dev(), root.ino()),
+                    "write the manifest outside the tree it describes"
+                );
+                ancestor = crate::rooted::open_operator_directory_at(&ancestor, b"..")?;
+                let parent = ancestor.metadata()?;
+                let next = (parent.dev(), parent.ino());
+                if next == id {
+                    break;
+                }
+                id = next;
+            }
         }
     }
     use crate::state_file::{Durability, Publish};
@@ -74,7 +96,7 @@ pub(super) fn write(
             )?;
             let mut count = 0;
             let mut previous = None;
-            for row in rows {
+            for row in scan(output_parent)? {
                 let mut row = row?;
                 ensure!(
                     previous.as_ref().is_none_or(|p| p < &row.path),

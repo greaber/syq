@@ -93,6 +93,7 @@ impl Operand {
         mode: Mode,
         algorithm: HashAlgorithm,
         strict: bool,
+        manifest_parent: Option<(u64, u64)>,
     ) -> Result<impl Iterator<Item = Result<Entry>> + 'scope> {
         let (tx, rx) = std::sync::mpsc::sync_channel(256);
         let join = std::thread::Builder::new()
@@ -105,7 +106,7 @@ impl Operand {
                 if self.args.storage.options.is_some() {
                     crate::s3::compare::scan(self, mode, algorithm, strict, send)
                 } else {
-                    filesystem::scan(self, mode, algorithm, send)
+                    filesystem::scan(self, mode, algorithm, manifest_parent, send)
                 }
             })?;
         // Closing the channel alone does not mean success: inspect the
@@ -153,11 +154,13 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
         algorithm.unwrap_or_default()
     };
     std::thread::scope(|scope| {
-        let a = left.stream(scope, mode, algorithm, strict)?;
         if let Operation::Write(path) = &operation {
-            manifest::write(path, &left, algorithm, a)?;
+            manifest::write(path, &left, algorithm, |parent| {
+                left.stream(scope, mode, algorithm, strict, parent)
+            })?;
             return Ok(0);
         }
+        let a = left.stream(scope, mode, algorithm, strict, None)?;
         let mut out = BufWriter::new(crate::output::command_stdout());
         let check = manifest.is_some();
         let emit = |change: merge::Change, path: &[u8]| -> Result<()> {
@@ -185,7 +188,7 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
             Ok(())
         };
         let count = if let Operation::Pair(other) = &operation {
-            let b = other.stream(scope, mode, algorithm, strict)?;
+            let b = other.stream(scope, mode, algorithm, strict, None)?;
             merge::compare(a, b, mode, emit)?
         } else {
             merge::compare(manifest.context("missing manifest")?, a, mode, emit)?

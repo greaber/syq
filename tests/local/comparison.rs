@@ -97,6 +97,23 @@ fn metadata_content_and_output_status() {
         ],
         0,
     );
+    run(
+        &t,
+        &["diff", "--hash", "--ignore", "a-", "one/a-", "two/a-"],
+        0,
+    );
+    run(
+        &t,
+        &[
+            "diff",
+            "--hash",
+            "--where",
+            "src.path = 'a-'",
+            "one/a-",
+            "two/a-",
+        ],
+        1,
+    );
     run(&t, &["diff", "missing", "one"], 2);
     run(&t, &["diff", "--hash", "--size-only", "one", "two"], 2);
 }
@@ -146,6 +163,8 @@ fn streaming_manifest_detects_changes_and_truncation() {
     assert!(out.stdout.starts_with(b"missing\tbig\n"));
     run(&t, &["verify", "--write-manifest", "src/out", "src"], 2);
     assert!(!t.path("src/out").exists());
+    run(&t, &["verify", "--write-manifest", "invalid/.", "src"], 2);
+    assert!(!t.path("invalid").exists());
 }
 
 #[test]

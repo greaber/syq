@@ -20,7 +20,14 @@ pub(super) struct Pages {
 }
 
 pub(super) async fn pages(store: &listing::S3<'_>, prefix: &str) -> Result<Pages> {
-    let page = engine::read(store, prefix, false, None).await?;
+    let mut page = engine::read(store, prefix, false, None).await?;
+    // Two-page prefixes need just their continuation, with no shard probes.
+    if let Some(token) = page.next.take() {
+        let next = engine::read(store, prefix, false, Some(&token)).await?;
+        page.entries.extend(next.entries);
+        page.next = next.next;
+        page.complete = next.complete;
+    }
     ensure!(
         page.next.is_some() || page.complete,
         "incomplete S3 listing"
@@ -45,9 +52,10 @@ pub(super) async fn pages(store: &listing::S3<'_>, prefix: &str) -> Result<Pages
         .collect::<String>();
     // Numeric, hexadecimal and alphabetic object names are common. Include
     // a final interval for keys outside this sample's common prefix.
-    let mut bounds: Vec<_> = ["4", "8", "C", "H", "Q", "a", "e", "m", "u"]
+    let stem = common.trim_end_matches(|c: char| c.is_ascii_digit());
+    let mut bounds: BTreeSet<_> = [prefix, stem, &common]
         .into_iter()
-        .map(|s| format!("{common}{s}"))
+        .flat_map(|base| ["4", "8", "C", "Q", "a", "m", "u"].map(|s| format!("{base}{s}")))
         .filter(|s| s.as_str() > last)
         .collect();
     if page.entries.is_empty() {

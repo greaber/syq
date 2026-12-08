@@ -225,14 +225,15 @@ struct Scan<'a> {
 impl Scan<'_> {
     async fn row(&self, path: Vec<u8>, object: Option<Object>) -> Result<Option<Entry>> {
         let directory = object.is_none();
-        if self
-            .ignore
-            .as_ref()
-            .is_some_and(|g| crate::scan::path_is_ignored(g, &path, directory))
-        {
-            return Ok(None);
-        }
+        let ignored = |path: &[u8]| {
+            self.ignore
+                .as_ref()
+                .is_some_and(|g| crate::scan::path_is_ignored(g, path, directory))
+        };
         let Some(object) = object else {
+            if ignored(&path) {
+                return Ok(None);
+            }
             return Ok(Some(Entry {
                 path,
                 value: Value::Directory,
@@ -244,12 +245,21 @@ impl Scan<'_> {
             object,
         };
         let o = &stored.object;
+        let selected = if path.is_empty() {
+            o.key.rsplit('/').next().unwrap_or("").as_bytes()
+        } else {
+            &path
+        };
+        if ignored(selected) {
+            return Ok(None);
+        }
+
         let facts = Facts::S3Listing {
             size: o.size,
             directory_marker: false,
             last_modified: o.last_modified,
         };
-        match self.policy.selects_known(facts, &path)? {
+        match self.policy.selects_known(facts, selected)? {
             Some(false) => return Ok(None),
             None => {
                 let _slot = self.storage.budget.acquire().await;
@@ -260,7 +270,7 @@ impl Scan<'_> {
                     info.size == o.size && Some(&info.etag) == o.etag.as_ref(),
                     "object changed after listing"
                 );
-                if !self.policy.selects(&info.expression_file(), &path)? {
+                if !self.policy.selects(&info.expression_file(), selected)? {
                     return Ok(None);
                 }
             }
@@ -450,6 +460,12 @@ pub(crate) fn scan(
                 provider_checksums: options.endpoint.is_none(),
             }),
         };
+        if !base.is_empty() && crate::native_find::root_display(path).is_empty() {
+            ensure!(
+                find::holds_keys(&store, &format!("{base}/")).await?,
+                "no objects in S3 base directory {base:?}"
+            );
+        }
         let prefix = match find::resolve(&store, &base, path).await? {
             find::Root::Object { entry, .. } => {
                 ensure!(!operand.directory, "--srcs-in requires two directories");
