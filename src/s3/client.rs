@@ -818,7 +818,15 @@ pub(super) async fn head_output(
     key: &str,
     unsupported: Option<&AtomicBool>,
 ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
-    send_head(client, bucket, key, unsupported, HeadPurpose::Comparison).await
+    version_head_output(
+        client,
+        bucket,
+        key,
+        None,
+        unsupported,
+        HeadPurpose::Comparison,
+    )
+    .await
 }
 
 pub(super) async fn copy_head_output(
@@ -827,25 +835,40 @@ pub(super) async fn copy_head_output(
     key: &str,
     unsupported: Option<&AtomicBool>,
 ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
-    send_head(client, bucket, key, unsupported, HeadPurpose::ServerCopy).await
+    version_head_output(
+        client,
+        bucket,
+        key,
+        None,
+        unsupported,
+        HeadPurpose::ServerCopy,
+    )
+    .await
 }
 
-enum HeadPurpose {
+pub(super) enum HeadPurpose {
     Comparison,
     ServerCopy,
 }
 
-async fn send_head(
+/// Read metadata like [`head_output`] or [`copy_head_output`], pinned to
+/// `version` when one is given.
+pub(super) async fn version_head_output(
     client: &Client,
     bucket: &str,
     key: &str,
+    version: Option<&str>,
     unsupported: Option<&AtomicBool>,
     purpose: HeadPurpose,
 ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
     use aws_sdk_s3::types::ChecksumMode;
     use std::sync::atomic::Ordering::Relaxed;
 
-    let request = client.head_object().bucket(bucket).key(key);
+    let request = client
+        .head_object()
+        .bucket(bucket)
+        .key(key)
+        .set_version_id(version.map(str::to_owned));
     let result = if let Some(flag) = unsupported.filter(|flag| !flag.load(Relaxed)) {
         let result = request
             .clone()
@@ -873,7 +896,10 @@ async fn send_head(
         request.send().await
     };
     match result {
-        Ok(output) => Ok(Some(output)),
+        Ok(output) => {
+            check_version(version, output.version_id())?;
+            Ok(Some(output))
+        }
         Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 404) => Ok(None),
         Err(e) => {
             let operation = if unsupported.is_some() && matches!(purpose, HeadPurpose::ServerCopy) {
@@ -885,6 +911,147 @@ async fn send_head(
             Err(anyhow::Error::new(e.into_service_error()).context(detail))
         }
     }
+}
+
+/// MinIO omits `x-amz-version-id` when it answers for the literal `null`
+/// version. Do not relax the match for any other version.
+pub(super) fn check_version(expected: Option<&str>, received: Option<&str>) -> Result<()> {
+    anyhow::ensure!(
+        expected.is_none()
+            || expected == received
+            || (expected == Some("null") && received.is_none()),
+        "S3 did not confirm the requested object version"
+    );
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum RestoreStatus {
+    Unavailable,
+    InProgress,
+    Restored,
+}
+
+fn restore_status(header: Option<&str>, now: i64) -> RestoreStatus {
+    use aws_smithy_types::{date_time::Format, DateTime};
+    let mut fields = header.unwrap_or_default().trim();
+    let mut status = RestoreStatus::Unavailable;
+    let mut expiry = None;
+    while !fields.is_empty() {
+        // Field values are quoted. The expiry date itself contains a comma.
+        let Some((name, value)) = fields.split_once("=\"") else {
+            return RestoreStatus::Unavailable;
+        };
+        let Some((value, rest)) = value.split_once('"') else {
+            return RestoreStatus::Unavailable;
+        };
+        match (name.trim(), value) {
+            ("ongoing-request", "false") => status = RestoreStatus::Restored,
+            ("ongoing-request", "true") => status = RestoreStatus::InProgress,
+            ("expiry-date", value) => {
+                let Ok(date) = DateTime::from_str(value, Format::HttpDate) else {
+                    return RestoreStatus::Unavailable;
+                };
+                expiry = Some(date.secs());
+            }
+            _ => {}
+        }
+        fields = rest.trim_start_matches(',').trim();
+    }
+    if status == RestoreStatus::Restored && expiry.is_some_and(|date| date <= now) {
+        RestoreStatus::Unavailable
+    } else {
+        status
+    }
+}
+
+/// S3 refused to read an archived object's content (GET, CopyObject or
+/// UploadPartCopy). [`archive_error`] explains it from the object's HEAD.
+#[derive(Debug)]
+pub(super) struct Archived;
+
+impl std::fmt::Display for Archived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("S3 object is archived. Request a restore if none is in progress, and retry after it completes")
+    }
+}
+
+impl std::error::Error for Archived {}
+
+/// Whether S3 refused a read because the object's content is archived.
+pub(super) fn archived<E: aws_sdk_s3::error::ProvideErrorMetadata, R>(
+    error: &aws_sdk_s3::error::SdkError<E, R>,
+) -> bool {
+    error
+        .as_service_error()
+        .and_then(|e| e.code())
+        .is_some_and(|code| matches!(code, "InvalidObjectState" | "ObjectNotInActiveTierError"))
+}
+
+/// Explain an archived read from the object's `x-amz-restore` status.
+fn archive_message(
+    key: &str,
+    class: Option<&aws_sdk_s3::types::StorageClass>,
+    restore: Option<&str>,
+) -> anyhow::Error {
+    let class = class.map_or("archive", |c| c.as_str());
+    match restore_status(restore, time::OffsetDateTime::now_utc().unix_timestamp()) {
+        RestoreStatus::InProgress => anyhow::anyhow!(
+            "S3 object {key:?} is in {class} storage. A restore is in progress; retry after it completes"
+        ),
+        RestoreStatus::Restored => anyhow::anyhow!(
+            "S3 reports the restore of {key:?} in {class} storage is complete, but refused the read. Retry the copy"
+        ),
+        RestoreStatus::Unavailable => anyhow::anyhow!(
+            "S3 object {key:?} is in {class} storage. Request a restore and retry after it completes"
+        ),
+    }
+}
+
+/// Replace an [`Archived`] refusal with what the object's HEAD says about its
+/// restore. Other errors pass through. Without `client` (requests signed
+/// elsewhere, which cannot sign an extra HEAD), the generic advice stays.
+pub(super) async fn archive_error(
+    error: anyhow::Error,
+    client: Option<&Client>,
+    bucket: &str,
+    key: &str,
+    version: Option<&str>,
+) -> anyhow::Error {
+    if !error.chain().any(|cause| cause.is::<Archived>()) {
+        return error;
+    }
+    let Some(client) = client else {
+        return error;
+    };
+    match client
+        .head_object()
+        .bucket(bucket)
+        .key(key)
+        .set_version_id(version.map(str::to_owned))
+        .send()
+        .await
+    {
+        Ok(head)
+            if head.archive_status().is_some()
+                || head.restore().is_some()
+                || head
+                    .storage_class()
+                    .is_some_and(|c| matches!(c.as_str(), "GLACIER" | "DEEP_ARCHIVE")) =>
+        {
+            archive_message(key, head.storage_class(), head.restore())
+        }
+        _ => error,
+    }
+}
+
+pub(super) fn get_error(
+    error: aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::get_object::GetObjectError>,
+) -> anyhow::Error {
+    if archived(&error) {
+        return Archived.into();
+    }
+    anyhow::Error::new(error.into_service_error()).context("S3 GET failed")
 }
 
 pub(super) fn from_head(
@@ -1295,8 +1462,10 @@ pub(super) fn from_get(
     key: &str,
     size: u64,
     part_size: u64,
+    requested_version: Option<&str>,
     output: &aws_sdk_s3::operation::get_object::GetObjectOutput,
 ) -> Result<Object> {
+    check_version(requested_version, output.version_id())?;
     let range = (size > part_size).then(|| format!("bytes 0-{}/{}", part_size - 1, size));
     if output.content_length() != Some(size.min(part_size) as i64)
         || output.content_range() != range.as_deref()
@@ -1307,7 +1476,7 @@ pub(super) fn from_get(
         key: key.into(),
         size,
         etag: output.e_tag().context("S3 GET omitted ETag")?.into(),
-        version: output.version_id().map(str::to_owned),
+        version: requested_version.or(output.version_id()).map(str::to_owned),
         metadata: Metadata::decode(output.metadata())?,
         checksums: Default::default(),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
@@ -1435,6 +1604,47 @@ fn merge_metadata_encryption(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn archived_source_restore_status() {
+        use super::{archive_message, restore_status, RestoreStatus};
+        use aws_sdk_s3::types::StorageClass;
+        for (header, expected) in [
+            (None, RestoreStatus::Unavailable),
+            (
+                Some(r#"ongoing-request="false", expiry-date="Sun, 13 Sep 2020 00:00:00 GMT""#),
+                RestoreStatus::Unavailable,
+            ),
+            (Some(r#"ongoing-request="true""#), RestoreStatus::InProgress),
+            (
+                Some(r#"ongoing-request="false", expiry-date="Fri, 31 Dec 9999 00:00:00 GMT""#),
+                RestoreStatus::Restored,
+            ),
+        ] {
+            assert_eq!(restore_status(header, 1_700_000_000), expected);
+            let message = archive_message("key", Some(&StorageClass::Glacier), header).to_string();
+            assert!(message.contains("GLACIER"), "{message}");
+            assert!(
+                message.contains(match expected {
+                    RestoreStatus::Unavailable => "Request a restore",
+                    RestoreStatus::InProgress => "A restore is in progress",
+                    RestoreStatus::Restored => "is complete, but refused the read",
+                }),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn null_version_may_be_omitted_but_others_must_match() {
+        use super::check_version;
+        assert!(check_version(None, None).is_ok());
+        assert!(check_version(Some("null"), None).is_ok());
+        assert!(check_version(Some("null"), Some("null")).is_ok());
+        assert!(check_version(Some("v1"), Some("v1")).is_ok());
+        assert!(check_version(Some("v1"), None).is_err());
+        assert!(check_version(Some("null"), Some("v1")).is_err());
+    }
+
     #[test]
     fn metadata_update_keeps_reported_storage_and_encryption_settings() {
         use aws_sdk_s3::{

@@ -368,8 +368,7 @@ impl Prepared {
                             .copy_source_range(format!("bytes={start}-{end}"))
                             .send()
                             .await
-                            .map_err(|e| e.into_service_error())
-                            .context("S3 server-side copy failed")?;
+                            .map_err(copy_error)?;
                         let part = CompletedPart::builder()
                             .part_number(number)
                             .e_tag(
@@ -445,9 +444,24 @@ async fn copy_object(client: &Client, bucket: &str, request: Unsigned) -> Result
         })
         .send()
         .await
-        .map_err(|e| e.into_service_error())
-        .context("S3 server-side copy failed")?;
+        .map_err(copy_error)?;
     Ok(())
+}
+
+/// A copy cannot read an archived source until it is restored.
+fn copy_error<E>(error: aws_sdk_s3::error::SdkError<E>) -> anyhow::Error
+where
+    E: aws_sdk_s3::error::ProvideErrorMetadata
+        + aws_smithy_runtime_api::client::result::CreateUnhandledError
+        + std::error::Error
+        + Send
+        + Sync
+        + 'static,
+{
+    if super::client::archived(&error) {
+        return super::client::Archived.into();
+    }
+    anyhow::Error::new(error.into_service_error()).context("S3 server-side copy failed")
 }
 
 #[cfg(test)]

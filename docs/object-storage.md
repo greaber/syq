@@ -294,11 +294,26 @@ reported failure.
 
 ## Versions and deletion
 
+To download an older version, name one exact key and its version ID. The same
+option selects the source version for a copy between buckets.
+
+```sh
+syq cp --from s3://my-bucket reports/january.csv --s3-version-id "$version" --as january.csv
+```
+
+A key with no matching version fails. Prefixes, multiple keys and mappings
+cannot share a version ID. For Glacier Flexible Retrieval or Deep Archive,
+request a restore through the provider and retry after the restore completes.
+
 In a versioned bucket, `rm` and `cp --prune` keep older versions. Use
 `rm --s3-all-versions` to permanently remove the selected objects' versions and
 delete markers, or `--s3-version-id ID` for one version. Deleting a marker can
 reveal an older version. Preview version deletions with `--dry-run -v`. When
 deleting an exact directory-marker version, keep the trailing `/` in its key.
+
+Syq normally deletes up to 1,000 objects per request. A partial failure lists
+the affected objects. If the endpoint rejects batch deletion with HTTP 501,
+syq switches to individual requests.
 
 On Tigris, permanent version deletion needs a Tigris endpoint
 (`t3.storage.dev` or under `tigris.dev`). Through a custom proxy hostname it

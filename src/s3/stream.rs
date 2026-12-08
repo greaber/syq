@@ -1062,11 +1062,13 @@ async fn download(
             .head_object()
             .bucket(&plan.options.bucket)
             .key(&plan.key)
+            .set_version_id(plan.options.source_version.clone())
             .send()
             .await
             .map_err(|e| e.into_service_error())
             .context("inspect source object")?
     };
+    client::check_version(plan.options.source_version.as_deref(), head.version_id())?;
     drop(request);
     let size = u64::try_from(
         head.content_length()
@@ -1118,7 +1120,8 @@ async fn download(
         None => (output.context("missing stream output")?, None),
     };
     let etag = head.e_tag().context("S3 HEAD omitted ETag")?;
-    let version = head.version_id();
+    // MinIO omits the header for the literal null version.
+    let version = plan.options.source_version.as_deref().or(head.version_id());
     let part_size = plan.options.part_size;
     let mut parts = stream::iter(0..size.div_ceil(part_size))
         .map(|index| {
@@ -1181,12 +1184,22 @@ async fn read_part(
                 super::retry::after_error(attempt, &e).await;
                 continue;
             }
-            Err(e) => return Err(e.into_service_error()).context("download stream part"),
+            Err(e) => {
+                let error = client::archive_error(
+                    client::get_error(e),
+                    plan.session.authorization.is_none().then_some(client),
+                    &plan.options.bucket,
+                    &plan.key,
+                    version,
+                )
+                .await;
+                return Err(error).context("download stream part");
+            }
         };
         if response.content_length() != Some(length as i64)
             || response.content_range() != Some(expected.as_str())
             || response.e_tag() != Some(etag)
-            || (version.is_some() && response.version_id() != version)
+            || client::check_version(version, response.version_id()).is_err()
         {
             bail!("S3 object changed or returned an unexpected range");
         }

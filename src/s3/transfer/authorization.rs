@@ -153,15 +153,23 @@ impl Engine {
         }
         self.authorize_requests(
             jobs.iter()
-                .map(|job| Unsigned::new("HEAD", &job.key))
+                .map(|job| {
+                    let head = Unsigned::new("HEAD", &job.key);
+                    match &self.options.source_version {
+                        Some(version) => head.query("versionId", version),
+                        None => head,
+                    }
+                })
                 .collect(),
         )
         .await?;
         let objects = stream::iter(jobs.iter().enumerate())
             .map(|(index, job)| async move {
                 self.check_cancelled()?;
-                let object = client::head(&self.client, &self.options.bucket, &job.key)
+                let object = self
+                    .source_head(&job.key, false)
                     .await?
+                    .map(|(object, _)| object)
                     .context("S3 source disappeared during authorization")?;
                 Ok::<_, anyhow::Error>((index, object))
             })

@@ -208,17 +208,73 @@ impl Engine {
         checksums: bool,
     ) -> Result<Option<(Object, HeadObjectOutput)>> {
         let _slot = self.tuning.requests.acquire().await;
-        let Some(output) = client::copy_head_output(
+        client::copy_head_output(
             &self.client,
             bucket,
             key,
             checksums.then_some(&self.checksum_unsupported),
         )
         .await?
-        else {
-            return Ok(None);
+        .map(|output| Ok((client::from_head(key, &output)?, output)))
+        .transpose()
+    }
+
+    /// Read a source object, pinned to `--s3-version-id` when given. With
+    /// `checksums`, also ask for the provider's checksums, like
+    /// [`Self::copy_head`] in a server copy and like a download's comparison
+    /// HEAD otherwise.
+    pub(super) async fn source_head(
+        &self,
+        key: &str,
+        checksums: bool,
+    ) -> Result<Option<(Object, HeadObjectOutput)>> {
+        let _slot = self.tuning.requests.acquire().await;
+        let bucket = self
+            .options
+            .route
+            .source_bucket()
+            .unwrap_or(&self.options.bucket);
+        let purpose = if self.options.route.is_server_copy() {
+            client::HeadPurpose::ServerCopy
+        } else {
+            client::HeadPurpose::Comparison
         };
-        Ok(Some((client::from_head(key, &output)?, output)))
+        let output = client::version_head_output(
+            &self.client,
+            bucket,
+            key,
+            self.options.source_version.as_deref(),
+            checksums.then_some(&self.checksum_unsupported),
+            purpose,
+        )
+        .await?;
+        output
+            .map(|mut output| {
+                // MinIO omits the header for the literal null version; later
+                // reads and signed requests still name the pinned version.
+                if let Some(version) = &self.options.source_version {
+                    output.version_id = Some(version.clone());
+                }
+                Ok((client::from_head(key, &output)?, output))
+            })
+            .transpose()
+    }
+
+    /// Explain a refused read of an archived source from its restore status.
+    pub(super) async fn archive_error(&self, key: &str, error: anyhow::Error) -> anyhow::Error {
+        let bucket = self
+            .options
+            .route
+            .source_bucket()
+            .unwrap_or(&self.options.bucket);
+        client::archive_error(
+            error,
+            self.authorization.is_none().then_some(&self.client),
+            bucket,
+            key,
+            self.options.source_version.as_deref(),
+        )
+        .await
     }
 
     pub(super) async fn server_copy(self: Arc<Self>) -> Result<()> {
@@ -290,7 +346,7 @@ impl Engine {
                 let engine = self.clone();
                 async move {
                     let result = engine
-                        .execute_copy(work)
+                        .execute_copy(&job, work)
                         .await
                         .map_err(|e| engine.copy_error(e));
                     engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
@@ -314,7 +370,7 @@ impl Engine {
                     let result = engine
                         .copy_object(&mut job, listed)
                         .await
-                        .map_err(|error| engine.copy_error(error));
+                        .map_err(|e| engine.copy_error(e));
                     engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
                     Ok(())
                 }
@@ -352,7 +408,7 @@ impl Engine {
         let source = async {
             match job.copy_source.take() {
                 Some(source) => Ok(Some(*source)),
-                None => self.copy_head(source_bucket, &job.key, comparable).await,
+                None => self.source_head(&job.key, comparable).await,
             }
         };
         let (source, existing) = tokio::try_join!(source, destination)?;
@@ -445,7 +501,7 @@ impl Engine {
                 && checksums_could_decide(&source, old)
                 && full_object_checksums(old_head).iter().any(Option::is_some)
             {
-                match self.copy_head(source_bucket, &job.key, true).await {
+                match self.source_head(&job.key, true).await {
                     Ok(Some((now, head))) if now.etag == source.etag && now.size == source.size => {
                         Some(head)
                     }
@@ -695,10 +751,10 @@ impl Engine {
 
     async fn copy_object(&self, job: &mut Download, listed: Listed) -> Result<Option<u64>> {
         let work = self.prepare_copy(job, listed).await?;
-        self.execute_copy(work).await
+        self.execute_copy(job, work).await
     }
 
-    async fn execute_copy(&self, work: CopyPreparation) -> Result<Option<u64>> {
+    async fn execute_copy(&self, job: &Download, work: CopyPreparation) -> Result<Option<u64>> {
         let work = match work {
             CopyPreparation::Skipped => return Ok(None),
             CopyPreparation::Preview(size) => return Ok(Some(size)),
@@ -724,7 +780,7 @@ impl Engine {
                 return Ok(Some(0));
             }
             CopyPreparation::Metadata(update) => {
-                update
+                if let Err(error) = update
                     .execute_counted(
                         &self.client,
                         &self.options.bucket,
@@ -737,7 +793,18 @@ impl Engine {
                         || async {},
                         |slot: &mut super::super::tuning::Permit, bytes| slot.completed(bytes),
                     )
-                    .await?;
+                    .await
+                {
+                    // A metadata-only copy reads the current destination object.
+                    return Err(client::archive_error(
+                        error,
+                        self.authorization.is_none().then_some(&self.client),
+                        &self.options.bucket,
+                        &copy_destination_key(job),
+                        None,
+                    )
+                    .await);
+                }
                 self.progress
                     .bytes_unchanged
                     .fetch_add(update.size, Relaxed);
@@ -749,22 +816,26 @@ impl Engine {
             return Err(error);
         }
         let _interval = self.progress.copying_interval();
-        work.execute_counted(
-            &self.client,
-            &self.options.bucket,
-            self.part_workers(),
-            || async {
-                let slot = self.tuning.requests.acquire().await;
-                self.check_cancelled()?;
-                Ok(slot)
-            },
-            || self.tuning.requests.acquire(),
-            |slot: &mut super::super::tuning::Permit, bytes| {
-                slot.completed(bytes);
-                self.progress.add_bytes(bytes);
-            },
-        )
-        .await?;
+        if let Err(error) = work
+            .execute_counted(
+                &self.client,
+                &self.options.bucket,
+                self.part_workers(),
+                || async {
+                    let slot = self.tuning.requests.acquire().await;
+                    self.check_cancelled()?;
+                    Ok(slot)
+                },
+                || self.tuning.requests.acquire(),
+                |slot: &mut super::super::tuning::Permit, bytes| {
+                    slot.completed(bytes);
+                    self.progress.add_bytes(bytes);
+                },
+            )
+            .await
+        {
+            return Err(self.archive_error(&job.key, error).await);
+        }
         Ok(Some(work.size))
     }
 

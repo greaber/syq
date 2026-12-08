@@ -25,7 +25,7 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 | Argument / option | Meaning |
 |---|---|
 | `--src-fd <FD>` | Read raw bytes from an inherited local descriptor (0 for stdin), instead of a source path |
-| `--from <ENDPOINT>` | Source endpoint ([USER@]HOST[:PORT], receiving name (@NAME), or s3://BUCKET); omitted means local |
+| `--from <ENDPOINT>` | Source endpoint ([USER@]HOST[:PORT], receiving name (@NAME), s3://BUCKET, or an http(s):// URL to download); omitted means local |
 | `-C, --cwd <DIR>` | Resolve relative source paths from DIR |
 | `--root <DIR>` | Resolve source paths inside DIR and refuse any that lead outside it |
 | `--src <PATH>` | Select a named source object (repeatable) |
@@ -124,6 +124,7 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 | `--s3-profile <NAME>` | AWS shared configuration/credentials profile |
 | `--s3-header <NAME: VALUE>` | Add a header before signing every S3 request (repeatable; S3-to-S3 metadata/tag overrides are refused) |
 | `--s3-retries <N>` | Retry each S3 request up to N times after a transient failure or throttling, 0..100 (default 10; 0 disables retries) |
+| `--s3-version-id <ID>` | Read one exact source object at this S3 version |
 | `--s3-write-header <NAME: VALUE>` | Add a header to S3 requests that create or replace objects (repeatable; S3-to-S3 metadata/tag overrides are refused) |
 | `--s3-directory-markers <MODE>` | Which directories get 0-byte dir/ marker objects on an S3 destination<br><br>Possible values:<br>- all: Create 0-byte dir/ markers for every copied directory (preserves empty directories and directory metadata)<br>- empty: Create 0-byte dir/ markers only for copied directories with no selected entries beneath them (before --if-exists/--copy-if)<br>- none: Create no 0-byte dir/ markers<br><br>[default: all] |
 

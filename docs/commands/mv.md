@@ -184,7 +184,10 @@ source: `--where`, `--copy-if`, `--ignore`, `--ignore-from`, `--mapping`,
 `--prune`, `--prune-before`, and `--if-exists=keep` or `update-if-older`. It
 also refuses `--src-fd`, `--as-fd`, `--results`, `--detach`, and
 `--s3-directory-markers=none`, which would leave empty directories out of the
-bucket and still remove them.
+bucket and still remove them. It cannot move one version of an S3 object,
+since the removal would delete the key's current object instead; copy it with
+`syq cp --s3-version-id` and then remove it with `syq rm --s3-version-id`. It
+cannot move an HTTP(S) URL either; download it with `syq cp`.
 
 On this machine, syq refuses a move whose destination is a source, lies inside
 one, or contains one, such as `syq mv tree/inner --as tree`: the removal would

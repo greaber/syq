@@ -691,6 +691,56 @@ fn native_rm_named_paths_use_existing_file_selector_and_preserve_s3_marker_keys(
 }
 
 #[test]
+fn pinned_s3_copy_source_keeps_its_exact_key() {
+    // Copy selectors drop a trailing slash; a pinned marker key must not
+    // silently become another object's key.
+    for placement in [["--as", "out"], ["--as-fd", "1"]] {
+        let mut argv = vec!["--from=s3://bucket", "reports/", "--s3-version-id=v"];
+        argv.extend(placement);
+        let error = parse_native_copy(
+            &argv
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("trailing /"), "{error}");
+    }
+    let argv = [
+        "--from=s3://bucket",
+        "reports",
+        "--s3-version-id=v",
+        "--as",
+        "out",
+    ]
+    .map(std::ffi::OsString::from);
+    let args = parse_native_copy(&argv).unwrap();
+    assert_eq!(args.locations[0].path, b"reports");
+}
+
+#[test]
+fn pinned_s3_copy_checks_decoded_delegated_keys() {
+    // "ab?" encodes to "YWI/", while "ab/" encodes to "YWIv".
+    let parse = |encoded: &str| {
+        let args = argv(&[
+            "--delegated-operands-b64",
+            "--from=s3://bucket",
+            "--s3-version-id=v",
+            encoded,
+            "--as=b3V0",
+        ]);
+        super::parse_native_copy_with_env(&args, super::SourceProbe::AssumeFiles, &|name| {
+            (name == crate::s3::authorization::started::SIGNING_ENV)
+                .then(|| OsString::from("0123456789abcdef"))
+        })
+    };
+    assert_eq!(parse("YWI/").unwrap().locations[0].path, b"ab?");
+    let error = parse("YWIv").unwrap_err().to_string();
+    assert!(error.contains("trailing /"), "{error}");
+}
+
+#[test]
 fn native_rm_lowers_remote_helper_selection() {
     let argv = ["--on=backup", "--syq-path=/opt/syq", "old"].map(std::ffi::OsString::from);
     let args = parse_native_rm(&argv).unwrap();
@@ -2071,6 +2121,7 @@ mod coordinator_argv_roundtrip {
             // internal launcher env, signed grant, or non-cp commands):
             // assert they stay at their defaults on the reparsed coordinator.
             descriptor_copy,
+            http_source,
             stream_mapping_fd,
             stream_concurrency,
             s3_metadata,
@@ -2336,6 +2387,7 @@ mod coordinator_argv_roundtrip {
             let new_s3 = s3.as_ref().expect("storage route must round-trip");
             assert_eq!(new_s3.bucket, orig_s3.bucket, "{}", ctx());
             assert_eq!(new_s3.route, orig_s3.route, "{}", ctx());
+            assert_eq!(new_s3.source_version, orig_s3.source_version, "{}", ctx());
             assert_eq!(new_s3.retries, orig_s3.retries, "{}", ctx());
             assert_eq!(
                 new_s3.directory_markers,
@@ -2377,6 +2429,7 @@ mod coordinator_argv_roundtrip {
 
         // 3. Out-of-band / local-only / non-cp fields stay at defaults.
         assert!(descriptor_copy.is_none());
+        assert!(http_source.is_none());
         assert!(stream_mapping_fd.is_none());
         assert_eq!(*stream_concurrency, 4);
         assert!(!s3_metadata.active());
@@ -2736,6 +2789,24 @@ mod coordinator_argv_roundtrip {
             CaseOptions {
                 coordinator_at_dst: true,
                 relay_results: true,
+                ..Default::default()
+            },
+        ));
+
+        record(round_trip_case(
+            &os(&[
+                "cp",
+                "--from",
+                "s3://bucket",
+                "dataset/object",
+                "--s3-version-id=v+1",
+                "--to",
+                "server",
+                "--into",
+                "/data",
+            ]),
+            CaseOptions {
+                coordinator_at_dst: true,
                 ..Default::default()
             },
         ));

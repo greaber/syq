@@ -79,6 +79,9 @@ pub(crate) struct Request {
     pub profile: Option<String>,
     pub scopes: Vec<Scope>,
     pub source: Option<ReadAccess>,
+    /// For an exact-version download or the source of a server-side copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_version: Option<String>,
     pub removal: Option<Removal>,
     pub acl: BTreeMap<String, String>,
     pub upload: bool,
@@ -131,6 +134,19 @@ impl Request {
             anyhow::ensure!(
                 scope.key.len() <= 1024 && !scope.key.contains('\0'),
                 "invalid storage authorization key"
+            );
+        }
+        if let Some(version) = &self.source_version {
+            let scopes = self
+                .source
+                .as_ref()
+                .map_or(&self.scopes, |source| &source.scopes);
+            anyhow::ensure!(
+                !version.is_empty()
+                    && matches!(scopes.as_slice(), [scope] if !scope.descendants && !scope.key.is_empty())
+                    && self.removal.is_none()
+                    && (self.source.is_some() || (!self.upload && !self.delete)),
+                "a pinned S3 source authorizes one exact object version"
             );
         }
         if let Some(Removal::Version(version)) = &self.removal {
@@ -209,6 +225,14 @@ impl Request {
             );
         }
         let query = &request.query;
+        if let Some(version) = &self.source_version {
+            if reading && (source || self.source.is_none()) {
+                anyhow::ensure!(
+                    query.get("versionId") == Some(version),
+                    "storage read is outside the approved object version"
+                );
+            }
+        }
         let allowed = if query.get("list-type").is_some_and(|v| v == "2") {
             request.method == "GET"
                 && request.key.is_empty()
@@ -333,6 +357,19 @@ impl Request {
                             && source.scopes.iter().any(|scope| scope.contains(key))),
                 "storage copy source is outside the approved paths"
             );
+            if let Some(version) = &self.source_version {
+                if self.source.as_ref().is_some_and(|s| {
+                    s.bucket == bucket && s.scopes.iter().any(|scope| scope.contains(key))
+                }) {
+                    let mut fields = url::form_urlencoded::parse(query.as_bytes());
+                    anyhow::ensure!(
+                        fields.next().is_some_and(
+                            |(key, value)| key == "versionId" && value == version.as_str()
+                        ) && fields.next().is_none(),
+                        "storage copy is outside the approved object version"
+                    );
+                }
+            }
             anyhow::ensure!(
                 url::form_urlencoded::parse(query.as_bytes()).all(|(name, _)| name == "versionId"),
                 "invalid storage copy source query"
@@ -484,6 +521,7 @@ impl Signer {
         use aws_credential_types::provider::ProvideCredentials;
         request.validate()?;
         let mut options = super::Options {
+            source_version: None,
             bucket: request.bucket.clone(),
             route: super::Route::Download,
             endpoint: request.endpoint.clone(),
@@ -1048,7 +1086,7 @@ pub(crate) fn request_for(args: &crate::cli::Args, options: &super::Options) -> 
             .map(|source| {
                 Ok(Scope {
                     key: super::local::join(&base, &super::local::key_path(&source.path)?),
-                    descendants: true,
+                    descendants: options.source_version.is_none(),
                 })
             })
             .collect()
@@ -1101,6 +1139,7 @@ pub(crate) fn request_for(args: &crate::cli::Args, options: &super::Options) -> 
         profile: options.profile.clone(),
         scopes,
         source,
+        source_version: options.source_version.clone(),
         acl: acl_headers(options),
         removal: args.rm.then(|| {
             if args.s3_remove.s3_all_versions {

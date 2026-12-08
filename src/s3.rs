@@ -125,6 +125,9 @@ impl DirectoryMarkers {
 /// Copy-only headers; removal and listing never create objects.
 #[derive(clap::Args, Debug, Default)]
 pub(crate) struct WriteFlags {
+    /// Read one exact source object at this S3 version
+    #[arg(long, value_name = "ID", help_heading = "Object storage")]
+    s3_version_id: Option<String>,
     /// Add a header to S3 requests that create or replace objects (repeatable; S3-to-S3 metadata/tag overrides are refused)
     #[arg(long, value_name = "NAME: VALUE", help_heading = "Object storage")]
     s3_write_header: Vec<Header>,
@@ -190,6 +193,7 @@ impl Route {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Options {
+    pub source_version: Option<String>,
     pub bucket: String,
     pub route: Route,
     pub endpoint: Option<String>,
@@ -273,6 +277,16 @@ impl Options {
                 && matches.value_source(id) == Some(ValueSource::CommandLine)
         };
         let removal = matches.try_contains_id("s3_all_versions").unwrap_or(false);
+        let source_version = if !removal && explicit("s3_version_id") {
+            let id = matches.get_one::<String>("s3_version_id").unwrap();
+            anyhow::ensure!(
+                !id.is_empty() && from.is_some(),
+                "--s3-version-id requires a nonempty ID and one exact S3 source object"
+            );
+            Some(id.clone())
+        } else {
+            None
+        };
         let endpoint_help = if removal {
             "--on s3://BUCKET"
         } else {
@@ -404,6 +418,7 @@ impl Options {
             validate_endpoint(endpoint)?;
         }
         Ok(Some(Self {
+            source_version,
             bucket: bucket.to_owned(),
             route: match (from, to) {
                 (Some(source), Some(_)) => Route::ServerCopy {

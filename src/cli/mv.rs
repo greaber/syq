@@ -53,6 +53,7 @@ pub(crate) fn command() -> clap::Command {
     for id in REFUSED {
         command = command.mut_arg(*id, |arg| arg.hide(true));
     }
+    command = command.mut_arg("s3_version_id", |arg| arg.hide(true));
     command = command.mut_arg("from", |arg| {
         arg.help("Source endpoint ([USER@]HOST[:PORT] or s3://BUCKET); omitted means local")
     });
@@ -119,6 +120,9 @@ pub(crate) fn parse(argv: &[OsString]) -> Result<Request> {
             bail!("{} is not available", spelling(id));
         }
     }
+    if given("s3_version_id") {
+        bail!("--s3-version-id is not available: the removal would delete the key's current object, not the version the copy read; copy it with syq cp and then remove it with syq rm --s3-version-id");
+    }
     let from = matches.get_one::<String>("from").map(String::as_str);
     if let Some(name) = from.and_then(|from| from.strip_prefix('@')) {
         bail!("cannot remove sources on receiving machine @{name}; run syq mv on that machine instead");
@@ -137,6 +141,9 @@ pub(crate) fn parse(argv: &[OsString]) -> Result<Request> {
         bail!("--auth-from cannot move sources out of S3: listing, copying, and removing them would each need the receiving machine's approval; copy them with syq cp and then remove them with syq rm, or run syq mv where storage credentials are available");
     }
     let copy = parse_native_copy(argv)?;
+    if copy.http_source.is_some() {
+        bail!("HTTP(S) URLs cannot be moved; download them with syq cp");
+    }
     // The destination server would reach the source as its own SSH
     // configuration says, which can be another account or server than the
     // one this machine removes the sources from. A brokered login is bound
@@ -346,5 +353,35 @@ mod tests {
             "dest",
         ])
         .unwrap();
+    }
+
+    /// The removal names keys, not versions, and cannot remove a URL.
+    #[test]
+    fn one_object_version_or_an_http_url_cannot_move() {
+        let error = request(&[
+            "--from",
+            "s3://bucket",
+            "--s3-region",
+            "us-east-1",
+            "--src-non-dir",
+            "key",
+            "--s3-version-id",
+            "v1",
+            "--into",
+            "dest",
+        ])
+        .err()
+        .unwrap();
+        assert!(
+            format!("{error:#}").contains("--s3-version-id is not available"),
+            "{error:#}"
+        );
+        let error = request(&["https://example.com/file", "--into", "dest"])
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("HTTP(S) URLs cannot be moved"),
+            "{error:#}"
+        );
     }
 }

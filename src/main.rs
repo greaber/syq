@@ -35,6 +35,7 @@ mod expression;
 mod fsops;
 mod hashing;
 mod help;
+mod http_source;
 mod identity;
 mod inode_metadata;
 mod janky_cat;
@@ -505,7 +506,9 @@ fn run() {
     // enrollment out of date and the next copy updates the receiver.
     let reports_other_build = args.delegated
         && std::env::var_os(remote_to_remote::REPORT_OTHER_BUILD).is_some_and(|value| value == "1");
-    let result = if args.stream_mapping_fd.is_some() {
+    let result = if let Some(plan) = args.http_source.take() {
+        http_source::download(plan, &args)
+    } else if args.stream_mapping_fd.is_some() {
         stream_mapping::run(args)
     } else if args.descriptor_copy.is_some() {
         descriptor_copy::run(args)

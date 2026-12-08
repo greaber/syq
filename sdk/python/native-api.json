@@ -82,6 +82,7 @@
         "src-dirs": "src-dir"
       },
       "raw_only": [
+        "s3-version-id",
         "verbose",
         "quiet",
         "progress",
