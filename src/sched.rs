@@ -77,14 +77,17 @@ impl From<Entry> for SourceFile {
     }
 }
 
-/// A source file as a scan found it: its `Entry`, or the `SourceFile` a
-/// queued job keeps of one. What decides a file's metadata, whether its
-/// source changed, how its change is itemized and whether its source may
-/// be removed reads either, without a copy of the other made for it.
+/// A file as a scan found it: its `Entry`, or what a queued job keeps of
+/// one, the `SourceFile` of its source or the `Destination` it replaces.
+/// What decides a file's metadata, whether its source changed, how its
+/// change is itemized and whether its source may be removed reads any of
+/// them, without a copy of another made for it.
 pub trait ScannedFile {
     fn kind(&self) -> Kind;
     fn size(&self) -> u64;
     fn mode(&self) -> u32;
+    fn uid(&self) -> u32;
+    fn gid(&self) -> u32;
     /// Modification time, in seconds and nanoseconds.
     fn mtime(&self) -> (i64, u32);
     /// Device, inode and change time.
@@ -106,6 +109,12 @@ impl ScannedFile for Entry {
     }
     fn mode(&self) -> u32 {
         self.mode
+    }
+    fn uid(&self) -> u32 {
+        self.uid
+    }
+    fn gid(&self) -> u32 {
+        self.gid
     }
     fn mtime(&self) -> (i64, u32) {
         (self.mtime, self.mtime_nsec)
@@ -136,6 +145,12 @@ impl ScannedFile for SourceFile {
     }
     fn mode(&self) -> u32 {
         self.mode
+    }
+    fn uid(&self) -> u32 {
+        self.uid
+    }
+    fn gid(&self) -> u32 {
+        self.gid
     }
     fn mtime(&self) -> (i64, u32) {
         (self.mtime, self.mtime_nsec)
@@ -187,6 +202,65 @@ impl SourceFile {
             atime: Default::default(),
             inode_metadata: self.inode_metadata.clone(),
         }
+    }
+}
+
+/// What a queued job keeps of the entry found at its destination: all that
+/// can be read of it. Left out are its path, which the job's `paths` spell,
+/// and the access time the scanning endpoint reads for itself. The rest is
+/// what a job keeps of a regular file (`SourceFile`), which nearly every
+/// destination a file replaces is, and beside it the link target and
+/// device number of a destination that has either.
+#[derive(Clone, Debug)]
+pub struct Destination {
+    file: SourceFile,
+    other: Option<Box<(Option<PathBytes>, u64)>>,
+}
+
+impl From<Entry> for Destination {
+    fn from(mut entry: Entry) -> Self {
+        let other = (entry.link.is_some() || entry.rdev != 0)
+            .then(|| Box::new((entry.link.take(), entry.rdev)));
+        Self {
+            file: entry.into(),
+            other,
+        }
+    }
+}
+
+impl ScannedFile for Destination {
+    fn kind(&self) -> Kind {
+        self.file.kind
+    }
+    fn size(&self) -> u64 {
+        self.file.size
+    }
+    fn mode(&self) -> u32 {
+        self.file.mode
+    }
+    fn uid(&self) -> u32 {
+        self.file.uid
+    }
+    fn gid(&self) -> u32 {
+        self.file.gid
+    }
+    fn mtime(&self) -> (i64, u32) {
+        self.file.mtime()
+    }
+    fn identity(&self) -> (u64, u64, i64, u32) {
+        self.file.identity()
+    }
+    fn link(&self) -> Option<&[u8]> {
+        self.other.as_ref().and_then(|other| other.0.as_deref())
+    }
+    fn rdev(&self) -> u64 {
+        self.other.as_ref().map_or(0, |other| other.1)
+    }
+    fn inode_metadata(&self) -> Option<&crate::inode_metadata::InodeMetadata> {
+        self.file.inode_metadata.as_deref()
+    }
+    fn meta(&self) -> Meta {
+        self.file.meta()
     }
 }
 
@@ -337,7 +411,7 @@ impl Borrow<FileJobData> for SnapshotData {
     }
 }
 
-pub type WorkerJob = FileJob<Option<Arc<Entry>>, SnapshotData>;
+pub type WorkerJob = FileJob<Option<Arc<Destination>>, SnapshotData>;
 
 impl<D> FileJob<D, SnapshotData> {
     /// Bytes of this file in place on the destination (transferred or matched).
@@ -351,7 +425,7 @@ const JOBS_PER_CHUNK: usize = 1024;
 #[derive(Default)]
 pub struct Jobs {
     chunks: Vec<Arc<JobChunk>>,
-    destinations: Vec<Option<Arc<Entry>>>,
+    destinations: Vec<Option<Arc<Destination>>>,
     retries: HashMap<usize, Arc<RetryVersion>>,
     /// How many of the first `named` jobs were planned to replace each
     /// multiply linked destination file, by device and inode. Counted only
@@ -367,8 +441,9 @@ pub struct Jobs {
 }
 
 /// The device and inode of a destination file other names may share.
-fn linked_identity(entry: &Entry) -> Option<(u64, u64)> {
-    (entry.kind == Kind::File && entry.nlink > 1).then_some((entry.dev, entry.ino))
+fn linked_identity(entry: &Destination) -> Option<(u64, u64)> {
+    let file = &entry.file;
+    (file.kind == Kind::File && file.nlink > 1).then_some((file.dev, file.ino))
 }
 
 /// A borrowed current version also identifies the owner needed by snapshots.
@@ -411,13 +486,7 @@ impl Jobs {
         }
     }
 
-    /// Queue `job`. Its destination's entry is kept without the path it may
-    /// have come with: `paths` spells every path of a queued job and nothing
-    /// reads another copy, which would stay allocated as long as the job.
-    fn push(&mut self, mut job: FileJob) {
-        if let Some(destination) = &mut job.dst_entry {
-            destination.path = PathBytes::new();
-        }
+    fn push(&mut self, job: FileJob) {
         let (chunk, slot) = Self::locate(self.destinations.len());
         if slot == 0 {
             self.chunks.push(Arc::new(JobChunk {
@@ -428,7 +497,8 @@ impl Jobs {
         self.chunks[chunk].slots[slot]
             .set(job.data)
             .expect("job slot published twice");
-        self.destinations.push(job.dst_entry.map(Arc::new));
+        self.destinations
+            .push(job.dst_entry.map(|entry| Arc::new(entry.into())));
     }
 
     fn get_mut(&mut self, idx: usize) -> &mut FileJobData {
@@ -444,21 +514,6 @@ impl Jobs {
             })
         }))
         .data
-    }
-
-    /// What job `idx` keeps of its paths (`JobPaths::kept`), and whether
-    /// its destination's entry still holds a path as well, for tests of
-    /// what planning queues.
-    #[cfg(debug_assertions)]
-    fn kept_paths(&self, idx: usize) -> String {
-        let mut kept = self[idx].paths.kept();
-        if self
-            .destination(idx)
-            .is_some_and(|entry| entry.path.capacity() > 0)
-        {
-            kept.push_str("+entry");
-        }
-        kept
     }
 
     pub fn len(&self) -> usize {
@@ -518,12 +573,11 @@ impl Jobs {
         }
     }
 
-    pub fn destination(&self, idx: usize) -> Option<&Entry> {
+    pub fn destination(&self, idx: usize) -> Option<&Destination> {
         self.destinations[idx].as_deref()
     }
 
-    pub fn set_destination(&mut self, idx: usize, mut entry: Entry) {
-        entry.path = PathBytes::new();
+    pub fn set_destination(&mut self, idx: usize, entry: Entry) {
         // A name still counts toward the file it was planned to replace.
         if self.destinations[idx]
             .as_deref()
@@ -532,7 +586,7 @@ impl Jobs {
         {
             self.name_destinations(idx + 1);
         }
-        self.destinations[idx] = Some(Arc::new(entry));
+        self.destinations[idx] = Some(Arc::new(entry.into()));
     }
 
     /// How many jobs of this copy were planned to replace the file planned
@@ -1099,7 +1153,7 @@ impl Sched {
                 if std::env::var_os("SYQ_TEST_QUEUED_PATHS").is_some() {
                     let _ = crate::fsops::record_test_event(
                         "SYQ_TEST_QUEUED_PATHS",
-                        format_args!("{}", jobs.kept_paths(idx)),
+                        format_args!("{}", jobs[idx].paths.kept()),
                     );
                 }
                 idx

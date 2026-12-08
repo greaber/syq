@@ -20,8 +20,8 @@ use crate::progress::{commas, human, Progress};
 use crate::proto::DestinationRoot as RegisteredDestinationRoot;
 use crate::proto::*;
 use crate::sched::{
-    FileJob, FileJobData, Item, JobPathSpellings, JobPaths, JobRoots, RangeHandle, RangeWork,
-    ScannedFile, Sched, WorkerJob,
+    Destination, FileJob, FileJobData, Item, JobPathSpellings, JobPaths, JobRoots, RangeHandle,
+    RangeWork, ScannedFile, Sched, WorkerJob,
 };
 use crate::tune::{self, Gate};
 use anyhow::{bail, ensure, Context, Result};
@@ -461,10 +461,11 @@ impl Opts {
         &self,
         path: &[u8],
         source: &impl ScannedFile,
-        destination: &Entry,
+        destination: &impl ScannedFile,
     ) -> bool {
         source.inode_metadata().is_some()
-            && self.metadata_for(path, source).inode_metadata != destination.inode_metadata
+            && self.metadata_for(path, source).inode_metadata.as_deref()
+                != destination.inode_metadata()
     }
 
     /// The same, leaving out the access time, which the receiver restores
@@ -486,33 +487,30 @@ impl Opts {
         &self,
         path: &[u8],
         source: &impl ScannedFile,
-        destination: &Entry,
+        destination: &impl ScannedFile,
     ) -> u8 {
         let source = self.metadata_for(path, source);
         let flags = self.matching_flags_for(path);
         let mut changes = 0;
         if flags & flags::TIMES != 0
-            && !self.mtime_matches(
-                (source.mtime, source.mtime_nsec),
-                (destination.mtime, destination.mtime_nsec),
-            )
+            && !self.mtime_matches((source.mtime, source.mtime_nsec), destination.mtime())
         {
             changes |= flags::TIMES;
         }
-        if flags & flags::MODE != 0 && source.mode & 0o7777 != destination.mode & 0o7777 {
+        if flags & flags::MODE != 0 && source.mode & 0o7777 != destination.mode() & 0o7777 {
             changes |= flags::MODE;
         }
-        if flags & flags::OWNER != 0 && source.uid != destination.uid {
+        if flags & flags::OWNER != 0 && source.uid != destination.uid() {
             changes |= flags::OWNER | (flags & flags::REQUIRE_OWNER);
         }
-        if flags & flags::GROUP != 0 && source.gid != destination.gid {
+        if flags & flags::GROUP != 0 && source.gid != destination.gid() {
             changes |= flags::GROUP | (flags & flags::REQUIRE_GROUP);
         }
         if self
             .mapping_metadata
             .get(path)
             .is_some_and(|m| m.mtime.is_some())
-            && (source.mtime, source.mtime_nsec) != (destination.mtime, destination.mtime_nsec)
+            && (source.mtime, source.mtime_nsec) != destination.mtime()
         {
             changes |= flags::TIMES;
         }
@@ -523,22 +521,19 @@ impl Opts {
         &self,
         path: &[u8],
         source: &impl ScannedFile,
-        destination: &Entry,
+        destination: &impl ScannedFile,
     ) -> bool {
         // An earlier copy may have assigned this destination timestamp. Even
         // if the source now happens to match it, it is not content evidence.
-        destination.kind == Kind::File
-            && destination.size == source.size()
+        destination.kind() == Kind::File
+            && destination.size() == source.size()
             && (self.size_only
                 || (self
                     .mapping_metadata
                     .get(path)
                     .is_none_or(|m| m.mtime.is_none())
                     && self.flags & flags::TIMES != 0
-                    && self.mtime_matches(
-                        source.mtime(),
-                        (destination.mtime, destination.mtime_nsec),
-                    )))
+                    && self.mtime_matches(source.mtime(), destination.mtime())))
     }
 
     pub(crate) fn two_second_mtimes(&self) -> bool {
@@ -6028,11 +6023,9 @@ fn inspect_destination_paths(
     }
 }
 
-fn target_identity(entry: &Entry) -> TargetCondition {
-    TargetCondition::Matches {
-        dev: entry.dev,
-        ino: entry.ino,
-    }
+fn target_identity(entry: &impl ScannedFile) -> TargetCondition {
+    let (dev, ino, ..) = entry.identity();
+    TargetCondition::Matches { dev, ino }
 }
 
 /// Tests pause a copy whose placement requires a new or existing target

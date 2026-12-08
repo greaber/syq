@@ -958,7 +958,7 @@ fn destination_claims_cover_only_plans_that_need_them() {
 }
 
 /// Run `command`, a copy that succeeds, and return what each file it queued
-/// keeps of its paths (`sched::Jobs::kept_paths`), sorted.
+/// keeps of its paths (`sched::JobPaths::kept`), sorted.
 #[cfg(debug_assertions)]
 fn queued_paths(t: &Tmp, command: &mut Command) -> Vec<String> {
     let log = t.path("queued-paths");
@@ -997,8 +997,8 @@ fn queued_files_keep_one_path_and_copy_as_planned() {
     assert_eq!(queued_paths(&t, &mut named), only_relative(files));
     assert_same_tree(&t.path("src"), &t.path("named/src"));
 
-    // Copied again over changed files, each job also has the entry found at
-    // its destination, and keeps no path with it either.
+    // Copied again over changed files, the jobs that replace them keep the
+    // same.
     for file in ["hello.txt", "a/b/f7", "a/b/c/zero"] {
         write(&t.path("src").join(file), b"changed since the first copy");
         set_mtime(&t.path("src").join(file), 1_600_000_000);

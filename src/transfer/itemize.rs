@@ -5,7 +5,7 @@
 //! those attributes, since only then does the scan read them.
 
 use super::Opts;
-use crate::proto::{flags, Entry, Kind};
+use crate::proto::{flags, Kind};
 use crate::sched::{ScannedFile, WorkerJob};
 
 /// Rsync's first column: what the change does.
@@ -42,7 +42,7 @@ impl Opts {
         &self,
         update: Update,
         source: &impl ScannedFile,
-        destination: Option<&Entry>,
+        destination: Option<&impl ScannedFile>,
         name: &[u8],
         contents_differ: bool,
     ) -> String {
@@ -54,7 +54,7 @@ impl Opts {
             Update::Attributes => '.',
         });
         code.push(kind_char(source.kind()));
-        match destination.filter(|destination| destination.kind == source.kind()) {
+        match destination.filter(|destination| destination.kind() == source.kind()) {
             // A new entry, or one that replaces another kind.
             None => code.push_str("+++++++++"),
             Some(destination) => code.push_str(&self.changed_columns(
@@ -82,7 +82,7 @@ impl Opts {
         let destination = job.dst_entry.as_deref();
         let contents_differ = self.checksum
             && !matched
-            && destination.is_some_and(|d| d.size != job.entry.size || !job.replace);
+            && destination.is_some_and(|d| d.size() != job.entry.size || !job.replace);
         self.itemized(
             if matched {
                 Update::Attributes
@@ -115,18 +115,18 @@ impl Opts {
         &self,
         update: Update,
         source: &impl ScannedFile,
-        destination: &Entry,
+        destination: &impl ScannedFile,
         name: &[u8],
         contents_differ: bool,
     ) -> String {
         let changed = self.metadata_fix_flags(name, source, destination);
         let value_differs = match source.kind() {
             Kind::File => contents_differ,
-            Kind::Symlink => source.link() != destination.link.as_deref(),
-            Kind::CharDev | Kind::BlockDev => source.rdev() != destination.rdev,
+            Kind::Symlink => source.link() != destination.link(),
+            Kind::CharDev | Kind::BlockDev => source.rdev() != destination.rdev(),
             _ => false,
         };
-        let size_differs = source.kind() == Kind::File && source.size() != destination.size;
+        let size_differs = source.kind() == Kind::File && source.size() != destination.size();
         let rewritten = matches!(update, Update::Transfer | Update::Local);
         let time = if self.time_differs(name, source, destination, changed) {
             't'
@@ -137,7 +137,7 @@ impl Opts {
             '.'
         };
         let wanted = self.metadata_for(name, source).inode_metadata;
-        let current = destination.inode_metadata.as_deref();
+        let current = destination.inode_metadata();
         let acl = wanted
             .as_deref()
             .is_some_and(|wanted| self.inode_preservation.acls && wanted.acl_differs(current));
@@ -187,7 +187,7 @@ impl Opts {
         &self,
         name: &[u8],
         source: &impl ScannedFile,
-        destination: &Entry,
+        destination: &impl ScannedFile,
         changed: u8,
     ) -> bool {
         if source.kind() == Kind::File {
@@ -199,14 +199,12 @@ impl Opts {
             return false;
         }
         let wanted = self.metadata_for(name, source);
+        let (mtime, mtime_nsec) = destination.mtime();
         if self.two_second_mtimes() {
-            !super::two_second_mtime_matches(wanted.mtime, destination.mtime)
+            !super::two_second_mtime_matches(wanted.mtime, mtime)
         } else {
-            wanted.mtime != destination.mtime
-                || !crate::fsops::destination_fraction_matches(
-                    wanted.mtime_nsec,
-                    destination.mtime_nsec,
-                )
+            wanted.mtime != mtime
+                || !crate::fsops::destination_fraction_matches(wanted.mtime_nsec, mtime_nsec)
         }
     }
 }

@@ -301,7 +301,7 @@ impl Worker {
         !job.inplace
             || self.opts.reuses_blocks()
             || (self.opts.checksum
-                && existing.is_some_and(|existing| existing.size == job.entry.size))
+                && existing.is_some_and(|existing| existing.size() == job.entry.size))
     }
 
     /// The largest file `--in-place=update` writes in place to compare in
