@@ -55,7 +55,12 @@ pub(crate) fn same_storage(a: Option<&str>, b: Option<&str>) -> bool {
         let Ok(url) = url::Url::parse(endpoint) else {
             return Some(endpoint.to_owned());
         };
-        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        // A fully qualified name's final dot names the same host.
+        let host = url
+            .host_str()
+            .unwrap_or_default()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         let aws = host == "s3.amazonaws.com"
             || (host.ends_with(".amazonaws.com")
                 && (host.starts_with("s3.") || host.starts_with("s3-")));
@@ -150,6 +155,17 @@ impl Credentials {
             ),
         )
     }
+}
+
+/// The access keys that `SYQ_S3_*` variables give `s3://` buckets, as a
+/// command naming only `s3://` would resolve them.
+pub(crate) fn default_credentials(
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<Option<Credentials>> {
+    Ok(resolve(&Given::default(), &[DEFAULT], env)?
+        .get(DEFAULT)
+        .credentials
+        .clone())
 }
 
 /// The settings for one prefix.

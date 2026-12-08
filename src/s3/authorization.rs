@@ -517,8 +517,11 @@ pub(crate) struct Signer {
     deletions: std::sync::atomic::AtomicU64,
 }
 impl Signer {
+    /// A signer with this machine's storage credentials: access keys from
+    /// its `SYQ_S3_*` variables, or else its AWS configuration.
     pub(crate) async fn new(request: Request) -> Result<Self> {
-        Self::with_credentials(request, None).await
+        let credentials = super::prefix::default_credentials(&|name| std::env::var_os(name))?;
+        Self::with_credentials(request, credentials).await
     }
 
     /// Like [`Self::new`], signing with `credentials` when given: the access

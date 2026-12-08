@@ -841,10 +841,8 @@ impl Engine {
             CopyPreparation::Skipped => return Ok(None),
             CopyPreparation::Preview(size) => return Ok(Some(size)),
             CopyPreparation::Relay(relay) => {
-                // A GET, not a HEAD, found what syq stored at the source.
-                let (size, kind) = self.relay(*relay).await?;
-                job.kind = kind;
-                return Ok(Some(size));
+                // A GET, not a HEAD, finds what syq stored at the source.
+                return Ok(Some(self.relay(*relay, &mut job.kind).await?));
             }
             CopyPreparation::Ready(work) => work,
             CopyPreparation::Tags {

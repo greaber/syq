@@ -60,6 +60,10 @@ struct Faults {
     change_after_get: Option<String>,
     /// A ranged GET from this offset is throttled, asking for a long wait.
     throttle_range_from: Option<usize>,
+    /// CompleteMultipartUpload is throttled, asking for a long wait.
+    throttle_completion: bool,
+    /// PutObject of this key fails with an error retries cannot fix.
+    fail_put: Option<String>,
 }
 
 /// Object requests in flight across the stores that share it, and the most
@@ -580,6 +584,15 @@ fn serve_store(
             );
             reply(&mut socket, 200, &[], result.as_bytes(), false);
         }
+        "PUT" if faults.lock().unwrap().fail_put.as_deref() == Some(key.as_str()) => {
+            reply(
+                &mut socket,
+                400,
+                &[],
+                b"<Error><Code>InvalidArgument</Code><Message>injected write failure</Message></Error>",
+                false,
+            );
+        }
         "PUT" => {
             if let Some(md5) = headers.get("content-md5") {
                 assert_eq!(*md5, content_md5(&body));
@@ -630,6 +643,15 @@ fn serve_store(
                 xml_escape(&key)
             );
             reply(&mut socket, 200, &[], xml.as_bytes(), false);
+        }
+        "POST" if query.contains_key("uploadId") && faults.lock().unwrap().throttle_completion => {
+            reply(
+                &mut socket,
+                429,
+                &[("Retry-After".into(), "15".into())],
+                b"<Error><Code>SlowDown</Code></Error>",
+                false,
+            );
         }
         "POST" if query.contains_key("uploadId") => {
             let xml = String::from_utf8(body).unwrap();
@@ -1406,6 +1428,7 @@ fn moves_between_prefixes_remove_sources_with_the_settings_the_copy_used() {
         ])
         .args(["--to", "dst://backup", "--into", "moved"])
         .args(["--s3-region", "src=us-east-1", "--s3-region", "dst=auto"])
+        .args(["--s3-header", "src=X-Pipe: a|b"])
         .capture_output()
         .unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
@@ -1413,6 +1436,14 @@ fn moves_between_prefixes_remove_sources_with_the_settings_the_copy_used() {
     assert_eq!(
         destination.keys("backup"),
         BTreeSet::from(["moved/logs/a.txt", "moved/logs/sub/b.txt"].map(String::from))
+    );
+    // The removal's requests carry the header, | and all.
+    let log = source.log();
+    assert!(log.iter().any(Request::writes), "{log:?}");
+    assert!(
+        log.iter()
+            .all(|r| r.headers.get("x-pipe").map(String::as_str) == Some("a|b")),
+        "{log:?}"
     );
     source.assert_only_own_credentials();
     destination.assert_only_own_credentials();
@@ -1846,4 +1877,121 @@ fn map_takes_the_contents_of_a_bucket_path() {
         .collect();
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(entries[0]["dst"]["value"], "b.txt");
+}
+
+#[test]
+fn cancelling_while_completion_waits_to_retry_aborts_the_upload() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let big = big();
+    let source = source_store(&big);
+    let destination = Store::start("destination-key", &[]);
+    destination.faults.lock().unwrap().throttle_completion = true;
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let mut child = command
+        .env("SYQ_S3_RETRIES", "src=0|dst=3")
+        .args([
+            "cp",
+            "--no-progress",
+            "--performance-tuning",
+            "s3-part-size=5M",
+        ])
+        .args([
+            "--from",
+            "src://data/logs",
+            "big.bin",
+            "--to",
+            "dst://backup",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn_guarded()
+        .unwrap();
+    let completing = || {
+        destination
+            .log()
+            .iter()
+            .any(|r| r.method == "POST" && r.query.contains_key("uploadId"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !completing() && std::time::Instant::now() < deadline {
+        assert!(child.try_wait().unwrap().is_none(), "the copy ended early");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(completing(), "the upload was never completed");
+    thread::sleep(Duration::from_millis(300));
+    let interrupted = std::time::Instant::now();
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if interrupted.elapsed() > Duration::from_secs(10) {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    if status.is_none() {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("the copy kept waiting after it was interrupted");
+    }
+    assert!(!status.unwrap().success());
+    let state = destination.state.lock().unwrap();
+    assert_eq!(state.aborted, ["big.bin"]);
+    assert!(state.uploads.is_empty());
+}
+
+#[test]
+fn a_failed_write_reports_the_kind_the_source_stored() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let link: &[(&str, &str)] = &[
+        ("x-amz-meta-syq-format", "1"),
+        ("x-amz-meta-syq-kind", "symlink"),
+        ("x-amz-meta-syq-mode", "511"),
+        ("x-amz-meta-syq-uid", "1000"),
+        ("x-amz-meta-syq-gid", "1000"),
+        ("x-amz-meta-syq-mtime", "1700000000"),
+        ("x-amz-meta-syq-mtime-nsec", "0"),
+    ];
+    let source = Store::start(
+        "source-key",
+        &[
+            ("data", "tree/link", b"target", link),
+            ("data", "tree/file", b"contents", &[]),
+        ],
+    );
+    let destination = Store::start("destination-key", &[]);
+    destination.faults.lock().unwrap().fail_put = Some("tree/link".into());
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let output = command
+        .args([
+            "cp",
+            "--no-progress",
+            "--results",
+            "results.jsonl",
+            "--prune",
+        ])
+        .args(["--from", "src://data/tree", "--to", "dst://backup/tree"])
+        .capture_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    let records = parsed_results(temp.path());
+    let failed = records
+        .iter()
+        .find(|r| r["type"] == "operation_result" && r["dst"]["value"] == "tree/link")
+        .unwrap_or_else(|| panic!("{records:?}"));
+    assert_eq!(failed["disposition"], "failed");
+    assert_eq!(failed["kind"], "symlink");
+    assert_eq!(failed["action"], "create_symlink");
+    // Only the GET showed what the source stored: the destination listing
+    // showed the key absent, so neither end had a HEAD.
+    for log in [source.log(), destination.log()] {
+        assert!(
+            !log.iter()
+                .any(|r| r.method == "HEAD" && r.key == "tree/link"),
+            "{log:?}"
+        );
+    }
 }

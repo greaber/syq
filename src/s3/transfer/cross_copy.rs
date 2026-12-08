@@ -234,17 +234,20 @@ impl Engine {
         }
     }
 
-    /// Copy one object between services, returning its size and the kind
-    /// of object syq stored. Boxed, so that its futures are known to be
-    /// `Send` where copies of many objects run at once.
-    pub(super) fn relay(
-        &self,
+    /// Copy one object between services, returning its size. `kind`
+    /// becomes the kind of object syq stored at the source as soon as a GET
+    /// shows it, before anything is written, so that a failed write reports
+    /// it too. Boxed, so that its futures are known to be `Send` where copies
+    /// of many objects run at once.
+    pub(super) fn relay<'a>(
+        &'a self,
         relay: Relay,
-    ) -> futures_util::future::BoxFuture<'_, Result<(u64, ObjectKind)>> {
-        Box::pin(self.relay_object(relay))
+        kind: &'a mut ObjectKind,
+    ) -> futures_util::future::BoxFuture<'a, Result<u64>> {
+        Box::pin(self.relay_object(relay, kind))
     }
 
-    async fn relay_object(&self, relay: Relay) -> Result<(u64, ObjectKind)> {
+    async fn relay_object(&self, relay: Relay, kind: &mut ObjectKind) -> Result<u64> {
         let source = self
             .source
             .as_ref()
@@ -256,9 +259,9 @@ impl Engine {
         );
         let _interval = self.progress.copying_interval();
         let result = if relay.size <= part_size {
-            self.relay_single(source, relay).await
+            self.relay_single(source, relay, kind).await
         } else {
-            self.relay_parts(source, relay, part_size).await
+            self.relay_parts(source, relay, part_size, kind).await
         };
         match result {
             Err((error, key)) => Err(self.archive_error(&key, error).await),
@@ -431,9 +434,10 @@ impl Engine {
         &self,
         source: &Source,
         relay: Relay,
-    ) -> std::result::Result<(u64, ObjectKind), (anyhow::Error, String)> {
+        kind: &mut ObjectKind,
+    ) -> std::result::Result<u64, (anyhow::Error, String)> {
         let source_key = relay.source_key.clone();
-        self.relay_single_inner(source, relay)
+        self.relay_single_inner(source, relay, kind)
             .await
             .map_err(|error| (error, source_key))
     }
@@ -442,7 +446,8 @@ impl Engine {
         &self,
         source: &Source,
         mut relay: Relay,
-    ) -> Result<(u64, ObjectKind)> {
+        kind: &mut ObjectKind,
+    ) -> Result<u64> {
         let size = relay.size;
         let _buffer = source.buffer(size).await?;
         let etag = relay.etag.take();
@@ -456,11 +461,12 @@ impl Engine {
         let key = relay.key.clone();
         let hashed = body.clone();
         let (algorithm, hash) = (self.relay_checksums(), self.relay_hash());
-        let (head, kind, checksum) = tokio::task::spawn_blocking(move || {
+        let (head, stored, checksum) = tokio::task::spawn_blocking(move || {
             let (head, _, kind) = relay_metadata(&key, size, head, Some(&hashed), hash)?;
             Ok::<_, anyhow::Error>((head, kind, algorithm.digest(&hashed)))
         })
         .await??;
+        *kind = stored;
         let headers = Arc::new(self.relay_headers(&head, relay.tags.as_deref()));
         let mut slot = self.tuning.requests.acquire().await;
         let md5_body = body.clone();
@@ -498,7 +504,7 @@ impl Engine {
             .context("S3 PUT failed")?;
         slot.completed(size);
         self.progress.add_bytes(size);
-        Ok((size, kind))
+        Ok(size)
     }
 
     /// Copy an object in parts: its first part brings the attributes the
@@ -508,9 +514,10 @@ impl Engine {
         source: &Source,
         relay: Relay,
         part_size: u64,
-    ) -> std::result::Result<(u64, ObjectKind), (anyhow::Error, String)> {
+        kind: &mut ObjectKind,
+    ) -> std::result::Result<u64, (anyhow::Error, String)> {
         let source_key = relay.source_key.clone();
-        self.relay_parts_inner(source, relay, part_size)
+        self.relay_parts_inner(source, relay, part_size, kind)
             .await
             .map_err(|error| (error, source_key))
     }
@@ -520,7 +527,8 @@ impl Engine {
         source: &Source,
         mut relay: Relay,
         part_size: u64,
-    ) -> Result<(u64, ObjectKind)> {
+        kind: &mut ObjectKind,
+    ) -> Result<u64> {
         let size = relay.size;
         let count = size.div_ceil(part_size);
         anyhow::ensure!(
@@ -540,7 +548,9 @@ impl Engine {
             Some(head) => head,
             None => head_from_get(&output),
         };
-        let (head, check, kind) = relay_metadata(&relay.key, size, head, None, self.relay_hash())?;
+        let (head, check, stored) =
+            relay_metadata(&relay.key, size, head, None, self.relay_hash())?;
+        *kind = stored;
         let headers = self.relay_headers(&head, relay.tags.as_deref());
         let upload_id = {
             let _slot = self.tuning.requests.acquire().await;
@@ -581,7 +591,7 @@ impl Engine {
         if result.is_err() {
             self.abort_relay(&relay.key, &upload_id).await;
         }
-        result.map(|()| (size, kind))
+        result.map(|()| size)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -698,7 +708,8 @@ impl Engine {
         self.check_cancelled()?;
         completed.sort_by_key(|part| part.part_number());
         let _slot = self.tuning.requests.acquire().await;
-        self.client
+        let complete = self
+            .client
             .complete_multipart_upload()
             .bucket(&self.options.bucket)
             .key(&relay.key)
@@ -709,10 +720,21 @@ impl Engine {
                     .build(),
             )
             .set_if_none_match(relay.must_be_new.then(|| "*".into()))
-            .send()
-            .await
-            .map_err(|error| error.into_service_error())
-            .context("complete multipart upload")?;
+            .send();
+        // The SDK's retry waits outlast cancellation by the abort grace;
+        // stop at cancellation itself, so that the abort still fits in it.
+        let cancelled = self.cancel_wake.notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
+        self.check_cancelled()?;
+        tokio::select! {
+            result = complete => {
+                result
+                    .map_err(|error| error.into_service_error())
+                    .context("complete multipart upload")?;
+            }
+            () = cancelled => bail!("S3 copy cancelled"),
+        }
         Ok(())
     }
 

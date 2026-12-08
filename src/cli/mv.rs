@@ -193,6 +193,43 @@ pub(crate) fn parse(argv: &[OsString]) -> Result<Request> {
 /// The arguments for the `syq rm` that removes the sources once the copy has
 /// taken all of them. `--any-kind` makes a named source select whatever it
 /// is, as the copy did, rather than only a non-directory.
+/// The settings the copy resolved for the prefix of the source bucket.
+fn removal_service(request: &Request) -> Option<crate::s3::prefix::Service> {
+    let options = request
+        .copy
+        .storage
+        .options
+        .as_ref()
+        .filter(|_| request.from().is_some_and(crate::s3::prefix::is_storage))?;
+    Some(match &options.source_service {
+        Some(service) => (**service).clone(),
+        None => crate::s3::prefix::Service {
+            prefix: options.prefix.clone(),
+            endpoint: options.endpoint.clone(),
+            region: options.region.clone(),
+            profile: options.profile.clone(),
+            headers: options.headers.clone(),
+            write_headers: Vec::new(),
+            retries: Some(options.retries),
+            credentials: options.credentials.clone(),
+        },
+    })
+}
+
+/// The source bucket's headers for the removal, one value for each name, as
+/// the requests would carry them: those that contain `|`, which can come
+/// only from options and cannot pass through a variable, and the others.
+fn removal_headers(service: &crate::s3::prefix::Service) -> (Vec<String>, Vec<String>) {
+    let mut last: Vec<(&str, &str)> = Vec::new();
+    for crate::s3::Header(name, value) in &service.headers {
+        last.retain(|(earlier, _)| earlier != name);
+        last.push((name, value));
+    }
+    last.into_iter()
+        .map(|(name, value)| format!("{}={name}: {value}", service.prefix))
+        .partition(|header| header.contains('|'))
+}
+
 pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
     let mut ids = vec![
         ("from", "on"),
@@ -248,6 +285,14 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
         &request.matches,
         &ids,
     ));
+    if let Some(service) = removal_service(request) {
+        let (piped, _) = removal_headers(&service);
+        forwarded.extend(
+            piped
+                .into_iter()
+                .map(|header| OsString::from(format!("--s3-header={header}"))),
+        );
+    }
     forwarded
 }
 
@@ -258,7 +303,8 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
 /// variables again: an entry without a prefix that applied only to `s3://`
 /// in the copy would apply to the source's prefix too, and an option for the
 /// destination's prefix would be refused. Values stay out of the command
-/// line, where other users could read keys.
+/// line, where other users could read keys, except headers containing `|`,
+/// which came from it.
 pub(crate) fn removal_environment(
     request: &Request,
 ) -> Result<Vec<(&'static str, Option<String>)>> {
@@ -273,27 +319,8 @@ pub(crate) fn removal_environment(
         "SYQ_S3_SECRET_ACCESS_KEY",
         "SYQ_S3_SESSION_TOKEN",
     ];
-    let Some(options) = request
-        .copy
-        .storage
-        .options
-        .as_ref()
-        .filter(|_| request.from().is_some_and(crate::s3::prefix::is_storage))
-    else {
+    let Some(service) = removal_service(request) else {
         return Ok(Vec::new());
-    };
-    let service = match &options.source_service {
-        Some(service) => (**service).clone(),
-        None => crate::s3::prefix::Service {
-            prefix: options.prefix.clone(),
-            endpoint: options.endpoint.clone(),
-            region: options.region.clone(),
-            profile: options.profile.clone(),
-            headers: options.headers.clone(),
-            write_headers: Vec::new(),
-            retries: Some(options.retries),
-            credentials: options.credentials.clone(),
-        },
     };
     let prefix = &service.prefix;
     let scoped = |value: &str| -> Result<String> {
@@ -325,11 +352,9 @@ pub(crate) fn removal_environment(
         )?;
         set("SYQ_S3_SESSION_TOKEN", credentials.session_token.clone())?;
     }
-    let headers = service
-        .headers
-        .iter()
-        .map(|crate::s3::Header(name, value)| scoped(&format!("{name}: {value}")))
-        .collect::<Result<Vec<_>>>()?;
+    // Headers whose values contain `|` go on the command line instead
+    // (`removal_arguments`); they came from it.
+    let (_, headers) = removal_headers(&service);
     if !headers.is_empty() {
         values.insert("SYQ_S3_HEADER", headers.join("|"));
     }
@@ -478,6 +503,47 @@ mod tests {
         ] {
             assert_eq!(environment[removed], None, "{removed}");
         }
+        // A header containing |, which only an option can give, goes on the
+        // command line; others stay in the variable, one value for each name.
+        let piped = request_from(&[
+            "--from",
+            "src://data",
+            "--src-dir",
+            "logs",
+            "--to",
+            "dst://backup",
+            "--into",
+            "moved",
+            "--s3-profile",
+            "src=one",
+            "--s3-profile",
+            "dst=two",
+            "--s3-header",
+            "src=X-Pipe: a|b",
+            "--s3-header",
+            "src=X-Plain: c",
+            "--s3-header",
+            "src=X-Plain: d",
+        ]);
+        let arguments: Vec<String> = removal_arguments(&piped)
+            .into_iter()
+            .map(|argument| argument.into_string().unwrap())
+            .collect();
+        assert!(
+            arguments.contains(&"--s3-header=src=x-pipe: a|b".to_owned()),
+            "{arguments:?}"
+        );
+        assert_eq!(
+            arguments.iter().filter(|a| a.starts_with("--s3-")).count(),
+            1,
+            "{arguments:?}"
+        );
+        let environment: std::collections::BTreeMap<_, _> =
+            removal_environment(&piped).unwrap().into_iter().collect();
+        assert_eq!(
+            environment["SYQ_S3_HEADER"].as_deref(),
+            Some("src=x-plain: d")
+        );
         // A local source's removal needs no storage settings.
         let local = request_from(&[
             "tree",

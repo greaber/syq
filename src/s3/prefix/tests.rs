@@ -397,6 +397,16 @@ fn endpoints_reach_one_service_when_their_urls_agree() {
             true,
         ),
         (
+            Some("http://localhost.:9000"),
+            Some("http://LOCALHOST:9000/"),
+            true,
+        ),
+        (
+            Some("https://minio.example./"),
+            Some("https://minio.example"),
+            true,
+        ),
+        (
             Some("https://minio.example"),
             Some("https://minio.example:443"),
             true,
@@ -420,4 +430,25 @@ fn endpoints_reach_one_service_when_their_urls_agree() {
     ] {
         assert_eq!(same_storage(a, b), same, "{a:?} {b:?}");
     }
+}
+
+/// A receiving machine signs with the access keys its own variables give
+/// s3://, as a command it ran itself would.
+#[test]
+fn default_credentials_follow_the_variables_for_s3() {
+    let credentials = default_credentials(&env(&[
+        ("SYQ_S3_ACCESS_KEY_ID", "r2=other|AKIADEFAULT"),
+        ("SYQ_S3_SECRET_ACCESS_KEY", "r2=other|c2VjcmV0=="),
+        ("SYQ_S3_SESSION_TOKEN", "s3=dG9rZW4="),
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(credentials.access_key_id, "AKIADEFAULT");
+    assert_eq!(credentials.secret_access_key, "c2VjcmV0==");
+    assert_eq!(credentials.session_token.as_deref(), Some("dG9rZW4="));
+    assert!(
+        default_credentials(&env(&[("SYQ_S3_ACCESS_KEY_ID", "r2=other")]))
+            .unwrap()
+            .is_none()
+    );
 }

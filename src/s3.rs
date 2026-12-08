@@ -280,9 +280,14 @@ impl Options {
         else {
             return false;
         };
+        // The engine compares the endpoints its clients actually reach; this
+        // earlier check follows the variables that the SDK reads, unless told
+        // to ignore them.
+        let ignored = std::env::var("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
         let endpoint = |prefix: &str, endpoint: Option<&str>| {
             endpoint.map(str::to_owned).or_else(|| {
-                (prefix == prefix::DEFAULT)
+                (prefix == prefix::DEFAULT && !ignored)
                     .then(|| {
                         std::env::var("AWS_ENDPOINT_URL_S3")
                             .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
