@@ -605,15 +605,26 @@ fn status(path: &Path, directory: bool) -> &'static str {
         Ok(metadata) if directory && !metadata.is_dir() => "not-a-directory",
         Ok(metadata) if !directory && !metadata.is_file() => "not-a-file",
         Ok(_) => {
-            let mode = if directory {
-                libc::W_OK | libc::X_OK
+            if directory {
+                if allowed(path, libc::W_OK | libc::X_OK) {
+                    "writable"
+                } else {
+                    "not-writable"
+                }
             } else {
-                libc::R_OK | libc::W_OK
-            };
-            if allowed(path, mode) {
-                "writable"
-            } else {
-                "not-writable"
+                // SQLite opens the tuning history in WAL mode, which needs
+                // write and search access on the parent directory for sidecars.
+                let parent = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                if allowed(path, libc::R_OK | libc::W_OK)
+                    && allowed(parent, libc::W_OK | libc::X_OK)
+                {
+                    "writable"
+                } else {
+                    "not-writable"
+                }
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -723,7 +734,7 @@ fn ssh() -> Ssh {
         .find(|candidate| candidate.is_file() && allowed(candidate, libc::X_OK));
     let agent = match std::env::var_os(crate::agent_socket::VARIABLE) {
         Some(socket) if !socket.is_empty() => {
-            if crate::agent_socket::answers(Path::new(&socket)) {
+            if crate::agent_socket::accepts_connections(Path::new(&socket)) {
                 "reachable"
             } else {
                 "unreachable"
@@ -884,8 +895,24 @@ fn linux_filesystem(magic: u32) -> (String, Option<bool>, bool) {
     } else {
         facts.kind.to_owned()
     };
-    let known = facts.magic != 0;
-    (name, known.then_some(facts.network), false)
+    let network = match magic {
+        // FUSE (including fuseblk like ntfs-3g and virtiofs), 9p, overlayfs,
+        // and vboxsf can sit over either local or remote storage, so omit
+        // `network` rather than guessing from the tuning heuristic.
+        x if x == syq_rooted::fs_caps::FUSE_SUPER_MAGIC
+            || x == libc::OVERLAYFS_SUPER_MAGIC as u32
+            || x == 0x0102_1997
+            || x == 0x786f_4256 =>
+        {
+            None
+        }
+        // Known network/clustered filesystems whose tuning table entry leaves
+        // `network: false`: AFS (both magics), Coda, OCFS2, and GFS2.
+        0x6b41_4653 | 0x5346_414f | 0x7375_7245 | 0x7461_636f | 0x0116_1970 => Some(true),
+        _ if facts.magic != 0 => Some(facts.network),
+        _ => None,
+    };
+    (name, network, false)
 }
 
 #[cfg(target_os = "macos")]
@@ -949,11 +976,37 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let locked = root.join("locked");
             std::fs::create_dir(&locked).unwrap();
+            let db = locked.join("tuning.db");
+            std::fs::write(&db, b"").unwrap();
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
             assert_eq!(status(&locked, true), "not-writable");
             assert_eq!(status(&locked.join("cache/syq"), true), "not-writable");
+            // A writable SQLite file in a read-only directory cannot create
+            // WAL sidecar files, so report it as not-writable.
+            assert_eq!(status(&db, false), "not-writable");
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(status(&db, false), "writable");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_filesystem_omits_ambiguous_network_and_marks_afs_network() {
+        assert_eq!(
+            linux_filesystem(syq_rooted::fs_caps::FUSE_SUPER_MAGIC).1,
+            None
+        );
+        assert_eq!(linux_filesystem(libc::OVERLAYFS_SUPER_MAGIC as u32).1, None);
+        assert_eq!(linux_filesystem(0x6b41_4653).1, Some(true));
+        assert_eq!(linux_filesystem(0x5346_414f).1, Some(true));
+        assert_eq!(
+            linux_filesystem(syq_rooted::fs_caps::NFS_SUPER_MAGIC).1,
+            Some(true)
+        );
+        assert_eq!(
+            linux_filesystem(syq_rooted::fs_caps::XFS_SUPER_MAGIC).1,
+            Some(false)
+        );
     }
 
     #[test]
