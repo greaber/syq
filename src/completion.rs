@@ -1256,7 +1256,7 @@ fn value_completion(
             b"--mapping" | b"--results" | b"--ignore-from" => Some(ValueCompletion::LocalPath {
                 directories_only: false,
             }),
-            b"--pscope" => Some(ValueCompletion::LocalPath {
+            b"--pscope" | b"--link-dest" => Some(ValueCompletion::LocalPath {
                 directories_only: true,
             }),
             _ => None,

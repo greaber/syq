@@ -1,0 +1,452 @@
+use super::*;
+
+const TIME: i64 = 1_700_000_000;
+
+fn fixture(tree: &Tmp, name: &str, data: &[u8]) {
+    write(&tree.path(name), data);
+    set_mtime(&tree.path(name), TIME);
+}
+
+fn set_atime(path: &Path, seconds: i64) {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let times = [
+        libc::timespec {
+            tv_sec: seconds as _,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT as _,
+        },
+    ];
+    let set = unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+fn inode(tree: &Tmp, name: &str) -> u64 {
+    tree.path(name).metadata().unwrap().ino()
+}
+
+fn copy(tree: &Tmp, args: &[&str]) {
+    let output = syq_cp_in(&tree.0, args, None);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+}
+
+#[test]
+fn link_dest_publishes_first_matching_inode_for_new_and_changed_files() {
+    let tree = Tmp::new();
+    for dir in ["src", "older", "newer"] {
+        fixture(&tree, &format!("{dir}/nested/item"), b"version");
+    }
+    let args = [
+        "--link-dest=newer",
+        "--link-dest=older",
+        "--srcs-in",
+        "src",
+        "--into",
+        "dst",
+    ];
+    copy(&tree, &args);
+    assert_eq!(
+        inode(&tree, "newer/nested/item"),
+        inode(&tree, "dst/nested/item")
+    );
+    assert_eq!(tree.path("dst/nested/item").metadata().unwrap().nlink(), 2);
+    assert_eq!(
+        tree.path("older/nested/item").metadata().unwrap().nlink(),
+        1
+    );
+    fs::remove_file(tree.path("dst/nested/item")).unwrap();
+    fixture(&tree, "dst/nested/item", b"outdated");
+    copy(&tree, &args);
+    assert_eq!(
+        inode(&tree, "newer/nested/item"),
+        inode(&tree, "dst/nested/item")
+    );
+}
+
+#[test]
+fn link_dest_metadata_mismatch_keeps_snapshot_private() {
+    let tree = Tmp::new();
+    for dir in ["src", "old"] {
+        fixture(&tree, &format!("{dir}/item"), b"content");
+    }
+    fs::set_permissions(tree.path("old/item"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(tree.path("src/item"), fs::Permissions::from_mode(0o644)).unwrap();
+    copy(
+        &tree,
+        &[
+            "--link-dest=old",
+            "--copy-metadata=permissions",
+            "src/item",
+            "--into",
+            "dst",
+        ],
+    );
+    assert_ne!(inode(&tree, "old/item"), inode(&tree, "dst/item"));
+    assert_eq!(
+        tree.path("old/item").metadata().unwrap().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        tree.path("dst/item").metadata().unwrap().mode() & 0o777,
+        0o644
+    );
+}
+
+#[test]
+fn link_dest_replacement_preserves_destination_setuid_mode() {
+    let tree = Tmp::new();
+    fixture(&tree, "src/item", b"new");
+    fixture(&tree, "old/item", b"new");
+    fs::set_permissions(tree.path("old/item"), fs::Permissions::from_mode(0o755)).unwrap();
+    // Filesystems that cannot vouch for ownership drop set-ID bits. A snapshot
+    // must produce the same mode as a plain copy on this filesystem.
+    for dir in ["plain", "dst"] {
+        let path = format!("{dir}/item");
+        fixture(&tree, &path, b"previous");
+        fs::set_permissions(tree.path(&path), fs::Permissions::from_mode(0o4755)).unwrap();
+    }
+    copy(&tree, &["src/item", "--into", "plain"]);
+    copy(&tree, &["--link-dest=old", "src/item", "--into", "dst"]);
+    assert_eq!(read(&tree.path("dst/item")), b"new");
+    assert_eq!(
+        tree.path("dst/item").metadata().unwrap().mode(),
+        tree.path("plain/item").metadata().unwrap().mode()
+    );
+}
+
+#[test]
+fn link_dest_hash_rejects_same_time_and_size_and_keeps_equal_destination() {
+    let tree = Tmp::new();
+    fixture(&tree, "src/item", b"right");
+    fixture(&tree, "old/item", b"wrong");
+    let args = ["--hash", "--link-dest=old", "src/item", "--into", "dst"];
+    copy(&tree, &args);
+    assert_eq!(read(&tree.path("dst/item")), b"right");
+    assert_ne!(inode(&tree, "dst/item"), inode(&tree, "old/item"));
+    fixture(&tree, "old/item", b"right");
+    let before = inode(&tree, "dst/item");
+    copy(&tree, &args);
+    assert_eq!(inode(&tree, "dst/item"), before);
+    fs::remove_file(tree.path("dst/item")).unwrap();
+    copy(&tree, &args);
+    assert_eq!(inode(&tree, "dst/item"), inode(&tree, "old/item"));
+}
+
+#[test]
+fn link_dest_refuses_symlink_descendants_and_operator_paths() {
+    use std::os::unix::fs::symlink;
+    let tree = Tmp::new();
+    for path in ["src/nested/item", "src/leaf", "outside/item"] {
+        fixture(&tree, path, b"data");
+    }
+    fs::create_dir(tree.path("old")).unwrap();
+    symlink("../outside", tree.path("old/nested")).unwrap();
+    symlink("../outside/item", tree.path("old/leaf")).unwrap();
+    copy(
+        &tree,
+        &["--link-dest=old", "--srcs-in", "src", "--into", "dst"],
+    );
+    assert_eq!(tree.path("outside/item").metadata().unwrap().nlink(), 1);
+    assert_eq!(read(&tree.path("dst/leaf")), b"data");
+    assert_eq!(read(&tree.path("dst/nested/item")), b"data");
+    symlink("old", tree.path("alias")).unwrap();
+    let result = syq_cp_in(
+        &tree.0,
+        &["--link-dest=alias", "src/leaf", "--into", "other"],
+        None,
+    );
+    assert!(!result.status.success());
+    assert!(!tree.path("other/leaf").exists());
+}
+
+#[test]
+fn snapshot_flags_reject_unsupported_endpoints() {
+    let tree = Tmp::new();
+    for args in [
+        vec![
+            "--link-dest=old",
+            "source",
+            "--to",
+            "example.invalid",
+            "--into",
+            "dst",
+        ],
+        vec![
+            "--link-dest=old",
+            "--from",
+            "s3://bucket",
+            "source",
+            "--into",
+            "dst",
+        ],
+        vec!["--link-dest=old", "--src-fd", "3", "--as", "dst"],
+        vec!["--dedupe", "source", "--as", "dst"],
+    ] {
+        let result = syq_cp_in(&tree.0, &args, None);
+        assert!(!result.status.success());
+        let error = stderr_of(&result);
+        assert!(
+            error.contains("local filesystem destination")
+                || error.contains("descriptor copies")
+                || (args[0] == "--dedupe" && error.contains("--link-dest")),
+            "{error}"
+        );
+    }
+}
+
+fn ssh_pull(tree: &Tmp, snapshot: &str) -> Output {
+    let rsh = fake_rsh(tree);
+    Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(&tree.0)
+        .args(["cp", "--no-tcp", snapshot, "--from", "host", "--srcs-in"])
+        .arg(tree.path("src"))
+        .args(["--into", "dst", "--rsh"])
+        .arg(rsh)
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .env("FAKE_REMOTE_HOME", tree.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", tree.path("remote-bin"))
+        .env("FAKE_RSH_LOG", tree.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", tree.path("config"))
+        .env("XDG_CACHE_HOME", tree.path("cache"))
+        .run()
+        .unwrap()
+}
+
+#[test]
+fn ssh_pull_links_against_local_snapshot() {
+    let tree = Tmp::new();
+    fixture(&tree, "src/item", b"from server");
+    fixture(&tree, "old/item", b"from server");
+    let output = ssh_pull(&tree, "--link-dest=old");
+    assert_output_ok(&output);
+    assert_eq!(inode(&tree, "dst/item"), inode(&tree, "old/item"));
+}
+
+#[test]
+fn link_dest_finds_files_of_a_copy_placed_with_as() {
+    let tree = Tmp::new();
+    for dir in ["src", "yesterday"] {
+        fixture(&tree, &format!("{dir}/sub/report"), b"report");
+        fixture(&tree, &format!("{dir}/top"), b"top");
+    }
+    // The snapshot of a directory copied as `today` holds its contents.
+    copy(&tree, &["--link-dest=yesterday", "src", "--as", "today"]);
+    for path in ["sub/report", "top"] {
+        assert_eq!(
+            inode(&tree, &format!("yesterday/{path}")),
+            inode(&tree, &format!("today/{path}")),
+            "{path}"
+        );
+    }
+    // A file copied to an exact name is found by that name.
+    fixture(&tree, "old/renamed", b"top");
+    copy(&tree, &["--link-dest=old", "src/top", "--as", "renamed"]);
+    assert_eq!(inode(&tree, "old/renamed"), inode(&tree, "renamed"));
+}
+
+#[test]
+fn link_dest_follows_a_symlinked_directory_only_with_follow_dst_or_follow() {
+    use std::os::unix::fs::symlink;
+    let tree = Tmp::new();
+    fixture(&tree, "src/item", b"data");
+    fixture(&tree, "disk/old/item", b"data");
+    symlink("disk", tree.path("backups")).unwrap();
+    let refused = syq_cp_in(
+        &tree.0,
+        &["--link-dest=backups/old", "src/item", "--into", "refused"],
+        None,
+    );
+    assert!(!refused.status.success());
+    let error = stderr_of(&refused);
+    assert!(error.contains("--follow-dst"), "{error}");
+    assert!(!tree.path("refused/item").exists());
+    for (index, flag) in ["--follow-dst", "--follow"].into_iter().enumerate() {
+        let into = format!("new{index}");
+        copy(
+            &tree,
+            &[flag, "--link-dest=backups/old", "src/item", "--into", &into],
+        );
+        assert_eq!(
+            inode(&tree, "disk/old/item"),
+            inode(&tree, &format!("{into}/item")),
+            "{flag}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_or_wrong_link_dest_is_reported_before_copying() {
+    let tree = Tmp::new();
+    fixture(&tree, "src/item", b"data");
+    fixture(&tree, "file", b"data");
+    for (dir, expected) in [("missing", "No such file"), ("file", "")] {
+        let result = syq_cp_in(
+            &tree.0,
+            &[&format!("--link-dest={dir}"), "src/item", "--into", "dst"],
+            None,
+        );
+        assert!(!result.status.success());
+        let error = stderr_of(&result);
+        assert!(error.contains("--link-dest"), "{error}");
+        assert!(error.contains(dir), "{error}");
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("incompatible"), "{error}");
+        assert!(!error.contains("protocol"), "{error}");
+        assert!(!tree.path("dst/item").exists());
+    }
+}
+
+#[test]
+fn link_dest_never_links_the_source_to_its_copy() {
+    let tree = Tmp::new();
+    fixture(&tree, "src/item", b"data");
+    copy(
+        &tree,
+        &["--link-dest=src", "--srcs-in", "src", "--into", "dst"],
+    );
+    assert_ne!(inode(&tree, "src/item"), inode(&tree, "dst/item"));
+    assert_eq!(read(&tree.path("dst/item")), b"data");
+}
+
+#[test]
+fn prune_refuses_to_remove_a_link_dest_directory() {
+    let tree = Tmp::new();
+    fixture(&tree, "src/item", b"data");
+    fixture(&tree, "snapshots/old/item", b"data");
+    let result = syq_cp_in(
+        &tree.0,
+        &[
+            "--prune",
+            "--link-dest=snapshots/old",
+            "src",
+            "--as",
+            "snapshots",
+        ],
+        None,
+    );
+    assert!(!result.status.success());
+    let error = stderr_of(&result);
+    assert!(
+        error.contains("--prune would remove --link-dest"),
+        "{error}"
+    );
+    assert_eq!(read(&tree.path("snapshots/old/item")), b"data");
+    // A snapshot beside the pruned copy is not inside it.
+    copy(
+        &tree,
+        &[
+            "--prune",
+            "--link-dest=snapshots/old",
+            "src",
+            "--as",
+            "snapshots/new",
+        ],
+    );
+    assert_eq!(
+        inode(&tree, "snapshots/old/item"),
+        inode(&tree, "snapshots/new/item")
+    );
+}
+
+/// A rerun that finishes a file from a snapshot removes the partial an
+/// interrupted copy left for it, as one that copies the file does.
+#[cfg(debug_assertions)]
+#[test]
+fn snapshot_completions_remove_partials_earlier_copies_left() {
+    let tree = Tmp::new();
+    let data = prng(6 * 1024 * 1024 + 7, 23);
+    fixture(&tree, "src/big.bin", &data);
+    fixture(&tree, "old/big.bin", &data);
+    fs::create_dir_all(tree.path("dst")).unwrap();
+    let src = tree.s("src/big.bin");
+    let dst = tree.s("dst/");
+    let args = [
+        "--block-size",
+        "1M",
+        "--resource-limits",
+        "bandwidth=1G",
+        &src,
+        &dst,
+    ];
+    let partial = interrupted_partial(&args, &tree.path("dst"));
+    let out = syq_cp_in(
+        &tree.0,
+        &[
+            "--link-dest=old",
+            "--hash",
+            "--no-progress",
+            "src/big.bin",
+            "--into",
+            "dst",
+        ],
+        None,
+    );
+    assert_output_ok(&out);
+    assert_eq!(read(&tree.path("dst/big.bin")), data);
+    assert_eq!(inode(&tree, "old/big.bin"), inode(&tree, "dst/big.bin"));
+    assert_earlier_partial_removed_where_possible(&partial);
+    assert_eq!(
+        stderr_of(&out).contains("1 file had a partial file from an earlier copy"),
+        partial.exists(),
+        "{}",
+        stderr_of(&out)
+    );
+}
+
+/// `--if-exists=error-if-different` found the destination equal to the
+/// source, but it has to be replaced: it has another name, and restoring
+/// its access time in place would change that one too. A snapshot file with
+/// the source's size, times and metadata replaces it only when its
+/// contents are equal too.
+#[test]
+fn error_if_different_links_only_a_snapshot_with_the_same_contents() {
+    for (snapshot, linked) in [(&b"contents"[..], true), (&b"CONTENTS"[..], false)] {
+        let tree = Tmp::new();
+        for (name, data) in [("src/item", &b"contents"[..]), ("old/item", snapshot)] {
+            fixture(&tree, name, data);
+            set_atime(&tree.path(name), TIME + 10);
+        }
+        fixture(&tree, "dst/item", b"contents");
+        fs::hard_link(tree.path("dst/item"), tree.path("other")).unwrap();
+        copy(
+            &tree,
+            &[
+                "--if-exists=error-if-different",
+                "--copy-metadata=mtime,permissions,atimes",
+                "--open-noatime",
+                "--link-dest=old",
+                "src/item",
+                "--into",
+                "dst",
+            ],
+        );
+        let case = String::from_utf8_lossy(snapshot);
+        assert_eq!(read(&tree.path("dst/item")), b"contents", "{case}");
+        assert_eq!(
+            inode(&tree, "old/item") == inode(&tree, "dst/item"),
+            linked,
+            "{case}"
+        );
+        assert_ne!(inode(&tree, "other"), inode(&tree, "dst/item"), "{case}");
+    }
+}
+
+/// A selected file named as a partial of another is copied, not removed as
+/// an earlier copy's partial when that other file is linked.
+#[test]
+fn a_link_keeps_a_selected_file_named_as_its_partial() {
+    let tree = Tmp::new();
+    let payload = ".item.syq-tmp.aaaaaaaaaaaaaaaa";
+    fixture(&tree, "src/item", b"data");
+    fixture(&tree, "old/item", b"data");
+    fixture(&tree, &format!("src/{payload}"), b"selected");
+    fixture(&tree, &format!("dst/{payload}"), b"selected");
+    copy(
+        &tree,
+        &["--link-dest=old", "--srcs-in", "src", "--into", "dst"],
+    );
+    assert_eq!(inode(&tree, "old/item"), inode(&tree, "dst/item"));
+    assert_eq!(read(&tree.path(&format!("dst/{payload}"))), b"selected");
+}

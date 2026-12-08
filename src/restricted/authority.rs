@@ -4024,7 +4024,10 @@ impl RestrictedAuthority {
                 }
             }
             Request::PatchData { .. } | Request::PatchEnd { .. } => {}
-            Request::CopyLocal { .. }
+            Request::TrySnapshot { .. }
+            | Request::PublishSnapshot { .. }
+            | Request::SnapshotNotices
+            | Request::CopyLocal { .. }
             | Request::ReadRange { .. }
             | Request::ReadComparedRange { .. }
             | Request::ReadStream(_)

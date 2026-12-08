@@ -619,6 +619,59 @@ mod platform {
         Ok(false)
     }
 
+    /// Every extended attribute `file` has, with its value.
+    pub(super) fn attributes(file: &File) -> Result<super::AttributeList> {
+        let mut values = Vec::new();
+        for name in names(file)? {
+            if let Some(value) = get(file, &name)? {
+                values.push((name, value));
+            }
+        }
+        Ok(values)
+    }
+
+    /// `super::donor_only_attributes` on Linux. `selection` is the copy's
+    /// extended attributes, which `would_change` compares.
+    pub(super) fn donor_only_attributes(
+        donor: &File,
+        selection: Option<&ExtendedAttributes>,
+        fresh: &mut dyn FnMut() -> Option<super::AttributeList>,
+    ) -> Result<bool> {
+        let compared = |name: &[u8]| {
+            name != ACCESS
+                && name != DEFAULT
+                && name != b"security.capability"
+                && !selection.is_some_and(|attributes| selected(name, attributes.privileged))
+        };
+        let donor_names: Vec<_> = names(donor)?
+            .into_iter()
+            .filter(|name| compared(name))
+            .collect();
+        // A new file never has user or trusted attributes.
+        if donor_names
+            .iter()
+            .any(|name| name.starts_with(b"user.") || name.starts_with(b"trusted."))
+        {
+            return Ok(true);
+        }
+        // It may get a security label or a system attribute, as one created
+        // beside the target shows: the donor must have the same ones, with
+        // the same values, and no others.
+        let Some(created) = fresh() else {
+            return Ok(true);
+        };
+        let created: Vec<_> = created.iter().filter(|(name, _)| compared(name)).collect();
+        if created.len() != donor_names.len() {
+            return Ok(true);
+        }
+        for (name, value) in created {
+            if !donor_names.contains(name) || get(donor, name)?.as_ref() != Some(value) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// An attribute `apply_xattrs` sets to a value (`Some`) or removes
     /// (`None`).
     type Change<'a> = (Vec<u8>, Option<&'a [u8]>);
@@ -951,6 +1004,57 @@ pub fn would_change_besides_atime(
         }
     }
     Ok(false)
+}
+
+/// Extended attribute names with their values.
+pub type AttributeList = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Whether `donor` carries extended attributes or file flags that a file
+/// the copy creates would not get, and that applying `metadata` leaves
+/// alone: data, or access policy, that a hard link to it would import.
+/// On Linux, a system attribute or security label a new file would get and
+/// the donor lacks counts too. ACLs and file capabilities are judged
+/// elsewhere (`acl_differs_from_final`, `has_file_capability`). `fresh`
+/// returns the attributes a new file beside the target gets, or None where
+/// that cannot be learned; Linux calls it once for each donor. Attributes
+/// the receiving account cannot list, as `trusted.*` ones without
+/// privilege, are not seen.
+pub fn donor_only_attributes(
+    donor: &File,
+    metadata: Option<&InodeMetadata>,
+    fresh: &mut dyn FnMut() -> Option<AttributeList>,
+) -> Result<bool> {
+    let selection = metadata.and_then(|metadata| metadata.xattrs.as_ref());
+    #[cfg(target_os = "linux")]
+    return platform::donor_only_attributes(donor, selection, fresh);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        let _ = fresh;
+        // New files have no flags; compression only changes how the same
+        // bytes are stored.
+        if donor.metadata()?.st_flags() & !libc::UF_COMPRESSED != 0 {
+            return Ok(true);
+        }
+        Ok(selection.is_none() && macos_xattrs::has_any(donor)?)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (donor, selection, fresh);
+        Ok(false)
+    }
+}
+
+/// Every extended attribute a file has, with its value: those a new file
+/// gets, for `donor_only_attributes`. Only Linux reads them.
+pub fn attributes(file: &File) -> Result<AttributeList> {
+    #[cfg(target_os = "linux")]
+    return platform::attributes(file);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Ok(Vec::new())
+    }
 }
 
 /// Whether a Linux access ACL, as its extended attribute holds it, grants
@@ -1410,4 +1514,32 @@ pub fn validate_xattr_destination(attributes: &ExtendedAttributes, platform: &st
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod donor_attribute_tests {
+    use super::*;
+
+    /// A security label or system attribute a new file beside the target
+    /// would get counts as much as one only the donor has.
+    #[test]
+    fn a_donor_lacking_an_attribute_new_files_get_is_not_linked() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let donor = File::create(tree.path().join("donor")).unwrap();
+        let fresh = |list: Option<AttributeList>| {
+            donor_only_attributes(&donor, None, &mut || list.clone()).unwrap()
+        };
+        assert!(!fresh(Some(Vec::new())));
+        assert!(fresh(Some(vec![(
+            b"security.label".to_vec(),
+            b"x".to_vec()
+        )])));
+        // What a new file gets cannot be learned.
+        assert!(fresh(None));
+        // ACLs are compared elsewhere.
+        assert!(!fresh(Some(vec![(
+            b"system.posix_acl_access".to_vec(),
+            b"x".to_vec()
+        )])));
+    }
 }

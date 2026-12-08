@@ -2245,6 +2245,7 @@ enum SshConnection {
 
 #[derive(Clone, Debug)]
 pub struct RemoteSpec {
+    pub(crate) snapshots: crate::fsops::snapshots::Options,
     /// Run the receiver helper as a local child. This gives local copies the
     /// same process-local cwd anchoring as an SSH receiver while its workers
     /// share one TCP listener instead of spawning one process each.
@@ -2317,6 +2318,7 @@ impl RemoteSpec {
         rsh: Vec<String>,
     ) -> Self {
         Self {
+            snapshots: Default::default(),
             local_process: false,
             user,
             host,
@@ -2962,6 +2964,7 @@ impl RemoteSpec {
             // The same executable receives, so this internal flag is always
             // understood; it keeps the data listener on loopback.
             command.args(&server_args).arg("--local-receiver");
+            self.snapshots.receiver_args(&mut command);
             command
         } else {
             if self

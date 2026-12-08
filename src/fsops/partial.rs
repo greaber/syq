@@ -3471,6 +3471,8 @@ impl FsOps {
             Self::verify_expected_held(&target.root, &src_relative, &file, expected)?;
         }
 
+        #[cfg(target_os = "linux")]
+        snapshots::dedupe(target, &file);
         match &created {
             Some(created) => {
                 set_meta_written_file_for_publication(&file, meta, flags, created, replaced)
@@ -3986,6 +3988,12 @@ impl FsOps {
                 len,
                 refused,
             }),
+            Request::TrySnapshot { path, plan } => self.try_snapshot(path, plan),
+            Request::PublishSnapshot {
+                path,
+                remove_partials,
+            } => self.publish_snapshot(path, *remove_partials),
+            Request::SnapshotNotices => Ok(Response::SnapshotNotices(snapshots::notices())),
             Request::FinishBasis {
                 expected_hash,
                 path,

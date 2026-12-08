@@ -212,6 +212,38 @@ selects `aligned-block`. S3 and descriptor copies don't accept the option. See
 [comparison tuning](tuning.md#compare-block-reuse-with-full-replacement) for
 block size and controlled comparisons.
 
+### Make a snapshot from an earlier copy
+
+```sh
+syq cp --srcs-in project --into snapshots/today --link-dest=snapshots/yesterday
+```
+
+For each file the copy needs to create or replace, syq looks for the same
+destination-relative name in the earlier snapshot. Relative `--link-dest`
+directories start at your current working directory. Supply up to 20 in the
+order syq should try them. A missing directory stops the copy. A symlink in a `--link-dest` path is followed only
+with `--follow-dst` or `--follow`, as in the destination path. Syq never
+follows symlinks inside the earlier snapshot.
+
+A regular file with the same size, modification time and required metadata
+can be hardlinked into the new snapshot. Add `--hash` to check the contents
+before sharing a file. Treat hardlinked snapshots as read-only. Editing a
+shared file through either name changes both. When a snapshot file needs
+different permissions or other requested metadata, has extended attributes or
+file flags that a new copy wouldn't get, or lacks a security label a new copy
+would get, syq creates an independent file. Attributes your account can't
+read, such as `trusted.*` attributes without root, aren't compared. With a local source,
+syq checks that the snapshot file and the source are distinct. On Linux, add `--dedupe` to let
+a filesystem such as XFS or Btrfs share identical ranges of these independent
+files. If linking or extent sharing is unavailable, for example because the
+earlier snapshot is on another filesystem, the copy still finishes and says
+why it used more space. `--prune` refuses to run when a `--link-dest`
+directory is inside the directory it would prune.
+
+These options apply to named filesystem copies into a local destination,
+including copies from an SSH server. S3 copies, descriptor streams, remote
+destinations and `--in-place` do not support them.
+
 ## Preview changes
 
 Add `--dry-run -v` to list planned changes without copying or deleting files.

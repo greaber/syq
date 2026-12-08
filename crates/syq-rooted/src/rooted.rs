@@ -254,6 +254,10 @@ impl RelativePath {
         self.bytes.clone()
     }
 
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub fn to_path_buf(&self) -> PathBuf {
         OsStr::from_bytes(&self.bytes).into()
     }
@@ -280,6 +284,16 @@ pub struct ReplacementTurn {
     #[cfg(any(target_os = "linux", test))]
     _permit: Option<directory_gate::Permit>,
 }
+
+/// Creating a snapshot link failed before the destination name was published.
+#[derive(Debug)]
+pub struct LinkUnavailable;
+impl std::fmt::Display for LinkUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot create snapshot hardlink")
+    }
+}
+impl std::error::Error for LinkUnavailable {}
 
 /// An existing directory opened once as the authority boundary.
 pub struct Root {
@@ -2379,15 +2393,32 @@ impl Root {
         condition: crate::TargetCondition,
         identity_relied_on: bool,
     ) -> Result<()> {
-        use crate::TargetCondition::{Absent, Any, Matches, MatchesFingerprint};
         let file = self.open_metadata(source)?;
+        self.publish_open_hardlink(
+            (self, source, &file),
+            target,
+            identity,
+            condition,
+            identity_relied_on,
+        )
+    }
+
+    pub fn publish_open_hardlink(
+        &self,
+        (source_root, source, file): (&Root, &RelativePath, &File),
+        target: &RelativePath,
+        identity: (u64, u64),
+        condition: crate::TargetCondition,
+        identity_relied_on: bool,
+    ) -> Result<()> {
+        use crate::TargetCondition::{Absent, Any, Matches, MatchesFingerprint};
         let opened = root_metadata_from_std(&file.metadata()?)?;
         let parent = self.resolve_parent(target)?;
         // A hard link names its file on the file's own filesystem, so the
         // profile is that filesystem's, read through the file itself. A
         // link from another filesystem fails with EXDEV, which teaches
         // nothing.
-        let mut profile = self.profile_on(opened.dev, &file);
+        let mut profile = source_root.profile_on(opened.dev, file);
         // A filesystem without hard links refuses every link with an error
         // that says little (EPERM from Linux FAT, ENOTSUP from macOS FAT and
         // exFAT, EIO from an rclone mount), so the cause is named instead,
@@ -2486,7 +2517,15 @@ impl Root {
             else {
                 return error;
             };
-            if publication::links_unsupported(cause) {
+            if !std::ptr::eq(self, source_root)
+                && (publication::links_unsupported(cause)
+                    || matches!(
+                        cause.raw_os_error(),
+                        Some(libc::EXDEV | libc::EMLINK | libc::EPERM | libc::EACCES | libc::EROFS)
+                    ))
+            {
+                error.context(LinkUnavailable)
+            } else if publication::links_unsupported(cause) {
                 unsupported("does not support hard links")
             } else if cause.raw_os_error() == Some(libc::EIO) && !profile.audited {
                 // As for publication (`publication::link_falls_back`), EIO
@@ -2497,9 +2536,9 @@ impl Root {
             }
         };
         #[cfg(target_os = "linux")]
-        let source_name = CString::new(crate::sys::proc_fd_path(&file))?;
+        let source_name = CString::new(crate::sys::proc_fd_path(file))?;
         #[cfg(not(target_os = "linux"))]
-        let source_parent = self.resolve_parent(source)?;
+        let source_parent = source_root.resolve_parent(source)?;
         #[cfg(any(target_os = "linux", test))]
         let _permit = self.mutation_permit(target)?;
         // On Linux the link is made from the descriptor checked above, so a
@@ -4177,6 +4216,52 @@ fn probe_created_owner_unnamed(directory: &File) -> Option<(u64, u32)> {
     }
     let _ = directory;
     None
+}
+
+/// Create a file in `directory` and call `read` with it, to learn what the
+/// filesystem gives new files there, such as a security label. Linux makes
+/// the file unnamed where the filesystem can; elsewhere a named file is
+/// created, closed and removed, which leaves the directory's modification
+/// time changed.
+pub fn with_new_file<T>(directory: &File, read: impl FnOnce(&File) -> T) -> io::Result<T> {
+    #[cfg(target_os = "linux")]
+    if let Ok(file) = open_at(
+        directory.as_raw_fd(),
+        c".",
+        libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
+        0o600,
+    ) {
+        note_probe_for_test();
+        return Ok(read(&file));
+    }
+    note_probe_for_test();
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    let name = format!(
+        ".syq-probe-{}",
+        random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    let name = CString::new(name).expect("probe name has no NUL");
+    let file = open_at(
+        directory.as_raw_fd(),
+        &name,
+        libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0o600,
+    )?;
+    let created = file.metadata()?;
+    let value = read(&file);
+    // Closed first, so that a network filesystem need not keep it under
+    // another name; then only the file created is removed.
+    drop(file);
+    if metadata_at(directory.as_raw_fd(), &name)
+        .is_ok_and(|named| (named.dev, named.ino) == (created.dev(), created.ino()))
+    {
+        let _ = retry_zero(|| unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) });
+    }
+    Ok(value)
 }
 
 /// Debug builds count each probe file, unnamed or named, in the file

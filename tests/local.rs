@@ -1323,6 +1323,8 @@ mod rm;
 mod rsync_options;
 #[path = "local/selection.rs"]
 mod selection;
+#[path = "local/snapshots.rs"]
+mod snapshots;
 #[path = "local/sparse.rs"]
 mod sparse;
 #[path = "local/ssh_persistence.rs"]
