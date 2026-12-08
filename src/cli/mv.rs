@@ -57,7 +57,7 @@ pub(crate) fn command() -> clap::Command {
     }
     command = command.mut_arg("s3_version_id", |arg| arg.hide(true));
     command = command.mut_arg("from", |arg| {
-        arg.help("Source endpoint ([USER@]HOST[:PORT] or s3://BUCKET); omitted means local")
+        arg.help("Source endpoint ([USER@]HOST[:PORT], or s3://BUCKET or another configured PREFIX://BUCKET); omitted means local")
     });
     command = command.mut_arg("if_exists", |arg| {
         arg.value_parser(clap::builder::PossibleValuesParser::new(
@@ -132,7 +132,14 @@ pub(crate) fn parse(argv: &[OsString]) -> Result<Request> {
     if from.is_some() && given("rsh") {
         bail!("--rsh cannot be used with a source on a server, because removing the sources does not support it");
     }
-    let bucket = from.is_some_and(|from| from.starts_with("s3://"));
+    let bucket = from.is_some_and(crate::s3::prefix::is_storage);
+    if bucket
+        && crate::s3::prefix::Endpoint::parse(from.unwrap())?
+            .path
+            .is_some()
+    {
+        bail!("syq mv takes --from PREFIX://BUCKET without a key prefix; select the prefix with -C and the sources with --src-dir, --src-non-dir, or --srcs-in, so that syq mv knows which keys to remove");
+    }
     if bucket && NAMED.iter().any(|id| given(id)) {
         bail!("name S3 sources with --src-dir, --src-non-dir, or --srcs-in, so that syq mv knows which keys to remove");
     }
@@ -210,7 +217,7 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
     // The removal runs where the sources are; `syq rm` refuses connection
     // options for a local endpoint, so they go along only with a remote one.
     match request.from() {
-        Some(from) if from.starts_with("s3://") => ids.extend([
+        Some(from) if crate::s3::prefix::is_storage(from) => ids.extend([
             ("s3_endpoint", "s3-endpoint"),
             ("s3_region", "s3-region"),
             ("s3_profile", "s3-profile"),
@@ -236,7 +243,7 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
     let mut forwarded = vec![OsString::from("--any-kind")];
     if request
         .from()
-        .is_some_and(|from| !from.starts_with("s3://"))
+        .is_some_and(|from| !crate::s3::prefix::is_storage(from))
         && request.copy.storage.options.is_some()
     {
         forwarded.push(OsString::from("--auth-from=ssh"));

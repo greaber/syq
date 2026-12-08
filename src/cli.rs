@@ -1557,7 +1557,7 @@ impl NativeSourceArgs {
 
 #[derive(clap::Args, Debug)]
 struct NativeSelectionArgs {
-    /// Source endpoint ([USER@]HOST[:PORT], receiving name (@NAME), s3://BUCKET, or an http(s):// URL to download); omitted means local
+    /// Source endpoint ([USER@]HOST[:PORT], receiving name (@NAME), s3://BUCKET[/PREFIX] or another configured PREFIX://, or an http(s):// URL to download); omitted means local
     #[arg(long, value_name = "ENDPOINT")]
     from: Option<String>,
     #[command(flatten)]
@@ -1568,7 +1568,7 @@ struct NativeSelectionArgs {
 /// replaces their help text in `help::filesystem`.
 #[derive(clap::Args, Debug)]
 struct NativeRmSelectionArgs {
-    /// Removal endpoint ([USER@]HOST[:PORT] or s3://BUCKET); omitted means local
+    /// Removal endpoint ([USER@]HOST[:PORT], or s3://BUCKET[/PREFIX] or another configured PREFIX://); omitted means local
     #[arg(long = "on", value_name = "ENDPOINT")]
     from: Option<String>,
     #[command(flatten)]
@@ -1864,7 +1864,7 @@ struct NativeCopyFields {
     compare_contents: bool,
     #[command(flatten)]
     selection: NativeSelectionArgs,
-    /// Destination SSH endpoint, receiving name (@NAME), or s3://BUCKET; without a placement option, copy into its starting directory (--into .)
+    /// Destination SSH endpoint, receiving name (@NAME), or s3://BUCKET[/PREFIX] or another configured PREFIX://; without a placement option, copy into its starting directory (--into .)
     #[arg(long, value_name = "ENDPOINT")]
     to: Option<String>,
     /// Follow symlinks in the destination paths you give
@@ -2020,7 +2020,7 @@ fn validate_native_copy_argument_order(matches: &clap::ArgMatches) -> Result<()>
     override_usage = "syq map [OPTIONS] PATH...\n       syq map [OPTIONS] --srcs-in DIR"
 )]
 struct NativeMapCommand {
-    /// Source endpoint ([USER@]HOST[:PORT] or s3://BUCKET); omitted means local
+    /// Source endpoint ([USER@]HOST[:PORT], or s3://BUCKET[/PREFIX] or another configured PREFIX://); omitted means local
     #[arg(long, value_name = "ENDPOINT")]
     from: Option<String>,
     /// Include optional output fields (comma-separated or repeatable)
@@ -2557,7 +2557,7 @@ fn parse_descriptor_copy(
     if endpoint.is_some_and(|e| e.starts_with('@')) {
         bail!("descriptor copies require a local path, SSH host, or S3 bucket; receiving machines (@NAME) are not supported");
     }
-    let s3_endpoint = endpoint.filter(|s| s.starts_with("s3://"));
+    let s3_endpoint = endpoint.filter(|s| crate::s3::prefix::is_storage(s));
     let mut s3 = crate::s3::Options::parse(
         parsed.s3,
         if as_fd.is_some() { s3_endpoint } else { None },
@@ -2777,6 +2777,84 @@ fn parse_http_copy(
     Ok(args)
 }
 
+/// The key prefix that `PREFIX://BUCKET/PATH` names, leaving `endpoint` as
+/// `PREFIX://BUCKET`. A bucket name never contains `/`, so the path starts
+/// after the first one.
+fn take_storage_path(endpoint: &mut Option<String>) -> Result<Option<String>> {
+    let Some(text) = endpoint
+        .as_deref()
+        .filter(|text| crate::s3::prefix::is_storage(text))
+    else {
+        return Ok(None);
+    };
+    let parsed = crate::s3::prefix::Endpoint::parse(text)?;
+    *endpoint = Some(parsed.host());
+    Ok(parsed.path)
+}
+
+/// `--from PREFIX://BUCKET/PATH` is `--from PREFIX://BUCKET --srcs-in PATH`
+/// without source operands, and `-C PATH` with them; `--to
+/// PREFIX://BUCKET/PATH` is `--to PREFIX://BUCKET --into PATH`.
+fn apply_copy_storage_paths(copy: &mut NativeCopyFields) -> Result<()> {
+    if let Some(path) = take_storage_path(&mut copy.selection.from)? {
+        let bucket = copy.selection.from.clone().unwrap_or_default();
+        let source = &mut copy.selection.source;
+        if source.cwd.is_some() || source.root.is_some() {
+            bail!(
+                "--from {bucket}/{path} already sets the key prefix {path:?}; pass -C or --root with --from {bucket} instead"
+            );
+        }
+        if !source.srcs_in.is_empty() {
+            bail!(
+                "--from {bucket}/{path} already selects the contents of {path:?}; pass --srcs-in with --from {bucket} instead"
+            );
+        }
+        let operands = source.selectors().iter().any(|paths| !paths.is_empty())
+            || copy.mapping.is_some()
+            || copy.src_fd.is_some();
+        if operands {
+            source.cwd = Some(path.into());
+        } else {
+            source.srcs_in.push(path.into());
+        }
+    }
+    if let Some(path) = take_storage_path(&mut copy.to)? {
+        let bucket = copy.to.clone().unwrap_or_default();
+        if let Some((option, _)) = PLACEMENT_OPTIONS
+            .iter()
+            .zip(copy.placements())
+            .find(|(_, value)| value.is_some())
+        {
+            bail!(
+                "--to {bucket}/{path} already places the copy into {path:?}; pass {} with --to {bucket} instead",
+                option.option
+            );
+        }
+        copy.into = Some(path.into());
+    }
+    Ok(())
+}
+
+/// `--on PREFIX://BUCKET/PATH`, for listing and removal, is
+/// `--on PREFIX://BUCKET -C PATH`.
+fn apply_base_storage_path(
+    endpoint: &mut Option<String>,
+    cwd: &mut Option<OsString>,
+    root: bool,
+    option: &str,
+) -> Result<()> {
+    if let Some(path) = take_storage_path(endpoint)? {
+        let bucket = endpoint.clone().unwrap_or_default();
+        if cwd.is_some() || root {
+            bail!(
+                "{option} {bucket}/{path} already sets the key prefix {path:?}; pass -C or --root with {option} {bucket} instead"
+            );
+        }
+        *cwd = Some(path.into());
+    }
+    Ok(())
+}
+
 fn parse_native_copy(argv: &[OsString]) -> Result<Args> {
     parse_native_copy_with(argv, SourceProbe::Filesystem)
 }
@@ -2823,6 +2901,7 @@ fn parse_native_copy_with_env(
     })?;
     validate_native_copy_argument_order(&matches)?;
     let mut parsed = NativeCopyCommand::from_arg_matches(&matches)?;
+    apply_copy_storage_paths(&mut parsed.copy)?;
     if let Some(url) = http_source_url(&parsed.copy)? {
         return parse_http_copy(parsed, &matches, url);
     }
@@ -2866,12 +2945,12 @@ fn parse_native_copy_with_env(
         .selection
         .from
         .as_deref()
-        .filter(|s| s.starts_with("s3://"))
+        .filter(|s| crate::s3::prefix::is_storage(s))
         .map(str::to_owned);
     let s3_to = copy
         .to
         .as_deref()
-        .filter(|s| s.starts_with("s3://"))
+        .filter(|s| crate::s3::prefix::is_storage(s))
         .map(str::to_owned);
     // The other endpoint of a copy with one S3 endpoint: an SSH server, which
     // then runs the copy while this machine signs its storage requests.
@@ -2894,6 +2973,13 @@ fn parse_native_copy_with_env(
         env,
     )?;
     if s3_options.is_some() {
+        if s3_options
+            .as_ref()
+            .is_some_and(|options| options.route.is_relay())
+            && copy.stream_mapping_fd.is_some()
+        {
+            bail!("stream mappings are not supported for copies between buckets with different prefixes");
+        }
         if s3_server.is_some() && (copy.mapping.is_some() || copy.stream_mapping_fd.is_some()) {
             bail!("--mapping and --stream-mapping-fd are not supported for copies between an SSH server and S3; run syq on the server for those");
         }
@@ -3095,19 +3181,25 @@ fn parse_native_copy_with_env(
     args.checksum |= compare_contents && !args.hash_or_copy;
     if let Some(options) = &args.storage.options {
         let (destination, sources) = args.native.locations.split_last_mut().unwrap();
+        let host = format!("{}://{}", options.prefix, options.bucket);
         match &options.route {
             crate::s3::Route::Upload => {
-                destination.host = Some(format!("s3://{}", options.bucket));
+                destination.host = Some(host);
             }
             crate::s3::Route::Download => {
                 for source in sources {
-                    source.host = Some(format!("s3://{}", options.bucket));
+                    source.host = Some(host.clone());
                 }
             }
-            crate::s3::Route::ServerCopy { source_bucket } => {
-                destination.host = Some(format!("s3://{}", options.bucket));
+            crate::s3::Route::ServerCopy { source_bucket }
+            | crate::s3::Route::Relay { source_bucket } => {
+                let source_prefix = options
+                    .source_service
+                    .as_ref()
+                    .map_or(options.prefix.as_str(), |service| service.prefix.as_str());
+                destination.host = Some(host);
                 for source in sources {
-                    source.host = Some(format!("s3://{source_bucket}"));
+                    source.host = Some(format!("{source_prefix}://{source_bucket}"));
                 }
             }
         }
@@ -3122,6 +3214,12 @@ fn parse_native_map(argv: &[OsString]) -> Result<Args> {
         .try_get_matches_from(full_argv)
         .unwrap_or_else(|error| crate::output::exit_with(error));
     let mut parsed = NativeMapCommand::from_arg_matches(&matches)?;
+    apply_base_storage_path(
+        &mut parsed.from,
+        &mut parsed.source.cwd,
+        parsed.source.root.is_some(),
+        "--from",
+    )?;
 
     // Keep `-C` out of selector paths so emitted `src` values stay relative
     // to it; the walk joins it back.
@@ -3129,7 +3227,10 @@ fn parse_native_map(argv: &[OsString]) -> Result<Args> {
     let map_root = parsed.source.root.take().map(OsStringExt::into_vec);
     let s3 = crate::s3::Options::parse(
         parsed.s3,
-        parsed.from.as_deref().filter(|s| s.starts_with("s3://")),
+        parsed
+            .from
+            .as_deref()
+            .filter(|s| crate::s3::prefix::is_storage(s)),
         None,
         &matches,
     )?;
@@ -3244,7 +3345,7 @@ struct NativeFindCommand {
     /// Paths to list beneath, taken literally (default: the base directory)
     #[arg(value_name = "PATH")]
     paths: Vec<OsString>,
-    /// Endpoint to list ([USER@]HOST[:PORT] or s3://BUCKET); omitted means local
+    /// Endpoint to list ([USER@]HOST[:PORT], or s3://BUCKET[/PREFIX] or another configured PREFIX://); omitted means local
     #[arg(long, value_name = "ENDPOINT")]
     on: Option<String>,
     /// Resolve relative paths from DIR; on S3, a key prefix
@@ -3346,8 +3447,17 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
     let matches = find_command(ls)
         .try_get_matches_from(std::iter::once(OsString::from(name)).chain(argv.iter().cloned()))
         .unwrap_or_else(|error| crate::output::exit_with(error));
-    let parsed = NativeFindCommand::from_arg_matches(&matches)?;
-    let s3_endpoint = parsed.on.as_deref().filter(|on| on.starts_with("s3://"));
+    let mut parsed = NativeFindCommand::from_arg_matches(&matches)?;
+    apply_base_storage_path(
+        &mut parsed.on,
+        &mut parsed.cwd,
+        parsed.root.is_some(),
+        "--on",
+    )?;
+    let s3_endpoint = parsed
+        .on
+        .as_deref()
+        .filter(|on| crate::s3::prefix::is_storage(on));
     let explicit =
         |id: &str| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
     let endpoint = if s3_endpoint.is_some() {
@@ -3455,7 +3565,7 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
         SourceSelection::Contents,
     )];
     if let Some(options) = &s3 {
-        args.native.locations[0].host = Some(format!("s3://{}", options.bucket));
+        args.native.locations[0].host = Some(format!("{}://{}", options.prefix, options.bucket));
     }
     args.rsh = parsed.rsh;
     args.syq_path = parsed.helper.syq_path;
@@ -3472,7 +3582,13 @@ fn parse_native_rm(argv: &[OsString]) -> Result<Args> {
     full_argv.extend_from_slice(argv);
     let matches =
         crate::help::filesystem(NativeRmCommand::command()).try_get_matches_from(full_argv)?;
-    let parsed = NativeRmCommand::from_arg_matches(&matches)?;
+    let mut parsed = NativeRmCommand::from_arg_matches(&matches)?;
+    apply_base_storage_path(
+        &mut parsed.selection.from,
+        &mut parsed.selection.source.cwd,
+        parsed.selection.source.root.is_some(),
+        "--on",
+    )?;
     validate_native_results_fd(parsed.results_output.results_fd)?;
     let named = if parsed.any_kind {
         SourceSelection::NamedNoFollow
@@ -3487,7 +3603,7 @@ fn parse_native_rm(argv: &[OsString]) -> Result<Args> {
         .selection
         .from
         .as_deref()
-        .filter(|s| s.starts_with("s3://"));
+        .filter(|s| crate::s3::prefix::is_storage(s));
     let s3 = crate::s3::Options::parse(parsed.s3, s3_endpoint, None, &matches)?;
     if s3.is_some() && parsed.selection.source.follow_src {
         bail!("--follow-src is not supported for S3 removal; object keys have no parent symlinks");
@@ -3525,7 +3641,7 @@ fn parse_native_rm(argv: &[OsString]) -> Result<Args> {
     args.native.locations = locations;
     if let Some(options) = &s3 {
         for location in &mut args.native.locations {
-            location.host = Some(format!("s3://{}", options.bucket));
+            location.host = Some(format!("{}://{}", options.prefix, options.bucket));
         }
     }
     args.storage.options = s3;
@@ -3610,13 +3726,21 @@ fn ordered_native_selectors(
 ) -> Vec<(SourceSelection, OsString)> {
     let mut ordered: Vec<(usize, SourceSelection, OsString)> = Vec::new();
     for (selector, paths) in SOURCE_SELECTORS.iter().zip(parsed.selectors()) {
-        if let Some(indices) = matches.indices_of(selector.id) {
-            let selection = selector.selection.unwrap_or(named);
-            ordered.extend(
+        let selection = selector.selection.unwrap_or(named);
+        match matches.indices_of(selector.id) {
+            Some(indices) => ordered.extend(
                 indices
                     .zip(paths.iter().cloned())
                     .map(|(index, path)| (index, selection, path)),
-            );
+            ),
+            // A selector that a bucket path implies, such as the --srcs-in
+            // of `--from s3://BUCKET/PATH`, is not on the command line.
+            None => ordered.extend(
+                paths
+                    .iter()
+                    .cloned()
+                    .map(|path| (usize::MAX, selection, path)),
+            ),
         }
     }
     ordered.sort_by_key(|(index, _, _)| *index);
@@ -3886,7 +4010,7 @@ fn apply_native_copy_operational(
             .storage
             .options
             .as_ref()
-            .is_some_and(|s3| s3.route.is_server_copy())
+            .is_some_and(|s3| s3.route.between_buckets())
             || args.streams.plan.is_some()
             || args.streams.mapping_fd.is_some())
     {
@@ -4490,7 +4614,7 @@ impl Location {
     pub(crate) fn is_ssh_server(&self) -> bool {
         self.host
             .as_deref()
-            .is_some_and(|host| !host.starts_with('@') && !host.starts_with("s3://"))
+            .is_some_and(|host| !host.starts_with('@') && !crate::s3::prefix::is_storage(host))
     }
 
     /// rsync trailing-slash semantics: "copy the contents" rather than the dir.

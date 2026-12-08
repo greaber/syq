@@ -1,0 +1,796 @@
+//! Copies between buckets of two storage services, such as `s3://` and
+//! `r2://`. Neither service can read the other's objects, so this machine
+//! reads each object from the source and writes it to the destination, with
+//! each service's own client, credentials, request limit, retries and outage
+//! stop. Object data passes through memory only, within [`BUFFER_BYTES`]
+//! across all objects, and never touches the disk.
+//!
+//! An object of up to one part takes one GET and one PUT; its contents are
+//! hashed on the way, checked against a hash the source stores, and stored
+//! with the destination. A larger object is copied in parts: ranged GETs,
+//! each pinned to the ETag the first one returned with `If-Match`, feed
+//! UploadPart requests, and the parts pass through a hash of the whole
+//! contents in order when the source stores one to check. A failed or
+//! cancelled copy aborts its multipart upload.
+use super::*;
+use aws_sdk_s3::operation::{get_object::GetObjectOutput, head_object::HeadObjectOutput};
+
+/// The most object data held in memory at once: parts read from the source
+/// and not yet written to the destination, across every object in flight.
+pub(super) const BUFFER_BYTES: u64 = 1 << 30;
+/// The memory budget counts in units of this many bytes.
+const BUFFER_UNIT: u64 = 64 << 10;
+const BUFFER_UNITS: u64 = BUFFER_BYTES / BUFFER_UNIT;
+
+/// The source service of a copy between two prefixes.
+pub(super) struct Source {
+    pub options: Options,
+    pub client: Client,
+    pub tuning: crate::s3::tuning::Tuning,
+    pub outage: Arc<crate::s3::outage::Outage>,
+    pub checksum_unsupported: std::sync::atomic::AtomicBool,
+    buffers: Arc<tokio::sync::Semaphore>,
+}
+
+impl Source {
+    pub async fn connect(
+        mut options: Options,
+        args: &Args,
+        progress: &Progress,
+        uploads: Arc<crate::s3::cancel::Cancellation>,
+    ) -> Result<Self> {
+        let control = Arc::<crate::s3::tuning::ControlSamples>::default();
+        let outage = Arc::new(crate::s3::outage::Outage::default());
+        let (client, note, _) = client::connect_authorized(
+            &mut options,
+            control.clone(),
+            uploads,
+            None,
+            Some(outage.clone()),
+        )
+        .await?;
+        if let Some(note) = note.filter(|_| args.verbose > 0) {
+            progress.println(&format!("source: {note}"));
+        }
+        Ok(Self {
+            tuning: crate::s3::tuning::Tuning::new(&options, args, control, outage.clone()),
+            options,
+            client,
+            outage,
+            checksum_unsupported: Default::default(),
+            buffers: Arc::new(tokio::sync::Semaphore::new(BUFFER_UNITS as usize)),
+        })
+    }
+
+    /// Room in memory for `bytes` of object data.
+    async fn buffer(&self, bytes: u64) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let units = bytes.div_ceil(BUFFER_UNIT).clamp(1, BUFFER_UNITS) as u32;
+        Ok(self.buffers.clone().acquire_many_owned(units).await?)
+    }
+}
+
+/// One object to copy between services.
+pub(super) struct Relay {
+    /// The destination key.
+    pub key: String,
+    pub source_key: String,
+    pub version: Option<String>,
+    pub size: u64,
+    /// The source's ETag when a HEAD found it; otherwise the first GET
+    /// supplies it.
+    pub etag: Option<String>,
+    /// The source's attributes, as the destination should have them, when a
+    /// HEAD found them; otherwise the first GET supplies them.
+    pub head: Option<HeadObjectOutput>,
+    pub must_be_new: bool,
+    /// The tags to give the destination, encoded, when selected.
+    pub tags: Option<String>,
+}
+
+/// The attributes a GET reports, as a HEAD would.
+fn head_from_get(output: &GetObjectOutput) -> HeadObjectOutput {
+    HeadObjectOutput::builder()
+        .set_metadata(output.metadata().cloned())
+        .set_content_type(output.content_type().map(str::to_owned))
+        .set_content_encoding(output.content_encoding().map(str::to_owned))
+        .set_content_language(output.content_language().map(str::to_owned))
+        .set_content_disposition(output.content_disposition().map(str::to_owned))
+        .set_cache_control(output.cache_control().map(str::to_owned))
+        .set_expires_string(output.expires_string().map(str::to_owned))
+        .set_website_redirect_location(output.website_redirect_location().map(str::to_owned))
+        .set_last_modified(output.last_modified().cloned())
+        .set_e_tag(output.e_tag().map(str::to_owned))
+        .set_storage_class(output.storage_class().cloned())
+        .set_version_id(output.version_id().map(str::to_owned))
+        .set_missing_meta(output.missing_meta())
+        .build()
+}
+
+/// The syq metadata the destination object stores: the source's, or for an
+/// object without it, what downloading and uploading it would store, with
+/// its Last-Modified time as the modification time. Later copies compare
+/// these. With the contents in `body`, also check them against a hash the
+/// source stores, or add their hash. Returns the head to write and, without
+/// `body`, the stored hash the whole contents must match.
+pub(super) fn relay_metadata(
+    key: &str,
+    size: u64,
+    mut head: HeadObjectOutput,
+    body: Option<&[u8]>,
+) -> Result<(HeadObjectOutput, Option<Digest>)> {
+    let mut metadata = match Metadata::decode(head.metadata())? {
+        Some(metadata) => metadata,
+        None => {
+            let directory = client::is_directory_marker(key, size);
+            Metadata {
+                kind: if directory {
+                    ObjectKind::Dir
+                } else {
+                    ObjectKind::File
+                },
+                mode: if directory { 0o755 } else { 0o644 },
+                uid: unsafe { libc::geteuid() },
+                gid: unsafe { libc::getegid() },
+                mtime: head.last_modified().map_or(0, |time| time.secs()),
+                nsec: 0,
+                hash: None,
+                hash_algorithm: HashAlgorithm::Blake3,
+            }
+        }
+    };
+    let mut check = None;
+    if metadata.kind == ObjectKind::File {
+        match (&metadata.hash, body) {
+            (Some(stored), Some(body)) => {
+                let algorithm = metadata.hash_algorithm;
+                let computed = Digest::from_hash(algorithm, &algorithm.hash(body)).value;
+                anyhow::ensure!(
+                    computed == *stored,
+                    "the contents read from the source do not match the {} hash stored with it",
+                    algorithm.as_str()
+                );
+            }
+            (Some(stored), None) => {
+                check = Some(Digest {
+                    algorithm: metadata.hash_algorithm,
+                    value: stored.clone(),
+                });
+            }
+            (None, Some(body)) => {
+                metadata.hash = Some(
+                    Digest::from_hash(HashAlgorithm::Blake3, &HashAlgorithm::Blake3.hash(body))
+                        .value,
+                );
+                metadata.hash_algorithm = HashAlgorithm::Blake3;
+            }
+            (None, None) => {}
+        }
+    }
+    let fields = head.metadata.get_or_insert_with(Default::default);
+    fields.retain(|name, _| !name.starts_with("syq-"));
+    fields.extend(metadata.encode());
+    Ok((head, check))
+}
+
+fn content_md5(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    use md5::Digest as _;
+    base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(bytes))
+}
+
+impl Engine {
+    /// The client that reads the copy's source bucket.
+    pub(super) fn source_client(&self) -> &Client {
+        self.source
+            .as_ref()
+            .map_or(&self.client, |source| &source.client)
+    }
+
+    /// The custom endpoint the source client uses, if any.
+    pub(super) fn source_endpoint(&self) -> Option<&str> {
+        match &self.source {
+            Some(source) => source.options.endpoint.as_deref(),
+            None => self.options.endpoint.as_deref(),
+        }
+    }
+
+    /// The request limit that the source's requests share.
+    pub(super) fn source_requests(&self) -> &Arc<crate::s3::tuning::Budget> {
+        self.source
+            .as_ref()
+            .map_or(&self.tuning.requests, |source| &source.tuning.requests)
+    }
+
+    /// Whether the source's service has shown that it does not report
+    /// checksums.
+    pub(super) fn source_checksum_unsupported(&self) -> &std::sync::atomic::AtomicBool {
+        self.source
+            .as_ref()
+            .map_or(&self.checksum_unsupported, |source| {
+                &source.checksum_unsupported
+            })
+    }
+
+    /// Start the source's request limit where the destination's starts.
+    pub(super) fn configure_source(&self, initial: usize, ceiling: usize, gradual: bool) {
+        if let Some(source) = &self.source {
+            source.tuning.configure(initial, ceiling, gradual);
+        }
+    }
+
+    /// Copy one object between services. Boxed, so that its futures are
+    /// known to be `Send` where copies of many objects run at once.
+    pub(super) fn relay(
+        &self,
+        relay: Relay,
+    ) -> futures_util::future::BoxFuture<'_, Result<Option<u64>>> {
+        Box::pin(self.relay_object(relay))
+    }
+
+    async fn relay_object(&self, relay: Relay) -> Result<Option<u64>> {
+        let source = self
+            .source
+            .as_ref()
+            .context("a copy between services needs its source client")?;
+        let part_size = self.part_size(relay.size);
+        let _interval = self.progress.copying_interval();
+        let result = if relay.size <= part_size {
+            self.relay_single(source, relay).await
+        } else {
+            self.relay_parts(source, relay, part_size).await
+        };
+        match result {
+            Err((error, key)) => Err(self.archive_error(&key, error).await),
+            Ok(size) => Ok(Some(size)),
+        }
+    }
+
+    /// Read `length` bytes of the source object from `offset`, or with
+    /// `whole`, the whole object, pinned to `etag` when given. A service
+    /// error is retried within the source's retries, like a failed body.
+    async fn read_source(
+        &self,
+        source: &Source,
+        relay: &Relay,
+        etag: Option<&str>,
+        offset: u64,
+        length: u64,
+        whole: bool,
+    ) -> Result<(GetObjectOutput, bytes::Bytes)> {
+        let bucket = self.options.route.source_bucket().unwrap();
+        let range = (!whole).then(|| format!("bytes={}-{}", offset, offset + length - 1));
+        let expected_range =
+            (!whole).then(|| format!("bytes {}-{}/{}", offset, offset + length - 1, relay.size));
+        let mut attempt = 0;
+        loop {
+            let mut slot = source.tuning.requests.acquire().await;
+            self.check_cancelled()?;
+            let sent = source
+                .client
+                .get_object()
+                .bucket(bucket)
+                .key(&relay.source_key)
+                .set_version_id(relay.version.clone())
+                .set_if_match(etag.map(str::to_owned))
+                .set_range(range.clone())
+                .customize()
+                .config_override(client::without_sdk_retries())
+                .send()
+                .await;
+            let failure = match sent {
+                Ok(mut output) => {
+                    client::check_version(relay.version.as_deref(), output.version_id())?;
+                    if output.content_length() != Some(length as i64)
+                        || output.content_range() != expected_range.as_deref()
+                    {
+                        source.outage.responded();
+                        bail!(
+                            "S3 source object {:?} changed during the copy: expected {length} bytes at offset {offset} of {}; rerun the command",
+                            relay.source_key,
+                            relay.size
+                        );
+                    }
+                    let body = std::mem::replace(&mut output.body, ByteStream::from_static(b""));
+                    match body.collect().await {
+                        Ok(data) => {
+                            let bytes = data.into_bytes();
+                            if bytes.len() as u64 == length {
+                                slot.completed(length);
+                                source.outage.responded();
+                                return Ok((output, bytes));
+                            }
+                            anyhow::anyhow!(
+                                "S3 GET returned {} bytes of {length} for {:?}",
+                                bytes.len(),
+                                relay.source_key
+                            )
+                        }
+                        Err(error) => anyhow::Error::new(error)
+                            .context(format!("S3 GET of {:?} failed", relay.source_key)),
+                    }
+                }
+                Err(error) => {
+                    let status = error.raw_response().map(|r| r.status().as_u16());
+                    if status == Some(412) {
+                        source.outage.responded();
+                        bail!(
+                            "S3 source object {:?} changed during the copy; rerun the command",
+                            relay.source_key
+                        );
+                    }
+                    if attempt < self.source_retries() && retryable(&error) {
+                        crate::s3::retry::after_error(attempt, &error).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    if !crate::s3::retry::permanent(&error) {
+                        source.outage.failed(retryable(&error));
+                    }
+                    return Err(client::get_error(error));
+                }
+            };
+            // The response failed after its headers arrived.
+            if attempt >= self.source_retries() {
+                source.outage.exhausted();
+                return Err(failure);
+            }
+            crate::s3::backoff(attempt).await;
+            attempt += 1;
+        }
+    }
+
+    fn source_retries(&self) -> u32 {
+        self.source
+            .as_ref()
+            .map_or(self.options.retries, |source| source.options.retries)
+    }
+
+    /// The headers that give the destination object its attributes:
+    /// content headers, user metadata and the website redirect, and when
+    /// selected, the storage class and tags. Headers the command adds
+    /// replace them, as the client adds those to every request.
+    fn relay_headers(&self, head: &HeadObjectOutput, tags: Option<&str>) -> Vec<(String, String)> {
+        let mut headers = crate::s3::metadata_copy::object_headers(head);
+        if self.args.storage.metadata.storage_class {
+            headers.insert(
+                "x-amz-storage-class".into(),
+                crate::s3::metadata_fields::storage_class(head).into(),
+            );
+        }
+        if let Some(tags) = tags.filter(|tags| !tags.is_empty()) {
+            headers.insert("x-amz-tagging".into(), tags.into());
+        }
+        for crate::s3::Header(name, value) in self.options.headers_for("PUT", []) {
+            headers.insert(name.clone(), value.clone());
+        }
+        headers.into_iter().collect()
+    }
+
+    /// Copy an object of up to one part: one GET and one PUT. An error
+    /// comes with the source key, for the advice an archived object needs.
+    async fn relay_single(
+        &self,
+        source: &Source,
+        relay: Relay,
+    ) -> std::result::Result<u64, (anyhow::Error, String)> {
+        let source_key = relay.source_key.clone();
+        self.relay_single_inner(source, relay)
+            .await
+            .map_err(|error| (error, source_key))
+    }
+
+    async fn relay_single_inner(&self, source: &Source, mut relay: Relay) -> Result<u64> {
+        let size = relay.size;
+        let _buffer = source.buffer(size).await?;
+        let etag = relay.etag.take();
+        let (output, body) = self
+            .read_source(source, &relay, etag.as_deref(), 0, size, true)
+            .await?;
+        let head = match relay.head.take() {
+            Some(head) => head,
+            None => head_from_get(&output),
+        };
+        let key = relay.key.clone();
+        let hashed = body.clone();
+        let (head, _) =
+            tokio::task::spawn_blocking(move || relay_metadata(&key, size, head, Some(&hashed)))
+                .await??;
+        let headers = Arc::new(self.relay_headers(&head, relay.tags.as_deref()));
+        let mut slot = self.tuning.requests.acquire().await;
+        let md5_body = body.clone();
+        self.upload_request(&relay.key, None, Algorithm::None, None)
+            .send(async move { Ok(content_md5(&md5_body)) }, |content_md5| {
+                let (body, headers, relay) = (body.clone(), headers.clone(), &relay);
+                async move {
+                    self.check_cancelled()?;
+                    self.pace(size).await?;
+                    Ok(self
+                        .client
+                        .put_object()
+                        .bucket(&self.options.bucket)
+                        .key(&relay.key)
+                        .body(ByteStream::from(body))
+                        .content_length(size as i64)
+                        .set_content_md5(content_md5)
+                        .set_if_none_match(relay.must_be_new.then(|| "*".into()))
+                        .customize()
+                        .config_override(client::without_sdk_retries())
+                        .mutate_request(move |request| {
+                            for (name, value) in headers.iter() {
+                                request.headers_mut().insert(name.clone(), value.clone());
+                            }
+                        })
+                        .disable_payload_signing()
+                        .send()
+                        .await)
+                }
+            })
+            .await?
+            .map_err(|error| error.into_service_error())
+            .context("S3 PUT failed")?;
+        slot.completed(size);
+        self.progress.add_bytes(size);
+        Ok(size)
+    }
+
+    /// Copy an object in parts: its first part brings the attributes the
+    /// multipart upload starts with and the ETag that pins the other parts.
+    async fn relay_parts(
+        &self,
+        source: &Source,
+        relay: Relay,
+        part_size: u64,
+    ) -> std::result::Result<u64, (anyhow::Error, String)> {
+        let source_key = relay.source_key.clone();
+        self.relay_parts_inner(source, relay, part_size)
+            .await
+            .map_err(|error| (error, source_key))
+    }
+
+    async fn relay_parts_inner(
+        &self,
+        source: &Source,
+        mut relay: Relay,
+        part_size: u64,
+    ) -> Result<u64> {
+        let size = relay.size;
+        let count = size.div_ceil(part_size);
+        anyhow::ensure!(
+            count <= 10_000,
+            "{:?} needs {count} parts of {part_size} bytes; S3 allows 10,000",
+            relay.source_key
+        );
+        let first_buffer = source.buffer(part_size).await?;
+        let (output, first) = self
+            .read_source(source, &relay, relay.etag.as_deref(), 0, part_size, false)
+            .await?;
+        let etag = match relay.etag.take() {
+            Some(etag) => etag,
+            None => output.e_tag().context("S3 GET omitted ETag")?.to_owned(),
+        };
+        let head = match relay.head.take() {
+            Some(head) => head,
+            None => head_from_get(&output),
+        };
+        let (head, check) = relay_metadata(&relay.key, size, head, None)?;
+        let headers = self.relay_headers(&head, relay.tags.as_deref());
+        let upload_id = {
+            let _slot = self.tuning.requests.acquire().await;
+            self.check_cancelled()?;
+            self.client
+                .create_multipart_upload()
+                .bucket(&self.options.bucket)
+                .key(&relay.key)
+                .customize()
+                .mutate_request(move |request| {
+                    for (name, value) in &headers {
+                        request.headers_mut().insert(name.clone(), value.clone());
+                    }
+                })
+                .send()
+                .await
+                .map_err(|error| error.into_service_error())
+                .context("start multipart upload")?
+                .upload_id
+                .context("S3 omitted the multipart upload ID")?
+        };
+        let result = self
+            .relay_upload(
+                source,
+                &relay,
+                &etag,
+                &upload_id,
+                part_size,
+                (first, first_buffer),
+                check,
+            )
+            .await;
+        if result.is_err() {
+            self.abort_relay(&relay.key, &upload_id).await;
+        }
+        result.map(|()| size)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_upload<'a>(
+        &'a self,
+        source: &'a Source,
+        relay: &'a Relay,
+        etag: &'a str,
+        upload_id: &'a str,
+        part_size: u64,
+        first: (bytes::Bytes, tokio::sync::OwnedSemaphorePermit),
+        check: Option<Digest>,
+    ) -> Result<()> {
+        use futures_util::{
+            future::BoxFuture,
+            stream::{FuturesOrdered, FuturesUnordered},
+        };
+        type Read = (u64, bytes::Bytes, tokio::sync::OwnedSemaphorePermit);
+        let size = relay.size;
+        let count = size.div_ceil(part_size);
+        let mut hasher = check.as_ref().map(|digest| digest.algorithm.hasher());
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(&first.0);
+        }
+        let workers = self.part_workers().max(1);
+        let part = move |index: u64,
+                         bytes: bytes::Bytes,
+                         buffer: tokio::sync::OwnedSemaphorePermit|
+              -> BoxFuture<'a, Result<CompletedPart>> {
+            Box::pin(self.relay_part(relay, upload_id, index as i32 + 1, bytes, buffer))
+        };
+        // Parts take their room in memory one at a time and in order, so
+        // the earliest part an object waits for never waits behind its later
+        // ones. They are read in parallel, hashed in order, and written in
+        // parallel.
+        let mut room: Option<BoxFuture<'a, (u64, Result<tokio::sync::OwnedSemaphorePermit>)>> =
+            None;
+        let mut reads: FuturesOrdered<BoxFuture<'a, Result<Read>>> = FuturesOrdered::new();
+        let mut writes: FuturesUnordered<BoxFuture<'a, Result<CompletedPart>>> =
+            FuturesUnordered::new();
+        writes.push(part(0, first.0, first.1));
+        let mut next = 1;
+        let mut parts = Vec::new();
+        let mut failure = None;
+        loop {
+            if room.is_none()
+                && failure.is_none()
+                && next < count
+                && reads.len() < workers
+                && writes.len() < workers
+            {
+                let index = next;
+                next += 1;
+                let length = part_size.min(size - index * part_size);
+                room = Some(Box::pin(
+                    async move { (index, source.buffer(length).await) },
+                ));
+            }
+            if room.is_none() && reads.is_empty() && writes.is_empty() {
+                break;
+            }
+            tokio::select! {
+                (index, buffer) = async { room.as_mut().unwrap().await }, if room.is_some() => {
+                    room = None;
+                    if failure.is_some() {
+                        continue;
+                    }
+                    reads.push_back(Box::pin(async move {
+                        let buffer = buffer?;
+                        let offset = index * part_size;
+                        let length = part_size.min(size - offset);
+                        let (_, bytes) = self
+                            .read_source(source, relay, Some(etag), offset, length, false)
+                            .await?;
+                        Ok((index, bytes, buffer))
+                    }));
+                }
+                Some(read) = reads.next(), if !reads.is_empty() => match read {
+                    Ok((index, bytes, buffer)) => {
+                        if let Some(hasher) = hasher.as_mut() {
+                            hasher.update(&bytes);
+                        }
+                        writes.push(part(index, bytes, buffer));
+                    }
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                },
+                Some(written) = writes.next(), if !writes.is_empty() => match written {
+                    Ok(completed) => parts.push(completed),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                },
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let mut completed = parts;
+        anyhow::ensure!(
+            completed.len() as u64 == count,
+            "S3 copy of {:?} stopped before its last part",
+            relay.source_key
+        );
+        if let (Some(hasher), Some(check)) = (hasher, check) {
+            let computed = Digest::from_hash(check.algorithm, &hasher.finalize()).value;
+            anyhow::ensure!(
+                computed == check.value,
+                "the contents read from the source do not match the {} hash stored with it",
+                check.algorithm.as_str()
+            );
+        }
+        self.check_cancelled()?;
+        completed.sort_by_key(|part| part.part_number());
+        let _slot = self.tuning.requests.acquire().await;
+        self.client
+            .complete_multipart_upload()
+            .bucket(&self.options.bucket)
+            .key(&relay.key)
+            .upload_id(upload_id)
+            .multipart_upload(
+                CompletedMultipartUpload::builder()
+                    .set_parts(Some(completed))
+                    .build(),
+            )
+            .set_if_none_match(relay.must_be_new.then(|| "*".into()))
+            .send()
+            .await
+            .map_err(|error| error.into_service_error())
+            .context("complete multipart upload")?;
+        Ok(())
+    }
+
+    /// Write one part, then give up its room in memory.
+    async fn relay_part(
+        &self,
+        relay: &Relay,
+        upload_id: &str,
+        number: i32,
+        bytes: bytes::Bytes,
+        _buffer: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<CompletedPart> {
+        let length = bytes.len() as u64;
+        let mut slot = self.tuning.requests.acquire().await;
+        let md5_bytes = bytes.clone();
+        let output = self
+            .upload_request(&relay.key, Some(number), Algorithm::None, None)
+            .send(async move { Ok(content_md5(&md5_bytes)) }, |content_md5| {
+                let body = bytes.clone();
+                async move {
+                    self.check_cancelled()?;
+                    self.pace(length).await?;
+                    Ok(self
+                        .client
+                        .upload_part()
+                        .bucket(&self.options.bucket)
+                        .key(&relay.key)
+                        .upload_id(upload_id)
+                        .part_number(number)
+                        .body(ByteStream::from(body))
+                        .content_length(length as i64)
+                        .set_content_md5(content_md5)
+                        .customize()
+                        .config_override(client::without_sdk_retries())
+                        .disable_payload_signing()
+                        .send()
+                        .await)
+                }
+            })
+            .await?
+            .map_err(|error| error.into_service_error())
+            .with_context(|| format!("upload part {number}"))?;
+        slot.completed(length);
+        self.progress.add_bytes(length);
+        Ok(CompletedPart::builder()
+            .part_number(number)
+            .e_tag(output.e_tag().context("S3 part omitted ETag")?)
+            .build())
+    }
+
+    /// Remove the parts of a copy that failed, which would otherwise stay
+    /// billed in the destination bucket.
+    async fn abort_relay(&self, key: &str, upload_id: &str) {
+        let _slot = self.tuning.requests.acquire().await;
+        if let Err(error) = self
+            .client
+            .abort_multipart_upload()
+            .bucket(&self.options.bucket)
+            .key(key)
+            .upload_id(upload_id)
+            .send()
+            .await
+        {
+            if error
+                .raw_response()
+                .is_none_or(|response| response.status().as_u16() != 404)
+            {
+                crate::output::diagnostic!(
+                    "syq: warning: could not abort the unfinished multipart upload of {key:?} ({}); remove it with provider tools or a lifecycle rule",
+                    aws_smithy_types::error::display::DisplayErrorContext(&error)
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(metadata: Option<Metadata>) -> HeadObjectOutput {
+        HeadObjectOutput::builder()
+            .set_metadata(metadata.map(|metadata| metadata.encode()))
+            .last_modified(aws_smithy_types::DateTime::from_secs(1_700_000_000))
+            .build()
+    }
+
+    #[test]
+    fn objects_without_syq_metadata_get_their_time_and_hash() {
+        let (written, check) = relay_metadata("a/file", 3, head(None), Some(b"abc")).unwrap();
+        assert!(check.is_none());
+        let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
+        assert_eq!(metadata.kind, ObjectKind::File);
+        assert_eq!(metadata.mode, 0o644);
+        assert_eq!((metadata.mtime, metadata.nsec), (1_700_000_000, 0));
+        assert_eq!(
+            metadata.hash.as_deref(),
+            Some(blake3::hash(b"abc").to_hex().as_str())
+        );
+        // A part-by-part copy cannot know the hash before it starts.
+        let (written, check) = relay_metadata("a/file", 3, head(None), None).unwrap();
+        assert!(check.is_none());
+        assert!(Metadata::decode(written.metadata())
+            .unwrap()
+            .unwrap()
+            .hash
+            .is_none());
+        let (written, _) = relay_metadata("a/dir/", 0, head(None), Some(b"")).unwrap();
+        let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
+        assert_eq!((metadata.kind, metadata.mode), (ObjectKind::Dir, 0o755));
+        assert!(metadata.hash.is_none());
+    }
+
+    #[test]
+    fn stored_hashes_are_kept_and_checked() {
+        let stored = |algorithm: HashAlgorithm, body: &[u8]| Metadata {
+            kind: ObjectKind::File,
+            mode: 0o600,
+            uid: 7,
+            gid: 8,
+            mtime: 5,
+            nsec: 6,
+            hash: Some(Digest::from_hash(algorithm, &algorithm.hash(body)).value),
+            hash_algorithm: algorithm,
+        };
+        for algorithm in [HashAlgorithm::Blake3, HashAlgorithm::Sha256] {
+            let source = stored(algorithm, b"contents");
+            let (written, check) =
+                relay_metadata("k", 8, head(Some(source.clone())), Some(b"contents")).unwrap();
+            assert!(check.is_none());
+            assert_eq!(Metadata::decode(written.metadata()).unwrap(), Some(source));
+            let error = relay_metadata(
+                "k",
+                8,
+                head(Some(stored(algorithm, b"other"))),
+                Some(b"contents"),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("do not match"), "{error:#}");
+            // In parts, the hash is checked once every part has been read.
+            let (_, check) =
+                relay_metadata("k", 8, head(Some(stored(algorithm, b"contents"))), None).unwrap();
+            let check = check.unwrap();
+            assert_eq!(check.algorithm, algorithm);
+            let mut hasher = algorithm.hasher();
+            hasher.update(b"cont");
+            hasher.update(b"ents");
+            assert_eq!(
+                Digest::from_hash(algorithm, &hasher.finalize()).value,
+                check.value
+            );
+        }
+    }
+}

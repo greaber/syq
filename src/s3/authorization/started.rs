@@ -26,7 +26,7 @@ pub(crate) fn request(args: &crate::cli::Args) -> Result<Request> {
         .clone()
         .context("a copy between a server and storage names s3://")?;
     anyhow::ensure!(
-        !args.native.rm && !options.route.is_server_copy() && args.streams.plan.is_none(),
+        !args.native.rm && !options.route.between_buckets() && args.streams.plan.is_none(),
         "this machine signs storage requests only for a file or tree copy between a server and a bucket"
     );
     refuse_customer_keys(&options)?;
@@ -142,7 +142,7 @@ pub(crate) fn attach(args: &mut crate::cli::Args) -> Result<()> {
     let bucket = args
         .storage.options
         .as_ref()
-        .filter(|options| !options.route.is_server_copy())
+        .filter(|options| !options.route.between_buckets())
         .filter(|_| args.route.delegated && !args.native.rm && args.streams.plan.is_none())
         .map(|options| options.bucket.clone())
         .context("storage signing by the machine that started a copy is internal to a copy between a server and a bucket")?;

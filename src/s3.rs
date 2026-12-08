@@ -18,6 +18,7 @@ pub(crate) mod map;
 mod metadata_copy;
 pub(crate) mod metadata_fields;
 pub(crate) mod outage;
+pub(crate) mod prefix;
 mod remove;
 pub(crate) use remove::RemoveFlags;
 mod prune;
@@ -84,21 +85,25 @@ impl std::str::FromStr for Header {
 
 #[derive(clap::Args, Debug, Default)]
 pub(crate) struct Flags {
-    /// S3 API endpoint URL (also AWS_ENDPOINT_URL_S3 or AWS_ENDPOINT_URL)
-    #[arg(long, value_name = "URL", help_heading = "Object storage")]
-    s3_endpoint: Option<String>,
-    /// S3 signing region, used as given (otherwise syq asks AWS where the bucket is)
-    #[arg(long, value_name = "REGION", help_heading = "Object storage")]
-    s3_region: Option<String>,
-    /// AWS shared configuration/credentials profile
-    #[arg(long, value_name = "NAME", help_heading = "Object storage")]
-    s3_profile: Option<String>,
-    /// Add a header before signing every S3 request (repeatable; S3-to-S3 metadata/tag overrides are refused)
-    #[arg(long, value_name = "NAME: VALUE", help_heading = "Object storage")]
-    s3_header: Vec<Header>,
-    /// Retry each S3 request up to N times after a transient failure or throttling, 0..100 (default 10; 0 disables retries)
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(0..=100), help_heading = "Object storage")]
-    s3_retries: Option<u32>,
+    /// S3 API endpoint URL; PREFIX=URL sets it for PREFIX:// buckets (repeatable; also SYQ_S3_ENDPOINT, and for s3:// AWS_ENDPOINT_URL_S3 or AWS_ENDPOINT_URL)
+    #[arg(long, value_name = "[PREFIX=]URL", help_heading = "Object storage")]
+    s3_endpoint: Vec<prefix::Scoped>,
+    /// S3 signing region, used as given (otherwise syq asks AWS where the bucket is); PREFIX=REGION sets it for PREFIX:// buckets (repeatable; also SYQ_S3_REGION)
+    #[arg(long, value_name = "[PREFIX=]REGION", help_heading = "Object storage")]
+    s3_region: Vec<prefix::Scoped>,
+    /// AWS shared configuration/credentials profile; PREFIX=NAME sets it for PREFIX:// buckets (repeatable; also SYQ_S3_PROFILE)
+    #[arg(long, value_name = "[PREFIX=]NAME", help_heading = "Object storage")]
+    s3_profile: Vec<prefix::Scoped>,
+    /// Add a header before signing every S3 request; PREFIX=NAME: VALUE adds it for PREFIX:// buckets (repeatable; also SYQ_S3_HEADER; S3-to-S3 metadata/tag overrides are refused)
+    #[arg(
+        long,
+        value_name = "[PREFIX=]NAME: VALUE",
+        help_heading = "Object storage"
+    )]
+    s3_header: Vec<prefix::ScopedHeader>,
+    /// Retry each S3 request up to N times after a transient failure or throttling, 0..100 (default 10; 0 disables retries); PREFIX=N sets it for PREFIX:// buckets (repeatable; also SYQ_S3_RETRIES)
+    #[arg(long, value_name = "[PREFIX=]N", help_heading = "Object storage")]
+    s3_retries: Vec<prefix::ScopedRetries>,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -128,9 +133,13 @@ pub(crate) struct WriteFlags {
     /// Read one exact source object at this S3 version
     #[arg(long, value_name = "ID", help_heading = "Object storage")]
     s3_version_id: Option<String>,
-    /// Add a header to S3 requests that create or replace objects (repeatable; S3-to-S3 metadata/tag overrides are refused)
-    #[arg(long, value_name = "NAME: VALUE", help_heading = "Object storage")]
-    s3_write_header: Vec<Header>,
+    /// Add a header to S3 requests that create or replace objects; PREFIX=NAME: VALUE adds it for PREFIX:// buckets (repeatable; also SYQ_S3_WRITE_HEADER; S3-to-S3 metadata/tag overrides are refused)
+    #[arg(
+        long,
+        value_name = "[PREFIX=]NAME: VALUE",
+        help_heading = "Object storage"
+    )]
+    s3_write_header: Vec<prefix::ScopedHeader>,
     /// Which directories get 0-byte dir/ marker objects on an S3 destination
     #[arg(
         long,
@@ -176,16 +185,35 @@ pub(crate) fn applicable_headers<'h, 'q>(
 pub(crate) enum Route {
     Upload,
     Download,
-    ServerCopy { source_bucket: String },
+    /// Between buckets of one prefix, inside the storage service.
+    ServerCopy {
+        source_bucket: String,
+    },
+    /// Between buckets of two prefixes: this machine reads each object from
+    /// the source service and writes it to the destination service.
+    Relay {
+        source_bucket: String,
+    },
 }
 impl Route {
     pub fn is_server_copy(&self) -> bool {
         matches!(self, Self::ServerCopy { .. })
     }
 
+    pub fn is_relay(&self) -> bool {
+        matches!(self, Self::Relay { .. })
+    }
+
+    /// A copy from one bucket to another, inside a service or between two.
+    pub fn between_buckets(&self) -> bool {
+        matches!(self, Self::ServerCopy { .. } | Self::Relay { .. })
+    }
+
     pub fn source_bucket(&self) -> Option<&str> {
         match self {
-            Self::ServerCopy { source_bucket } => Some(source_bucket),
+            Self::ServerCopy { source_bucket } | Self::Relay { source_bucket } => {
+                Some(source_bucket)
+            }
             Self::Upload | Self::Download => None,
         }
     }
@@ -208,8 +236,40 @@ pub(crate) struct Options {
     pub automatic_part_size: bool,
     pub directory_markers: DirectoryMarkers,
     pub extra_destination_paths: Vec<String>,
+    /// The prefix that names the bucket, such as `s3` or `r2`.
+    pub prefix: String,
+    /// Access keys from `SYQ_S3_ACCESS_KEY_ID` and its companions.
+    pub credentials: Option<prefix::Credentials>,
+    /// For a copy between two prefixes, the source's settings.
+    pub source_service: Option<Box<prefix::Service>>,
 }
 impl Options {
+    /// Settings for a client of the source bucket in a copy between two
+    /// prefixes, which reads objects as a download does.
+    pub fn for_source(&self) -> Option<Self> {
+        let service = self.source_service.as_deref()?;
+        Some(Self {
+            bucket: self.route.source_bucket()?.to_owned(),
+            route: Route::Download,
+            endpoint: service.endpoint.clone(),
+            region: service.region.clone(),
+            profile: service.profile.clone(),
+            headers: service.headers.clone(),
+            write_headers: Vec::new(),
+            retries: service.retries.unwrap_or(DEFAULT_RETRIES),
+            prefix: service.prefix.clone(),
+            credentials: service.credentials.clone(),
+            source_service: None,
+            extra_destination_paths: Vec::new(),
+            ..self.clone()
+        })
+    }
+
+    /// Whether this client may use the machine's AWS configuration.
+    pub fn ambient(&self) -> bool {
+        self.prefix == prefix::DEFAULT
+    }
+
     pub fn is_tigris(&self) -> bool {
         self.endpoint
             .as_deref()
@@ -363,12 +423,12 @@ impl Options {
                 );
             }
         }
-        let write_headers = matches
-            .try_get_many::<Header>("s3_write_header")
+        let given_write_headers = matches
+            .try_get_many::<prefix::ScopedHeader>("s3_write_header")
             .ok()
             .flatten()
             .map_or_else(Vec::new, |headers| headers.cloned().collect());
-        if to.is_none() && !write_headers.is_empty() {
+        if to.is_none() && !given_write_headers.is_empty() {
             bail!("--s3-write-header requires an S3 destination; downloads create no objects");
         }
         if to.is_none() && explicit("s3_directory_markers") {
@@ -380,9 +440,47 @@ impl Options {
             .flatten()
             .copied()
             .unwrap_or_default();
-        if from.is_some() && to.is_some() {
-            let headers = (flags.s3_header.iter().map(|h| ("--s3-header", h)))
-                .chain(write_headers.iter().map(|h| ("--s3-write-header", h)));
+        let parse_endpoint = |text: &str| {
+            let endpoint = prefix::Endpoint::parse(text)?;
+            anyhow::ensure!(
+                endpoint.path.is_none(),
+                "S3 endpoints here must be PREFIX://BUCKET; select keys with source and placement options"
+            );
+            Ok::<_, anyhow::Error>(endpoint)
+        };
+        let source = from.map(parse_endpoint).transpose()?;
+        let destination = to.map(parse_endpoint).transpose()?;
+        let mut prefixes: Vec<&str> = Vec::new();
+        for endpoint in [&source, &destination].into_iter().flatten() {
+            if !prefixes.contains(&endpoint.prefix.as_str()) {
+                prefixes.push(&endpoint.prefix);
+            }
+        }
+        let given = prefix::Given {
+            endpoint: flags.s3_endpoint,
+            region: flags.s3_region,
+            profile: flags.s3_profile,
+            retries: flags.s3_retries,
+            headers: flags.s3_header,
+            write_headers: given_write_headers,
+        };
+        let resolved = prefix::resolve(&given, &prefixes, env)?;
+        if (server || started_elsewhere || explicit("auth_from"))
+            && prefixes.iter().any(|prefix| *prefix != prefix::DEFAULT)
+        {
+            bail!("only s3:// buckets can be used with --auth-from or with an SSH server; name the bucket as s3://BUCKET and set its endpoint with --s3-endpoint");
+        }
+        let main = destination.as_ref().or(source.as_ref()).unwrap();
+        let service = resolved.get(&main.prefix).clone();
+        if source.is_some() && destination.is_some() {
+            // Every write to the destination carries these headers; a copy
+            // within one service also sends them on its CopyObject requests.
+            let headers = (service.headers.iter().map(|h| ("--s3-header", h))).chain(
+                service
+                    .write_headers
+                    .iter()
+                    .map(|h| ("--s3-write-header", h)),
+            );
             for (flag, Header(name, _)) in headers {
                 if name.starts_with("x-amz-meta-")
                     || matches!(
@@ -397,49 +495,50 @@ impl Options {
                             | "x-amz-website-redirect-location"
                     )
                 {
-                    bail!("{flag} {name} is not supported for S3-to-S3 copies: metadata and tag overrides behave differently for single-request and multipart copies");
+                    bail!("{flag} {name} (or its SYQ_S3_* variable) is not supported for S3-to-S3 copies: metadata and tag overrides behave differently for single-request and multipart copies");
                 }
             }
         }
-        let bucket = to.or(from).unwrap().strip_prefix("s3://").unwrap();
-        for endpoint in [from, to].into_iter().flatten() {
-            let name = endpoint.strip_prefix("s3://").unwrap();
-            anyhow::ensure!(
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)),
-                "S3 endpoints must be s3://BUCKET; select keys with source and placement options"
-            );
-        }
         let concurrency = tuning.s3_part_workers.unwrap_or(64);
         let part_size = tuning.s3_part_size.unwrap_or(16 << 20);
-        if let Some(endpoint) = &flags.s3_endpoint {
-            validate_endpoint(endpoint)?;
-        }
+        let route = match (&source, &destination) {
+            (Some(source), Some(destination)) if source.prefix == destination.prefix => {
+                Route::ServerCopy {
+                    source_bucket: source.bucket.clone(),
+                }
+            }
+            (Some(source), Some(_)) => Route::Relay {
+                source_bucket: source.bucket.clone(),
+            },
+            (None, Some(_)) => Route::Upload,
+            (Some(_), None) => Route::Download,
+            (None, None) => unreachable!("S3 route requires an S3 endpoint"),
+        };
+        let source_service = match (&route, &source) {
+            (Route::Relay { .. }, Some(source)) => {
+                Some(Box::new(resolved.get(&source.prefix).clone()))
+            }
+            _ => None,
+        };
         Ok(Some(Self {
             source_version,
-            bucket: bucket.to_owned(),
-            route: match (from, to) {
-                (Some(source), Some(_)) => Route::ServerCopy {
-                    source_bucket: source.strip_prefix("s3://").unwrap().to_owned(),
-                },
-                (None, Some(_)) => Route::Upload,
-                (Some(_), None) => Route::Download,
-                (None, None) => unreachable!("S3 route requires an S3 endpoint"),
-            },
-            endpoint: flags.s3_endpoint,
-            region: flags.s3_region,
-            profile: flags.s3_profile,
-            headers: flags.s3_header,
-            write_headers,
+            bucket: main.bucket.clone(),
+            route,
+            endpoint: service.endpoint,
+            region: service.region,
+            profile: service.profile,
+            headers: service.headers,
+            write_headers: service.write_headers,
             automatic_concurrency: tuning.s3_part_workers.is_none(),
             automatic_part_size: tuning.s3_part_size.is_none(),
             concurrency,
             part_size,
-            retries: flags.s3_retries.unwrap_or(DEFAULT_RETRIES),
+            retries: service.retries.unwrap_or(DEFAULT_RETRIES),
             directory_markers,
             extra_destination_paths: Vec::new(),
+            prefix: service.prefix,
+            credentials: service.credentials,
+            source_service,
         }))
     }
 }

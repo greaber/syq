@@ -9,7 +9,21 @@ buckets, [`syq rm`](commands/rm.md) removes objects, and
 [`syq find`](commands/find.md) and [`syq ls`](commands/ls.md) list them. Name
 the bucket with `--from s3://BUCKET`, `--to s3://BUCKET`, or
 `--on s3://BUCKET`; source names and placement options then name keys within
-it. The bucket must already exist.
+it. The bucket must already exist. `s3://` uses your AWS configuration; other
+prefixes, such as `r2://`, name [other storage services](#other-storage-services)
+that you configure.
+
+A path after the bucket names a key prefix:
+
+| Endpoint | Same as |
+|---|---|
+| `--from s3://BUCKET/logs` | `--from s3://BUCKET --srcs-in logs`, or with source names, `--from s3://BUCKET -C logs` |
+| `--to s3://BUCKET/logs` | `--to s3://BUCKET --into logs` |
+| `--on s3://BUCKET/logs` | `--on s3://BUCKET -C logs` |
+
+So `syq cp --from s3://data/logs --to r2://backup/logs` copies the contents
+of `logs` into `logs`. The path can't be combined with the option it stands
+for, or with another placement option.
 
 <a id="credentials-and-providers"></a>
 <a id="parallelism"></a>
@@ -29,10 +43,72 @@ These options change that:
 | `--s3-directory-markers MODE` | Which directories get 0-byte `dir/` markers when writing to S3: `all` (default), `empty`, or `none` |
 | `--s3-retries N` | Retry each request up to N times (0–100, default 10) after a dropped connection, a timeout, a server error or throttling; 0 disables retries |
 
+Each option except `--s3-directory-markers` also takes `PREFIX=VALUE`, which
+applies to that prefix's buckets only, and has a matching `SYQ_S3_*`
+variable; see [Other storage services](#other-storage-services).
+
 Pass customer-provided encryption key headers
 (`x-amz-server-side-encryption-customer-*`) with `--s3-header`, since reads
 need them too. See [S3 copies](tuning.md#s3-copies) for concurrency and part
 sizes.
+
+## Other storage services
+
+Name any S3-compatible service with a prefix of your choosing, such as
+`r2://BUCKET`, and give that prefix its settings in `SYQ_S3_*` variables or
+prefixed options:
+
+```sh
+export SYQ_S3_ENDPOINT='r2=https://ACCOUNT.r2.cloudflarestorage.com'
+export SYQ_S3_REGION='r2=auto'
+export SYQ_S3_ACCESS_KEY_ID='r2=KEY_ID'
+export SYQ_S3_SECRET_ACCESS_KEY='r2=SECRET'
+syq ls --on r2://bucket
+```
+
+A prefix other than `s3` uses only its own settings. Nothing from the AWS
+environment variables or default profile reaches it, so one command can copy
+between `s3://` and `r2://` with different credentials for each. Such a
+prefix needs credentials: access keys, or a profile selected with
+`--s3-profile r2=NAME`, of which syq reads only the credentials and region.
+Syq refuses a prefix with neither before sending any request.
+
+| Variable | Option | Setting |
+|---|---|---|
+| `SYQ_S3_ENDPOINT` | `--s3-endpoint` | Endpoint URL |
+| `SYQ_S3_REGION` | `--s3-region` | Signing region |
+| `SYQ_S3_PROFILE` | `--s3-profile` | AWS profile |
+| `SYQ_S3_RETRIES` | `--s3-retries` | Retries of each request |
+| `SYQ_S3_HEADER` | `--s3-header` | Header for every request |
+| `SYQ_S3_WRITE_HEADER` | `--s3-write-header` | Header for requests that write objects |
+| `SYQ_S3_ACCESS_KEY_ID`, `SYQ_S3_SECRET_ACCESS_KEY`, `SYQ_S3_SESSION_TOKEN` | None, so that keys stay out of process listings | Access keys |
+
+Each entry is `PREFIX=VALUE`, or a bare `VALUE`. Separate a variable's entries
+with `|`, as in `SYQ_S3_REGION='aws=us-east-1|r2=auto'`, and repeat an option
+instead: `--s3-region aws=us-east-1 --s3-region r2=auto`. A value may contain
+`=`; text before the first `=` counts as a prefix only when it is one (a
+lowercase letter, then lowercase letters, digits, `+` or `-`) and a value that
+does not start with `=` follows, so a bare base64 secret ending in `=` stays
+whole. Write the prefix out for any other value that starts like
+`PREFIX=`, as in `s3=abc=def`.
+
+For each prefix, a setting comes from the first of:
+
+1. an option naming the prefix, such as `--s3-endpoint r2=URL`;
+2. an option without a prefix, when the command names only one prefix;
+3. a variable entry naming the prefix;
+4. a variable entry without a prefix, for `s3://`, or when the command names
+   only one prefix.
+
+For `s3://`, the AWS configuration supplies whatever these leave unset, and
+`SYQ_S3_ACCESS_KEY_ID` with `SYQ_S3_SECRET_ACCESS_KEY` replace the AWS
+credentials. An option without a prefix is refused when a command names two
+prefixes, as is an option naming a prefix the command doesn't use, or two
+different values for one prefix. Variables may name prefixes the command
+doesn't use, so one shell can configure several services.
+
+Only `s3://` buckets work with `--auth-from` and in
+[copies through a server](#copy-between-a-server-and-a-bucket).
 
 ### Retries
 
@@ -159,9 +235,11 @@ also asks AWS where the bucket is, with one HEAD request for the bucket itself.
 
 ## Copies between S3 buckets
 
-Copies between buckets run inside the service, so both buckets must use the
-same endpoint, region, and credentials. New or changed copies keep the
-source's user metadata, content headers, and tags. To update these on objects
+Copies between buckets with the same prefix run inside the service, so both
+buckets must use the same endpoint, region, and credentials. To copy between
+services, give the buckets different prefixes; see
+[Copy between services](#copy-between-services). New or changed copies keep
+the source's user metadata, content headers, and tags. To update these on objects
 whose contents already match, select them with `--copy-metadata`, along with
 `mtime`, `permissions` or `ownership` if you need them:
 
@@ -193,6 +271,41 @@ Syq never downloads objects to compare them, so `--hash`, `--hash-or-copy`
 and expected hashes are unsupported here. It compares objects by their
 metadata, and `--if-exists=error-if-different` rejects copies whose contents
 can't be shown to match that way.
+
+### Copy between services
+
+When the buckets have different prefixes, as in
+`--from s3://data --to r2://backup`, each service gets its own client, with its
+own credentials, endpoint, region, retries and request limit, and syq copies
+each object through the machine where it runs. The data crosses that
+machine's network twice but never touches its disk, and at most 1 GiB of it is
+in memory at once.
+
+```sh
+syq cp --from s3://data/logs --to r2://backup/logs
+```
+
+An object of up to one part (16 MiB unless you set
+`--performance-tuning s3-part-size=SIZE`) takes one GET and one PUT. Larger
+objects go in parts. Each part's read names the ETag of the source object's
+first, so an object that changes during the copy fails rather than mixing
+versions, and a failed copy aborts its multipart upload.
+
+The destination keeps the source's user metadata and content headers; tags
+and storage class are copied only when selected with `--copy-metadata`. Syq
+also stores its own metadata with each object: the source's, or for an object
+without it, the source's Last-Modified time as its modification time. An
+object copied in one request also gets the hash of its contents, checked
+against a hash the source stores; a larger object keeps the source's hash,
+checked as its parts arrive.
+
+A rerun compares objects without reading them. Matching sizes and stored
+modification times count as unchanged, as do syq's stored hashes or the
+provider's whole-object checksums; ETags don't count, since services need not
+compute them alike. `--hash` counts only the hashes and checksums and copies
+the object again otherwise. A destination object the listing shows absent needs
+no HEAD request; an existing one of the same size needs one at each end.
+Mappings with expected hashes and `--auth-from` are unsupported here.
 
 ## Copy between a server and a bucket
 
@@ -250,8 +363,9 @@ to copy with such a key.
 These copies do not support `--detach`, `--mapping`,
 [stream mappings](stream-mappings.md), or the options for copies between two
 servers (`--coordinate-at`, `--peer-auth`, and the TCP options). `syq rm`,
-copies between two buckets, and copies that also name a second server or a
-receiving machine (`@NAME`) cannot run through a server this way.
+copies between two buckets, buckets named with a prefix other than `s3://`,
+and copies that also name a second server or a receiving machine (`@NAME`)
+cannot run through a server this way.
 
 ## Authorize from your laptop
 

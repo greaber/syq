@@ -116,7 +116,10 @@ fn check_same_endpoint(copy: &Args) -> Result<()> {
     let Some(to) = target.host.as_deref() else {
         return Ok(());
     };
-    match (from.strip_prefix("s3://"), to.strip_prefix("s3://")) {
+    match (
+        crate::s3::prefix::host_bucket(from),
+        crate::s3::prefix::host_bucket(to),
+    ) {
         (Some(from), Some(to)) if from == to => {}
         (None, None) if same_server(from, to) => {
             bail!("files cannot be moved within one server; run mv there, for example with syq ssh {from} mv ...");

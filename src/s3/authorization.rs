@@ -536,6 +536,9 @@ impl Signer {
             automatic_part_size: false,
             directory_markers: super::DirectoryMarkers::default(),
             extra_destination_paths: Vec::new(),
+            prefix: super::prefix::DEFAULT.into(),
+            credentials: None,
+            source_service: None,
         };
         let (client, credentials) =
             super::client::connect_local(&mut options, Arc::default(), Arc::default()).await?;

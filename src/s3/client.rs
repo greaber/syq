@@ -463,6 +463,9 @@ pub(super) async fn connect_local(
 }
 
 async fn local_config(options: &Options) -> aws_types::SdkConfig {
+    if !options.ambient() {
+        return isolated_config(options).await;
+    }
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
     if let Some(profile) = &options.profile {
         loader = loader.profile_name(profile);
@@ -470,7 +473,45 @@ async fn local_config(options: &Options) -> aws_types::SdkConfig {
     if let Some(region) = &options.region {
         loader = loader.region(Region::new(region.clone()));
     }
+    if let Some(credentials) = &options.credentials {
+        loader = loader.credentials_provider(credentials.provider());
+    }
     loader.load().await
+}
+
+/// A prefix other than `s3` uses only its own settings: its access keys or
+/// its profile, and its region, or the profile's. Nothing comes from the AWS
+/// environment variables or the default profile, so that one service's
+/// endpoint or credentials never reach another.
+async fn isolated_config(options: &Options) -> aws_types::SdkConfig {
+    use aws_config::meta::region::ProvideRegion;
+    let credentials = match (&options.credentials, &options.profile) {
+        (Some(credentials), _) => Some(credentials.provider()),
+        (None, Some(profile)) => Some(
+            aws_credential_types::provider::SharedCredentialsProvider::new(
+                aws_config::profile::ProfileFileCredentialsProvider::builder()
+                    .profile_name(profile)
+                    .build(),
+            ),
+        ),
+        (None, None) => None,
+    };
+    let region = match (&options.region, &options.profile) {
+        (Some(region), _) => Some(Region::new(region.clone())),
+        (None, Some(profile)) => {
+            aws_config::profile::ProfileFileRegionProvider::builder()
+                .profile_name(profile)
+                .build()
+                .region()
+                .await
+        }
+        (None, None) => None,
+    };
+    let mut config =
+        aws_types::SdkConfig::builder().behavior_version(aws_config::BehaviorVersion::latest());
+    config.set_region(region);
+    config.set_credentials_provider(credentials);
+    config.build()
 }
 
 pub(super) type DiscoveredRegion = std::sync::Arc<std::sync::OnceLock<String>>;
