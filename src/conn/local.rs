@@ -52,6 +52,9 @@ impl LocalConn {
             sink(batch)
         };
         if let Some(source) = self.ops.source_scan_root(source)? {
+            if self.ops.comparison {
+                return crate::scan::ordered::walk(source, ignore, &mut capture);
+            }
             return crate::scan::scan_descriptor_ahead(
                 source.root,
                 &source.relative,

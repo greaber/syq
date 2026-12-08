@@ -1,0 +1,493 @@
+//! Comparison reads share the S3 client's resolver, retries and adaptive
+//! admission. No object data is staged on the coordinator's filesystem.
+use super::{
+    client, find,
+    listing::{
+        self,
+        engine::{self, Entry as Object, Store},
+    },
+    local,
+    tuning::Budget,
+};
+use crate::{
+    diff::{Entry, File, Mode, Operand, Value},
+    expression::{Facts, Policy},
+    hashing::{Digest, HashAlgorithm},
+};
+use anyhow::{ensure, Context, Result};
+use futures_util::{stream, StreamExt, TryStreamExt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{atomic::AtomicBool, Arc},
+};
+use tokio::runtime::Runtime;
+
+struct Storage {
+    runtime: Arc<Runtime>,
+    client: aws_sdk_s3::Client,
+    bucket: String,
+    budget: Arc<Budget>,
+    checksum_unsupported: AtomicBool,
+    provider_checksums: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct Stored {
+    storage: Arc<Storage>,
+    object: Object,
+}
+
+impl std::fmt::Debug for Stored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Stored").field(&self.object.key).finish()
+    }
+}
+
+impl Stored {
+    pub(crate) fn metadata(&self) -> Result<Value> {
+        self.storage
+            .runtime
+            .block_on(self.inspect(Mode::Metadata, HashAlgorithm::Blake3, false))
+    }
+
+    async fn inspect(&self, mode: Mode, algo: HashAlgorithm, strict: bool) -> Result<Value> {
+        let s = &self.storage;
+        let size = self.object.size;
+        let ask = mode == Mode::Content
+            && !strict
+            && algo == HashAlgorithm::Sha256
+            && s.provider_checksums;
+        const PART: u64 = 4 << 20;
+        // A body read gives us the metadata and the bytes of the very same
+        // version. HEAD is useful only when its answer can avoid that read.
+        let (info, first) = if mode == Mode::Metadata || ask {
+            let _slot = s.budget.acquire().await;
+            let info = client::head_with_checksums(
+                &s.client,
+                &s.bucket,
+                &self.object.key,
+                ask.then_some(&s.checksum_unsupported),
+            )
+            .await?
+            .with_context(|| format!("object disappeared after listing: {:?}", self.object.key))?;
+            (info, None)
+        } else {
+            let (info, bytes) = self.range(0, size.min(PART), None).await?;
+            (info.context("first S3 range lacks metadata")?, Some(bytes))
+        };
+        ensure!(
+            info.size == size && Some(&info.etag) == self.object.etag.as_ref(),
+            "S3 object changed after listing: {:?}",
+            self.object.key
+        );
+        let mtime = info
+            .metadata
+            .as_ref()
+            .map(|m| (m.mtime, m.nsec))
+            .or(self.object.last_modified);
+        if info.kind() == client::ObjectKind::Symlink {
+            ensure!(size <= 1 << 20, "S3 symlink target is too large");
+            let target = match first {
+                Some(bytes) => bytes,
+                None => self.range(0, size, info.version.as_deref()).await?.1,
+            };
+            return Ok(Value::Symlink { target });
+        }
+        let digest = if mode != Mode::Content {
+            None
+        } else if ask && info.checksums.sha256.is_some() {
+            info.checksums.sha256
+        } else {
+            let mut hasher = algo.hasher();
+            let pool = crate::hashing::comparison_pool()?;
+            let mut update = |bytes: &[u8]| match &mut hasher {
+                crate::hashing::Hasher::Blake3(h) if bytes.len() >= 1 << 20 => {
+                    pool.install(|| {
+                        h.update_rayon(bytes);
+                    });
+                }
+                h => h.update(bytes),
+            };
+            let start = u64::from(first.is_some());
+            if let Some(bytes) = first {
+                update(&bytes);
+            }
+            let ranges = stream::iter(start..size.div_ceil(PART).max(1))
+                .map(|part| {
+                    let offset = part * PART;
+                    self.range(offset, (size - offset).min(PART), info.version.as_deref())
+                })
+                .buffered(4);
+            tokio::pin!(ranges);
+            while let Some((_, bytes)) = ranges.try_next().await? {
+                update(&bytes);
+            }
+            Some(Digest::from_hash(algo, &hasher.finalize()).value)
+        };
+        Ok(Value::File(File {
+            size,
+            mtime,
+            etag: Some(info.etag),
+            digest,
+        }))
+    }
+
+    async fn range(
+        &self,
+        offset: u64,
+        len: u64,
+        version: Option<&str>,
+    ) -> Result<(Option<client::Object>, Vec<u8>)> {
+        let s = &self.storage;
+        let mut slot = s.budget.acquire().await;
+        let size = self.object.size;
+        let mut get = s
+            .client
+            .get_object()
+            .bucket(&s.bucket)
+            .key(&self.object.key)
+            .if_match(
+                self.object
+                    .etag
+                    .as_deref()
+                    .context("S3 listing omitted ETag")?,
+            )
+            .set_version_id(version.map(str::to_owned));
+        let ranged = len != size;
+        if ranged {
+            get = get.range(format!("bytes={offset}-{}", offset + len - 1));
+        }
+        let mut reply = get.send().await.map_err(client::get_error)?;
+        let expected_range = ranged.then(|| format!("bytes {offset}-{}/{size}", offset + len - 1));
+        ensure!(
+            reply.content_length() == Some(len as i64)
+                && reply.content_range() == expected_range.as_deref()
+                && reply.e_tag() == self.object.etag.as_deref(),
+            "S3 GET returned a different object or range: {:?}",
+            self.object.key
+        );
+        client::check_version(version, reply.version_id())?;
+        let object = (offset == 0)
+            .then(|| client::from_get(&self.object.key, size, len, version, &reply))
+            .transpose()?;
+        let mut bytes = Vec::with_capacity(len as usize);
+        while let Some(chunk) = reply.body.try_next().await? {
+            ensure!(
+                chunk.len() <= len as usize - bytes.len(),
+                "oversized S3 response"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        ensure!(
+            bytes.len() as u64 == len,
+            "truncated S3 GET: {:?}",
+            self.object.key
+        );
+        slot.completed(len);
+        Ok((object, bytes))
+    }
+}
+
+// Only a positively completed enumeration can establish that a tree matches.
+struct Complete<'a>(&'a listing::S3<'a>);
+impl Store for Complete<'_> {
+    fn ordered(&self) -> bool {
+        self.0.ordered()
+    }
+    fn slash_only(&self) -> bool {
+        self.0.slash_only()
+    }
+    async fn page(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        token: Option<&str>,
+        start_after: Option<&str>,
+    ) -> Result<engine::Page> {
+        let page = self.0.page(prefix, delimiter, token, start_after).await?;
+        ensure!(
+            page.next.is_some() || page.complete,
+            "incomplete S3 listing"
+        );
+        Ok(page)
+    }
+}
+
+struct Scan<'a> {
+    storage: Arc<Storage>,
+    mode: Mode,
+    algorithm: HashAlgorithm,
+    strict: bool,
+    policy: &'a Policy,
+    ignore: Option<ignore::gitignore::Gitignore>,
+}
+
+impl Scan<'_> {
+    async fn row(&self, path: Vec<u8>, object: Option<Object>) -> Result<Option<Entry>> {
+        let directory = object.is_none();
+        if self
+            .ignore
+            .as_ref()
+            .is_some_and(|g| crate::scan::path_is_ignored(g, &path, directory))
+        {
+            return Ok(None);
+        }
+        let Some(object) = object else {
+            return Ok(Some(Entry {
+                path,
+                value: Value::Directory,
+                storage: None,
+            }));
+        };
+        let stored = Stored {
+            storage: self.storage.clone(),
+            object,
+        };
+        let o = &stored.object;
+        let facts = Facts::S3Listing {
+            size: o.size,
+            directory_marker: false,
+            last_modified: o.last_modified,
+        };
+        match self.policy.selects_known(facts, &path)? {
+            Some(false) => return Ok(None),
+            None => {
+                let _slot = self.storage.budget.acquire().await;
+                let info = client::head(&self.storage.client, &self.storage.bucket, &o.key)
+                    .await?
+                    .context("object disappeared after listing")?;
+                ensure!(
+                    info.size == o.size && Some(&info.etag) == o.etag.as_ref(),
+                    "object changed after listing"
+                );
+                if !self.policy.selects(&info.expression_file(), &path)? {
+                    return Ok(None);
+                }
+            }
+            Some(true) => {}
+        }
+        let value = if self.mode == Mode::Content {
+            stored
+                .inspect(self.mode, self.algorithm, self.strict)
+                .await?
+        } else {
+            Value::File(File {
+                size: o.size,
+                mtime: o.last_modified,
+                etag: Some(o.etag.clone().context("S3 listing omitted ETag")?),
+                digest: None,
+            })
+        };
+        Ok(Some(Entry {
+            path,
+            value,
+            storage: (self.mode == Mode::Metadata).then(|| Box::new(stored)),
+        }))
+    }
+
+    async fn page(
+        &self,
+        store: &listing::S3<'_>,
+        prefix: &str,
+        objects: Vec<Object>,
+        more: bool,
+        state: &mut Order,
+        send: &mut impl FnMut(Entry) -> Result<()>,
+    ) -> Result<()> {
+        let mut rows: BTreeMap<Vec<u8>, Option<Object>> = BTreeMap::new();
+        let mut last = None;
+        for obj in objects {
+            let raw = obj
+                .key
+                .strip_prefix(prefix)
+                .context("key outside comparison prefix")?;
+            if raw.is_empty() {
+                ensure!(obj.size == 0, "nonempty object at directory marker");
+                continue;
+            }
+            ensure!(
+                last.as_deref()
+                    .or(state.after.as_deref())
+                    .is_none_or(|previous: &str| previous < raw),
+                "duplicate or out-of-order S3 key {:?}",
+                obj.key
+            );
+            last = Some(raw.to_owned());
+            let marker = client::is_directory_marker(&obj.key, obj.size);
+            let path = if marker {
+                raw.strip_suffix('/').unwrap()
+            } else {
+                raw
+            };
+            crate::proto::validate_relative_path(path.as_bytes())?;
+            // Only a prefix of this key can still acquire both file and
+            // directory semantics after its object has been emitted.
+            state.files.retain(|p| {
+                p.as_str() >= raw
+                    || (raw.starts_with(p.as_str())
+                        && raw.as_bytes().get(p.len()).is_some_and(|b| *b <= b'/'))
+            });
+            for at in raw.match_indices('/').map(|(at, _)| at) {
+                let parent = &raw[..at];
+                ensure!(
+                    !state.files.contains(parent),
+                    "S3 key is both an object and a directory: {parent:?}"
+                );
+                if state
+                    .after
+                    .as_deref()
+                    .is_none_or(|previous| parent > previous)
+                {
+                    rows.entry(parent.as_bytes().to_vec()).or_default();
+                }
+            }
+            if !marker {
+                let path = path.to_owned();
+                state.files.insert(path.clone());
+                ensure!(
+                    rows.insert(path.into_bytes(), Some(obj)).is_none(),
+                    "S3 key is both an object and a directory"
+                );
+            }
+        }
+        // A virtual directory "a" must precede "a-", although "a/" is
+        // listed later. Only prefixes of the final key at a page boundary
+        // can still introduce an earlier name.
+        if more {
+            if let Some(raw) = &last {
+                for (i, _) in raw.char_indices().filter(|(i, c)| *i > 0 && *c < '/') {
+                    let p = &raw[..i];
+                    if p.ends_with('/')
+                        || state.after.as_deref().is_some_and(|previous| p <= previous)
+                        || rows.contains_key(p.as_bytes())
+                    {
+                        continue;
+                    }
+                    if find::holds_keys(store, &format!("{prefix}{p}/")).await? {
+                        ensure!(
+                            !state.files.contains(p),
+                            "S3 key is both an object and a directory: {p:?}"
+                        );
+                        rows.insert(p.as_bytes().to_vec(), None);
+                    }
+                }
+            }
+        }
+        if last.is_some() {
+            state.after = last;
+        }
+        let results = stream::iter(rows)
+            .map(|(path, o)| self.row(path, o))
+            .buffered(16);
+        tokio::pin!(results);
+        while let Some(result) = results.try_next().await? {
+            if let Some(row) = result {
+                send(row)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Order {
+    after: Option<String>,
+    files: BTreeSet<String>,
+}
+
+pub(crate) fn scan(
+    operand: &Operand,
+    mode: Mode,
+    algorithm: HashAlgorithm,
+    strict: bool,
+    mut send: impl FnMut(Entry) -> Result<()>,
+) -> Result<()> {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?,
+    );
+    let args = &operand.args;
+    let mut options = args.storage.options.clone().context("missing S3 options")?;
+    let base = local::key_path(crate::native_find::root_display(
+        args.native.source_cwd.as_deref().unwrap_or(b"."),
+    ))?;
+    let path = &args.native.locations[0].path;
+    runtime.block_on(async {
+        let outage = Arc::<super::outage::Outage>::default();
+        let budget = Arc::new(Budget::new(None, Some(64)));
+        outage.slow_down(&budget);
+        let (client, note, _) = client::connect_authorized(
+            &mut options,
+            Arc::default(),
+            Arc::default(),
+            None,
+            Some(outage),
+        )
+        .await?;
+        if let Some(note) = note {
+            crate::output::diagnostic!("syq: {note}");
+        }
+        let divides = listing::lists_in_byte_order(options.endpoint.as_deref(), &options.bucket);
+        let store = listing::S3 {
+            client: client.clone(),
+            bucket: &options.bucket,
+            divides,
+        };
+        let scan = Scan {
+            mode,
+            algorithm,
+            strict,
+            policy: &args.selection.expressions,
+            ignore: crate::scan::build_ignore(&args.selection.ignore_lines)?,
+            storage: Arc::new(Storage {
+                runtime: runtime.clone(),
+                client,
+                bucket: options.bucket.clone(),
+                budget,
+                checksum_unsupported: Default::default(),
+                provider_checksums: options.endpoint.is_none(),
+            }),
+        };
+        let prefix = match find::resolve(&store, &base, path).await? {
+            find::Root::Object { entry, .. } => {
+                ensure!(!operand.directory, "--srcs-in requires two directories");
+                if let Some(row) = scan.row(Vec::new(), Some(entry)).await? {
+                    send(row)?;
+                }
+                return Ok(());
+            }
+            find::Root::Directory { prefix, .. } => prefix,
+        };
+        if let Some(root) = scan.row(Vec::new(), None).await? {
+            send(root)?;
+        }
+        let mut state = Order::default();
+        if !divides {
+            let mut all = Vec::new();
+            engine::enumerate_prefix(
+                &Complete(&store),
+                &prefix,
+                client::LISTING_REQUESTS,
+                None,
+                |o| {
+                    all.push(o);
+                    Ok(())
+                },
+            )
+            .await?;
+            all.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            return scan
+                .page(&store, &prefix, all, false, &mut state, &mut send)
+                .await;
+        }
+        let mut pages = ordered::pages(&store, &prefix).await?;
+        while let Some((objects, more)) = pages.next().await? {
+            scan.page(&store, &prefix, objects, more, &mut state, &mut send)
+                .await?;
+        }
+        Ok(())
+    })
+}
+mod ordered;

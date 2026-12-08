@@ -1813,18 +1813,22 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     Ok(wref.borrow_mut().write_msg(&Response::ScanIgnored(paths))?)
                 };
                 let res = if let Some(source) = source_scan {
-                    crate::scan::scan_descriptor(
-                        source.root,
-                        &source.relative,
-                        source.expected_leaf,
-                        false,
-                        false,
-                        &ignore,
-                        report_ignored,
-                        &mut sink,
-                        &mut ignored,
-                        &mut |msg| warns.borrow_mut().push(msg),
-                    )
+                    if ops.comparison {
+                        crate::scan::ordered::walk(source, &ignore, &mut sink)
+                    } else {
+                        crate::scan::scan_descriptor(
+                            source.root,
+                            &source.relative,
+                            source.expected_leaf,
+                            false,
+                            false,
+                            &ignore,
+                            report_ignored,
+                            &mut sink,
+                            &mut ignored,
+                            &mut |msg| warns.borrow_mut().push(msg),
+                        )
+                    }
                 } else {
                     let (destination_root, relative) =
                         destination_scan.expect("checked before the scan");

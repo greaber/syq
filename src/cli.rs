@@ -1304,6 +1304,7 @@ pub(crate) fn command_for_completion(name: &str) -> Option<clap::Command> {
         "find" => Some(find_command(false)),
         "ls" => Some(find_command(true)),
         "mv" => Some(mv::command()),
+        "diff" | "verify" => Some(compare::command(name)),
         _ => None,
     }
 }
@@ -4520,6 +4521,7 @@ fn parse_max_delete(value: &str) -> std::result::Result<u64, String> {
 
 pub use syq_tune::parse_size;
 
+pub(crate) mod compare;
 pub(crate) mod mv;
 
 #[cfg(test)]

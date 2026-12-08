@@ -645,6 +645,7 @@ pub struct FsOps {
     descriptor_copy: crate::descriptor_copy::Session,
     stream_worker: Option<crate::descriptor_copy::FileWorker>,
     stream_ticket: Option<crate::descriptor_broker::DescriptorTicket>,
+    pub(crate) comparison: bool,
     hash_policy: crate::hashing::HashPolicy,
     /// A directory the source base must be resolved beneath, when a
     /// receiving machine's root encloses the copy's own `--root`
@@ -1044,6 +1045,7 @@ impl FsOps {
             owned: None,
             source_outer_root: None,
             pinned_sources: None,
+            comparison: false,
             hash_policy: crate::hashing::HashPolicy {
                 algorithm: crate::hashing::HashAlgorithm::Blake3,
                 transfer_integrity: true,
@@ -2555,7 +2557,8 @@ impl FsOps {
                     map(&mut put.path)?;
                 }
             }
-            Request::ConfigureHashing(_)
+            Request::ConfigureComparison
+            | Request::ConfigureHashing(_)
             | Request::Hello { .. }
             | Request::TcpListen { .. }
             | Request::ListDir { .. }

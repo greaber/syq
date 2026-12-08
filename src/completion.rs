@@ -537,9 +537,8 @@ fn candidates(index: usize, words: &[OsString]) -> Result<Vec<Candidate>> {
             management_candidates(command, args_before, current)
         }
         "help" => Ok(help_candidates(args_before, current)),
-        "cp" | "mv" | "rm" | "clean-partials" | "map" | "find" | "ls" | "rsync" => {
-            filesystem_command_candidates(command, args_before, current)
-        }
+        "cp" | "mv" | "rm" | "clean-partials" | "map" | "diff" | "verify" | "find" | "ls"
+        | "rsync" => filesystem_command_candidates(command, args_before, current),
         _ => Ok(Vec::new()),
     }
 }
@@ -684,6 +683,8 @@ fn root_candidates(current: &[u8]) -> Vec<Candidate> {
         "exec",
         "rm",
         "clean-partials",
+        "diff",
+        "verify",
         "find",
         "ls",
         "map",
@@ -1154,7 +1155,7 @@ fn filesystem_command_candidates(
         }
     }
     match command {
-        "cp" | "mv" | "rm" | "clean-partials" | "map" | "find" | "ls"
+        "cp" | "mv" | "rm" | "clean-partials" | "map" | "diff" | "verify" | "find" | "ls"
             if context.sources_allowed(command) =>
         {
             complete_path_for(command, &context.options, current, true, false)
@@ -1250,7 +1251,13 @@ fn value_completion(
             }),
             _ => None,
         },
-        "cp" | "mv" => match option {
+        "diff" | "verify" if matches!(option, b"--manifest" | b"--write-manifest") => {
+            Some(ValueCompletion::LocalPath {
+                directories_only: false,
+            })
+        }
+        "verify" if option == b"--on" => Some(ValueCompletion::Endpoint(EndpointSyntax::Native)),
+        "cp" | "mv" | "diff" | "verify" => match option {
             b"--from" => Some(ValueCompletion::Endpoint(EndpointSyntax::Native)),
             b"--to" => Some(ValueCompletion::NamedOrSshDestination),
             b"--auth-from" => Some(ValueCompletion::AuthFrom),

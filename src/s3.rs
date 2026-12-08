@@ -5,6 +5,7 @@ pub(crate) mod authorization;
 mod cancel;
 mod checksum;
 mod client;
+pub(crate) mod compare;
 mod delete;
 mod diagnostics;
 mod dns;
@@ -83,7 +84,7 @@ impl std::str::FromStr for Header {
     }
 }
 
-#[derive(clap::Args, Debug, Default)]
+#[derive(clap::Args, Clone, Debug, Default)]
 pub(crate) struct Flags {
     /// S3 API endpoint URL; PREFIX=URL sets it for PREFIX:// buckets (repeatable; also SYQ_S3_ENDPOINT, and for s3:// AWS_ENDPOINT_URL_S3 or AWS_ENDPOINT_URL)
     #[arg(long, value_name = "[PREFIX=]URL", help_heading = "Object storage")]

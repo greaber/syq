@@ -6292,7 +6292,7 @@ pub(crate) fn source_registration(
     )
 }
 
-fn register_source_roots(
+pub(crate) fn register_source_roots(
     conn: &mut dyn Conn,
     sources: &[Location],
     args: &Args,

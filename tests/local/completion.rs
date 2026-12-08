@@ -235,6 +235,8 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
             "ssh",
             "exec",
             "rm",
+            "diff",
+            "verify",
             "find",
             "ls",
             "map",

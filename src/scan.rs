@@ -1,5 +1,7 @@
 //! Parallel directory walk producing `Entry` batches in parent-before-child order.
 
+pub(crate) mod ordered;
+
 use crate::fsops::{
     join, require_source_leaf_identity, rooted_entry_in_directory, rooted_source_entry,
 };

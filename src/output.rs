@@ -264,6 +264,15 @@ pub(crate) fn exit_on_error(error: &anyhow::Error, code: i32, context: &str) -> 
     exit(code)
 }
 
+/// A comparison reserves status 1 for differences. Incomplete output,
+/// including a closed pipe, cannot certify that the trees matched.
+pub(crate) fn exit_comparison_error(error: &anyhow::Error) -> ! {
+    if STREAM_ENDED.load(Relaxed) {
+        exit(2);
+    }
+    exit_on_error(error, 2, "syq")
+}
+
 /// Pass another process's human output through to ours. After a write
 /// fails, keep reading and drop the rest. Closing the pipe instead would fail
 /// the other process's writes, and an OpenSSH client that cannot write a

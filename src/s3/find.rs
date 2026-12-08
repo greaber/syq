@@ -38,7 +38,7 @@ const LOOKAHEAD_PROBES: usize = 4;
 
 /// A search root: an object listed by itself, or a directory prefix, empty
 /// or ending with `/`. `display` is how output shows it.
-enum Root {
+pub(super) enum Root {
     Object { entry: Entry, display: Vec<u8> },
     Directory { prefix: String, display: Vec<u8> },
 }
@@ -160,7 +160,7 @@ fn directory_prefix(key: &str) -> String {
 /// A store that lists only prefixes ending with `/` finds the object in a
 /// listing of the directory that holds it, which can take many requests, so
 /// there the directory is looked for first and is chosen if it holds keys.
-async fn resolve(store: &listing::S3<'_>, base: &str, path: &[u8]) -> Result<Root> {
+pub(super) async fn resolve(store: &listing::S3<'_>, base: &str, path: &[u8]) -> Result<Root> {
     let display = crate::native_find::root_display(path).to_vec();
     if display.is_empty() {
         return Ok(Root::Directory {
@@ -201,7 +201,7 @@ async fn resolve(store: &listing::S3<'_>, base: &str, path: &[u8]) -> Result<Roo
 }
 
 /// Whether any key starts with `prefix`, which ends with `/`.
-async fn holds_keys(store: &listing::S3<'_>, prefix: &str) -> Result<bool> {
+pub(super) async fn holds_keys(store: &listing::S3<'_>, prefix: &str) -> Result<bool> {
     let mut page = store.first_key(prefix).await?;
     while page.entries.is_empty() {
         let Some(token) = page.next.take() else {

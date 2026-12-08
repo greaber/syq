@@ -1105,3 +1105,18 @@ fn small_file_groups_end_where_their_failures_could_overfill_a_reply() {
     assert_eq!(cuts(&mixed), exact_cuts(&mixed));
     assert!(!cuts(&mixed).is_empty());
 }
+
+#[test]
+fn comparison_reuses_released_scan_and_file_hash_messages() {
+    // v0.11.0 postcard frames, before comparison configuration existed.
+    let scan = [2, 1, b'r', 0, 0, 0, 0];
+    let hash = [26, 1, b'f', 0];
+    for bytes in [scan.as_slice(), hash.as_slice()] {
+        let decoded: Request = postcard::from_bytes(bytes).unwrap();
+        assert!(matches!(
+            decoded,
+            Request::Scan { .. } | Request::FileHash { .. }
+        ));
+        assert_eq!(postcard::to_stdvec(&decoded).unwrap(), bytes);
+    }
+}
