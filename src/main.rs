@@ -42,6 +42,7 @@ mod janky_cat;
 mod local_copy;
 mod lock_file;
 mod mapping;
+mod mv;
 mod native_find;
 mod native_map;
 mod native_rm;
@@ -392,6 +393,19 @@ fn run() {
             Ok(code) => crate::output::exit(code),
             Err(error) => {
                 crate::output::exit_on_error(&error, 1, "syq cat");
+            }
+        }
+    }
+    if argv.get(1).and_then(|arg| arg.to_str()) == Some("mv") {
+        fsops::reserve_startup_descriptors();
+        match mv::run(&argv[2..]) {
+            Ok(code) => crate::output::exit(code),
+            Err(error) => {
+                if let Some(error) = error.downcast_ref::<clap::Error>() {
+                    crate::output::exit_with(error);
+                }
+                let code = if error.is::<mv::Usage>() { 2 } else { 1 };
+                crate::output::exit_on_error(&error, code, "syq mv");
             }
         }
     }

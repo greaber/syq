@@ -1987,6 +1987,7 @@ mod coordinator_argv_roundtrip {
             native_rm_cwd,
             native_rm_root,
             clean_partials,
+            move_fd,
             native_map_cwd,
             native_map_root,
             native_map_target,
@@ -1997,6 +1998,7 @@ mod coordinator_argv_roundtrip {
             native_results_fd,
             suppress_summary,
             relay_results,
+            moving,
             results_token,
             coordinate_at,
             relay,
@@ -2279,6 +2281,7 @@ mod coordinator_argv_roundtrip {
         assert!(native_rm_cwd.is_none());
         assert!(native_rm_root.is_none());
         assert!(!*clean_partials);
+        assert!(move_fd.is_none());
         assert!(native_map_cwd.is_none());
         assert!(native_map_root.is_none());
         assert!(native_map_target.is_none());
@@ -2289,6 +2292,9 @@ mod coordinator_argv_roundtrip {
         assert!(native_results_fd.is_none());
         assert_eq!(*suppress_summary, topology.suppress_summary, "{}", ctx());
         assert_eq!(*relay_results, topology.relay_results, "{}", ctx());
+        // A move's copy stays on the invoking machine; its coordinator gets
+        // the comparison as --hash.
+        assert!(!*moving);
         assert_eq!(
             results_token.as_deref(),
             topology.relay_results.then_some(TEST_RESULTS_TOKEN),
@@ -2668,6 +2674,8 @@ mod coordinator_argv_roundtrip {
             "srcs",
             "src-dirs",
             "src-non-dirs",
+            // `syq mv`'s comparison, forwarded as --hash.
+            "compare-contents",
             // Deprecated hidden flag refused during parse.
             "inplace",
             // Consumed on the invoking machine (not forwarded to coordinator).

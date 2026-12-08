@@ -10,6 +10,9 @@ mod test_support;
 #[path = "s3/streams.rs"]
 mod streams;
 
+#[path = "s3/mv.rs"]
+mod mv;
+
 #[path = "s3/listing.rs"]
 mod listing;
 

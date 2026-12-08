@@ -603,6 +603,8 @@ fn cancellation_within_a_sibling_batch_leaves_remaining_files_and_drains_account
         retries: AtomicUsize::new(0),
         descendant_failed: AtomicBool::new(false),
         partials_only: false,
+        listed: None,
+        descendant_kept: AtomicBool::new(false),
         #[cfg(target_os = "linux")]
         leaves: Arc::new(crate::rooted::directory_gate::Gate::new(4)),
     });
@@ -667,6 +669,8 @@ fn scan_job(directory: &std::path::Path) -> Arc<DirectoryJob> {
         retries: AtomicUsize::new(0),
         descendant_failed: AtomicBool::new(false),
         partials_only: false,
+        listed: None,
+        descendant_kept: AtomicBool::new(false),
         #[cfg(target_os = "linux")]
         leaves: Arc::new(crate::rooted::directory_gate::Gate::new(4)),
     })
@@ -843,4 +847,190 @@ fn reduced_scans_finish_with_idle_workers_waiting_on_the_queue() {
             0
         );
     }
+}
+
+/// List what `selections` beneath `base` select, as `syq mv` does before
+/// its copy, run `change`, and then remove only what the listing holds.
+fn list_then_remove(
+    base: &std::path::Path,
+    selections: &[NativeRemoveSelection],
+    change: impl FnOnce(),
+) -> Vec<NativeRemoveOutcome> {
+    let run = |dry_run: bool, listed: Option<Arc<Listed>>| {
+        let mut outcomes = Vec::new();
+        remove_listed(
+            Some(base.as_os_str().as_bytes()),
+            None,
+            selections,
+            false,
+            dry_run,
+            2,
+            listed,
+            &mut |_| Ok(()),
+            &mut |batch| {
+                outcomes.extend(batch);
+                Ok(())
+            },
+        )
+        .unwrap();
+        outcomes
+    };
+    let mut listed = Listed::default();
+    for outcome in run(true, None) {
+        if outcome.disposition == NativeRemoveDisposition::WouldRemove {
+            listed.insert(
+                outcome
+                    .listed_key
+                    .expect("a dry run keys what it would remove"),
+            );
+        }
+    }
+    change();
+    let outcomes = run(false, Some(Arc::new(listed)));
+    assert!(outcomes
+        .iter()
+        .all(|outcome| outcome.disposition != NativeRemoveDisposition::Failed));
+    outcomes
+}
+
+fn kept(outcomes: &[NativeRemoveOutcome]) -> Vec<String> {
+    let mut kept = outcomes
+        .iter()
+        .filter(|outcome| outcome.disposition == NativeRemoveDisposition::Kept)
+        .map(|outcome| String::from_utf8_lossy(&outcome.path).into_owned())
+        .collect::<Vec<_>>();
+    kept.sort();
+    kept
+}
+
+/// A removal limited to an earlier listing removes what the listing holds
+/// and keeps what was created since: a new file and the directories that
+/// hold it, a new directory whole, a named entry that did not exist, and an
+/// entry replaced by one of the other kind. An entry removed meanwhile is
+/// simply gone.
+#[test]
+fn a_listed_removal_keeps_entries_created_since_the_listing() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let base = temp.path();
+    for path in [
+        "tree/a",
+        "tree/sub/b",
+        "tree/sub/deeper/c",
+        "tree/swap",
+        "tree/gone",
+        "alone",
+        "contents/x",
+    ] {
+        let path = base.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"data").unwrap();
+    }
+    fs::create_dir(base.join("tree/empty")).unwrap();
+    let selections = [
+        selector(b"tree", NativeRemoveKind::Directory),
+        selector(b"alone", NativeRemoveKind::Any),
+        selector(b"later", NativeRemoveKind::Any),
+        selector(b"contents", NativeRemoveKind::Contents),
+    ];
+    let outcomes = list_then_remove(base, &selections, || {
+        fs::write(base.join("tree/sub/new"), b"new").unwrap();
+        fs::create_dir(base.join("tree/fresh")).unwrap();
+        fs::write(base.join("tree/fresh/f"), b"new").unwrap();
+        fs::remove_file(base.join("tree/swap")).unwrap();
+        fs::create_dir(base.join("tree/swap")).unwrap();
+        fs::remove_file(base.join("tree/gone")).unwrap();
+        fs::write(base.join("later"), b"new").unwrap();
+        fs::write(base.join("contents/y"), b"new").unwrap();
+    });
+    assert_eq!(
+        kept(&outcomes),
+        [
+            "contents/y",
+            "later",
+            "tree/fresh",
+            "tree/sub/new",
+            "tree/swap"
+        ]
+    );
+    for gone in [
+        "tree/a",
+        "tree/sub/b",
+        "tree/sub/deeper",
+        "tree/empty",
+        "alone",
+        "contents/x",
+    ] {
+        assert!(!base.join(gone).exists(), "{gone}");
+    }
+    for stays in [
+        "tree/sub/new",
+        "tree/fresh/f",
+        "tree/swap",
+        "later",
+        "contents/y",
+    ] {
+        assert!(base.join(stays).exists(), "{stays}");
+    }
+}
+
+/// An entry that another took the place of after the listing is not the
+/// one listed, even when its name and kind match: a symlink replaced by a
+/// file, a directory by a new directory, a file by a new file, and a named
+/// symlink or directory. A file edited in place is the same entry, and goes.
+#[test]
+fn a_listed_removal_keeps_entries_replaced_since_the_listing() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let base = temp.path();
+    for path in [
+        "tree/edited",
+        "tree/renewed",
+        "tree/redone/old",
+        "tree/plain",
+        "named-dir/old",
+    ] {
+        let path = base.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"data").unwrap();
+    }
+    symlink("plain", base.join("tree/link")).unwrap();
+    symlink("tree", base.join("named-link")).unwrap();
+    let selections = [
+        selector(b"tree", NativeRemoveKind::Directory),
+        selector(b"named-link", NativeRemoveKind::Any),
+        selector(b"named-dir", NativeRemoveKind::Directory),
+    ];
+    let outcomes = list_then_remove(base, &selections, || {
+        fs::write(base.join("tree/edited"), b"edited in place").unwrap();
+        fs::remove_file(base.join("tree/link")).unwrap();
+        fs::write(base.join("tree/link"), b"a file now").unwrap();
+        // A new name first, so the new file cannot reuse the old inode.
+        fs::write(base.join("tree/renewed.new"), b"new").unwrap();
+        fs::rename(base.join("tree/renewed.new"), base.join("tree/renewed")).unwrap();
+        fs::create_dir(base.join("tree/redone.new")).unwrap();
+        fs::write(base.join("tree/redone.new/new"), b"new").unwrap();
+        fs::remove_dir_all(base.join("tree/redone")).unwrap();
+        fs::rename(base.join("tree/redone.new"), base.join("tree/redone")).unwrap();
+        fs::remove_file(base.join("named-link")).unwrap();
+        fs::write(base.join("named-link"), b"a file now").unwrap();
+        fs::create_dir(base.join("named-dir.new")).unwrap();
+        fs::remove_dir_all(base.join("named-dir")).unwrap();
+        fs::rename(base.join("named-dir.new"), base.join("named-dir")).unwrap();
+    });
+    assert_eq!(
+        kept(&outcomes),
+        [
+            "named-dir",
+            "named-link",
+            "tree/link",
+            "tree/redone",
+            "tree/renewed"
+        ]
+    );
+    assert!(!base.join("tree/edited").exists());
+    assert!(!base.join("tree/plain").exists());
+    assert_eq!(fs::read(base.join("tree/link")).unwrap(), b"a file now");
+    assert_eq!(fs::read(base.join("tree/renewed")).unwrap(), b"new");
+    assert_eq!(fs::read(base.join("tree/redone/new")).unwrap(), b"new");
+    assert_eq!(fs::read(base.join("named-link")).unwrap(), b"a file now");
+    assert!(base.join("named-dir").is_dir());
 }

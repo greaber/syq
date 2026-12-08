@@ -38,10 +38,47 @@ use std::sync::{mpsc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const RMDIR_RETRIES: usize = 3;
+
 // Share short sibling batches as copying does. Large files remain separate
 // jobs: their block reclamation can run outside the directory's inode lock.
 const LEAF_BATCH_FILES: usize = 64;
 const LEAF_BATCH_BYTES: u64 = 128 << 10;
+
+/// The entries a removal may take, listed before something else ran (for
+/// `syq mv`, before its copy): any other entry was created or replaced
+/// since and is kept, and so is every directory that then still holds
+/// something. Each entry is the `listed_key` a dry run reported for it.
+#[derive(Debug, Default)]
+pub(crate) struct Listed(std::collections::HashSet<[u8; 16]>);
+
+/// An entry's key in a `Listed`: a hash of its path, as removal outcomes
+/// spell it, and of the device, inode and file type it had. A file edited
+/// in place keeps its key; an entry replaced by another, such as a symlink
+/// by a file or a directory by a new directory, counts as new.
+fn listed_key(identity: Identity, path: &[u8]) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&identity.dev.to_le_bytes());
+    hasher.update(&identity.ino.to_le_bytes());
+    hasher.update(&identity.file_type.to_le_bytes());
+    hasher.update(path);
+    let mut key = [0; 16];
+    key.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    key
+}
+
+impl Listed {
+    pub(crate) fn insert(&mut self, key: [u8; 16]) {
+        self.0.insert(key);
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &[u8; 16]> {
+        self.0.iter()
+    }
+
+    fn holds(&self, identity: Identity, path: &[u8]) -> bool {
+        self.0.contains(&listed_key(identity, path))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Identity {
@@ -385,6 +422,10 @@ struct DirectoryJob {
     retries: AtomicUsize,
     descendant_failed: AtomicBool,
     partials_only: bool,
+    /// The listing this removal is limited to, if any.
+    listed: Option<Arc<Listed>>,
+    /// Something beneath it is kept, so it stays too.
+    descendant_kept: AtomicBool,
     #[cfg(target_os = "linux")]
     leaves: Arc<crate::rooted::directory_gate::Gate>,
 }
@@ -440,11 +481,24 @@ fn failed_outcome(
         disposition: NativeRemoveDisposition::Failed,
         attempts: Some(attempts),
         failure: Some(removal_failure(error)),
+        listed_key: None,
     }
 }
 
 fn endpoint_failure(error: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(crate::fsops::wire_error(&error))
+}
+
+fn kept_outcome(selector: u64, path: PathBytes, kind: Kind) -> NativeRemoveOutcome {
+    NativeRemoveOutcome {
+        selector,
+        path,
+        kind: Some(kind),
+        disposition: NativeRemoveDisposition::Kept,
+        attempts: None,
+        failure: None,
+        listed_key: None,
+    }
 }
 
 fn removal_outcome(
@@ -461,6 +515,23 @@ fn removal_outcome(
         disposition,
         attempts,
         failure: None,
+        listed_key: None,
+    }
+}
+
+/// A dry run's outcome for `identity` at `path`, with the key that limits a
+/// later removal to that same entry.
+fn would_remove(selector: u64, path: PathBytes, identity: Identity) -> NativeRemoveOutcome {
+    let listed_key = Some(listed_key(identity, &path));
+    NativeRemoveOutcome {
+        listed_key,
+        ..removal_outcome(
+            selector,
+            path,
+            identity.kind(),
+            NativeRemoveDisposition::WouldRemove,
+            None,
+        )
     }
 }
 
@@ -472,6 +543,34 @@ pub(crate) fn remove(
     follow_symlinks: bool,
     dry_run: bool,
     workers: usize,
+    trace: &mut dyn FnMut(Vec<String>) -> Result<()>,
+    sink: &mut dyn FnMut(Vec<NativeRemoveOutcome>) -> Result<()>,
+) -> Result<()> {
+    remove_listed(
+        cwd,
+        root,
+        selections,
+        follow_symlinks,
+        dry_run,
+        workers,
+        None,
+        trace,
+        sink,
+    )
+}
+
+/// `remove`, limited to the entries in `listed` when it is given: others,
+/// created since the listing, are reported as kept, and a directory is
+/// removed only when nothing in it is kept.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn remove_listed(
+    cwd: Option<&[u8]>,
+    root: Option<&[u8]>,
+    selections: &[NativeRemoveSelection],
+    follow_symlinks: bool,
+    dry_run: bool,
+    workers: usize,
+    listed: Option<Arc<Listed>>,
     trace: &mut dyn FnMut(Vec<String>) -> Result<()>,
     sink: &mut dyn FnMut(Vec<NativeRemoveOutcome>) -> Result<()>,
 ) -> Result<()> {
@@ -507,6 +606,7 @@ pub(crate) fn remove(
                 disposition: NativeRemoveDisposition::Missing,
                 attempts: None,
                 failure: None,
+                listed_key: None,
             }),
             selected => {
                 let kind = match &selected {
@@ -521,6 +621,7 @@ pub(crate) fn remove(
                     disposition: NativeRemoveDisposition::Resolved,
                     attempts: None,
                     failure: None,
+                    listed_key: None,
                 });
                 resolved.push(selected);
             }
@@ -530,6 +631,34 @@ pub(crate) fn remove(
         trace(traces)?;
     }
     sink(selection_outcomes)?;
+
+    // A named entry or directory that the listing does not hold was created
+    // or replaced since: keep it whole. A `--srcs-in` directory stays
+    // anyway; what it holds is checked as it is scanned.
+    if let Some(listed) = &listed {
+        let mut kept = Vec::new();
+        resolved.retain(|selected| {
+            let (selector, label, identity) = match selected {
+                ResolvedSelection::Leaf(leaf) => (leaf.selector, &leaf.label, leaf.name.identity),
+                ResolvedSelection::Directory(PinnedDirectory {
+                    selector,
+                    label,
+                    name: Some(name),
+                    remove_selected_directory: true,
+                    ..
+                }) => (*selector, label, name.identity),
+                _ => return true,
+            };
+            if listed.holds(identity, label) {
+                return true;
+            }
+            kept.push(kept_outcome(selector, label.clone(), identity.kind()));
+            false
+        });
+        if !kept.is_empty() {
+            sink(kept)?;
+        }
+    }
 
     let tasks = resolved.into_iter().map(|selected| match selected {
         ResolvedSelection::Missing => unreachable!(),
@@ -544,6 +673,8 @@ pub(crate) fn remove(
                 .flatten(),
             label: directory.label,
             parent: None,
+            listed: listed.clone(),
+            descendant_kept: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             leaves: Arc::new(crate::rooted::directory_gate::Gate::new(4)),
             remaining: AtomicUsize::new(1),
@@ -626,13 +757,7 @@ fn process_leaf(pool: &Pool, leaf: PinnedLeaf) -> bool {
     } = leaf;
     let kind = name.identity.kind();
     let outcome = if pool.dry_run {
-        removal_outcome(
-            selector,
-            label,
-            kind,
-            NativeRemoveDisposition::WouldRemove,
-            None,
-        )
+        would_remove(selector, label, name.identity)
     } else {
         match remove_pinned(&name, None) {
             Ok(RemovePinnedOutcome::Removed) => removal_outcome(
@@ -729,6 +854,14 @@ fn scan_directory(pool: &Arc<Pool>, job: Arc<DirectoryJob>) {
         {
             continue;
         }
+        if let Some(listed) = &job.listed {
+            let label = join_label(&job.label, &component);
+            if !listed.holds(identity, &label) {
+                job.descendant_kept.store(true, Ordering::SeqCst);
+                pool.outcome(kept_outcome(job.selector, label, identity.kind()));
+                continue;
+            }
+        }
         let name = match component_cstring(&component) {
             Ok(name) => name,
             Err(error) => {
@@ -779,6 +912,8 @@ fn scan_directory(pool: &Arc<Pool>, job: Arc<DirectoryJob>) {
                     removal: (!job.partials_only).then_some(pinned),
                     label,
                     parent: Some(job.clone()),
+                    listed: job.listed.clone(),
+                    descendant_kept: AtomicBool::new(false),
                     #[cfg(target_os = "linux")]
                     leaves: Arc::new(crate::rooted::directory_gate::Gate::new(4)),
                     remaining: AtomicUsize::new(1),
@@ -823,7 +958,13 @@ fn finish_directory(pool: &Arc<Pool>, job: Arc<DirectoryJob>) {
         abandon_directory(pool, &job);
         return;
     }
-    let Some(removal) = &job.removal else {
+    let kept = job.descendant_kept.load(Ordering::SeqCst);
+    if kept {
+        if let Some(parent) = &job.parent {
+            parent.descendant_kept.store(true, Ordering::SeqCst);
+        }
+    }
+    let Some(removal) = job.removal.as_ref().filter(|_| !kept) else {
         finish_parent(pool, &job, job.descendant_failed.load(Ordering::SeqCst));
         return;
     };
@@ -833,21 +974,25 @@ fn finish_directory(pool: &Arc<Pool>, job: Arc<DirectoryJob>) {
         remove_pinned(removal, Some(&job.directory))
     };
     match result {
+        Ok(_) if pool.dry_run => {
+            pool.outcome(would_remove(
+                job.selector,
+                job.label.clone(),
+                removal.identity,
+            ));
+            finish_parent(pool, &job, job.descendant_failed.load(Ordering::SeqCst));
+        }
         Ok(outcome) => {
-            let disposition = if pool.dry_run {
-                NativeRemoveDisposition::WouldRemove
-            } else {
-                match outcome {
-                    RemovePinnedOutcome::Removed => NativeRemoveDisposition::Removed,
-                    RemovePinnedOutcome::AlreadyAbsent => NativeRemoveDisposition::AlreadyAbsent,
-                }
+            let disposition = match outcome {
+                RemovePinnedOutcome::Removed => NativeRemoveDisposition::Removed,
+                RemovePinnedOutcome::AlreadyAbsent => NativeRemoveDisposition::AlreadyAbsent,
             };
             pool.outcome(removal_outcome(
                 job.selector,
                 job.label.clone(),
                 Kind::Dir,
                 disposition,
-                (!pool.dry_run).then(|| job.retries.load(Ordering::SeqCst) as u64 + 1),
+                Some(job.retries.load(Ordering::SeqCst) as u64 + 1),
             ));
             finish_parent(pool, &job, job.descendant_failed.load(Ordering::SeqCst));
         }

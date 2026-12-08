@@ -51,7 +51,8 @@ def main():
     if timeout <= 0 or not math.isfinite(timeout):
         raise ValueError('SYQ_S3_TEST_TIMEOUT must be positive and finite')
     groups = [['fast'], ['check', 'selection', 'expressions', 'remove', 'prune', 'directories',
-                         'fast-provider', 'streams', 'server-copy', 'listing', 'enumeration'],
+                         'fast-provider', 'streams', 'server-copy', 'listing', 'enumeration',
+                         'mv'],
               ['outage']]
     children = []
     started = time.monotonic()

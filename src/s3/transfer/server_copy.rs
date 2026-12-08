@@ -66,11 +66,13 @@ fn checksums_could_decide(source: &Object, old: &Object) -> bool {
 /// Whether an existing destination object holds the source's contents.
 /// Syq's own whole-file hashes decide when both objects carry one of the same
 /// kind. Otherwise the first full-object checksum the provider reports for
-/// both, SHA-256 or else CRC64NVME, decides. Otherwise equal ETags count, and
-/// so does `quick_check`: matching stored size and modification time.
+/// both, SHA-256 or else CRC64NVME, decides. Otherwise equal ETags count,
+/// unless `etags` is false, and so does `quick_check`: matching stored size
+/// and modification time.
 fn same_contents(
     (source, source_head): (&Object, &HeadObjectOutput),
     (old, old_head): (&Object, &HeadObjectOutput),
+    etags: bool,
     quick_check: bool,
 ) -> bool {
     if source.kind() != old.kind() || source.size != old.size {
@@ -90,7 +92,7 @@ fn same_contents(
             return a == b;
         }
     }
-    source.etag == old.etag || quick_check
+    (etags && source.etag == old.etag) || quick_check
 }
 
 fn copy_destination_key(job: &Download) -> std::borrow::Cow<'_, str> {
@@ -455,6 +457,10 @@ impl Engine {
             matching_contents = same_contents(
                 (&source, rechecked.as_ref().unwrap_or(&source_head)),
                 (old, old_head),
+                // An ETag is the provider's tag for one object, which other
+                // services need not derive from its contents alone; a move
+                // deletes the source on the strength of the match.
+                !self.args.moving,
                 !self.args.checksum
                     && source.metadata.is_some()
                     && old.metadata.is_some()
@@ -1053,7 +1059,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                same_contents((&source.0, &source.1), (&old.0, &old.1), quick),
+                same_contents((&source.0, &source.1), (&old.0, &old.1), true, quick),
                 same,
                 "{case}"
             );
@@ -1063,7 +1069,22 @@ mod tests {
         assert!(!same_contents(
             (&larger, &none),
             (&object("a", blake3("h")), &none),
+            true,
             true
+        ));
+        // A move counts no ETag, only a hash or checksum, as proof.
+        let etag_only = (object("a", None), none.clone());
+        assert!(!same_contents(
+            (&etag_only.0, &etag_only.1),
+            (&etag_only.0, &etag_only.1),
+            false,
+            false
+        ));
+        assert!(same_contents(
+            (&object("a", None), &sha("x")),
+            (&object("b", None), &sha("x")),
+            false,
+            false
         ));
         // Checksums are worth asking for only when they could decide.
         assert!(checksums_could_decide(

@@ -315,6 +315,22 @@ pub trait Conn: Send {
         trace: &mut dyn FnMut(Vec<String>) -> Result<()>,
         sink: &mut dyn FnMut(Vec<NativeRemoveOutcome>) -> Result<()>,
     ) -> Result<()>;
+    /// `native_remove`, limited to the entries in `listed`: entries created
+    /// since the listing are kept, and so are directories that hold them.
+    #[allow(clippy::too_many_arguments)]
+    fn native_remove_listed(
+        &mut self,
+        _cwd: Option<&[u8]>,
+        _root: Option<&[u8]>,
+        _selections: &[NativeRemoveSelection],
+        _follow_symlinks: bool,
+        _workers: usize,
+        _listed: std::sync::Arc<crate::native_rm::Listed>,
+        _trace: &mut dyn FnMut(Vec<String>) -> Result<()>,
+        _sink: &mut dyn FnMut(Vec<NativeRemoveOutcome>) -> Result<()>,
+    ) -> Result<()> {
+        bail!("this connection cannot limit a removal to a listing")
+    }
 }
 
 /// Restore an ordinary range's request/reply boundary after an operation
@@ -1772,6 +1788,46 @@ impl Conn for RemoteConn {
             dry_run,
             workers,
         })?;
+        self.native_remove_outcomes(trace, sink)
+    }
+
+    fn native_remove_listed(
+        &mut self,
+        cwd: Option<&[u8]>,
+        root: Option<&[u8]>,
+        selections: &[NativeRemoveSelection],
+        follow_symlinks: bool,
+        workers: usize,
+        listed: std::sync::Arc<crate::native_rm::Listed>,
+        trace: &mut dyn FnMut(Vec<String>) -> Result<()>,
+        sink: &mut dyn FnMut(Vec<NativeRemoveOutcome>) -> Result<()>,
+    ) -> Result<()> {
+        // A quarter of a metadata frame per request.
+        let keys = listed.keys().copied().collect::<Vec<_>>();
+        for chunk in keys.chunks(128 << 10) {
+            self.send_expecting_ok(
+                Request::NativeRemoveListing(chunk.to_vec()),
+                "send the removal listing",
+            )?;
+        }
+        drop(keys);
+        self.send(Request::NativeRemoveListed {
+            cwd: cwd.map(<[u8]>::to_vec),
+            root: root.map(<[u8]>::to_vec),
+            selections: selections.to_vec(),
+            follow_symlinks,
+            workers,
+        })?;
+        self.native_remove_outcomes(trace, sink)
+    }
+}
+
+impl RemoteConn {
+    fn native_remove_outcomes(
+        &mut self,
+        trace: &mut dyn FnMut(Vec<String>) -> Result<()>,
+        sink: &mut dyn FnMut(Vec<NativeRemoveOutcome>) -> Result<()>,
+    ) -> Result<()> {
         loop {
             match self.recv()? {
                 Response::NativeRemoveTrace(messages) => trace(messages)?,

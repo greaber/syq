@@ -15,7 +15,7 @@ use crate::results::{
     RemovalRecord, ResultsWriter, RmResultRecord, RunMode, SelectionResultRecord,
 };
 use crate::transfer::{connect_ctl, endpoint, io_os_kind, wire_os_kind};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
@@ -28,9 +28,108 @@ struct RemovalSummary {
     entries_already_absent: u64,
     entries_failed: u64,
     errors: u64,
+    /// Entries `--move-fd` kept because its listing did not hold them.
+    kept: Kept,
+}
+
+/// Entries that a `--move-fd` removal kept: created in the sources while
+/// `syq mv` copied them, so that the copy may not have taken them.
+#[derive(Default)]
+pub(crate) struct Kept {
+    count: u64,
+    /// The first few, to name.
+    paths: Vec<Vec<u8>>,
+}
+
+impl Kept {
+    const NAMED: usize = 20;
+
+    pub(crate) fn add(&mut self, path: &[u8]) {
+        self.count += 1;
+        if self.paths.len() < Self::NAMED {
+            self.paths.push(path.to_vec());
+        }
+    }
+
+    /// Say what was kept, for `syq mv`, whose removal this is.
+    pub(crate) fn report(&self, quiet: bool) {
+        if self.count == 0 || quiet {
+            return;
+        }
+        let mut message = format!(
+            "syq mv: kept {} {} added to the sources during the copy, and the directories holding them:",
+            commas(self.count),
+            if self.count == 1 { "entry" } else { "entries" }
+        );
+        for path in &self.paths {
+            message.push_str("\n  ");
+            message.push_str(&String::from_utf8_lossy(path));
+        }
+        if self.count > self.paths.len() as u64 {
+            message.push_str(&format!(
+                "\n  and {} more",
+                commas(self.count - self.paths.len() as u64)
+            ));
+        }
+        crate::output::diagnostic!("{message}");
+    }
+}
+
+/// `rm --move-fd`'s side of the exchange with `syq mv`: say that the
+/// listing is complete, then wait for word that the copy took everything.
+/// Returns whether to remove; a closed socket or anything other than `R`
+/// means no.
+pub(crate) fn listed_then_wait(fd: i32) -> Result<bool> {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+    // SAFETY: `syq mv` passed this descriptor to this process for this
+    // exchange alone; nothing else here uses or closes it.
+    let mut socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    hold_move_for_test("listing")?;
+    socket
+        .write_all(b"L")
+        .context("tell syq mv the listing is done")?;
+    let mut answer = [0u8; 1];
+    loop {
+        match socket.read(&mut answer) {
+            Ok(1) if answer == *b"R" => {
+                hold_move_for_test("removal")?;
+                return Ok(true);
+            }
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error).context("wait for syq mv's copy"),
+        }
+    }
+}
+
+/// Hold `rm --move-fd` before it reports its listing (`listing`) or before
+/// it removes anything (`removal`), when tests ask for that phase.
+#[cfg(debug_assertions)]
+fn hold_move_for_test(phase: &str) -> Result<()> {
+    if std::env::var_os("SYQ_TEST_HOLD_MOVE_REMOVAL").is_none_or(|held| held != phase) {
+        return Ok(());
+    }
+    crate::fsops::test_race_barrier(
+        "SYQ_TEST_MOVE_REMOVAL_READY_FILE",
+        "SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE",
+        phase,
+    )
+}
+
+#[cfg(not(debug_assertions))]
+fn hold_move_for_test(_phase: &str) -> Result<()> {
+    Ok(())
 }
 
 pub fn run(mut args: Args) -> Result<i32> {
+    let listed = match args.move_fd {
+        Some(fd) => match list_for_move(&args, fd)? {
+            Some(listed) => Some(listed),
+            None => return Ok(0),
+        },
+        None => None,
+    };
     let selectors_total = args.locations.len() as u64;
     let remote = args
         .locations
@@ -51,7 +150,13 @@ pub fn run(mut args: Args) -> Result<i32> {
     let ticker = progress.spawn_ticker();
     let mut summary = RemovalSummary::default();
 
-    let outcome = run_remove(&mut args, &progress, results.as_deref(), &mut summary);
+    let outcome = run_remove(
+        &mut args,
+        &progress,
+        results.as_deref(),
+        &mut summary,
+        listed,
+    );
     progress.stop();
     if let Some(ticker) = ticker {
         let _ = ticker.join();
@@ -79,6 +184,7 @@ pub fn run(mut args: Args) -> Result<i32> {
             if !args.quiet {
                 print_summary(&args, &progress, &summary);
             }
+            summary.kept.report(args.quiet);
             Ok(exit_code)
         }
         Err(error) => {
@@ -124,6 +230,9 @@ fn print_summary(args: &Args, progress: &Progress, summary: &RemovalSummary) {
     if summary.entries_failed > 0 {
         details.push(format!("{} errors", commas(summary.entries_failed)));
     }
+    if summary.kept.count > 0 {
+        details.push(format!("{} kept", commas(summary.kept.count)));
+    }
     crate::output::human_stdout!(
         "syq: {} {} entries in {}{}",
         if args.dry_run {
@@ -141,12 +250,68 @@ fn print_summary(args: &Args, progress: &Progress, summary: &RemovalSummary) {
     );
 }
 
-fn run_remove(
-    args: &mut Args,
-    progress: &Arc<Progress>,
-    results: Option<&ResultsWriter>,
-    summary: &mut RemovalSummary,
-) -> Result<()> {
+/// For `rm --move-fd`: list what the selectors select now, as a dry run
+/// would remove it, then wait for `syq mv`'s copy. None when the move gave
+/// up, so nothing is to be removed. A part of the sources that cannot be
+/// listed fails the move before its copy starts.
+fn list_for_move(args: &Args, fd: i32) -> Result<Option<Arc<crate::native_rm::Listed>>> {
+    let mut listed = crate::native_rm::Listed::default();
+    let mut unlisted = 0u64;
+    {
+        let (endpoint, selections) = endpoint_and_selections(args)?;
+        let mut connection = connect_ctl(&endpoint, args)?;
+        connection.native_remove(
+            args.native_rm_cwd.as_deref(),
+            args.native_rm_root.as_deref(),
+            &selections,
+            args.follows_native_source_paths(),
+            true,
+            workers(args),
+            &mut |_| Ok(()),
+            &mut |outcomes| {
+                for outcome in outcomes {
+                    match (outcome.disposition, outcome.listed_key) {
+                        (NativeRemoveDisposition::WouldRemove, Some(key)) => listed.insert(key),
+                        (NativeRemoveDisposition::Failed, _) => {
+                            unlisted += 1;
+                            let message = outcome
+                                .failure
+                                .as_ref()
+                                .map_or("unknown error", |failure| &failure.error.message);
+                            crate::output::diagnostic!(
+                                "syq: list {:?}: {message}",
+                                String::from_utf8_lossy(&outcome.path)
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            },
+        )?;
+    }
+    if unlisted > 0 {
+        bail!(
+            "could not list {} {} of the sources",
+            commas(unlisted),
+            if unlisted == 1 { "entry" } else { "entries" }
+        );
+    }
+    // The copy can take hours: wait without holding the connection.
+    Ok(listed_then_wait(fd)?.then(|| Arc::new(listed)))
+}
+
+fn workers(args: &Args) -> usize {
+    if args.connections_default {
+        0
+    } else {
+        args.connections
+    }
+}
+
+fn endpoint_and_selections(
+    args: &Args,
+) -> Result<(crate::conn::Endpoint, Vec<NativeRemoveSelection>)> {
     let locs = &args.locations;
     for location in locs {
         if !location.same_host(&locs[0]) {
@@ -173,39 +338,65 @@ fn run_remove(
             },
         })
         .collect::<Vec<_>>();
+    Ok((endpoint, selections))
+}
+
+fn run_remove(
+    args: &mut Args,
+    progress: &Arc<Progress>,
+    results: Option<&ResultsWriter>,
+    summary: &mut RemovalSummary,
+    listed: Option<Arc<crate::native_rm::Listed>>,
+) -> Result<()> {
+    let (endpoint, selections) = endpoint_and_selections(args)?;
     let mut connection = connect_ctl(&endpoint, args)?;
     let verbose = !args.quiet && args.verbose > 0;
     let trace_resolution = !args.quiet && args.verbose > 1;
 
-    connection.native_remove(
+    let mut trace = |messages: Vec<String>| {
+        if trace_resolution {
+            for message in messages {
+                progress.println(&format!("syq: resolve: {message}"));
+            }
+        }
+        Ok(())
+    };
+    let mut sink = |outcomes: Vec<NativeRemoveOutcome>| {
+        for outcome in outcomes {
+            record_outcome(outcome, verbose, progress, results, summary);
+        }
+        if results.is_some_and(ResultsWriter::is_dead) {
+            bail!("--results stream became unavailable; stopping native removal");
+        }
+        Ok(())
+    };
+    let (cwd, root) = (
         args.native_rm_cwd.as_deref(),
         args.native_rm_root.as_deref(),
-        &selections,
-        args.follows_native_source_paths(),
-        args.dry_run,
-        if args.connections_default {
-            0
-        } else {
-            args.connections
-        },
-        &mut |messages| {
-            if trace_resolution {
-                for message in messages {
-                    progress.println(&format!("syq: resolve: {message}"));
-                }
-            }
-            Ok(())
-        },
-        &mut |outcomes| {
-            for outcome in outcomes {
-                record_outcome(outcome, verbose, progress, results, summary);
-            }
-            if results.is_some_and(ResultsWriter::is_dead) {
-                bail!("--results stream became unavailable; stopping native removal");
-            }
-            Ok(())
-        },
-    )
+    );
+    let follow = args.follows_native_source_paths();
+    match listed {
+        Some(listed) => connection.native_remove_listed(
+            cwd,
+            root,
+            &selections,
+            follow,
+            workers(args),
+            listed,
+            &mut trace,
+            &mut sink,
+        ),
+        None => connection.native_remove(
+            cwd,
+            root,
+            &selections,
+            follow,
+            args.dry_run,
+            workers(args),
+            &mut trace,
+            &mut sink,
+        ),
+    }
 }
 
 fn record_outcome(
@@ -284,6 +475,7 @@ fn record_outcome(
                 });
             }
         }
+        NativeRemoveDisposition::Kept => summary.kept.add(&outcome.path),
         NativeRemoveDisposition::Failed => {
             summary.entries_failed += 1;
             summary.errors += 1;

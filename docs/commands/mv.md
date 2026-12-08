@@ -1,0 +1,212 @@
+# syq mv
+
+Move files, directories, and symlinks between local paths, SSH servers, and S3
+buckets. Sources, placement, and most options work as in [`syq cp`](cp.md).
+
+```sh
+syq mv report.txt --into archive
+syq mv photos --to nas --into /backup
+syq mv --from s3://bucket --src-dir runs/42 --into results
+```
+
+## How syq moves
+
+When the sources and the destination are on the same local filesystem and
+nothing exists yet at a destination name, syq renames each source. A rename
+takes no time and keeps everything about the entry, including its inode.
+
+Otherwise syq copies the sources as `syq cp` would and then removes them as
+[`syq rm`](rm.md) would. Before the copy starts, syq notes what the sources
+hold, and afterwards it removes only those entries; if it cannot read part of
+the sources, it stops before copying anything. It removes nothing unless the
+whole copy succeeded:
+a failed file, a refused file, or an entry the copy left out, such as a named
+pipe without `--copy-metadata=specials`, keeps every source where it was, and
+the command fails. Fix the problem and run the same command again; files that
+already reached the destination are not copied again. `--dry-run` previews the
+copy and the removal without changing anything. Interrupting `syq mv`, with
+Ctrl-C or a signal such as SIGTERM, stops the copy or removal it is running
+too; an interrupted copy removes nothing.
+
+The copy keeps what `syq cp` keeps: contents, modification times, and the
+permission bits of new files. Unlike GNU `mv`, it leaves out owners, extended
+attributes, ACLs, and hard links between the moved files unless you ask for
+them, for example with `--copy-metadata=ownership,xattrs,acls,hardlinks`; see
+[Copy metadata](../copy-files.md#preserve-metadata).
+
+A destination file that already exists counts as copied only if its contents
+match, as with `--hash`, because a match of size and modification time is not
+enough once the source is gone. Between two places in S3, where the provider
+copies objects without syq reading them, the match has to come from what the
+provider stores: syq's own hash or a whole-object checksum. An equal ETag is
+not enough. Otherwise the object is copied again. Copying into a new
+destination reads nothing extra.
+
+`--srcs-in DIR` moves what the directory holds and leaves the empty directory.
+To move a symlink itself, name it with `--src-non-dir`; other selectors refuse
+it. With `--follow-src`, syq copies what the link names and then removes the
+link, leaving the file or directory it names where it was.
+
+Files and directories added to the sources while the copy runs, or replaced on a
+filesystem with a different file type or inode, stay where they are, and so does
+every directory that holds one; syq lists them when it finishes. The copy may or
+may not have taken them. A file changed in place during the copy, a same-kind
+filesystem replacement that reuses the same inode, or an S3 object overwritten
+at the same key is still removed, so don't change files while a move runs.
+
+Moving objects out of a versioned S3 bucket leaves their earlier versions in
+the bucket, where they are still stored and billed until you delete them.
+
+<!-- CLI: mv -->
+```text
+syq mv [OPTIONS] SOURCE... PLACEMENT
+```
+
+## Sources and filtering
+
+| Argument / option | Meaning |
+|---|---|
+| `--from <ENDPOINT>` | Source endpoint ([USER@]HOST[:PORT] or s3://BUCKET); omitted means local |
+| `-C, --cwd <DIR>` | Resolve relative source paths from DIR |
+| `--root <DIR>` | Resolve source paths inside DIR and refuse any that lead outside it |
+| `--src <PATH>` | Select a named source object (repeatable) |
+| `--srcs-in <DIR>` | Select a directory's contents (repeatable) |
+| `--src-non-dir <PATH>` | Select a named non-directory source object, such as a symlink itself (repeatable) |
+| `--src-dir <DIR>` | Select a named source directory (repeatable) |
+| `--src-non-dirs <PATH>...` | Select several named non-directory source objects |
+| `--src-dirs <DIR>...` | Select several named source directories |
+| `--srcs <PATH>...` | Select several named source objects |
+| `[PATH]...` | Named source objects (shorthand for --src) |
+
+## Destination and mapping
+
+| Argument / option | Meaning |
+|---|---|
+| `--to <ENDPOINT>` | Destination SSH endpoint, receiving name (@NAME), or s3://BUCKET; without a placement option, copy into its starting directory (--into .) |
+| `--into <DIR>` | Put selected names inside DIR, creating it if necessary |
+| `--into-new <DIR>` | Put selected names inside DIR, which must not exist |
+| `--into-existing <DIR>` | Put selected names inside an existing directory |
+| `--as <PATH>` | Copy one named source to exactly PATH; a symlink at PATH is not followed |
+| `--as-new <PATH>` | Like --as, but PATH must not exist |
+| `--as-existing <PATH>` | Like --as, but PATH must already exist |
+
+## Updates and deletion
+
+| Argument / option | Meaning |
+|---|---|
+| `--if-exists <POLICY>` | How to handle existing destination files<br><br>Possible values:<br>- error-if-different: Reject detected content differences; trusts matching size and mtime unless --hash is set<br>- error: Report an error for every existing destination file<br>- update: Update contents when they differ and apply requested metadata<br><br>[default: update] |
+| `--in-place <MODE>` | Write files directly at their final names, with no staging file; interruption can leave them incomplete<br><br>Possible values:<br>- new: Only files the copy creates; an existing file is still replaced through a staging file<br>- update: Also existing files that syq can update where they are, writing only what changed; others are replaced. Anyone who has such a file open can read its new contents, and an interruption leaves it partly updated |
+
+## Metadata and symlinks
+
+| Argument / option | Meaning |
+|---|---|
+| `--follow` | Follow symlinks in all the paths you give |
+| `--follow-src` | Follow symlinks in the source paths you give |
+| `--follow-dst` | Follow symlinks in the destination paths you give |
+| `--copy-metadata <FEATURE>` | Match selected source metadata, including on unchanged files (repeatable/comma-separated)<br><br>Possible values:<br>- mtime: Match source modification times<br>- permissions: Preserve permission bits<br>- ownership: Preserve owner and group IDs<br>- specials: Copy device nodes and special files<br>- hardlinks: Preserve hard links between selected regular files<br>- acls: Preserve native Linux or macOS ACLs and permission bits<br>- xattrs: Preserve Linux or macOS extended attributes<br>- atimes: Preserve access times captured before reading<br>- crtimes: Preserve birth times; requires a macOS destination<br>- content-type: Content-Type (S3-to-S3 only)<br>- content-encoding: Content-Encoding (S3-to-S3 only)<br>- content-language: Content-Language (S3-to-S3 only)<br>- content-disposition: Content-Disposition (S3-to-S3 only)<br>- cache-control: Cache-Control (S3-to-S3 only)<br>- expires: Expires (S3-to-S3 only)<br>- website-redirect: Website redirect (S3-to-S3 only)<br>- user-metadata: User metadata, except syq-* keys (S3-to-S3 only)<br>- tags: The complete tag set (S3-to-S3 only)<br>- storage-class: Storage class (S3-to-S3 only) |
+| `--widen-dirs <MODE>` | Which directories you own may briefly get the owner permission the copy needs; each is restored afterwards<br><br>Possible values:<br>- none: Never change directory permissions<br>- rsync: Directories the copy includes, as rsync does, but not the directory it copies into<br>- all: Also the directory the copy goes into and the directories above it<br><br>[default: none] |
+| `--open-noatime` | Request reads without access-time updates; warn and continue if unavailable |
+| `--sparse` | Turn written zero ranges into sparse holes |
+
+## Verification
+
+| Argument / option | Meaning |
+|---|---|
+| `--hash` | Hash existing source and destination files instead of trusting size and modification time |
+| `--hash-or-copy` | Like --hash, but compare only where the transfer strategy reuses blocks (by default, between different machines) and copy other files whole, even if identical |
+| `--integrity-checking <KEY=VALUE,...>` | [Payload checks](../integrity-checking.md) |
+
+## Connections and remote execution
+
+| Argument / option | Meaning |
+|---|---|
+| `--no-compress` | Disable transport compression |
+| `--receiver-max-entries <N>` | Between two servers, refuse a restricted copy that would change more than N destination entries |
+| `--receiver-max-bytes <SIZE>` | Between two servers, refuse a restricted copy that would write more than SIZE bytes of file data |
+| `--auth-from <auto\|ssh\|@NAME\|HOST>` | Whose SSH access to use for servers (default: SYQ_AUTH_FROM, then the saved choice, then auto):<br>- auto: this machine's own, else a receiving machine's approval for a copy with one server<br>- ssh: only this machine's own<br>- @NAME: access approved by that receiving machine; also authorizes S3 copies<br>- HOST: access approved by an SSH authorization provider, a server holding your SSH keys |
+| `--coordinate-at <WHERE>` | Choose which machine runs the copy<br><br>Possible values:<br>- auto: This machine, unless both endpoints are remote; then the source<br>- src: The source endpoint<br>- dst: The destination endpoint<br>- local: This machine, relaying the data through it<br><br>[default: auto] |
+| `--rsh <COMMAND>` | Remote shell command (default: ssh); when set, it controls SSH options and agent forwarding |
+| `--syq-path <PATH>` | Run the remote syq at PATH instead of syq's automatically installed copy |
+| `--no-bootstrap` | Run the syq found in the remote $PATH instead of syq's automatically installed copy |
+| `--no-tcp-encryption` | Send TCP data without encryption or authentication; use only on trusted networks |
+| `--no-tcp` | Send file data through SSH rather than separate TCP data connections |
+| `--tcp-ports <LO-HI>` | Port range that remote machines listen on for TCP data connections<br><br>[default: 47600-47699] |
+| `--tcp-congestion <ALGO>` | Use this congestion-control algorithm for TCP data sockets (Linux only) |
+| `--peer-auth <MODE>` | How the server running the copy logs in to the other server; --rsh takes over this choice<br><br>Possible values:<br>- restricted: Let the other server accept only this copy, through restricted copying (see syq receiver); forwards no agent<br>- broker: Let it use your agent for that host and user, with full access to that account<br>- own-credentials: Forward nothing; it must have its own credentials for the other server<br>- full-agent: Forward your whole SSH agent, as ssh -A does<br><br>[default: restricted] |
+| `--pscope <PATH>` | Use the scope that `syq persist on --ephemeral` created at PATH, with its own connections and settings |
+
+## S3 connection settings
+
+| Argument / option | Meaning |
+|---|---|
+| `--s3-endpoint <URL>` | S3 API endpoint URL (also AWS_ENDPOINT_URL_S3 or AWS_ENDPOINT_URL) |
+| `--s3-region <REGION>` | S3 signing region, used as given (otherwise syq asks AWS where the bucket is) |
+| `--s3-profile <NAME>` | AWS shared configuration/credentials profile |
+| `--s3-header <NAME: VALUE>` | Add a header before signing every S3 request (repeatable; S3-to-S3 metadata/tag overrides are refused) |
+| `--s3-retries <N>` | Retry each S3 request up to N times after a transient failure or throttling, 0..100 (default 10; 0 disables retries) |
+| `--s3-write-header <NAME: VALUE>` | Add a header to S3 requests that create or replace objects (repeatable; S3-to-S3 metadata/tag overrides are refused) |
+| `--s3-directory-markers <MODE>` | Which directories get 0-byte dir/ marker objects on an S3 destination<br><br>Possible values:<br>- all: Create 0-byte dir/ markers for every copied directory (preserves empty directories and directory metadata)<br>- empty: Create 0-byte dir/ markers only for copied directories with no selected entries beneath them (before --if-exists/--copy-if)<br>- none: Create no 0-byte dir/ markers<br><br>[default: all] |
+
+## Performance and resource limits
+
+| Argument / option | Meaning |
+|---|---|
+| `--performance-tuning <KEY=VALUE,...>` | [Workers, request sizes, and copy methods](../tuning.md) |
+| `--transfer-strategy <STRATEGY>` | Choose whether filesystem copies reuse matching blocks of the destination file they replace (default: locality; mounted network filesystems count as local).<br><br>Possible values:<br>- whole-file: Copy selected files without comparing blocks in the final destination<br>- aligned-block: Reuse matching blocks at the same offsets in the corresponding destination file<br>- locality: Whole-file when source and destination are on the same machine, aligned-block when they are on different machines |
+| `--resource-limits <KEY=VALUE,...>` | [Bandwidth and concurrency ceilings](../resource-limits.md) |
+
+## Preview, progress, and results
+
+| Argument / option | Meaning |
+|---|---|
+| `-n, --dry-run` | Preview without changing files; remote setup may still install syq, and requested results files are still written |
+| `-v, --verbose...` | List files with -v; show connection details with -vv |
+| `-q, --quiet` | Suppress non-error messages |
+| `--progress` | Show progress even when stderr is not a terminal |
+| `--no-progress` | Never show the human progress display |
+| `--stats` | Print transfer statistics at the end |
+
+## Help and version
+
+| Argument / option | Meaning |
+|---|---|
+| `-h, --help` | Show common usage and options |
+| `-V, --version` | Print version |
+| `--help-all` | Show all options and details |
+
+<!-- /CLI -->
+
+## Limits
+
+`syq mv` refuses the `syq cp` options that would let the copy pass over a
+source: `--where`, `--copy-if`, `--ignore`, `--ignore-from`, `--mapping`,
+`--prune`, `--prune-before`, and `--if-exists=keep` or `update-if-older`. It
+also refuses `--src-fd`, `--as-fd`, `--results`, `--detach`, and
+`--s3-directory-markers=none`, which would leave empty directories out of the
+bucket and still remove them.
+
+On this machine, syq refuses a move whose destination is a source, lies inside
+one, or contains one, such as `syq mv tree/inner --as tree`: the removal would
+delete what the copy wrote. It also refuses `--follow-src` with a `--src-dir`
+or `--srcs-in` that names a symlink, since the removal could not remove the
+link as a directory, and a destination that uses `..` after a directory that
+does not exist yet, such as `new/../file`.
+
+On S3, name each source with `--src-dir`, `--src-non-dir`, or `--srcs-in`, so
+that syq knows which keys to remove. `--auth-from @NAME` can authorize a move
+into a bucket but not out of one, since listing, copying, and removing the
+sources would each need that machine's approval; copy them with `syq cp` and
+then remove them with `syq rm` instead. A move within one bucket whose source and
+destination overlap is refused, and so is a move within one server; run `mv`
+there instead, for example with [`syq ssh`](ssh.md). Syq counts a server named
+with another user, another port, other letter case, or another spelling of the
+same address, such as `::ffff:192.0.2.1` for `192.0.2.1`, as the same server, but an alias, or a name and an address, hides
+that both ends are the same place, so don't use two names for one server in
+one move.
+
+A source on a server can't be combined with `--rsh`, nor with
+`--coordinate-at dst` and `--peer-auth own-credentials` or `full-agent`: the
+destination server would then reach the source with its own SSH settings,
+possibly as another account than the one syq removes the sources from. A
+receiving machine (`@NAME`) can be a destination but not a source.

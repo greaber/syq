@@ -14,7 +14,9 @@ are left alone.
 
 <a id="more-options"></a>
 
-See [`syq cp`](commands/cp.md) for every option, or run `syq cp --help`.
+See [`syq cp`](commands/cp.md) for every option, or run `syq cp --help`. To
+move files instead, use [`syq mv`](commands/mv.md), which takes the same
+arguments.
 
 ## See where files go
 

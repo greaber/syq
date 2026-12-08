@@ -73,7 +73,8 @@
         "stream-concurrency",
         "results-fd",
         "suppress-summary",
-        "relay-results"
+        "relay-results",
+        "compare-contents"
       ],
       "aliases": {
         "srcs": "src",
@@ -121,7 +122,9 @@
         "s3-version-id"
       ],
       "internal": [
-        "results-fd"
+        "results-fd",
+        "any-kind",
+        "move-fd"
       ],
       "aliases": {
         "srcs": "src",

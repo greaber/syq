@@ -2534,6 +2534,8 @@ impl FsOps {
             | Request::NativeMap(_)
             | Request::NativeFind(_)
             | Request::NativeRemove { .. }
+            | Request::NativeRemoveListing(_)
+            | Request::NativeRemoveListed { .. }
             | Request::CheckOperatorDirectory { .. }
             | Request::CheckOperatorDirectoryAncestry { .. }
             | Request::PrepareDestinationPath { .. }

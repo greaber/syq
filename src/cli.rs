@@ -258,6 +258,11 @@ pub struct Args {
     pub native_rm_root: Option<Vec<u8>>,
     #[arg(skip)]
     pub clean_partials: bool,
+    /// Internal, for `syq mv` (`rm --move-fd`): list the selected entries,
+    /// say so on this descriptor, and wait there for the move's copy; then
+    /// remove only the listed entries.
+    #[arg(skip)]
+    pub move_fd: Option<i32>,
     /// Endpoint-side base for native copy source selectors. Unlike `--root`,
     /// this is not a containment boundary.
     #[arg(skip)]
@@ -312,6 +317,10 @@ pub struct Args {
     /// standard output for the syq that started it.
     #[arg(skip)]
     pub relay_results: bool,
+    /// Internal: this copy belongs to a `syq mv`, which removes the sources
+    /// once it succeeds (`--compare-contents`).
+    #[arg(skip)]
+    pub moving: bool,
     /// Internal: the token marking results lines a remote coordinator relays,
     /// its own and a restricted destination's.
     #[arg(skip)]
@@ -1278,8 +1287,49 @@ pub(crate) fn command_for_completion(name: &str) -> Option<clap::Command> {
         "map" => Some(crate::help::filesystem(NativeMapCommand::command())),
         "find" => Some(find_command(false)),
         "ls" => Some(find_command(true)),
+        "mv" => Some(mv::command()),
         _ => None,
     }
+}
+
+/// Spell the options in `matches` that the command line gave, each as
+/// `--LONG=VALUE` (or a bare `--LONG` for a switch), for another syq command
+/// whose spelling of the option is LONG. Attached values keep a value that
+/// begins with `-` from reading as an option.
+pub(crate) fn forward_options(
+    command: &clap::Command,
+    matches: &clap::ArgMatches,
+    ids: &[(&str, &str)],
+) -> Vec<OsString> {
+    let mut forwarded = Vec::new();
+    for (id, long) in ids {
+        if matches.value_source(id) != Some(clap::parser::ValueSource::CommandLine) {
+            continue;
+        }
+        let Some(arg) = command.get_arguments().find(|arg| arg.get_id() == *id) else {
+            continue;
+        };
+        match arg.get_action() {
+            clap::ArgAction::SetTrue => {
+                if matches.get_flag(id) {
+                    forwarded.push(OsString::from(format!("--{long}")));
+                }
+            }
+            clap::ArgAction::Count => {
+                for _ in 0..matches.get_count(id) {
+                    forwarded.push(OsString::from(format!("--{long}")));
+                }
+            }
+            _ => {
+                for value in matches.get_raw(id).into_iter().flatten() {
+                    let mut argument = OsString::from(format!("--{long}="));
+                    argument.push(value);
+                    forwarded.push(argument);
+                }
+            }
+        }
+    }
+    forwarded
 }
 
 /// A source selector of `cp`, `map`, and `rm`. The parser checks, shell
@@ -1782,6 +1832,13 @@ struct NativeCopyFields {
     /// it, as lines marked with its internal token.
     #[arg(long, hide = true)]
     relay_results: bool,
+    /// Internal, for `syq mv`: like --hash unless --hash-or-copy is given,
+    /// never count an existing destination file as unchanged from its size
+    /// and time alone. A copy between S3 locations, which never reads
+    /// objects, then counts only syq's stored hashes or the provider's
+    /// whole-object checksums, and copies the object again otherwise.
+    #[arg(long, hide = true)]
+    compare_contents: bool,
     #[command(flatten)]
     selection: NativeSelectionArgs,
     /// Destination SSH endpoint, receiving name (@NAME), or s3://BUCKET; without a placement option, copy into its starting directory (--into .)
@@ -1997,6 +2054,16 @@ struct NativeRmCommand {
     /// Use the scope that `syq persist on --ephemeral` created at PATH, with its own connections and settings
     #[arg(long, value_name = "PATH")]
     pscope: Option<PathBuf>,
+    /// Internal, for `syq mv`: a named path selects whatever it names, as a
+    /// copy's named source does, rather than only a non-directory.
+    #[arg(long, hide = true)]
+    any_kind: bool,
+    /// Internal, for `syq mv`: list the selected entries first, write `L` to
+    /// this inherited socket, and wait there for `R` once the copy has taken
+    /// them; then remove only the listed entries, keeping what was added
+    /// meanwhile. Anything else ends the removal without removing.
+    #[arg(long, hide = true, value_name = "FD", conflicts_with_all = ["dry_run", "results", "results_fd"])]
+    move_fd: Option<i32>,
 }
 
 #[derive(Parser, Debug)]
@@ -2788,6 +2855,7 @@ fn parse_native_copy_with_env(
     args.native_results_fd = results_fd;
     args.suppress_summary = copy.suppress_summary;
     args.relay_results = copy.relay_results;
+    let compare_contents = copy.compare_contents;
     args.delegated = copy.delegated_operands_b64;
     args.pscope = pscope;
     args.native_source_cwd = copy.selection.source.cwd.clone().map(OsStringExt::into_vec);
@@ -2840,6 +2908,13 @@ fn parse_native_copy_with_env(
         {
             bail!("S3-to-S3 copies stay server-side; content hash and verification options require reading object contents and are not supported");
         }
+    }
+    // After the check above: a server-side copy compares only the evidence
+    // the provider stores, and reads nothing. --hash-or-copy already never
+    // trusts size and time.
+    args.moving = compare_contents;
+    args.checksum |= compare_contents && !args.hash_or_copy;
+    if let Some(options) = &args.s3 {
         let (destination, sources) = args.locations.split_last_mut().unwrap();
         match &options.route {
             crate::s3::Route::Upload => {
@@ -3212,8 +3287,12 @@ fn parse_native_rm(argv: &[OsString]) -> Result<Args> {
         crate::help::filesystem(NativeRmCommand::command()).try_get_matches_from(full_argv)?;
     let parsed = NativeRmCommand::from_arg_matches(&matches)?;
     validate_native_results_fd(parsed.results_output.results_fd)?;
-    let ordered =
-        ordered_native_selectors(&parsed.selection.source, &matches, SourceSelection::File);
+    let named = if parsed.any_kind {
+        SourceSelection::NamedNoFollow
+    } else {
+        SourceSelection::File
+    };
+    let ordered = ordered_native_selectors(&parsed.selection.source, &matches, named);
     if ordered.is_empty() {
         bail!("syq rm needs at least one source selector");
     }
@@ -3269,6 +3348,15 @@ fn parse_native_rm(argv: &[OsString]) -> Result<Args> {
     args.native_follow = parsed.selection.source.follow;
     args.native_follow_src = parsed.selection.source.follow_src;
     args.pscope = parsed.pscope;
+    if let Some(fd) = parsed.move_fd {
+        if fd <= 2 {
+            bail!("--move-fd must be above 2");
+        }
+        if args.s3_remove.s3_all_versions || args.s3_remove.s3_version_id.is_some() {
+            bail!("--move-fd removes current objects only");
+        }
+    }
+    args.move_fd = parsed.move_fd;
     Ok(args)
 }
 
@@ -4074,6 +4162,8 @@ fn parse_max_delete(value: &str) -> std::result::Result<u64, String> {
 }
 
 pub use syq_tune::parse_size;
+
+pub(crate) mod mv;
 
 #[cfg(test)]
 mod tests;

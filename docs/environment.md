@@ -17,7 +17,10 @@ SYQ_CP_OPTIONS='--resource-limits bandwidth=10M' ./nightly-backup.sh
 ```
 
 The value is split with shell-style quoting and inserted before the command's
-other arguments.
+other arguments. The variables apply only to the command you run, not to
+`syq mv`, which runs its own copy and removal. When `syq mv` moves files
+between two servers, the copy it starts on one of them ignores that server's
+variables too.
 
 <a id="choose-authorization-through-the-environment"></a>
 
