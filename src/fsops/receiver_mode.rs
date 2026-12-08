@@ -120,6 +120,15 @@ pub(crate) fn with_kept_set_id(
     Ok(mode | replaced.kept_set_id(now.uid(), now.gid(), unmapped_ids()))
 }
 
+/// Populate the cached user-namespace overflow-ID mapping before a Linux
+/// Landlock sandbox blocks `/proc/self/{uid,gid}_map` and
+/// `/proc/sys/kernel/overflow{uid,gid}`. Genuinely unreadable files still
+/// cache `UnmappedId::Unknown` and fail closed.
+#[cfg(target_os = "linux")]
+pub(crate) fn warm_unmapped_ids() {
+    let _ = unmapped_ids();
+}
+
 /// Inside a Linux user namespace that does not map every account, the
 /// owner and group `stat` shows for accounts it does not map
 /// (`/proc/sys/kernel/overflowuid` and `overflowgid`); `UnmappedId::None`

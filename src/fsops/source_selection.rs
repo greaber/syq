@@ -128,6 +128,41 @@ impl SourceSelector {
     }
 }
 
+/// Resolve each of `selections` beneath `base`, in order, as source
+/// registration does. Each selection keeps its own failure, so registration
+/// reports the first one as it would have found it.
+pub(crate) fn resolve_source_selections(
+    base: &SourceRootBase,
+    outer_root: Option<&[u8]>,
+    symlink_policy: OperatorSymlinkPolicy,
+    selections: &[SourceRootSelection],
+) -> Result<Vec<Result<PinnedPath>>> {
+    let paths = selections
+        .iter()
+        .map(|selection| {
+            if selection.path.is_empty() {
+                bail!("source selectors may not be empty");
+            }
+            if selection.path.contains(&0) {
+                bail!("source selector contains NUL");
+            }
+            Ok(resolve(&selection.path))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let needs_base = paths.iter().any(|path| !path.is_absolute());
+    let selector =
+        SourceSelector::new("source base", base, outer_root, symlink_policy, needs_base)?;
+    Ok(selections
+        .iter()
+        .zip(paths)
+        .map(|(selection, path)| {
+            selector.resolve(&path, selection.follow_root, || {
+                format!("resolve source selection {}", path.display())
+            })
+        })
+        .collect())
+}
+
 /// One pinned selection, represented by the smallest directory that preserves
 /// it: the selected directory itself, or a selected leaf's opened parent plus
 /// its literal name, identity and retained object.

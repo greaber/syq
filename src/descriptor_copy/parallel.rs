@@ -141,7 +141,7 @@ fn prepare(
         worker_limit
     };
     if !args.connections_default {
-        crate::fsops::require_source_descriptor_capacity(1, workers, 0)?;
+        crate::fsops::require_source_descriptor_capacity(1, workers, 0, 0)?;
     }
     if args.tcp_congestion.is_some() && !endpoint.is_remote() {
         bail!("--tcp-congestion applies only to copies with a remote endpoint");

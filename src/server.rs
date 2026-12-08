@@ -274,6 +274,9 @@ struct ServeSession<'a> {
     /// A TCP connection's id in its listener's replay set.
     connection_id: Option<&'a TcpConnectionId<'a>>,
     tcp_socket: Option<TcpStream>,
+    /// Defense-in-depth sandbox outcome to report once when the peer enables
+    /// debug diagnostics in `Hello` without `SYQ_DEBUG` set on the receiver.
+    sandbox_status: Option<crate::sandbox::SandboxStatus>,
 }
 
 impl ServeSession<'_> {
@@ -293,6 +296,7 @@ impl ServeSession<'_> {
             expect_token: None,
             connection_id: None,
             tcp_socket: None,
+            sandbox_status: None,
         }
     }
 }
@@ -335,6 +339,7 @@ impl Drop for ConnectionPermit {
 
 /// `local_receiver` marks the child process that receives a local copy.
 pub fn run(local_receiver: bool) -> Result<()> {
+    let sandbox_status = local_receiver.then(crate::sandbox::apply_local_receiver);
     let _termination = clean_up_on_termination();
     let (prefix, hello) = peek_hello();
     if let Some(ticket) = hello.as_ref().and_then(handed_worker_ticket) {
@@ -358,6 +363,7 @@ pub fn run(local_receiver: bool) -> Result<()> {
             over_ssh: true,
             allow_tcp: true,
             loopback_only: local_receiver,
+            sandbox_status,
             ..ServeSession::new(descriptor_session.clone())
         },
     );
@@ -853,7 +859,9 @@ pub(crate) fn run_checker(enrollment: &str, generation: &str) -> Result<i32> {
     })?;
     match session {
         crate::restricted::Session::Worker => Ok(0),
-        crate::restricted::Session::Serve(checker) => run_restricted(checker).map(|()| 0),
+        crate::restricted::Session::Serve(checker, watch) => {
+            run_restricted(checker, watch).map(|()| 0)
+        }
         crate::restricted::Session::Coordinate(coordinating) => {
             crate::remote_to_remote::coordinate(*coordinating)
         }
@@ -869,12 +877,25 @@ const RESTRICTED_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// it: over this session, over the TCP workers it sets up, and over SSH
 /// workers that join with this session's ticket. Closing this session ends
 /// them all.
-fn run_restricted(checker: Checker) -> Result<()> {
+fn run_restricted(checker: Checker, watch: crate::restricted::RevocationWatch) -> Result<()> {
+    // Bind the SSH-worker Unix socket before sandboxing and start every
+    // thread afterward (revocation watcher, SSH-worker listener, signal
+    // cleanup, metadata pools): Linux Landlock confines only the thread that
+    // installs it and the threads started after it.
+    let bound_workers = crate::restricted::bind_ssh_workers();
+    let sandbox_status = crate::sandbox::apply_restricted_receiver(
+        &checker,
+        bound_workers
+            .as_ref()
+            .ok()
+            .map(crate::restricted::BoundSshWorkers::socket_dir),
+    );
+    watch.start()?;
     // An enrolled destination's process serves only its copy, whose
     // temporary files it removes when interrupted.
     let owns_process = checker.destination().is_some();
     let _termination = owns_process.then(clean_up_on_termination).flatten();
-    let (workers, ticket) = match crate::restricted::start_ssh_workers(checker.clone()) {
+    let (workers, ticket) = match bound_workers.and_then(|bound| bound.start(checker.clone())) {
         Ok((workers, ticket)) => (Some(workers), Ok(ticket)),
         Err(error) => (
             None,
@@ -909,6 +930,7 @@ fn run_restricted(checker: Checker) -> Result<()> {
             allow_tcp: true,
             over_ssh: true,
             checker: Some(checker.clone()),
+            sandbox_status: Some(sandbox_status),
             ..ServeSession::new(descriptor_session.clone())
         },
     );
@@ -1022,6 +1044,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         expect_token,
         connection_id,
         tcp_socket,
+        sandbox_status,
     } = session;
     let authority = checker.as_ref().and_then(Checker::destination).cloned();
     let source_authority = checker
@@ -1117,6 +1140,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         bail!("control role is not allowed on a TCP data connection");
     }
     let is_control = matches!(&role, ConnectionRole::Control);
+    if is_control && debug && !crate::output::debug() {
+        if let Some(status) = sandbox_status {
+            crate::output::diagnostic!("{status}");
+        }
+    }
     let is_source_worker = matches!(&role, ConnectionRole::SourceWorker { .. });
     // Tests check that every destination worker is served in the copy's
     // receiver, handed over to it (`record_handed_connection_for_test`).

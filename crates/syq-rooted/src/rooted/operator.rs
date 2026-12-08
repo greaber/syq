@@ -48,8 +48,18 @@ impl PinnedLeaf {
         self.metadata
     }
 
+    /// The selected object's retained descriptor, when one was opened.
+    #[cfg(target_os = "linux")]
+    pub fn object(&self) -> Option<&File> {
+        self.object.as_ref()
+    }
+
     pub fn into_parts(self) -> (File, CString, RootMetadata, Option<File>) {
         (self.parent, self.name, self.metadata, self.object)
+    }
+
+    fn open_descriptors(&self) -> usize {
+        1 + usize::from(self.object.is_some())
     }
 
     /// Canonical components from the resolver's initial directory to this
@@ -117,6 +127,11 @@ impl PinnedDirectory {
         self.metadata
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn directory(&self) -> &File {
+        &self.directory
+    }
+
     pub fn into_parts(self) -> (File, Option<PinnedLeaf>) {
         (self.directory, self.entry)
     }
@@ -180,6 +195,22 @@ pub enum PinnedPath {
     /// parent. This is used only for final control-file inputs.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     OpenFile(File),
+}
+
+impl PinnedPath {
+    /// The descriptors this pinned path holds open.
+    pub fn open_descriptors(&self) -> usize {
+        match self {
+            Self::Missing(_) | Self::OpenFile(_) => 1,
+            Self::Leaf(leaf) => leaf.open_descriptors(),
+            Self::Directory(directory) => {
+                1 + directory
+                    .entry
+                    .as_ref()
+                    .map_or(0, PinnedLeaf::open_descriptors)
+            }
+        }
+    }
 }
 
 pub(super) struct OperatorCursor {

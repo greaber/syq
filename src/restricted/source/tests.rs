@@ -861,3 +861,44 @@ fn a_linked_home_reads_relative_sources_without_following_links() {
     // that does not follow source symlinks.
     assert_eq!(read_through(&["-C", "linked"], &home), None);
 }
+
+/// Registration uses the selections pinned for the sandbox. One that used
+/// them and failed is not repeated: a retry would resolve the selections
+/// afresh, and the sandbox names the objects pinned before.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_registration_of_pinned_selections_is_not_retried() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let present = temp.path().join("present");
+    fs::write(&present, b"approved").unwrap();
+    let authority =
+        SourceAuthority::new(policy(&present), Instant::now() + Duration::from_secs(30)).unwrap();
+    authority.pin_selections();
+    let control = authority.acquire(&ConnectionRole::Control, false).unwrap();
+    let response = control
+        .register(&mut FsOps::new(), &registration(&policy(&present)))
+        .unwrap();
+    assert!(
+        matches!(response, Response::SourceRootsRegistered(_)),
+        "{response:?}"
+    );
+
+    let missing = temp.path().join("missing");
+    let request = registration(&policy(&missing));
+    let authority =
+        SourceAuthority::new(policy(&missing), Instant::now() + Duration::from_secs(30)).unwrap();
+    authority.pin_selections();
+    assert_eq!(
+        authority.inspect_pinned(|pinned| pinned[0].is_err()),
+        Some(true)
+    );
+    let control = authority.acquire(&ConnectionRole::Control, false).unwrap();
+    let mut ops = FsOps::new();
+    let response = control.register(&mut ops, &request).unwrap();
+    assert!(error_response(&response), "{response:?}");
+    // The name now resolves, but registration does not look again.
+    fs::write(&missing, b"replacement").unwrap();
+    let error = control.register(&mut ops, &request).unwrap_err();
+    assert!(format!("{error:#}").contains("already failed"), "{error:#}");
+    assert!(authority.state.lock().unwrap().roots.is_empty());
+}

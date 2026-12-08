@@ -57,6 +57,19 @@ impl Budget {
         Ok((budget, file))
     }
 
+    pub(crate) fn shared_in(file: std::fs::File, rate: u64) -> io::Result<(Self, std::fs::File)> {
+        assert!(rate > 0);
+        let (state, file) = shared::Shared::create_in(file, rate)?;
+        let mut budget = Self::new(rate);
+        budget.state = Counter::Shared(state);
+        Ok((budget, file))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_shared_file() -> io::Result<std::fs::File> {
+        shared::anonymous_file()
+    }
+
     pub(crate) fn from_shared(file: &std::fs::File) -> io::Result<Self> {
         let state = shared::Shared::open(file)?;
         let mut budget = Self::new(state.rate());

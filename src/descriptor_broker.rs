@@ -556,6 +556,16 @@ impl DescriptorSessionSlot {
 
     /// All sending helpers in this endpoint session debit the same budget.
     pub(crate) fn send_budget(&self, rate: u64) -> Result<SendBudget> {
+        self.send_budget_with_file(rate, None)
+    }
+
+    /// Like [`Self::send_budget`], using a backing file already opened before
+    /// Landlock confinement when one was prepared.
+    pub(crate) fn send_budget_with_file(
+        &self,
+        rate: u64,
+        prepared: Option<File>,
+    ) -> Result<SendBudget> {
         anyhow::ensure!(rate > 0, "bandwidth rate must be positive");
         let mut budget = self.bandwidth.lock().unwrap();
         if let Some((existing, ticket)) = budget.as_ref() {
@@ -566,7 +576,10 @@ impl DescriptorSessionSlot {
             );
             return Ok((existing.clone(), ticket.clone()));
         }
-        let (shared, file) = crate::bwlimit::transport::Budget::shared(rate)?;
+        let (shared, file) = match prepared {
+            Some(file) => crate::bwlimit::transport::Budget::shared_in(file, rate)?,
+            None => crate::bwlimit::transport::Budget::shared(rate)?,
+        };
         let ticket = self.register_file(file, RegisteredDescriptorKind::Bandwidth)?;
         let shared = Arc::new(shared);
         *budget = Some((shared.clone(), ticket.clone()));

@@ -747,6 +747,35 @@ impl RestrictedAuthority {
         self.root.identity()
     }
 
+    /// Directory descriptor for Linux Landlock confinement and whether the copy
+    /// may create cross-directory hard links. Narrows to the destination
+    /// directory itself when it already exists as a directory, placement is not
+    /// `ExactPath`, and `--widen-dirs` is off; otherwise confines to the held
+    /// parent/confinement root so missing-destination creation, exact-path
+    /// staging, and directory widening keep working.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sandbox_root(&self) -> Result<(File, bool)> {
+        let exact_path = self.rules.copy.policy.placement == DestinationPlacement::ExactPath;
+        let widen_dirs = self.rules.copy.options.widen_dirs != DirectoryWidening::None;
+        let hardlinks = self.rules.copy.options.hardlinks;
+        if !exact_path && !widen_dirs {
+            let root_path = Path::new(OsStr::from_bytes(&self.root_path));
+            let destination = Path::new(OsStr::from_bytes(&self.destination));
+            if let Ok(relative) = destination.strip_prefix(root_path) {
+                let bytes = relative.as_os_str().as_bytes();
+                if !bytes.is_empty() {
+                    if let Ok(rel) = RelativePath::new(bytes) {
+                        if let Ok(directory) = self.root.open_directory(&rel) {
+                            return Ok((directory, hardlinks));
+                        }
+                    }
+                }
+            }
+        }
+        let directory = self.root.open_directory(&RelativePath::new(b"")?)?;
+        Ok((directory, hardlinks))
+    }
+
     /// The files that may take new names by hard link, when the grant keeps
     /// existing objects and copies hard links: those this receiver created
     /// for the grant. Without hard links nothing is recorded.
@@ -929,7 +958,9 @@ impl RestrictedAuthority {
         // Look the paths up together, as the copy's own lookups do: on a
         // network filesystem that is a listing of the directory they share
         // and lookups in parallel, not one round trip after another for
-        // each of thousands of named sources.
+        // each of thousands of named sources. The receiver has not confined
+        // itself yet, so these threads end here rather than in a pool its
+        // confined work would reuse.
         let looked_up: Vec<proto::PathBytes> = scopes
             .iter()
             .filter(|(relative, _)| !relative.is_empty())
@@ -937,7 +968,7 @@ impl RestrictedAuthority {
             .collect();
         let mut lookups = crate::fsops::FsOps::new();
         lookups.install_restricted_destination(root.clone(), &held_path);
-        let found = lookups.stat_many(&looked_up, false);
+        let found = lookups.stat_many_scoped(&looked_up);
         // The copy's own lookups do not list these directories again.
         let settled_listings = lookups.settled_listings();
         let mut seen: HashMap<Vec<u8>, Option<(u64, u64, bool)>> = looked_up

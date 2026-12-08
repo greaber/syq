@@ -98,6 +98,28 @@ pub(crate) struct SourceAuthority {
     /// When the reads end.
     deadline: Instant,
     state: Mutex<State>,
+    /// The approved selections, resolved before the receiver confined itself
+    /// (`pin_selections`), for the control connection's registration.
+    pinned: Mutex<Pins>,
+    /// Anonymous backing file for a rate-limited source's shared pacing
+    /// counter, opened before Landlock confinement so temporary-file fallback
+    /// works even when an outer service blocks `memfd_create`.
+    prepared_budget_file: Mutex<Option<std::fs::File>>,
+}
+
+/// How far a source's approved selections were resolved in advance.
+#[derive(Default)]
+enum Pins {
+    /// Not resolved in advance: registration resolves them itself.
+    #[default]
+    Unresolved,
+    /// Resolved, for the control connection's registration.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Ready(Vec<Result<crate::rooted::PinnedPath>>),
+    /// Handed to a registration. The receiver's sandbox names the objects
+    /// they pinned, so a registration that failed is not repeated with
+    /// selections resolved afresh.
+    Used,
 }
 
 /// A path's identity in the entry count: the first 128 bits of BLAKE3 keyed
@@ -181,11 +203,47 @@ impl SourceAuthority {
                 send_budget: None,
                 open_channels: 0,
             }),
+            pinned: Mutex::new(Pins::Unresolved),
+            prepared_budget_file: Mutex::new(None),
         }))
     }
 
     pub(crate) fn close(&self) {
         self.state.lock().unwrap().open = false;
+    }
+
+    /// Resolve the approved selections as registration will and keep them
+    /// for registration, so the receiver's Linux sandbox and its registration
+    /// name the same objects even if a path is replaced in between, and each
+    /// selection is resolved once. A base that does not resolve leaves
+    /// nothing pinned, for registration to report.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pin_selections(&self) {
+        let policy = &self.policy;
+        let mut base = policy.base.clone();
+        if let Some(resolved) = &policy.resolved_base {
+            base.path = Some(resolved.clone());
+        }
+        if let Ok(pinned) = crate::fsops::resolve_source_selections(
+            &base,
+            policy.outer_root.as_deref(),
+            policy.symlink_policy,
+            &policy.selections,
+        ) {
+            *self.pinned.lock().unwrap() = Pins::Ready(pinned);
+        }
+    }
+
+    /// Let `inspect` see the selections `pin_selections` resolved, if it did.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inspect_pinned<R>(
+        &self,
+        inspect: impl FnOnce(&[Result<crate::rooted::PinnedPath>]) -> R,
+    ) -> Option<R> {
+        match &*self.pinned.lock().unwrap() {
+            Pins::Ready(pinned) => Some(inspect(pinned)),
+            Pins::Unresolved | Pins::Used => None,
+        }
     }
 
     /// Admit the one TCP listener a receiving machine sets up by dialing the
@@ -230,6 +288,22 @@ impl SourceAuthority {
         self.check_open(&self.state.lock().unwrap()).is_ok()
     }
 
+    /// Open the backing file for a rate-limited source's pacing counter before
+    /// Landlock confinement so that temporary-file fallback works even when an
+    /// outer syscall filter refuses `memfd_create`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_send_budget(&self) {
+        if self.policy.send_rate.is_none() {
+            return;
+        }
+        let mut slot = self.prepared_budget_file.lock().unwrap();
+        if slot.is_none() {
+            if let Ok(file) = crate::bwlimit::transport::Budget::prepare_shared_file() {
+                *slot = Some(file);
+            }
+        }
+    }
+
     /// The descriptor session owns one rate and one budget across TCP and SSH
     /// workers. Worker omission of a ticket never disables the approved rate.
     pub(crate) fn sending_budget(
@@ -241,7 +315,8 @@ impl SourceAuthority {
         let Some(rate) = self.policy.send_rate else {
             return Ok(None);
         };
-        let (budget, ticket) = session.send_budget(rate)?;
+        let prepared = self.prepared_budget_file.lock().unwrap().take();
+        let (budget, ticket) = session.send_budget_with_file(rate, prepared)?;
         state.send_budget = Some(ticket.clone());
         Ok(Some((budget, ticket)))
     }
@@ -471,6 +546,17 @@ impl SourceConnection {
         ) = (&policy.resolved_base, &mut executed)
         {
             *path = Some(resolved.clone());
+        }
+        {
+            let mut pins = self.authority.pinned.lock().unwrap();
+            ensure!(
+                !matches!(*pins, Pins::Used),
+                "approved source registration already failed on this connection"
+            );
+            if let Pins::Ready(pinned) = std::mem::take(&mut *pins) {
+                *pins = Pins::Used;
+                ops.use_pinned_sources(pinned);
+            }
         }
         let response = ops.handle_in_place(&mut executed);
         if let Response::SourceRootsRegistered(roots) = &response {

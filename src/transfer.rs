@@ -1122,6 +1122,7 @@ fn admitted_clone_claim_workers(
             root_count,
             shared_workers,
             claim_workers,
+            0,
         )
         .is_ok()
     {

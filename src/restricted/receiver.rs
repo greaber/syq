@@ -569,8 +569,8 @@ pub(crate) fn is_sessions_full(error: &anyhow::Error) -> bool {
 pub(crate) enum Session {
     /// Serve a copy a verified directive allows: its writes as the copy's
     /// destination, or, as its source, the reads it allows to the server
-    /// that started the copy.
-    Serve(super::Checker),
+    /// that started the copy. The server starts the revocation watcher.
+    Serve(super::Checker, active::RevocationWatch),
     /// This session's input and output were handed to the running copy its
     /// worker ticket names, which has served them.
     Worker,
@@ -624,6 +624,7 @@ pub(crate) fn admit_session(enrollment: &str, generation: &str) -> Result<Sessio
             ssh::enter_state_directory(&state)?;
             let socket = ssh::join(&ticket)?;
             drop(slot);
+            let _ = crate::sandbox::apply_restricted_worker();
             crate::descriptor_broker::hand_over_standard_streams(socket)
                 .context("hand the restricted SSH worker to the receiver")?;
             Ok(Session::Worker)
@@ -674,7 +675,8 @@ fn admit_coordinator(
         state,
         (observed_state.dev(), observed_state.ino()),
         verified.execution_deadline,
-    )?;
+    )?
+    .start()?;
     Ok(Box::new(Coordinating {
         args,
         peer,
@@ -772,7 +774,7 @@ fn admit(
     if privilege::refuses_privileged(&rules.role()) {
         refuse_privileged_receiver(Some(enrollment))?;
     }
-    let session = session_for(
+    let checker = checker_for(
         rules,
         &verified,
         state,
@@ -780,36 +782,41 @@ fn admit(
         &protected,
     )?;
     ssh::enter_state_directory(state)?;
+    // Walk a source's selections for its sandbox before taking the lease, so
+    // a slow filesystem cannot hold up a revocation that waits for it.
+    crate::sandbox::prepare_restricted_receiver(&checker);
     // Verification does not hold the lifecycle lock or permit mutations. A
     // revoke during verification is caught when this receiver tries to enter.
-    active::watch(
+    // The server starts the watcher once it has confined itself.
+    let watch = active::watch(
         &home,
         state,
         (observed_state.dev(), observed_state.ino()),
         verified.execution_deadline,
     )?;
-    Ok(session)
+    Ok(Session::Serve(checker, watch))
 }
 
 /// The authority that serves `rules`, derived from the directive verified
 /// as `verified`, for the account whose home is `home` as it is named and
 /// where it really is: a copy's writes beneath its destination, or the
 /// reads a source's command names.
-pub(super) fn session_for(
+pub(super) fn checker_for(
     rules: Rules,
     verified: &delegation::VerifiedDirective,
     state: &Path,
     (home, canonical_home): (&Path, &Path),
     protected: &[ReceiverControlPath],
-) -> Result<Session> {
+) -> Result<super::Checker> {
     let rules = match rules {
         Rules::Destination(rules) => *rules,
         // Reads follow the signed command, as the account's own would: the
         // approving machine's prompt showed what it names.
         Rules::Source(reads) => {
-            return Ok(Session::Serve(super::Checker::source(
-                super::source::SourceAuthority::new(*reads, verified.execution_deadline)?,
-            )));
+            return Ok(super::Checker::source(super::source::SourceAuthority::new(
+                *reads,
+                verified.execution_deadline,
+            )?));
         }
     };
     let results_key = load_results_key(state)?;
@@ -819,15 +826,15 @@ pub(super) fn session_for(
         rules.copy.options.follow_dst,
         Some((home, canonical_home)),
     )?;
-    Ok(Session::Serve(super::Checker::Destination(
-        std::sync::Arc::new(RestrictedAuthority::new(
+    Ok(super::Checker::Destination(std::sync::Arc::new(
+        RestrictedAuthority::new(
             root,
             rules,
             verified.digest,
             results_key,
             verified.execution_deadline,
             protected,
-        )?),
+        )?,
     )))
 }
 

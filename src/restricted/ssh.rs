@@ -4,7 +4,8 @@
 //! receiver over that socket, and the receiver serves them on a thread.
 
 use crate::private_broker::{
-    BrokerBase, BrokerDirectory, BrokerTicket, PrivateBroker, PrivateBrokerConfig,
+    BoundPrivateBroker, BrokerBase, BrokerDirectory, BrokerTicket, PrivateBroker,
+    PrivateBrokerConfig,
 };
 #[cfg(test)]
 use crate::process::CommandExt as _;
@@ -54,47 +55,49 @@ impl SshWorkers {
     }
 }
 
-/// Serve a copy's SSH workers under `checker`: its destination's rules,
-/// or the reads its source allows, in the descriptor session its control
-/// registers the sources in. The standalone receiver keeps its protected
-/// enrollment directory as cwd.
-pub(crate) fn start(checker: super::Checker) -> Result<(SshWorkers, String)> {
-    start_with(move |input, output, stream, handshake| {
-        crate::server::serve_handed_restricted(input, output, stream, checker.clone(), handshake)
-    })
+/// An SSH-worker broker whose private directory and Unix socket are already
+/// bound in the enrollment directory, ready to spawn its listener thread once
+/// process sandboxing is installed.
+pub(crate) struct BoundSshWorkers {
+    broker: BoundPrivateBroker,
+    secret: [u8; 32],
 }
 
-/// Admit SSH workers that present the ticket's secret, and `serve` each
-/// with the input and output its session process hands over and what is
-/// left of its handshake time.
-fn start_with(
-    serve: impl Fn(
-            std::fs::File,
-            std::fs::File,
-            crate::private_broker::TrackedStream,
-            Duration,
-        ) -> Result<()>
-        + Send
-        + Sync
-        + 'static,
-) -> Result<(SshWorkers, String)> {
-    let mut secret = [0u8; 32];
-    getrandom::fill(&mut secret).context("generate SSH worker admission")?;
-    let live = crate::server::HandedWorkers::default();
-    let served = live.clone();
-    let broker = PrivateBroker::start_managed(
-        PrivateBrokerConfig {
-            directory: BrokerDirectory::Ticketed {
-                prefix: "w-",
-                base: BrokerBase::Enrollment,
-            },
-            listener_thread: "receiver-ssh",
-            client_thread: "receiver-ssh-worker",
-            inline_on_thread_failure: false,
-            max_connections: 128,
-            io_timeout: TIMEOUT,
-        },
-        move |mut stream, _| {
+impl BoundSshWorkers {
+    pub(crate) fn socket_dir(&self) -> &Path {
+        self.broker.socket_dir_path()
+    }
+
+    /// Spawn the listener thread serving SSH workers under `checker` and
+    /// register signal cleanup for the socket directory.
+    pub(crate) fn start(self, checker: super::Checker) -> Result<(SshWorkers, String)> {
+        self.start_with(move |input, output, stream, handshake| {
+            crate::server::serve_handed_restricted(
+                input,
+                output,
+                stream,
+                checker.clone(),
+                handshake,
+            )
+        })
+    }
+
+    fn start_with(
+        self,
+        serve: impl Fn(
+                std::fs::File,
+                std::fs::File,
+                crate::private_broker::TrackedStream,
+                Duration,
+            ) -> Result<()>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<(SshWorkers, String)> {
+        let secret = self.secret;
+        let live = crate::server::HandedWorkers::default();
+        let served = live.clone();
+        let broker = self.broker.spawn(move |mut stream, _| {
             let result = (|| -> Result<()> {
                 let deadline = Instant::now() + TIMEOUT;
                 let mut offered = [0u8; 32];
@@ -126,15 +129,61 @@ fn start_with(
             // The SSH client observes a closed stream on refused admission.
             // Do not let unauthenticated clients block on diagnostic output.
             let _ = result;
+        })?;
+        // A termination signal ends the receiver after its cleanup without
+        // dropping the broker, which would leave its directory in the
+        // enrollment. As with the receiver's other cleanup, one that cannot
+        // listen for signals still copies.
+        let _ = broker.remove_on_termination();
+        let ticket = broker.ticket(secret)?.encode();
+        Ok((SshWorkers { broker, live }, ticket))
+    }
+}
+
+/// Bind the private SSH-worker socket in the current (enrollment) directory
+/// without spawning its listener thread yet.
+pub(crate) fn bind() -> Result<BoundSshWorkers> {
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).context("generate SSH worker admission")?;
+    let broker = PrivateBroker::bind_managed(PrivateBrokerConfig {
+        directory: BrokerDirectory::Ticketed {
+            prefix: "w-",
+            base: BrokerBase::Enrollment,
         },
-    )?;
-    // A termination signal ends the receiver after its cleanup without
-    // dropping the broker, which would leave its directory in the
-    // enrollment. As with the receiver's other cleanup, one that cannot
-    // listen for signals still copies.
-    let _ = broker.remove_on_termination();
-    let ticket = broker.ticket(secret)?.encode();
-    Ok((SshWorkers { broker, live }, ticket))
+        listener_thread: "receiver-ssh",
+        client_thread: "receiver-ssh-worker",
+        inline_on_thread_failure: false,
+        max_connections: 128,
+        io_timeout: TIMEOUT,
+    })?;
+    Ok(BoundSshWorkers { broker, secret })
+}
+
+/// Serve a copy's SSH workers under `checker`: its destination's rules,
+/// or the reads its source allows, in the descriptor session its control
+/// registers the sources in. The standalone receiver keeps its protected
+/// enrollment directory as cwd.
+#[cfg(test)]
+pub(crate) fn start(checker: super::Checker) -> Result<(SshWorkers, String)> {
+    bind()?.start(checker)
+}
+
+/// Admit SSH workers that present the ticket's secret, and `serve` each
+/// with the input and output its session process hands over and what is
+/// left of its handshake time.
+#[cfg(test)]
+fn start_with(
+    serve: impl Fn(
+            std::fs::File,
+            std::fs::File,
+            crate::private_broker::TrackedStream,
+            Duration,
+        ) -> Result<()>
+        + Send
+        + Sync
+        + 'static,
+) -> Result<(SshWorkers, String)> {
+    bind()?.start_with(serve)
 }
 
 /// Connect to the running copy `ticket` names in this enrollment's state

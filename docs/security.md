@@ -257,6 +257,29 @@ runs code as the account, such as a shell startup file, a signed copy is as
 strong as a login. That is acceptable because only your login key can sign one,
 and you choose each destination.
 
+On Linux, after checking the signature, a restricted receiver serving a copy's
+destination or source also confines itself in the kernel, as defense in depth
+on top of syq's own checks. Landlock limits the files it can open, create,
+rename, or remove to the approved read-only source paths or the approved
+destination directory, along with the few procfs, sysfs, and private socket
+paths the receiver uses. When the copy creates its destination, replaces an
+exact path, or widens directories, the limit is the destination's parent
+instead: for a destination of `~/report`, the whole home directory, so files
+beside it, including the account's SSH configuration and syq's enrollment
+state, are protected by syq's own checks alone. Landlock also does not limit
+changes to an existing file's permissions, ownership, timestamps, or extended
+attributes. On `x86_64` and `aarch64`, a seccomp-bpf filter also denies
+`execve` and other high-risk system calls the receiver never needs (such as
+`ptrace`, `mount`, `bpf`, and `io_uring_setup`).
+
+An SSH worker process waiting on a handed-over session receives the same
+filter with Landlock limited to `/dev/null`, and a local copy's receiver helper
+applies the seccomp filter. A restricted source coordinating a copy to another
+server still launches `ssh`, so it leaves `execve` and filesystem paths
+unfiltered. On older kernels without Landlock or in containers that block
+`PR_SET_NO_NEW_PRIVS` or seccomp, syq continues without those kernel limits so
+copies still work, and reports the sandbox status when `SYQ_DEBUG` is set.
+
 An enrollment outlives removing or revoking your login key on hostB; end it with
 `syq receiver revoke`. See
 [Changing keys](remote-reference.md#changing-keys-and-updating-syq) for what

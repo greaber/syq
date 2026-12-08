@@ -268,6 +268,15 @@ pub(crate) fn account_directories() -> (Option<PathBuf>, Option<PathBuf>) {
     )
 }
 
+/// Ensure and return the validated owner-only socket directory for
+/// [`BrokerBase::Account`], so Linux Landlock can scope a restricted source
+/// receiver to that private directory before `RegisterSourceRoots` binds its
+/// descriptor broker lazily.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_account_directory() -> Result<PathBuf> {
+    BrokerBase::Account.prepare().map(|(path, _)| path)
+}
+
 /// Why a base directory cannot be used.
 #[derive(Debug)]
 enum BaseError {
@@ -483,6 +492,83 @@ pub(crate) struct PrivateBrokerConfig<'a> {
     pub(crate) io_timeout: Duration,
 }
 
+/// A private Unix-socket broker whose directory and listener socket are bound,
+/// waiting to spawn its accept thread. Splitting bind from spawn lets a
+/// restricted receiver enter Linux Landlock after binding the socket and before
+/// spawning listener or worker threads, so every thread inherits the domain.
+pub(crate) struct BoundPrivateBroker {
+    listener: UnixListener,
+    socket_path: PathBuf,
+    socket_dir: tempfile::TempDir,
+    ticket_name: Option<TicketName>,
+    listener_thread: String,
+    client_thread: String,
+    inline_on_thread_failure: bool,
+    max_connections: usize,
+    io_timeout: Duration,
+}
+
+impl BoundPrivateBroker {
+    pub(crate) fn socket_dir_path(&self) -> &Path {
+        self.socket_dir.path()
+    }
+
+    pub(crate) fn spawn<F>(self, handler: F) -> Result<PrivateBroker>
+    where
+        F: Fn(TrackedStream, Arc<ConnectionRegistry>) + Send + Sync + 'static,
+    {
+        let Self {
+            listener,
+            socket_path,
+            socket_dir,
+            ticket_name,
+            listener_thread,
+            client_thread,
+            inline_on_thread_failure,
+            max_connections,
+            io_timeout,
+        } = self;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(ConnectionRegistry::new(io_timeout));
+        let thread_shutdown = Arc::clone(&shutdown);
+        let thread_connections = Arc::clone(&connections);
+        let handler = Arc::new(handler);
+        let client_threads = ClientThreads {
+            #[cfg(debug_assertions)]
+            refuse: std::env::var("SYQ_TEST_REFUSE_BROKER_THREAD").as_deref()
+                == Ok(client_thread.as_str()),
+            name: client_thread,
+            inline_on_failure: inline_on_thread_failure,
+        };
+        let listener_thread = thread::Builder::new().name(listener_thread).spawn(move || {
+            accept_connections(
+                listener,
+                max_connections,
+                client_threads,
+                thread_shutdown,
+                thread_connections,
+                handler,
+            )
+        });
+        let listener_thread = match listener_thread {
+            Ok(thread) => thread,
+            Err(error) => {
+                unregister_signal_cleanup(socket_dir.path());
+                return Err(error).context("start private broker listener");
+            }
+        };
+
+        Ok(PrivateBroker {
+            socket_path,
+            shutdown,
+            connections,
+            listener_thread: Some(listener_thread),
+            socket_dir,
+            ticket_name,
+        })
+    }
+}
+
 /// A running private Unix-socket broker.
 pub(crate) struct PrivateBroker {
     socket_path: PathBuf,
@@ -505,7 +591,7 @@ impl PrivateBroker {
     where
         F: Fn(TrackedStream, Arc<ConnectionRegistry>) + Send + Sync + 'static,
     {
-        Self::start_inner(config, handler, true)
+        Self::bind_inner(config, true)?.spawn(handler)
     }
 
     /// The caller owns signal handling and child cleanup.
@@ -513,17 +599,19 @@ impl PrivateBroker {
     where
         F: Fn(TrackedStream, Arc<ConnectionRegistry>) + Send + Sync + 'static,
     {
-        Self::start_inner(config, handler, false)
+        Self::bind_managed(config)?.spawn(handler)
     }
 
-    fn start_inner<F>(
+    /// Bind a managed broker's directory and listening socket without spawning
+    /// its accept thread yet.
+    pub(crate) fn bind_managed(config: PrivateBrokerConfig<'_>) -> Result<BoundPrivateBroker> {
+        Self::bind_inner(config, false)
+    }
+
+    fn bind_inner(
         config: PrivateBrokerConfig<'_>,
-        handler: F,
         signal_cleanup: bool,
-    ) -> Result<Self>
-    where
-        F: Fn(TrackedStream, Arc<ConnectionRegistry>) + Send + Sync + 'static,
-    {
+    ) -> Result<BoundPrivateBroker> {
         if config.max_connections == 0 {
             bail!("private broker needs at least one connection slot");
         }
@@ -573,46 +661,16 @@ impl PrivateBroker {
             register_signal_cleanup(socket_dir.path())?;
         }
 
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let connections = Arc::new(ConnectionRegistry::new(config.io_timeout));
-        let thread_shutdown = Arc::clone(&shutdown);
-        let thread_connections = Arc::clone(&connections);
-        let handler = Arc::new(handler);
-        let max_connections = config.max_connections;
-        let client_threads = ClientThreads {
-            name: config.client_thread.to_owned(),
-            inline_on_failure: config.inline_on_thread_failure,
-            #[cfg(debug_assertions)]
-            refuse: std::env::var("SYQ_TEST_REFUSE_BROKER_THREAD").as_deref()
-                == Ok(config.client_thread),
-        };
-        let listener_thread = thread::Builder::new()
-            .name(config.listener_thread.to_owned())
-            .spawn(move || {
-                accept_connections(
-                    listener,
-                    max_connections,
-                    client_threads,
-                    thread_shutdown,
-                    thread_connections,
-                    handler,
-                )
-            });
-        let listener_thread = match listener_thread {
-            Ok(thread) => thread,
-            Err(error) => {
-                unregister_signal_cleanup(socket_dir.path());
-                return Err(error).context("start private broker listener");
-            }
-        };
-
-        Ok(Self {
+        Ok(BoundPrivateBroker {
+            listener,
             socket_path,
-            shutdown,
-            connections,
-            listener_thread: Some(listener_thread),
             socket_dir,
             ticket_name,
+            listener_thread: config.listener_thread.to_owned(),
+            client_thread: config.client_thread.to_owned(),
+            inline_on_thread_failure: config.inline_on_thread_failure,
+            max_connections: config.max_connections,
+            io_timeout: config.io_timeout,
         })
     }
 

@@ -45,6 +45,7 @@ mod statefs;
 
 pub(crate) use keys::parse_entry_key;
 
+pub(crate) use active::RevocationWatch;
 pub(crate) use authority::*;
 pub(crate) use checker::Checker;
 use enroll::*;
@@ -53,7 +54,7 @@ pub(crate) use issue::*;
 use keys::*;
 pub(crate) use privilege::{refuse_privileged_approved_receiver, refuse_privileged_receiver};
 pub(crate) use receiver::*;
-pub(crate) use ssh::start as start_ssh_workers;
+pub(crate) use ssh::{bind as bind_ssh_workers, BoundSshWorkers};
 use statefs::*;
 
 /// The effective account's login name, for messages; `None` if unknown.

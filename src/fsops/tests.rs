@@ -782,9 +782,14 @@ fn a_capped_nfs_listing_is_retried_when_more_names_are_requested() {
     root.assume_nfs_for_test();
     let mut requests = HashMap::new();
     let (first, rest) = paths.split_at(LISTING_MIN_NAMES);
-    list_nfs_directories_before_stats(&root, first, &mut requests);
+    list_nfs_directories_before_stats(&root, first, &mut requests, Parallelism::Pool);
     assert_eq!(requests[b"d".as_slice()], Some(LISTING_MIN_NAMES));
-    list_nfs_directories_before_stats(&root, &rest[..LISTING_MIN_NAMES], &mut requests);
+    list_nfs_directories_before_stats(
+        &root,
+        &rest[..LISTING_MIN_NAMES],
+        &mut requests,
+        Parallelism::Pool,
+    );
     assert_eq!(requests[b"d".as_slice()], None);
 }
 
@@ -800,7 +805,7 @@ fn local_roots_skip_listing_bookkeeping() {
         .map(|i| format!("d/f{i}").into_bytes())
         .collect::<Vec<_>>();
     let mut requests = HashMap::new();
-    list_nfs_directories_before_stats(&root, &paths, &mut requests);
+    list_nfs_directories_before_stats(&root, &paths, &mut requests, Parallelism::Pool);
     assert!(requests.is_empty());
 }
 
@@ -7562,7 +7567,7 @@ fn descriptor_capacity_reservation_preserves_descriptors_and_limits() {
     })
     .unwrap();
     if larger >= 32 * 1024 {
-        require_source_descriptor_capacity(1, 800, 0).unwrap();
+        require_source_descriptor_capacity(1, 800, 0, 0).unwrap();
         assert!(capacity() >= 32 * 1024);
     } else {
         reserve_descriptor_capacity(larger as usize);
@@ -10288,4 +10293,104 @@ fn a_failed_small_file_says_no_more_than_its_batch_allowed_for() {
             2,
         );
     }
+}
+
+/// Work on scoped threads, as a restricted receiver's admission does before
+/// it confines itself, starts at most `PAR_THREADS` threads however many
+/// items there are (an NFS listing has one per directory), and returns the
+/// results in order.
+#[test]
+fn scoped_chunks_start_at_most_par_threads_threads() {
+    let items: Vec<usize> = (0..1000).collect();
+    let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+    let doubled = scoped_chunks(&items, |chunk| {
+        threads.lock().unwrap().insert(std::thread::current().id());
+        chunk.iter().map(|item| item * 2).collect()
+    });
+    assert_eq!(
+        doubled,
+        items.iter().map(|item| item * 2).collect::<Vec<_>>()
+    );
+    let threads = threads.into_inner().unwrap().len();
+    assert!(
+        (2..=PAR_THREADS).contains(&threads),
+        "{threads} threads for {} items",
+        items.len()
+    );
+}
+
+/// A restricted source's selections are open before it registers them, and
+/// the registry takes those descriptors over, so the capacity check counts
+/// them once: here, registration fits a limit that counting them twice
+/// would exceed.
+#[cfg(target_os = "linux")]
+#[test]
+fn pinned_source_descriptors_count_once_in_the_capacity_check() {
+    const CHILD: &str = "SYQ_TEST_PINNED_SOURCE_CAPACITY_CHILD";
+    const FILES: usize = 64;
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "fsops::tests::pinned_source_descriptors_count_once_in_the_capacity_check",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .capture_output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    // Only this isolated child changes its limit.
+    let temporary = crate::test_support::tempdir().unwrap();
+    let selections: Vec<_> = (0..FILES)
+        .map(|index| {
+            let path = temporary.path().join(format!("file-{index}"));
+            fs::write(&path, b"payload").unwrap();
+            SourceRootSelection {
+                path: path.as_os_str().as_bytes().to_vec(),
+                follow_root: false,
+            }
+        })
+        .collect();
+    let original = nofile_limits().unwrap();
+    let before = current_open_descriptor_count(original.rlim_cur).unwrap();
+    let pinned = resolve_source_selections(
+        &SourceRootBase::default(),
+        None,
+        OperatorSymlinkPolicy::Refuse,
+        &selections,
+    )
+    .unwrap();
+    let held: usize = pinned
+        .iter()
+        .map(|pinned| pinned.as_ref().unwrap().open_descriptors())
+        .sum();
+    assert_eq!(
+        held,
+        2 * FILES,
+        "each exact leaf keeps its parent and object"
+    );
+    // The registry and the control connection each keep both descriptors of
+    // every root; no shared workers.
+    let fits = source_descriptor_requirement(before, FILES, 0, 0).unwrap() + 4;
+    assert!(fits < before + held + source_descriptor_requirement(0, FILES, 0, 0).unwrap());
+    set_nofile_limits(&libc::rlimit {
+        rlim_cur: fits as libc::rlim_t,
+        rlim_max: original.rlim_max,
+    })
+    .unwrap();
+    let mut control = FsOps::new();
+    control.use_pinned_sources(pinned);
+    let response = control.handle(&Request::RegisterSourceRoots {
+        base: SourceRootBase::default(),
+        selections,
+        symlink_policy: OperatorSymlinkPolicy::Refuse,
+        shared_workers: 0,
+        independent_handoff_workers: 0,
+    });
+    let Response::SourceRootsRegistered(roots) = response else {
+        panic!("registration within the limit failed: {response:?}")
+    };
+    assert_eq!(roots.len(), FILES);
 }
