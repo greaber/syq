@@ -6,7 +6,7 @@
 
 use super::Opts;
 use crate::proto::{flags, Entry, Kind};
-use crate::sched::WorkerJob;
+use crate::sched::{ScannedFile, WorkerJob};
 
 /// Rsync's first column: what the change does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ impl Opts {
     pub(crate) fn itemized(
         &self,
         update: Update,
-        source: &Entry,
+        source: &impl ScannedFile,
         destination: Option<&Entry>,
         name: &[u8],
         contents_differ: bool,
@@ -53,8 +53,8 @@ impl Opts {
             Update::Local => 'c',
             Update::Attributes => '.',
         });
-        code.push(kind_char(source.kind));
-        match destination.filter(|destination| destination.kind == source.kind) {
+        code.push(kind_char(source.kind()));
+        match destination.filter(|destination| destination.kind == source.kind()) {
             // A new entry, or one that replaces another kind.
             None => code.push_str("+++++++++"),
             Some(destination) => code.push_str(&self.changed_columns(
@@ -67,7 +67,7 @@ impl Opts {
         }
         // A single non-directory copied to a name of its own (`a/file
         // dst/renamed`) is shown by its source name, as rsync shows it.
-        let name = if name.is_empty() && source.kind != Kind::Dir {
+        let name = if name.is_empty() && source.kind() != Kind::Dir {
             &self.itemize_root_name[..]
         } else {
             name
@@ -114,23 +114,23 @@ impl Opts {
     fn changed_columns(
         &self,
         update: Update,
-        source: &Entry,
+        source: &impl ScannedFile,
         destination: &Entry,
         name: &[u8],
         contents_differ: bool,
     ) -> String {
         let changed = self.metadata_fix_flags(name, source, destination);
-        let value_differs = match source.kind {
+        let value_differs = match source.kind() {
             Kind::File => contents_differ,
-            Kind::Symlink => source.link != destination.link,
-            Kind::CharDev | Kind::BlockDev => source.rdev != destination.rdev,
+            Kind::Symlink => source.link() != destination.link.as_deref(),
+            Kind::CharDev | Kind::BlockDev => source.rdev() != destination.rdev,
             _ => false,
         };
-        let size_differs = source.kind == Kind::File && source.size != destination.size;
+        let size_differs = source.kind() == Kind::File && source.size() != destination.size;
         let rewritten = matches!(update, Update::Transfer | Update::Local);
         let time = if self.time_differs(name, source, destination, changed) {
             't'
-        } else if rewritten && self.flags & flags::TIMES == 0 && source.kind != Kind::Dir {
+        } else if rewritten && self.flags & flags::TIMES == 0 && source.kind() != Kind::Dir {
             // Without -t a rewritten entry gets the time of the copy.
             'T'
         } else {
@@ -183,12 +183,18 @@ impl Opts {
     /// Whether the copy sets the modification time: a regular file's is
     /// compared as the quick check compares it, anything else's to the
     /// precision the destination keeps, as its metadata update does.
-    fn time_differs(&self, name: &[u8], source: &Entry, destination: &Entry, changed: u8) -> bool {
-        if source.kind == Kind::File {
+    fn time_differs(
+        &self,
+        name: &[u8],
+        source: &impl ScannedFile,
+        destination: &Entry,
+        changed: u8,
+    ) -> bool {
+        if source.kind() == Kind::File {
             return changed & flags::TIMES != 0;
         }
         if self.matching_flags_for(name) & flags::TIMES == 0
-            || (source.kind == Kind::Symlink && !self.symlink_times())
+            || (source.kind() == Kind::Symlink && !self.symlink_times())
         {
             return false;
         }
@@ -207,16 +213,16 @@ impl Opts {
 
 /// `CODE NAME`, with `/` after a directory's name and ` -> TARGET` after a
 /// symlink's, as rsync prints them.
-fn itemized_line(code: &str, source: &Entry, name: &[u8]) -> String {
+fn itemized_line(code: &str, source: &impl ScannedFile, name: &[u8]) -> String {
     let mut shown = if name.is_empty() {
         ".".to_string()
     } else {
         escaped(name)
     };
-    if source.kind == Kind::Dir {
+    if source.kind() == Kind::Dir {
         shown.push('/');
     }
-    if let (Kind::Symlink, Some(target)) = (source.kind, &source.link) {
+    if let (Kind::Symlink, Some(target)) = (source.kind(), source.link()) {
         shown.push_str(" -> ");
         shown.push_str(&escaped(target));
     }

@@ -1347,9 +1347,12 @@ impl Worker {
     }
 
     /// A small file whose source changed after it was planned: retry it with
-    /// the source's new metadata, or report it when it vanished or has no
-    /// attempts left.
+    /// the source's new metadata, or report it when it vanished, is no
+    /// longer a regular file, or has no attempts left.
     pub(super) fn retry_changed_small(&self, idx: usize, j: &WorkerJob, now: Option<Entry>) {
+        // Only a regular file is copied again: what else took the source's
+        // place is not handed on as the file to copy.
+        let now = now.filter(|now| now.kind == Kind::File);
         // Nothing was published, so the retry is held to the same condition.
         if let (Some(e), true) = (now, j.attempt + 1 < MAX_ATTEMPTS) {
             if !self.opts.quiet {
@@ -1362,11 +1365,7 @@ impl Worker {
             let job = &mut all[idx];
             self.progress.bytes_total.fetch_sub(j.entry.size, Relaxed);
             self.progress.bytes_total.fetch_add(e.size, Relaxed);
-            // A queued job's entry has no path (`sched::Jobs::push`).
-            job.entry = Entry {
-                path: PathBytes::new(),
-                ..e
-            };
+            job.entry = e.into();
             job.attempt += 1;
             drop(all);
             self.sched.requeue(idx);
@@ -2265,7 +2264,7 @@ impl Worker {
     /// publication chooses again from the plan's scan (`scanned`), as the
     /// first attempt did.
     pub(super) fn published_entry(&self, job: &WorkerJob) -> Entry {
-        let mut entry = job.entry.clone();
+        let mut entry = job.entry.to_entry();
         let meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         entry.mode = (entry.mode & !0o7777) | self.create_mode(job);
         entry.uid = meta.uid;
@@ -3462,7 +3461,8 @@ impl Worker {
 
     /// Whether the source of the file at `idx` is unchanged, now `now`, so
     /// that its copy can be published. A changed file is queued to be
-    /// copied again while it has attempts left; otherwise this fails.
+    /// copied again while it is still a regular file and has attempts left;
+    /// otherwise this fails.
     pub(super) fn source_unchanged(
         &mut self,
         idx: usize,
@@ -3477,7 +3477,7 @@ impl Worker {
             if job.attempt + 1 < MAX_ATTEMPTS
                 && (job.target_condition == TargetCondition::Any || !destination_completed)
             {
-                if let Some(e) = now {
+                if let Some(e) = now.filter(|now| now.kind == Kind::File) {
                     if !self.opts.quiet {
                         self.progress.eprintln(&format!(
                             "syq: {}: changed during transfer, retrying",
@@ -3488,11 +3488,7 @@ impl Worker {
                     let mut jobs = self.sched.jobs.lock().unwrap();
                     let j = &mut jobs[idx];
                     self.progress.bytes_total.fetch_add(e.size, Relaxed);
-                    // A queued job's entry has no path (`sched::Jobs::push`).
-                    j.entry = Entry {
-                        path: PathBytes::new(),
-                        ..e
-                    };
+                    j.entry = e.into();
                     j.attempt += 1;
                     jobs.done(idx).store(0, Relaxed);
                     if let Some(published) = published {

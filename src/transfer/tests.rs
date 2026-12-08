@@ -369,7 +369,7 @@ impl Conn for PipelineConn {
                         .map(|read| {
                             let data = vec![42; read.len as usize];
                             Ok(SmallBlock {
-                                source: Some(pipeline_job(&read.path, size).data.entry),
+                                source: Some(pipeline_job(&read.path, size).data.entry.to_entry()),
                                 hash: content_digest(&data),
                                 data,
                             })
@@ -383,7 +383,7 @@ impl Conn for PipelineConn {
                 Request::StatMany { paths, .. } => Response::Stats(
                     paths
                         .iter()
-                        .map(|path| Some(pipeline_job(path, size).data.entry))
+                        .map(|path| Some(pipeline_job(path, size).data.entry.to_entry()))
                         .collect(),
                 ),
                 other => panic!("unexpected automatic small-batch request {other:?}"),
@@ -641,6 +641,103 @@ fn pipeline_worker(
     }
 }
 
+#[test]
+fn a_jobs_source_decides_as_its_scanned_entry_does() {
+    use crate::inode_metadata::{InodeMetadata, Timestamp};
+    let sched = Arc::new(Sched::new(512, 8192));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    let opts = Arc::get_mut(&mut worker.opts).expect("the worker's own options");
+    opts.flags = flags::MODE | flags::OWNER | flags::GROUP | flags::TIMES;
+    opts.matching_flags = opts.flags;
+    let base = Entry {
+        size: 4096,
+        mtime: 1_700_000_000,
+        mtime_nsec: 5,
+        mode: 0o100_640,
+        uid: 1000,
+        gid: 1001,
+        dev: 7,
+        ino: 8,
+        ctime: 1_700_000_001,
+        ctime_nsec: 9,
+        ..pipeline_job(b"source", 4096).entry.to_entry()
+    };
+    let attributes = InodeMetadata {
+        atime: Some(Timestamp {
+            seconds: 3,
+            nanoseconds: 4,
+        }),
+        ..Default::default()
+    };
+    // Whether the source changed, and whether the destination matches it.
+    let mut decided = std::collections::HashSet::new();
+    for inode_metadata in [None, Some(Box::new(attributes))] {
+        let scanned = Entry {
+            inode_metadata,
+            ..base.clone()
+        };
+        let kept = crate::sched::SourceFile::from(scanned.clone());
+        // What a later look at the source, or the scan of the destination,
+        // can find: the same file, or one that differs in one attribute.
+        let changes: [fn(&mut Entry); 13] = [
+            |_| {},
+            |e| e.size += 1,
+            |e| e.mtime += 1,
+            |e| e.mtime_nsec += 1,
+            |e| e.kind = Kind::Symlink,
+            |e| e.dev += 1,
+            |e| e.ino += 1,
+            |e| e.ctime += 1,
+            |e| e.ctime_nsec += 1,
+            |e| e.mode ^= 0o111,
+            |e| e.uid += 1,
+            |e| e.gid += 1,
+            |e| e.inode_metadata = None,
+        ];
+        for change in changes {
+            let mut other = scanned.clone();
+            change(&mut other);
+            let changed = source_changed(&scanned, Some(&other));
+            let matches = opts.metadata_matches(b"f", &scanned, &other);
+            assert_eq!(source_changed(&kept, Some(&other)), changed);
+            assert_eq!(opts.metadata_matches(b"f", &kept, &other), matches);
+            assert_eq!(
+                opts.metadata_fix_flags(b"f", &kept, &other),
+                opts.metadata_fix_flags(b"f", &scanned, &other)
+            );
+            assert_eq!(
+                opts.inode_metadata_differs(b"f", &kept, &other),
+                opts.inode_metadata_differs(b"f", &scanned, &other)
+            );
+            // Its change is itemized the same, over this destination and
+            // as a new file.
+            for (update, destination, contents_differ) in [
+                (Update::Transfer, Some(&other), false),
+                (Update::Transfer, Some(&other), true),
+                (Update::Attributes, Some(&other), false),
+                (Update::Transfer, None, false),
+            ] {
+                assert_eq!(
+                    opts.itemized(update, &kept, destination, b"f", contents_differ),
+                    opts.itemized(update, &scanned, destination, b"f", contents_differ)
+                );
+            }
+            decided.insert((changed, matches));
+        }
+        assert!(source_changed(&kept, None) && source_changed(&scanned, None));
+        assert_eq!(
+            format!("{:?}", opts.metadata_for(b"f", &kept)),
+            format!("{:?}", opts.metadata_for(b"f", &scanned))
+        );
+        assert_eq!(file_mode(opts, b"f", &kept), 0o640);
+        assert_eq!(file_mode(opts, b"f", &scanned), 0o640);
+    }
+    // The changes exercise both answers of each: an unchanged source, one
+    // changed in what a destination is matched by, and one changed otherwise.
+    assert_eq!(decided.len(), 3);
+}
+
 fn wait_for_own_login(worker: &Worker) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !worker.own_login_ready() {
@@ -657,7 +754,7 @@ fn a_worker_on_the_shared_ssh_login_logs_in_on_its_own_for_larger_files() {
     let sched = Arc::new(Sched::new(512, 8192));
     sched.push_file(pipeline_job(b"small", 100));
     let mut existing = pipeline_job(b"existing", 100);
-    existing.dst_entry = Some(existing.data.entry.clone());
+    existing.dst_entry = Some(existing.data.entry.to_entry());
     sched.push_file(existing);
     sched.push_file(pipeline_job(b"large", 4096));
     let state = Arc::new(Mutex::new(PipelineState::default()));
@@ -881,7 +978,7 @@ fn a_failed_move_to_the_own_login_gives_back_the_item_it_took() {
     let job = worker.job(first);
     src.lock().unwrap().replies.extend([
         block_reply(),
-        Response::Stats(vec![Some(job.entry.clone())]),
+        Response::Stats(vec![Some(job.entry.to_entry())]),
     ]);
     dst.lock()
         .unwrap()
@@ -1233,7 +1330,7 @@ fn captured_results(mut file: std::fs::File) -> String {
 fn changed_source_exhausts_retries_without_publishing() {
     let sched = Arc::new(Sched::new(512, 8192));
     let mut job = pipeline_job(b"source", 4096);
-    let mut destination = job.entry.clone();
+    let mut destination = job.entry.to_entry();
     destination.mtime -= 1;
     job.dst_entry = Some(destination.clone());
     sched.push_file(job);
@@ -1248,7 +1345,7 @@ fn changed_source_exhausts_retries_without_publishing() {
         assert_eq!(job.attempt, attempt);
         job.done().store(job.entry.size, Relaxed);
         sched.ranges_ready(0, vec![]);
-        let mut changed = job.entry.clone();
+        let mut changed = job.entry.to_entry();
         changed.mtime += 1;
         src.lock()
             .unwrap()
@@ -1278,6 +1375,61 @@ fn changed_source_exhausts_retries_without_publishing() {
     assert!(results.contains("source changed"), "{results}");
 }
 
+/// A source that is no longer a regular file when it is looked at again
+/// fails as one that vanished. It is not queued again as what took its
+/// place: a regular file put back there by the next attempt would be
+/// published with that entry's mode, and itemized as its kind.
+#[test]
+fn a_source_replaced_by_a_symlink_fails_instead_of_being_copied_again() {
+    for small in [false, true] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        sched.push_file(pipeline_job(b"source", 4096));
+        sched.scan_done();
+        let src = Arc::new(Mutex::new(PipelineState::default()));
+        let dst = Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let results = capture_results(&worker);
+        assert!(matches!(sched.next(), Item::File(0)));
+        let job = worker.job(0);
+        // A symlink of the file's size and time took its place.
+        let replaced = Entry {
+            kind: Kind::Symlink,
+            mode: 0o120_777,
+            link: Some(b"elsewhere".to_vec()),
+            ..job.entry.to_entry()
+        };
+        if small {
+            // The small-file path, told of the change by its batch's reply.
+            worker.retry_changed_small(0, &job, Some(replaced));
+        } else {
+            // The per-file path, which looks again before it publishes.
+            job.done().store(job.entry.size, Relaxed);
+            sched.ranges_ready(0, vec![]);
+            src.lock()
+                .unwrap()
+                .replies
+                .push_back(Response::Stats(vec![Some(replaced)]));
+            worker
+                .publish(0, false)
+                .and_then(|()| worker.settle_publications(true))
+                .unwrap();
+        }
+        assert!(sched.is_failed(0), "small {small}");
+        assert_eq!(worker.progress.errors.load(Relaxed), 1, "small {small}");
+        // The job is still the file the scan found, on its first attempt.
+        let current = worker.job(0);
+        assert_eq!(current.attempt, 0, "small {small}");
+        assert_eq!(
+            (current.entry.kind, current.entry.mode, current.entry.size),
+            (Kind::File, 0o644, 4096)
+        );
+        assert!(dst.lock().unwrap().requests.is_empty());
+        assert_eq!(worker.progress.files_done.load(Relaxed), 0);
+        let results = captured_results(results);
+        assert!(results.contains("source changed"), "{results}");
+    }
+}
+
 /// A staged file whose Finalize the receiver refuses because it no longer
 /// holds the file counts as copied once its sidecar is gone and both ends
 /// hold the same contents. A sidecar still there keeps the refusal.
@@ -1299,10 +1451,10 @@ fn a_refused_finalize_whose_sidecar_is_gone_is_verified_by_contents() {
             size: 512,
             hash: content_digest(&[7; 512]),
         };
-        src.lock()
-            .unwrap()
-            .replies
-            .extend([Response::Stats(vec![Some(job.entry.clone())]), hash.clone()]);
+        src.lock().unwrap().replies.extend([
+            Response::Stats(vec![Some(job.entry.to_entry())]),
+            hash.clone(),
+        ]);
         dst.lock().unwrap().replies.extend([
             Response::Err("a is not open in this receiver".into()),
             Response::PartialSize(sidecar_left.then_some(512)),
@@ -1409,7 +1561,7 @@ fn a_finalize_shares_its_round_trip_with_the_next_files_preparation() {
         let job = worker.job(idx);
         src.lock().unwrap().replies.extend([
             block_reply(),
-            Response::Stats(vec![Some(job.entry.clone())]),
+            Response::Stats(vec![Some(job.entry.to_entry())]),
         ]);
         dst.lock()
             .unwrap()
@@ -1465,7 +1617,7 @@ fn a_source_recheck_overlaps_the_next_files_reads() {
         let job = worker.job(idx);
         src.lock().unwrap().replies.extend([
             block_reply(),
-            Response::Stats(vec![Some(job.entry.clone())]),
+            Response::Stats(vec![Some(job.entry.to_entry())]),
         ]);
     }
     dst.lock().unwrap().replies.extend([
@@ -1516,7 +1668,7 @@ fn a_deferred_recheck_that_finds_a_change_queues_the_file_again() {
     let Item::File(idx) = sched.next() else {
         panic!("expected a file")
     };
-    let mut changed = worker.job(idx).entry.clone();
+    let mut changed = worker.job(idx).entry.to_entry();
     changed.mtime += 1;
     src.lock()
         .unwrap()
@@ -1551,7 +1703,7 @@ fn a_deferred_recheck_that_finds_a_change_queues_the_file_again() {
 fn a_connection_lost_comparing_a_protected_file_queues_it_again() {
     let sched = Arc::new(Sched::new(512, 8192));
     let mut job = pipeline_job(b"file", 512);
-    job.dst_entry = Some(job.entry.clone());
+    job.dst_entry = Some(job.entry.to_entry());
     sched.push_file(job);
     sched.scan_done();
     let Item::File(idx) = sched.next() else {
@@ -1590,7 +1742,7 @@ fn a_lost_connection_queues_publications_in_flight_again() {
     let job = worker.job(idx);
     src.lock().unwrap().replies.extend([
         block_reply(),
-        Response::Stats(vec![Some(job.entry.clone())]),
+        Response::Stats(vec![Some(job.entry.to_entry())]),
     ]);
     dst.lock()
         .unwrap()
@@ -1631,7 +1783,7 @@ fn a_recheck_answered_after_cancellation_publishes_nothing() {
     let job = worker.job(idx);
     src.lock().unwrap().replies.extend([
         block_reply(),
-        Response::Stats(vec![Some(job.entry.clone())]),
+        Response::Stats(vec![Some(job.entry.to_entry())]),
     ]);
     dst.lock()
         .unwrap()
@@ -1661,7 +1813,7 @@ fn a_finalize_reply_already_read_settles_when_the_connection_fails() {
     let job = worker.job(idx);
     src.lock().unwrap().replies.extend([
         block_reply(),
-        Response::Stats(vec![Some(job.entry.clone())]),
+        Response::Stats(vec![Some(job.entry.to_entry())]),
     ]);
     dst.lock().unwrap().replies.extend([
         prepared_reply(),
@@ -1693,7 +1845,7 @@ fn a_parked_worker_settles_its_publications_first() {
         let job = worker.job(idx);
         src.lock().unwrap().replies.extend([
             block_reply(),
-            Response::Stats(vec![Some(job.entry.clone())]),
+            Response::Stats(vec![Some(job.entry.to_entry())]),
         ]);
         dst.lock()
             .unwrap()
@@ -1728,7 +1880,7 @@ fn a_policy_skip_read_before_a_connection_fails_stays_a_skip() {
     let job = worker.job(idx);
     src.lock().unwrap().replies.extend([
         block_reply(),
-        Response::Stats(vec![Some(job.entry.clone())]),
+        Response::Stats(vec![Some(job.entry.to_entry())]),
     ]);
     dst.lock().unwrap().replies.extend([
         prepared_reply(),
@@ -2088,7 +2240,9 @@ fn whole_file_groups_overlap_and_drain_both_endpoint_windows() {
                         Err("injected file read error".into())
                     } else {
                         Ok(SmallBlock {
-                            source: Some(pipeline_job(b"source", data.len() as u64).entry.clone()),
+                            source: Some(
+                                pipeline_job(b"source", data.len() as u64).entry.to_entry(),
+                            ),
                             hash: content_digest(&data),
                             data,
                         })
@@ -2221,7 +2375,7 @@ fn small_batch_reports_acknowledged_bytes_and_rolls_back_uncertain_credit() {
         }));
         for i in 0..6 {
             let data = vec![0; 1 << 20];
-            let mut source = jobs[batch[i]].entry.clone();
+            let mut source = jobs[batch[i]].entry.to_entry();
             let changed = i == 0 && failure.starts_with("changed");
             if changed {
                 source.mtime += 1;
@@ -2411,7 +2565,7 @@ fn later_batch_read_error_keeps_publications_and_requeues_unwritten_files() {
             .unwrap()
             .replies
             .push_back(Response::SmallBlocks(vec![Ok(SmallBlock {
-                source: Some(pipeline_job(b"source", data.len() as u64).entry.clone()),
+                source: Some(pipeline_job(b"source", data.len() as u64).entry.to_entry()),
                 hash: content_digest(&data),
                 data,
             })]));
@@ -2505,7 +2659,9 @@ fn same_machine_batches_reach_the_receiver_in_groups_idle_workers_can_take() {
                     .map(|_| {
                         let data = vec![0; 512];
                         Ok(SmallBlock {
-                            source: Some(pipeline_job(b"source", data.len() as u64).entry.clone()),
+                            source: Some(
+                                pipeline_job(b"source", data.len() as u64).entry.to_entry(),
+                            ),
                             hash: content_digest(&data),
                             data,
                         })
@@ -2573,7 +2729,9 @@ fn stolen_file_groups_are_excluded_from_results_and_transport_retries() {
                     .map(|_| {
                         let data = vec![0; 256 << 10];
                         Ok(SmallBlock {
-                            source: Some(pipeline_job(b"source", data.len() as u64).entry.clone()),
+                            source: Some(
+                                pipeline_job(b"source", data.len() as u64).entry.to_entry(),
+                            ),
                             hash: content_digest(&data),
                             data,
                         })
@@ -2673,7 +2831,7 @@ fn stalled_source_drains_read_ahead_before_claiming_more_file_groups() {
                 .unwrap()
                 .replies
                 .push_back(Response::SmallBlocks(vec![Ok(SmallBlock {
-                    source: Some(pipeline_job(b"source", data.len() as u64).entry.clone()),
+                    source: Some(pipeline_job(b"source", data.len() as u64).entry.to_entry()),
                     hash: content_digest(&data),
                     data,
                 })]));
@@ -2728,7 +2886,7 @@ fn empty_file_groups_only_request_metadata() {
         jobs.iter()
             .map(|job| {
                 Ok(SmallBlock {
-                    source: Some(job.entry.clone()),
+                    source: Some(job.entry.to_entry()),
                     data: Vec::new(),
                     hash: algorithm.hash(&[]),
                 })
@@ -3368,12 +3526,12 @@ fn startup_stats_pipeline_in_argument_order_with_individual_errors_and_follow_fl
         let state = Arc::new(Mutex::new(PipelineState {
             reply_queue: Some(3),
             replies: [
-                Response::Stats(vec![Some(pipeline_job(b"a", 1).entry.clone())]),
+                Response::Stats(vec![Some(pipeline_job(b"a", 1).entry.to_entry())]),
                 Response::Stats(vec![None]),
                 Response::Err("permission denied".into()),
                 Response::Stats(vec![]),
                 Response::Stats(vec![None, None]),
-                Response::Stats(vec![Some(pipeline_job(b"f", 6).entry.clone())]),
+                Response::Stats(vec![Some(pipeline_job(b"f", 6).entry.to_entry())]),
             ]
             .into(),
             ..Default::default()
@@ -3568,7 +3726,7 @@ fn large_small_file_batches_bound_long_path_frames_and_preserve_every_file() {
         .is_err());
     let entries = Arc::new(
         jobs.iter()
-            .map(|job| (job.src(), job.entry.clone()))
+            .map(|job| (job.src(), job.entry.to_entry()))
             .collect(),
     );
     let sched = Arc::new(Sched::new(512, 8192));
@@ -3625,7 +3783,7 @@ fn dry_run_hash_errors_drain_both_endpoints_without_writes() {
     for source_fails in [false, true] {
         let sched = Arc::new(Sched::new(512, 8192));
         let mut job = pipeline_job(b"file", 3);
-        job.dst_entry = Some(job.entry.clone());
+        job.dst_entry = Some(job.entry.to_entry());
         sched.push_file(job);
         sched.scan_done();
         assert!(matches!(sched.next(), Item::File(0)));
@@ -3697,7 +3855,7 @@ fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
         src.lock()
             .unwrap()
             .replies
-            .push_back(Response::Stats(vec![Some(job.entry.clone())]));
+            .push_back(Response::Stats(vec![Some(job.entry.to_entry())]));
         let result = worker.try_copy_local(&job);
         assert_eq!(result.is_ok(), failure == "none", "{failure}: {result:?}");
         if result.is_ok() {
@@ -3803,7 +3961,7 @@ fn bandwidth_limited_remote_sources_compare_before_pacing_only_differing_reads()
                 basis,
                 "final" | "owned-partial" | "candidate-with-final" | "candidate-reuse-off"
             ) {
-                job.dst_entry = Some(job.entry.clone());
+                job.dst_entry = Some(job.entry.to_entry());
             }
             sched.push_file(job.clone());
             sched.scan_done();
@@ -3818,7 +3976,7 @@ fn bandwidth_limited_remote_sources_compare_before_pacing_only_differing_reads()
                     hash: content_digest(&data),
                     data: data.into(),
                 },
-                Response::Stats(vec![Some(job.entry.clone())]),
+                Response::Stats(vec![Some(job.entry.to_entry())]),
             ]);
             dst.lock()
                 .unwrap()
@@ -3976,7 +4134,9 @@ fn retiring_small_batch_stops_issuing_and_excludes_its_draining_traffic() {
                     .map(|_| {
                         let data = vec![42; 32 << 10];
                         Ok(SmallBlock {
-                            source: Some(pipeline_job(b"source", data.len() as u64).entry.clone()),
+                            source: Some(
+                                pipeline_job(b"source", data.len() as u64).entry.to_entry(),
+                            ),
                             hash: content_digest(&data),
                             data,
                         })
@@ -4200,7 +4360,7 @@ fn publication_dispatch_excludes_retiring_workers_through_source_recheck() {
                 replies: [if source_fails {
                     Response::Err("injected recheck failure".into())
                 } else {
-                    Response::Stats(vec![Some(job.entry.clone())])
+                    Response::Stats(vec![Some(job.entry.to_entry())])
                 }]
                 .into(),
                 gate_changes: vec![(1, gate.clone(), 1)],
@@ -4277,7 +4437,7 @@ fn returned_last_publication_is_completed_by_the_remaining_worker() {
         // but is retired before dispatch. The tuner must not observe completion.
         assert!(!sched.finished());
         let src = Arc::new(Mutex::new(PipelineState {
-            replies: [Response::Stats(vec![Some(job.entry.clone())])].into(),
+            replies: [Response::Stats(vec![Some(job.entry.to_entry())])].into(),
             ..Default::default()
         }));
         let dst = Arc::new(Mutex::new(PipelineState {
@@ -4340,7 +4500,7 @@ fn publication_connection_failure_releases_claim_after_queuing_retry() {
         assert!(!sched.finished(), "retry is still runnable");
         // Replace the failed source connection, then consume the same publication.
         *src.lock().unwrap() = PipelineState {
-            replies: [Response::Stats(vec![Some(job.entry.clone())])].into(),
+            replies: [Response::Stats(vec![Some(job.entry.to_entry())])].into(),
             ..Default::default()
         };
         if !matched {
@@ -4376,7 +4536,7 @@ fn local_copy_dispatch_keeps_retirement_guard_through_progress_and_failures() {
             replies: [if failure == "source-error" {
                 Response::Err("injected recheck failure".into())
             } else {
-                Response::Stats(vec![Some(job.entry.clone())])
+                Response::Stats(vec![Some(job.entry.to_entry())])
             }]
             .into(),
             tuning_check: Some((sched.clone(), gate.clone(), 1)),
@@ -5569,7 +5729,7 @@ fn grouped_comparison_holds_one_in_process_read_and_queues_remote_ones() {
                 mtime: 0,
                 dev: existing.dev(),
                 ino: existing.ino(),
-                ..job.entry.clone()
+                ..job.entry.to_entry()
             });
             sched.push_file(job);
         }
@@ -5664,7 +5824,7 @@ fn edited_jobs(
             dev: existing.dev(),
             ino: existing.ino(),
             nlink: existing.nlink(),
-            ..job.entry.clone()
+            ..job.entry.to_entry()
         });
         sched.push_file(job);
     }
@@ -7327,9 +7487,9 @@ fn copy_through_restricted_receiver_with(
             dev: existing.dev(),
             ino: existing.ino(),
             nlink: existing.nlink(),
-            ..job.entry.clone()
+            ..job.entry.to_entry()
         });
-        entries.insert(job.src(), job.entry.clone());
+        entries.insert(job.src(), job.entry.to_entry());
         sched.push_file(job);
     }
     sched.scan_done();
@@ -7432,9 +7592,9 @@ fn update_in_place_through(
             dev: existing.dev(),
             ino: existing.ino(),
             nlink: existing.nlink(),
-            ..job.entry.clone()
+            ..job.entry.to_entry()
         });
-        entries.insert(job.src(), job.entry.clone());
+        entries.insert(job.src(), job.entry.to_entry());
         sched.push_file(job);
     }
     sched.scan_done();

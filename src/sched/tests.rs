@@ -22,8 +22,7 @@ pub(crate) fn test_job(name: &[u8], size: u64) -> FileJob {
                 },
             ),
             scanned: Default::default(),
-            entry: Entry {
-                path: Vec::new(),
+            entry: SourceFile {
                 kind: crate::proto::Kind::File,
                 size,
                 mtime: 0,
@@ -31,15 +30,12 @@ pub(crate) fn test_job(name: &[u8], size: u64) -> FileJob {
                 mode: 0o644,
                 uid: 0,
                 gid: 0,
-                rdev: 0,
                 dev: 1,
                 ino: 1,
                 ctime: 0,
-                atime: Default::default(),
                 inode_metadata: None,
                 nlink: 1,
                 ctime_nsec: 0,
-                link: None,
             },
             target_condition: crate::proto::TargetCondition::Any,
             policy_condition: false,
@@ -158,7 +154,7 @@ fn destination_snapshots_share_and_preserve_replaced_versions() {
     assert!(size_of::<WorkerJob>() <= 4 * size_of::<usize>());
     let mut jobs = Jobs::default();
     let mut job = test_job(b"source", 7);
-    let mut original = job.entry.clone();
+    let mut original = job.entry.to_entry();
     original.path = b"destination/original".to_vec();
     original.ino = 100;
     job.dst_entry = Some(original.clone());
@@ -269,7 +265,7 @@ fn jobs_preserve_indexes_snapshots_retries_and_release_capacity() {
                         src_rel: None,
                     },
                 ),
-                entry: entry.clone(),
+                entry: entry.clone().into(),
                 target_condition: crate::proto::TargetCondition::Any,
                 policy_condition: false,
                 attempt: 0,
@@ -320,6 +316,85 @@ fn jobs_preserve_indexes_snapshots_retries_and_release_capacity() {
 }
 
 #[test]
+fn a_job_keeps_what_a_files_copy_reads_of_its_scanned_entry() {
+    use crate::inode_metadata::{InodeMetadata, Timestamp};
+    let time = |seconds| Timestamp {
+        seconds,
+        nanoseconds: 21,
+    };
+    let scanned = Entry {
+        path: b"dir/file".to_vec(),
+        kind: Kind::File,
+        size: 7,
+        mtime: 11,
+        mtime_nsec: 12,
+        mode: 0o100_640,
+        uid: 13,
+        gid: 14,
+        rdev: 0,
+        dev: 15,
+        ino: 16,
+        nlink: 2,
+        ctime: 17,
+        ctime_nsec: 18,
+        link: None,
+        atime: time(19),
+        inode_metadata: Some(Box::new(InodeMetadata {
+            atime: Some(time(20)),
+            ..Default::default()
+        })),
+    };
+    let kept = SourceFile::from(scanned.clone());
+    // What reads either sees the same file, which as a regular file has
+    // no link target or device number.
+    assert_eq!(ScannedFile::kind(&kept), Kind::File);
+    assert_eq!(ScannedFile::kind(&scanned), Kind::File);
+    assert_eq!(
+        (ScannedFile::link(&kept), ScannedFile::rdev(&kept)),
+        (None, 0)
+    );
+    assert_eq!(
+        (ScannedFile::link(&scanned), ScannedFile::rdev(&scanned)),
+        (None, 0)
+    );
+    assert_eq!(ScannedFile::size(&kept), 7);
+    assert_eq!(ScannedFile::mode(&kept), 0o100_640);
+    assert_eq!(ScannedFile::mtime(&kept), (11, 12));
+    assert_eq!(ScannedFile::identity(&kept), (15, 16, 17, 18));
+    assert_eq!(ScannedFile::size(&scanned), ScannedFile::size(&kept));
+    assert_eq!(ScannedFile::mode(&scanned), ScannedFile::mode(&kept));
+    assert_eq!(ScannedFile::mtime(&scanned), ScannedFile::mtime(&kept));
+    assert_eq!(
+        ScannedFile::identity(&scanned),
+        ScannedFile::identity(&kept)
+    );
+    assert_eq!(
+        ScannedFile::inode_metadata(&scanned),
+        ScannedFile::inode_metadata(&kept)
+    );
+    assert_eq!(
+        format!("{:?}", ScannedFile::meta(&kept)),
+        format!("{:?}", scanned.meta())
+    );
+    // The entry made from it again lacks only its path and the access time
+    // the scanning endpoint read, which is kept as metadata to copy.
+    let expected = Entry {
+        path: Vec::new(),
+        atime: Default::default(),
+        ..scanned
+    };
+    assert_eq!(format!("{:?}", kept.to_entry()), format!("{expected:?}"));
+    assert_eq!(
+        (kept.kind, kept.uid, kept.gid, kept.nlink),
+        (Kind::File, 13, 14, 2)
+    );
+    // It is about half an entry, in a job of 22 words.
+    assert!(size_of::<SourceFile>() <= 80);
+    assert!(size_of::<Entry>() >= 144);
+    assert!(size_of::<FileJobData>() <= 176);
+}
+
+#[test]
 fn queued_jobs_keep_no_copy_of_their_scanned_paths() {
     let sched = Sched::new(4, 8);
     let mut job = test_job(b"tree/dir/file", 7);
@@ -327,11 +402,10 @@ fn queued_jobs_keep_no_copy_of_their_scanned_paths() {
         paths.src = b"/src/tree/dir/file".to_vec();
         paths.dst = b"/dst/tree/dir/file".to_vec();
     });
-    // Entries that come with their paths, as a scanned source entry does.
-    job.entry.path = b"dir/file".to_vec();
     job.entry.mtime = 11;
     job.entry.ino = 42;
-    let mut destination = job.entry.clone();
+    // An entry that comes with a path, as a scanned one does.
+    let mut destination = job.entry.to_entry();
     destination.path = b"/dst/tree/dir/file".to_vec();
     destination.ino = 43;
     job.dst_entry = Some(destination.clone());
@@ -344,7 +418,6 @@ fn queued_jobs_keep_no_copy_of_their_scanned_paths() {
         b"tree/dir/file".to_vec(),
     );
     assert_eq!(paths_of(&jobs[idx]), planned);
-    assert_eq!(jobs[idx].entry.path.capacity(), 0);
     assert_eq!(
         (
             jobs[idx].entry.size,
@@ -361,7 +434,6 @@ fn queued_jobs_keep_no_copy_of_their_scanned_paths() {
     jobs[idx].attempt = 1;
     assert_eq!(paths_of(&jobs[idx]), planned);
     assert_eq!(paths_of(&before), planned);
-    assert_eq!(jobs[idx].entry.path.capacity(), 0);
     assert_eq!(before.dst_entry.as_ref().unwrap().path.capacity(), 0);
     // So does the file a retry finds its own earlier attempt published.
     destination.ino = 44;
@@ -1922,7 +1994,7 @@ fn destination_names_count_the_jobs_planned_for_each_linked_file() {
         job.dst_entry = Some(Entry {
             ino,
             nlink,
-            ..job.entry.clone()
+            ..job.entry.to_entry()
         });
         job
     };
@@ -1937,7 +2009,7 @@ fn destination_names_count_the_jobs_planned_for_each_linked_file() {
     // planned for.
     jobs.push(planned(7, 20));
     jobs.push(planned(7, 20));
-    jobs.set_destination(4, test_job(b"other", 4).data.entry);
+    jobs.set_destination(4, test_job(b"other", 4).data.entry.to_entry());
     assert_eq!(jobs.destination_names(0), 3);
     assert_eq!(jobs.destination_names(3), 3);
 }

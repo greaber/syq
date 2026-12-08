@@ -16,6 +16,7 @@ use super::Opts;
 use crate::descriptor_broker::RegisteredRootId;
 use crate::proto::{Entry, Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
 use crate::rooted::{RelativePath, Root};
+use crate::sched::ScannedFile;
 use anyhow::{bail, Context, Result};
 use std::ffi::CString;
 use std::io;
@@ -98,15 +99,16 @@ impl Opts {
         &self,
         path: &[u8],
         source_path: &RegisteredPath,
-        source: &Entry,
+        source: &impl ScannedFile,
         destination: Option<&Entry>,
     ) {
         let Some(removals) = &self.source_removals else {
             return;
         };
-        if self.dry_run || source.kind != Kind::File {
+        if self.dry_run || source.kind() != Kind::File {
             return;
         }
+        let (dev, ino, ..) = source.identity();
         let same_file =
             destination.is_some_and(|destination| same_file(self.same_host, source, destination));
         removals
@@ -116,10 +118,10 @@ impl Opts {
             .push(Settled {
                 path: path.to_vec(),
                 source: source_path.clone(),
-                dev: source.dev,
-                ino: source.ino,
-                size: source.size,
-                mtime: (source.mtime, source.mtime_nsec),
+                dev,
+                ino,
+                size: source.size(),
+                mtime: source.mtime(),
                 same_file,
             });
     }
@@ -177,20 +179,22 @@ impl Opts {
 /// mount, or a second mount of one share on this machine, the device
 /// differs, but the inode, size and change time (or, where a scan reports
 /// no change time, modification time) match only for the same file.
-fn same_file(same_host: bool, source: &Entry, destination: &Entry) -> bool {
+fn same_file(same_host: bool, source: &impl ScannedFile, destination: &Entry) -> bool {
     if destination.kind != Kind::File {
         return false;
     }
-    if same_host && (destination.dev, destination.ino) == (source.dev, source.ino) {
+    let (dev, ino, ctime, ctime_nsec) = source.identity();
+    if same_host && (destination.dev, destination.ino) == (dev, ino) {
         return true;
     }
-    let ctime = |entry: &Entry| (entry.ctime, entry.ctime_nsec);
-    let times_match = if ctime(source) == (0, 0) || ctime(destination) == (0, 0) {
-        (destination.mtime, destination.mtime_nsec) == (source.mtime, source.mtime_nsec)
+    let source_ctime = (ctime, ctime_nsec);
+    let destination_ctime = (destination.ctime, destination.ctime_nsec);
+    let times_match = if source_ctime == (0, 0) || destination_ctime == (0, 0) {
+        (destination.mtime, destination.mtime_nsec) == source.mtime()
     } else {
-        ctime(destination) == ctime(source)
+        destination_ctime == source_ctime
     };
-    (destination.ino, destination.size) == (source.ino, source.size) && times_match
+    (destination.ino, destination.size) == (ino, source.size()) && times_match
 }
 
 enum Refusal {
@@ -338,5 +342,28 @@ mod tests {
         let mut directory = file(1, 42, 10, (100, 5), (90, 1));
         directory.kind = Kind::Dir;
         assert!(!same_file(true, &source, &directory));
+        // What a queued job keeps of a source file decides as its scanned
+        // entry does.
+        let destinations = [
+            file(1, 42, 99, (0, 0), (0, 0)),
+            file(1, 43, 10, (100, 5), (90, 1)),
+            file(2, 42, 10, (100, 5), (90, 1)),
+            file(2, 42, 10, (100, 6), (90, 1)),
+            file(7, 42, 10, (0, 0), (90, 1)),
+            file(7, 42, 10, (0, 0), (91, 1)),
+            file(7, 42, 11, (100, 5), (90, 1)),
+            directory,
+        ];
+        for scanned in [&source, &untimed] {
+            let kept = crate::sched::SourceFile::from(scanned.clone());
+            for destination in &destinations {
+                for same_host in [false, true] {
+                    assert_eq!(
+                        same_file(same_host, &kept, destination),
+                        same_file(same_host, scanned, destination)
+                    );
+                }
+            }
+        }
     }
 }
