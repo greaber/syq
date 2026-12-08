@@ -160,6 +160,7 @@ fn destination_snapshots_share_and_preserve_replaced_versions() {
     let mut job = test_job(b"source", 7);
     let mut original = job.entry.clone();
     original.path = b"destination/original".to_vec();
+    original.ino = 100;
     job.dst_entry = Some(original.clone());
     jobs.push(job);
     let first = jobs.snapshot(0);
@@ -172,20 +173,18 @@ fn destination_snapshots_share_and_preserve_replaced_versions() {
     let old = Arc::downgrade(a);
     let mut replacement = original;
     replacement.path = b"destination/replacement".to_vec();
+    replacement.ino = 200;
     replacement.size = 11;
     jobs.set_destination(0, replacement);
     let latest = jobs.snapshot(0);
     assert_eq!(first.dst_entry.as_ref().unwrap().size, 7);
-    assert_eq!(
-        first.dst_entry.as_ref().unwrap().path,
-        b"destination/original"
-    );
+    assert_eq!(first.dst_entry.as_ref().unwrap().ino, 100);
     assert_eq!(latest.dst_entry.as_ref().unwrap().size, 11);
     jobs.release();
-    assert_eq!(
-        latest.dst_entry.as_ref().unwrap().path,
-        b"destination/replacement"
-    );
+    assert_eq!(latest.dst_entry.as_ref().unwrap().ino, 200);
+    // The job's paths name its destination: neither version keeps a copy.
+    assert_eq!(first.dst_entry.as_ref().unwrap().path.capacity(), 0);
+    assert_eq!(latest.dst_entry.as_ref().unwrap().path.capacity(), 0);
     drop(first);
     assert!(old.upgrade().is_some());
     drop(second);
@@ -318,6 +317,58 @@ fn jobs_preserve_indexes_snapshots_retries_and_release_capacity() {
     assert_eq!(jobs.chunks.capacity(), 0);
     assert_eq!(jobs.destinations.capacity(), 0);
     assert_eq!(jobs.retries.capacity(), 0);
+}
+
+#[test]
+fn queued_jobs_keep_no_copy_of_their_scanned_paths() {
+    let sched = Sched::new(4, 8);
+    let mut job = test_job(b"tree/dir/file", 7);
+    job.edit_paths(|paths| {
+        paths.src = b"/src/tree/dir/file".to_vec();
+        paths.dst = b"/dst/tree/dir/file".to_vec();
+    });
+    // Entries that come with their paths, as a scanned source entry does.
+    job.entry.path = b"dir/file".to_vec();
+    job.entry.mtime = 11;
+    job.entry.ino = 42;
+    let mut destination = job.entry.clone();
+    destination.path = b"/dst/tree/dir/file".to_vec();
+    destination.ino = 43;
+    job.dst_entry = Some(destination.clone());
+    let idx = sched.push_file(job);
+    let mut jobs = sched.jobs.lock().unwrap();
+    let paths_of = |job: &FileJobData| (job.src(), job.dst(), job.rel_bytes().to_vec());
+    let planned = (
+        b"/src/tree/dir/file".to_vec(),
+        b"/dst/tree/dir/file".to_vec(),
+        b"tree/dir/file".to_vec(),
+    );
+    assert_eq!(paths_of(&jobs[idx]), planned);
+    assert_eq!(jobs[idx].entry.path.capacity(), 0);
+    assert_eq!(
+        (
+            jobs[idx].entry.size,
+            jobs[idx].entry.mtime,
+            jobs[idx].entry.ino
+        ),
+        (7, 11, 42)
+    );
+    let kept = jobs.destination(idx).unwrap();
+    assert_eq!((kept.path.capacity(), kept.size, kept.ino), (0, 7, 43));
+    // A job changed for a retry, and the snapshot taken before, name the
+    // same paths.
+    let before = jobs.snapshot(idx);
+    jobs[idx].attempt = 1;
+    assert_eq!(paths_of(&jobs[idx]), planned);
+    assert_eq!(paths_of(&before), planned);
+    assert_eq!(jobs[idx].entry.path.capacity(), 0);
+    assert_eq!(before.dst_entry.as_ref().unwrap().path.capacity(), 0);
+    // So does the file a retry finds its own earlier attempt published.
+    destination.ino = 44;
+    jobs.set_destination(idx, destination);
+    let kept = jobs.destination(idx).unwrap();
+    assert_eq!((kept.path.capacity(), kept.ino), (0, 44));
+    assert_eq!(before.dst_entry.as_ref().unwrap().ino, 43);
 }
 
 #[test]

@@ -956,3 +956,165 @@ fn destination_claims_cover_only_plans_that_need_them() {
         .lines()
         .any(|line| line.parse::<usize>().unwrap() > 0));
 }
+
+/// Run `command`, a copy that succeeds, and return what each file it queued
+/// keeps of its paths (`sched::Jobs::kept_paths`), sorted.
+#[cfg(debug_assertions)]
+fn queued_paths(t: &Tmp, command: &mut Command) -> Vec<String> {
+    let log = t.path("queued-paths");
+    let _ = fs::remove_file(&log);
+    let output = command
+        .current_dir(t.path(""))
+        .env("SYQ_TEST_QUEUED_PATHS", &log)
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    let mut kept: Vec<String> = fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    kept.sort();
+    kept
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn queued_files_keep_one_path_and_copy_as_planned() {
+    let only_relative = |files: usize| vec!["rel_bytes".to_owned(); files];
+    let t = Tmp::new();
+    make_tree(&t.path("src"));
+    // The tree's regular files: two, thirty in one directory, and an empty one.
+    let files = 33;
+
+    // A directory's contents, and the directory under its own name.
+    let mut contents = compat_command();
+    contents.args(["-a", "--no-progress", "src/", "contents"]);
+    assert_eq!(queued_paths(&t, &mut contents), only_relative(files));
+    assert_same_tree(&t.path("src"), &t.path("contents"));
+    let mut named = compat_command();
+    named.args(["-a", "--no-progress", "src", "named"]);
+    assert_eq!(queued_paths(&t, &mut named), only_relative(files));
+    assert_same_tree(&t.path("src"), &t.path("named/src"));
+
+    // Copied again over changed files, each job also has the entry found at
+    // its destination, and keeps no path with it either.
+    for file in ["hello.txt", "a/b/f7", "a/b/c/zero"] {
+        write(&t.path("src").join(file), b"changed since the first copy");
+        set_mtime(&t.path("src").join(file), 1_600_000_000);
+    }
+    assert_eq!(queued_paths(&t, &mut contents), only_relative(3));
+    assert_same_tree(&t.path("src/a/b"), &t.path("contents/a/b"));
+    assert_eq!(
+        read(&t.path("contents/hello.txt")),
+        read(&t.path("src/hello.txt"))
+    );
+    // Nothing is queued for a destination that is up to date.
+    assert_eq!(queued_paths(&t, &mut contents), only_relative(0));
+
+    // Several sources are planned together: each file is queued with the
+    // roots of its own source.
+    write(&t.path("one/a/1"), b"one");
+    write(&t.path("one/top"), b"top");
+    write(&t.path("two/a/2"), b"two");
+    write(&t.path("single"), b"single");
+    let mut several = compat_command();
+    several.args(["-a", "--no-progress", "one", "two/", "single", "several"]);
+    assert_eq!(queued_paths(&t, &mut several), only_relative(4));
+    assert_eq!(read(&t.path("several/one/a/1")), b"one");
+    assert_eq!(read(&t.path("several/one/top")), b"top");
+    assert_eq!(read(&t.path("several/a/2")), b"two");
+    assert_eq!(read(&t.path("several/single")), b"single");
+
+    // A file copied to a name of its own has no path below the destination
+    // root: it keeps the name its source is read by, and the one it is
+    // shown by.
+    let mut exact = Command::new(env!("CARGO_BIN_EXE_syq"));
+    exact.args(["cp", "-q", "--src", "single", "--as", "exact/renamed"]);
+    assert_eq!(queued_paths(&t, &mut exact), ["rel_bytes+source+rel"]);
+    assert_eq!(read(&t.path("exact/renamed")), b"single");
+
+    // Hard-linked names: one of each group is queued, and the rest linked.
+    write(&t.path("links/a"), b"linked");
+    fs::create_dir_all(t.path("links/nested")).unwrap();
+    fs::hard_link(t.path("links/a"), t.path("links/nested/b")).unwrap();
+    write(&t.path("links/alone"), b"alone");
+    let mut links = compat_command();
+    links.args(["-aH", "--no-progress", "links/", "linked"]);
+    assert_eq!(queued_paths(&t, &mut links), only_relative(2));
+    assert_eq!(read(&t.path("linked/nested/b")), b"linked");
+    assert_eq!(read(&t.path("linked/alone")), b"alone");
+    assert_eq!(
+        fs::metadata(t.path("linked/a")).unwrap().ino(),
+        fs::metadata(t.path("linked/nested/b")).unwrap().ino()
+    );
+
+    // A mapping's entries: one copied under its source's name, and one whose
+    // source is named differently, which keeps that name after its own.
+    write(
+        &t.path("mapping"),
+        [
+            entry_line("hello.txt", "hello.txt", None),
+            entry_line("a/b/f7", "renamed/seven", None),
+        ]
+        .concat()
+        .as_bytes(),
+    );
+    let mut mapping = Command::new(env!("CARGO_BIN_EXE_syq"));
+    mapping.args([
+        "cp",
+        "-q",
+        "--root",
+        "src",
+        "--mapping",
+        "mapping",
+        "--results",
+        "mapped.ndjson",
+        "--into",
+        "mapped",
+    ]);
+    assert_eq!(
+        queued_paths(&t, &mut mapping),
+        ["rel_bytes", "rel_bytes+source"]
+    );
+    assert_eq!(
+        read(&t.path("mapped/hello.txt")),
+        read(&t.path("src/hello.txt"))
+    );
+    assert_eq!(
+        read(&t.path("mapped/renamed/seven")),
+        read(&t.path("src/a/b/f7"))
+    );
+    // Each file's record names its source as the mapping did.
+    let records: Vec<serde_json::Value> = String::from_utf8(read(&t.path("mapped.ndjson")))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let source_of = |dst: &str| {
+        records
+            .iter()
+            .find(|record| record["type"] == "operation_result" && record["dst"]["value"] == dst)
+            .unwrap_or_else(|| panic!("no record of {dst}: {records:?}"))["src"]["value"]
+            .clone()
+    };
+    assert_eq!(source_of("hello.txt"), "hello.txt");
+    assert_eq!(source_of("renamed/seven"), "a/b/f7");
+
+    // Names that are not UTF-8 or are shown escaped keep the name messages
+    // show as well, and are copied under their exact bytes.
+    if filesystem_accepts_non_utf8_names() {
+        let raw = |bytes: &[u8]| std::ffi::OsString::from_vec(bytes.to_vec());
+        fs::create_dir_all(t.path("raw").join(raw(b"d\xff"))).unwrap();
+        write(&t.path("raw").join(raw(b"d\xff/f\xfe")), b"raw");
+        write(&t.path("raw").join(raw(b"line\nbreak")), b"break");
+        write(&t.path("raw/plain"), b"plain");
+        let mut names = compat_command();
+        names.args(["-a", "--no-progress", "raw", "names"]);
+        assert_eq!(
+            queued_paths(&t, &mut names),
+            ["rel_bytes", "rel_bytes+rel", "rel_bytes+rel"]
+        );
+        assert_same_tree(&t.path("raw"), &t.path("names/raw"));
+    }
+}

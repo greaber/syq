@@ -1362,8 +1362,9 @@ impl Worker {
             let job = &mut all[idx];
             self.progress.bytes_total.fetch_sub(j.entry.size, Relaxed);
             self.progress.bytes_total.fetch_add(e.size, Relaxed);
+            // A queued job's entry has no path (`sched::Jobs::push`).
             job.entry = Entry {
-                path: job.entry.path.clone(),
+                path: PathBytes::new(),
                 ..e
             };
             job.attempt += 1;
@@ -2265,7 +2266,6 @@ impl Worker {
     /// first attempt did.
     pub(super) fn published_entry(&self, job: &WorkerJob) -> Entry {
         let mut entry = job.entry.clone();
-        entry.path = job.dst();
         let meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         entry.mode = (entry.mode & !0o7777) | self.create_mode(job);
         entry.uid = meta.uid;
@@ -3488,8 +3488,9 @@ impl Worker {
                     let mut jobs = self.sched.jobs.lock().unwrap();
                     let j = &mut jobs[idx];
                     self.progress.bytes_total.fetch_add(e.size, Relaxed);
+                    // A queued job's entry has no path (`sched::Jobs::push`).
                     j.entry = Entry {
-                        path: j.entry.path.clone(),
+                        path: PathBytes::new(),
                         ..e
                     };
                     j.attempt += 1;

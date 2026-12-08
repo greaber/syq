@@ -58,6 +58,8 @@ pub struct FileJobData {
     /// The file's source and destination paths (`FileJobData::src` and
     /// the other accessors).
     pub paths: JobPaths,
+    /// The source file as the scan found it. A queued job's has no `path`
+    /// (`Jobs::push`).
     pub entry: Entry,
     /// Placement-root condition enforced by the receiver at publication.
     pub target_condition: crate::proto::TargetCondition,
@@ -253,7 +255,15 @@ impl Jobs {
         }
     }
 
-    fn push(&mut self, job: FileJob) {
+    /// Queue `job`. Its entries are kept without the paths they came with,
+    /// as a scanned source entry always does: `paths` spells every path of
+    /// a queued job and nothing reads another copy, which would stay
+    /// allocated as long as the job.
+    fn push(&mut self, mut job: FileJob) {
+        job.data.entry.path = PathBytes::new();
+        if let Some(destination) = &mut job.dst_entry {
+            destination.path = PathBytes::new();
+        }
         let (chunk, slot) = Self::locate(self.destinations.len());
         if slot == 0 {
             self.chunks.push(Arc::new(JobChunk {
@@ -280,6 +290,23 @@ impl Jobs {
             })
         }))
         .data
+    }
+
+    /// What job `idx` keeps of its paths (`JobPaths::kept`), and whether
+    /// either of its entries still holds a path as well, for tests of what
+    /// planning queues.
+    #[cfg(debug_assertions)]
+    fn kept_paths(&self, idx: usize) -> String {
+        let mut kept = self[idx].paths.kept();
+        let entries = [Some(&self[idx].entry), self.destination(idx)];
+        if entries
+            .iter()
+            .flatten()
+            .any(|entry| entry.path.capacity() > 0)
+        {
+            kept.push_str("+entry");
+        }
+        kept
     }
 
     pub fn len(&self) -> usize {
@@ -343,7 +370,8 @@ impl Jobs {
         self.destinations[idx].as_deref()
     }
 
-    pub fn set_destination(&mut self, idx: usize, entry: Entry) {
+    pub fn set_destination(&mut self, idx: usize, mut entry: Entry) {
+        entry.path = PathBytes::new();
         // A name still counts toward the file it was planned to replace.
         if self.destinations[idx]
             .as_deref()
@@ -914,7 +942,15 @@ impl Sched {
             let idx = {
                 let mut jobs = self.jobs.lock().unwrap();
                 jobs.push(job);
-                jobs.len() - 1
+                let idx = jobs.len() - 1;
+                #[cfg(debug_assertions)]
+                if std::env::var_os("SYQ_TEST_QUEUED_PATHS").is_some() {
+                    let _ = crate::fsops::record_test_event(
+                        "SYQ_TEST_QUEUED_PATHS",
+                        format_args!("{}", jobs.kept_paths(idx)),
+                    );
+                }
+                idx
             };
             // Neither lock waits on the other.
             let mut inner = self.inner.lock().unwrap();

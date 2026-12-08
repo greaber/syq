@@ -25,8 +25,15 @@ pub struct JobPathSpellings {
     pub src_rel: Option<PathBytes>,
 }
 
-/// The prefixes a source's jobs share.
+/// What a source's jobs share: the prefixes of their paths, and how each
+/// spells `--mapping`'s source-relative path.
+///
+/// Planning takes a reference for every job it queues while workers read
+/// the roots of the jobs they copy. The alignment keeps the roots off the
+/// cache line of that reference count, which each queued job would
+/// otherwise take from every worker reading them.
 #[derive(Debug, PartialEq, Eq)]
+#[repr(align(128))]
 struct Roots {
     /// A job's destination is `join(dst, rel_bytes)`, unless stored as given.
     dst: Box<[u8]>,
@@ -35,6 +42,7 @@ struct Roots {
     src: Box<[u8]>,
     /// The registered root of a job's source reference.
     source: RegisteredRootId,
+    src_rel: SrcRel,
 }
 
 /// Recently stored roots, so the jobs of one source share them.
@@ -48,12 +56,19 @@ pub struct JobRoots {
 const RECENT_ROOTS: usize = 16;
 
 impl JobRoots {
-    fn intern(&mut self, dst: &[u8], src: &[u8], source: RegisteredRootId) -> Arc<Roots> {
-        if let Some(position) = self
-            .recent
-            .iter()
-            .rposition(|roots| *roots.dst == *dst && *roots.src == *src && roots.source == source)
-        {
+    fn intern(
+        &mut self,
+        dst: &[u8],
+        src: &[u8],
+        source: RegisteredRootId,
+        src_rel: SrcRel,
+    ) -> Arc<Roots> {
+        if let Some(position) = self.recent.iter().rposition(|roots| {
+            *roots.dst == *dst
+                && *roots.src == *src
+                && roots.source == source
+                && roots.src_rel == src_rel
+        }) {
             let roots = self.recent.remove(position);
             self.recent.push(roots.clone());
             return roots;
@@ -62,6 +77,7 @@ impl JobRoots {
             dst: dst.into(),
             src: src.into(),
             source,
+            src_rel,
         });
         if self.recent.len() == RECENT_ROOTS {
             self.recent.remove(0);
@@ -100,9 +116,10 @@ pub struct JobPaths {
     /// not a suffix of `rel_bytes`.
     bytes: Box<[u8]>,
     rel_end: u32,
+    /// Where the source reference's relative path starts: inside
+    /// `rel_bytes`, which it then ends, or at `rel_end`, from where it runs
+    /// to the end of `bytes`.
     source_start: u32,
-    source_end: u32,
-    src_rel: SrcRel,
     extra: Option<Box<Extra>>,
 }
 
@@ -167,11 +184,11 @@ impl JobPaths {
         let source_relative = source.relative();
         let mut bytes = rel_bytes;
         let rel_end = bytes.len();
-        let (source_start, source_end) = if bytes.ends_with(source_relative) {
-            (rel_end - source_relative.len(), rel_end)
+        let source_start = if bytes.ends_with(source_relative) {
+            rel_end - source_relative.len()
         } else {
             bytes.extend_from_slice(source_relative);
-            (rel_end, bytes.len())
+            rel_end
         };
         let rel_bytes = &bytes[..rel_end];
         let mut extra = Extra::default();
@@ -199,6 +216,7 @@ impl JobPaths {
             dst_root.unwrap_or_default(),
             src_root.unwrap_or_default(),
             source.root(),
+            src_rel,
         );
         let has_extra = extra.dst.is_some()
             || extra.src.is_some()
@@ -210,8 +228,6 @@ impl JobPaths {
             bytes: bytes.into_boxed_slice(),
             rel_end: to_u32(rel_end),
             source_start: to_u32(source_start),
-            source_end: to_u32(source_end),
-            src_rel,
             extra: has_extra.then(|| Box::new(extra)),
         }
     }
@@ -222,7 +238,14 @@ impl JobPaths {
 
     /// The source reference's path below its registered root.
     pub fn source_relative(&self) -> &[u8] {
-        &self.bytes[self.source_start as usize..self.source_end as usize]
+        // A path that starts at `rel_end` is empty when nothing follows
+        // `rel_bytes`, so one rule gives the end of both spellings.
+        let end = if self.source_start == self.rel_end {
+            self.bytes.len()
+        } else {
+            self.rel_end as usize
+        };
+        &self.bytes[self.source_start as usize..end]
     }
 
     /// The length of `src()`, without building it.
@@ -281,6 +304,30 @@ impl JobPaths {
         RegisteredPath::new_checked(self.roots.source, self.source_relative().to_vec())
     }
 
+    /// What the job keeps of its paths, for tests of what planning queues:
+    /// `rel_bytes` alone when every other spelling derives from it, and
+    /// besides it each spelling stored as given.
+    #[cfg(debug_assertions)]
+    pub fn kept(&self) -> String {
+        let mut kept = String::from("rel_bytes");
+        let extra = self.extra();
+        let stored = [
+            ("source", self.bytes.len() > self.rel_end as usize),
+            ("dst", extra.is_some_and(|extra| extra.dst.is_some())),
+            ("src", extra.is_some_and(|extra| extra.src.is_some())),
+            ("rel", extra.is_some_and(|extra| extra.rel.is_some())),
+            (
+                "src_rel",
+                extra.is_some_and(|extra| extra.src_rel.is_some()),
+            ),
+        ];
+        for (spelling, _) in stored.iter().filter(|(_, stored)| *stored) {
+            kept.push('+');
+            kept.push_str(spelling);
+        }
+        kept
+    }
+
     /// Every spelling, as `new` was given them.
     #[cfg(test)]
     pub fn spellings(&self) -> JobPathSpellings {
@@ -295,7 +342,7 @@ impl JobPaths {
     }
 
     pub fn src_rel(&self) -> Option<&[u8]> {
-        match self.src_rel {
+        match self.roots.src_rel {
             SrcRel::None => None,
             SrcRel::Source => Some(self.source_relative()),
             SrcRel::Rel => Some(self.rel_bytes()),
@@ -417,6 +464,164 @@ mod tests {
         assert_eq!(&*first.bytes, b"tree/a/b/file");
         assert!(Arc::ptr_eq(&first.roots, &second.roots));
         assert_eq!(roots.recent.len(), 1);
+        // Besides its relative path, a job keeps five words.
+        assert!(size_of::<JobPaths>() <= 5 * size_of::<usize>());
+        // The roots workers read share no cache line with the count of the
+        // jobs that refer to them, which is kept just before them.
+        assert_eq!(Arc::as_ptr(&first.roots) as usize % 128, 0);
+    }
+
+    #[test]
+    fn every_way_a_source_path_is_kept_round_trips() {
+        let mut roots = JobRoots::default();
+        // (src, source, dst, rel, rel_bytes, src_rel)
+        type Case<'a> = (
+            &'a [u8],
+            &'a [u8],
+            &'a [u8],
+            &'a str,
+            &'a [u8],
+            Option<&'a [u8]>,
+        );
+        let cases: [Case; 12] = [
+            // The source path ends the relative path.
+            (
+                b"/data/photos/2024/a.jpg",
+                b"2024/a.jpg",
+                b"backup/photos/2024/a.jpg",
+                "photos/2024/a.jpg",
+                b"photos/2024/a.jpg",
+                None,
+            ),
+            // It is the whole relative path.
+            (b"/s/d/f", b"d/f", b"/d/d/f", "d/f", b"d/f", None),
+            // It is empty, after a relative path and after none.
+            (
+                b"/data/a.jpg",
+                b"",
+                b"backup/a.jpg",
+                "a.jpg",
+                b"a.jpg",
+                None,
+            ),
+            (b"/data/a.jpg", b"", b"backup/renamed", "a.jpg", b"", None),
+            // It follows the relative path, which it does not end.
+            (
+                b"photos/2024/a.jpg",
+                b"photos/2024/a.jpg",
+                b"/mnt/b/2024/a.jpg",
+                "2024/a.jpg",
+                b"2024/a.jpg",
+                None,
+            ),
+            // The same, after an empty relative path.
+            (b"/s/name", b"name", b"/d", "name", b"", None),
+            // --mapping: the source path named as the reference names it,
+            // as the destination is named, as neither, and empty.
+            (
+                b"/base/in/z.dat",
+                b"in/z.dat",
+                b"out/x/y.bin",
+                "x/y.bin",
+                b"x/y.bin",
+                Some(b"in/z.dat"),
+            ),
+            (
+                b"/base/y.bin",
+                b"y.bin",
+                b"out/x/y.bin",
+                "x/y.bin",
+                b"x/y.bin",
+                Some(b"y.bin"),
+            ),
+            (
+                b"/base/sub/x/y.bin",
+                b"sub/x/y.bin",
+                b"out/x/y.bin",
+                "x/y.bin",
+                b"x/y.bin",
+                Some(b"x/y.bin"),
+            ),
+            (
+                b"/base/sub/in/\xffz",
+                b"sub/in/\xffz",
+                b"out/x",
+                "x",
+                b"x",
+                Some(b"in/\xffz"),
+            ),
+            (b"/base", b"", b"out/x", "x", b"x", Some(b"")),
+            // Nothing in common.
+            (b"b", b"c", b"a", "f", b"d", Some(b"e")),
+        ];
+        for (src, source, dst, rel, rel_bytes, src_rel) in cases {
+            let given = spellings(src, source, dst, rel, rel_bytes, src_rel);
+            let paths = assert_round_trip(&mut roots, given);
+            assert_eq!(paths.source_relative(), source);
+            // A job changed for a retry is a copy with the same spellings.
+            let copy = paths.clone();
+            assert_eq!(copy.src(), src);
+            assert_eq!(copy.dst(), dst);
+            assert_eq!(copy.rel_bytes(), rel_bytes);
+            assert_eq!(copy.src_rel(), src_rel);
+        }
+    }
+
+    #[test]
+    fn display_names_that_are_not_the_path_are_kept() {
+        let mut roots = JobRoots::default();
+        // Planning shows a name with a control character escaped, and one
+        // that is not UTF-8 with a replacement character.
+        for name in [&b"a\nb"[..], b"caf\xe9.txt", b"dir/\x1b[31mred"] {
+            let shown = crate::completion_details::display_bytes(name);
+            let src = join(b"/s", name);
+            let dst = join(b"/d", name);
+            let paths =
+                assert_round_trip(&mut roots, spellings(&src, name, &dst, &shown, name, None));
+            assert_eq!(paths.rel(), shown);
+            assert_eq!(paths.rel_bytes(), name);
+            assert_ne!(paths.rel().as_bytes(), name);
+        }
+    }
+
+    #[test]
+    fn a_mappings_jobs_share_roots_by_how_they_name_their_source() {
+        let mut roots = JobRoots::default();
+        let mut kept = Vec::new();
+        for entry in 0..64 {
+            let dst_rel = format!("out/{entry}.bin");
+            // Every other entry reads a source named differently.
+            let src_rel = if entry % 2 == 0 {
+                dst_rel.clone()
+            } else {
+                format!("in/renamed-{entry}")
+            };
+            let paths = assert_round_trip(
+                &mut roots,
+                spellings(
+                    format!("/base/{src_rel}").as_bytes(),
+                    src_rel.as_bytes(),
+                    format!("/dst/{dst_rel}").as_bytes(),
+                    &dst_rel,
+                    dst_rel.as_bytes(),
+                    Some(src_rel.as_bytes()),
+                ),
+            );
+            assert!(paths.extra.is_none());
+            kept.push(paths);
+        }
+        assert_eq!(roots.recent.len(), 1);
+        assert!(kept
+            .iter()
+            .all(|paths| Arc::ptr_eq(&paths.roots, &kept[0].roots)));
+        // A file copied without a mapping from the same roots shares
+        // others: it has no source-relative path.
+        let plain = assert_round_trip(
+            &mut roots,
+            spellings(b"/base/f", b"f", b"/dst/f", "f", b"f", None),
+        );
+        assert!(!Arc::ptr_eq(&plain.roots, &kept[0].roots));
+        assert_eq!(roots.recent.len(), 2);
     }
 
     #[test]
@@ -436,7 +641,7 @@ mod tests {
         // Only the lossy display name needs storing.
         let extra = paths.extra.as_deref().unwrap();
         assert!(extra.rel.is_some() && extra.dst.is_none() && extra.src.is_none());
-        assert_eq!(paths.src_rel, SrcRel::Source);
+        assert_eq!(paths.roots.src_rel, SrcRel::Source);
     }
 
     #[test]
