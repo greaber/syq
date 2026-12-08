@@ -664,7 +664,7 @@ fn preparation_uses_earliest_sample_boundary_and_keeps_rollback_ready() {
     policy.observe(70.0); // reject a clearly slower 21 and settle at 16
     policy.activated();
     assert_eq!(policy.n, 16);
-    assert!(policy.begin(Direction::Down, 100.0));
+    assert!(policy.begin(Direction::Down, 100.0, None));
     policy.activated();
     let plan = policy.connection_plan(
         &sampler,
@@ -945,7 +945,7 @@ fn downward_gain_requirement_preserves_clear_upward_loss_rollback() {
     for (score, keep_smaller) in [(106.0, true), (101.0, false), (100.0, false), (95.0, false)] {
         let mut policy = Policy::refine(16, 1, 64);
         policy.record(16, 100.0);
-        assert!(policy.begin(Direction::Down, 100.0));
+        assert!(policy.begin(Direction::Down, 100.0, None));
         policy.activated();
         let lower = policy.n;
         measure(&mut policy, score);
@@ -963,7 +963,7 @@ fn settled_count_follows_kept_increases_and_measured_reductions() {
     measure(&mut policy, 200.0); // An inconclusive increase keeps 32 live.
     assert_eq!(policy.settled(), 32);
 
-    assert!(policy.begin(Direction::Down, 200.0));
+    assert!(policy.begin(Direction::Down, 200.0, None));
     policy.activated();
     assert_eq!(policy.n, 24);
     measure(&mut policy, 220.0);
@@ -1005,7 +1005,7 @@ fn ceiling_does_not_prevent_upward_recovery_after_descending() {
 fn floor_does_not_prevent_downward_recovery_after_growing() {
     let mut p = Policy::refine(1, 1, 4);
     // Reaching the lower boundary must not permanently disable this direction.
-    assert!(!p.begin(Direction::Down, 100.0));
+    assert!(!p.begin(Direction::Down, 100.0, None));
     for _ in 0..20 {
         let rate = p.n as f64 * 100.0;
         measure(&mut p, rate);
@@ -1028,7 +1028,7 @@ fn downward_probe_requires_a_measured_speed_increase() {
     for score in [94.0, 95.0, 99.0, 100.0, 100.001, 101.0, 106.0] {
         let mut policy = Policy::refine(32, MIN, MAX);
         policy.record(32, 100.0);
-        assert!(policy.begin(Direction::Down, 100.0));
+        assert!(policy.begin(Direction::Down, 100.0, None));
         policy.activated();
         let lower = policy.n;
         measure(&mut policy, score);
@@ -1136,6 +1136,7 @@ fn rollback_bypasses_probe_admission_in_both_directions() {
             State::Explore {
                 from: 16,
                 base: 100.0,
+                base_congestion: None,
                 direction: Direction::Down,
             },
             16,
@@ -1375,4 +1376,289 @@ fn driver_preserves_transport_backoff_across_policy_resets() {
         );
         assert_eq!(policy.upward_max_backoff_ticks(), UPWARD_BACKOFF_MAX_SSH);
     }
+}
+
+fn tcp_signal(
+    rtt_us: u64,
+    min_rtt_us: u64,
+    segments_sent: u64,
+    ecn_ce_delivered: u64,
+    retransmits: u64,
+) -> CongestionSignal {
+    CongestionSignal {
+        sockets: 8,
+        rtt_us: Some(rtt_us),
+        min_rtt_us: Some(min_rtt_us),
+        queueing_delay_us: Some(rtt_us.saturating_sub(min_rtt_us)),
+        send_cwnd_bytes: Some(512 * 1024),
+        delivery_rate: Some(100_000_000),
+        ecn_ce_delivered: Some(ecn_ce_delivered),
+        retransmits: Some(retransmits),
+        segments_sent: Some(segments_sent),
+        bytes_retransmitted: None,
+        bytes_sent: None,
+    }
+}
+
+#[test]
+fn inconclusive_upward_probe_steps_down_on_queueing_delay_ecn_or_retransmits() {
+    let clean = tcp_signal(20_000, 20_000, 10_000, 0, 0);
+    let cases = [
+        (
+            "queueing_delay",
+            tcp_signal(45_000, 20_000, 10_000, 0, 0),
+            vec!["queueing_delay"],
+        ),
+        (
+            "ecn_ce",
+            tcp_signal(20_500, 20_000, 10_000, 30, 0),
+            vec!["ecn_ce"],
+        ),
+        (
+            "retransmits",
+            tcp_signal(20_500, 20_000, 10_000, 0, 40),
+            vec!["retransmits"],
+        ),
+        (
+            "combined",
+            tcp_signal(60_000, 20_000, 10_000, 50, 40),
+            vec!["queueing_delay", "ecn_ce", "retransmits"],
+        ),
+    ];
+    for (label, congested, expected_triggers) in cases {
+        let mut policy = Policy::new(16, MIN, 64);
+        assert_eq!(policy.observe_with_congestion(100.0, Some(clean)), 32);
+        policy.activated();
+        // Marginal +1% gain (inside +-NEAR_BEST_TOLERANCE): normally held,
+        // but sharp congestion must step back down to 16.
+        assert_eq!(
+            policy.observe_with_congestion(101.0, Some(congested)),
+            16,
+            "{label}: expected rollback on congestion"
+        );
+        assert_eq!(policy.settled(), 16, "{label}");
+        assert_eq!(
+            policy.last_congestion_rejection().expect(label).triggers(),
+            expected_triggers,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn inconclusive_upward_probe_uses_byte_retransmit_fallback_when_segment_counts_absent() {
+    let base = CongestionSignal {
+        sockets: 8,
+        rtt_us: Some(20_000),
+        min_rtt_us: Some(20_000),
+        queueing_delay_us: Some(0),
+        bytes_sent: Some(10_000_000),
+        bytes_retransmitted: Some(0),
+        ..Default::default()
+    };
+    let spiked = CongestionSignal {
+        bytes_retransmitted: Some(50_000), // 0.5% >= 0.2% and >= 16 KiB
+        ..base
+    };
+    let mut policy = Policy::new(16, MIN, 64);
+    assert_eq!(policy.observe_with_congestion(100.0, Some(base)), 32);
+    policy.activated();
+    assert_eq!(policy.observe_with_congestion(100.0, Some(spiked)), 16);
+    assert_eq!(
+        policy.last_congestion_rejection().unwrap().triggers(),
+        vec!["retransmits"]
+    );
+}
+
+#[test]
+fn genuine_throughput_gain_is_kept_despite_congestion_and_mild_noise_is_ignored() {
+    let clean = tcp_signal(20_000, 20_000, 10_000, 0, 0);
+    let bloated = tcp_signal(80_000, 20_000, 10_000, 100, 100);
+    // Clear gain (> +5.3%) still advances even when queue/loss grew.
+    let mut growing = Policy::new(16, MIN, 64);
+    assert_eq!(growing.observe_with_congestion(100.0, Some(clean)), 32);
+    growing.activated();
+    assert_eq!(growing.observe_with_congestion(120.0, Some(bloated)), 64);
+    assert!(growing.last_congestion_rejection().is_none());
+
+    // Sub-threshold jitter, stray packets, steady background loss, and an
+    // improved min_rtt sample with unchanged RTT must NOT reject an inconclusive probe.
+    let benign_pairs = [
+        (
+            "mild_rtt_jitter",
+            clean,
+            tcp_signal(23_000, 20_000, 10_000, 0, 0),
+        ),
+        (
+            "stray_drops",
+            clean,
+            tcp_signal(20_000, 20_000, 10_000, 2, 3),
+        ),
+        (
+            "steady_background_loss",
+            tcp_signal(40_000, 40_000, 10_000, 50, 80),
+            tcp_signal(42_000, 40_000, 10_000, 60, 95),
+        ),
+        (
+            "min_rtt_improved_flat_rtt",
+            tcp_signal(28_000, 28_000, 10_000, 0, 0),
+            tcp_signal(28_000, 18_000, 10_000, 0, 0),
+        ),
+        (
+            "long_haul_jitter_under_quarter_rtt",
+            tcp_signal(100_000, 100_000, 10_000, 0, 0),
+            tcp_signal(120_000, 100_000, 10_000, 0, 0),
+        ),
+    ];
+    for (label, base, probe) in benign_pairs {
+        let mut policy = Policy::new(16, MIN, 64);
+        assert_eq!(policy.observe_with_congestion(100.0, Some(base)), 32);
+        policy.activated();
+        assert_eq!(
+            policy.observe_with_congestion(101.0, Some(probe)),
+            32,
+            "{label}: benign variation must keep the inconclusive hold"
+        );
+        assert!(policy.last_congestion_rejection().is_none(), "{label}");
+    }
+}
+
+#[test]
+fn gradual_loss_ratchet_across_profitable_steps_rejects_the_plateau() {
+    let mut policy = Policy::new(8, MIN, 64);
+    let loss = |retransmits| Some(tcp_signal(20_000, 20_000, 10_000, 0, retransmits));
+    // Each increase raises the loss rate by only 1.5x. The first two
+    // increases buy throughput, the third only adds retransmissions.
+    for (score, retransmits, next) in [(50.0, 40, 16), (75.0, 60, 32), (100.0, 90, 64)] {
+        assert_eq!(
+            policy.observe_with_congestion(score, loss(retransmits)),
+            next
+        );
+        policy.activated();
+    }
+    assert_eq!(policy.observe_with_congestion(101.0, loss(135)), 32);
+    assert!(policy.last_congestion_rejection().unwrap().retransmits);
+    assert_eq!(
+        policy.due[Direction::Up.index()] - policy.tick,
+        policy.upward_max_backoff_ticks
+    );
+    policy.activated();
+    // A throughput shift at the settled count starts fresh path evidence.
+    policy.observe_with_congestion(100.0, loss(90));
+    policy.observe_with_congestion(140.0, loss(90));
+    assert!(policy
+        .congestion_windows
+        .iter()
+        .all(|(_, s)| s.retransmits == Some(90)));
+    policy.advance_time(Duration::from_secs(300), SAMPLE);
+    policy.observe_with_congestion(140.0, loss(100));
+    assert_eq!(policy.congestion_windows.len(), 1);
+}
+
+#[test]
+fn stale_probe_baseline_congestion_cannot_reject_after_expiry_or_throughput_shift() {
+    let clean = tcp_signal(20_000, 20_000, 10_000, 0, 0);
+    let queued = tcp_signal(45_000, 20_000, 10_000, 0, 0);
+
+    // Judged within the evidence horizon, the probe's clean baseline rejects
+    // an inconclusive probe that built queue. Judged after the horizon, that
+    // baseline no longer describes the path and must not reject it.
+    for (age, expected) in [(EVIDENCE_MAX_AGE, 16), (EVIDENCE_MAX_AGE + 2, 32)] {
+        let mut policy = Policy::new(16, MIN, 64);
+        assert_eq!(policy.observe_with_congestion(100.0, Some(clean)), 32);
+        assert_eq!(policy.probe_base_congestion(), Some(clean));
+        policy.activated();
+        policy.advance_time(SAMPLE * age as u32, SAMPLE);
+        assert_eq!(
+            policy.observe_with_congestion(101.0, Some(queued)),
+            expected,
+            "age {age}"
+        );
+        assert_eq!(
+            policy.last_congestion_rejection().is_some(),
+            expected == 16,
+            "age {age}"
+        );
+    }
+
+    // A throughput shift at the settled count discards earlier windows. A
+    // probe baseline recorded before the shift must not outlive them.
+    let mut policy = Policy::new(16, MIN, 64);
+    assert_eq!(policy.observe_with_congestion(100.0, Some(clean)), 32);
+    policy.activated();
+    assert_eq!(policy.observe_with_congestion(101.0, Some(clean)), 32);
+    assert_eq!(policy.observe_with_congestion(140.0, Some(queued)), 32);
+    assert_eq!(policy.congestion_windows.len(), 1);
+    assert!(policy.begin(Direction::Up, 140.0, Some(clean)));
+    policy.activated();
+    let probe = policy.n;
+    assert!(probe > 32);
+    assert_eq!(policy.observe_with_congestion(141.0, Some(queued)), probe);
+    assert!(policy.last_congestion_rejection().is_none());
+
+    // A >20% throughput shift while extra workers warm also resets path
+    // congestion evidence, so congestion that arrived before activation does
+    // not cause a false rollback against the pre-shift clean window.
+    let mut policy = Policy::new(16, MIN, 64);
+    assert_eq!(policy.observe_with_congestion(100.0, Some(clean)), 32);
+    assert!(policy.refresh_warming_baseline_with_congestion(70.0, Some(queued)));
+    assert_eq!(policy.congestion_windows.len(), 1);
+    policy.activated();
+    assert_eq!(policy.observe_with_congestion(71.0, Some(queued)), 32);
+    assert!(policy.last_congestion_rejection().is_none());
+}
+
+#[test]
+fn warming_baseline_refresh_updates_congestion_reference() {
+    let stale_high = tcp_signal(80_000, 20_000, 10_000, 0, 0);
+    let fresh_clean = tcp_signal(21_000, 20_000, 10_000, 0, 0);
+    let probe_bloated = tcp_signal(55_000, 20_000, 10_000, 0, 0);
+    let mut policy = Policy::new(16, MIN, 64);
+    assert_eq!(policy.observe_with_congestion(100.0, Some(stale_high)), 32);
+    assert!(policy.refresh_warming_baseline_with_congestion(100.0, Some(fresh_clean)));
+    policy.activated();
+    assert_eq!(
+        policy.observe_with_congestion(100.0, Some(probe_bloated)),
+        16
+    );
+    assert_eq!(
+        policy.last_congestion_rejection().unwrap().triggers(),
+        vec!["queueing_delay"]
+    );
+}
+
+#[test]
+fn trace_records_congestion_rejection_reason_and_evidence() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let path = temp.path().join("history.sqlite");
+    let writer = history::tests::recorder(&path);
+    let mut policy = Policy::new(16, MIN, 64);
+    let mut trace = trace::Trace::new(Some(writer.clone()), &policy, SAMPLE);
+    let clean = tcp_signal(20_000, 20_000, 10_000, 0, 0);
+    let bloated = tcp_signal(60_000, 20_000, 10_000, 40, 0);
+    trace.observe_with_congestion(&mut policy, 100.0, Some(clean), "sequential_evidence");
+    policy.activated();
+    trace.observe_with_congestion(&mut policy, 101.0, Some(bloated), "sequential_evidence");
+    let run_id = history::tests::saved(&writer);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let events: Vec<serde_json::Value> = db
+        .prepare("SELECT data FROM events WHERE run=?1 ORDER BY sequence")
+        .unwrap()
+        .query_map([run_id], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+        .collect();
+    let decision = events
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "decision")
+        .unwrap();
+    assert_eq!(decision["data"]["reason"], "probe_rejected_congestion");
+    assert_eq!(
+        decision["data"]["congestion_triggers"],
+        serde_json::json!(["queueing_delay", "ecn_ce"])
+    );
+    assert_eq!(decision["data"]["congestion"]["rtt_us"], 60_000);
+    assert_eq!(decision["data"]["baseline_congestion"]["rtt_us"], 20_000);
+    assert_eq!(decision["data"]["requested"], 16);
 }

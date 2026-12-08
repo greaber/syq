@@ -1105,6 +1105,7 @@ mod tests {
                 json!({"active":8,"seconds":0.5,"rate":rate,"usable":true}),
                 score.as_ref(),
                 None,
+                None,
             );
             if score.is_some() {
                 live.clear();

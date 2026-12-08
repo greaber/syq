@@ -127,7 +127,7 @@ pub(super) fn connect_tcp_stream(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn tcp_socket_stats(stream: &TcpStream) -> Option<TcpSocketStats> {
+pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
     let result = unsafe {
@@ -150,7 +150,7 @@ pub(crate) fn tcp_socket_stats(stream: &TcpStream) -> Option<TcpSocketStats> {
         };
     }
     Some(TcpSocketStats {
-        congestion_control: tcp_congestion_control(stream).ok(),
+        congestion_control: None,
         bytes_sent: field!(tcpi_bytes_sent, info.tcpi_bytes_sent),
         bytes_retransmitted: field!(tcpi_bytes_retrans, info.tcpi_bytes_retrans),
         segments_sent: field!(tcpi_segs_out, info.tcpi_segs_out.into()),
@@ -169,6 +169,18 @@ pub(crate) fn tcp_socket_stats(stream: &TcpStream) -> Option<TcpSocketStats> {
         send_buffer_limited_us: field!(tcpi_sndbuf_limited, info.tcpi_sndbuf_limited),
         ecn_ce_delivered: field!(tcpi_delivered_ce, info.tcpi_delivered_ce.into()),
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn tcp_socket_stats(stream: &TcpStream) -> Option<TcpSocketStats> {
+    let mut stats = tcp_socket_info(stream)?;
+    stats.congestion_control = tcp_congestion_control(stream).ok();
+    Some(stats)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
+    tcp_socket_stats(stream)
 }
 
 /// `struct tcp_connection_info` as the XNU kernel lays it out. The `libc`

@@ -155,14 +155,171 @@ struct Outcome {
     observations: Vec<(usize, f64, f64)>,
 }
 
+/// Synthetic TCP congestion telemetry paired with a throughput [`Curve`].
+#[derive(Clone, Copy)]
+enum CongestionModel {
+    /// Past `knee`, throughput saturates while excess sockets build standing
+    /// queue (`queue_per_excess_us` microseconds per excess socket).
+    Bufferbloat {
+        knee: usize,
+        min_rtt_us: u64,
+        queue_per_excess_us: u64,
+    },
+    /// AQM + ECN bottleneck: queue stays shallow past `knee`, while ECN CE
+    /// marks rise linearly per excess socket.
+    EcnKnee {
+        knee: usize,
+        min_rtt_us: u64,
+        base_ce_rate: f64,
+        excess_ce_per_socket: f64,
+    },
+    /// Steady random background loss below `knee` plus congestion-induced
+    /// retransmit spikes past `knee`.
+    LossyWan {
+        knee: usize,
+        min_rtt_us: u64,
+        background_loss: f64,
+        congestion_loss_per_excess: f64,
+    },
+    /// Benign sub-threshold RTT jitter and negligible drops (no bottleneck bloat).
+    MildJitter { min_rtt_us: u64, jitter_us: u64 },
+}
+
+impl CongestionModel {
+    fn sample(self, active: usize, rate: f64, rng: &mut Rng) -> CongestionSignal {
+        const SEGMENTS_PER_WINDOW: u64 = 20_000;
+        let jitter = |scale: f64, rng: &mut Rng| -> f64 {
+            (rng.normal() * scale).clamp(-scale * 2.0, scale * 2.0)
+        };
+        match self {
+            CongestionModel::Bufferbloat {
+                knee,
+                min_rtt_us,
+                queue_per_excess_us,
+            } => {
+                let excess = active.saturating_sub(knee) as u64;
+                let base_queue = excess.saturating_mul(queue_per_excess_us);
+                let noise_us = jitter(1_000.0, rng);
+                let queue_us = ((base_queue as f64) + noise_us).max(0.0).round() as u64;
+                let rtt_us = min_rtt_us.saturating_add(queue_us);
+                CongestionSignal {
+                    sockets: active,
+                    rtt_us: Some(rtt_us),
+                    min_rtt_us: Some(min_rtt_us),
+                    queueing_delay_us: Some(queue_us),
+                    send_cwnd_bytes: Some((active as u64).saturating_mul(65_536)),
+                    delivery_rate: Some(rate.max(0.0).round() as u64),
+                    ecn_ce_delivered: Some(0),
+                    retransmits: Some(0),
+                    segments_sent: Some(SEGMENTS_PER_WINDOW),
+                    bytes_retransmitted: None,
+                    bytes_sent: None,
+                }
+            }
+            CongestionModel::EcnKnee {
+                knee,
+                min_rtt_us,
+                base_ce_rate,
+                excess_ce_per_socket,
+            } => {
+                let excess = active.saturating_sub(knee) as f64;
+                let ce_rate = (base_ce_rate
+                    + excess * excess_ce_per_socket
+                    + jitter(base_ce_rate * 0.1, rng))
+                .max(0.0);
+                let ce = (ce_rate * SEGMENTS_PER_WINDOW as f64).round() as u64;
+                let queue_us = (1_500.0 + excess * 150.0).round() as u64;
+                CongestionSignal {
+                    sockets: active,
+                    rtt_us: Some(min_rtt_us.saturating_add(queue_us)),
+                    min_rtt_us: Some(min_rtt_us),
+                    queueing_delay_us: Some(queue_us),
+                    send_cwnd_bytes: Some((active as u64).saturating_mul(65_536)),
+                    delivery_rate: Some(rate.max(0.0).round() as u64),
+                    ecn_ce_delivered: Some(ce),
+                    retransmits: Some(0),
+                    segments_sent: Some(SEGMENTS_PER_WINDOW),
+                    bytes_retransmitted: None,
+                    bytes_sent: None,
+                }
+            }
+            CongestionModel::LossyWan {
+                knee,
+                min_rtt_us,
+                background_loss,
+                congestion_loss_per_excess,
+            } => {
+                let excess = active.saturating_sub(knee) as f64;
+                let loss_rate = (background_loss
+                    + excess * congestion_loss_per_excess
+                    + jitter(background_loss * 0.1, rng))
+                .max(0.0);
+                let retrans = (loss_rate * SEGMENTS_PER_WINDOW as f64).round() as u64;
+                let queue_us = (excess * 400.0).round() as u64;
+                CongestionSignal {
+                    sockets: active,
+                    rtt_us: Some(min_rtt_us.saturating_add(queue_us)),
+                    min_rtt_us: Some(min_rtt_us),
+                    queueing_delay_us: Some(queue_us),
+                    send_cwnd_bytes: Some((active as u64).saturating_mul(65_536)),
+                    delivery_rate: Some(rate.max(0.0).round() as u64),
+                    ecn_ce_delivered: Some(0),
+                    retransmits: Some(retrans),
+                    segments_sent: Some(SEGMENTS_PER_WINDOW),
+                    bytes_retransmitted: None,
+                    bytes_sent: None,
+                }
+            }
+            CongestionModel::MildJitter {
+                min_rtt_us,
+                jitter_us,
+            } => {
+                let queue_us = (rng.unit() * jitter_us as f64).round() as u64;
+                CongestionSignal {
+                    sockets: active,
+                    rtt_us: Some(min_rtt_us.saturating_add(queue_us)),
+                    min_rtt_us: Some(min_rtt_us),
+                    queueing_delay_us: Some(queue_us),
+                    send_cwnd_bytes: Some((active as u64).saturating_mul(65_536)),
+                    delivery_rate: Some(rate.max(0.0).round() as u64),
+                    ecn_ce_delivered: Some(0),
+                    retransmits: Some(1),
+                    segments_sent: Some(SEGMENTS_PER_WINDOW),
+                    bytes_retransmitted: None,
+                    bytes_sent: None,
+                }
+            }
+        }
+    }
+}
+
 fn copy(s: &Scenario, policy: Policy, rng: &mut Rng) -> Outcome {
-    copy_observing(s, policy, rng, |_, _| {})
+    copy_observing_congestion(s, policy, rng, None, |_, _| {})
+}
+
+fn copy_with_congestion(
+    s: &Scenario,
+    policy: Policy,
+    rng: &mut Rng,
+    congestion: Option<CongestionModel>,
+) -> Outcome {
+    copy_observing_congestion(s, policy, rng, congestion, |_, _| {})
 }
 
 fn copy_observing(
     s: &Scenario,
+    policy: Policy,
+    rng: &mut Rng,
+    observe: impl FnMut(f64, &Policy),
+) -> Outcome {
+    copy_observing_congestion(s, policy, rng, None, observe)
+}
+
+fn copy_observing_congestion(
+    s: &Scenario,
     mut policy: Policy,
     rng: &mut Rng,
+    congestion: Option<CongestionModel>,
     mut observe: impl FnMut(f64, &Policy),
 ) -> Outcome {
     let total = s.curve.best(0.0) * s.ideal_secs;
@@ -181,6 +338,7 @@ fn copy_observing(
     let mut reached = None;
     let mut tail_rollback_blocked = false;
     let mut observations = Vec::new();
+    let mut sig_rng = Rng(rng.0 ^ 0xc0a9_e571_9e37_79b9);
     let mut drift = rng.normal();
     let mut noise = (s.sigma * drift - 0.5 * s.sigma * s.sigma).exp();
 
@@ -320,10 +478,11 @@ fn copy_observing(
         };
         if let Some(score) = evidence.push(measured, seconds, base.unwrap_or_default()) {
             evidence.clear();
+            let signal = congestion.map(|model| model.sample(active, score.rate, &mut sig_rng));
             if policy.n > active {
-                policy.refresh_warming_baseline(score.rate);
+                policy.refresh_warming_baseline_with_congestion(score.rate, signal);
             } else {
-                policy.observe(score.rate);
+                policy.observe_with_congestion(score.rate, signal);
             }
         }
     }
@@ -1069,4 +1228,246 @@ fn tcp_flat_copies_stay_bounded() {
     }
     let flat_p90 = quantile(&mut flat_starts, 0.9);
     assert!(flat_p90 <= 64.0, "flat_p90={flat_p90}");
+}
+
+struct CongestionSummary {
+    slow50: f64,
+    slow90: f64,
+    settled50: f64,
+    avg_open: f64,
+    avg_peak: f64,
+    avg_shakes: f64,
+    reach_pct: f64,
+}
+
+fn summarize_congestion(
+    s: &Scenario,
+    model: Option<CongestionModel>,
+    seeds: u64,
+) -> CongestionSummary {
+    let mut slow = Vec::with_capacity(seeds as usize);
+    let mut settled = Vec::with_capacity(seeds as usize);
+    let (mut open, mut peak, mut shakes, mut reached) = (0.0, 0.0, 0.0, 0usize);
+    for seed in 0..seeds {
+        let mut rng = Rng(seed + 0x51a7);
+        let out = copy_with_congestion(
+            s,
+            Policy::new(s.start, 1, LIMIT).with_transport(TransportProfile::Tcp),
+            &mut rng,
+            model,
+        );
+        slow.push(100.0 * (out.elapsed / out.ideal_elapsed - 1.0));
+        settled.push(out.policy.settled() as f64);
+        open += out.connection_secs / out.elapsed / seeds as f64;
+        peak += out.policy.peak as f64 / seeds as f64;
+        shakes += out.handshakes as f64 / seeds as f64;
+        reached += usize::from(out.reached_near_best.is_some());
+    }
+    CongestionSummary {
+        slow50: quantile(&mut slow, 0.5),
+        slow90: quantile(&mut slow, 0.9),
+        settled50: quantile(&mut settled, 0.5),
+        avg_open: open,
+        avg_peak: peak,
+        avg_shakes: shakes,
+        reach_pct: 100.0 * reached as f64 / seeds as f64,
+    }
+}
+
+fn congestion_scenarios() -> Vec<(&'static str, Curve, usize, CongestionModel)> {
+    vec![
+        (
+            "bufferbloat knee 16",
+            Curve::Knee {
+                per_worker: 100.0 / 16.0,
+                cap: 100.0,
+            },
+            16,
+            CongestionModel::Bufferbloat {
+                knee: 16,
+                min_rtt_us: 20_000,
+                queue_per_excess_us: 4_000,
+            },
+        ),
+        (
+            "bufferbloat knee 12",
+            Curve::Knee {
+                per_worker: 100.0 / 12.0,
+                cap: 100.0,
+            },
+            8,
+            CongestionModel::Bufferbloat {
+                knee: 12,
+                min_rtt_us: 20_000,
+                queue_per_excess_us: 5_000,
+            },
+        ),
+        (
+            "ecn knee 16",
+            Curve::Knee {
+                per_worker: 100.0 / 16.0,
+                cap: 100.0,
+            },
+            16,
+            CongestionModel::EcnKnee {
+                knee: 16,
+                min_rtt_us: 15_000,
+                base_ce_rate: 0.0005,
+                excess_ce_per_socket: 0.001,
+            },
+        ),
+        (
+            "lossy wan knee 24",
+            Curve::Knee {
+                per_worker: 100.0 / 24.0,
+                cap: 100.0,
+            },
+            8,
+            CongestionModel::LossyWan {
+                knee: 24,
+                min_rtt_us: 50_000,
+                background_loss: 0.004,
+                congestion_loss_per_excess: 0.002,
+            },
+        ),
+        (
+            "std knee 32 (jitter)",
+            Curve::Knee {
+                per_worker: 4.0,
+                cap: 128.0,
+            },
+            8,
+            CongestionModel::MildJitter {
+                min_rtt_us: 20_000,
+                jitter_us: 3_000,
+            },
+        ),
+        (
+            "std decline 8 -4%",
+            Curve::Decline {
+                per_worker: 12.5,
+                cap: 100.0,
+                loss: 0.04,
+            },
+            8,
+            CongestionModel::MildJitter {
+                min_rtt_us: 20_000,
+                jitter_us: 3_000,
+            },
+        ),
+        (
+            "std shift 60->120",
+            Curve::Shift {
+                per_worker: 4.0,
+                before: 60.0,
+                after: 120.0,
+                at: 60.0,
+            },
+            8,
+            CongestionModel::MildJitter {
+                min_rtt_us: 20_000,
+                jitter_us: 3_000,
+            },
+        ),
+    ]
+}
+
+#[test]
+#[ignore = "prints congestion before/after comparison table; run explicitly"]
+fn congestion_report() {
+    const SEEDS: u64 = 500;
+    println!(
+        "\n{:<22} {:<8} | {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
+        "scenario", "mode", "slow50", "slow90", "settle", "open", "peak", "shakes", "reach%"
+    );
+    for (name, curve, start, model) in congestion_scenarios() {
+        let s = Scenario {
+            name,
+            curve,
+            ideal_secs: 180.0,
+            start,
+            sigma: 0.03,
+            rho: 0.5,
+            setup_secs: 0.05,
+            prepare: true,
+        };
+        let before = summarize_congestion(&s, None, SEEDS);
+        let after = summarize_congestion(&s, Some(model), SEEDS);
+        for (mode, sum) in [("before", before), ("after", after)] {
+            println!(
+                "{:<22} {:<8} | {:>6.2}% {:>6.2}% {:>7.0} {:>7.1} {:>7.1} {:>7.1} {:>6.1}%",
+                name,
+                mode,
+                sum.slow50,
+                sum.slow90,
+                sum.settled50,
+                sum.avg_open,
+                sum.avg_peak,
+                sum.avg_shakes,
+                sum.reach_pct
+            );
+        }
+    }
+}
+
+#[test]
+fn bufferbloat_ecn_and_lossy_wan_cut_excess_sockets_without_hurting_throughput() {
+    const SEEDS: u64 = 120;
+    for (name, curve, start, model) in congestion_scenarios() {
+        let s = Scenario {
+            name,
+            curve,
+            ideal_secs: 180.0,
+            start,
+            sigma: 0.03,
+            rho: 0.5,
+            setup_secs: 0.05,
+            prepare: true,
+        };
+        let before = summarize_congestion(&s, None, SEEDS);
+        let after = summarize_congestion(&s, Some(model), SEEDS);
+        match model {
+            CongestionModel::Bufferbloat { .. }
+            | CongestionModel::EcnKnee { .. }
+            | CongestionModel::LossyWan { .. } => {
+                assert!(
+                    after.avg_open < before.avg_open * 0.85,
+                    "{name}: expected fewer open sockets, before={:.1} after={:.1}",
+                    before.avg_open,
+                    after.avg_open
+                );
+                assert!(
+                    after.settled50 < before.settled50,
+                    "{name}: expected lower median settled count, before={} after={}",
+                    before.settled50,
+                    after.settled50
+                );
+                assert!(
+                    after.slow50 <= before.slow50 + 1.0,
+                    "{name}: unexpected median slowdown, before={:.2}% after={:.2}%",
+                    before.slow50,
+                    after.slow50
+                );
+                assert!(
+                    after.reach_pct >= 99.0,
+                    "{name}: failed to reach knee (reach={:.1}%)",
+                    after.reach_pct
+                );
+            }
+            CongestionModel::MildJitter { .. } => {
+                assert!(
+                    (after.slow50 - before.slow50).abs() <= 0.5,
+                    "{name}: jitter altered standard curve slow50: before={:.2}% after={:.2}%",
+                    before.slow50,
+                    after.slow50
+                );
+                assert!(
+                    (after.settled50 - before.settled50).abs() <= 1.0,
+                    "{name}: jitter altered standard curve settled50: before={} after={}",
+                    before.settled50,
+                    after.settled50
+                );
+            }
+        }
+    }
 }

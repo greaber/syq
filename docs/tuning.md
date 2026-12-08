@@ -120,11 +120,16 @@ syq tuning-cache clear
 ```
 
 The HTML file plots worker counts and progress with the evidence for each
-decision, and `export` without an ID exports every recorded transfer. These
-records can change between versions and are not part of the
-[automation results](automation.md) contract. Clearing history also resets
-remembered counts. When a server coordinates a copy, the history is on that
-server; S3 copies record none.
+decision, and `export` without an ID exports every recorded transfer. On
+direct TCP copies, that evidence includes queueing delay, ECN marks, and
+retransmissions sampled from the coordinating side's TCP sockets where the OS
+reports them (retransmissions reflect outbound traffic from the coordinator,
+not a remote sender on a download, and macOS does not report ECN counts): when
+more workers add measured congestion without speeding up the copy, syq returns
+to fewer workers and the viewer marks that step. These records can change
+between versions and are not part of the [automation results](automation.md)
+contract. Clearing history also resets remembered counts. When a server
+coordinates a copy, the history is on that server; S3 copies record none.
 
 Very short copies, such as empty or single-file copies, often leave no record.
 Copies that run longer save progress periodically and appear as `incomplete`

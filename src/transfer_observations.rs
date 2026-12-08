@@ -400,6 +400,117 @@ struct Endpoint {
     previous: Option<ServerSnapshot>,
     previous_tcp: Option<crate::proto::TcpSocketStats>,
 }
+struct TrackedTcpSocket {
+    worker_id: usize,
+    socket: std::sync::Weak<std::net::TcpStream>,
+    previous: Option<crate::proto::TcpSocketStats>,
+    min_rtt_us: Option<u64>,
+}
+#[derive(Default)]
+struct TcpCongestionState {
+    sockets: Vec<TrackedTcpSocket>,
+}
+#[derive(Default)]
+struct TcpCongestionTracker {
+    has_sockets: AtomicBool,
+    state: Mutex<TcpCongestionState>,
+}
+
+fn valid_min_rtt_us(value: u64) -> Option<u64> {
+    // Linux initializes tcpi_min_rtt to ~0U before the first RTT sample.
+    (value > 0 && value < u64::from(u32::MAX)).then_some(value)
+}
+
+fn record_min_rtt(min_rtt: &mut Option<u64>, stats: &crate::proto::TcpSocketStats) {
+    let candidate = stats
+        .min_rtt_us
+        .and_then(valid_min_rtt_us)
+        .into_iter()
+        .chain(stats.rtt_us.filter(|&v| v > 0))
+        .min();
+    if let Some(candidate) = candidate {
+        *min_rtt = Some(min_rtt.map_or(candidate, |prev| prev.min(candidate)));
+    }
+}
+
+fn add_opt(slot: &mut Option<u64>, value: Option<u64>) {
+    if let Some(value) = value {
+        *slot = Some(slot.unwrap_or(0).saturating_add(value));
+    }
+}
+
+fn median_by(points: &mut [(u64, u64)], value: impl Fn(&(u64, u64)) -> u64) -> Option<u64> {
+    points.sort_unstable_by_key(&value);
+    let mid = points.len() / 2;
+    let upper = value(points.get(mid)?);
+    Some(if points.len().is_multiple_of(2) {
+        value(&points[mid - 1]).midpoint(upper)
+    } else {
+        upper
+    })
+}
+
+fn aggregate_tcp_samples(
+    samples: &[(
+        crate::proto::TcpSocketStats,
+        Option<crate::proto::TcpSocketStats>,
+    )],
+) -> Option<crate::tune::CongestionSignal> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut active_rtts = Vec::with_capacity(samples.len());
+    let mut idle_rtts = Vec::with_capacity(samples.len());
+    let mut signal = crate::tune::CongestionSignal {
+        sockets: samples.len(),
+        ..Default::default()
+    };
+    for (current, previous) in samples {
+        add_opt(&mut signal.send_cwnd_bytes, current.send_cwnd_bytes);
+        add_opt(&mut signal.delivery_rate, current.delivery_rate);
+        let mut had_traffic = false;
+        if let Some(prev) = previous {
+            let delta_segs_sent = difference(current.segments_sent, prev.segments_sent);
+            let delta_segs_recv = difference(current.segments_received, prev.segments_received);
+            let delta_bytes_sent = difference(current.bytes_sent, prev.bytes_sent);
+            had_traffic = delta_segs_sent.unwrap_or(0) > 0
+                || delta_segs_recv.unwrap_or(0) > 0
+                || delta_bytes_sent.unwrap_or(0) > 0;
+            add_opt(&mut signal.segments_sent, delta_segs_sent);
+            add_opt(&mut signal.bytes_sent, delta_bytes_sent);
+            add_opt(
+                &mut signal.retransmits,
+                difference(current.retransmissions, prev.retransmissions),
+            );
+            add_opt(
+                &mut signal.bytes_retransmitted,
+                difference(current.bytes_retransmitted, prev.bytes_retransmitted),
+            );
+            add_opt(
+                &mut signal.ecn_ce_delivered,
+                difference(current.ecn_ce_delivered, prev.ecn_ce_delivered),
+            );
+        }
+        if let Some(rtt) = current.rtt_us.filter(|&v| v > 0) {
+            let pair = (rtt, current.min_rtt_us.unwrap_or(rtt));
+            if had_traffic {
+                active_rtts.push(pair);
+            } else {
+                idle_rtts.push(pair);
+            }
+        }
+    }
+    let rtts = if active_rtts.is_empty() {
+        &mut idle_rtts
+    } else {
+        &mut active_rtts
+    };
+    signal.rtt_us = median_by(rtts, |&(rtt, _)| rtt);
+    signal.min_rtt_us = median_by(rtts, |&(_, min)| min);
+    signal.queueing_delay_us = median_by(rtts, |&(rtt, min)| rtt.saturating_sub(min));
+    Some(signal)
+}
+
 #[derive(Default)]
 pub(crate) struct Observations {
     pub enabled: AtomicBool,
@@ -411,6 +522,7 @@ pub(crate) struct Observations {
     previous: Mutex<Option<ServerSnapshot>>,
     processes: Mutex<BTreeMap<String, (u64, CpuTimes)>>,
     initial_cpu: Mutex<BTreeMap<String, CpuTimes>>,
+    tcp_congestion: TcpCongestionTracker,
 }
 #[derive(Serialize)]
 pub(crate) struct Interval {
@@ -572,6 +684,111 @@ impl Observations {
             *previous = Some(sample);
         }
     }
+    /// Register a direct TCP data socket for low-overhead adaptive-tuning
+    /// congestion sampling, without enabling wire telemetry subscriptions.
+    pub(crate) fn register_tcp_socket(
+        &self,
+        worker_id: usize,
+        socket: std::sync::Weak<std::net::TcpStream>,
+    ) {
+        let Some(stream) = socket.upgrade() else {
+            return;
+        };
+        let initial = crate::conn::tcp_socket_info(&stream);
+        let ptr = socket.as_ptr();
+        let mut state = self.tcp_congestion.state.lock().unwrap();
+        state
+            .sockets
+            .retain(|entry| entry.socket.strong_count() > 0);
+        if let Some(existing) = state
+            .sockets
+            .iter_mut()
+            .find(|entry| std::ptr::eq(entry.socket.as_ptr(), ptr))
+        {
+            existing.worker_id = worker_id;
+            if let Some(stats) = &initial {
+                record_min_rtt(&mut existing.min_rtt_us, stats);
+                existing.previous = initial;
+            }
+        } else {
+            let mut min_rtt_us = None;
+            if let Some(stats) = &initial {
+                record_min_rtt(&mut min_rtt_us, stats);
+            }
+            state.sockets.push(TrackedTcpSocket {
+                min_rtt_us,
+                worker_id,
+                socket,
+                previous: initial,
+            });
+        }
+        self.tcp_congestion
+            .has_sockets
+            .store(!state.sockets.is_empty(), Ordering::Release);
+    }
+
+    /// Advance per-socket counter baselines so the next congestion snapshot
+    /// covers only the newly opened measurement window.
+    pub(crate) fn reset_congestion_window(&self) {
+        if !self.tcp_congestion.has_sockets.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.tcp_congestion.state.lock().unwrap();
+        state.sockets.retain_mut(|entry| {
+            let Some(stream) = entry.socket.upgrade() else {
+                return false;
+            };
+            let current = crate::conn::tcp_socket_info(&stream);
+            if let Some(stats) = &current {
+                record_min_rtt(&mut entry.min_rtt_us, stats);
+            }
+            entry.previous = current;
+            true
+        });
+        self.tcp_congestion
+            .has_sockets
+            .store(!state.sockets.is_empty(), Ordering::Release);
+    }
+
+    /// Snapshot aggregated TCP congestion telemetry across active worker
+    /// sockets (`worker_id < active_workers`) since the previous reset/sample.
+    /// Returns `None` immediately when no TCP data sockets are tracked.
+    pub(crate) fn sample_congestion(
+        &self,
+        active_workers: usize,
+    ) -> Option<crate::tune::CongestionSignal> {
+        if !self.tcp_congestion.has_sockets.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut state = self.tcp_congestion.state.lock().unwrap();
+        let mut samples = Vec::new();
+        state.sockets.retain_mut(|entry| {
+            let Some(stream) = entry.socket.upgrade() else {
+                return false;
+            };
+            let current = crate::conn::tcp_socket_info(&stream);
+            let previous = match &current {
+                Some(stats) => {
+                    record_min_rtt(&mut entry.min_rtt_us, stats);
+                    entry.previous.replace(stats.clone())
+                }
+                None => entry.previous.take(),
+            };
+            if entry.worker_id < active_workers {
+                if let Some(mut stats) = current {
+                    stats.min_rtt_us = entry.min_rtt_us;
+                    samples.push((stats, previous));
+                }
+            }
+            true
+        });
+        let signal = aggregate_tcp_samples(&samples);
+        self.tcp_congestion
+            .has_sockets
+            .store(!state.sockets.is_empty(), Ordering::Release);
+        signal
+    }
+
     pub(crate) fn local(&self, label: String, registry: Arc<Registry>) {
         let initial = registry.snapshot();
         self.endpoints.lock().unwrap().push(Endpoint {
@@ -1121,5 +1338,129 @@ mod tests {
         assert_eq!(actor.snapshot().state, Stage::Work as usize);
         drop(outer);
         assert_eq!(actor.snapshot().state, Stage::Inactive as usize);
+    }
+
+    #[test]
+    fn congestion_aggregation_computes_deltas_median_active_rtt_and_running_min() {
+        use crate::proto::TcpSocketStats;
+        let observations = Observations::default();
+        assert_eq!(observations.sample_congestion(8), None);
+        let prev_a = TcpSocketStats {
+            segments_sent: Some(1000),
+            retransmissions: Some(2),
+            ecn_ce_delivered: Some(1),
+            bytes_sent: Some(1_000_000),
+            bytes_retransmitted: Some(2_000),
+            rtt_us: Some(20_000),
+            min_rtt_us: None,
+            ..Default::default()
+        };
+        let curr_a = TcpSocketStats {
+            segments_sent: Some(2000),
+            retransmissions: Some(12),
+            ecn_ce_delivered: Some(9),
+            bytes_sent: Some(2_000_000),
+            bytes_retransmitted: Some(12_000),
+            rtt_us: Some(50_000),
+            min_rtt_us: None,
+            send_cwnd_bytes: Some(128_000),
+            delivery_rate: Some(50_000_000),
+            ..Default::default()
+        };
+        // Socket b saw no traffic in this window and retains a stale high RTT;
+        // active sockets' RTT takes precedence.
+        let prev_b = TcpSocketStats {
+            segments_sent: Some(500),
+            segments_received: Some(500),
+            bytes_sent: Some(500_000),
+            rtt_us: Some(200_000),
+            ..Default::default()
+        };
+        let curr_b = TcpSocketStats {
+            segments_sent: Some(500),
+            segments_received: Some(500),
+            bytes_sent: Some(500_000),
+            rtt_us: Some(200_000),
+            min_rtt_us: Some(u64::from(u32::MAX)),
+            send_cwnd_bytes: Some(64_000),
+            delivery_rate: Some(10_000_000),
+            ..Default::default()
+        };
+        let mut curr_a = curr_a;
+        let mut minimum = None;
+        record_min_rtt(&mut minimum, &prev_a);
+        record_min_rtt(&mut minimum, &curr_a);
+        curr_a.min_rtt_us = minimum;
+        let signal =
+            aggregate_tcp_samples(&[(curr_a, Some(prev_a)), (curr_b, Some(prev_b))]).unwrap();
+        assert_eq!(signal.sockets, 2);
+        assert_eq!(signal.rtt_us, Some(50_000));
+        assert_eq!(signal.min_rtt_us, Some(20_000));
+        assert_eq!(signal.queueing_delay_us, Some(30_000));
+        assert_eq!(signal.send_cwnd_bytes, Some(192_000));
+        assert_eq!(signal.delivery_rate, Some(60_000_000));
+        assert_eq!(signal.segments_sent, Some(1000));
+        assert_eq!(signal.retransmits, Some(10));
+        assert_eq!(signal.ecn_ce_delivered, Some(8));
+        assert_eq!(signal.bytes_sent, Some(1_000_000));
+        assert_eq!(signal.bytes_retransmitted, Some(10_000));
+    }
+
+    #[test]
+    fn adding_longer_rtt_paths_does_not_create_queueing() {
+        let socket = |min, queue| {
+            (
+                crate::proto::TcpSocketStats {
+                    rtt_us: Some(min + queue),
+                    min_rtt_us: Some(min),
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        let short = aggregate_tcp_samples(&[socket(5_000, 1_000)]).unwrap();
+        let mixed = |extra: u64| {
+            aggregate_tcp_samples(&[
+                socket(5_000, 1_000),
+                socket(75_000, 1_000 + extra),
+                socket(100_000, 1_000 + extra),
+            ])
+            .unwrap()
+        };
+        assert_eq!(mixed(0).rtt_us, Some(76_000));
+        assert_eq!(mixed(0).queueing_delay_us, Some(1_000));
+        assert!(!crate::tune::assess_congestion(short, mixed(0)).queueing_delay);
+        assert!(crate::tune::assess_congestion(short, mixed(25_000)).queueing_delay);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn tracker_samples_only_active_live_sockets_and_prunes_closed_ones() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).unwrap();
+            sock.write_all(&buf[..n]).unwrap();
+        });
+        let client = Arc::new(std::net::TcpStream::connect(addr).unwrap());
+        let observations = Observations::default();
+        observations.register_tcp_socket(1, Arc::downgrade(&client));
+        (&*client).write_all(&[9u8; 32]).unwrap();
+        let mut reply = [0u8; 32];
+        (&*client).read_exact(&mut reply).unwrap();
+        server.join().unwrap();
+        // Worker 1 is parked when active_workers == 1.
+        assert_eq!(observations.sample_congestion(1), None);
+        let sample = observations.sample_congestion(2).unwrap();
+        assert_eq!(sample.sockets, 1);
+        drop(client);
+        assert_eq!(observations.sample_congestion(2), None);
+        assert!(!observations
+            .tcp_congestion
+            .has_sockets
+            .load(Ordering::Relaxed));
     }
 }
