@@ -4748,7 +4748,7 @@ impl Planner<'_> {
                 replace,
                 recompared: 0,
                 paths,
-                entry,
+                entry: entry.into(),
                 policy_condition,
                 target_condition,
                 attempt: u32::from(retry),

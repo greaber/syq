@@ -123,11 +123,11 @@ impl Linked {
         }
     }
 
-    /// The source file as the scan found it.
-    fn entry(&self) -> &Entry {
+    /// Whether `current` is the source file the scan found (`same_source`).
+    fn same_source(&self, current: Option<&Entry>) -> bool {
         match self {
-            Self::Job(job) => &job.entry,
-            Self::Kept(kept) => &kept.leaf.e,
+            Self::Job(job) => same_source(current, &job.entry),
+            Self::Kept(kept) => same_source(current, &kept.leaf.e),
         }
     }
 }
@@ -190,17 +190,24 @@ impl Planner<'_> {
         if let Some(&index) = self.hardlinks.by_inode.get(&identity) {
             let group = &mut self.hardlinks.groups[index];
             let jobs = self.sched.jobs.lock().unwrap();
-            let (entry, rel): (_, &[u8]) = if let Some(preview) = &group.preview {
+            let (metadata, rel): (_, &[u8]) = if let Some(preview) = &group.preview {
                 let (leaf, _) = &**preview;
-                (&leaf.e, &leaf.dst_rel)
+                (
+                    self.opts.metadata_for(&leaf.dst_rel, &leaf.e),
+                    &leaf.dst_rel,
+                )
             } else if let Some(kept) = &group.kept {
-                (&kept.leaf.e, &kept.leaf.dst_rel)
+                let leaf = &kept.leaf;
+                (
+                    self.opts.metadata_for(&leaf.dst_rel, &leaf.e),
+                    &leaf.dst_rel,
+                )
             } else {
                 let representative = &jobs[group.representative];
-                (&representative.entry, representative.rel_bytes())
+                let rel = representative.rel_bytes();
+                (self.opts.metadata_for(rel, &representative.entry), rel)
             };
             let flags = self.opts.flags_for(rel);
-            let metadata = self.opts.metadata_for(rel, entry);
             if flags != self.opts.flags_for(&leaf.dst_rel)
                 || metadata_differs(
                     &metadata,
@@ -1064,11 +1071,12 @@ impl Planner<'_> {
                 self.preview_hardlink(follower, &group.representative.dst(), group.published);
                 continue;
             }
-            if !same_source(current[2 * index].as_ref(), group.representative.entry())
-                || !same_source(
-                    current[2 * index + 1].as_ref(),
-                    group.representative.entry(),
-                )
+            if !group
+                .representative
+                .same_source(current[2 * index].as_ref())
+                || !group
+                    .representative
+                    .same_source(current[2 * index + 1].as_ref())
             {
                 self.hardlink_failure(
                     follower,
@@ -1246,16 +1254,12 @@ impl Planner<'_> {
     }
 }
 
-fn same_source(current: Option<&Entry>, expected: &Entry) -> bool {
+fn same_source(current: Option<&Entry>, expected: &impl ScannedFile) -> bool {
     current.is_some_and(|e| {
         e.kind == Kind::File
-            && e.dev == expected.dev
-            && e.ino == expected.ino
-            && e.size == expected.size
-            && e.mtime == expected.mtime
-            && e.mtime_nsec == expected.mtime_nsec
-            && e.ctime == expected.ctime
-            && e.ctime_nsec == expected.ctime_nsec
+            && (e.dev, e.ino, e.ctime, e.ctime_nsec) == expected.identity()
+            && e.size == expected.size()
+            && (e.mtime, e.mtime_nsec) == expected.mtime()
     })
 }
 

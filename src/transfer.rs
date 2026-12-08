@@ -21,7 +21,7 @@ use crate::proto::DestinationRoot as RegisteredDestinationRoot;
 use crate::proto::*;
 use crate::sched::{
     FileJob, FileJobData, Item, JobPathSpellings, JobPaths, JobRoots, RangeHandle, RangeWork,
-    Sched, WorkerJob,
+    ScannedFile, Sched, WorkerJob,
 };
 use crate::tune::{self, Gate};
 use anyhow::{bail, ensure, Context, Result};
@@ -403,7 +403,7 @@ impl Opts {
             && self.tuning.split_min_size.is_none()
     }
 
-    fn metadata_for(&self, path: &[u8], source: &Entry) -> Meta {
+    fn metadata_for(&self, path: &[u8], source: &impl ScannedFile) -> Meta {
         let mut meta = source.meta();
         if let Some(metadata) = self.mapping_metadata.get(path) {
             metadata.apply(&mut meta);
@@ -456,8 +456,13 @@ impl Opts {
         format!("destination contents differ: {path} (--if-exists=error-if-different)")
     }
 
-    fn inode_metadata_differs(&self, path: &[u8], source: &Entry, destination: &Entry) -> bool {
-        source.inode_metadata.is_some()
+    fn inode_metadata_differs(
+        &self,
+        path: &[u8],
+        source: &impl ScannedFile,
+        destination: &Entry,
+    ) -> bool {
+        source.inode_metadata().is_some()
             && self.metadata_for(path, source).inode_metadata != destination.inode_metadata
     }
 
@@ -476,7 +481,12 @@ impl Opts {
             })
     }
 
-    fn metadata_fix_flags(&self, path: &[u8], source: &Entry, destination: &Entry) -> u8 {
+    fn metadata_fix_flags(
+        &self,
+        path: &[u8],
+        source: &impl ScannedFile,
+        destination: &Entry,
+    ) -> u8 {
         let source = self.metadata_for(path, source);
         let flags = self.matching_flags_for(path);
         let mut changes = 0;
@@ -508,19 +518,21 @@ impl Opts {
         changes
     }
 
-    fn metadata_matches(&self, path: &[u8], source: &Entry, destination: &Entry) -> bool {
+    fn metadata_matches(
+        &self,
+        path: &[u8],
+        source: &impl ScannedFile,
+        destination: &Entry,
+    ) -> bool {
         // An earlier copy may have assigned this destination timestamp. Even
         // if the source now happens to match it, it is not content evidence.
         self.mapping_metadata
             .get(path)
             .is_none_or(|m| m.mtime.is_none())
             && destination.kind == Kind::File
-            && destination.size == source.size
+            && destination.size == source.size()
             && self.flags & flags::TIMES != 0
-            && self.mtime_matches(
-                (source.mtime, source.mtime_nsec),
-                (destination.mtime, destination.mtime_nsec),
-            )
+            && self.mtime_matches(source.mtime(), (destination.mtime, destination.mtime_nsec))
     }
 
     pub(crate) fn two_second_mtimes(&self) -> bool {
@@ -943,11 +955,11 @@ pub(crate) fn validate_native_source_type(
 /// The mode a file at `rel` is published with: a mapping's explicit mode, or
 /// the source's. Without -p the source's only proposes the mode the
 /// receiver chooses (see `flags::RECEIVER_MODE`).
-fn file_mode(opts: &Opts, rel: &[u8], entry: &Entry) -> u32 {
+fn file_mode(opts: &Opts, rel: &[u8], entry: &impl ScannedFile) -> u32 {
     opts.mapping_metadata
         .get(rel)
         .and_then(|metadata| metadata.mode)
-        .unwrap_or(entry.mode)
+        .unwrap_or(entry.mode())
         & 0o7777
 }
 
@@ -6117,15 +6129,13 @@ pub(crate) fn clean_root(p: &[u8]) -> PathBytes {
     out
 }
 
-fn source_changed(before: &Entry, now: Option<&Entry>) -> bool {
+fn source_changed(before: &impl ScannedFile, now: Option<&Entry>) -> bool {
     now.is_none_or(|entry| {
         entry.kind != Kind::File
-            || entry.size != before.size
-            || entry.mtime != before.mtime
-            || entry.mtime_nsec != before.mtime_nsec
-            || (before.inode_metadata.is_some()
-                && (entry.dev, entry.ino, entry.ctime, entry.ctime_nsec)
-                    != (before.dev, before.ino, before.ctime, before.ctime_nsec))
+            || entry.size != before.size()
+            || (entry.mtime, entry.mtime_nsec) != before.mtime()
+            || (before.inode_metadata().is_some()
+                && (entry.dev, entry.ino, entry.ctime, entry.ctime_nsec) != before.identity())
     })
 }
 

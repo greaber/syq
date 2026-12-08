@@ -1,6 +1,6 @@
 //! Work queue with largest-first file scheduling and range work-stealing.
 
-use crate::proto::{Entry, PathBytes, RegisteredPath};
+use crate::proto::{Entry, Kind, Meta, PathBytes, RegisteredPath};
 use std::borrow::{Borrow, BorrowMut};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
@@ -33,6 +33,163 @@ impl<D, S: BorrowMut<FileJobData>> DerefMut for FileJob<D, S> {
     }
 }
 
+/// What a queued job keeps of its source file's scanned `Entry`: the fields
+/// the copy of a regular file reads. A job is kept for every queued file,
+/// and the rest are half of an `Entry`: its path, which `FileJobData::paths`
+/// spells, and the link target, device number and access time that only
+/// other kinds of entry, or the endpoint that scans, use. Only regular
+/// files are queued, by planning and by a worker that copies one again.
+#[derive(Clone, Debug)]
+pub struct SourceFile {
+    pub kind: Kind,
+    pub size: u64,
+    pub mtime: i64,
+    pub mtime_nsec: u32,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// Device and inode, for detecting src==dst (same file / hardlink / alias).
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
+    pub ctime: i64,
+    pub ctime_nsec: u32,
+    pub inode_metadata: Option<Box<crate::inode_metadata::InodeMetadata>>,
+}
+
+impl From<Entry> for SourceFile {
+    fn from(entry: Entry) -> Self {
+        Self {
+            kind: entry.kind,
+            size: entry.size,
+            mtime: entry.mtime,
+            mtime_nsec: entry.mtime_nsec,
+            mode: entry.mode,
+            uid: entry.uid,
+            gid: entry.gid,
+            dev: entry.dev,
+            ino: entry.ino,
+            nlink: entry.nlink,
+            ctime: entry.ctime,
+            ctime_nsec: entry.ctime_nsec,
+            inode_metadata: entry.inode_metadata,
+        }
+    }
+}
+
+/// A source file as a scan found it: its `Entry`, or the `SourceFile` a
+/// queued job keeps of one. What decides a file's metadata, whether its
+/// source changed, how its change is itemized and whether its source may
+/// be removed reads either, without a copy of the other made for it.
+pub trait ScannedFile {
+    fn kind(&self) -> Kind;
+    fn size(&self) -> u64;
+    fn mode(&self) -> u32;
+    /// Modification time, in seconds and nanoseconds.
+    fn mtime(&self) -> (i64, u32);
+    /// Device, inode and change time.
+    fn identity(&self) -> (u64, u64, i64, u32);
+    /// A symlink's target.
+    fn link(&self) -> Option<&[u8]>;
+    /// A device's number.
+    fn rdev(&self) -> u64;
+    fn inode_metadata(&self) -> Option<&crate::inode_metadata::InodeMetadata>;
+    fn meta(&self) -> Meta;
+}
+
+impl ScannedFile for Entry {
+    fn kind(&self) -> Kind {
+        self.kind
+    }
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn mode(&self) -> u32 {
+        self.mode
+    }
+    fn mtime(&self) -> (i64, u32) {
+        (self.mtime, self.mtime_nsec)
+    }
+    fn identity(&self) -> (u64, u64, i64, u32) {
+        (self.dev, self.ino, self.ctime, self.ctime_nsec)
+    }
+    fn link(&self) -> Option<&[u8]> {
+        self.link.as_deref()
+    }
+    fn rdev(&self) -> u64 {
+        self.rdev
+    }
+    fn inode_metadata(&self) -> Option<&crate::inode_metadata::InodeMetadata> {
+        self.inode_metadata.as_deref()
+    }
+    fn meta(&self) -> Meta {
+        Entry::meta(self)
+    }
+}
+
+impl ScannedFile for SourceFile {
+    fn kind(&self) -> Kind {
+        self.kind
+    }
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn mode(&self) -> u32 {
+        self.mode
+    }
+    fn mtime(&self) -> (i64, u32) {
+        (self.mtime, self.mtime_nsec)
+    }
+    fn identity(&self) -> (u64, u64, i64, u32) {
+        (self.dev, self.ino, self.ctime, self.ctime_nsec)
+    }
+    // A regular file has neither.
+    fn link(&self) -> Option<&[u8]> {
+        None
+    }
+    fn rdev(&self) -> u64 {
+        0
+    }
+    fn inode_metadata(&self) -> Option<&crate::inode_metadata::InodeMetadata> {
+        self.inode_metadata.as_deref()
+    }
+    fn meta(&self) -> Meta {
+        Meta {
+            mode: self.mode,
+            uid: self.uid,
+            gid: self.gid,
+            mtime: self.mtime,
+            mtime_nsec: self.mtime_nsec,
+            inode_metadata: self.inode_metadata.clone(),
+        }
+    }
+}
+
+impl SourceFile {
+    /// The entry this was made from, as far as it is kept.
+    pub fn to_entry(&self) -> Entry {
+        Entry {
+            path: PathBytes::new(),
+            kind: self.kind,
+            size: self.size,
+            mtime: self.mtime,
+            mtime_nsec: self.mtime_nsec,
+            mode: self.mode,
+            uid: self.uid,
+            gid: self.gid,
+            rdev: 0,
+            dev: self.dev,
+            ino: self.ino,
+            nlink: self.nlink,
+            ctime: self.ctime,
+            ctime_nsec: self.ctime_nsec,
+            link: None,
+            atime: Default::default(),
+            inode_metadata: self.inode_metadata.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FileJobData {
     /// Compare bounded windows against the prepared private output.
@@ -58,7 +215,8 @@ pub struct FileJobData {
     /// The file's source and destination paths (`FileJobData::src` and
     /// the other accessors).
     pub paths: JobPaths,
-    pub entry: Entry,
+    /// The source file as the scan found it.
+    pub entry: SourceFile,
     /// Placement-root condition enforced by the receiver at publication.
     pub target_condition: crate::proto::TargetCondition,
     /// `target_condition` comes from the existing-file policy
@@ -210,7 +368,7 @@ pub struct Jobs {
 
 /// The device and inode of a destination file other names may share.
 fn linked_identity(entry: &Entry) -> Option<(u64, u64)> {
-    (entry.kind == crate::proto::Kind::File && entry.nlink > 1).then_some((entry.dev, entry.ino))
+    (entry.kind == Kind::File && entry.nlink > 1).then_some((entry.dev, entry.ino))
 }
 
 /// A borrowed current version also identifies the owner needed by snapshots.
@@ -253,7 +411,13 @@ impl Jobs {
         }
     }
 
-    fn push(&mut self, job: FileJob) {
+    /// Queue `job`. Its destination's entry is kept without the path it may
+    /// have come with: `paths` spells every path of a queued job and nothing
+    /// reads another copy, which would stay allocated as long as the job.
+    fn push(&mut self, mut job: FileJob) {
+        if let Some(destination) = &mut job.dst_entry {
+            destination.path = PathBytes::new();
+        }
         let (chunk, slot) = Self::locate(self.destinations.len());
         if slot == 0 {
             self.chunks.push(Arc::new(JobChunk {
@@ -280,6 +444,21 @@ impl Jobs {
             })
         }))
         .data
+    }
+
+    /// What job `idx` keeps of its paths (`JobPaths::kept`), and whether
+    /// its destination's entry still holds a path as well, for tests of
+    /// what planning queues.
+    #[cfg(debug_assertions)]
+    fn kept_paths(&self, idx: usize) -> String {
+        let mut kept = self[idx].paths.kept();
+        if self
+            .destination(idx)
+            .is_some_and(|entry| entry.path.capacity() > 0)
+        {
+            kept.push_str("+entry");
+        }
+        kept
     }
 
     pub fn len(&self) -> usize {
@@ -343,7 +522,8 @@ impl Jobs {
         self.destinations[idx].as_deref()
     }
 
-    pub fn set_destination(&mut self, idx: usize, entry: Entry) {
+    pub fn set_destination(&mut self, idx: usize, mut entry: Entry) {
+        entry.path = PathBytes::new();
         // A name still counts toward the file it was planned to replace.
         if self.destinations[idx]
             .as_deref()
@@ -914,7 +1094,15 @@ impl Sched {
             let idx = {
                 let mut jobs = self.jobs.lock().unwrap();
                 jobs.push(job);
-                jobs.len() - 1
+                let idx = jobs.len() - 1;
+                #[cfg(debug_assertions)]
+                if std::env::var_os("SYQ_TEST_QUEUED_PATHS").is_some() {
+                    let _ = crate::fsops::record_test_event(
+                        "SYQ_TEST_QUEUED_PATHS",
+                        format_args!("{}", jobs.kept_paths(idx)),
+                    );
+                }
+                idx
             };
             // Neither lock waits on the other.
             let mut inner = self.inner.lock().unwrap();
