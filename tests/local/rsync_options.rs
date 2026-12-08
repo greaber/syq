@@ -1031,29 +1031,34 @@ fn itemize_escapes_names_and_names_what_it_copies() {
     write(&t.path("one/file"), b"file");
     let out = stdout_lines(&syq(&["-a", "-i", &t.s("one/file"), &t.s("renamed")]));
     assert_eq!(out, [">f+++++++++ file"]);
-    // With two sources the root is created once their names are checked:
-    // listed once it is, and not at all when they collide.
+}
+
+#[test]
+fn itemize_missing_root_waits_for_source_collision_checks() {
+    let t = Tmp::new();
+    write(&t.path("one/file"), b"file");
     write(&t.path("other/extra"), b"extra");
-    let live = stdout_lines(&syq(&[
-        "-a",
-        "-i",
-        &t.s("one/"),
-        &t.s("other/"),
-        &t.s("both/"),
-    ]));
-    assert_eq!(
-        live.first().map(String::as_str),
-        Some("cd+++++++++ ./"),
-        "{live:?}"
-    );
-    assert_eq!(live.iter().filter(|l| *l == "cd+++++++++ ./").count(), 1);
     write(&t.path("clash/file"), b"other file");
-    let out = syq(&["-a", "-i", &t.s("one/"), &t.s("clash/"), &t.s("never/")]);
-    assert!(!out.status.success(), "{}", stderr_of(&out));
-    assert!(
-        !stdout_lines(&out).iter().any(|l| l == "cd+++++++++ ./"),
-        "{:?}",
-        stdout_lines(&out)
-    );
-    assert!(!t.path("never").exists());
+
+    for flags in ["-ani", "-ai"] {
+        let out = syq(&[flags, &t.s("one/"), &t.s("clash/"), &t.s("never/")]);
+        assert!(!out.status.success(), "{}", stderr_of(&out));
+        assert!(
+            stderr_of(&out).contains("sources map to the same destination"),
+            "{}",
+            stderr_of(&out)
+        );
+        assert!(stdout_lines(&out).is_empty(), "{:?}", stdout_lines(&out));
+        assert!(!t.path("never").exists());
+
+        let out = syq(&[flags, &t.s("one/"), &t.s("other/"), &t.s("both/")]);
+        assert_output_ok(&out);
+        let lines = stdout_lines(&out);
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("cd+++++++++ ./"),
+            "{lines:?}"
+        );
+        assert_eq!(lines.iter().filter(|l| *l == "cd+++++++++ ./").count(), 1);
+    }
 }

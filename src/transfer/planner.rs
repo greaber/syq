@@ -121,8 +121,7 @@ pub(super) struct Planner<'a> {
     /// final-destination conflict checks. Restricted transfers use the
     /// same slot only for their missing destination root.
     pub(super) create_root: Option<(PathBytes, TargetCondition, bool)>,
-    /// -i: list the destination root as `cd+++++++++ ./` once `create_root`
-    /// creates it.
+    /// List a buffered copy's new destination root after validation, even in a dry run.
     pub(super) itemize_new_root: bool,
     pub(super) destination_anchor: &'a DestinationAnchorSlot,
     pub(super) use_operator_anchor: bool,
@@ -2053,9 +2052,6 @@ impl Planner<'_> {
                         dev: anchor.dev,
                         ino: anchor.ino,
                     };
-                    if self.itemize_new_root {
-                        self.progress.println(&itemize::new_directory(b""));
-                    }
                 }
                 self.destination_anchor
                     .set(anchor)
@@ -2070,10 +2066,10 @@ impl Planner<'_> {
                 let created = mkdir_root(self.dst, (&root, &self.shown_dst_root), condition, mode)
                     .map_err(|error| new_root_refused(error, condition, &self.shown_dst_root))?;
                 self.mutation_root_condition = target_identity(&created);
-                if self.itemize_new_root {
-                    self.progress.println(&itemize::new_directory(b""));
-                }
             }
+        }
+        if self.itemize_new_root {
+            self.progress.println(&itemize::new_directory(b""));
         }
         // Validated: from here on they are ordinary entries (the one that is
         // the destination file skips itself; the other is written).
@@ -3263,6 +3259,7 @@ impl Planner<'_> {
     /// existing directory is.
     pub(super) fn adopt_existing_root(&mut self, root: &[u8], selection: &DirectoryAnchor) {
         self.created_dirs.remove(&self.dst_root);
+        self.itemize_new_root = false;
         self.private_root = None;
         self.destination_root_known_missing = false;
         self.destination_children_known_missing = false;

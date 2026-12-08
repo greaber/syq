@@ -4644,17 +4644,14 @@ fn run_transfer(
             t0.elapsed().as_secs_f64()
         );
     }
-    // With -i, a destination directory the copy creates for a source's
-    // contents is listed first, live or previewed, as rsync lists it. One
-    // the planner creates after its conflict checks is listed once it is
-    // created (`Planner::itemize_new_root`).
+    // List the new destination root before its contents, as rsync does.
+    // Buffered copies wait for conflict checks in both live and dry runs.
     let itemize_new_root = opts.itemize
+        && (create_root || dry_run_creates_root)
         && srcs.iter().any(Location::copies_contents)
         && args.files_from.is_none()
         && args.native_mapping.is_none();
-    let root_creation_deferred = defer_operator_directory_creation
-        || (!use_operator_anchor && create_root && defer_destination_mutations);
-    if itemize_new_root && ((create_root && !root_creation_deferred) || dry_run_creates_root) {
+    if itemize_new_root && !defer_destination_mutations {
         progress.println(&itemize::new_directory(b""));
     }
 
@@ -5144,7 +5141,7 @@ fn run_transfer(
         } else {
             None
         },
-        itemize_new_root: itemize_new_root && root_creation_deferred,
+        itemize_new_root: itemize_new_root && defer_destination_mutations,
         destination_anchor: &destination_anchor,
         use_operator_anchor,
         keep_dirs: args.files_from.is_some() || args.native_mapping.is_some(),
