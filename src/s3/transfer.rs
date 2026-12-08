@@ -115,6 +115,7 @@ pub(super) struct Engine {
     /// And the planned keys the destination listing has reached.
     discovery: OnceLock<Discovery>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
+    first_upload_checksum_head: tokio::sync::OnceCell<()>,
     copy_tagging_unsupported: std::sync::atomic::AtomicBool,
     tuning: super::tuning::Tuning,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
@@ -356,6 +357,7 @@ impl Engine {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             checksum_unsupported: Default::default(),
+            first_upload_checksum_head: Default::default(),
             content_md5: content_md5.into(),
             file_permissions: Default::default(),
             metadata_replacements: Default::default(),
@@ -1362,6 +1364,35 @@ impl Engine {
         })))
     }
 
+    async fn upload_head(
+        &self,
+        key: &str,
+        ask_checksums: bool,
+    ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
+        let head = || {
+            client::head_output(
+                &self.client,
+                &self.options.bucket,
+                key,
+                ask_checksums.then_some(&self.checksum_unsupported),
+            )
+        };
+        // On an upload-only role, let the first comparison discover whether it
+        // can read checksums before a batch of uploads all try the same probe.
+        if ask_checksums && !self.first_upload_checksum_head.initialized() {
+            let mut first = None;
+            self.first_upload_checksum_head
+                .get_or_init(|| async {
+                    first = Some(head().await);
+                })
+                .await;
+            if let Some(result) = first {
+                return result;
+            }
+        }
+        head().await
+    }
+
     async fn prepare_upload(
         self: &Arc<Self>,
         source: Source,
@@ -1389,13 +1420,7 @@ impl Engine {
                     Listed::Present(listed_size) => listed_size == source.meta.len,
                 };
             let _permit = self.tuning.requests.acquire().await;
-            client::head_output(
-                &self.client,
-                &self.options.bucket,
-                &source.key,
-                ask_checksums.then_some(&self.checksum_unsupported),
-            )
-            .await?
+            self.upload_head(&source.key, ask_checksums).await?
         };
         let existing = head
             .as_ref()
@@ -4023,14 +4048,14 @@ impl Engine {
         }
         let checksums = &object.checksums;
         checksums
-            .sha256
+            .crc64_nvme
             .as_deref()
-            .map(|sha256| (ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), sha256))
+            .map(|crc64| (ComparisonAlgorithm::Crc64Nvme, crc64))
             .or_else(|| {
                 checksums
-                    .crc64_nvme
+                    .sha256
                     .as_deref()
-                    .map(|crc64| (ComparisonAlgorithm::Crc64Nvme, crc64))
+                    .map(|sha256| (ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), sha256))
             })
     }
     async fn remote_hash_as(&self, object: &Object, algorithm: HashAlgorithm) -> Result<String> {
@@ -4516,6 +4541,7 @@ mod tests {
             discovery: OnceLock::new(),
             authorization: None,
             checksum_unsupported: Default::default(),
+            first_upload_checksum_head: Default::default(),
             content_md5: Default::default(),
             file_permissions: Default::default(),
             metadata_replacements: Default::default(),
@@ -4700,10 +4726,16 @@ mod tests {
         }
         assert_eq!(compare_sha256.stored_comparison_hash(&both), None);
 
-        // Only the default quick-check trusts provider checksums: SHA-256 first.
+        // Only the default quick-check trusts provider checksums. Prefer CRC64NVME
+        // to avoid computing a cryptographic hash when either checksum suffices.
         let sha_and_crc = make_object(None, Some("s256"), Some("c64"));
         assert_eq!(
             default.stored_comparison_hash(&sha_and_crc),
+            Some((ComparisonAlgorithm::Crc64Nvme, "c64"))
+        );
+        let sha_only = make_object(None, Some("s256"), None);
+        assert_eq!(
+            default.stored_comparison_hash(&sha_only),
             Some((ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), "s256"))
         );
         let crc_only = make_object(None, None, Some("c64"));

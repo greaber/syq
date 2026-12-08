@@ -62,28 +62,37 @@ pub(super) fn serve(
     if foreign {
         fields.retain(|(name, _): &(String, String)| !name.starts_with("x-amz-meta-syq-"));
     }
+    let denied_status = match fault {
+        "existing-policy-provider-400" => Some(400),
+        "existing-policy-provider-403" => Some(403),
+        "existing-policy-provider-501" => Some(501),
+        _ => None,
+    };
     if let Some(kind) = fault.strip_prefix("existing-policy-provider-") {
         let path = target.split('?').next().unwrap_or(target);
-        if method == "HEAD" && kind == "501" && path == "/bucket/dir" {
-            reply(socket, 404, &[], b"", true);
-            return;
-        }
         let asked = headers
             .get("x-amz-checksum-mode")
             .is_some_and(|v| v.eq_ignore_ascii_case("ENABLED"));
-        if method == "HEAD" && kind == "501" && asked {
+        if let ("HEAD", Some(status)) = (method, denied_status) {
+            if path == "/bucket/dir" {
+                reply(socket, 404, &[], b"", true);
+                return;
+            }
+            if asked {
+                assert!(
+                    !gate.0.swap(true, Ordering::SeqCst),
+                    "checksum mode was retried after HTTP {status}"
+                );
+                reply(socket, status, &[], b"", true);
+                return;
+            }
             assert!(
-                !gate.0.swap(true, Ordering::SeqCst),
-                "checksum mode was retried after HTTP 501"
+                gate.0.load(Ordering::SeqCst),
+                "skipped the initial checksum probe"
             );
-            reply(
-                socket,
-                501,
-                &[],
-                b"<Error><Code>NotImplemented</Code></Error>",
-                true,
-            );
-            return;
+            if path.ends_with("/b") {
+                gate.1.store(true, Ordering::SeqCst);
+            }
         }
         if method == "HEAD" && asked {
             use base64::Engine as _;
@@ -107,7 +116,6 @@ pub(super) fn serve(
                     fields.push(("x-amz-checksum-sha256".into(), sha256));
                     fields.push(("x-amz-checksum-crc64nvme".into(), crc64));
                 }
-                "501" => {}
                 _ => panic!("unknown provider checksum fixture {kind}"),
             }
         }
@@ -115,7 +123,7 @@ pub(super) fn serve(
     match method {
         "HEAD" => reply(socket, 200, &fields, b"stored", true),
         "GET" if target.contains("list-type=") => {
-            let body = if fault == "existing-policy-provider-501" {
+            let body = if denied_status.is_some() {
                 b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>dir/a</Key><Size>6</Size></Contents><Contents><Key>dir/b</Key><Size>6</Size></Contents></ListBucketResult>".as_slice()
             } else {
                 b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".as_slice()
@@ -123,7 +131,7 @@ pub(super) fn serve(
             reply(socket, 200, &[], body, false)
         }
         "GET" => {
-            let already_read = gate.0.swap(true, Ordering::Relaxed);
+            let already_read = denied_status.is_none() && gate.0.swap(true, Ordering::Relaxed);
             if fault.starts_with("existing-policy-hash-") || fault == "existing-policy-nohash-once"
             {
                 assert!(!already_read, "comparison downloaded the object twice");
@@ -172,7 +180,9 @@ pub(super) fn serve(
                     b"change".as_slice()
                 }
             );
-            gate.1.store(true, Ordering::Relaxed);
+            if denied_status.is_none() {
+                gate.1.store(true, Ordering::Relaxed);
+            }
             reply(
                 socket,
                 200,
@@ -1023,48 +1033,62 @@ fn automatic_download_check_replaces_an_unreadable_file() {
 }
 
 #[test]
-fn provider_checksum_mode_latches_off_on_http_501() {
-    for direction in ["download", "upload"] {
-        let temp = test_support::tempdir().unwrap();
-        let dir = temp.path().join("dir");
-        std::fs::create_dir(&dir).unwrap();
-        for name in ["a", "b"] {
-            file(&dir.join(name), b"stored", 1_600_000_000);
+fn provider_checksum_mode_falls_back_once_on_denial_or_unsupported() {
+    for fault in [
+        "existing-policy-provider-400",
+        "existing-policy-provider-403",
+        "existing-policy-provider-501",
+    ] {
+        for direction in ["download", "upload"] {
+            let temp = test_support::tempdir().unwrap();
+            let dir = temp.path().join("dir");
+            std::fs::create_dir(&dir).unwrap();
+            for name in ["a", "b"] {
+                file(&dir.join(name), b"change", 20);
+            }
+            let server = Server::start(fault);
+            let args = if direction == "download" {
+                vec![
+                    "--from",
+                    "s3://bucket",
+                    "--srcs-in",
+                    "dir",
+                    "--into",
+                    "dir",
+                    "--performance-tuning",
+                    "s3-objects=1,s3-requests=1",
+                ]
+            } else {
+                vec![
+                    "--srcs-in",
+                    "dir",
+                    "--to",
+                    "s3://bucket",
+                    "--into",
+                    "dir",
+                    "--performance-tuning",
+                    "s3-objects=2,s3-requests=2",
+                ]
+            };
+            let output = server.cp(temp.path(), &args);
+            assert!(
+                output.status.success(),
+                "{direction} {fault}: {}",
+                output_text(&output)
+            );
+            if direction == "download" {
+                for name in ["a", "b"] {
+                    assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"stored");
+                }
+            }
+            assert!(
+                server.gate.0.load(Ordering::SeqCst),
+                "{direction} {fault} never probed checksum mode"
+            );
+            assert!(
+                server.gate.1.load(Ordering::SeqCst),
+                "{direction} {fault} never fetched plain metadata for the second object"
+            );
         }
-        let server = Server::start("existing-policy-provider-501");
-        let args = if direction == "download" {
-            vec![
-                "--from",
-                "s3://bucket",
-                "--srcs-in",
-                "dir",
-                "--into",
-                "dir",
-                "--performance-tuning",
-                "s3-objects=1,s3-requests=1",
-            ]
-        } else {
-            vec![
-                "--srcs-in",
-                "dir",
-                "--to",
-                "s3://bucket",
-                "--into",
-                "dir",
-                "--performance-tuning",
-                "s3-objects=1,s3-requests=1",
-                "--dry-run",
-            ]
-        };
-        let output = server.cp(temp.path(), &args);
-        assert!(
-            output.status.success(),
-            "{direction}: {}",
-            output_text(&output)
-        );
-        assert!(
-            server.gate.0.load(Ordering::SeqCst),
-            "{direction} never probed checksum mode"
-        );
     }
 }
