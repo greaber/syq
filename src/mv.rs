@@ -354,7 +354,7 @@ impl<'a> Local<'a> {
     /// None where the copy decides what the path means or reports it.
     fn source(&self, path: &[u8]) -> Option<PinnedPath> {
         let path = expand(path);
-        let entry = OperatorFinalComponent::Entry {
+        let entry = OperatorFinalComponent::UnpinnedEntry {
             follow_symlink: false,
         };
         match &self.base {
@@ -379,7 +379,7 @@ impl<'a> Local<'a> {
     fn landing(&self) -> Result<Option<Landing>> {
         let target = self.target();
         if self.copy.native.placement == Placement::As {
-            let entry = OperatorFinalComponent::Entry {
+            let entry = OperatorFinalComponent::UnpinnedEntry {
                 follow_symlink: false,
             };
             let Ok(resolved) = OperatorResolver::resolve_process(

@@ -1322,6 +1322,9 @@ fn selecting_fifo_metadata_does_not_connect_a_writer() {
         OperatorFinalComponent::Entry {
             follow_symlink: false,
         },
+        OperatorFinalComponent::UnpinnedEntry {
+            follow_symlink: false,
+        },
         OperatorFinalComponent::StreamSource {
             follow_symlink: false,
         },
@@ -1350,6 +1353,151 @@ fn selecting_fifo_metadata_does_not_connect_a_writer() {
         assert_eq!(error.raw_os_error(), Some(libc::ENXIO));
         drop(selected);
     }
+}
+
+#[test]
+fn unpinned_entry_selects_unreadable_leaf_without_opening_it_and_refuses_open_read() {
+    let tree = TestDir::new("operator-unpinned-entry");
+    let write_only = tree.path().join("write-only");
+    let mode_zero = tree.path().join("mode-zero");
+    let sub = tree.path().join("sub");
+    fs::write(&write_only, b"secret").unwrap();
+    fs::write(&mode_zero, b"locked").unwrap();
+    fs::create_dir(&sub).unwrap();
+    fs::set_permissions(&write_only, fs::Permissions::from_mode(0o200)).unwrap();
+    fs::set_permissions(&mode_zero, fs::Permissions::from_mode(0o000)).unwrap();
+    symlink("write-only", tree.path().join("link")).unwrap();
+
+    let base = File::open(tree.path()).unwrap();
+    let refusing = OperatorResolver::beneath(&base, true, OperatorSymlinkPolicy::Refuse).unwrap();
+    let following =
+        OperatorResolver::beneath(&base, true, OperatorSymlinkPolicy::FollowAll).unwrap();
+
+    for (name, path, expected_mode) in [
+        (&b"write-only"[..], &write_only, 0o200),
+        (&b"mode-zero"[..], &mode_zero, 0o000),
+    ] {
+        let expected = fs::symlink_metadata(path).unwrap();
+        let selected = refusing
+            .resolve(
+                name,
+                OperatorFinalComponent::UnpinnedEntry {
+                    follow_symlink: false,
+                },
+                false,
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(selected.open_descriptors(), 1);
+        let PinnedPath::Leaf(leaf) = selected else {
+            panic!("unreadable regular file was not selected as a leaf");
+        };
+        assert!(leaf.metadata().is_file());
+        assert_eq!(leaf.metadata().mode & 0o777, expected_mode);
+        let (_, selected_name, metadata, object) = leaf.into_parts();
+        assert_eq!(selected_name.as_bytes(), name);
+        assert_eq!(
+            (metadata.dev, metadata.ino),
+            (expected.dev(), expected.ino())
+        );
+        assert!(object.is_none());
+
+        let selected = refusing
+            .resolve(
+                name,
+                OperatorFinalComponent::UnpinnedEntry {
+                    follow_symlink: false,
+                },
+                false,
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let PinnedPath::Leaf(leaf) = selected else {
+            panic!("unreadable regular file was not selected as a leaf");
+        };
+        let error = leaf.open_read().unwrap_err().to_string();
+        assert!(error.contains("unpinned"), "{error}");
+    }
+
+    // Without follow_symlink, a final symlink is selected without opening it.
+    let selected = refusing
+        .resolve(
+            b"link",
+            OperatorFinalComponent::UnpinnedEntry {
+                follow_symlink: false,
+            },
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(selected.open_descriptors(), 1);
+    let PinnedPath::Leaf(leaf) = selected else {
+        panic!("symlink was not selected as a leaf");
+    };
+    assert!(leaf.metadata().is_symlink());
+    assert!(leaf.into_parts().3.is_none());
+
+    // With follow_symlink, symlink policy still governs traversal and the final
+    // unreadable target is selected without opening it.
+    assert!(refusing
+        .resolve(
+            b"link",
+            OperatorFinalComponent::UnpinnedEntry {
+                follow_symlink: true,
+            },
+            false,
+            &mut Vec::new(),
+        )
+        .is_err());
+    let mut hops = Vec::new();
+    let selected = following
+        .resolve(
+            b"link",
+            OperatorFinalComponent::UnpinnedEntry {
+                follow_symlink: true,
+            },
+            false,
+            &mut hops,
+        )
+        .unwrap();
+    assert_eq!(hops.len(), 1);
+    assert_eq!(hops[0].component, b"link");
+    let PinnedPath::Leaf(leaf) = selected else {
+        panic!("followed symlink did not reach leaf");
+    };
+    assert!(leaf.metadata().is_file());
+    assert!(leaf.into_parts().3.is_none());
+
+    // Directories and missing paths behave the same as with `Entry`.
+    assert!(matches!(
+        refusing
+            .resolve(
+                b"sub",
+                OperatorFinalComponent::UnpinnedEntry {
+                    follow_symlink: false,
+                },
+                false,
+                &mut Vec::new(),
+            )
+            .unwrap(),
+        PinnedPath::Directory(_)
+    ));
+    assert!(matches!(
+        refusing
+            .resolve(
+                b"absent",
+                OperatorFinalComponent::UnpinnedEntry {
+                    follow_symlink: false,
+                },
+                true,
+                &mut Vec::new(),
+            )
+            .unwrap(),
+        PinnedPath::Missing(_)
+    ));
+
+    fs::set_permissions(&write_only, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&mode_zero, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 #[test]

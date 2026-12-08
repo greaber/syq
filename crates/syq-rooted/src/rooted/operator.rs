@@ -9,6 +9,15 @@ pub enum OperatorFinalComponent {
     Entry {
         follow_symlink: bool,
     },
+    /// A named entry whose retained parent directory, leaf name, and `fstatat`
+    /// metadata suffice: the resolver does not open the final non-directory
+    /// entry itself, so `PinnedLeaf` carries no retained object descriptor.
+    /// Used for destinations and parent-relative checks where an existing
+    /// entry need not be readable (for example, a write-only or mode-000 file
+    /// on macOS where `O_EVTONLY` still checks read permission).
+    UnpinnedEntry {
+        follow_symlink: bool,
+    },
     /// A byte-stream source. Like other selections, FIFO classification does
     /// not open a reader; the caller opens it when ready to consume bytes.
     StreamSource {
@@ -32,9 +41,10 @@ pub struct OperatorSymlinkHop {
 
 /// An existing named entry selected relative to its retained parent. `object`
 /// pins a non-directory object where the platform can open it without
-/// following or connecting a FIFO. FIFOs outside Linux and some symlinks have
-/// only their parent, name, and observed identity. Directories are pinned
-/// separately by `PinnedDirectory`.
+/// following or connecting a FIFO, unless the caller chose `UnpinnedEntry`.
+/// Unpinned entries, FIFOs outside Linux, and some symlinks have only their
+/// parent, name, and observed identity. Directories are pinned separately by
+/// `PinnedDirectory`.
 pub struct PinnedLeaf {
     pub(super) parent: File,
     pub(super) name: CString,
@@ -88,6 +98,10 @@ impl PinnedLeaf {
                 "selected FIFO control input cannot be reopened through an exact descriptor on this platform; use --files-from - or --mapping -, or materialize ignore rules in a regular file"
             );
         }
+        anyhow::ensure!(
+            self.object.is_some(),
+            "cannot open an unpinned operator file for reading"
+        );
         // Reject an already-visible replacement before opening it: even a
         // nonblocking open of a replacement FIFO would connect its producer.
         // The descriptor check below still covers changes after this stat.
@@ -442,11 +456,17 @@ impl OperatorResolver {
                 Err(error) => return Err(error).context("inspect a path component"),
             };
             let final_name = components.is_empty();
+            let pin_leaf = !matches!(
+                final_component,
+                OperatorFinalComponent::UnpinnedEntry { .. }
+            );
             let follow_symlink = !final_name
                 || matches!(final_component, OperatorFinalComponent::Directory)
                 || matches!(
                     final_component,
                     OperatorFinalComponent::Entry {
+                        follow_symlink: true
+                    } | OperatorFinalComponent::UnpinnedEntry {
                         follow_symlink: true
                     } | OperatorFinalComponent::ReadableEntry {
                         follow_symlink: true
@@ -459,14 +479,20 @@ impl OperatorResolver {
                 if !follow_symlink {
                     let resolved_relative =
                         append_operator_component(current.resolved_relative.as_deref(), &component);
-                    let object = open_operator_symlink_at(current.directory.as_raw_fd(), &name)?;
-                    if let Some(object) = &object {
-                        require_operator_identity(
-                            metadata,
-                            root_metadata_from_std(&object.metadata()?)?,
-                            "operator symlink",
-                        )?;
-                    }
+                    let object = if pin_leaf {
+                        let object =
+                            open_operator_symlink_at(current.directory.as_raw_fd(), &name)?;
+                        if let Some(object) = &object {
+                            require_operator_identity(
+                                metadata,
+                                root_metadata_from_std(&object.metadata()?)?,
+                                "operator symlink",
+                            )?;
+                        }
+                        object
+                    } else {
+                        None
+                    };
                     return Ok(PinnedPath::Leaf(PinnedLeaf {
                         parent: current
                             .directory
@@ -602,10 +628,11 @@ impl OperatorResolver {
             }
             // Only Linux O_PATH pins a FIFO without joining it as a reader.
             // macOS O_EVTONLY can release a producer and discard its bytes even
-            // when the caller only inspects a name. Elsewhere retain the parent
-            // and observed identity. Callers recheck it but cannot prevent FIFO
+            // when the caller only inspects a name. Elsewhere, or when the
+            // caller requested `UnpinnedEntry`, retain only the parent and
+            // observed identity. Callers recheck it but cannot prevent leaf
             // inode reuse.
-            let object = if metadata.is_fifo() && !cfg!(target_os = "linux") {
+            let object = if !pin_leaf || (metadata.is_fifo() && !cfg!(target_os = "linux")) {
                 None
             } else {
                 let object = open_operator_metadata_at(current.directory.as_raw_fd(), &name)
