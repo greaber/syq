@@ -221,3 +221,68 @@ fn http_source_refuses_https_downgrade_before_sending_another_request() {
     assert!(!temp.path().join("copy").exists());
     assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn s3_respects_aws_ignore_configured_endpoint_urls() {
+    let temp = test_support::tempdir().unwrap();
+    let path = temp.path();
+    let server = Server::start("127.0.0.1");
+    let ca = path.join("ca.pem");
+    std::fs::write(&ca, &server.ca).unwrap();
+    let config = path.join("aws-config");
+    std::fs::write(
+        &config,
+        "[profile empty]\n[profile ignore]\nignore_configured_endpoint_urls = true\n",
+    )
+    .unwrap();
+    let command = |verb: &str, profile: &str| {
+        let mut command = server.command(path, &ca);
+        for (name, _) in std::env::vars_os() {
+            if name.as_encoded_bytes().starts_with(b"AWS_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .env("AWS_CONFIG_FILE", &config)
+            .env("AWS_SHARED_CREDENTIALS_FILE", path.join("no-credentials"))
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_ENDPOINT_URL_S3", "ftp://stale.invalid")
+            .env("AWS_ENDPOINT_URL", "ftp://stale.invalid")
+            .args([verb, "--s3-profile", profile, "--s3-region", "us-east-1"]);
+        command
+    };
+
+    // A missing source stops the copy locally as soon as client setup succeeds.
+    let copy = ["missing-source", "--to", "s3://bucket"];
+    let rejected = command("cp", "empty").args(copy).capture_output().unwrap();
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("S3 endpoint must be an HTTP(S) URL"),
+        "{rejected:?}"
+    );
+    let mut ignore_env = command("cp", "empty");
+    ignore_env.env("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true");
+    for mut ignored in [ignore_env, command("cp", "ignore")] {
+        let output = ignored.args(copy).capture_output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("inspect a path component"),
+            "{output:?}"
+        );
+    }
+
+    // An explicit endpoint still accepts real S3 requests when ignore is set.
+    let output = command("ls", "ignore")
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .args(["--on", "s3://bucket", "--s3-endpoint", &server.url()])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(request, _)| request.starts_with("GET /bucket") && request.contains("list-type=")));
+}

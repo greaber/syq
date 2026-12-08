@@ -319,10 +319,14 @@ impl Engine {
     pub async fn new(args: Arc<Args>, progress: Arc<Progress>) -> Result<Arc<Self>> {
         let setup = super::diagnostics::start();
         let mut options = args.s3.clone().unwrap();
-        options.endpoint = options
-            .endpoint
-            .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
-            .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
+        // A delegated signing request carries the caller's endpoint. For a
+        // local client, leave environment and profile resolution to the SDK.
+        if super::authorization::started::receiving_machine(&args).is_some() {
+            options.endpoint = options
+                .endpoint
+                .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
+                .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
+        }
         let control = Arc::<super::tuning::ControlSamples>::default();
         let uploads = Arc::new(super::cancel::Cancellation::default());
         let authorization = super::authorization::connect(&args, &options).await?;

@@ -523,15 +523,11 @@ async fn connect_with(
         config = config.interceptor(ObserveOutage(outage));
     }
 
+    // Let the SDK resolve configured endpoints so its environment and profile
+    // ignore settings apply. Record the endpoint actually used for recovery.
     let endpoint = options
         .endpoint
         .clone()
-        .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
-        .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
-    // Resolve service-profile endpoints before the profile-wide fallback, just
-    // as the SDK does. The recovery identity must name the same provider that
-    // receives requests, including when two profiles use the same bucket/key.
-    let endpoint = endpoint
         .or_else(|| {
             shared.service_config().and_then(|service| {
                 service.load_config(
