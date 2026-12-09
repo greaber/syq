@@ -38,6 +38,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 /// most a mapping may hold and still be checked whole before anything is
 /// copied.
 pub(super) const WINDOW: usize = 65_536;
+/// [`WINDOW`], or in a debug build the number the S3 suite sets, so that it
+/// can tell a mapping too large to check whole without writing one.
+fn window() -> usize {
+    #[cfg(debug_assertions)]
+    if let Some(window) = std::env::var("SYQ_TEST_S3_MAPPING_WINDOW")
+        .ok()
+        .and_then(|window| window.parse().ok())
+    {
+        return window;
+    }
+    WINDOW
+}
+
 /// The most bytes of lines held while a mapping that cannot be read twice
 /// (standard input, a pipe) is checked whole.
 const HELD_BYTES: u64 = 64 << 20;
@@ -57,12 +70,16 @@ enum Read {
     Total(u64),
     /// An entry and the number of its line.
     Entry(u64, Box<ManifestEntry>),
+    /// The mapping has been read to its end.
+    End,
 }
 
 /// What is checked of a mapping's entries as they are read, without a
 /// request: everything a plan made first refuses before it copies anything.
 struct Checks {
-    /// The destinations of the last [`WINDOW`] entries, in their order.
+    /// [`WINDOW`].
+    window: usize,
+    /// The destinations of the last `window` entries, in their order.
     recent: VecDeque<Arc<[u8]>>,
     seen: HashSet<Arc<[u8]>>,
     /// Every entry so far, while there are at most [`WINDOW`]: a mapping
@@ -71,8 +88,9 @@ struct Checks {
 }
 
 impl Checks {
-    fn new() -> Self {
+    fn new(window: usize) -> Self {
         Self {
+            window,
             recent: VecDeque::new(),
             seen: HashSet::new(),
             whole: Some(Vec::new()),
@@ -94,12 +112,12 @@ impl Checks {
             );
         }
         self.recent.push_back(dst.clone());
-        if self.recent.len() > WINDOW {
+        if self.recent.len() > self.window {
             let left = self.recent.pop_front().unwrap();
             self.seen.remove(&left);
         }
         if let Some(whole) = &mut self.whole {
-            if whole.len() < WINDOW {
+            if whole.len() < self.window {
                 whole.push((line, dst, entry.kind));
             } else {
                 self.whole = None;
@@ -129,12 +147,13 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
 /// refuse is refused before anything is copied.
 fn read_twice(
     mut input: impl BufRead + std::io::Seek,
+    window: usize,
     cancelled: &AtomicBool,
     mut send: impl FnMut(Read) -> Result<()>,
 ) -> Result<()> {
     let pass = |input: &mut dyn BufRead, send: &mut dyn FnMut(Read) -> Result<()>| {
         let mut reader = Reader::new(input);
-        let mut checks = Checks::new();
+        let mut checks = Checks::new(window);
         let mut entries = 0;
         while let Some((line, entry)) = reader.next()? {
             check_cancelled(cancelled)?;
@@ -162,11 +181,12 @@ fn read_twice(
 /// handed over as they are read and checked.
 fn read_once(
     input: impl BufRead,
+    window: usize,
     cancelled: &AtomicBool,
     mut send: impl FnMut(Read) -> Result<()>,
 ) -> Result<()> {
     let mut reader = Reader::new(input);
-    let mut checks = Checks::new();
+    let mut checks = Checks::new(window);
     let mut held = Vec::new();
     let mut holding = true;
     while let Some((line, entry)) = reader.next()? {
@@ -204,7 +224,7 @@ fn read(
 ) -> Result<()> {
     let path = args.mapping.path.as_deref().context("missing mapping")?;
     if path == b"-" {
-        return read_once(std::io::stdin().lock(), cancelled, send);
+        return read_once(std::io::stdin().lock(), window(), cancelled, send);
     }
     let named = || {
         format!(
@@ -224,9 +244,9 @@ fn read(
     let regular = file.metadata().with_context(named)?.is_file();
     let input = std::io::BufReader::new(file);
     if regular {
-        read_twice(input, cancelled, send)
+        read_twice(input, window(), cancelled, send)
     } else {
-        read_once(input, cancelled, send)
+        read_once(input, window(), cancelled, send)
     }
 }
 
@@ -292,6 +312,7 @@ fn refused(error: &anyhow::Error) -> bool {
 /// A mapping entry, with what is known of its source.
 enum Resolved {
     Total(u64),
+    End,
     Object(Box<Entry>),
     /// The entry fails by itself, like an object that could not be copied.
     Failed {
@@ -321,8 +342,9 @@ struct Entry {
 
 /// The destinations of the last [`WINDOW`] entries planned, and in a copy
 /// within one bucket their keys: what a later entry may collide with.
-#[derive(Default)]
 struct Recent {
+    /// [`WINDOW`].
+    window: usize,
     /// Each entry's destination path and, in one bucket, its source and
     /// destination keys.
     order: VecDeque<(String, Option<(String, String)>)>,
@@ -332,6 +354,16 @@ struct Recent {
 }
 
 impl Recent {
+    fn new(window: usize) -> Self {
+        Self {
+            window,
+            order: VecDeque::new(),
+            claims: BTreeMap::new(),
+            sources: HashMap::new(),
+            targets: HashSet::new(),
+        }
+    }
+
     /// Claim `path` for the object at `key`, as `local::claim` and
     /// `server_copy::check_overlap` do over a whole plan.
     fn claim(&mut self, key: &str, path: &str, directory: bool, same_bucket: bool) -> Result<()> {
@@ -355,7 +387,7 @@ impl Recent {
             self.targets.insert(target.clone());
         }
         self.order.push_back((path.to_owned(), keys));
-        if self.order.len() > WINDOW {
+        if self.order.len() > self.window {
             let (path, keys) = self.order.pop_front().unwrap();
             self.claims.remove(&path);
             if let Some((source, target)) = keys {
@@ -440,9 +472,10 @@ impl Engine {
                         .blocking_send(Ok(read))
                         .map_err(|_| anyhow::anyhow!("S3 copy cancelled"))
                 };
-                if let Err(error) = read(&args, &cancelled, send) {
-                    let _ = lines.blocking_send(Err(error));
-                }
+                // The plan takes a mapping that just stops for one that
+                // was cut short, never for one that ended.
+                let ended = read(&args, &cancelled, send).map(|()| Read::End);
+                let _ = lines.blocking_send(ended);
             })
             .context("start the mapping reader")?;
         let (sender, receiver) = mpsc::channel(QUEUE);
@@ -455,7 +488,7 @@ impl Engine {
             target,
             same_bucket: self.options.route.source_bucket() == Some(self.options.bucket.as_str())
                 && self.same_storage_service(),
-            recent: Recent::default(),
+            recent: Recent::new(window()),
             total: None,
             read: 0,
             placed: false,
@@ -513,6 +546,7 @@ impl Engine {
     async fn resolve(&self, base: &str, target: &str, read: Result<Read>) -> Result<Resolved> {
         let (line, entry) = match read? {
             Read::Total(total) => return Ok(Resolved::Total(total)),
+            Read::End => return Ok(Resolved::End),
             Read::Entry(line, entry) => (line, *entry),
         };
         self.check_cancelled()?;
@@ -604,12 +638,14 @@ impl Mapping {
             .map(|read| engine.resolve(&base, &target, read))
             .buffered(LOOKUPS);
         let mut resolved = std::pin::pin!(resolved);
+        let mut ended = false;
         while let Some(resolved) = resolved.next().await {
             let resolved = resolved?;
             // The reader has checked what it could before its first word.
             self.place().await?;
             match resolved {
                 Resolved::Total(total) => self.total = Some(total),
+                Resolved::End => ended = true,
                 Resolved::Failed {
                     key,
                     path,
@@ -625,7 +661,7 @@ impl Mapping {
                 }
             }
         }
-        self.place().await?;
+        anyhow::ensure!(ended, "--mapping: the mapping could not be read to its end");
         planner.begin_lookup(0, true).await
     }
 
