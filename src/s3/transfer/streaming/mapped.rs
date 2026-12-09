@@ -18,12 +18,14 @@
 //! planned, [`LOOKUPS`] of them at a time.
 //!
 //! The mapping is checked before anything is copied as far as that takes
-//! bounded memory ([`Checks`]): a regular file is read through once first,
-//! and one of up to [`WINDOW`] entries is checked whole, as a plan made
-//! first checks it. In a larger one, what compares two entries is checked
-//! among each [`WINDOW`] entries in a row: duplicate destinations, a file
-//! with something beneath it ([`Recent`]), and in one bucket, a key that is
-//! both read and written.
+//! bounded memory. A regular file is read through once first ([`Checks`]).
+//! A mapping of up to [`WINDOW`] entries is checked and planned whole
+//! before its first job is queued, as a plan made first is: nothing is
+//! copied from one that is refused. In a larger one, what compares two
+//! entries is checked among each [`WINDOW`] entries in a row: duplicate
+//! destinations, a file with something beneath it ([`Recent`]), and in one
+//! bucket, a key that is both read and written. A problem its plan meets
+//! stops a copy that has already copied the objects before it.
 //!
 //! The entries come in any order, so what the copy learns of its
 //! destination keys without asking about each ([`lookup::Lookup`]) follows
@@ -488,6 +490,7 @@ impl Engine {
             total: None,
             read: 0,
             placed: false,
+            held: None,
         };
         let planned = async {
             let result = mapping.plan(&mut planner, entries).await;
@@ -608,6 +611,9 @@ struct Mapping {
     read: u64,
     /// Whether the destination's existence has been checked.
     placed: bool,
+    /// The jobs of a mapping of at most [`WINDOW`] entries, which wait
+    /// until every entry is planned.
+    held: Option<Vec<Download>>,
 }
 
 impl Mapping {
@@ -637,7 +643,14 @@ impl Mapping {
             // The reader has checked what it could before its first word.
             self.place().await?;
             match resolved {
-                Resolved::Total(total) => self.total = Some(total),
+                Resolved::Total(total) => {
+                    self.total = Some(total);
+                    // The reader says how many entries there are before
+                    // it hands over the first.
+                    if total <= window() as u64 {
+                        self.held = Some(Vec::new());
+                    }
+                }
                 Resolved::End => ended = true,
                 Resolved::Failed {
                     key,
@@ -655,6 +668,15 @@ impl Mapping {
             }
         }
         anyhow::ensure!(ended, "--mapping: the mapping could not be read to its end");
+        // Every entry of a small mapping is planned: its jobs may begin.
+        if let Some(held) = self.held.take() {
+            let count = held.len();
+            for (index, job) in held.into_iter().enumerate() {
+                planner
+                    .send(job, None, Some(count - index - 1), None)
+                    .await?;
+            }
+        }
         planner.begin_lookup(0, true).await
     }
 
@@ -773,6 +795,10 @@ impl Mapping {
             copy_source: source,
             source_object: None,
         };
+        if let Some(held) = &mut self.held {
+            held.push(job);
+            return Ok(());
+        }
         // Entries still to come, where the reader has counted them.
         let remaining = self
             .total

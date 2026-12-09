@@ -98,7 +98,7 @@ or generate it with any program:
 | `src` | Required path relative to the copy's source base (`-C` or `--root`) |
 | `dst` | Required path relative to the destination directory (`--into`) |
 | `kind` | Optional `file`, `dir`, `symlink`, or `special`; the entry fails if the source has another type |
-| `size`, `mtime`, `s3_last_modified` | Optional information for your own filters; the copy ignores them |
+| `size`, `mtime`, `s3_last_modified` | Optional information for your own filters. A [copy between buckets](../object-storage.md#copy-a-mapping-between-buckets) plans from `size` and `s3_last_modified`; other copies ignore them |
 | `metadata` | Optional destination attributes; see below |
 | `expected_hash` | Optional whole-file hash, such as `{"algorithm":"md5","value":"900150983cd24fb0d6963f7d28e17f72"}`; the entry fails if the copied file does not match. See [expected hashes](../integrity-checking.md#expected-hashes) |
 
@@ -117,7 +117,8 @@ example `--include kind,size,mtime`. `size` and `mtime` (the modification time
 in Unix seconds) appear only on regular files. For an S3 source, `mtime` is the
 time syq stored with the object, if any, and `s3_last_modified` is S3's own
 time. `map` never downloads S3 objects, but requesting `kind` or `mtime` reads
-each object's metadata.
+each object's metadata. On an AWS general purpose bucket it
+[lists the prefix in parallel](../object-storage.md#listing-large-prefixes).
 
 `--where` selects entries with [expressions](../expressions.md) as in `cp`, and
 likewise keeps every directory. It can test fields you did not include:
@@ -148,6 +149,8 @@ apply only to paths on the command line.
 Syq checks the whole mapping before copying anything, so a malformed line or two
 entries with the same destination refuse the run; the destination directory may
 already have been created. Read a mapping from a pipeline with `--mapping -`.
+A copy between buckets checks a mapping of more than 65,536 entries
+[as it copies](../object-storage.md#copy-a-mapping-between-buckets) instead.
 Entries with `kind: "special"` are copied only with `--copy-metadata=specials`.
 
 ## Filter a mapping

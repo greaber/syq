@@ -982,21 +982,52 @@ fn a_long_mapping_from_standard_input_is_checked_as_it_arrives() {
 #[test]
 fn a_file_with_something_beneath_it_and_one_bucket_read_and_written_are_refused() {
     let temp = crate::test_support::tempdir().unwrap();
+    // `a` is a file, and the mapping's last entry is copied beneath its
+    // path.
+    let beneath = sizes() + &many(20) + &entry("z", "a/under", serde_json::json!({"size": 2}));
     for route in ROUTES {
-        // `a` is a file, and another entry is copied beneath its path.
-        let ends = Ends::new(route, temp.path(), FILES, &[]);
-        let beneath = entry("z", "a/under", serde_json::json!({"size": 2}));
-        let output = ends.cp(&(sizes() + &beneath), false, &[]);
-        let text = output_text(&output);
-        assert!(!output.status.success(), "{route:?}: {text}");
-        assert!(
-            text.contains("file/directory collision at \"tree/a\""),
-            "{route:?}: {text}"
-        );
+        for stdin in [false, true] {
+            // A mapping checked whole copies nothing when it is refused.
+            let ends = Ends::new(route, temp.path(), FILES, &[]);
+            let output = ends.cp(&beneath, stdin, &[]);
+            let text = output_text(&output);
+            assert!(!output.status.success(), "{route:?}: {text}");
+            assert!(
+                text.contains("file/directory collision at \"tree/a\""),
+                "{route:?}: {text}"
+            );
+            assert!(ends.copied().is_empty(), "{route:?} {stdin}");
+            assert!(!text.contains("the copy had begun"), "{route:?}: {text}");
+        }
+        // In a longer one, a file is found among the entries before the
+        // one beneath it, after the copy has begun.
+        for (dst, found) in [("copies/0019/under", true), ("a/under", false)] {
+            let ends = Ends::new(route, temp.path(), FILES, &[]);
+            let mapping = sizes() + &many(20) + &entry("z", dst, serde_json::json!({"size": 2}));
+            std::fs::write(temp.path().join("mapping.ndjson"), mapping).unwrap();
+            let output = ends
+                .copy("mapping.ndjson", &[])
+                .env(WINDOW, "8")
+                .capture_output()
+                .unwrap();
+            let text = output_text(&output);
+            assert_eq!(output.status.success(), !found, "{route:?} {dst}: {text}");
+            assert_eq!(
+                text.contains("file/directory collision at \"tree/copies/0019\""),
+                found,
+                "{route:?}: {text}"
+            );
+        }
     }
-    // One bucket of one service: a key that is read is not written.
+    // One bucket of one service: a key that is read is not written, and
+    // nothing is copied.
     let ends = Ends::new(Route::Server, temp.path(), FILES, &[]);
-    std::fs::write(temp.path().join("mapping.ndjson"), sizes()).unwrap();
+    std::fs::write(
+        temp.path().join("mapping.ndjson"),
+        entry("a", "moved/a", serde_json::json!({"size": 4}))
+            + &entry("z", "a", serde_json::json!({"size": 2})),
+    )
+    .unwrap();
     let output = ends
         .command()
         .args(["cp", "--no-progress", "--from", "src://data", "-C", "tree"])
@@ -1010,6 +1041,8 @@ fn a_file_with_something_beneath_it_and_one_bucket_read_and_written_are_refused(
         text.contains("S3 source and destination paths overlap in the same bucket"),
         "{text}"
     );
+    assert!(ends.source.object("data", "tree/moved/a").is_none());
+    assert_eq!(ends.source.object("data", "tree/a").unwrap().body, b"aaaa");
 }
 
 #[test]
