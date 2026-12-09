@@ -428,7 +428,7 @@ fn read_file(
             .collect();
         anyhow::ensure!(
             found.eq_ignore_ascii_case(expected),
-            "the MD5 checksum {found} of the data read does not match the manifest's {expected}; the objects its rows named were copied as the source bucket holds them"
+            "the MD5 checksum {found} of the data read does not match the manifest's {expected}"
         );
     }
     Ok(matched)

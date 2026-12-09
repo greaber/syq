@@ -297,7 +297,9 @@ later, such as an object and a prefix with the same name, stops a copy that
 has already copied the objects before it. Nothing is deleted in that case.
 
 Other copies between buckets list everything before they copy, and hold
-every key: copies from other services, and with `--prune` copies to them;
+every key: copies from other services, and with `--prune` copies to them,
+unless they take a [shard](#copy-a-path-in-shards) or read an
+[inventory](#copy-from-an-s3-inventory);
 `syq mv`; copies with `--mapping`, `--auth-from`, `--prune-before`,
 `--s3-version-id`, or `--s3-directory-markers=empty` together with `--where`
 or `--copy-if`; copies from more than 16 sources or from sources whose
@@ -334,8 +336,9 @@ Otherwise an object that fails every time would keep changes to the keys
 before it from ever being copied.
 
 Only a copy of one prefix resumes this way. Copies with `--prune`, copies
-from several sources, copies to a new destination (`--into-new`, `--as-new`)
-and previews with `--dry-run` always start at the first key. So does a
+from several sources, copies to a new destination (`--into-new`, `--as-new`),
+copies from an [inventory](#copy-from-an-s3-inventory) and previews with
+`--dry-run` always start at the first key. So does a
 command that differs in anything that decides what is copied or written: the
 buckets, their endpoints, profiles, long-term access keys or headers, the `--ignore`
 rules (the rules in an `--ignore-from` file, not its name), `--where`,
@@ -349,6 +352,95 @@ and copies as usual, without saving its progress. Only one copy with the
 same settings uses the saved progress at a time: started while another is
 running, a copy that resumes from a key stops with an error, and any other
 copy between services fails each large object.
+
+### Copy a path in shards
+
+To copy one large path from several machines at once, or with several
+commands on one machine, run the same command on each with its own
+`--shard K/N`:
+
+```console
+$ syq cp --from s3://data/logs --to r2://archive/logs --shard 1/4
+$ syq cp --from s3://data/logs --to r2://archive/logs --shard 2/4
+$ syq cp --from s3://data/logs --to r2://archive/logs --shard 3/4
+$ syq cp --from s3://data/logs --to r2://archive/logs --shard 4/4
+```
+
+Shards 1 to N together copy what the command copies without `--shard`. They
+know nothing of each other, so they can run at the same time or one after
+another, in any order, and each can be run again by itself.
+
+Every name directly under the copied path belongs to one shard, with
+everything beneath it: `logs/2024` and all of `logs/2024/` are copied by the
+same shard. Which shard that is depends only on the name and on N, so every
+machine divides the path the same way. Shards are therefore of similar size
+when the path holds many names, and a path with one large directory directly
+under it leaves that directory to a single shard. Point `--from` at the level
+whose names you want divided.
+
+A shard lists the names directly under the path and then only the
+directories it owns, so N shards do not list the path N times. It copies
+while it lists and holds a bounded number of keys, from any service. A
+service that returns keys out of byte order stops the shard with an error.
+From an AWS general purpose bucket, an interrupted shard
+[resumes](#resume-a-copy-between-buckets) like any other copy, from a key of
+its own; from another service it starts at its first key again.
+
+With `--prune`, each shard removes the destination's extra objects under the
+names it owns, including names the source no longer has, so the destination
+is fully pruned once every shard has run. A source path that holds no
+objects fails every shard, and nothing is removed.
+
+`--shard` applies to a copy of one path between buckets. It cannot be
+combined with `syq mv`, `--mapping`, `--auth-from`, `--s3-version-id`,
+`--prune-before`, `--into-new` or `--as-new`, with directory buckets, or
+with `--s3-directory-markers=empty` together with `--where` or `--copy-if`.
+
+### Copy from an S3 Inventory
+
+When the source bucket has an
+[S3 Inventory](https://docs.aws.amazon.com/AmazonS3/latest/userguide/storage-inventory.html),
+a copy can take its keys from the inventory instead of listing the bucket,
+which for a bucket of many millions of objects saves every listing request:
+
+```console
+$ syq cp --from s3://data/logs --to r2://archive/logs \
+    --s3-inventory s3://inventories/data/daily/2026-01-01T01-00Z/manifest.json
+```
+
+`--s3-inventory` names the inventory's `manifest.json`: an object, as
+`PREFIX://BUCKET/KEY`, which is read with the settings of its prefix, or a
+local file. The data files the manifest names are read from the same place:
+from the manifest's bucket, or from the manifest's directory, each at the
+path its `key` gives. A local manifest may not be a symlink, and its data
+files must lie beneath its directory. The inventory must be of the source
+bucket and in CSV format; Parquet and ORC inventories are refused.
+
+Syq copies the objects under the source path that the inventory lists as
+current: it skips earlier versions and delete markers. It sends the source
+bucket no listing request. Because an inventory is hours or days old, syq
+looks up each listed object before copying it, so sizes, times and contents
+are those the bucket has now, and `--ignore`, `--where`, `--copy-if` and the
+size limits apply as usual. What the inventory cannot show is what changed
+in the bucket's keys since it was taken:
+
+- An object added since then is not copied.
+- An object deleted since then is reported as an error, and the copy exits
+  with a failure status after copying the others.
+
+A later copy without `--s3-inventory` brings the destination up to date.
+
+An inventory does not list keys in an order syq can rely on, so `--prune`,
+`--prune-before` and `--s3-directory-markers=empty` are refused with it, and
+a rerun compares every listed object again instead of resuming from a key.
+Large objects in flight between services still
+[resume](#resume-a-copy-between-buckets). Each data file is checked against
+the MD5 checksum its manifest gives once it has been read to its end; a
+mismatch, like a damaged file or a malformed row, fails the copy.
+
+`--s3-inventory` applies to a copy of one path between buckets, with the
+same exclusions as `--shard`. The two combine: each shard takes the
+inventory's rows whose names it owns.
 
 ### Copy between services
 

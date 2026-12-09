@@ -345,14 +345,7 @@ impl Options {
     /// manifest, which reads objects as a download does.
     pub fn for_inventory(&self) -> Option<Self> {
         let (bucket, _, service) = self.inventory.as_ref()?.bucket.as_ref()?;
-        Some(Self {
-            route: Route::Download,
-            concurrency: self.concurrency,
-            part_size: self.part_size,
-            automatic_concurrency: self.automatic_concurrency,
-            automatic_part_size: self.automatic_part_size,
-            ..Self::for_bucket(bucket.clone(), (**service).clone())
-        })
+        Some(Self::for_bucket(bucket.clone(), (**service).clone()))
     }
 
     /// Settings for a client of the source bucket in a copy between two

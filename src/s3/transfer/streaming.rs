@@ -1181,6 +1181,39 @@ impl Planner {
         Ok(true)
     }
 
+    /// Plan a key an inventory lists, from what a HEAD said of its object.
+    async fn inventoried(
+        &mut self,
+        selector: &Selector,
+        key: String,
+        head: Result<Option<(Object, HeadObjectOutput)>>,
+    ) -> Result<()> {
+        let found = head.and_then(|found| {
+            found.context("the inventory lists this object, and the bucket no longer holds it")
+        });
+        let (object, head) = match found {
+            Ok(found) => found,
+            // Reported as an object that a copy could not read is.
+            Err(error) => {
+                let failed = Err(error);
+                self.engine
+                    .settle(key.as_bytes(), &key, ObjectKind::File, &failed, None);
+                return Ok(());
+            }
+        };
+        let entry = Entry {
+            relative: key[selector.source_prefix.len()..].to_owned(),
+            size: object.size,
+            service_time: None,
+            key,
+            head: Some(Box::new((object, head))),
+            named: false,
+        };
+        self.source(selector, entry, Joined::Unlisted, None)
+            .await
+            .map(drop)
+    }
+
     /// Plan the objects an inventory lists under a selector's prefix,
     /// without listing the source bucket.
     ///
@@ -1221,35 +1254,13 @@ impl Planner {
                 tokio::select! {
                     biased;
                     Some(looked) = heads.next(), if !heads.is_empty() => {
-                        let (row, head): (inventory::Row, Result<_>) = looked?;
+                        let (row, head): (inventory::Row, _) = looked?;
                         // Each data file has an order of its own.
                         if row.file != file {
                             file = row.file;
                             self.lookup.restart();
                         }
-                        let (object, head): (Object, HeadObjectOutput) = match head {
-                            Ok(Some(found)) => found,
-                            Ok(None) => {
-                                let gone = anyhow::anyhow!(
-                                    "the inventory lists this object, and the bucket no longer holds it"
-                                );
-                                engine.settle(row.key.as_bytes(), &row.key, ObjectKind::File, &Err(gone), None);
-                                continue;
-                            }
-                            Err(error) => {
-                                engine.settle(row.key.as_bytes(), &row.key, ObjectKind::File, &Err(error), None);
-                                continue;
-                            }
-                        };
-                        let entry = Entry {
-                            relative: row.key[selector.source_prefix.len()..].to_owned(),
-                            size: object.size,
-                            service_time: None,
-                            key: row.key,
-                            head: Some(Box::new((object, head))),
-                            named: false,
-                        };
-                        self.source(selector, entry, Joined::Unlisted, None).await?;
+                        self.inventoried(selector, row.key, head).await?;
                     }
                     row = rows.recv(), if reading && heads.len() < LOOKUPS => {
                         let Some(row) = row else {
@@ -1274,12 +1285,11 @@ impl Planner {
         // The reader stops when nothing takes its rows.
         drop(rows);
         let read = reader.await.context("S3 inventory reader stopped")?;
-        // Why the inventory could not be read says more than that the plan
-        // lost its rows.
-        let matched = match (read, planned) {
-            (Err(error), _) => return Err(error),
-            (Ok(_), Err(error)) => return Err(error),
-            (Ok(matched), Ok(())) => matched,
+        // A plan that failed stopped the reader; a reader that failed ended
+        // the plan's rows early, and says why.
+        let matched = match (planned, read) {
+            (Err(error), _) | (Ok(()), Err(error)) => return Err(error),
+            (Ok(()), Ok(matched)) => matched,
         };
         if matched == 0 {
             bail!(

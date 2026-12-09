@@ -345,21 +345,21 @@ class AsyncClientTests(unittest.IsolatedAsyncioTestCase):
             await self.client.cp("source", to="s3://bucket", into="prefix", performance_tuning=True)
 
     async def test_shard_and_inventory_are_validated_and_forwarded(self) -> None:
-        await self.client.cp(from_="s3://data/tree", to="s3://backup/tree", shard="3/8",
+        await self.client.cp(srcs_in="tree", from_="s3://data", to="s3://backup", into="tree", shard="3/8",
                        s3_inventory="s3://inventories/data/manifest.json")
         argv = self.argv()
         self.assertIn("--shard=3/8", argv)
         self.assertIn("--s3-inventory=s3://inventories/data/manifest.json", argv)
-        await self.client.cp(from_="s3://data/tree", to="s3://backup/tree",
+        await self.client.cp(srcs_in="tree", from_="s3://data", to="s3://backup", into="tree",
                        s3_inventory=Path("inventory/manifest.json"))
         self.assertIn("--s3-inventory=inventory/manifest.json", self.argv())
         self.assertFalse(any(arg.startswith("--shard") for arg in self.argv()))
-        await self.client.cp(from_="s3://data/tree", to="s3://backup/tree", shard="1/1")
+        await self.client.cp(srcs_in="tree", from_="s3://data", to="s3://backup", into="tree", shard="1/1")
         self.assertIn("--shard=1/1", self.argv())
         self.assertFalse(any(arg.startswith("--s3-inventory") for arg in self.argv()))
         for bad in ("0/8", "9/8", "1/0", "1", "1/8/2", "+1/8", "01/8", " 1/8", "a/b", "", 3, (1, 8), True):
             with self.subTest(bad=bad), self.assertRaisesRegex(syq.SyqInvocationError, "shard must be"):
-                await self.client.cp(from_="s3://data/tree", to="s3://backup/tree", shard=bad)
+                await self.client.cp(srcs_in="tree", from_="s3://data", to="s3://backup", into="tree", shard=bad)
 
     async def test_s3_retries_are_validated_and_forwarded(self) -> None:
         await self.client.cp("source", to="s3://bucket", into="prefix", s3_retries=0)
