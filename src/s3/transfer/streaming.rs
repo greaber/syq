@@ -304,7 +304,9 @@ impl Started {
         )
     }
 
-    /// The plan failed: no further job begins. Returns whether any had.
+    /// The plan failed: no further job begins. Returns whether any had, or
+    /// may have: once the plan's word is distrusted, beginnings are no
+    /// longer told apart.
     fn close(&self) -> bool {
         matches!(
             self.0.swap(Self::CLOSED, SeqCst),

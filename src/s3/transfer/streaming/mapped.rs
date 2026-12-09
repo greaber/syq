@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 /// The entries a check that compares two entries looks back over, and the
 /// most a mapping may hold and still be checked whole before anything is
 /// copied.
-pub(super) const WINDOW: usize = 65_536;
+const WINDOW: usize = 65_536;
 /// [`WINDOW`], or in a debug build the number the S3 suite sets, so that it
 /// can tell a mapping too large to check whole without writing one.
 fn window() -> usize {
