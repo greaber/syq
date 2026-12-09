@@ -620,11 +620,9 @@ impl Identity {
     ///
     /// The account is told from the settings that choose it, without asking
     /// the credential provider a second time: that can prompt, or take a
-    /// request. A profile or a long-term access key names an account. The
-    /// key of temporary credentials changes with every session, so it is
-    /// left out where a profile names the account; where nothing else
-    /// tells two accounts apart it is all there is, and a copy then starts
-    /// at its first key again once the session is renewed.
+    /// request. A profile, role/container selector, or long-term access key
+    /// names an account. The key of temporary session credentials changes on
+    /// renewal, so it is omitted so long copies keep resuming across renewals.
     fn end(
         &mut self,
         name: &str,
