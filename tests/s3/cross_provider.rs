@@ -66,6 +66,8 @@ struct Faults {
     fail_put: Option<String>,
     /// Listings are refused, as by a policy without `s3:ListBucket`.
     deny_listing: bool,
+    /// Listings of this exact prefix are refused.
+    deny_listing_prefix: Option<String>,
     /// Listing pages hold at most this many entries.
     page_size: Option<usize>,
     /// Listings return their first entry last, on their last page: out of
@@ -369,7 +371,15 @@ fn serve_store(
         fields
     };
     match method.as_str() {
-        "GET" if query.contains_key("list-type") && faults.lock().unwrap().deny_listing => {
+        "GET"
+            if query.contains_key("list-type") && {
+                let faults = faults.lock().unwrap();
+                faults.deny_listing
+                    || faults.deny_listing_prefix.as_deref().is_some_and(|prefix| {
+                        query.get("prefix").map(String::as_str) == Some(prefix)
+                    })
+            } =>
+        {
             reply(
                 &mut socket,
                 403,

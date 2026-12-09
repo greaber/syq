@@ -371,17 +371,24 @@ mod follower {
     }
 
     #[tokio::test]
-    async fn pages_out_of_order_decide_nothing_more() {
+    async fn pages_out_of_order_fail_the_lookup_as_misordered() {
         let store = Memory::new(numbered(0..1000, 1));
         store.misorder.set(true);
-        let planned = numbered(0..1000, 1);
-        let listed = follow(&store, &planned).await;
-        assert!(listed[..100]
-            .iter()
-            .all(|listed| matches!(listed, Listed::Present(_))));
-        assert!(listed[100..]
-            .iter()
-            .all(|listed| *listed == Listed::Unknown));
+        let mut follower = Follower::new("dst/".into());
+        let mut ok = 0;
+        let mut misordered = None;
+        for key in numbered(0..1000, 1) {
+            match follower.lookup(&store, &key, None).await {
+                Ok(Listed::Present(_)) => ok += 1,
+                Err(Stopped::Fatal(error)) => {
+                    misordered = Some(error);
+                    break;
+                }
+                other => panic!("unexpected lookup result: {other:?}"),
+            }
+        }
+        assert_eq!(ok, 100);
+        assert!(unordered(&misordered.expect("expected misordered error")));
         assert_eq!(store.calls.borrow().len(), 2);
     }
 

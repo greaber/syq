@@ -594,6 +594,10 @@ impl Engine {
         }
         progress.scan_done.store(true, Relaxed);
         progress.finish_transfer();
+        for error in planner.destination_errors.drain(..) {
+            self.progress
+                .error(&format!("list S3 destination: {error:#}"));
+        }
         if self.args.delete {
             self.check_cancelled()?;
             if self.progress.errors.load(Relaxed) != 0 {
@@ -691,6 +695,14 @@ struct Planner {
     found_before: usize,
     /// Why deletions cannot be planned, if they cannot.
     prune_failed: Option<anyhow::Error>,
+    /// Destination listing errors, deferred until the streaming plan settles
+    /// so an early fallback to list-first leaves no error behind.
+    destination_errors: Vec<anyhow::Error>,
+    /// The first job planned for a pruning copy, held until a second job
+    /// arrives so a singleton plan (even after filters) asks with HEAD.
+    first_prune: Option<(Download, Listed)>,
+    /// Jobs handed to the transfer workers so far.
+    queued: usize,
     /// The destination could not be listed: every key gets its HEAD.
     unlisted: bool,
 }
@@ -720,6 +732,9 @@ impl Planner {
             found: Vec::new(),
             found_before: 0,
             prune_failed: None,
+            destination_errors: Vec::new(),
+            first_prune: None,
+            queued: 0,
             unlisted: false,
         })
     }
@@ -754,10 +769,12 @@ impl Planner {
                         Some(sources) => sources,
                         None => self.engine.source_listing(&selector.source_prefix),
                     };
-                    self.join(selector, sources, last, selectors.len() == 1)
-                        .await?;
+                    self.join(selector, sources, last).await?;
                 }
             }
+        }
+        if let Some((only_job, _)) = self.first_prune.take() {
+            self.queue(only_job, Listed::Unknown).await?;
         }
         self.begin_lookup(0, true).await
     }
@@ -785,15 +802,9 @@ impl Planner {
     }
 
     /// Plan everything under a selector's prefix, joined with the
-    /// destination's listing when the copy prunes. `last` and `only` say
-    /// whether the selector is the copy's last, and its only one.
-    async fn join(
-        &mut self,
-        selector: &Selector,
-        mut sources: Listing,
-        last: bool,
-        only: bool,
-    ) -> Result<()> {
+    /// destination's listing when the copy prunes. `last` says whether the
+    /// selector is the copy's last.
+    async fn join(&mut self, selector: &Selector, mut sources: Listing, last: bool) -> Result<()> {
         let engine = self.engine.clone();
         let pruning = engine.args.delete;
         self.begin_selector();
@@ -844,7 +855,7 @@ impl Planner {
                 (Some(source), _) => source,
                 (None, Some(_)) => unreachable!(),
             };
-            let first = !std::mem::replace(&mut found, true);
+            found = true;
             let matched = match &mut destinations {
                 Some(listing) if destination.as_ref() == Some(&source) => listing.next().await?,
                 _ => None,
@@ -855,8 +866,6 @@ impl Planner {
                 // These policies ask about each key, as when the plan is
                 // listed first: the listing only prunes.
                 _ if engine.args.existing || engine.args.ignore_existing => Joined::Unlisted,
-                // So does a copy of one object.
-                _ if only && first && sources.remaining() == Some(0) => Joined::Unlisted,
                 (Some(_), Some(key)) => Joined::Present(key.size),
                 (Some(_), None) => Joined::Absent,
             };
@@ -896,9 +905,7 @@ impl Planner {
         {
             return Err(error);
         }
-        engine
-            .progress
-            .error(&format!("list S3 destination: {error:#}"));
+        self.destination_errors.push(error);
         self.unlisted = true;
         Ok(())
     }
@@ -1237,9 +1244,19 @@ impl Planner {
         listed: Option<Listed>,
         remaining: Option<usize>,
     ) -> Result<()> {
+        if self.engine.args.delete {
+            let listed = listed.unwrap_or(Listed::Unknown);
+            if self.queued == 0 && self.first_prune.is_none() {
+                self.first_prune = Some((job, listed));
+                return Ok(());
+            }
+            if let Some((first_job, first_listed)) = self.first_prune.take() {
+                self.queue(first_job, first_listed).await?;
+            }
+            return self.queue(job, listed).await;
+        }
         let listed = match listed {
             Some(listed) => listed,
-            None if self.engine.args.delete => Listed::Unknown,
             None if !self.lookup.begun() => {
                 // A copy of one object asks about it directly, and some
                 // lookups are worth a request only for a larger plan.
@@ -1255,6 +1272,7 @@ impl Planner {
     }
 
     async fn queue(&mut self, job: Download, listed: Listed) -> Result<()> {
+        self.queued += 1;
         let progress = &self.engine.progress;
         progress.files_total.fetch_add(1, Relaxed);
         progress.bytes_total.fetch_add(job.size, Relaxed);

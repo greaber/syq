@@ -1388,14 +1388,156 @@ fn an_ignored_directory_marker_keeps_the_file_of_its_path() {
 #[test]
 fn a_pruning_copy_of_one_object_asks_about_it() {
     // What the destination listing shows absent is copied unasked, and a
-    // dry run then takes a symlink for a file. One object is asked about,
-    // as when everything is listed first.
+    // dry run then takes a symlink for a file. One planned object is asked
+    // about, even when filters removed sibling keys, matching list-first.
     let source: &[Seed<'_>] = &[("data", "tree/link", b"target", LINK)];
     let options = [&DIRECTORY[..], &["--prune", "--dry-run"]].concat();
     let copied = both("one symlink", source, &[], &options, &|_, _| {});
     assert!(copied.output.status.success(), "{}", copied.text());
     assert!(
         copied.text().contains("Would copy 0 files"),
+        "{}",
+        copied.text()
+    );
+
+    let filtered: &[Seed<'_>] = &[
+        ("data", "tree/link", b"target", LINK),
+        ("data", "tree/skipped.tmp", b"skip", &[]),
+    ];
+    let filtered_opts = [
+        &DIRECTORY[..],
+        &["--ignore", "*.tmp", "--prune", "--dry-run"],
+    ]
+    .concat();
+    let copied = both(
+        "filtered to one symlink",
+        filtered,
+        &[],
+        &filtered_opts,
+        &|_, _| {},
+    );
+    assert!(copied.output.status.success(), "{}", copied.text());
+    assert!(
+        copied.text().contains("Would copy 0 files"),
+        "{}",
+        copied.text()
+    );
+}
+
+#[test]
+fn non_pruning_destination_inversion_falls_back_or_stops() {
+    let names: Vec<String> = (0..72).map(|i| format!("tree/k{i:03}")).collect();
+    let source: Vec<Seed<'_>> = names
+        .iter()
+        .map(|name| ("data", name.as_str(), &b"same"[..], &[][..]))
+        .collect();
+    let destination: Vec<Seed<'_>> = names
+        .iter()
+        .map(|name| ("backup", name.as_str(), &b"same"[..], &[][..]))
+        .collect();
+
+    // Before previews begin: falls back cleanly to list-first with a warning
+    // and exact counts (0 to copy, 72 unchanged).
+    let early: &dyn Fn(&Store, &Store) = &|_, destination| {
+        let mut faults = destination.faults.lock().unwrap();
+        faults.page_size = Some(70);
+        faults.first_listed_last = true;
+    };
+    let mut copy = Copy::tree(Route::Relay, &["--compare", "size", "--dry-run"])
+        .onto(&destination)
+        .prepared(early);
+    copy.source = &source;
+    let copied = copy.run();
+    assert!(copied.output.status.success(), "{}", copied.text());
+    assert!(
+        copied.text().contains("listing every key before copying"),
+        "{}",
+        copied.text()
+    );
+    assert!(
+        copied.text().contains("Would copy 0 files"),
+        "{}",
+        copied.text()
+    );
+    assert!(copied.text().contains("72 unchanged"), "{}", copied.text());
+
+    // After previews begin: fails loudly instead of silently reporting wrong
+    // counts with exit 0.
+    let late: &dyn Fn(&Store, &Store) = &|_, destination| {
+        let mut faults = destination.faults.lock().unwrap();
+        faults.page_size = Some(70);
+        faults.first_listed_last = true;
+        faults.slow_continued_listing = Some(Duration::from_millis(1200));
+    };
+    let mut copy = Copy::tree(Route::Relay, &["--compare", "size", "--dry-run"])
+        .onto(&destination)
+        .prepared(late);
+    copy.source = &source;
+    let copied = copy.run();
+    assert!(!copied.output.status.success(), "{}", copied.text());
+    assert!(
+        copied
+            .text()
+            .contains("out of UTF-8 byte order after the preview began"),
+        "{}",
+        copied.text()
+    );
+}
+
+#[test]
+fn early_fallback_drops_abandoned_destination_listing_error() {
+    let source: &[Seed<'_>] = &[
+        ("data", "tree/a", b"a", &[]),
+        ("data", "tree/b", b"b", &[]),
+        ("data", "tree/c", b"c", &[]),
+    ];
+    let existing: &[Seed<'_>] = &[("backup", "tree/extra", b"extra", &[])];
+    // Allow listing the bucket root, deny listing `tree/`, and return source
+    // keys out of order before any preview begins. Streaming hits the 403 on
+    // `tree/`, then falls back cleanly to list-first (which lists the root and
+    // succeeds with 1 deletion planned and 0 errors).
+    let prepare: &dyn Fn(&Store, &Store) = &|source, destination| {
+        {
+            let mut faults = source.faults.lock().unwrap();
+            faults.page_size = Some(2);
+            faults.first_listed_last = true;
+        }
+        destination.faults.lock().unwrap().deny_listing_prefix = Some("tree/".into());
+    };
+    let mut copy = Copy::new(
+        Route::Relay,
+        &[
+            "--from",
+            "src://data",
+            "--src-dir",
+            "tree",
+            "--to",
+            "dst://backup",
+            "--into",
+            ".",
+            "--prune",
+            "--dry-run",
+        ],
+    )
+    .onto(existing)
+    .prepared(prepare);
+    copy.source = source;
+    let copied = copy.run();
+    assert!(copied.output.status.success(), "{}", copied.text());
+    assert!(
+        copied.text().contains("listing every key before copying"),
+        "{}",
+        copied.text()
+    );
+    assert!(
+        !copied.text().contains("list S3 destination"),
+        "{}",
+        copied.text()
+    );
+    assert!(
+        copied
+            .text()
+            .contains("1 deletions planned, 1 would be removed"),
         "{}",
         copied.text()
     );

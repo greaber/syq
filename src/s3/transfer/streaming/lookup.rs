@@ -420,9 +420,10 @@ impl Follower {
             self.pages += 1;
             if !discovery::in_key_order(&page, &after) {
                 // A key's place in this provider's listing says nothing
-                // about the keys around it.
+                // about the keys around it; stop or restart the copy so
+                // earlier decisions made from this order cannot stand.
                 self.stopped = true;
-                return Ok(Listed::Unknown);
+                return Err(Stopped::Fatal(Misordered.into()));
             }
             self.saved = 0;
             self.complete = page.next.is_none();
