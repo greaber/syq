@@ -13,9 +13,10 @@ use pattern::Pattern;
 
 /// ListObjectsV2 pages for every S3 listing: `find` and `ls`, `map`, and
 /// copy, download and removal planning.
-pub(super) struct S3<'a> {
+pub(super) struct S3 {
     pub(super) client: aws_sdk_s3::Client,
-    pub(super) bucket: &'a str,
+    /// Owned, so that a listing can run as a task.
+    pub(super) bucket: std::sync::Arc<str>,
     /// Whether listings may be divided into parts: [`lists_in_byte_order`]
     /// for the endpoint the client uses and this bucket.
     pub(super) divides: bool,
@@ -161,9 +162,9 @@ pub(super) fn first_page_request(
     }
 }
 
-impl Store for S3<'_> {
+impl Store for S3 {
     fn ordered(&self) -> bool {
-        lists_in_key_order(self.bucket)
+        lists_in_key_order(&self.bucket)
     }
 
     fn slash_only(&self) -> bool {
@@ -186,7 +187,7 @@ impl Store for S3<'_> {
     }
 }
 
-impl S3<'_> {
+impl S3 {
     /// The first key under `prefix`, if any, and whether more follow: the
     /// request [`first_key_request`] names.
     pub(super) async fn first_key(&self, prefix: &str) -> Result<Page> {
@@ -207,7 +208,7 @@ impl S3<'_> {
         let response = self
             .client
             .list_objects_v2()
-            .bucket(self.bucket)
+            .bucket(&*self.bucket)
             .prefix(prefix)
             .max_keys(max_keys)
             .encoding_type(aws_sdk_s3::types::EncodingType::Url)

@@ -763,47 +763,6 @@ async fn list_from(
     }
 }
 
-/// A bucket that outlives the borrow [`super::S3`] takes, for a listing
-/// that runs as a task.
-struct Bucket {
-    client: aws_sdk_s3::Client,
-    bucket: String,
-    divides: bool,
-}
-
-impl Bucket {
-    fn store(&self) -> super::S3<'_> {
-        super::S3 {
-            client: self.client.clone(),
-            bucket: &self.bucket,
-            divides: self.divides,
-        }
-    }
-}
-
-impl Store for Bucket {
-    fn ordered(&self) -> bool {
-        self.store().ordered()
-    }
-    fn slash_only(&self) -> bool {
-        self.store().slash_only()
-    }
-    fn divides(&self) -> bool {
-        self.divides
-    }
-    async fn page(
-        &self,
-        prefix: &str,
-        delimiter: bool,
-        token: Option<&str>,
-        start_after: Option<&str>,
-    ) -> Result<Page> {
-        self.store()
-            .page(prefix, delimiter, token, start_after)
-            .await
-    }
-}
-
 /// The keys under a prefix, taken one at a time in byte order while a task
 /// lists ahead.
 pub(in crate::s3) struct Listing {
@@ -832,9 +791,9 @@ impl Listing {
     ) -> Self {
         let (sender, receiver) = mpsc::channel(BATCHES);
         let task = tokio::spawn(async move {
-            let store = Bucket {
+            let store = super::S3 {
                 client,
-                bucket,
+                bucket: bucket.into(),
                 divides,
             };
             list(&store, &prefix, after, concurrency.clamp(1, 256), sender).await
@@ -856,9 +815,9 @@ impl Listing {
     ) -> Self {
         let (sender, receiver) = mpsc::channel(BATCHES);
         let task = tokio::spawn(async move {
-            let store = Bucket {
+            let store = super::S3 {
                 client,
-                bucket,
+                bucket: bucket.into(),
                 divides,
             };
             let concurrency = concurrency.clamp(1, 256);

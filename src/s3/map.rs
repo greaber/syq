@@ -39,7 +39,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
             }
             let store = listing::S3 {
                 client: client.clone(),
-                bucket: &storage.bucket,
+                bucket: storage.bucket.as_str().into(),
                 // Pages read here are read one by one. A listing in ranges
                 // is a `Listing`, which takes the bucket for itself.
                 divides: false,
@@ -163,7 +163,7 @@ enum Keys<'a> {
     /// One page after another, each asked for with the token of the one
     /// before.
     Pages {
-        store: &'a listing::S3<'a>,
+        store: &'a listing::S3,
         prefix: &'a str,
         page: std::vec::IntoIter<listing::engine::Entry>,
         /// Continues the listing. `None` with `more` asks for its first page.
@@ -257,7 +257,7 @@ struct Mapping<'a, W> {
     args: &'a Args,
     options: &'a Options,
     client: &'a aws_sdk_s3::Client,
-    store: &'a listing::S3<'a>,
+    store: &'a listing::S3,
     bucket: &'a str,
     /// The most listing requests at a time.
     concurrency: usize,

@@ -1137,7 +1137,7 @@ async fn only_a_response_that_says_it_is_not_truncated_completes_a_listing() {
         let served = Served::new(["p/a".to_owned(), "p/b/c".to_owned()], ending);
         let store = S3 {
             client: served.client(),
-            bucket: "bucket",
+            bucket: "bucket".into(),
             divides: false,
         };
         for delimiter in [false, true] {
@@ -1162,7 +1162,7 @@ async fn directory_buckets_and_their_access_points_list_only_prefixes_that_end_i
             let served = Served::new(keys.iter().cloned(), None);
             let store = S3 {
                 client: served.client(),
-                bucket,
+                bucket: bucket.into(),
                 divides: lists_in_byte_order(None, bucket),
             };
             assert!(store.slash_only() && !store.divides(), "{bucket}");

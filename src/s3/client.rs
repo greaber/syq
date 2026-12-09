@@ -1475,7 +1475,7 @@ async fn list_limited(
     }
     /// Notes refusals of requests that an exact-prefix IAM policy may deny.
     struct Checked<'a> {
-        inner: listing::S3<'a>,
+        inner: listing::S3,
         root: &'a str,
         discovery_denied: AtomicBool,
         /// Shared with listings that run at the same time.
@@ -1515,7 +1515,7 @@ async fn list_limited(
     let store = Checked {
         inner: listing::S3 {
             client: client.clone(),
-            bucket,
+            bucket: bucket.into(),
             divides: listing::lists_in_byte_order(endpoint, bucket),
         },
         root: prefix,

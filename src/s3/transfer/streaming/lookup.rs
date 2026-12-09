@@ -44,6 +44,8 @@ pub(super) struct Lookup {
     engine: Arc<Engine>,
     /// The destination, under which every job's key lies.
     prefix: String,
+    /// The destination bucket, as each listing request names it.
+    bucket: Arc<str>,
     mode: Mode,
     state: State,
     /// For a copy whose jobs come in any order, whether any has begun
@@ -71,6 +73,7 @@ impl Lookup {
         };
         Ok(Self {
             prefix: engine.destination_prefixes()?.swap_remove(0),
+            bucket: options.bucket.as_str().into(),
             engine,
             mode,
             state: State::Waiting,
@@ -110,11 +113,11 @@ impl Lookup {
         }
     }
 
-    fn store(&self) -> listing::S3<'_> {
+    fn store(&self) -> listing::S3 {
         let options = &self.engine.options;
         listing::S3 {
             client: self.engine.client.clone(),
-            bucket: &options.bucket,
+            bucket: self.bucket.clone(),
             divides: listing::lists_in_byte_order(options.endpoint.as_deref(), &options.bucket),
         }
     }
@@ -285,7 +288,7 @@ impl Lookup {
                 }
                 let store = listing::S3 {
                     client: self.engine.client.clone(),
-                    bucket: &self.engine.options.bucket,
+                    bucket: self.bucket.clone(),
                     divides: true,
                 };
                 match follower.lookup(&store, key, remaining).await {

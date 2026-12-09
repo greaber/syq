@@ -284,7 +284,7 @@ impl Stored {
 }
 
 // Only a positively completed enumeration can establish that a tree matches.
-struct Complete<'a>(&'a listing::S3<'a>);
+struct Complete<'a>(&'a listing::S3);
 impl Store for Complete<'_> {
     fn ordered(&self) -> bool {
         self.0.ordered()
@@ -389,7 +389,7 @@ impl Scan<'_> {
 
     async fn page(
         &self,
-        store: &listing::S3<'_>,
+        store: &listing::S3,
         prefix: &str,
         objects: Vec<Object>,
         more: bool,
@@ -534,7 +534,7 @@ pub(crate) fn scan(
         let divides = listing::lists_in_byte_order(options.endpoint.as_deref(), &options.bucket);
         let store = listing::S3 {
             client: client.clone(),
-            bucket: &options.bucket,
+            bucket: options.bucket.as_str().into(),
             divides,
         };
         let scan = Scan {
