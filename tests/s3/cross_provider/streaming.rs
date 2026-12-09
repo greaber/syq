@@ -1,0 +1,1145 @@
+//! Copies between buckets that plan as they list (`s3::transfer::streaming`),
+//! between two services and inside one. They do where the stores document
+//! byte order, as these fixtures are taken to ([`DOCUMENTED`]).
+use super::*;
+
+/// Lets a debug build take a loopback server to list in documented byte
+/// order, as the fixtures do.
+const DOCUMENTED: (&str, &str) = ("SYQ_TEST_S3_DIVIDE_LISTINGS", "1");
+/// And makes it list everything before copying all the same.
+const LIST_FIRST: (&str, &str) = ("SYQ_TEST_S3_LIST_FIRST", "1");
+/// Makes a debug build say when a copy plans as it lists.
+const REPORT_PLAN: (&str, &str) = ("SYQ_TEST_S3_REPORT_PLAN", "1");
+
+/// The metadata syq stores with a symlink.
+const LINK: &[(&str, &str)] = &[
+    ("x-amz-meta-syq-format", "1"),
+    ("x-amz-meta-syq-kind", "symlink"),
+    ("x-amz-meta-syq-mode", "511"),
+    ("x-amz-meta-syq-uid", "1000"),
+    ("x-amz-meta-syq-gid", "1000"),
+    ("x-amz-meta-syq-mtime", "1700000000"),
+    ("x-amz-meta-syq-mtime-nsec", "0"),
+];
+
+/// A source tree whose names sort around the `/` of a directory, with
+/// directory markers, a symlink, and a key outside the tree.
+const SOURCE: &[Seed<'static>] = &[
+    ("data", "other/x", b"outside", &[]),
+    ("data", "tree/a", b"aaaa", &[]),
+    ("data", "tree/a-b", b"x", &[]),
+    ("data", "tree/a.txt", b"alpha", &[]),
+    ("data", "tree/b/", b"", &[]),
+    ("data", "tree/b/one", b"1", &[]),
+    ("data", "tree/b/two", b"22", &[]),
+    ("data", "tree/c/", b"", &[]),
+    ("data", "tree/d/deep/", b"", &[]),
+    ("data", "tree/d/file", b"dddd", &[]),
+    ("data", "tree/e/keep", b"keep", &[]),
+    ("data", "tree/e/skip.tmp", b"tmp", &[]),
+    ("data", "tree/link", b"target", LINK),
+    ("data", "tree/z", b"zz", &[]),
+];
+
+/// What a destination holds before a copy: keys the source lacks, keys it
+/// has with other contents, markers with and without anything kept beneath
+/// them, and keys beneath the names of source files.
+const DESTINATION: &[Seed<'static>] = &[
+    ("backup", "elsewhere", b"outside", &[]),
+    ("backup", "tree/a", b"old!", &[]),
+    ("backup", "tree/a/under", b"beneath a file", &[]),
+    ("backup", "tree/a.txt", b"other", &[]),
+    ("backup", "tree/b/", b"", &[]),
+    ("backup", "tree/b/old", b"old", &[]),
+    ("backup", "tree/extra", b"extra", &[]),
+    ("backup", "tree/gone/", b"", &[]),
+    ("backup", "tree/gone/x", b"x", &[]),
+    ("backup", "tree/kept/", b"", &[]),
+    ("backup", "tree/kept/note.tmp", b"note", &[]),
+    ("backup", "tree/z/under", b"beneath a file", &[]),
+    ("backup", "tree0", b"after the tree", &[]),
+];
+
+/// Where a copy's two buckets are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// Two services: this machine relays each object.
+    Relay,
+    /// One service, which copies each object itself.
+    Server,
+}
+
+struct Copied {
+    output: Output,
+    /// The destination bucket's keys, each with its contents and whether
+    /// syq recorded it as a symlink.
+    objects: BTreeMap<String, (Vec<u8>, bool)>,
+    /// The requests the destination's service received, and the source's.
+    destination: Vec<Request>,
+    source: Vec<Request>,
+}
+
+impl Copied {
+    fn text(&self) -> String {
+        output_text(&self.output)
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.objects.keys().map(String::as_str).collect()
+    }
+
+    /// Whether the copy planned as it listed.
+    fn planned_as_it_listed(&self) -> bool {
+        self.text().contains("test hook: copy plans as it lists")
+    }
+
+    /// Requests to the destination's bucket: both buckets share a service
+    /// when it copies inside itself.
+    fn listings(&self) -> Vec<&Request> {
+        self.destination
+            .iter()
+            .filter(|request| request.query.contains_key("list-type"))
+            .collect()
+    }
+
+    fn heads(&self) -> Vec<&str> {
+        self.destination
+            .iter()
+            .filter(|request| request.method == "HEAD" && !request.key.is_empty())
+            .map(|request| request.key.as_str())
+            .collect()
+    }
+}
+
+/// One copy from `source` to `destination` objects, with the faults `prepare`
+/// sets on the two stores.
+struct Copy<'a> {
+    route: Route,
+    source: &'a [Seed<'a>],
+    destination: &'a [Seed<'a>],
+    arguments: Vec<&'a str>,
+    environment: Vec<(&'a str, &'a str)>,
+    prepare: &'a dyn Fn(&Store, &Store),
+    /// Only the source's service documents its order.
+    source_alone_documented: bool,
+}
+
+impl<'a> Copy<'a> {
+    fn new(route: Route, arguments: &[&'a str]) -> Self {
+        Self {
+            route,
+            source: SOURCE,
+            destination: &[],
+            arguments: arguments.to_vec(),
+            environment: Vec::new(),
+            prepare: &|_, _| {},
+            source_alone_documented: false,
+        }
+    }
+
+    /// From the source tree to the destination's, with `options`.
+    fn tree(route: Route, options: &[&'a str]) -> Self {
+        let to = match route {
+            Route::Relay => "dst://backup/tree",
+            Route::Server => "src://backup/tree",
+        };
+        let mut arguments = vec!["--from", "src://data/tree", "--to", to];
+        arguments.extend_from_slice(options);
+        Self::new(route, &arguments)
+    }
+
+    fn onto(mut self, destination: &'a [Seed<'a>]) -> Self {
+        self.destination = destination;
+        self
+    }
+
+    /// To a service that does not document the order of its listings, as
+    /// from AWS to another provider.
+    fn onto_an_undocumented_order(mut self) -> Self {
+        assert_eq!(self.route, Route::Relay);
+        self.source_alone_documented = true;
+        self
+    }
+
+    /// The same copy, listing everything first.
+    fn listing_first(mut self) -> Self {
+        self.environment.push(LIST_FIRST);
+        self
+    }
+
+    fn prepared(mut self, prepare: &'a dyn Fn(&Store, &Store)) -> Self {
+        self.prepare = prepare;
+        self
+    }
+
+    fn run(&self) -> Copied {
+        let temp = crate::test_support::tempdir().unwrap();
+        // A service that copies inside itself holds both buckets.
+        let (source, destination) = match self.route {
+            Route::Relay => (
+                Store::start("source-key", self.source),
+                Store::start("destination-key", self.destination),
+            ),
+            Route::Server => {
+                let objects: Vec<Seed<'_>> = self
+                    .source
+                    .iter()
+                    .chain(self.destination)
+                    .copied()
+                    .collect();
+                (
+                    Store::start("source-key", &objects),
+                    Store::start("destination-key", &[]),
+                )
+            }
+        };
+        (self.prepare)(&source, &destination);
+        let mut command = syq(temp.path());
+        configure(&mut command, &source, &destination);
+        command
+            .env(DOCUMENTED.0, DOCUMENTED.1)
+            .env(REPORT_PLAN.0, REPORT_PLAN.1)
+            .args(["cp", "--no-progress"])
+            .args(&self.arguments);
+        if self.source_alone_documented {
+            command.env(DOCUMENTED.0, &source.address);
+        }
+        for (name, value) in &self.environment {
+            command.env(name, value);
+        }
+        let output = command.capture_output().unwrap();
+        let holder = match self.route {
+            Route::Relay => &destination,
+            Route::Server => &source,
+        };
+        let objects = holder
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .iter()
+            .filter(|((bucket, _), _)| bucket == "backup")
+            .map(|((_, key), stored)| {
+                let link = stored
+                    .headers
+                    .get("x-amz-meta-syq-kind")
+                    .is_some_and(|kind| kind == "symlink");
+                (key.clone(), (stored.body.clone(), link))
+            })
+            .collect();
+        Copied {
+            output,
+            objects,
+            destination: holder.log(),
+            source: source.log(),
+        }
+    }
+}
+
+const ROUTES: [Route; 2] = [Route::Relay, Route::Server];
+
+#[test]
+fn a_fresh_copy_a_rerun_and_a_prune_join_the_two_listings() {
+    for route in ROUTES {
+        // Pages of three keys make each listing take several requests.
+        let paged: &dyn Fn(&Store, &Store) = &|source, destination| {
+            source.faults.lock().unwrap().page_size = Some(3);
+            destination.faults.lock().unwrap().page_size = Some(3);
+        };
+        // Nothing at the destination: every object is copied, with no
+        // request about any one of them.
+        let fresh = Copy::tree(route, &[]).prepared(paged).run();
+        assert!(fresh.output.status.success(), "{route:?}: {}", fresh.text());
+        assert_eq!(
+            fresh.keys(),
+            [
+                "tree/a",
+                "tree/a-b",
+                "tree/a.txt",
+                "tree/b/",
+                "tree/b/one",
+                "tree/b/two",
+                "tree/c/",
+                "tree/d/deep/",
+                "tree/d/file",
+                "tree/e/keep",
+                "tree/e/skip.tmp",
+                "tree/link",
+                "tree/z",
+            ],
+            "{route:?}"
+        );
+        assert_eq!(fresh.objects["tree/a.txt"], (b"alpha".to_vec(), false));
+        assert_eq!(fresh.objects["tree/link"], (b"target".to_vec(), true));
+        assert_eq!(fresh.objects["tree/c/"], (Vec::new(), false));
+
+        // Onto a destination that holds other things, pruning: what the
+        // source lacks goes, with the markers nothing is left beneath.
+        let pruned = Copy::tree(route, &["--prune", "--ignore", "*.tmp"])
+            .onto(DESTINATION)
+            .prepared(paged)
+            .run();
+        assert!(
+            pruned.output.status.success(),
+            "{route:?}: {}",
+            pruned.text()
+        );
+        assert_eq!(
+            pruned.keys(),
+            [
+                "elsewhere",
+                "tree/a",
+                "tree/a-b",
+                "tree/a.txt",
+                "tree/b/",
+                "tree/b/one",
+                "tree/b/two",
+                "tree/c/",
+                "tree/d/deep/",
+                "tree/d/file",
+                "tree/e/keep",
+                // Ignored at both ends: not copied, and kept with the
+                // marker above it.
+                "tree/kept/",
+                "tree/kept/note.tmp",
+                "tree/link",
+                "tree/z",
+                "tree0",
+            ],
+            "{route:?}: {}",
+            pruned.text()
+        );
+        assert_eq!(pruned.objects["tree/a"].0, b"aaaa");
+        assert_eq!(pruned.objects["tree/a.txt"].0, b"alpha");
+        assert!(
+            pruned.text().contains("6 deletions planned, 6 removed"),
+            "{route:?}: {}",
+            pruned.text()
+        );
+        // One listing of the destination served both the copy and the
+        // prune. Inside one service the log holds the source's too.
+        if route == Route::Server {
+            continue;
+        }
+        let listed: BTreeSet<&str> = pruned
+            .listings()
+            .iter()
+            .filter(|request| request.query["prefix"] == "tree/")
+            .filter_map(|request| request.query.get("continuation-token").map(String::as_str))
+            .collect();
+        let pages = pruned
+            .listings()
+            .iter()
+            .filter(|request| request.query["prefix"] == "tree/")
+            .count();
+        assert_eq!(
+            listed.len() + 1,
+            pages,
+            "{route:?}: a page was listed twice"
+        );
+    }
+}
+
+#[test]
+fn a_rerun_copies_nothing_and_asks_only_about_keys_it_finds() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = Store::start("source-key", SOURCE);
+    let destination = Store::start("destination-key", &[]);
+    let copy = |options: &[&str]| {
+        let mut command = syq(temp.path());
+        configure(&mut command, &source, &destination);
+        command
+            .env(DOCUMENTED.0, DOCUMENTED.1)
+            .args(["cp", "--no-progress"])
+            .args(["--from", "src://data/tree", "--to", "dst://backup/tree"])
+            .args(options)
+            .capture_output()
+            .unwrap()
+    };
+    let first = copy(&[]);
+    assert!(first.status.success(), "{}", output_text(&first));
+    assert!(destination
+        .log()
+        .iter()
+        .all(|request| request.method != "HEAD"));
+    source.put("data", "tree/new", b"new");
+    destination.clear_log();
+    let second = copy(&["--prune"]);
+    assert!(second.status.success(), "{}", output_text(&second));
+    let log = destination.log();
+    let written: Vec<&str> = log
+        .iter()
+        .filter(|request| request.method == "PUT")
+        .map(|request| request.key.as_str())
+        .collect();
+    assert_eq!(written, ["tree/new"]);
+    // The new key falls between two the destination lists: it is absent.
+    assert!(
+        !log.iter()
+            .any(|request| request.method == "HEAD" && request.key == "tree/new"),
+        "{log:?}"
+    );
+    assert!(output_text(&second).contains("0 deletions planned"));
+}
+
+/// What two copies of one command leave behind and report.
+fn same_outcome(name: &str, streamed: &Copied, listed: &Copied) {
+    assert_eq!(
+        streamed.output.status.code(),
+        listed.output.status.code(),
+        "{name}: planning as it lists:\n{}\nlisting first:\n{}",
+        streamed.text(),
+        listed.text()
+    );
+    assert_eq!(
+        streamed.objects,
+        listed.objects,
+        "{name}: planning as it lists:\n{}\nlisting first:\n{}",
+        streamed.text(),
+        listed.text()
+    );
+    // The lines that count what was done, without the time it took.
+    let counts = |copied: &Copied| -> Vec<String> {
+        String::from_utf8_lossy(&copied.output.stdout)
+            .lines()
+            .map(|line| line.split(" in ").next().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(counts(streamed), counts(listed), "{name}");
+    let written = |copied: &Copied| -> BTreeSet<(String, String)> {
+        copied
+            .destination
+            .iter()
+            .filter(|request| request.writes())
+            .filter(|request| !request.query.contains_key("delete"))
+            .map(|request| (request.method.clone(), request.key.clone()))
+            .collect()
+    };
+    assert_eq!(written(streamed), written(listed), "{name}");
+}
+
+/// Options whose copies must come out the same whichever way they are
+/// planned, onto an empty destination and onto [`DESTINATION`].
+const OPTIONS: &[&[&str]] = &[
+    &[],
+    &["--dry-run"],
+    &["--prune"],
+    &["--prune", "--dry-run"],
+    &["--prune", "--max-delete", "2"],
+    &["--where", "src.size > 2B"],
+    &["--where", "src.size > 2B", "--prune"],
+    &["--where", "src.name = 'one'", "--prune"],
+    &["--copy-if", "src.size > 2B"],
+    &["--copy-if", "src.size > 2B", "--prune"],
+    &["--ignore", "*.tmp"],
+    &["--ignore", "*.tmp", "--prune"],
+    &["--ignore", "b", "--ignore", "a*", "--prune"],
+    &["--ignore", "/e", "--prune"],
+    &["--s3-directory-markers", "empty"],
+    &["--s3-directory-markers", "empty", "--prune"],
+    &[
+        "--s3-directory-markers",
+        "empty",
+        "--ignore",
+        "one",
+        "--ignore",
+        "two",
+    ],
+    &[
+        "--s3-directory-markers",
+        "empty",
+        "--where",
+        "src.size > 2B",
+    ],
+    &["--s3-directory-markers", "none"],
+    &["--s3-directory-markers", "none", "--prune"],
+    &["--if-exists=keep"],
+    &["--if-exists=keep", "--prune"],
+    &["--if-exists=update-if-older"],
+    &["--if-exists=update-if-older", "--prune"],
+    &["--if-exists=error"],
+    &["--if-exists=error-if-different"],
+    &["--only-existing"],
+    &["--only-existing", "--prune"],
+];
+
+/// Those of [`OPTIONS`] that take each kind of decision once, for the copies
+/// where the whole list would mostly repeat requests: each request is a
+/// connection to the fixture.
+const FEW: &[&[&str]] = &[
+    &[],
+    &["--prune"],
+    &["--prune", "--dry-run"],
+    &["--where", "src.size > 2B", "--prune"],
+    &["--ignore", "*.tmp", "--prune"],
+    &["--s3-directory-markers", "empty", "--prune"],
+    &["--s3-directory-markers", "none", "--prune"],
+    &["--if-exists=keep", "--prune"],
+    &["--if-exists=update-if-older", "--prune"],
+    &["--only-existing", "--prune"],
+];
+
+/// And those that do not prune, which a copy to a service that does not
+/// document its order still plans as it lists.
+const UNPRUNED: &[&[&str]] = &[
+    &[],
+    &["--dry-run"],
+    &["--where", "src.size > 2B"],
+    &["--ignore", "*.tmp"],
+    &["--s3-directory-markers", "empty"],
+    &["--if-exists=keep"],
+    &["--if-exists=update-if-older"],
+    &["--if-exists=error-if-different"],
+    &["--only-existing"],
+];
+
+/// Each of `options` copies alike whichever way it is planned, onto
+/// `destination`, whose service documents its order or not.
+fn options_decide_alike(
+    route: Route,
+    options: &[&[&str]],
+    destination: &[Seed<'_>],
+    documented: bool,
+) {
+    for options in options {
+        // Pages of three keys make each listing take several requests. A
+        // copy that does not prune lists its destination only as far as
+        // that saves requests, which depends on how much of the plan is
+        // known by then, and a dry run counts a symlink it need not ask
+        // about as a file. One page decides every key either way.
+        let pruning = options.contains(&"--prune");
+        let paged: &dyn Fn(&Store, &Store) = &|source, target| {
+            source.faults.lock().unwrap().page_size = Some(3);
+            target.faults.lock().unwrap().page_size = pruning.then_some(3);
+        };
+        let copy = || {
+            let copy = Copy::tree(route, options).onto(destination).prepared(paged);
+            if documented {
+                copy
+            } else {
+                copy.onto_an_undocumented_order()
+            }
+        };
+        let streamed = copy().run();
+        let listed = copy().listing_first().run();
+        let name = format!(
+            "{route:?} {options:?} onto {} keys, destination order documented: {documented}",
+            destination.len()
+        );
+        assert!(
+            !streamed.text().contains("out of UTF-8 byte order")
+                && !streamed.text().contains("Usage:"),
+            "{name}: {}",
+            streamed.text()
+        );
+        // Pruning joins the destination's listing, which must then be in a
+        // documented order too; and markers for directories with nothing
+        // selected beneath them need the whole plan when `--where` or
+        // `--copy-if` decides what is selected.
+        let whole_plan = options.contains(&"empty")
+            && (options.contains(&"--where") || options.contains(&"--copy-if"));
+        let expected = !whole_plan && (documented || !options.contains(&"--prune"));
+        assert_eq!(streamed.planned_as_it_listed(), expected, "{name}");
+        assert!(!listed.planned_as_it_listed(), "{name}");
+        same_outcome(&name, &streamed, &listed);
+    }
+}
+
+#[test]
+fn every_option_decides_as_the_plan_listed_first_does() {
+    options_decide_alike(Route::Relay, OPTIONS, DESTINATION, true);
+}
+
+#[test]
+fn copies_onto_an_empty_destination_decide_as_the_plan_listed_first_does() {
+    let options: &[&[&str]] = &[
+        &[],
+        &["--prune"],
+        &["--prune", "--dry-run"],
+        &["--s3-directory-markers", "empty", "--prune"],
+        &["--if-exists=keep", "--prune"],
+    ];
+    options_decide_alike(Route::Relay, options, &[], true);
+}
+
+#[test]
+fn copies_inside_a_service_decide_as_the_plan_listed_first_does() {
+    options_decide_alike(Route::Server, FEW, DESTINATION, true);
+}
+
+#[test]
+fn copies_onto_an_undocumented_order_decide_as_the_plan_listed_first_does() {
+    options_decide_alike(Route::Relay, UNPRUNED, DESTINATION, false);
+    // One that prunes lists everything first there.
+    options_decide_alike(Route::Relay, &[&["--prune"]], DESTINATION, false);
+}
+
+#[test]
+fn sources_named_in_every_way_decide_as_the_plan_listed_first_does() {
+    for route in ROUTES {
+        let to = match route {
+            Route::Relay => "dst://backup",
+            Route::Server => "src://backup",
+        };
+        let into = format!("{to}/x/");
+        let mut cases: Vec<Vec<&str>> = vec![
+            // Named sources: a prefix, a file and a symlink.
+            vec![
+                "--from",
+                "src://data/tree",
+                "b",
+                "a.txt",
+                "link",
+                "--to",
+                &into,
+            ],
+            vec![
+                "--from",
+                "src://data",
+                "tree/b",
+                "tree/e",
+                "--to",
+                to,
+                "--into",
+                "tree",
+                "--prune",
+            ],
+            vec![
+                "--from",
+                "src://data",
+                "tree/b",
+                "--to",
+                to,
+                "--as",
+                "tree/b",
+                "--prune",
+            ],
+            // The whole bucket.
+            vec!["--from", "src://data", "--to", &into, "--prune"],
+        ];
+        if route == Route::Relay {
+            cases.extend([
+                vec!["--from", "src://data", "tree", "--to", to, "--prune"],
+                vec![
+                    "--from",
+                    "src://data",
+                    "tree/a.txt",
+                    "--to",
+                    to,
+                    "--as",
+                    "renamed",
+                ],
+                vec![
+                    "--from",
+                    "src://data",
+                    "-C",
+                    "tree",
+                    "b",
+                    "d",
+                    "--to",
+                    to,
+                    "--into",
+                    "tree",
+                ],
+                vec![
+                    "--from",
+                    "src://data",
+                    "-C",
+                    "tree",
+                    "--src-dir",
+                    "b",
+                    "--to",
+                    to,
+                ],
+                vec![
+                    "--from",
+                    "src://data",
+                    "-C",
+                    "tree",
+                    "--src-non-dir",
+                    "a",
+                    "--to",
+                    to,
+                ],
+                // A prefix that holds nothing, and names that are not what
+                // they are said to be.
+                vec!["--from", "src://data/none", "--to", &into],
+                vec![
+                    "--from",
+                    "src://data",
+                    "tree/b",
+                    "tree/none",
+                    "--to",
+                    to,
+                    "--into",
+                    "x",
+                ],
+                vec!["--from", "src://data", "--src-dir", "tree/a", "--to", to],
+                vec![
+                    "--from",
+                    "src://data",
+                    "--src-non-dir",
+                    "tree/b",
+                    "--to",
+                    to,
+                ],
+            ]);
+        }
+        for case in cases {
+            let copy = || Copy::new(route, &case).onto(DESTINATION);
+            let streamed = copy().run();
+            let listed = copy().listing_first().run();
+            assert!(!streamed.text().contains("Usage:"), "{}", streamed.text());
+            assert!(!listed.planned_as_it_listed(), "{route:?} {case:?}");
+            same_outcome(&format!("{route:?} {case:?}"), &streamed, &listed);
+        }
+    }
+}
+
+#[test]
+fn a_refused_destination_listing_leaves_keep_copies_to_their_heads() {
+    // Enough objects that the copy tries the request that shows an empty
+    // destination.
+    let names: Vec<String> = (0..80).map(|index| format!("tree/k{index:03}")).collect();
+    let source: Vec<Seed<'_>> = names
+        .iter()
+        .map(|name| ("data", name.as_str(), &b"contents"[..], &[][..]))
+        .collect();
+    let existing: &[Seed<'static>] = &[("backup", "tree/k007", b"kept", &[])];
+    let denied: &dyn Fn(&Store, &Store) = &|_, destination| {
+        destination.faults.lock().unwrap().deny_listing = true;
+    };
+    let copy = |options: &[&'static str]| {
+        let mut copy = Copy::tree(Route::Relay, options)
+            .onto(existing)
+            .prepared(denied);
+        copy.source = &source;
+        copy.run()
+    };
+    // The policy needs only access to the objects: each key is asked about.
+    for options in [&["--if-exists=keep"][..], &["--only-existing"]] {
+        let copied = copy(options);
+        assert!(copied.output.status.success(), "{}", copied.text());
+        assert_eq!(copied.heads().len(), 80, "{options:?}");
+        assert_eq!(copied.listings().len(), 1, "{options:?}");
+        let expected = if options == ["--if-exists=keep"] {
+            // The existing object is kept, and the others are written.
+            assert_eq!(copied.objects["tree/k007"].0, b"kept");
+            80
+        } else {
+            assert_eq!(copied.objects["tree/k007"].0, b"contents");
+            1
+        };
+        assert_eq!(copied.objects.len(), expected, "{options:?}");
+    }
+    // A copy that relies on its destination listing fails, as it does when
+    // the plan is listed first.
+    let copied = copy(&[]);
+    assert!(!copied.output.status.success(), "{}", copied.text());
+    assert_eq!(copied.objects.len(), 1);
+    // And one that prunes reports the listing, copies, and deletes nothing.
+    let copied = copy(&["--prune"]);
+    assert_eq!(copied.output.status.code(), Some(23), "{}", copied.text());
+    assert!(
+        copied.text().contains("list S3 destination"),
+        "{}",
+        copied.text()
+    );
+    assert!(
+        copied.text().contains("skipping deletions"),
+        "{}",
+        copied.text()
+    );
+    assert_eq!(copied.objects.len(), 80);
+}
+
+#[test]
+fn keys_out_of_order_behind_a_token_fall_back_without_losing_or_pruning_any() {
+    for route in ROUTES {
+        // Each store in turn returns its first key last: `z` on the first
+        // page and `a` behind its continuation token.
+        for misordered in ["source", "destination"] {
+            let source: &[Seed<'static>] = &[
+                ("data", "tree/a", b"from a", &[]),
+                ("data", "tree/m", b"from m", &[]),
+                ("data", "tree/z", b"from z", &[]),
+            ];
+            let destination: &[Seed<'static>] = &[
+                ("backup", "tree/a", b"old a", &[]),
+                ("backup", "tree/extra", b"extra", &[]),
+                ("backup", "tree/z", b"old z", &[]),
+            ];
+            let prepare: &dyn Fn(&Store, &Store) = &|source, destination| {
+                // Inside one service the source holds both buckets.
+                let store = if misordered == "source" || route == Route::Server {
+                    source
+                } else {
+                    destination
+                };
+                let mut faults = store.faults.lock().unwrap();
+                faults.page_size = Some(2);
+                faults.first_listed_last = true;
+            };
+            let mut copy = Copy::tree(route, &["--prune"])
+                .onto(destination)
+                .prepared(prepare);
+            copy.source = source;
+            let copied = copy.run();
+            let name = format!("{route:?}, {misordered} out of order");
+            assert!(copied.output.status.success(), "{name}: {}", copied.text());
+            let warnings = copied
+                .text()
+                .matches("out of UTF-8 byte order; listing every key before copying instead")
+                .count();
+            assert_eq!(warnings, 1, "{name}: {}", copied.text());
+            // Every source key arrived, and only the key the source lacks
+            // went: `a`, which the listings showed late, is neither lost
+            // nor deleted.
+            assert_eq!(
+                copied.keys(),
+                ["tree/a", "tree/m", "tree/z"],
+                "{name}: {}",
+                copied.text()
+            );
+            for key in ["a", "m", "z"] {
+                assert_eq!(
+                    copied.objects[&format!("tree/{key}")].0,
+                    format!("from {key}").as_bytes(),
+                    "{name}"
+                );
+            }
+            assert!(
+                copied.text().contains("1 deletions planned, 1 removed"),
+                "{name}: {}",
+                copied.text()
+            );
+            // A continuation token is never replaced by a start.
+            for request in copied.source.iter().chain(&copied.destination) {
+                assert!(
+                    !(request.query.contains_key("continuation-token")
+                        && request.query.contains_key("start-after")),
+                    "{name}: {request:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_listing_that_fails_part_way_fails_the_copy_and_prunes_nothing() {
+    for failing in ["source", "destination"] {
+        let prepare: &dyn Fn(&Store, &Store) = &|source, destination| {
+            let store = if failing == "source" {
+                source
+            } else {
+                destination
+            };
+            let mut faults = store.faults.lock().unwrap();
+            faults.page_size = Some(4);
+            faults.fail_continued_listing = true;
+        };
+        let copied = Copy::tree(Route::Relay, &["--prune"])
+            .onto(DESTINATION)
+            .prepared(prepare)
+            .run();
+        let name = format!("{failing} listing fails");
+        assert!(!copied.output.status.success(), "{name}: {}", copied.text());
+        assert!(
+            copied.text().contains("injected listing failure"),
+            "{name}: {}",
+            copied.text()
+        );
+        // Nothing the destination alone holds was deleted.
+        for key in ["tree/extra", "tree/gone/x", "tree/b/old", "tree/z/under"] {
+            assert!(copied.objects.contains_key(key), "{name}: {key}");
+        }
+        assert!(
+            !copied
+                .destination
+                .iter()
+                .any(|request| request.method == "DELETE" || request.query.contains_key("delete")),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn sources_whose_destinations_meet_are_checked_over_the_whole_plan() {
+    let source: &[Seed<'static>] = &[
+        ("data", "one/a", b"file", &[]),
+        ("data", "two/a/child", b"child", &[]),
+    ];
+    for route in ROUTES {
+        let to = match route {
+            Route::Relay => "dst://backup",
+            Route::Server => "src://backup",
+        };
+        // The file `joined/a` and the directory `joined/a/` collide.
+        let arguments = [
+            "--from",
+            "src://data",
+            "one/a",
+            "two/a",
+            "--to",
+            to,
+            "--into",
+            "joined",
+        ];
+        let mut copy = Copy::new(route, &arguments);
+        copy.source = source;
+        let copied = copy.run();
+        assert!(
+            !copied.output.status.success(),
+            "{route:?}: {}",
+            copied.text()
+        );
+        assert!(
+            copied
+                .text()
+                .contains("file/directory collision at \"joined/a\""),
+            "{route:?}: {}",
+            copied.text()
+        );
+        assert!(copied.objects.is_empty(), "{route:?}");
+        // An ignored file claims nothing: the directory is copied.
+        let mut arguments = arguments.to_vec();
+        arguments.extend(["--ignore", "a"]);
+        let mut copy = Copy::new(route, &arguments);
+        copy.source = source;
+        let copied = copy.run();
+        assert!(
+            copied.output.status.success(),
+            "{route:?}: {}",
+            copied.text()
+        );
+        assert_eq!(copied.keys(), ["joined/a/child"], "{route:?}");
+    }
+}
+
+#[test]
+fn a_collision_inside_one_source_stops_the_copy_before_any_deletion() {
+    // Many names sort between the file and what lies beneath it.
+    let mut names: Vec<String> = vec!["tree/q".into()];
+    names.extend((0..40).map(|index| format!("tree/q-{index:02}")));
+    names.push("tree/q/r".into());
+    let source: Vec<Seed<'_>> = names
+        .iter()
+        .map(|name| ("data", name.as_str(), &b"x"[..], &[][..]))
+        .collect();
+    for route in ROUTES {
+        let paged: &dyn Fn(&Store, &Store) = &|source, _| {
+            source.faults.lock().unwrap().page_size = Some(7);
+        };
+        let mut copy = Copy::tree(route, &["--prune"])
+            .onto(DESTINATION)
+            .prepared(paged);
+        copy.source = &source;
+        let copied = copy.run();
+        assert!(
+            !copied.output.status.success(),
+            "{route:?}: {}",
+            copied.text()
+        );
+        assert!(
+            copied
+                .text()
+                .contains("file/directory collision at \"tree/q\""),
+            "{route:?}: {}",
+            copied.text()
+        );
+        assert!(copied.objects.contains_key("tree/extra"), "{route:?}");
+        assert!(!copied.objects.contains_key("tree/q/r"), "{route:?}");
+    }
+}
+
+#[test]
+fn a_copy_of_one_object_lists_nothing_at_the_destination() {
+    let source: &[Seed<'static>] = &[("data", "tree/only", b"one", &[])];
+    let mut copy = Copy::tree(Route::Relay, &[]);
+    copy.source = source;
+    let copied = copy.run();
+    assert!(copied.output.status.success(), "{}", copied.text());
+    assert_eq!(copied.keys(), ["tree/only"]);
+    assert!(copied.listings().is_empty(), "{:?}", copied.destination);
+    assert_eq!(copied.heads(), ["tree/only"]);
+}
+
+#[test]
+fn a_documented_order_is_listed_in_ranges_ahead_of_the_copy() {
+    // Forty directories of three hundred objects: twelve pages of keys.
+    let names: Vec<String> = (0..40)
+        .flat_map(|d| (0..300).map(move |f| format!("tree/d{d:02}/f{f:03}")))
+        .collect();
+    let source: Vec<Seed<'_>> = names
+        .iter()
+        .map(|name| ("data", name.as_str(), &b"x"[..], &[][..]))
+        .collect();
+    let existing: Vec<Seed<'_>> = names
+        .iter()
+        .step_by(7)
+        .map(|name| ("backup", name.as_str(), &b"y"[..], &[][..]))
+        .chain([("backup", "tree/d20/gone", &b"z"[..], &[][..])])
+        .collect();
+    for options in [&["--dry-run"][..], &["--dry-run", "--prune"]] {
+        let mut copy = Copy::tree(Route::Relay, options).onto(&existing);
+        copy.source = &source;
+        let copied = copy.run();
+        assert!(copied.output.status.success(), "{}", copied.text());
+        assert!(
+            copied.text().contains("Would copy 12000 files"),
+            "{}",
+            copied.text()
+        );
+        if options.contains(&"--prune") {
+            assert!(
+                copied
+                    .text()
+                    .contains("1 deletions planned, 1 would be removed"),
+                "{}",
+                copied.text()
+            );
+        }
+        let listings: Vec<&Request> = copied
+            .source
+            .iter()
+            .filter(|request| request.query.contains_key("list-type"))
+            .collect();
+        // Ranges start after a directory's name; every other page of keys
+        // continues the one before.
+        let starts: Vec<&str> = listings
+            .iter()
+            .filter_map(|request| request.query.get("start-after").map(String::as_str))
+            .collect();
+        assert!(!starts.is_empty(), "the listing was never divided");
+        assert!(
+            starts.iter().all(|start| start.ends_with('/')),
+            "{starts:?}"
+        );
+        assert!(listings.iter().all(|request| {
+            !(request.query.contains_key("start-after")
+                && request.query.contains_key("continuation-token"))
+        }));
+        // Within the share of extra requests the listing allows itself.
+        let pages = listings
+            .iter()
+            .filter(|request| !request.query.contains_key("delimiter"))
+            .count();
+        assert!(
+            listings.len() <= 12 + 12 / 4 + 4,
+            "{} requests",
+            listings.len()
+        );
+        assert!(pages >= 12);
+    }
+}
+
+#[test]
+fn a_destination_without_documented_order_is_listed_whole_or_asked_about() {
+    // Enough objects for a listing of the destination to be worth making.
+    let names: Vec<String> = (0..100).map(|index| format!("tree/k{index:03}")).collect();
+    let source: Vec<Seed<'_>> = names
+        .iter()
+        .map(|name| ("data", name.as_str(), &b"contents"[..], &[][..]))
+        .collect();
+    let few: &[Seed<'static>] = &[
+        ("backup", "tree/k010", b"old", &[]),
+        ("backup", "tree/other", b"other", &[]),
+    ];
+    let many: Vec<String> = (0..50).map(|index| format!("tree/z{index:03}")).collect();
+    let many: Vec<Seed<'_>> = many
+        .iter()
+        .map(|name| ("backup", name.as_str(), &b"other"[..], &[][..]))
+        .collect();
+    let paged: &dyn Fn(&Store, &Store) = &|_, destination| {
+        destination.faults.lock().unwrap().page_size = Some(10);
+    };
+    let copy = |destination: &[Seed<'_>]| {
+        let mut copy = Copy::tree(Route::Relay, &[])
+            .onto(destination)
+            .prepared(paged)
+            .onto_an_undocumented_order();
+        copy.source = &source;
+        let copied = copy.run();
+        assert!(copied.output.status.success(), "{}", copied.text());
+        assert!(copied.planned_as_it_listed(), "{}", copied.text());
+        assert!(names
+            .iter()
+            .all(|name| copied.objects[name].0 == b"contents"));
+        copied
+    };
+    // A destination that a few requests list to its end shows which keys
+    // are absent, whatever order it lists in: none of them is asked about.
+    let copied = copy(few);
+    assert_eq!(copied.listings().len(), 2, "{:?}", copied.listings());
+    assert!(copied.heads().is_empty(), "{:?}", copied.heads());
+    assert!(copied
+        .listings()
+        .iter()
+        .all(|request| !request.query.contains_key("start-after")));
+    // One that takes more shows nothing: a key's place between two others
+    // means nothing there, so every key is asked about.
+    let copied = copy(&many);
+    assert_eq!(copied.listings().len(), 3, "{:?}", copied.listings());
+    assert_eq!(copied.heads().len(), 100);
+}
+
+#[test]
+fn a_fallback_after_copies_began_goes_on_into_the_destination_they_created() {
+    // The source returns its first key last, behind a continuation token
+    // that takes a while to answer: the first page's objects are copied
+    // before the key out of order shows.
+    let source: &[Seed<'static>] = &[
+        ("data", "tree/a", b"from a", &[]),
+        ("data", "tree/b", b"from b", &[]),
+        ("data", "tree/c", b"from c", &[]),
+        ("data", "tree/d", b"from d", &[]),
+    ];
+    let misordered: &dyn Fn(&Store, &Store) = &|source, _| {
+        let mut faults = source.faults.lock().unwrap();
+        faults.page_size = Some(2);
+        faults.first_listed_last = true;
+        faults.slow_continued_listing = Some(Duration::from_secs(3));
+    };
+    // The destination must be new: by the time the copy lists everything
+    // instead, the first objects have created it.
+    let arguments = [
+        "--from",
+        "src://data",
+        "--srcs-in",
+        "tree",
+        "--to",
+        "dst://backup",
+        "--into-new",
+        "fresh",
+    ];
+    let mut copy = Copy::new(Route::Relay, &arguments).prepared(misordered);
+    copy.source = source;
+    let copied = copy.run();
+    assert!(copied.output.status.success(), "{}", copied.text());
+    assert!(copied.planned_as_it_listed());
+    assert_eq!(
+        copied.text().matches("out of UTF-8 byte order").count(),
+        1,
+        "{}",
+        copied.text()
+    );
+    assert_eq!(copied.keys(), ["fresh/a", "fresh/b", "fresh/c", "fresh/d"]);
+    for key in ["a", "b", "c", "d"] {
+        assert_eq!(
+            copied.objects[&format!("fresh/{key}")].0,
+            format!("from {key}").as_bytes()
+        );
+    }
+    // No object was written twice: the two the first plan copied showed as
+    // unchanged to the second.
+    let written: Vec<&str> = copied
+        .destination
+        .iter()
+        .filter(|request| request.method == "PUT")
+        .map(|request| request.key.as_str())
+        .collect();
+    assert_eq!(written.len(), 4, "{written:?}");
+    let first: BTreeSet<&str> = written[..2].iter().copied().collect();
+    assert_eq!(first, BTreeSet::from(["fresh/b", "fresh/c"]), "{written:?}");
+    assert!(copied.text().contains(" 2 unchanged"), "{}", copied.text());
+}

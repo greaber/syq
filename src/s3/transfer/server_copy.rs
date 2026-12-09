@@ -114,7 +114,7 @@ fn same_contents(
     (etags && source.etag == old.etag) || quick_check
 }
 
-fn copy_destination_key(job: &Download) -> std::borrow::Cow<'_, str> {
+pub(super) fn copy_destination_key(job: &Download) -> std::borrow::Cow<'_, str> {
     if client::is_directory_marker(&job.key, job.size) {
         format!("{}/", job.path).into()
     } else {
@@ -198,7 +198,7 @@ enum CopyPreparation {
 }
 
 impl Engine {
-    fn copy_error(&self, error: anyhow::Error) -> anyhow::Error {
+    pub(super) fn copy_error(&self, error: anyhow::Error) -> anyhow::Error {
         if self.options.route.is_server_copy()
             && error
                 .downcast_ref::<client::RequestFailure>()
@@ -300,13 +300,23 @@ impl Engine {
     }
 
     pub(super) async fn server_copy(self: Arc<Self>) -> Result<()> {
-        self.clone()
-            .server_copy_inner()
-            .await
-            .map_err(|error| self.copy_error(error))
+        let copied = async {
+            // A copy that plans as it lists has nothing more to do, unless
+            // a store listed keys out of byte order.
+            let placed = match self.stream_copy().await? {
+                Some(streaming::Streamed::Done) => return Ok(()),
+                Some(streaming::Streamed::Unordered { placed }) => placed,
+                None => false,
+            };
+            self.clone().server_copy_inner(placed).await
+        }
+        .await;
+        copied.map_err(|error| self.copy_error(error))
     }
 
-    async fn server_copy_inner(self: Arc<Self>) -> Result<()> {
+    /// Copy between buckets from a plan listed first. `placed` when the
+    /// destination's placement has been checked already.
+    async fn server_copy_inner(self: Arc<Self>, placed: bool) -> Result<()> {
         let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
         let DownloadPlan {
             jobs: mut plan,
@@ -314,7 +324,9 @@ impl Engine {
             single_object,
             ..
         } = self.download_plan(&target).await?;
-        self.check_upload_placement(single_object).await?;
+        if !placed {
+            self.check_upload_placement(single_object).await?;
+        }
         self.discover_destination(&mut plan, &prune.scopes, copy_destination_key)
             .await?;
         let workers = self.object_workers(plan.iter().map(|p| p.size))?;
@@ -855,7 +867,11 @@ impl Engine {
         (request, object)
     }
 
-    async fn copy_object(&self, job: &mut Download, listed: Listed) -> Result<Option<u64>> {
+    pub(super) async fn copy_object(
+        &self,
+        job: &mut Download,
+        listed: Listed,
+    ) -> Result<Option<u64>> {
         let work = self.prepare_copy(job, listed).await?;
         self.execute_copy(job, work).await
     }

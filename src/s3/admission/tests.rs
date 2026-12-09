@@ -231,3 +231,74 @@ async fn objects_that_need_no_request_do_not_wait_for_the_request_limit() {
     // Ten requests, four at a time: three round trips.
     assert!(started.elapsed() <= Duration::from_millis(350));
 }
+
+#[tokio::test(start_paused = true)]
+async fn streamed_jobs_run_as_they_arrive_within_the_limit() {
+    let (sender, receiver) = tokio::sync::mpsc::channel(4);
+    let progress = Progress::default();
+    let done = Arc::new(AtomicUsize::new(0));
+    let feed = tokio::spawn(async move {
+        for job in 0..100 {
+            sender.send(job).await.unwrap();
+            // Jobs can arrive more slowly than they finish.
+            if job % 10 == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
+    let fixed = Concurrency {
+        objects: 3,
+        ready: usize::MAX,
+        requests: None,
+    };
+    parallel_stream(receiver, vec![1000, 1001], fixed, |_| {
+        let (progress, done) = (progress.clone(), done.clone());
+        async move {
+            progress.start();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            progress.finish();
+            done.fetch_add(1, SeqCst);
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    feed.await.unwrap();
+    assert_eq!(done.load(SeqCst), 102);
+    assert_eq!(progress.peak(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn streamed_jobs_stop_arriving_after_an_error() {
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    // Sends until told to stop, and says how many jobs were taken.
+    let feed = tokio::spawn(async move {
+        let mut sent = 0;
+        while sender.send(sent).await.is_ok() {
+            sent += 1;
+        }
+        sent
+    });
+    let started = Arc::new(AtomicUsize::new(0));
+    let fixed = Concurrency {
+        objects: 2,
+        ready: usize::MAX,
+        requests: None,
+    };
+    let result = parallel_stream(receiver, Vec::new(), fixed, |job: usize| {
+        let started = started.clone();
+        async move {
+            started.fetch_add(1, SeqCst);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            anyhow::ensure!(job != 5, "job failed");
+            Ok(())
+        }
+    })
+    .await;
+    assert_eq!(result.unwrap_err().to_string(), "job failed");
+    // The job in progress beside the one that failed finished, and none
+    // started after it; the sender was no more than the queue ahead.
+    let started = started.load(SeqCst);
+    assert!((6..=7).contains(&started), "{started} jobs started");
+    assert!(feed.await.unwrap() <= started + 2);
+}

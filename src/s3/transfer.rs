@@ -6,6 +6,7 @@ mod discovery;
 mod fast;
 mod pruning;
 mod server_copy;
+mod streaming;
 mod subtrees;
 mod upload_hashes;
 

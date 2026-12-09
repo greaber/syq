@@ -1,6 +1,7 @@
 //! ListObjectsV2 listings: `find` and `ls`, `map`, and copy, download and
 //! removal planning.
 pub(super) mod engine;
+pub(super) mod ordered;
 pub(super) mod pattern;
 #[cfg(test)]
 mod tests;
@@ -48,8 +49,19 @@ pub(super) fn lists_in_key_order(bucket: &str) -> bool {
 /// and every self-hosted or unrecognized endpoint.
 pub(super) fn lists_in_byte_order(endpoint: Option<&str>, bucket: &str) -> bool {
     general_purpose_bucket(bucket)
-        && endpoint
-            .is_none_or(|endpoint| aws_endpoint(endpoint) || (test_divides() && loopback(endpoint)))
+        && endpoint.is_none_or(|endpoint| aws_endpoint(endpoint) || test_divides_at(endpoint))
+}
+
+/// Whether a debug build takes the test server at `endpoint` to list in
+/// byte order: every loopback server ([`test_divides`]), or the one the
+/// variable names, for a copy between a store that does and one that does
+/// not.
+fn test_divides_at(endpoint: &str) -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_S3_DIVIDE_LISTINGS").is_some_and(|v| v == endpoint) {
+        return loopback(endpoint);
+    }
+    test_divides() && loopback(endpoint)
 }
 
 /// The test servers are not AWS. Debug builds let them divide listings: they
