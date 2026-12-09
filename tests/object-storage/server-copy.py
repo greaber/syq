@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Server-side copies in a disposable prefix, independently read back and checked."""
+import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
 import subprocess
 import urllib.error
+import urllib.parse
 import check as c
 
 
@@ -217,6 +220,46 @@ def check():
             terminal = json.loads(results.read_text().splitlines()[-1])
             assert terminal['files_transferred'] == copied, terminal
             results.unlink()
+        # The shards of a path, run in turn, copy what one copy does, and
+        # prune what the source lacks.
+        tree = c.PREFIX + '/shards'
+        names = ['a.txt', 'b/one', 'b/two', 'c/deep/file', 'd d/a space', 'e+plus', 'f/']
+        for name in names:
+            c.request('PUT', tree + '/' + name, b'' if name.endswith('/') else name.encode())
+        held = lambda path: sorted(key[len(path) + 1:] for key in c.listing(path + '/'))
+        sharded = c.PREFIX + '/sharded'
+        between = ['--from', remote, '--srcs-in', tree, '--to', remote]
+        for index in [1, 2, 3]:
+            c.run(between + ['--into', sharded, '--shard', f'{index}/3'])
+        assert held(sharded) == sorted(names), held(sharded)
+        c.request('PUT', sharded + '/stale/x', b'stale')
+        c.request('PUT', sharded + '/b/stale', b'stale')
+        for index in [1, 2, 3]:
+            c.run(between + ['--into', sharded, '--shard', f'{index}/3', '--prune'])
+        assert held(sharded) == sorted(names), held(sharded)
+        # An inventory names the keys in place of a listing: from a local
+        # manifest, and from one in the bucket, taken in two shards.
+        rows = ''.join(f'"{c.BUCKET}","{urllib.parse.quote_plus(tree + "/" + name)}"\n'
+                       for name in names)
+        data = gzip.compress(rows.encode())
+        manifest = lambda key: json.dumps({
+            'sourceBucket': c.BUCKET, 'fileFormat': 'CSV', 'fileSchema': 'Bucket, Key',
+            'files': [{'key': key, 'MD5checksum': hashlib.md5(data).hexdigest()}]}).encode()
+        local = root / 'inventory'
+        local.mkdir()
+        (local / 'data.csv.gz').write_bytes(data)
+        (local / 'manifest.json').write_bytes(manifest('data.csv.gz'))
+        inventoried = c.PREFIX + '/inventoried'
+        c.run(between + ['--into', inventoried, '--s3-inventory', local / 'manifest.json'])
+        assert held(inventoried) == sorted(names), held(inventoried)
+        stored = c.PREFIX + '/inventory'
+        c.request('PUT', stored + '/data.csv.gz', data)
+        c.request('PUT', stored + '/manifest.json', manifest(stored + '/data.csv.gz'))
+        inventoried += '-shards'
+        for index in [1, 2]:
+            c.run(between + ['--into', inventoried, '--shard', f'{index}/2',
+                             '--s3-inventory', f'{remote}/{stored}/manifest.json'])
+        assert held(inventoried) == sorted(names), held(inventoried)
         assert not c.listing(uploads=True), 'unfinished server copies remain'
         print('S3 server-copy checks passed', flush=True)
 
