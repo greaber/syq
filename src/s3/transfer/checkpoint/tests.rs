@@ -736,7 +736,7 @@ fn identities_keep_their_fields_apart() {
 
 #[test]
 fn watermark_probe_commits_a_real_wal_write() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::tempdir().unwrap();
     let id = b"watermark-wal-probe";
     {
         let first = reopen(dir.path(), id);
@@ -746,7 +746,9 @@ fn watermark_probe_commits_a_real_wal_write() {
         }));
     }
     let db = database(dir.path(), id);
-    let wal = std::path::PathBuf::from(format!("{}-wal", db.display()));
+    let mut wal_os = db.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = PathBuf::from(wal_os);
     let second = reopen(dir.path(), id);
     let before = std::fs::metadata(&wal).map_or(0, |m| m.len());
     let loaded = second.watermark().expect("watermark should load");
