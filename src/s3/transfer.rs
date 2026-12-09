@@ -2371,20 +2371,6 @@ impl Engine {
         });
         let selectors = mapping_selectors.chain(path_selectors);
         let matcher = crate::scan::build_ignore(&self.args.selection.ignore_lines)?;
-        let min = self
-            .args
-            .min_size
-            .as_deref()
-            .map(crate::cli::parse_size)
-            .transpose()?
-            .unwrap_or(0);
-        let max = self
-            .args
-            .max_size
-            .as_deref()
-            .map(crate::cli::parse_size)
-            .transpose()?
-            .unwrap_or(u64::MAX);
         let source_bucket = self
             .options
             .route
@@ -2621,11 +2607,6 @@ impl Engine {
                     && crate::scan::selected_file_is_ignored(matcher.as_ref(), key.as_bytes())
                 {
                     self.progress.paths_ignored.fetch_add(1, Relaxed);
-                    prune.protect(path.as_bytes());
-                    continue;
-                }
-                if !directory && (size < min || size > max) {
-                    self.progress.files_excluded.fetch_add(1, Relaxed);
                     prune.protect(path.as_bytes());
                     continue;
                 }

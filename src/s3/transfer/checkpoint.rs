@@ -819,6 +819,9 @@ fn identity(
     for line in &args.selection.ignore_lines {
         identity.field("ignore", line);
     }
+    // Only `syq rsync` takes size limits, and it copies to no bucket, so
+    // both are always absent. They stay in the identity, which a rerun must
+    // compute as the run that wrote the checkpoint did.
     identity.optional("min size", args.min_size.as_deref());
     identity.optional("max size", args.max_size.as_deref());
     identity.0.finalize().as_bytes().to_vec()

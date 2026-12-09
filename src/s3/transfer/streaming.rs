@@ -560,8 +560,8 @@ impl Engine {
                 Some(exact) => {
                     let (object, _) = &**exact;
                     let directory = client::is_directory_marker(&object.key, object.size);
-                    // A named object that the ignore rules or size limits
-                    // leave out is not copied onto anything.
+                    // A named object that the ignore rules leave out is not
+                    // copied onto anything.
                     if !directory && planner.leaves_out_named(object) {
                         continue;
                     }
@@ -856,8 +856,6 @@ struct Planner {
     sender: Option<mpsc::Sender<Work>>,
     target: String,
     matcher: Option<ignore::gitignore::Gitignore>,
-    min: u64,
-    max: u64,
     /// The ignored directory the source listing is in, counted once.
     subtrees: HashSet<String>,
     claims: Claims,
@@ -900,16 +898,8 @@ struct Planner {
 
 impl Planner {
     fn new(engine: Arc<Engine>, sender: mpsc::Sender<Work>, target: String) -> Result<Self> {
-        let size = |value: Option<&str>, default| {
-            value
-                .map(crate::cli::parse_size)
-                .transpose()
-                .map(|size| size.unwrap_or(default))
-        };
         Ok(Self {
             matcher: crate::scan::build_ignore(&engine.args.selection.ignore_lines)?,
-            min: size(engine.args.min_size.as_deref(), 0)?,
-            max: size(engine.args.max_size.as_deref(), u64::MAX)?,
             lookup: lookup::Lookup::new(engine.clone())?,
             engine,
             sender: Some(sender),
@@ -933,11 +923,9 @@ impl Planner {
         })
     }
 
-    /// Whether the ignore rules or size limits leave out a named file.
+    /// Whether the ignore rules leave out a named file.
     fn leaves_out_named(&self, object: &Object) -> bool {
         crate::scan::selected_file_is_ignored(self.matcher.as_ref(), object.key.as_bytes())
-            || object.size < self.min
-            || object.size > self.max
     }
 
     async fn run(&mut self, selectors: &[Selector], mut first: Option<Listing>) -> Result<()> {
@@ -1293,11 +1281,6 @@ impl Planner {
             && crate::scan::selected_file_is_ignored(self.matcher.as_ref(), entry.key.as_bytes())
         {
             progress.paths_ignored.fetch_add(1, Relaxed);
-            return Ok(Claim::None);
-        }
-        if !directory && (entry.size < self.min || entry.size > self.max) {
-            progress.files_excluded.fetch_add(1, Relaxed);
-            self.protect(selector, &relative_path);
             return Ok(Claim::None);
         }
         if path.is_empty() && !directory {

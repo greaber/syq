@@ -764,10 +764,6 @@ impl Mapping {
             progress.paths_ignored.fetch_add(1, Relaxed);
             return Ok(());
         }
-        if !directory && (size < planner.min || size > planner.max) {
-            progress.files_excluded.fetch_add(1, Relaxed);
-            return Ok(());
-        }
         if path.is_empty() && !directory {
             bail!("cannot replace the destination directory with an object");
         }

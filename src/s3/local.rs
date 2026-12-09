@@ -291,18 +291,6 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
         _ => bail!("source base is not a directory"),
     };
     let matcher = crate::scan::build_ignore(&args.selection.ignore_lines)?;
-    let min = args
-        .min_size
-        .as_deref()
-        .map(crate::cli::parse_size)
-        .transpose()?
-        .unwrap_or(0);
-    let max = args
-        .max_size
-        .as_deref()
-        .map(crate::cli::parse_size)
-        .transpose()?
-        .unwrap_or(u64::MAX);
     let mut selectors = Vec::new();
     if args.mapping.path.is_some() {
         let manifest = crate::mapping::load(args)?;
@@ -472,18 +460,11 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                 }
                 continue;
             }
-            if source.kind() == ObjectKind::File
-                && (!source.meta.is_file() || source.meta.len < min || source.meta.len > max)
-            {
-                if !source.meta.is_file() {
-                    bail!(
-                        "special files cannot be uploaded to S3: {:?}",
-                        OsStr::from_bytes(&source.label)
-                    );
-                }
-                excluded += 1;
-                prune.protect(source.key.as_bytes());
-                continue;
+            if source.kind() == ObjectKind::File && !source.meta.is_file() {
+                bail!(
+                    "special files cannot be uploaded to S3: {:?}",
+                    OsStr::from_bytes(&source.label)
+                );
             }
             if args.delete {
                 if source.kind() == ObjectKind::Dir {
