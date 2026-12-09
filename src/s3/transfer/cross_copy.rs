@@ -678,13 +678,20 @@ impl Engine {
             Err(stopped) => {
                 // A saved upload stays for a rerun that could go on with
                 // it: after a cancellation, or a failure that may pass.
-                let resumable =
-                    row.is_some() && (stopped.transient || self.cancelled.load(Relaxed));
-                if !resumable {
+                let cancelled = self.cancelled.load(Relaxed);
+                if row.is_none() || !(stopped.transient || cancelled) {
                     self.discard_relay(&relay.key, &upload_id, checkpoints, row)
                         .await;
+                    return Err(stopped.error);
                 }
-                Err(stopped.error)
+                // A cancelled copy says once that a rerun continues it.
+                Err(if cancelled {
+                    stopped.error
+                } else {
+                    stopped.error.context(
+                        "the unfinished multipart upload stays at the destination; rerun the command to resume it",
+                    )
+                })
             }
         }
     }
@@ -916,7 +923,7 @@ impl Engine {
                 }
                 Err(error) if retryable(&error) || self.cancelled.load(Relaxed) => {
                     return Err(error.into_service_error())
-                        .context("list the parts of an unfinished multipart upload")
+                        .context("list the parts of an unfinished multipart upload; rerun the command to resume it")
                 }
                 // Such as a policy that lets this copy upload parts but not
                 // list them: no rerun could go on with the upload.

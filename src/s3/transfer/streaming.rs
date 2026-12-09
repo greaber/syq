@@ -26,6 +26,10 @@
 //! list everything first. So does a copy whose store turns out to list keys
 //! out of byte order before any object's copy has begun; one that has begun
 //! stops ([`Started`]).
+//!
+//! A copy of one prefix that does not prune also saves how far it has come:
+//! the key up to which every job has finished, which a rerun starts its
+//! listing after ([`watermark`]).
 use super::super::listing::{
     self,
     ordered::{Listing, Misordered, Object as Key},

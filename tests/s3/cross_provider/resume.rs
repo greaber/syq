@@ -366,11 +366,13 @@ fn a_failure_that_may_pass_keeps_the_upload_for_a_rerun() {
         .capture_output()
         .unwrap();
     assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
-    assert!(
-        output_text(&output).contains("upload part 2"),
-        "{}",
-        output_text(&output)
-    );
+    for said in ["upload part 2", "rerun the command to resume it"] {
+        assert!(
+            output_text(&output).contains(said),
+            "{}",
+            output_text(&output)
+        );
+    }
     assert!(destination.state.lock().unwrap().aborted.is_empty());
     let (_, held) = unfinished(&destination);
     assert!(held.contains(&1) && !held.contains(&2), "{held:?}");

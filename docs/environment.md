@@ -56,6 +56,7 @@ shell itself, run `eval "$(tmux show-environment -s SSH_AUTH_SOCK)"`.
 |---|---|
 | `~/.cache/syq/tuning.history-v1.sqlite` | Tuning timelines and filesystem startup hints |
 | `~/.cache/syq/completion-endpoints.json` | Hosts offered by completion |
+| `~/.cache/syq/s3/` | Records of interrupted [object storage](object-storage.md#filesystem-differences) uploads, downloads and bucket copies, which a rerun resumes from |
 | `~/.config/syq/persistence.json`, `receive.json` | Persistence setting and receiving profiles |
 | `~/.config/syq/auth-from.json` | Choices saved with [`syq persist auth-from`](commands/persist.md#syq-persist-auth-from) |
 | `~/.config/syq/account-permissions-v1.json` | [Account permissions](persistence-reference.md#account-permissions) you chose to remember |

@@ -162,6 +162,22 @@ fn a_database_with_nothing_to_resume_is_removed_when_the_copy_ends() {
 }
 
 #[test]
+fn an_empty_file_left_by_a_copy_killed_as_it_started_becomes_the_database() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let directory = temp.path().join("cache");
+    drop(Checkpoints::open_at(directory.clone(), b"copy").unwrap());
+    let path = database(&directory, b"copy");
+    std::fs::write(&path, b"").unwrap();
+    let checkpoints = reopen(&directory, b"copy");
+    assert!(checkpoints.save_upload("s", "d", &upload()).is_some());
+    drop(checkpoints);
+    assert_eq!(
+        reopen(&directory, b"copy").upload("s", "d").unwrap().1,
+        upload()
+    );
+}
+
+#[test]
 fn the_cache_and_every_file_of_the_database_are_private() {
     let temp = crate::test_support::tempdir().unwrap();
     let directory = temp.path().join("cache/syq/s3");
