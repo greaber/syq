@@ -299,9 +299,7 @@ impl<W: Write> Mapping<'_, W> {
             .zip(checked.iter_mut())
         {
             match checked {
-                Checked::Object(output) => {
-                    self.object(source, destination, output, &mut claims)?
-                }
+                Checked::Object(output) => self.object(source, destination, output, &mut claims)?,
                 Checked::Prefix(prefix, first) => {
                     let first = first.take();
                     self.prefix(source, destination, prefix, first, ordered, &mut claims)
@@ -428,7 +426,10 @@ impl<W: Write> Mapping<'_, W> {
                     )
                 });
             Keys::Ordered {
-                page: first.map(|page| page.entries).unwrap_or_default().into_iter(),
+                page: first
+                    .map(|page| page.entries)
+                    .unwrap_or_default()
+                    .into_iter(),
                 rest,
             }
         } else {
@@ -586,8 +587,16 @@ mod tests {
             ("c/", "c", true),
             ("c/d", "c/d", true),
         ] {
-            assert_eq!(ordered.claim(relative, path, path.as_bytes()), new, "{relative}");
-            assert_eq!(all.claim(relative, path, path.as_bytes()), new, "{relative}");
+            assert_eq!(
+                ordered.claim(relative, path, path.as_bytes()),
+                new,
+                "{relative}"
+            );
+            assert_eq!(
+                all.claim(relative, path, path.as_bytes()),
+                new,
+                "{relative}"
+            );
         }
         // Only the claims that start the last key are still held.
         let Claims::Ordered(held) = ordered else {

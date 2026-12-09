@@ -610,6 +610,64 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_takes_one_entry_at_a_time_and_carries_what_a_copy_plans_from() {
+        let sized = r#"{"src":{"encoding":"utf-8","value":"a"},"dst":{"encoding":"utf-8","value":"b"},"size":7,"mtime":3,"s3_last_modified":1700000000}"#;
+        let parsed = parse_manifest_entry(sized).unwrap();
+        assert_eq!(
+            (parsed.size, parsed.s3_last_modified),
+            (Some(7), Some(1700000000))
+        );
+        let plain = parse_manifest_entry(entry("a", "b").trim_end()).unwrap();
+        assert_eq!((plain.size, plain.s3_last_modified), (None, None));
+
+        // Blank lines and either line ending are passed over; a last line
+        // needs no newline.
+        let text = format!("\n{}\r\n\r\n{sized}", entry("a", "c").trim_end());
+        let mut reader = Reader::new(std::io::Cursor::new(text.as_bytes()));
+        let (line, first) = reader.next().unwrap().unwrap();
+        assert_eq!((line, first.dst.as_slice()), (2, &b"c"[..]));
+        let (line, second) = reader.next().unwrap().unwrap();
+        assert_eq!((line, second.size), (4, Some(7)));
+        assert!(reader.next().unwrap().is_none());
+        assert_eq!(reader.bytes, text.len() as u64);
+
+        let mut reader = Reader::new(std::io::Cursor::new(&b"\n{\n"[..]));
+        let error = reader.next().unwrap_err().to_string();
+        assert!(error.starts_with("--mapping line 2: "), "{error}");
+        let mut reader = Reader::new(std::io::Cursor::new(&b"\xff\n"[..]));
+        assert_eq!(
+            reader.next().unwrap_err().to_string(),
+            "--mapping line 1: line is not valid UTF-8"
+        );
+    }
+
+    #[test]
+    fn a_reader_holds_no_line_longer_than_a_chunk() {
+        // A line of exactly the limit, its newline included, is read.
+        let base = entry("s", "d");
+        let base = base.trim_end();
+        let fits = format!("{base}{}\n", " ".repeat(CHUNK_BYTES - base.len() - 1));
+        assert_eq!(fits.len(), CHUNK_BYTES);
+        let mut reader = Reader::new(std::io::Cursor::new(fits.as_bytes()));
+        assert!(reader.next().unwrap().is_some());
+        // One byte more is refused, and input that never ends a line is
+        // refused once that much of it has been read.
+        let long = format!("{base}{}\n", " ".repeat(CHUNK_BYTES - base.len()));
+        let mut reader = Reader::new(std::io::Cursor::new(long.as_bytes()));
+        assert_eq!(
+            reader.next().unwrap_err().to_string(),
+            "--mapping line 1: line exceeds 1 MiB"
+        );
+        let endless = std::io::BufReader::new(std::io::repeat(b'x'));
+        let mut reader = Reader::new(endless);
+        assert_eq!(
+            reader.next().unwrap_err().to_string(),
+            "--mapping line 1: line exceeds 1 MiB"
+        );
+        assert!(reader.line.capacity() <= 4 * CHUNK_BYTES);
+    }
+
+    #[test]
     fn mapping_preflight_mirrors_receiver_bounds_with_line_numbers() {
         for contents in [
             "\n".to_owned() + &entry("a", &"d".repeat(crate::delegation::MAX_PATH_BYTES + 1)),

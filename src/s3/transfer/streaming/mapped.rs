@@ -217,11 +217,7 @@ fn read_once(
 
 /// Read the copy's mapping and hand its entries to `send`, which waits
 /// while the plan has as many as it takes ahead.
-fn read(
-    args: &Args,
-    cancelled: &AtomicBool,
-    send: impl FnMut(Read) -> Result<()>,
-) -> Result<()> {
+fn read(args: &Args, cancelled: &AtomicBool, send: impl FnMut(Read) -> Result<()>) -> Result<()> {
     let path = args.mapping.path.as_deref().context("missing mapping")?;
     if path == b"-" {
         return read_once(std::io::stdin().lock(), window(), cancelled, send);
@@ -523,10 +519,7 @@ impl Engine {
 
     /// The next entry the reader hands over, unless the copy is cancelled
     /// first: the reader may wait long for a mapping's next line.
-    async fn next_entry(
-        &self,
-        entries: &mut mpsc::Receiver<Result<Read>>,
-    ) -> Option<Result<Read>> {
+    async fn next_entry(&self, entries: &mut mpsc::Receiver<Result<Read>>) -> Option<Result<Read>> {
         let cancelled = self.cancel_wake.notified();
         tokio::pin!(cancelled);
         // Register before checking the flag so a concurrent signal cannot be lost.
@@ -705,8 +698,7 @@ impl Mapping {
         self.recent
             .claim(&key, &path, directory, self.same_bucket)?;
         let expressions = &engine.args.selection.expressions;
-        let (mut expression_path, mut expression_destination_path) =
-            (String::new(), String::new());
+        let (mut expression_path, mut expression_destination_path) = (String::new(), String::new());
         if expressions.active() {
             expression_destination_path = path
                 .strip_prefix(self.target.as_str())

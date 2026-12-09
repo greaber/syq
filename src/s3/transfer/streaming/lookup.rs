@@ -145,7 +145,9 @@ impl Lookup {
             Mode::Whole => self.whole(planned).await?,
             Mode::Follow => {
                 let mut follower = Follower::new(self.prefix.clone());
-                follower.any_order = self.started.is_some();
+                if self.started.is_some() {
+                    follower = follower.in_any_order();
+                }
                 State::Following(Box::new(follower))
             }
         };
@@ -367,6 +369,12 @@ impl Follower {
             unordered: false,
             any_order: false,
         }
+    }
+
+    /// Keys are asked about in any order, as a mapping lists them.
+    pub(super) fn in_any_order(mut self) -> Self {
+        self.any_order = true;
+        self
     }
 
     pub(super) fn restart(&mut self) {

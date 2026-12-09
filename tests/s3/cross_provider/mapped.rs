@@ -99,7 +99,10 @@ fn sized(path: &str, size: u64) -> String {
 
 /// A mapping of [`FILES`] with their sizes.
 fn sizes() -> String {
-    SIZES.iter().map(|(path, size)| sized(path, *size)).collect()
+    SIZES
+        .iter()
+        .map(|(path, size)| sized(path, *size))
+        .collect()
 }
 
 /// The two ends of a copy from the `data` bucket's `tree` to the `backup`
@@ -451,7 +454,10 @@ fn entries_with_sizes_are_planned_without_asking_the_source() {
             assert_eq!(ends.copied(), files_copied(), "{route:?} {stdin}");
             let asked = ends.asked_of_source();
             assert!(!asked.iter().any(lists), "{route:?}: {asked:?}");
-            let keys: Vec<String> = SIZES.iter().map(|(path, _)| format!("tree/{path}")).collect();
+            let keys: Vec<String> = SIZES
+                .iter()
+                .map(|(path, _)| format!("tree/{path}"))
+                .collect();
             match route {
                 // The first GET of each object brings what a HEAD would.
                 Route::Relay => {
@@ -483,7 +489,14 @@ fn entries_with_sizes_are_planned_without_asking_the_source() {
             };
             let output = plain
                 .command()
-                .args(["cp", "--no-progress", "--from", "src://data/tree", "--to", to])
+                .args([
+                    "cp",
+                    "--no-progress",
+                    "--from",
+                    "src://data/tree",
+                    "--to",
+                    to,
+                ])
                 .capture_output()
                 .unwrap();
             assert!(output.status.success(), "{}", output_text(&output));
@@ -514,7 +527,14 @@ fn a_mapping_made_first_and_split_in_two_copies_what_one_copy_does() {
         };
         let output = plain
             .command()
-            .args(["cp", "--no-progress", "--from", "src://data/tree", "--to", to])
+            .args([
+                "cp",
+                "--no-progress",
+                "--from",
+                "src://data/tree",
+                "--to",
+                to,
+            ])
             .capture_output()
             .unwrap();
         assert!(output.status.success(), "{}", output_text(&output));
@@ -612,7 +632,13 @@ fn an_object_that_now_takes_parts_or_no_longer_does_is_copied_as_it_is_now() {
     };
     let output = copy(&sized("big.bin", 5));
     assert!(output.status.success(), "{}", output_text(&output));
-    assert!(ends.destination.object("backup", "logs/big.bin").unwrap().body == big);
+    assert!(
+        ends.destination
+            .object("backup", "logs/big.bin")
+            .unwrap()
+            .body
+            == big
+    );
     assert_eq!(heads(&ends.asked_of_source()), ["logs/big.bin"]);
     assert!(ends
         .destination
@@ -629,7 +655,10 @@ fn an_object_that_now_takes_parts_or_no_longer_does_is_copied_as_it_is_now() {
         let output = copy(&sized("big.bin", BIG as u64));
         assert!(output.status.success(), "{}", output_text(&output));
         assert_eq!(
-            ends.destination.object("backup", "logs/big.bin").unwrap().body,
+            ends.destination
+                .object("backup", "logs/big.bin")
+                .unwrap()
+                .body,
             now
         );
         assert_eq!(heads(&ends.asked_of_source()), ["logs/big.bin"]);
@@ -660,7 +689,9 @@ fn a_missing_object_or_another_kind_fails_its_entry_and_the_others_copy() {
                 "{route:?}: {text}"
             );
             assert!(
-                text.contains("S3 tree/as-dir: --mapping line 10: S3 source type does not match mapping"),
+                text.contains(
+                    "S3 tree/as-dir: --mapping line 10: S3 source type does not match mapping"
+                ),
                 "{route:?}: {text}"
             );
             assert!(text.contains("S3 tree/gone: "), "{route:?}: {text}");
@@ -685,7 +716,9 @@ fn a_source_that_refuses_the_copy_stops_it_after_its_first_objects() {
             .map(|index| (format!("tree/f{index:03}"), b"x".to_vec()))
             .collect();
         let ends = Ends::new(route, temp.path(), &seeds(&objects), &[]);
-        let mapping: String = (0..400).map(|index| sized(&format!("f{index:03}"), 1)).collect();
+        let mapping: String = (0..400)
+            .map(|index| sized(&format!("f{index:03}"), 1))
+            .collect();
         std::fs::write(temp.path().join("mapping.ndjson"), &mapping).unwrap();
         // The source's key is not the one it accepts. One service refuses
         // a listing of the destination too, which stops the copy at once:
@@ -716,7 +749,9 @@ fn a_source_that_refuses_the_copy_stops_it_after_its_first_objects() {
         assert!(ends.copied().is_empty());
 
         // A mapping of fewer objects than that fails each of them.
-        let few: String = (0..5).map(|index| sized(&format!("f{index:03}"), 1)).collect();
+        let few: String = (0..5)
+            .map(|index| sized(&format!("f{index:03}"), 1))
+            .collect();
         std::fs::write(temp.path().join("few.ndjson"), few).unwrap();
         let output = refused("few.ndjson");
         let text = output_text(&output);
@@ -1027,7 +1062,10 @@ fn the_mapping_is_read_no_further_ahead_than_the_copy_has_room_for() {
         before = now;
     }
     let read = written.load(Ordering::SeqCst);
-    assert!(read < total / 4, "{read} of {total} entries were read ahead");
+    assert!(
+        read < total / 4,
+        "{read} of {total} entries were read ahead"
+    );
     assert!(child.try_wait().unwrap().is_none());
     // Interrupted, the copy stops though the mapping has not ended.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
@@ -1100,9 +1138,18 @@ fn a_multipart_upload_goes_on_in_a_rerun_of_the_mapping() {
     let output = copy().capture_output().unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
     assert!(planned_as_it_read(&output));
-    assert!(ends.destination.object("backup", "logs/big.bin").unwrap().body == big);
+    assert!(
+        ends.destination
+            .object("backup", "logs/big.bin")
+            .unwrap()
+            .body
+            == big
+    );
     assert_eq!(
-        ends.destination.object("backup", "logs/a.txt").unwrap().body,
+        ends.destination
+            .object("backup", "logs/a.txt")
+            .unwrap()
+            .body,
         b"alpha"
     );
     // The upload goes on: no other begins, and the first part is neither
