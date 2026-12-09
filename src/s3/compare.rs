@@ -249,7 +249,7 @@ impl Stored {
             let mut bytes = Vec::with_capacity(len as usize);
             let mut retry_error = None;
             loop {
-                match tokio::time::timeout(client::BODY_IDLE_TIMEOUT, reply.body.try_next()).await {
+                match client::body_read(reply.body.try_next()).await {
                     Ok(Ok(Some(chunk))) => {
                         ensure!(
                             chunk.len() <= len as usize - bytes.len(),
@@ -262,12 +262,8 @@ impl Stored {
                         retry_error = Some(anyhow::Error::from(error));
                         break;
                     }
-                    Err(_) => {
-                        retry_error = Some(anyhow::anyhow!(
-                            "S3 response body stalled for {}s without receiving data: {:?}",
-                            client::BODY_IDLE_TIMEOUT.as_secs(),
-                            self.object.key
-                        ));
+                    Err(stalled) => {
+                        retry_error = Some(anyhow::anyhow!("{stalled}: {:?}", self.object.key));
                         break;
                     }
                 }

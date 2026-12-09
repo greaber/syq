@@ -103,6 +103,31 @@ pub(super) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// stream early whitespace keepalives.
 pub(super) const LONG_RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// A response body gave no data for [`BODY_IDLE_TIMEOUT`].
+#[derive(Debug)]
+pub(super) struct BodyStalled;
+impl std::fmt::Display for BodyStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "S3 response body stalled for {}s without receiving data",
+            BODY_IDLE_TIMEOUT.as_secs()
+        )
+    }
+}
+impl std::error::Error for BodyStalled {}
+
+/// Await `read`, one read of a response body, for at most
+/// [`BODY_IDLE_TIMEOUT`]. The limit is on each read, so a body that keeps
+/// arriving may take any time in all.
+pub(super) async fn body_read<F: std::future::Future>(
+    read: F,
+) -> std::result::Result<F::Output, BodyStalled> {
+    tokio::time::timeout(BODY_IDLE_TIMEOUT, read)
+        .await
+        .map_err(|_| BodyStalled)
+}
+
 /// Default per-request timeouts: bounded connection setup and header wait, with
 /// no total operation duration deadline so slow links making steady progress
 /// can still finish.

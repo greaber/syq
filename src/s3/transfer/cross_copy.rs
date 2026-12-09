@@ -195,15 +195,7 @@ pub(super) fn relay_metadata(
 /// failing as soon as it holds more.
 async fn read_body(mut body: ByteStream, length: u64) -> Result<bytes::Bytes> {
     let mut buffer = Vec::with_capacity(length as usize);
-    while let Some(chunk) = tokio::time::timeout(client::BODY_IDLE_TIMEOUT, body.try_next())
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "S3 GET response body stalled for {}s without receiving data",
-                client::BODY_IDLE_TIMEOUT.as_secs()
-            )
-        })??
-    {
+    while let Some(chunk) = client::body_read(body.try_next()).await?? {
         anyhow::ensure!(
             buffer.len() + chunk.len() <= length as usize,
             "S3 GET returned more than the {length} bytes it announced"

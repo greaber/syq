@@ -575,19 +575,6 @@ impl std::fmt::Display for SlowRead {
 }
 impl std::error::Error for SlowRead {}
 
-#[derive(Debug)]
-struct StalledRead;
-impl std::fmt::Display for StalledRead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "S3 response stalled for {}s without progress",
-            client::BODY_IDLE_TIMEOUT.as_secs()
-        )
-    }
-}
-impl std::error::Error for StalledRead {}
-
 // Keep a pending network wait alive across 1-second peer-recovery ticks, and
 // fail if no progress arrives within `BODY_IDLE_TIMEOUT`. A recovery discards
 // that unfinished read; only previously processed bytes, their hash and the
@@ -602,7 +589,7 @@ async fn read_body<F: std::future::Future>(
     loop {
         let remaining = client::BODY_IDLE_TIMEOUT.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            return Err(StalledRead.into());
+            return Err(client::BodyStalled.into());
         }
         let tick = remaining.min(Duration::from_secs(1));
         match tokio::time::timeout(tick, &mut read).await {
@@ -613,7 +600,7 @@ async fn read_body<F: std::future::Future>(
             Err(_) => {
                 let elapsed = started.elapsed();
                 anyhow::ensure!(!recover(*waited + elapsed), SlowRead);
-                anyhow::ensure!(elapsed < client::BODY_IDLE_TIMEOUT, StalledRead);
+                anyhow::ensure!(elapsed < client::BODY_IDLE_TIMEOUT, client::BodyStalled);
             }
         }
     }

@@ -4298,14 +4298,7 @@ impl Engine {
     }
 }
 async fn next_body_chunk(body: &mut ByteStream) -> Result<Option<bytes::Bytes>> {
-    match tokio::time::timeout(client::BODY_IDLE_TIMEOUT, body.next()).await {
-        Ok(Some(chunk)) => Ok(Some(chunk?)),
-        Ok(None) => Ok(None),
-        Err(_) => bail!(
-            "S3 response body stalled for {}s without receiving data",
-            client::BODY_IDLE_TIMEOUT.as_secs()
-        ),
-    }
+    Ok(client::body_read(body.next()).await?.transpose()?)
 }
 /// The source object is not the size the copy planned it with. An object
 /// whose size was a mapping's word for it is looked up and copied as it is
