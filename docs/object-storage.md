@@ -333,10 +333,11 @@ An entry that gives the object's `size`, and no `kind`, is planned from the
 mapping alone. Syq sends the source nothing about that object until it copies
 it, and then only what a copy that lists the prefix sends: the GET that reads
 it for a [copy between services](#copy-between-services), or one HEAD and the
-copy request inside one service. `--where` tests of size and S3 modification
-time use the entry's `size` and `s3_last_modified`. An entry without `size`,
-or with `kind`, costs one HEAD when it is planned, and a second when no
-object has its name and syq looks for a directory marker.
+copy request inside one service. `--min-size`, `--max-size`, and `--where`
+tests of size and S3 modification time use the entry's `size` and
+`s3_last_modified`. An entry without `size`, or with `kind`, costs one HEAD
+when it is planned, and a second when no object has its name and syq looks
+for a directory marker.
 
 A mapping can be older than the objects it names. An object that no longer
 has the size its entry gives is looked up and copied as it is now. One that
