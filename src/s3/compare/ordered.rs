@@ -19,7 +19,7 @@ pub(super) struct Pages {
     parts: VecDeque<Part>,
 }
 
-pub(super) async fn pages(store: &listing::S3<'_>, prefix: &str) -> Result<Pages> {
+pub(super) async fn pages(store: &listing::S3, prefix: &str) -> Result<Pages> {
     let mut page = engine::read(store, prefix, false, None).await?;
     // Two-page prefixes need just their continuation, with no shard probes.
     if let Some(token) = page.next.take() {
@@ -68,13 +68,13 @@ pub(super) async fn pages(store: &listing::S3<'_>, prefix: &str) -> Result<Pages
         lower = upper.clone();
         let initial = start.is_none().then(|| token.clone());
         let client = store.client.clone();
-        let bucket = store.bucket.to_owned();
+        let bucket = store.bucket.clone();
         let prefix = prefix.to_owned();
         let (tx, receiver) = mpsc::channel(1);
         let task = tokio::spawn(async move {
             let store = listing::S3 {
                 client,
-                bucket: &bucket,
+                bucket,
                 divides: true,
             };
             let mut cursor = initial;

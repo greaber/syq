@@ -45,15 +45,34 @@ pub(crate) fn host_bucket(host: &str) -> Option<(&str, &str)> {
     split(host)
 }
 
-/// Whether two endpoints reach the same storage service, so that buckets
-/// of the same name behind two prefixes are one bucket. No endpoint means
-/// AWS, as does an AWS S3 endpoint URL: bucket names are unique across AWS.
+/// What a client's requests reach: the endpoint URL it was given, if any,
+/// and the region it signs for, when that is known.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Reached<'a> {
+    pub endpoint: Option<&'a str>,
+    pub region: Option<&'a str>,
+}
+
+/// Whether two clients reach the same storage service, so that buckets of
+/// the same name behind two prefixes are one bucket. No endpoint means AWS,
+/// as does an AWS S3 endpoint URL ([`super::aws::endpoint`]): a bucket name
+/// is one bucket throughout an AWS partition, whichever of its endpoints a
+/// request goes to. The URL names the partition; without one the region
+/// does, and without a region either the client may reach any partition.
 /// Other URLs match when their scheme, host, port and path do.
-pub(crate) fn same_storage(a: Option<&str>, b: Option<&str>) -> bool {
-    fn service(endpoint: Option<&str>) -> Option<String> {
-        let endpoint = endpoint?;
+pub(crate) fn same_storage(a: Reached, b: Reached) -> bool {
+    #[derive(PartialEq)]
+    enum Service {
+        /// AWS, in this partition when it is known.
+        Aws(Option<super::aws::Partition>),
+        Other(String),
+    }
+    fn service(reached: Reached) -> Service {
+        let Some(endpoint) = reached.endpoint else {
+            return Service::Aws(reached.region.map(super::aws::Partition::of_region));
+        };
         let Ok(url) = url::Url::parse(endpoint) else {
-            return Some(endpoint.to_owned());
+            return Service::Other(endpoint.to_owned());
         };
         // A fully qualified name's final dot names the same host.
         let host = url
@@ -61,19 +80,21 @@ pub(crate) fn same_storage(a: Option<&str>, b: Option<&str>) -> bool {
             .unwrap_or_default()
             .trim_end_matches('.')
             .to_ascii_lowercase();
-        let aws = host == "s3.amazonaws.com"
-            || (host.ends_with(".amazonaws.com")
-                && (host.starts_with("s3.") || host.starts_with("s3-")));
-        (!aws).then(|| {
-            format!(
+        match super::aws::endpoint(&host) {
+            Some(aws) => Service::Aws(Some(aws.partition)),
+            None => Service::Other(format!(
                 "{}://{host}:{}{}",
                 url.scheme(),
                 url.port_or_known_default().unwrap_or_default(),
                 url.path().trim_end_matches('/')
-            )
-        })
+            )),
+        }
     }
-    service(a) == service(b)
+    match (service(a), service(b)) {
+        // A client that may reach any partition may reach the other's.
+        (Service::Aws(a), Service::Aws(b)) => a.is_none() || b.is_none() || a == b,
+        (a, b) => a == b,
+    }
 }
 
 /// `PREFIX://BUCKET[/PATH]`, as given to `--from`, `--to` or `--on`.

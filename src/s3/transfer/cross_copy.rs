@@ -195,15 +195,7 @@ pub(super) fn relay_metadata(
 /// failing as soon as it holds more.
 async fn read_body(mut body: ByteStream, length: u64) -> Result<bytes::Bytes> {
     let mut buffer = Vec::with_capacity(length as usize);
-    while let Some(chunk) = tokio::time::timeout(client::BODY_IDLE_TIMEOUT, body.try_next())
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "S3 GET response body stalled for {}s without receiving data",
-                client::BODY_IDLE_TIMEOUT.as_secs()
-            )
-        })??
-    {
+    while let Some(chunk) = client::body_read(body.try_next()).await?? {
         anyhow::ensure!(
             buffer.len() + chunk.len() <= length as usize,
             "S3 GET returned more than the {length} bytes it announced"
@@ -313,6 +305,25 @@ impl Engine {
             Some(source) => source.options.endpoint.as_deref(),
             None => self.options.endpoint.as_deref(),
         }
+    }
+
+    /// Whether the copy's source and destination are one storage service,
+    /// so that buckets of one name are one bucket. A copy within a prefix
+    /// has one client. Between two prefixes, the clients know the endpoints
+    /// they actually reach and the regions they sign for.
+    pub(super) fn same_storage_service(&self) -> bool {
+        fn reached<'a>(client: &'a Client, endpoint: Option<&'a str>) -> Reached<'a> {
+            Reached {
+                endpoint,
+                region: client.config().region().map(AsRef::as_ref),
+            }
+        }
+        use crate::s3::prefix::{same_storage, Reached};
+        self.options.route.is_server_copy()
+            || same_storage(
+                reached(self.source_client(), self.source_endpoint()),
+                reached(&self.client, self.options.endpoint.as_deref()),
+            )
     }
 
     /// The request limit that the source's requests share.

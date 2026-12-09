@@ -86,7 +86,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
             }
             let store = listing::S3 {
                 client: client.clone(),
-                bucket: &storage.bucket,
+                bucket: storage.bucket.as_str().into(),
                 divides: listing::lists_in_byte_order(storage.endpoint.as_deref(), &storage.bucket),
             };
             // Find every root before writing anything, so that a missing
@@ -160,7 +160,7 @@ fn directory_prefix(key: &str) -> String {
 /// A store that lists only prefixes ending with `/` finds the object in a
 /// listing of the directory that holds it, which can take many requests, so
 /// there the directory is looked for first and is chosen if it holds keys.
-pub(super) async fn resolve(store: &listing::S3<'_>, base: &str, path: &[u8]) -> Result<Root> {
+pub(super) async fn resolve(store: &listing::S3, base: &str, path: &[u8]) -> Result<Root> {
     let display = crate::native_find::root_display(path).to_vec();
     if display.is_empty() {
         return Ok(Root::Directory {
@@ -201,7 +201,7 @@ pub(super) async fn resolve(store: &listing::S3<'_>, base: &str, path: &[u8]) ->
 }
 
 /// Whether any key starts with `prefix`, which ends with `/`.
-pub(super) async fn holds_keys(store: &listing::S3<'_>, prefix: &str) -> Result<bool> {
+pub(super) async fn holds_keys(store: &listing::S3, prefix: &str) -> Result<bool> {
     let mut page = store.first_key(prefix).await?;
     while page.entries.is_empty() {
         let Some(token) = page.next.take() else {
@@ -222,7 +222,7 @@ fn denied(error: &anyhow::Error) -> bool {
 struct Finder<'a, W> {
     client: &'a aws_sdk_s3::Client,
     bucket: &'a str,
-    store: &'a listing::S3<'a>,
+    store: &'a listing::S3,
     matches: RefCell<Matches>,
     policy: Policy,
     directories: bool,

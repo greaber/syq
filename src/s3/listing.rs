@@ -13,9 +13,10 @@ use pattern::Pattern;
 
 /// ListObjectsV2 pages for every S3 listing: `find` and `ls`, `map`, and
 /// copy, download and removal planning.
-pub(super) struct S3<'a> {
+pub(super) struct S3 {
     pub(super) client: aws_sdk_s3::Client,
-    pub(super) bucket: &'a str,
+    /// Owned, so that a listing can run as a task.
+    pub(super) bucket: std::sync::Arc<str>,
     /// Whether listings may be divided into parts: [`lists_in_byte_order`]
     /// for the endpoint the client uses and this bucket.
     pub(super) divides: bool,
@@ -111,13 +112,10 @@ fn general_purpose_bucket(bucket: &str) -> bool {
 }
 
 /// Whether `endpoint` is the base URL of an AWS S3 endpoint for general
-/// purpose buckets, which the client addresses path-style: global, regional,
-/// legacy dash-regional, dual-stack and FIPS endpoints in the AWS and China
-/// partitions (https://docs.aws.amazon.com/general/latest/gr/s3.html), and
-/// the bucket role of a VPC interface endpoint
-/// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/privatelink-interface-endpoints.html).
-/// Hosts that already name a bucket, access points, Object Lambda, Outposts,
-/// directory buckets (`s3express`) and multi-Region access points are not.
+/// purpose buckets, which the client addresses path-style
+/// ([`super::aws::Endpoint::general_purpose`]). Hosts that already name a
+/// bucket, access points, Object Lambda, Outposts, directory buckets
+/// (`s3express`) and multi-Region access points are not.
 pub(super) fn aws_endpoint(endpoint: &str) -> bool {
     let Ok(url) = url::Url::parse(endpoint) else {
         return false;
@@ -134,30 +132,7 @@ pub(super) fn aws_endpoint(endpoint: &str) -> bool {
     let Some(url::Host::Domain(host)) = url.host() else {
         return false;
     };
-    let labels: Vec<&str> = host.split('.').collect();
-    let rest = match labels.as_slice() {
-        [rest @ .., "amazonaws", "com"] | [rest @ .., "amazonaws", "com", "cn"] => rest,
-        _ => return false,
-    };
-    let region = |label: &str| {
-        label
-            .split('-')
-            .next()
-            .is_some_and(|area| area.len() == 2 && area.bytes().all(|b| b.is_ascii_lowercase()))
-            && label.len() > 3
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && label.ends_with(|c: char| c.is_ascii_digit())
-            && !label.contains("--")
-    };
-    match rest {
-        ["s3"] | ["s3-external-1"] => true,
-        ["s3" | "s3-fips", r] | ["s3" | "s3-fips", "dualstack", r] => region(r),
-        ["bucket", endpoint, "s3", r, "vpce"] => endpoint.starts_with("vpce-") && region(r),
-        [legacy] => legacy.strip_prefix("s3-").is_some_and(region),
-        _ => false,
-    }
+    super::aws::endpoint(host).is_some_and(|endpoint| endpoint.general_purpose)
 }
 
 /// The request [`S3::first_key`] sends, as storage signing names it.
@@ -187,9 +162,9 @@ pub(super) fn first_page_request(
     }
 }
 
-impl Store for S3<'_> {
+impl Store for S3 {
     fn ordered(&self) -> bool {
-        lists_in_key_order(self.bucket)
+        lists_in_key_order(&self.bucket)
     }
 
     fn slash_only(&self) -> bool {
@@ -212,7 +187,7 @@ impl Store for S3<'_> {
     }
 }
 
-impl S3<'_> {
+impl S3 {
     /// The first key under `prefix`, if any, and whether more follow: the
     /// request [`first_key_request`] names.
     pub(super) async fn first_key(&self, prefix: &str) -> Result<Page> {
@@ -233,7 +208,7 @@ impl S3<'_> {
         let response = self
             .client
             .list_objects_v2()
-            .bucket(self.bucket)
+            .bucket(&*self.bucket)
             .prefix(prefix)
             .max_keys(max_keys)
             .encoding_type(aws_sdk_s3::types::EncodingType::Url)

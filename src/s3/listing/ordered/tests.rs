@@ -32,6 +32,9 @@ struct Memory {
     panic_at: Cell<usize>,
     /// Fail the request with this number, counted from one.
     fail_at: Cell<usize>,
+    /// Pages hold at most this many keys, and the last page the store
+    /// gives does not say that the listing ends with it.
+    undecided_after: Cell<usize>,
 }
 
 impl Memory {
@@ -46,6 +49,7 @@ impl Memory {
             late: RefCell::default(),
             panic_at: Cell::new(0),
             fail_at: Cell::new(0),
+            undecided_after: Cell::new(0),
         }
     }
 
@@ -136,6 +140,12 @@ impl Store for Memory {
             };
             if !key.starts_with(prefix) {
                 break;
+            }
+            let held = page.entries.len() + page.prefixes.len();
+            if held != 0 && held == self.undecided_after.get() {
+                // The store stops here without a token or a word on whether
+                // more follows.
+                return Ok(page);
             }
             if page.entries.len() + page.prefixes.len() == 1000 {
                 page.next = Some(match &cursor {
@@ -290,6 +300,25 @@ async fn every_key_comes_once_in_byte_order_at_any_concurrency() {
                 checked(&store, prefix, concurrency).await;
             }
         }
+    }
+}
+
+/// A page without a token that does not say the listing ends with it may
+/// have keys after it. The listing fails instead of ending there: a copy
+/// that prunes would take every later key to be gone from the source.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_neither_continues_nor_ends_the_listing_fails_it() {
+    let store = Memory::new(even(1, 4, 100));
+    for divides in [true, false] {
+        store.divides.set(divides);
+        store.undecided_after.set(150);
+        let error = listed(&store, "data/", 4).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("incomplete S3 listing"),
+            "{error:#}"
+        );
+        store.undecided_after.set(0);
+        checked(&store, "data/", 4).await;
     }
 }
 

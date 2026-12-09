@@ -249,7 +249,7 @@ impl Stored {
             let mut bytes = Vec::with_capacity(len as usize);
             let mut retry_error = None;
             loop {
-                match tokio::time::timeout(client::BODY_IDLE_TIMEOUT, reply.body.try_next()).await {
+                match client::body_read(reply.body.try_next()).await {
                     Ok(Ok(Some(chunk))) => {
                         ensure!(
                             chunk.len() <= len as usize - bytes.len(),
@@ -262,12 +262,8 @@ impl Stored {
                         retry_error = Some(anyhow::Error::from(error));
                         break;
                     }
-                    Err(_) => {
-                        retry_error = Some(anyhow::anyhow!(
-                            "S3 response body stalled for {}s without receiving data: {:?}",
-                            client::BODY_IDLE_TIMEOUT.as_secs(),
-                            self.object.key
-                        ));
+                    Err(stalled) => {
+                        retry_error = Some(anyhow::anyhow!("{stalled}: {:?}", self.object.key));
                         break;
                     }
                 }
@@ -288,7 +284,7 @@ impl Stored {
 }
 
 // Only a positively completed enumeration can establish that a tree matches.
-struct Complete<'a>(&'a listing::S3<'a>);
+struct Complete<'a>(&'a listing::S3);
 impl Store for Complete<'_> {
     fn ordered(&self) -> bool {
         self.0.ordered()
@@ -304,10 +300,7 @@ impl Store for Complete<'_> {
         start_after: Option<&str>,
     ) -> Result<engine::Page> {
         let page = self.0.page(prefix, delimiter, token, start_after).await?;
-        ensure!(
-            page.next.is_some() || page.complete,
-            "incomplete S3 listing"
-        );
+        page.ensure_decided()?;
         Ok(page)
     }
 }
@@ -396,7 +389,7 @@ impl Scan<'_> {
 
     async fn page(
         &self,
-        store: &listing::S3<'_>,
+        store: &listing::S3,
         prefix: &str,
         objects: Vec<Object>,
         more: bool,
@@ -541,7 +534,7 @@ pub(crate) fn scan(
         let divides = listing::lists_in_byte_order(options.endpoint.as_deref(), &options.bucket);
         let store = listing::S3 {
             client: client.clone(),
-            bucket: &options.bucket,
+            bucket: options.bucket.as_str().into(),
             divides,
         };
         let scan = Scan {

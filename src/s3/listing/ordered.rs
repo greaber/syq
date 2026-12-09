@@ -513,6 +513,7 @@ impl Walk {
         if !ascending {
             return Err(Misordered.into());
         }
+        let decided = page.ensure_decided();
         let mut objects = Vec::with_capacity(page.entries.len());
         let mut crossed = false;
         'keys: for entry in page.entries {
@@ -556,10 +557,13 @@ impl Walk {
         } else if let Some(token) = page.next {
             range.token = Some(token);
         } else {
-            // The prefix holds nothing after this range's last key. Ranges
+            // The prefix holds nothing after this range's last key, if the
+            // page says so: one that neither continues nor ends the listing
+            // would leave the keys after it to be taken for absent. Ranges
             // listed ahead find that for themselves; those not started
             // have nothing to list, and the range before each takes its
             // place.
+            decided?;
             range.finished = true;
             let mut after = index + 1;
             while after < self.ranges.len() {
@@ -759,47 +763,6 @@ async fn list_from(
     }
 }
 
-/// A bucket that outlives the borrow [`super::S3`] takes, for a listing
-/// that runs as a task.
-struct Bucket {
-    client: aws_sdk_s3::Client,
-    bucket: String,
-    divides: bool,
-}
-
-impl Bucket {
-    fn store(&self) -> super::S3<'_> {
-        super::S3 {
-            client: self.client.clone(),
-            bucket: &self.bucket,
-            divides: self.divides,
-        }
-    }
-}
-
-impl Store for Bucket {
-    fn ordered(&self) -> bool {
-        self.store().ordered()
-    }
-    fn slash_only(&self) -> bool {
-        self.store().slash_only()
-    }
-    fn divides(&self) -> bool {
-        self.divides
-    }
-    async fn page(
-        &self,
-        prefix: &str,
-        delimiter: bool,
-        token: Option<&str>,
-        start_after: Option<&str>,
-    ) -> Result<Page> {
-        self.store()
-            .page(prefix, delimiter, token, start_after)
-            .await
-    }
-}
-
 /// The keys under a prefix, taken one at a time in byte order while a task
 /// lists ahead.
 pub(in crate::s3) struct Listing {
@@ -828,9 +791,9 @@ impl Listing {
     ) -> Self {
         let (sender, receiver) = mpsc::channel(BATCHES);
         let task = tokio::spawn(async move {
-            let store = Bucket {
+            let store = super::S3 {
                 client,
-                bucket,
+                bucket: bucket.into(),
                 divides,
             };
             list(&store, &prefix, after, concurrency.clamp(1, 256), sender).await
@@ -852,9 +815,9 @@ impl Listing {
     ) -> Self {
         let (sender, receiver) = mpsc::channel(BATCHES);
         let task = tokio::spawn(async move {
-            let store = Bucket {
+            let store = super::S3 {
                 client,
-                bucket,
+                bucket: bucket.into(),
                 divides,
             };
             let concurrency = concurrency.clamp(1, 256);

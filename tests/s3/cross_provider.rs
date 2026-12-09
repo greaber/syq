@@ -1869,6 +1869,205 @@ fn two_prefixes_naming_one_bucket_cannot_overlap() {
     assert_eq!(store.object("data", "copy/a.txt").unwrap().body, b"alpha");
 }
 
+/// The URL of `store` under an AWS endpoint's host name, which debug builds
+/// resolve to the loopback address when told to.
+#[cfg(debug_assertions)]
+fn aws_named(store: &Store, host: &str) -> String {
+    let port = store.address.rsplit_once(':').unwrap().1;
+    format!("http://{host}:{port}")
+}
+
+#[cfg(debug_assertions)]
+const AWS_REGIONAL: &str = "s3.us-east-1.amazonaws.com";
+#[cfg(debug_assertions)]
+const AWS_INTERFACE: &str = "bucket.vpce-1a2b3c4d-5e6f.s3.us-east-1.vpce.amazonaws.com";
+#[cfg(debug_assertions)]
+const AWS_CHINA: &str = "s3.cn-north-1.amazonaws.com.cn";
+#[cfg(debug_assertions)]
+const AWS_CHINA_INTERFACE: &str =
+    "bucket.vpce-1a2b3c4d-5e6f.s3.cn-northwest-1.vpce.amazonaws.com.cn";
+#[cfg(debug_assertions)]
+const AWS_EUSC: &str = "s3.eusc-de-east-1.amazonaws.eu";
+#[cfg(debug_assertions)]
+const AWS_EUSC_INTERFACE: &str = "bucket.vpce-1a2b3c4d-5e6f.s3.eusc-de-east-1.vpce.amazonaws.eu";
+
+/// A regional endpoint and a VPC interface endpoint of one AWS partition
+/// reach one bucket, in the China and European Sovereign Cloud partitions as
+/// in the standard one, so keys that overlap are refused before `cp` writes or
+/// `mv` removes anything.
+#[cfg(debug_assertions)]
+#[test]
+fn two_aws_endpoints_of_one_partition_name_one_bucket() {
+    for (regional, interface) in [
+        (AWS_REGIONAL, AWS_INTERFACE),
+        (AWS_INTERFACE, AWS_REGIONAL),
+        (AWS_CHINA, AWS_CHINA_INTERFACE),
+        (AWS_EUSC, AWS_EUSC_INTERFACE),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let store = Store::start(
+            "one-key",
+            &[
+                ("data", "logs/a.txt", b"alpha", &[]),
+                ("data", "logs/b.txt", b"bravo", &[]),
+            ],
+        );
+        let run = |args: &[&str]| {
+            syq(temp.path())
+                .env("SYQ_TEST_S3_AWS_NAMES_ARE_LOOPBACK", "1")
+                .env(
+                    "SYQ_S3_ENDPOINT",
+                    format!(
+                        "a={}|b={}",
+                        aws_named(&store, regional),
+                        aws_named(&store, interface)
+                    ),
+                )
+                .env("SYQ_S3_ACCESS_KEY_ID", "a=one-key|b=one-key")
+                .env("SYQ_S3_SECRET_ACCESS_KEY", "a=c2VjcmV0|b=c2VjcmV0")
+                .args(args)
+                .capture_output()
+                .unwrap()
+        };
+        let before = store.keys("data");
+        for args in [
+            &[
+                "cp",
+                "--no-progress",
+                "--from",
+                "a://data/logs",
+                "--to",
+                "b://data/logs/inner",
+            ][..],
+            &[
+                "cp",
+                "--no-progress",
+                "--from",
+                "a://data",
+                "logs",
+                "--to",
+                "b://data",
+                "--into",
+                "logs",
+                "--prune",
+            ],
+            &[
+                "mv",
+                "--no-progress",
+                "--from",
+                "a://data",
+                "--src-dir",
+                "logs",
+                "--to",
+                "b://data",
+                "--into",
+                "logs/inner",
+            ],
+            // Moving a directory onto itself would remove its only copy.
+            &[
+                "mv",
+                "--no-progress",
+                "--from",
+                "a://data",
+                "--src-dir",
+                "logs",
+                "--to",
+                "b://data",
+                "--into",
+                "logs",
+            ],
+        ] {
+            let output = run(args);
+            assert!(!output.status.success(), "{regional} {args:?}");
+            assert!(
+                output_text(&output).contains("overlap"),
+                "{regional} {args:?}: {}",
+                output_text(&output)
+            );
+            assert_eq!(store.keys("data"), before, "{regional} {args:?}");
+        }
+        assert!(
+            !store.log().iter().any(Request::writes),
+            "{regional}: {:?}",
+            store.log()
+        );
+        // The names reach the store: keys that do not overlap still copy.
+        let output = run(&[
+            "cp",
+            "--no-progress",
+            "--from",
+            "a://data/logs",
+            "--to",
+            "b://data/copy",
+        ]);
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert_eq!(store.object("data", "copy/a.txt").unwrap().body, b"alpha");
+    }
+}
+
+/// Buckets of one name in two AWS partitions are two buckets: the same keys
+/// copy and move from one to the other.
+#[cfg(debug_assertions)]
+#[test]
+fn aws_partitions_never_share_a_bucket() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let seed: &[Seed<'_>] = &[
+        ("data", "logs/a.txt", b"alpha", &[]),
+        ("data", "logs/b.txt", b"bravo", &[]),
+    ];
+    let standard = Store::start("standard-key", seed);
+    let china = Store::start("china-key", &[]);
+    let run = |args: &[&str]| {
+        syq(temp.path())
+            .env("SYQ_TEST_S3_AWS_NAMES_ARE_LOOPBACK", "1")
+            .env(
+                "SYQ_S3_ENDPOINT",
+                format!(
+                    "aws={}|cn={}",
+                    aws_named(&standard, AWS_INTERFACE),
+                    aws_named(&china, AWS_CHINA)
+                ),
+            )
+            .env("SYQ_S3_ACCESS_KEY_ID", "aws=standard-key|cn=china-key")
+            .env("SYQ_S3_SECRET_ACCESS_KEY", "aws=c2VjcmV0|cn=c2VjcmV0")
+            .args(args)
+            .capture_output()
+            .unwrap()
+    };
+    let output = run(&[
+        "cp",
+        "--no-progress",
+        "--from",
+        "aws://data/logs",
+        "--to",
+        "cn://data/logs",
+    ]);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(china.object("data", "logs/a.txt").unwrap().body, b"alpha");
+    assert_eq!(china.keys("data"), standard.keys("data"));
+    let output = run(&[
+        "mv",
+        "--no-progress",
+        "--from",
+        "aws://data",
+        "--src-dir",
+        "logs",
+        "--to",
+        "cn://data",
+        "--into",
+        "logs",
+    ]);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(
+        standard.keys("data").is_empty(),
+        "{:?}",
+        standard.keys("data")
+    );
+    assert_eq!(china.object("data", "logs/b.txt").unwrap().body, b"bravo");
+    standard.assert_only_own_credentials();
+    china.assert_only_own_credentials();
+}
+
 #[test]
 fn profiles_of_other_prefixes_never_take_credentials_from_the_aws_environment() {
     let temp = crate::test_support::tempdir().unwrap();

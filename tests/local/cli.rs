@@ -717,6 +717,11 @@ fn unsupported_rsync_flags_explain_themselves() {
     for (flag, expected) in [
         ("--safe-links", "without classifying"),
         ("--munge-links", "preserved unchanged"),
+        ("--link-dest=earlier", "use syq cp --link-dest"),
+        (
+            "--compare-dest=earlier",
+            "syq does not implement --compare-dest/--copy-dest.",
+        ),
     ] {
         let out = syq(&["-a", flag, &t.s("src/"), &t.s("link-dst/")]);
         assert!(!out.status.success(), "{flag} unexpectedly succeeded");

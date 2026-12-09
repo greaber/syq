@@ -4482,9 +4482,10 @@ fn message_for_long(base: &str) -> Option<&'static str> {
         "munge-links" => {
             "syq does not implement --munge-links; selected symlink target bytes are preserved unchanged."
         }
-        "link-dest" | "compare-dest" | "copy-dest" => {
-            "syq does not implement --link-dest/--compare-dest/--copy-dest."
+        "link-dest" => {
+            "syq rsync does not implement --link-dest; for hard-linked snapshots, use syq cp --link-dest."
         }
+        "compare-dest" | "copy-dest" => "syq does not implement --compare-dest/--copy-dest.",
         "syq-tcp-plain" => {
             "--syq-tcp-plain is not a syq rsync option; use --syq-no-tcp-encryption for unencrypted TCP data connections on trusted networks."
         }

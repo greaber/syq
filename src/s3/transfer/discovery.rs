@@ -698,8 +698,8 @@ impl Discovery {
             .collect();
         // These listings read pages one by one.
         let store = listing::S3 {
-            client: client.clone(),
-            bucket,
+            client,
+            bucket: bucket.into(),
             divides,
         };
         let more = futures_util::future::try_join_all(
@@ -718,15 +718,14 @@ impl Discovery {
             if !more {
                 continue;
             }
-            let (client, bucket) = (client.clone(), bucket.to_owned());
+            let store = listing::S3 {
+                client: store.client.clone(),
+                bucket: store.bucket.clone(),
+                divides,
+            };
             let (cancelled, stopped) = (cancelled.clone(), stopped.clone());
             let progress = progress.clone();
             let task = tokio::spawn(async move {
-                let store = listing::S3 {
-                    client,
-                    bucket: &bucket,
-                    divides,
-                };
                 walk.rest(&store, &cancelled, &stopped, &progress, &sender)
                     .await;
             });
@@ -761,8 +760,8 @@ impl Discovery {
             .collect();
         let mut walk = Walk::new(segments, Arc::new(keys), decisions.clone());
         let store = listing::S3 {
-            client: client.clone(),
-            bucket,
+            client,
+            bucket: bucket.into(),
             divides: false,
         };
         // A destination that cannot be listed still fails the copy here, from
@@ -798,13 +797,7 @@ impl Discovery {
         });
         let mut tasks = Vec::new();
         if more {
-            let bucket = bucket.to_owned();
             let task = tokio::spawn(async move {
-                let store = listing::S3 {
-                    client,
-                    bucket: &bucket,
-                    divides: false,
-                };
                 if let Err(error) = walk.whole(&store, PAGES_BEFORE_COPY, BACKGROUND_KEYS).await {
                     progress.warning(&format!(
                         "S3 destination listing stopped; each destination key it did not reach is checked with its own request: {error:#}"

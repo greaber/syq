@@ -890,12 +890,7 @@ async fn accept_existing(
                 let mut hash = HashAlgorithm::Blake3.hasher();
                 while remaining > 0 {
                     let n = remaining.min(buffer.len() as u64) as usize;
-                    let got = match tokio::time::timeout(
-                        client::BODY_IDLE_TIMEOUT,
-                        input.read(&mut buffer[..n]),
-                    )
-                    .await
-                    {
+                    let got = match client::body_read(input.read(&mut buffer[..n])).await {
                         Ok(Ok(0)) => {
                             retry_error =
                                 Some(anyhow::anyhow!("S3 destination response was truncated"));
@@ -909,11 +904,8 @@ async fn accept_existing(
                             retry_error = Some(error.into());
                             break;
                         }
-                        Err(_) => {
-                            retry_error = Some(anyhow::anyhow!(
-                                "S3 response body stalled for {}s without receiving data",
-                                client::BODY_IDLE_TIMEOUT.as_secs()
-                            ));
+                        Err(stalled) => {
+                            retry_error = Some(stalled.into());
                             break;
                         }
                     };
@@ -1275,14 +1267,13 @@ async fn read_part(
             .context("allocate download part")?;
         let mut failed = false;
         loop {
-            let next =
-                match tokio::time::timeout(client::BODY_IDLE_TIMEOUT, response.body.next()).await {
-                    Ok(next) => next,
-                    Err(_) => {
-                        failed = true;
-                        break;
-                    }
-                };
+            let next = match client::body_read(response.body.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            };
             let Some(chunk) = next else { break };
             match chunk {
                 Ok(chunk) => {

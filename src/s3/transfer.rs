@@ -6,6 +6,7 @@ mod directory_permissions;
 mod discovery;
 mod fast;
 mod pruning;
+mod selection;
 mod server_copy;
 mod streaming;
 mod subtrees;
@@ -2371,20 +2372,6 @@ impl Engine {
         });
         let selectors = mapping_selectors.chain(path_selectors);
         let matcher = crate::scan::build_ignore(&self.args.selection.ignore_lines)?;
-        let min = self
-            .args
-            .min_size
-            .as_deref()
-            .map(crate::cli::parse_size)
-            .transpose()?
-            .unwrap_or(0);
-        let max = self
-            .args
-            .max_size
-            .as_deref()
-            .map(crate::cli::parse_size)
-            .transpose()?
-            .unwrap_or(u64::MAX);
         let source_bucket = self
             .options
             .route
@@ -2404,11 +2391,7 @@ impl Engine {
         // Two prefixes can name one bucket of one service. The clients know
         // the endpoints they actually reach.
         let same_bucket = self.options.route.source_bucket() == Some(self.options.bucket.as_str())
-            && (self.options.route.is_server_copy()
-                || super::prefix::same_storage(
-                    self.source_endpoint(),
-                    self.options.endpoint.as_deref(),
-                ));
+            && self.same_storage_service();
         let mut copy_sources = Vec::new();
         let mut copy_targets = Vec::new();
         // Keep selector order for claims, but overlap bounded source metadata reads.
@@ -2620,22 +2603,12 @@ impl Engine {
                 };
             for object in objects {
                 let (key, size, path, kind, directory, service_time, source_object) = object?;
-                if !directory
-                    && !from_listing
-                    && crate::scan::selected_file_is_ignored(matcher.as_ref(), key.as_bytes())
-                {
+                if !from_listing && selection::ignores_named(matcher.as_ref(), &key, directory) {
                     self.progress.paths_ignored.fetch_add(1, Relaxed);
                     prune.protect(path.as_bytes());
                     continue;
                 }
-                if !directory && (size < min || size > max) {
-                    self.progress.files_excluded.fetch_add(1, Relaxed);
-                    prune.protect(path.as_bytes());
-                    continue;
-                }
-                if path.is_empty() && !directory {
-                    bail!("cannot replace the destination directory with an object");
-                }
+                selection::check_placement(&path, directory)?;
                 if same_bucket && !from_listing {
                     copy_sources.push((key.clone(), false));
                     copy_targets.push((
@@ -2661,81 +2634,30 @@ impl Engine {
                         prune.protect(path.as_bytes());
                     }
                 }
-                let expression_destination_path = if !self.args.selection.expressions.active() {
-                    String::new()
-                } else {
-                    path.strip_prefix(destination_prefix)
-                        .and_then(|s| s.strip_prefix('/'))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(if destination_prefix.is_empty() {
-                            &path
-                        } else {
-                            path.rsplit('/').next().unwrap_or(&path)
-                        })
-                        .to_owned()
-                };
-                // Directory markers use the same path spelling as filesystem
-                // directories. A mapping keeps its complete source-relative path.
-                let expression_key = if directory {
-                    key.trim_end_matches('/')
-                } else {
-                    &key
-                };
-                let expression_path = if !self.args.selection.expressions.active() {
-                    String::new()
-                } else if self.args.mapping.path.is_some() {
-                    if base.is_empty() {
-                        expression_key
-                    } else {
-                        expression_key
-                            .strip_prefix(&base)
-                            .and_then(|s| s.strip_prefix('/'))
-                            .context("mapped S3 source is outside its base")?
-                    }
-                    .to_owned()
-                } else {
-                    let relative = if expression_root.is_empty() {
-                        expression_key
-                    } else {
-                        expression_key
-                            .strip_prefix(&expression_root)
-                            .and_then(|s| s.strip_prefix('/'))
-                            .unwrap_or("")
-                    };
-                    String::from_utf8(
-                        crate::expression::source_path(
-                            expression_root.as_bytes(),
-                            relative.as_bytes(),
-                        )
-                        .to_vec(),
-                    )?
-                };
-                let known_source = source_object.as_ref().map(Object::expression_file);
-                let facts = known_source.as_ref().map_or(
-                    crate::expression::Facts::S3Listing {
+                let judged = selection::judge(
+                    &self.args.selection.expressions,
+                    &selection::Source {
+                        key: &key,
                         size,
-                        directory_marker: directory,
-                        last_modified: service_time,
+                        directory,
+                        service_time,
+                        read: source_object.as_ref(),
                     },
-                    crate::expression::Facts::Complete,
-                );
-                let selected = self
-                    .args
-                    .selection
-                    .expressions
-                    .selects_known(facts, expression_path.as_bytes())?;
-                if selected == Some(false) {
+                    if self.args.mapping.path.is_some() {
+                        selection::Named::Mapping { base: &base }
+                    } else {
+                        selection::Named::Selector {
+                            key: &expression_root,
+                        }
+                    },
+                    &path,
+                    destination_prefix,
+                )?;
+                if judged.selected == Some(false) {
                     self.progress.files_excluded.fetch_add(1, Relaxed);
                     continue;
                 }
-                if selected == Some(true)
-                    && self.args.selection.expressions.permits_known(
-                        facts,
-                        expression_path.as_bytes(),
-                        crate::expression::Facts::Unread,
-                        expression_destination_path.as_bytes(),
-                    )? == Some(false)
-                {
+                if judged.refused {
                     if track_empty_markers {
                         selected_paths.push(path);
                     }
@@ -2746,11 +2668,11 @@ impl Engine {
                     service_times.push(service_time);
                 }
                 if track_empty_markers {
-                    undecided_where.push(selected.is_none());
+                    undecided_where.push(judged.selected.is_none());
                 }
                 out.push(Download {
-                    expression_path,
-                    expression_destination_path,
+                    expression_path: judged.expression_path,
+                    expression_destination_path: judged.expression_destination_path,
                     kind,
                     key,
                     path,
@@ -4321,14 +4243,7 @@ impl Engine {
     }
 }
 async fn next_body_chunk(body: &mut ByteStream) -> Result<Option<bytes::Bytes>> {
-    match tokio::time::timeout(client::BODY_IDLE_TIMEOUT, body.next()).await {
-        Ok(Some(chunk)) => Ok(Some(chunk?)),
-        Ok(None) => Ok(None),
-        Err(_) => bail!(
-            "S3 response body stalled for {}s without receiving data",
-            client::BODY_IDLE_TIMEOUT.as_secs()
-        ),
-    }
+    Ok(client::body_read(body.next()).await?.transpose()?)
 }
 /// The source object is not the size the copy planned it with. An object
 /// whose size was a mapping's word for it is looked up and copied as it is

@@ -428,7 +428,152 @@ fn endpoints_reach_one_service_when_their_urls_agree() {
             false,
         ),
     ] {
+        let reached = |endpoint| Reached {
+            endpoint,
+            region: None,
+        };
+        assert_eq!(same_storage(reached(a), reached(b)), same, "{a:?} {b:?}");
+        assert_eq!(same_storage(reached(b), reached(a)), same, "{b:?} {a:?}");
+    }
+}
+
+/// A bucket name is one bucket at every endpoint of an AWS partition, and
+/// another bucket in another partition.
+#[test]
+fn aws_endpoints_reach_one_service_within_a_partition() {
+    const REGIONAL: &str = "https://s3.us-east-1.amazonaws.com";
+    const INTERFACE: &str = "https://bucket.vpce-1a2b3c4d-5e6f.s3.us-east-1.vpce.amazonaws.com";
+    const CHINA: &str = "https://s3.cn-north-1.amazonaws.com.cn";
+    const CHINA_INTERFACE: &str =
+        "https://bucket.vpce-1a2b3c4d-5e6f.s3.cn-northwest-1.vpce.amazonaws.com.cn";
+    let at = |endpoint| Reached {
+        endpoint: Some(endpoint),
+        region: None,
+    };
+    let signing = |region| Reached {
+        endpoint: None,
+        region: Some(region),
+    };
+    for (a, b, same) in [
+        // A regional endpoint and a VPC interface endpoint of the partition.
+        (at(REGIONAL), at(INTERFACE), true),
+        (
+            at("https://s3.eu-west-1.amazonaws.com"),
+            at(INTERFACE),
+            true,
+        ),
+        (
+            at(REGIONAL),
+            at("https://accesspoint.vpce-1a2b3c4d-5e6f.s3.us-east-1.vpce.amazonaws.com"),
+            true,
+        ),
+        (
+            at(REGIONAL),
+            at("https://s3.dualstack.us-west-2.amazonaws.com"),
+            true,
+        ),
+        (
+            at(REGIONAL),
+            at("https://s3-fips.us-gov-west-1.amazonaws.com"),
+            false,
+        ),
+        (
+            signing("us-gov-west-1"),
+            at("https://s3-fips.us-gov-west-1.amazonaws.com"),
+            true,
+        ),
+        (
+            at("https://s3.us-gov-east-1.amazonaws.com"),
+            at("https://s3-fips.us-gov-west-1.amazonaws.com"),
+            true,
+        ),
+        (
+            at("https://s3-fips-us-gov-west-1.amazonaws.com"),
+            at("https://s3-fips.us-gov-west-1.amazonaws.com"),
+            true,
+        ),
+        (
+            signing("eusc-de-east-1"),
+            at("https://s3.eusc-de-east-1.amazonaws.eu"),
+            true,
+        ),
+        (
+            at(REGIONAL),
+            at("https://s3.eusc-de-east-1.amazonaws.eu"),
+            false,
+        ),
+        (
+            at(REGIONAL),
+            at("https://s3-accelerate.amazonaws.com"),
+            true,
+        ),
+        (
+            at(REGIONAL),
+            at("https://s3express-control.us-west-2.amazonaws.com"),
+            true,
+        ),
+        (
+            at("http://S3.US-EAST-1.AMAZONAWS.COM.:80/"),
+            at(INTERFACE),
+            true,
+        ),
+        // The China partition is one service too.
+        (
+            at(CHINA),
+            at("https://s3.cn-northwest-1.amazonaws.com.cn"),
+            true,
+        ),
+        (at(CHINA), at(CHINA_INTERFACE), true),
+        (
+            at(CHINA),
+            at("https://s3.dualstack.cn-north-1.amazonaws.com.cn"),
+            true,
+        ),
+        // Two partitions never share a bucket.
+        (at(REGIONAL), at(CHINA), false),
+        (at(INTERFACE), at(CHINA_INTERFACE), false),
+        (at("https://s3.amazonaws.com"), at(CHINA), false),
+        // Without an endpoint, the region names the partition.
+        (signing("us-east-1"), at(INTERFACE), true),
+        (signing("cn-north-1"), at(CHINA), true),
+        (signing("cn-northwest-1"), at(CHINA_INTERFACE), true),
+        (signing("cn-north-1"), signing("cn-northwest-1"), true),
+        (signing("us-east-1"), at(CHINA), false),
+        (signing("cn-north-1"), at(REGIONAL), false),
+        (signing("eu-west-1"), signing("cn-north-1"), false),
+        // An endpoint names the partition whatever region signs for it.
+        (
+            Reached {
+                endpoint: Some(CHINA),
+                region: Some("us-east-1"),
+            },
+            at(REGIONAL),
+            false,
+        ),
+        // With neither, the client may reach any partition.
+        (Reached::default(), at(CHINA), true),
+        (Reached::default(), at(INTERFACE), true),
+        (Reached::default(), signing("cn-north-1"), true),
+        // Hosts that are not AWS S3 endpoints match as other URLs do.
+        (
+            at(REGIONAL),
+            at("https://s3.amazonaws.com.example.org"),
+            false,
+        ),
+        (signing("us-east-1"), at("https://minio.example"), false),
+        (
+            at("https://data.s3.us-east-1.amazonaws.com"),
+            at(REGIONAL),
+            false,
+        ),
+        (
+            at("https://data.s3.us-east-1.amazonaws.com"),
+            at("https://data.s3.us-east-1.amazonaws.com/"),
+            true,
+        ),
+    ] {
         assert_eq!(same_storage(a, b), same, "{a:?} {b:?}");
+        assert_eq!(same_storage(b, a), same, "{b:?} {a:?}");
     }
 }
 
