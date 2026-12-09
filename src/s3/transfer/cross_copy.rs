@@ -665,11 +665,21 @@ impl Engine {
     ) -> Result<u64> {
         let size = relay.size;
         let count = size.div_ceil(part_size);
-        anyhow::ensure!(
-            count <= 10_000,
-            "{:?} needs {count} parts of {part_size} bytes; S3 allows 10,000",
-            relay.source_key
-        );
+        if count > 10_000 {
+            // A mapping's size may be out of date: the object is looked up
+            // before it is refused for its size.
+            if relay.mapped_size {
+                return Err(Resized(format!(
+                    "S3 source object {:?} has yet to show the size its mapping gave",
+                    relay.source_key
+                ))
+                .into());
+            }
+            bail!(
+                "{:?} needs {count} parts of {part_size} bytes; S3 allows 10,000",
+                relay.source_key
+            );
+        }
         let checkpoints = self.checkpoints().await?;
         let resumed = match checkpoints.left_upload(&relay.source_key, &relay.key) {
             Some((row, saved)) => {

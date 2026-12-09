@@ -149,7 +149,8 @@ apply only to paths on the command line.
 Syq checks the whole mapping before copying anything, so a malformed line or two
 entries with the same destination refuse the run; the destination directory may
 already have been created. Read a mapping from a pipeline with `--mapping -`.
-A copy between buckets checks a mapping of more than 65,536 entries
+A copy between buckets checks a mapping of more than 65,536 entries, or one
+from `--mapping -` of more than 64 MiB,
 [as it copies](../object-storage.md#copy-a-mapping-between-buckets) instead.
 Entries with `kind: "special"` are copied only with `--copy-metadata=specials`.
 

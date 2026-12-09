@@ -333,17 +333,22 @@ An entry that gives the object's `size`, and no `kind`, is planned from the
 mapping alone. Syq sends the source nothing about that object until it copies
 it, and then only what a copy that lists the prefix sends: the GET that reads
 it for a [copy between services](#copy-between-services), or one HEAD and the
-copy request inside one service. `--min-size`, `--max-size`, and `--where`
-tests of size and S3 modification time use the entry's `size` and
-`s3_last_modified`. An entry without `size`, or with `kind`, costs one HEAD
-when it is planned, and a second when no object has its name and syq looks
-for a directory marker.
+copy request inside one service. An entry without `size`, or with `kind`,
+costs one HEAD when it is planned, and a second when no object has its name
+and syq looks for a directory marker.
+
+`--min-size` and `--max-size` use the entry's `size`. `--where` and
+`--copy-if` use its `size` and `s3_last_modified` to rule an entry out
+without a request; an entry they do not rule out is tested again against the
+object itself when it is copied, which takes a HEAD. An entry without
+`s3_last_modified` is looked up when a filter asks for that time.
 
 A mapping can be older than the objects it names. An object that no longer
-has the size its entry gives is looked up and copied as it is now. One that
-is gone fails, and the others still copy. If the storage service refuses each
-of the first 32 objects the copy tries, as it does with the wrong credentials
-or region, the copy stops there instead of trying every entry.
+has the size its entry gives is looked up and copied as it is now, and one
+whose path has become a directory is copied as its marker. One that is gone
+fails, and the others still copy. If the storage service rejects the
+credentials, region or bucket for each of the first 32 objects the copy
+tries, the copy stops there instead of trying every entry.
 
 So one listing can feed several copies. List the prefix once with sizes,
 divide the lines, and run each part on its own machine:
@@ -365,26 +370,33 @@ syq cp --from s3://data -C logs --mapping part-0.ndjson --to r2://backup --into 
 ```
 
 The parts share nothing, so they can run at the same time or one after
-another. Mapping lines made from any other list with sizes, such as an S3
-Inventory report, are planned the same way.
+another. Give each part its own file name: copies between services that run
+on one machine with the same `--mapping` name, such as `-`, share one record
+of [unfinished large objects](#resume-a-copy-between-buckets), and only one
+of them at a time can use it. Mapping lines made from any other list with
+sizes, such as an S3 Inventory report, are planned the same way.
 
 Syq reads a mapping file through once before it copies anything, so a
 malformed line refuses the run whatever the file's length. A mapping of up to
 65,536 entries is checked whole, and nothing is copied from one that is
-refused. In a longer one, each entry is compared with the 65,536 before it:
-two entries with one destination, an entry copied beneath another entry's
-file, or in a copy within one bucket a key that one entry reads and another
-writes, are found only that close together. Two entries with one destination
-that are further apart are both copied, and the one copied last stays. A
-longer mapping from `--mapping -` is checked as it arrives. A problem found
-after a long mapping's copy has begun stops the copy: the objects already
-copied stay, and the others are not copied. A line longer than 1 MiB is
-refused.
+refused. From `--mapping -` or a pipe, its lines must also take no more than
+64 MiB for that. In a longer one, each entry is compared with the 65,536
+before it: two entries with one destination, or an entry copied beneath
+another entry's file, are found only that close together. Two entries with
+one destination that are further apart are both copied, and the one copied
+last stays. A longer mapping from `--mapping -` is checked as it arrives. A
+problem found after a long mapping's copy has begun stops the copy: the
+objects already copied stay, and the others are not copied. A line longer
+than 1 MiB is refused, and so is a mapping file that grows or shrinks while
+it is read.
 
-With `--auth-from`, `--s3-directory-markers=empty` or `--into-new`, to a
-directory bucket, and for the path entries of a
-[stream mapping](stream-mappings.md), syq reads the whole mapping into memory
-and looks up every entry before it copies.
+Some copies read the whole mapping into memory and look up every entry
+before they copy: those with `--auth-from`, `--s3-directory-markers=empty`
+or `--into-new`, copies to a directory bucket, and the path entries of a
+[stream mapping](stream-mappings.md). So does a copy within one bucket,
+unless its source path (`-C` or `--root`) and its destination path are both
+named and neither is the other or lies inside it: only then can no key be
+both read and written, however long the mapping.
 
 ### Resume a copy between buckets
 

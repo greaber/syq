@@ -677,13 +677,17 @@ fn an_object_that_now_takes_parts_or_no_longer_does_is_copied_as_it_is_now() {
         .iter()
         .any(|request| request.query.contains_key("partNumber")));
 
-    // The mapping says three parts, and the object is now a few bytes, or
-    // none at all.
-    for now in [&b"small"[..], b""] {
+    // The mapping says three parts, or more parts than an upload may have,
+    // and the object is now a few bytes, or none at all.
+    for (said, now) in [
+        (BIG as u64, &b"small"[..]),
+        (BIG as u64, b""),
+        (60 << 30, b"small"),
+    ] {
         ends.source.put("data", "logs/big.bin", now);
         ends.destination.remove("backup", "logs/big.bin");
         ends.clear_logs();
-        let output = copy(&sized("big.bin", BIG as u64));
+        let output = copy(&sized("big.bin", said));
         assert!(output.status.success(), "{}", output_text(&output));
         assert_eq!(
             ends.destination
