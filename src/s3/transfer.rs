@@ -135,6 +135,11 @@ pub(super) struct Engine {
     /// For a copy between two prefixes, the source service, with its own
     /// client, request limit and outage stop.
     source: Option<cross_copy::Source>,
+    /// The streaming pass saw this side list keys out of byte order, so the
+    /// list-first restart must follow continuation tokens instead of splitting
+    /// ranges or trusting an ordered destination walk.
+    source_unordered: std::sync::atomic::AtomicBool,
+    destination_unordered: std::sync::atomic::AtomicBool,
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -407,6 +412,8 @@ impl Engine {
             copy_tagging_unsupported: Default::default(),
             outage,
             source,
+            source_unordered: Default::default(),
+            destination_unordered: Default::default(),
         }))
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -1018,6 +1025,22 @@ impl Engine {
         )
         .into_bytes()
     }
+    fn source_listing_concurrency(&self) -> usize {
+        if self.source_unordered.load(Relaxed) {
+            1
+        } else {
+            self.options.concurrency
+        }
+    }
+
+    pub(super) fn destination_listing_concurrency(&self) -> usize {
+        if self.destination_unordered.load(Relaxed) {
+            1
+        } else {
+            self.options.concurrency
+        }
+    }
+
     /// Learn which planned destination keys exist, so that new ones need no
     /// HEAD. Pruning lists the destination first, everything under `pruned`
     /// included. Otherwise, where the copy lists its destination, this puts
@@ -2429,7 +2452,7 @@ impl Engine {
                         source_bucket,
                         &prefix,
                         matcher.as_ref(),
-                        self.options.concurrency,
+                        self.source_listing_concurrency(),
                         self.args.selection.expressions.uses_source_s3_time(),
                     )
                 )?;
@@ -2494,7 +2517,7 @@ impl Engine {
                                 source_bucket,
                                 &prefix,
                                 matcher.as_ref(),
-                                self.options.concurrency,
+                                self.source_listing_concurrency(),
                                 self.args.selection.expressions.uses_source_s3_time(),
                             )
                             .await?
@@ -4615,6 +4638,8 @@ mod tests {
             copy_tagging_unsupported: Default::default(),
             outage,
             source: None,
+            source_unordered: Default::default(),
+            destination_unordered: Default::default(),
             cancelled: Default::default(),
             cancel_wake: Default::default(),
             uploads: Default::default(),

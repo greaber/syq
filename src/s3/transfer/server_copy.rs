@@ -303,18 +303,16 @@ impl Engine {
         let copied = async {
             // A copy that plans as it lists has nothing more to do, unless
             // a store listed keys out of byte order before it copied any.
-            let destination_unordered = match self.stream_copy().await? {
-                Some(streaming::Streamed::Done) => return Ok(()),
-                Some(streaming::Streamed::Unordered { destination }) => destination,
-                None => false,
-            };
-            self.clone().server_copy_inner(destination_unordered).await
+            if let Some(streaming::Streamed::Done) = self.stream_copy().await? {
+                return Ok(());
+            }
+            self.clone().server_copy_inner().await
         }
         .await;
         copied.map_err(|error| self.copy_error(error))
     }
 
-    async fn server_copy_inner(self: Arc<Self>, destination_unordered: bool) -> Result<()> {
+    async fn server_copy_inner(self: Arc<Self>) -> Result<()> {
         let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
         let DownloadPlan {
             jobs: mut plan,
@@ -323,7 +321,7 @@ impl Engine {
             ..
         } = self.download_plan(&target).await?;
         self.check_upload_placement(single_object).await?;
-        if destination_unordered
+        if self.destination_unordered.load(Relaxed)
             && !self.args.delete
             && !self.args.existing
             && !self.args.ignore_existing

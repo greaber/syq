@@ -263,12 +263,7 @@ pub(super) enum Streamed {
     Done,
     /// A store listed keys out of byte order before any object's copy
     /// began: list everything first. Nothing was copied or reported.
-    /// `destination` is true when the destination store itself (or the
-    /// single service shared by both sides) was found unordered, so the
-    /// restart must not rely on an ordered destination walk either.
-    Unordered {
-        destination: bool,
-    },
+    Unordered,
 }
 
 /// Whether any object's copy has begun.
@@ -547,10 +542,12 @@ impl Engine {
                 Ok(Some(_)) => {}
                 Ok(None) => bail!("S3 source prefix {:?} contains no objects", selector.key),
                 Err(error) if unordered(&error) => {
+                    self.source_unordered.store(true, Relaxed);
+                    if self.same_storage_service() {
+                        self.destination_unordered.store(true, Relaxed);
+                    }
                     self.warn_unordered(&error);
-                    return Ok(Some(Streamed::Unordered {
-                        destination: self.same_storage_service(),
-                    }));
+                    return Ok(Some(Streamed::Unordered));
                 }
                 Err(error) => return Err(error),
             }
@@ -596,12 +593,16 @@ impl Engine {
                 progress.files_excluded.store(counted.1, Relaxed);
                 progress.files_total.store(0, Relaxed);
                 progress.bytes_total.store(0, Relaxed);
+                let same = self.same_storage_service();
+                let destination = planner.destination_unordered || planner.lookup.unordered();
+                if !destination || same {
+                    self.source_unordered.store(true, Relaxed);
+                }
+                if destination || same {
+                    self.destination_unordered.store(true, Relaxed);
+                }
                 self.warn_unordered(&error);
-                return Ok(Some(Streamed::Unordered {
-                    destination: planner.destination_unordered
-                        || planner.lookup.unordered()
-                        || self.same_storage_service(),
-                }));
+                return Ok(Some(Streamed::Unordered));
             }
             // The planner stops with the workers when the copy is cancelled.
             Err(error) => return Err(copied.err().unwrap_or(error)),

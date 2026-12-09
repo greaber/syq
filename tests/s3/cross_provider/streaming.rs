@@ -1547,3 +1547,80 @@ fn early_fallback_drops_abandoned_destination_listing_error() {
         copied.text()
     );
 }
+
+#[test]
+fn misorder_restart_pages_unordered_sides_without_splitting() {
+    // 60 keys across 6 subdirectories on 5-key pages (12 pages) is large
+    // enough for `parts` enumeration to split into ranges if concurrency > 1.
+    // Moving the first key (`tree/a/k00`) to the very end would be missed by
+    // a split range stopping at `tree/b/`.
+    let mut names = Vec::new();
+    for dir in ['a', 'b', 'c', 'd', 'e', 'f'] {
+        for i in 0..10 {
+            names.push(format!("tree/{dir}/k{i:02}"));
+        }
+    }
+    let all_src: Vec<Seed<'_>> = names
+        .iter()
+        .map(|name| ("data", name.as_str(), &b"same"[..], &[][..]))
+        .collect();
+    let all_dst: Vec<Seed<'_>> = names
+        .iter()
+        .map(|name| ("backup", name.as_str(), &b"same"[..], &[][..]))
+        .collect();
+
+    // Unordered source with identical destination: restart must page source
+    // sequentially and keep all 60 objects with 0 deletions.
+    let source_misordered: &dyn Fn(&Store, &Store) = &|source, _| {
+        let mut faults = source.faults.lock().unwrap();
+        faults.page_size = Some(5);
+        faults.first_listed_last = true;
+    };
+    let mut copy = Copy::tree(Route::Server, &["--prune", "--dry-run"])
+        .onto(&all_dst)
+        .prepared(source_misordered);
+    copy.source = &all_src;
+    let copied = copy.run();
+    assert!(copied.output.status.success(), "{}", copied.text());
+    assert!(
+        copied.text().contains("listing every key before copying"),
+        "{}",
+        copied.text()
+    );
+    assert!(
+        copied
+            .text()
+            .contains("0 deletions planned, 0 would be removed"),
+        "{}",
+        copied.text()
+    );
+    assert!(copied.text().contains("60 unchanged"), "{}", copied.text());
+
+    // Healthy source (missing `tree/a/k00`) with unordered destination:
+    // restart must page destination sequentially and still find `tree/a/k00`
+    // to prune.
+    let dst_misordered: &dyn Fn(&Store, &Store) = &|_, destination| {
+        let mut faults = destination.faults.lock().unwrap();
+        faults.page_size = Some(5);
+        faults.first_listed_last = true;
+    };
+    let mut copy = Copy::tree(Route::Relay, &["--compare", "size", "--prune", "--dry-run"])
+        .onto(&all_dst)
+        .prepared(dst_misordered);
+    copy.source = &all_src[1..];
+    let copied = copy.run();
+    assert!(copied.output.status.success(), "{}", copied.text());
+    assert!(
+        copied.text().contains("listing every key before copying"),
+        "{}",
+        copied.text()
+    );
+    assert!(
+        copied
+            .text()
+            .contains("1 deletions planned, 1 would be removed"),
+        "{}",
+        copied.text()
+    );
+    assert!(copied.text().contains("59 unchanged"), "{}", copied.text());
+}

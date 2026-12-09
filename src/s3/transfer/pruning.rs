@@ -321,7 +321,7 @@ impl Engine {
                         self.options.endpoint.as_deref(),
                         &self.options.bucket,
                         &prefix,
-                        self.options.concurrency,
+                        self.destination_listing_concurrency(),
                     )
                     .await?
                     .into_objects(),
@@ -405,7 +405,7 @@ impl Engine {
                 .map(|prefix| crate::s3::listing::first_page_request(prefix, None)),
         )
         .await?;
-        let concurrency = self.options.concurrency;
+        let concurrency = self.destination_listing_concurrency();
         let slots = tokio::sync::Semaphore::new(concurrency.clamp(1, client::LISTING_REQUESTS));
         let mut listings = stream::iter(&prefixes)
             .map(|prefix| {
