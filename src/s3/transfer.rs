@@ -2404,11 +2404,7 @@ impl Engine {
         // Two prefixes can name one bucket of one service. The clients know
         // the endpoints they actually reach.
         let same_bucket = self.options.route.source_bucket() == Some(self.options.bucket.as_str())
-            && (self.options.route.is_server_copy()
-                || super::prefix::same_storage(
-                    self.source_endpoint(),
-                    self.options.endpoint.as_deref(),
-                ));
+            && self.same_storage_service();
         let mut copy_sources = Vec::new();
         let mut copy_targets = Vec::new();
         // Keep selector order for claims, but overlap bounded source metadata reads.

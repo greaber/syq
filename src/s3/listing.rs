@@ -111,13 +111,10 @@ fn general_purpose_bucket(bucket: &str) -> bool {
 }
 
 /// Whether `endpoint` is the base URL of an AWS S3 endpoint for general
-/// purpose buckets, which the client addresses path-style: global, regional,
-/// legacy dash-regional, dual-stack and FIPS endpoints in the AWS and China
-/// partitions (https://docs.aws.amazon.com/general/latest/gr/s3.html), and
-/// the bucket role of a VPC interface endpoint
-/// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/privatelink-interface-endpoints.html).
-/// Hosts that already name a bucket, access points, Object Lambda, Outposts,
-/// directory buckets (`s3express`) and multi-Region access points are not.
+/// purpose buckets, which the client addresses path-style
+/// ([`super::aws::Endpoint::general_purpose`]). Hosts that already name a
+/// bucket, access points, Object Lambda, Outposts, directory buckets
+/// (`s3express`) and multi-Region access points are not.
 pub(super) fn aws_endpoint(endpoint: &str) -> bool {
     let Ok(url) = url::Url::parse(endpoint) else {
         return false;
@@ -134,30 +131,7 @@ pub(super) fn aws_endpoint(endpoint: &str) -> bool {
     let Some(url::Host::Domain(host)) = url.host() else {
         return false;
     };
-    let labels: Vec<&str> = host.split('.').collect();
-    let rest = match labels.as_slice() {
-        [rest @ .., "amazonaws", "com"] | [rest @ .., "amazonaws", "com", "cn"] => rest,
-        _ => return false,
-    };
-    let region = |label: &str| {
-        label
-            .split('-')
-            .next()
-            .is_some_and(|area| area.len() == 2 && area.bytes().all(|b| b.is_ascii_lowercase()))
-            && label.len() > 3
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && label.ends_with(|c: char| c.is_ascii_digit())
-            && !label.contains("--")
-    };
-    match rest {
-        ["s3"] | ["s3-external-1"] => true,
-        ["s3" | "s3-fips", r] | ["s3" | "s3-fips", "dualstack", r] => region(r),
-        ["bucket", endpoint, "s3", r, "vpce"] => endpoint.starts_with("vpce-") && region(r),
-        [legacy] => legacy.strip_prefix("s3-").is_some_and(region),
-        _ => false,
-    }
+    super::aws::endpoint(host).is_some_and(|endpoint| endpoint.general_purpose)
 }
 
 /// The request [`S3::first_key`] sends, as storage signing names it.

@@ -315,6 +315,25 @@ impl Engine {
         }
     }
 
+    /// Whether the copy's source and destination are one storage service,
+    /// so that buckets of one name are one bucket. A copy within a prefix
+    /// has one client. Between two prefixes, the clients know the endpoints
+    /// they actually reach and the regions they sign for.
+    pub(super) fn same_storage_service(&self) -> bool {
+        fn reached<'a>(client: &'a Client, endpoint: Option<&'a str>) -> Reached<'a> {
+            Reached {
+                endpoint,
+                region: client.config().region().map(AsRef::as_ref),
+            }
+        }
+        use crate::s3::prefix::{same_storage, Reached};
+        self.options.route.is_server_copy()
+            || same_storage(
+                reached(self.source_client(), self.source_endpoint()),
+                reached(&self.client, self.options.endpoint.as_deref()),
+            )
+    }
+
     /// The request limit that the source's requests share.
     pub(super) fn source_requests(&self) -> &Arc<crate::s3::tuning::Budget> {
         self.source

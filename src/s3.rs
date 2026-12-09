@@ -2,6 +2,7 @@
 //! long-lived credentials with the authorizer; file data goes directly to storage.
 mod admission;
 pub(crate) mod authorization;
+mod aws;
 mod cancel;
 mod checksum;
 mod client;
@@ -347,33 +348,48 @@ impl Options {
     /// Whether a copy between two prefixes may read and write one bucket,
     /// as far as the settings show before connecting: their endpoints
     /// reach the same service and the buckets have one name. For `s3://`
-    /// without an endpoint of its own, the AWS environment's counts.
+    /// without an endpoint or region of its own, the AWS environment's
+    /// counts.
     pub fn source_may_share_bucket(&self) -> bool {
         let (Some(service), Some(source_bucket)) =
             (self.source_service.as_deref(), self.route.source_bucket())
         else {
             return false;
         };
-        // The engine compares the endpoints its clients actually reach; this
-        // earlier check follows the variables that the SDK reads, unless told
-        // to ignore them.
+        // The engine compares what its clients actually reach; this earlier
+        // check follows the variables that the SDK reads, unless told to
+        // ignore them. A region that only a profile names is not known
+        // here, and such a client is taken to reach any AWS partition.
         let ignored = std::env::var("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS")
             .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
-        let endpoint = |prefix: &str, endpoint: Option<&str>| {
-            endpoint.map(str::to_owned).or_else(|| {
-                (prefix == prefix::DEFAULT && !ignored)
-                    .then(|| {
-                        std::env::var("AWS_ENDPOINT_URL_S3")
-                            .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
-                            .ok()
-                    })
-                    .flatten()
-            })
+        let ambient = |prefix: &str, names: [&str; 2]| {
+            (prefix == prefix::DEFAULT)
+                .then(|| names.iter().find_map(|name| std::env::var(name).ok()))
+                .flatten()
         };
+        let settings = |prefix: &str, endpoint: &Option<String>, region: &Option<String>| {
+            let endpoint = endpoint.clone().or_else(|| {
+                (!ignored)
+                    .then(|| ambient(prefix, ["AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"]))
+                    .flatten()
+            });
+            let region = region
+                .clone()
+                .or_else(|| ambient(prefix, ["AWS_REGION", "AWS_DEFAULT_REGION"]));
+            (endpoint, region)
+        };
+        let source = settings(&service.prefix, &service.endpoint, &service.region);
+        let destination = settings(&self.prefix, &self.endpoint, &self.region);
         source_bucket == self.bucket
             && prefix::same_storage(
-                endpoint(&service.prefix, service.endpoint.as_deref()).as_deref(),
-                endpoint(&self.prefix, self.endpoint.as_deref()).as_deref(),
+                prefix::Reached {
+                    endpoint: source.0.as_deref(),
+                    region: source.1.as_deref(),
+                },
+                prefix::Reached {
+                    endpoint: destination.0.as_deref(),
+                    region: destination.1.as_deref(),
+                },
             )
     }
 

@@ -160,6 +160,14 @@ struct SystemDns;
 impl ResolveDns for SystemDns {
     fn resolve_dns<'a>(&'a self, name: &'a str) -> DnsFuture<'a> {
         static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+        // The S3 suite reaches its loopback server by AWS endpoint names, to
+        // run copies whose settings name AWS endpoints.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_S3_AWS_NAMES_ARE_LOOPBACK").is_some_and(|v| v == "1")
+            && super::aws::endpoint(name).is_some()
+        {
+            return DnsFuture::new(async { Ok(vec![IpAddr::from([127, 0, 0, 1])]) });
+        }
         DnsFuture::new(async move {
             let slots =
                 SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LOOKUPS)));

@@ -539,14 +539,6 @@ impl Engine {
         Ok((selectors, single_object))
     }
 
-    fn same_storage_service(&self) -> bool {
-        self.options.route.is_server_copy()
-            || super::super::prefix::same_storage(
-                self.source_endpoint(),
-                self.options.endpoint.as_deref(),
-            )
-    }
-
     /// Refuse source and destination keys that overlap in one bucket, as
     /// `download_plan` does once it has listed everything.
     fn check_stream_overlap(&self, selectors: &[Selector], planner: &Planner) -> Result<()> {
