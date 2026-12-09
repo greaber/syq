@@ -217,6 +217,17 @@ fn concurrent_request(flag: &AtomicBool) -> bool {
 }
 
 fn invoke(s: &Server, dir: &Path, args: &[&str], code: i32) -> Output {
+    // A comparison that reads a local tree keeps its sockets in the runtime
+    // directory, or in TMPDIR without one, as on macOS. TMPDIR names nothing
+    // here, to show that a comparison writes no temporary file, so the
+    // sockets get a runtime directory, short enough for their paths. syq
+    // uses one only when nobody else can write to it, whatever the umask.
+    let runtime = test_support::short_tempdir().unwrap();
+    std::fs::set_permissions(
+        runtime.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_syq"))
         .args(args)
         .args([
@@ -236,6 +247,7 @@ fn invoke(s: &Server, dir: &Path, args: &[&str], code: i32) -> Output {
         .env_remove("AWS_SESSION_TOKEN")
         .env("AWS_CONFIG_FILE", dir.join("no-config"))
         .env("TMPDIR", dir.join("no-temp-directory"))
+        .env("XDG_RUNTIME_DIR", runtime.path())
         .current_dir(dir)
         .capture_output()
         .unwrap();

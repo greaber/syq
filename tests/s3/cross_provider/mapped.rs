@@ -1561,13 +1561,20 @@ fn a_mapping_size_above_the_relay_part_limit_is_refreshed_before_refusal() {
     let ends = Ends::new(Route::Relay, temp.path(), FILES, &[]);
     // 11 TiB forces part_size() above the 1 GiB relay buffer cap; because
     // the size is only from the mapping, the relay must refresh live first.
-    let mapping = sized("a", 11 * (1u64 << 40));
+    // A second entry has the empty destination listed, so the first is
+    // planned from its mapping's size and reaches the relay with it. An
+    // entry on its own is looked up at the source before that.
+    let mapping = sized("a", 11 * (1u64 << 40)) + &sized("z", 2);
     let output = ends.cp(&mapping, false, &[]);
     assert!(output.status.success(), "{}", output_text(&output));
     assert!(planned_as_it_read(&output));
     assert_eq!(
         ends.destination.object("backup", "tree/a").unwrap().body,
         b"aaaa"
+    );
+    assert_eq!(
+        ends.destination.object("backup", "tree/z").unwrap().body,
+        b"zz"
     );
 }
 
