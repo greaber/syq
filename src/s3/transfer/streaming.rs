@@ -26,6 +26,10 @@
 //! list everything first. So does a copy whose store turns out to list keys
 //! out of byte order before any object's copy has begun; one that has begun
 //! stops ([`Started`]).
+//!
+//! A copy of one prefix that does not prune also saves how far it has come:
+//! the key up to which every job has finished, which a rerun starts its
+//! listing after ([`watermark`]).
 use super::super::listing::{
     self,
     ordered::{Listing, Misordered, Object as Key},
@@ -38,6 +42,8 @@ use tokio::sync::mpsc;
 mod lookup;
 #[cfg(test)]
 mod tests;
+mod watermark;
+use watermark::{Frontier, Mark};
 
 /// Jobs planned ahead of the workers.
 const QUEUE: usize = 1024;
@@ -54,6 +60,8 @@ const SELECTORS: usize = 16;
 struct Work {
     job: Download,
     listed: Listed,
+    /// The job's number in the copy's [`Frontier`], where it is followed.
+    ticket: Option<u64>,
 }
 
 /// A source name with its destination.
@@ -112,7 +120,7 @@ fn lies_beneath(path: &str, ancestor: &str) -> bool {
 /// path. Paths are as `local::key_path` spells them, which is not always as
 /// their keys do: `a/` and `a//` are one directory, and `.` and a file
 /// named as the source prefix are the source's own path.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Claims {
     /// Each path, with whether it is a directory. Each starts the next.
     claimed: Vec<(String, bool)>,
@@ -236,6 +244,8 @@ struct Marker {
     beneath: String,
     job: Download,
     listed: Option<Listed>,
+    /// Its place in the plan, where the listing met it.
+    mark: Option<Arc<Mark>>,
 }
 
 /// A source object on its way to becoming a job.
@@ -390,16 +400,47 @@ impl Engine {
             .collect()
     }
 
-    /// The start of everything under a source prefix.
-    fn source_listing(&self, prefix: &str) -> Listing {
+    /// The start of everything under a source prefix, or with `after`, of
+    /// everything there after that key.
+    fn source_listing(&self, prefix: &str, after: Option<String>) -> Listing {
         let bucket = self.options.route.source_bucket().unwrap();
         Listing::start(
             self.source_client().clone(),
             bucket.to_owned(),
             listing::lists_in_byte_order(self.source_endpoint(), bucket),
             prefix.to_owned(),
+            after,
             self.options.concurrency.min(client::LISTING_REQUESTS),
         )
+    }
+
+    /// Whether a rerun of this copy may start its source listing after the
+    /// key an earlier run reached ([`watermark`]).
+    ///
+    /// Only a copy of one prefix does: its keys are planned in one order,
+    /// in which one key says how far the copy has come. A copy that prunes
+    /// must see every source key again to tell which destination keys have
+    /// none; a preview changes nothing to go on from; and a copy that must
+    /// create its destination cannot be run again.
+    fn resumes(&self, selectors: &[Selector]) -> bool {
+        !self.args.delete
+            && !self.args.dry_run
+            && self.args.native.target_existence != Existence::New
+            && matches!(selectors, [only] if only.exact.is_none())
+    }
+
+    fn save_watermark(&self, watermark: &checkpoint::Watermark) -> bool {
+        self.checkpoints
+            .get()
+            .is_some_and(|checkpoints| checkpoints.save_watermark(watermark))
+    }
+
+    /// Forget how far the copy has come: its next run starts at the first
+    /// key again.
+    fn clear_watermark(&self) {
+        if let Some(checkpoints) = self.checkpoints.get() {
+            checkpoints.clear_watermark();
+        }
     }
 
     /// The source selectors, and whether the copy names one exact object
@@ -525,26 +566,75 @@ impl Engine {
         let mut first = named
             .first()
             .filter(|(_, _, selection)| names_prefix(*selection))
-            .map(|(key, _, _)| self.source_listing(&directory_prefix(key)));
+            .map(|(key, _, _)| self.source_listing(&directory_prefix(key), None));
         let (selectors, single_object) = self.stream_selectors(named, &target).await?;
         let (sender, receiver) = mpsc::channel(QUEUE);
         let started = Arc::new(Started::default());
         let mut planner = Planner::new(self.clone(), sender, target)?;
         self.check_stream_overlap(&selectors, &planner)?;
+        let resumes = self.resumes(&selectors);
+        let mut resumed = false;
+        if resumes {
+            let prefix = selectors[0].source_prefix.as_str();
+            // The listing is under way while the checkpoints open, so a
+            // copy with nothing to resume starts no later for them.
+            first.get_or_insert_with(|| self.source_listing(prefix, None));
+            let checkpoints = self.checkpoints().await?;
+            if let Some(saved) = checkpoints.watermark() {
+                match Mark::restore(saved).filter(|mark| mark.key.starts_with(prefix)) {
+                    Some(mark) => {
+                        self.progress.eprintln(&format!(
+                            "syq: resuming after {:?}: an earlier run of this copy finished every source key up to it, and this run does not look at them again",
+                            mark.key
+                        ));
+                        first = Some(self.source_listing(prefix, Some(mark.key.clone())));
+                        planner.resume = Some(mark);
+                        resumed = true;
+                    }
+                    // Not one this build can go on from.
+                    None => checkpoints.clear_watermark(),
+                }
+            }
+            if checkpoints.saves() {
+                planner.frontier = Some(Arc::default());
+            }
+        }
+        let frontier = planner.frontier.clone();
         // The first prefix shows that it holds something before anything
         // else is asked of the destination, as a plan listed first does.
         if let Some(selector) = selectors
             .first()
             .filter(|selector| selector.exact.is_none())
         {
-            let sources = first.get_or_insert_with(|| self.source_listing(&selector.source_prefix));
+            let sources =
+                first.get_or_insert_with(|| self.source_listing(&selector.source_prefix, None));
             match sources.peek().await {
                 Ok(Some(_)) => {}
-                Ok(None) => bail!("S3 source prefix {:?} contains no objects", selector.key),
+                // Nothing follows the key an earlier run reached. That run
+                // found objects under the prefix: see that it still holds
+                // one, as a copy from its first key would.
+                Ok(None)
+                    if resumed
+                        && client::prefix_exists(
+                            self.source_client(),
+                            self.options.route.source_bucket().unwrap(),
+                            &selector.source_prefix,
+                        )
+                        .await? => {}
+                Ok(None) => {
+                    if resumed {
+                        self.clear_watermark();
+                    }
+                    bail!("S3 source prefix {:?} contains no objects", selector.key)
+                }
                 Err(error) if unordered(&error) => {
                     self.source_unordered.store(true, Relaxed);
                     if self.same_storage_service() {
                         self.destination_unordered.store(true, Relaxed);
+                    }
+                    // The plan listed first starts at the first key.
+                    if resumes {
+                        self.clear_watermark();
                     }
                     self.warn_unordered(&error);
                     return Ok(Some(Streamed::Unordered));
@@ -568,8 +658,16 @@ impl Engine {
             drop(planner.sender.take());
             (result, begun)
         };
-        let copied = self.stream_jobs(receiver, started.clone());
+        let copied = self.stream_jobs(receiver, started.clone(), frontier.clone());
         let ((planned, begun), copied) = tokio::join!(planned, copied);
+        if let Some(frontier) = &frontier {
+            frontier.finish(|watermark| self.save_watermark(watermark));
+        }
+        // In a listing out of byte order no key says how far a copy has
+        // come, whether or not the copy was also cancelled.
+        if resumes && planned.as_ref().is_err_and(unordered) {
+            self.clear_watermark();
+        }
         match planned {
             // A store that does not list in byte order cannot be joined key
             // by key. Nothing is deleted on the strength of its order.
@@ -628,6 +726,13 @@ impl Engine {
                     .await?;
             }
         }
+        // The listing ran to its end, and every key had its turn. The next
+        // run looks at them all again, those before an object that failed
+        // too: only a copy that was interrupted goes on from a key, or one
+        // object that keeps failing would hide every change before it.
+        if resumes && !self.cancelled.load(Relaxed) {
+            self.clear_watermark();
+        }
         Ok(Some(Streamed::Done))
     }
 
@@ -643,6 +748,7 @@ impl Engine {
         self: &Arc<Self>,
         mut receiver: mpsc::Receiver<Work>,
         started: Arc<Started>,
+        frontier: Option<Arc<Frontier>>,
     ) -> Result<()> {
         // Size the copy's concurrency from its first jobs.
         let mut first = Vec::new();
@@ -660,8 +766,15 @@ impl Engine {
         super::super::admission::parallel_stream(receiver, first, workers, |work: Work| {
             let engine = self.clone();
             let started = started.clone();
+            let frontier = frontier.clone();
             async move {
-                let Work { mut job, listed } = work;
+                let Work {
+                    mut job,
+                    listed,
+                    ticket,
+                } = work;
+                // A job that does not begin never ends: the watermark
+                // stays before it.
                 engine.check_cancelled()?;
                 if !started.begin() {
                     return Ok(());
@@ -671,6 +784,11 @@ impl Engine {
                     .await
                     .map_err(|error| engine.copy_error(error));
                 engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
+                if let (Some(frontier), Some(ticket)) = (frontier, ticket) {
+                    frontier.settle(ticket, result.is_ok(), |watermark| {
+                        engine.save_watermark(watermark)
+                    });
+                }
                 Ok(())
             }
         })
@@ -703,8 +821,8 @@ struct Planner {
     planned: Option<String>,
     /// For a copy that does not prune, what is known of the destination.
     lookup: lookup::Lookup,
-    /// Jobs waiting for the lookup to begin.
-    held: Vec<Download>,
+    /// Jobs waiting for the lookup to begin, each with its place in the plan.
+    held: Vec<(Download, Option<Arc<Mark>>)>,
     /// Destination objects to delete, of which this many were found
     /// before the selector in hand.
     found: Vec<pruning::Candidate>,
@@ -723,6 +841,12 @@ struct Planner {
     unlisted: bool,
     /// The destination listing returned keys out of byte order.
     destination_unordered: bool,
+    /// Where the copy's jobs are followed, when a rerun may start after
+    /// those that finished ([`watermark`]).
+    frontier: Option<Arc<Frontier>>,
+    /// Where an earlier run of the copy got to, which this one's listing
+    /// starts after.
+    resume: Option<Mark>,
 }
 
 impl Planner {
@@ -755,6 +879,8 @@ impl Planner {
             queued: 0,
             unlisted: false,
             destination_unordered: false,
+            frontier: None,
+            resume: None,
         })
     }
 
@@ -786,14 +912,14 @@ impl Planner {
                 None => {
                     let sources = match first.take() {
                         Some(sources) => sources,
-                        None => self.engine.source_listing(&selector.source_prefix),
+                        None => self.engine.source_listing(&selector.source_prefix, None),
                     };
                     self.join(selector, sources, last).await?;
                 }
             }
         }
         if let Some((only_job, _)) = self.first_prune.take() {
-            self.queue(only_job, Listed::Unknown).await?;
+            self.queue(only_job, Listed::Unknown, None).await?;
         }
         self.begin_lookup(0, true).await
     }
@@ -836,12 +962,23 @@ impl Planner {
                     &engine.options.bucket,
                 ),
                 selector.destination_prefix.clone(),
+                None,
                 engine.options.concurrency.min(client::LISTING_REQUESTS),
             )
         });
         let source_at = selector.source_prefix.len();
         let destination_at = selector.destination_prefix.len();
-        let mut found = false;
+        // A listing that starts after the key an earlier run reached goes
+        // on from what that run's plan had decided there, and may hold
+        // nothing more: the copy saw that the prefix still holds objects.
+        let mut found = match self.resume.take() {
+            Some(mark) => {
+                self.claims = mark.claims;
+                self.planned = Some(mark.planned);
+                true
+            }
+            None => false,
+        };
         loop {
             engine.check_cancelled()?;
             let source = sources
@@ -952,7 +1089,10 @@ impl Planner {
     /// Copy the marker waiting, if any.
     async fn send_marker(&mut self) -> Result<()> {
         match self.marker.take() {
-            Some(marker) => self.send(marker.job, marker.listed, None).await,
+            Some(marker) => {
+                self.send(marker.job, marker.listed, None, marker.mark)
+                    .await
+            }
             None => Ok(()),
         }
     }
@@ -1105,6 +1245,15 @@ impl Planner {
         }
         self.claims
             .claim(&selector.path, &relative_path, directory)?;
+        // Where the plan stands at this key, for a rerun to go on from if
+        // every job up to this one finishes.
+        let mark = self.frontier.as_ref().map(|_| {
+            Arc::new(Mark {
+                key: entry.key.clone(),
+                claims: self.claims.clone(),
+                planned: relative_path.clone(),
+            })
+        });
         let mut claim = Claim::None;
         if args.delete {
             if directory {
@@ -1230,13 +1379,14 @@ impl Planner {
                             beneath,
                             job,
                             listed,
+                            mark,
                         });
                     }
                 } else {
-                    self.send(job, joined, remaining).await?;
+                    self.send(job, joined, remaining, mark).await?;
                 }
             }
-            _ => self.send(job, joined, remaining).await?,
+            _ => self.send(job, joined, remaining, mark).await?,
         }
         Ok(claim)
     }
@@ -1250,21 +1400,23 @@ impl Planner {
         self.lookup.begin(self.held.len()).await?;
         let held = std::mem::take(&mut self.held);
         let count = held.len();
-        for (index, job) in held.into_iter().enumerate() {
+        for (index, (job, mark)) in held.into_iter().enumerate() {
             let remaining = ended.then_some(count - index - 1);
             let listed = self.lookup.listed(&job, remaining).await?;
-            self.queue(job, listed).await?;
+            self.queue(job, listed, mark).await?;
         }
         Ok(())
     }
 
     /// Queue a job, with what `listed` says of its destination key, or what
-    /// the copy's own destination lookup says.
+    /// the copy's own destination lookup says. `mark` is its place in the
+    /// plan, when the copy's jobs are followed.
     async fn send(
         &mut self,
         job: Download,
         listed: Option<Listed>,
         remaining: Option<usize>,
+        mark: Option<Arc<Mark>>,
     ) -> Result<()> {
         if self.engine.args.delete {
             let listed = listed.unwrap_or(Listed::Unknown);
@@ -1273,16 +1425,16 @@ impl Planner {
                 return Ok(());
             }
             if let Some((first_job, first_listed)) = self.first_prune.take() {
-                self.queue(first_job, first_listed).await?;
+                self.queue(first_job, first_listed, None).await?;
             }
-            return self.queue(job, listed).await;
+            return self.queue(job, listed, None).await;
         }
         let listed = match listed {
             Some(listed) => listed,
             None if !self.lookup.begun() => {
                 // A copy of one object asks about it directly, and some
                 // lookups are worth a request only for a larger plan.
-                self.held.push(job);
+                self.held.push((job, mark));
                 return match remaining {
                     Some(0) => self.begin_lookup(0, true).await,
                     _ => self.begin_lookup(self.lookup.least(), false).await,
@@ -1290,18 +1442,33 @@ impl Planner {
             }
             None => self.lookup.listed(&job, remaining).await?,
         };
-        self.queue(job, listed).await
+        self.queue(job, listed, mark).await
     }
 
-    async fn queue(&mut self, job: Download, listed: Listed) -> Result<()> {
+    /// Hand a job to the workers. Jobs are queued in the order of their
+    /// keys, which is the order the copy's [`Frontier`] follows them in.
+    async fn queue(
+        &mut self,
+        job: Download,
+        listed: Listed,
+        mark: Option<Arc<Mark>>,
+    ) -> Result<()> {
         self.queued += 1;
         let progress = &self.engine.progress;
         progress.files_total.fetch_add(1, Relaxed);
         progress.bytes_total.fetch_add(job.size, Relaxed);
+        let ticket = match (&self.frontier, mark) {
+            (Some(frontier), Some(mark)) => frontier.plan(mark),
+            _ => None,
+        };
         self.sender
             .as_ref()
             .context("S3 copy plan has ended")?
-            .send(Work { job, listed })
+            .send(Work {
+                job,
+                listed,
+                ticket,
+            })
             .await
             // The workers stop taking jobs when the copy is cancelled.
             .map_err(|_| anyhow::anyhow!("S3 copy cancelled"))

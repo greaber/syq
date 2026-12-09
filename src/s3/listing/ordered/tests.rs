@@ -177,12 +177,22 @@ fn entry(key: String) -> Entry {
 /// List everything under `prefix`, taking each batch as it comes. Returns
 /// the keys in the order they arrived and the round trips the listing took.
 async fn listed(store: &Memory, prefix: &str, concurrency: usize) -> Result<(Vec<String>, u128)> {
+    listed_after(store, prefix, None, concurrency).await
+}
+
+/// As [`listed`], for the keys after `after`.
+async fn listed_after(
+    store: &Memory,
+    prefix: &str,
+    after: Option<&str>,
+    concurrency: usize,
+) -> Result<(Vec<String>, u128)> {
     store.peak.set(0);
     let started = tokio::time::Instant::now();
     let (sender, mut receiver) = mpsc::channel(BATCHES);
     let mut keys = Vec::new();
     let mut last = false;
-    let listing = list(store, prefix, concurrency, sender);
+    let listing = list(store, prefix, after.map(str::to_owned), concurrency, sender);
     let reading = async {
         while let Some(batch) = receiver.recv().await {
             assert!(!last, "a batch followed the one marked last");
@@ -297,6 +307,102 @@ async fn a_store_without_documented_order_is_listed_by_its_tokens_alone() {
     // Every page after the first carries the token of the one before.
     assert!(calls[0].token.is_none());
     assert!(calls[1..].iter().all(|call| call.token.is_some()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listing_after_a_key_holds_exactly_the_keys_after_it() {
+    let mut keys = tree(2, 12, 400);
+    keys.extend(["data/d000", "data/d000/", "data/d0000", "data/zz"].map(String::from));
+    let store = Memory::new(keys);
+    let under = store.under("data/");
+    for divides in [true, false] {
+        store.divides.set(divides);
+        for concurrency in [1, 3, 32] {
+            // A key the store holds, one it does not, a directory's name,
+            // the last key, and one past every key.
+            for after in [
+                under[0].as_str(),
+                under[under.len() / 3].as_str(),
+                "data/d003/d007/f00100x",
+                "data/d005/",
+                under[under.len() - 1].as_str(),
+                "data/zzz",
+            ] {
+                let before = store.calls.borrow().len();
+                let (listed, _) = listed_after(&store, "data/", Some(after), concurrency)
+                    .await
+                    .unwrap();
+                let expected: Vec<&String> =
+                    under.iter().filter(|key| key.as_str() > after).collect();
+                assert!(
+                    listed.iter().eq(expected),
+                    "after {after:?}, dividing {divides}, {concurrency} at a time"
+                );
+                // Only the listing's first request names the key: the pages
+                // after it follow their tokens, and ranges listed ahead
+                // start at directories past it.
+                let calls = store.calls.borrow();
+                let calls = &calls[before..];
+                assert_eq!(calls[0].start_after.as_deref(), Some(after));
+                assert!(calls[0].token.is_none() && !calls[0].delimiter);
+                assert!(calls[1..]
+                    .iter()
+                    .filter_map(|call| call.start_after.as_deref())
+                    .all(|start| start > after));
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listing_after_a_key_is_still_listed_ahead_in_ranges() {
+    let store = Memory::new(tree(2, 30, 3000));
+    let under = store.under("data/");
+    let after = under[under.len() / 2].clone();
+    let remaining = under.len() - under.len() / 2 - 1;
+    let before = store.calls.borrow().len();
+    let (listed, elapsed) = listed_after(&store, "data/", Some(&after), 32)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), remaining);
+    let pages = remaining.div_ceil(1000);
+    let requests = store.calls.borrow().len() - before;
+    // Within the same share of extra requests as a listing from the start,
+    // and well ahead of one page after another.
+    assert!(
+        requests <= pages + EXTRA_REQUESTS + pages / PAGES_PER_EXTRA + 32,
+        "{requests} requests for {pages} pages"
+    );
+    assert!(
+        elapsed * 4 < pages as u128,
+        "{elapsed} round trips for {pages} pages"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_that_ignores_the_starting_key_is_reported() {
+    /// Lists from the start of the prefix whatever it is asked.
+    struct Forgetful(Memory);
+    impl Store for Forgetful {
+        fn divides(&self) -> bool {
+            self.0.divides()
+        }
+        async fn page(
+            &self,
+            prefix: &str,
+            delimiter: bool,
+            token: Option<&str>,
+            _start_after: Option<&str>,
+        ) -> Result<Page> {
+            self.0.page(prefix, delimiter, token, None).await
+        }
+    }
+    let store = Forgetful(Memory::new(tree(1, 3, 10)));
+    let after = store.0.under("data/")[5].clone();
+    let (sender, mut receiver) = mpsc::channel(BATCHES);
+    let listing = list(&store, "data/", Some(after), 4, sender);
+    let (result, ()) = tokio::join!(listing, async { while receiver.recv().await.is_some() {} });
+    assert!(result.unwrap_err().is::<Misordered>());
 }
 
 #[tokio::test(start_paused = true)]
@@ -421,7 +527,7 @@ async fn a_slow_consumer_bounds_the_pages_listed_ahead() {
     let store = Memory::new(tree(2, 30, 1500));
     let concurrency = 8;
     let (sender, mut receiver) = mpsc::channel(BATCHES);
-    let listing = list(&store, "data/", concurrency, sender);
+    let listing = list(&store, "data/", None, concurrency, sender);
     let reading = async {
         // Take one batch, then leave the listing to run ahead.
         receiver.recv().await.unwrap();
@@ -478,7 +584,7 @@ fn a_key_out_of_order_past_the_end_of_a_range_is_reported() {
     };
     // Two ranges, both being listed: up to `b/`, and after it.
     let divided = || {
-        let mut walk = Walk::new("", 4);
+        let mut walk = Walk::new("", None, 4);
         assert_eq!(walk.cut(0, "", vec!["b/".into()], 1, None), 1);
         walk.ranges[1].started = true;
         walk.in_flight = 1;
@@ -530,7 +636,7 @@ async fn children_out_of_order_are_reported() {
     }
     let store = Unsorted(Memory::new(tree(1, 30, 400)));
     let (sender, mut receiver) = mpsc::channel(BATCHES);
-    let listing = list(&store, "data/", 8, sender);
+    let listing = list(&store, "data/", None, 8, sender);
     let reading = async { while receiver.recv().await.is_some() {} };
     let (result, ()) = tokio::join!(listing, reading);
     assert!(result.unwrap_err().is::<Misordered>());
@@ -608,7 +714,7 @@ impl Store for Shared {
 
 fn task(store: Shared) -> Listing {
     let (sender, receiver) = mpsc::channel(BATCHES);
-    let task = tokio::spawn(async move { list(&store, "", 1, sender).await });
+    let task = tokio::spawn(async move { list(&store, "", None, 1, sender).await });
     Listing::from_task(receiver, task)
 }
 

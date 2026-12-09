@@ -232,7 +232,8 @@ also asks AWS where the bucket is, with one HEAD request for the bucket itself.
   `--if-exists=update-if-older` compares stored file times, falling back to S3
   Last-Modified, which is the upload time rather than the file's age.
   `--in-place` is unsupported.
-- **Recovery:** A rerun can resume interrupted uploads and downloads. A resumed
+- **Recovery:** A rerun can resume interrupted uploads and downloads, and
+  [copies between buckets](#resume-a-copy-between-buckets). A resumed
   download needs room for a second copy of its `.syq-s3-*.partial` file; to
   start over instead, remove the partial or run
   [`syq clean-partials`](commands/clean-partials.md) on the destination. If
@@ -308,6 +309,47 @@ so and lists everything before copying instead. After that it stops with an
 error: the objects already copied stay, the others are not copied, and
 nothing is deleted.
 
+### Resume a copy between buckets
+
+A copy that lists and copies at once need not list its prefix from the start
+when it is run again after being interrupted: by Ctrl-C or a signal, by a
+storage service that stopped answering, or by a listing that failed part
+way. While it runs, syq saves the last key up to which every object was
+copied or found as it should be. The same command, run again, says which key
+that is and starts its listing after it:
+
+```text
+syq: resuming after "logs/2024/03/17.gz": an earlier run of this copy finished every source key up to it, and this run does not look at them again
+```
+
+An object that failed before the interruption is copied again, and every
+object after the saved key is compared again. The keys before it are not
+looked at, so a change made to them since the first run waits for the next
+complete copy.
+
+Only an interrupted copy leaves a key to go on from. A copy that reaches the
+end of its listing forgets the key, even when some objects failed: the next
+run looks at the whole prefix again and tries those objects with it.
+Otherwise an object that fails every time would keep changes to the keys
+before it from ever being copied.
+
+Only a copy of one prefix resumes this way. Copies with `--prune`, copies
+from several sources, copies to a new destination (`--into-new`, `--as-new`)
+and previews with `--dry-run` always start at the first key. So does a
+command that differs in anything that decides what is copied or written: the
+buckets, their endpoints, profiles, long-term access keys or headers, the `--ignore`
+rules (the rules in an `--ignore-from` file, not its name), `--where`,
+`--copy-if`, `--compare`, `--if-exists`, `--copy-metadata`, and the part
+size.
+
+A [copy between services](#copy-between-services) also resumes the large
+objects that were in flight. Syq keeps both records in
+`~/.cache/syq/s3`. Without a cache directory it can write, it says so once
+and copies as usual, without saving its progress. Only one copy with the
+same settings uses the saved progress at a time: started while another is
+running, a copy that resumes from a key stops with an error, and any other
+copy between services fails each large object.
+
 ### Copy between services
 
 When the buckets have different prefixes, as in
@@ -326,7 +368,27 @@ An object of up to one part (16 MiB unless you set
 `--performance-tuning s3-part-size=SIZE`, at most `1G`) takes one GET and one
 PUT. Larger objects go in parts. Each part's read names the ETag of the source
 object's first, so an object that changes during the copy fails rather than
-mixing versions, and a failed or interrupted copy aborts its multipart upload.
+mixing versions.
+
+When you interrupt the copy, or a larger object fails for a reason that may
+pass, such as throttling that outlasts the retries, the object's multipart
+upload stays at the destination. Running the same command again asks the
+destination which parts it holds and uploads only the others. It keeps a
+part only if the destination lists it exactly as the first run recorded it.
+If the source object, the part size or what the copy would write has
+changed, or the destination does not let the copy list the parts, it aborts
+the old upload and starts the object again. It also aborts the old upload of
+an object that now fits in one request or that the destination already
+holds. Where the destination refuses the abort, an object that would start
+again fails instead and names the upload, so that its parts are not left
+behind unnoticed.
+
+A failure that a rerun would meet again, such as a source that changed or a
+write the destination refuses, aborts the upload at once, and so does any
+failure when syq
+[could not save its progress](#resume-a-copy-between-buckets). An upload
+left by a command that you give up or change is not found again: remove its
+parts with provider tools or a lifecycle rule.
 
 The destination keeps the source's user metadata and content headers; tags
 and storage class are copied only when selected with `--copy-metadata`. Syq
@@ -334,7 +396,10 @@ also stores its own metadata with each object: the source's, or for an object
 without it, the source's Last-Modified time as its modification time. An
 object copied in one request also gets the hash of its contents, checked
 against a hash the source stores; a larger object keeps the source's hash,
-checked as its parts arrive. With `--integrity-checking transfer=ALGORITHM`,
+checked as its parts arrive. A resumed upload of an object with a stored
+hash reads the parts the destination already holds once more for that
+check, without uploading them again; other objects skip those parts
+entirely. With `--integrity-checking transfer=ALGORITHM`,
 each request also sends a checksum of what it writes for the destination to
 check, and a new hash uses that algorithm.
 

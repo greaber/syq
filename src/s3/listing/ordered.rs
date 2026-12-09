@@ -266,8 +266,9 @@ struct Walk {
 }
 
 impl Walk {
-    fn new(prefix: &str, window: usize) -> Self {
-        let mut root = Range::new(0, None, None, Split::Directory(prefix.to_owned()));
+    /// The keys of `prefix`, or with `after`, those of them after that key.
+    fn new(prefix: &str, after: Option<String>, window: usize) -> Self {
+        let mut root = Range::new(0, after, None, Split::Directory(prefix.to_owned()));
         root.long_at = SPARSE_PAGES;
         Self {
             ranges: VecDeque::from([root]),
@@ -678,11 +679,13 @@ impl Walk {
 }
 
 /// Send every key under `prefix` to `out` in byte order, with at most
-/// `concurrency` requests at a time. Fails with [`Misordered`] when the
-/// store returns a key out of order.
+/// `concurrency` requests at a time: with `after`, every key after that
+/// one. Fails with [`Misordered`] when the store returns a key out of
+/// order, a key at or before `after` among them.
 pub(super) async fn list(
     store: &impl Store,
     prefix: &str,
+    after: Option<String>,
     concurrency: usize,
     out: mpsc::Sender<Batch>,
 ) -> Result<()> {
@@ -698,7 +701,7 @@ pub(super) async fn list(
     } else {
         1
     };
-    let mut walk = Walk::new(prefix, window);
+    let mut walk = Walk::new(prefix, after, window);
     let mut active = FuturesUnordered::new();
     loop {
         for request in walk.requests() {
@@ -782,13 +785,16 @@ pub(in crate::s3) struct Listing {
 }
 
 impl Listing {
-    /// Start listing every key under `prefix` of `bucket`. `divides` is
-    /// [`super::lists_in_byte_order`] for the endpoint `client` uses.
+    /// Start listing every key under `prefix` of `bucket`, or with `after`,
+    /// every one after that key: only the listing's first request names it,
+    /// and the pages that follow continue as in any other listing. `divides`
+    /// is [`super::lists_in_byte_order`] for the endpoint `client` uses.
     pub(in crate::s3) fn start(
         client: aws_sdk_s3::Client,
         bucket: String,
         divides: bool,
         prefix: String,
+        after: Option<String>,
         concurrency: usize,
     ) -> Self {
         let (sender, receiver) = mpsc::channel(BATCHES);
@@ -798,7 +804,7 @@ impl Listing {
                 bucket,
                 divides,
             };
-            list(&store, &prefix, concurrency.clamp(1, 256), sender).await
+            list(&store, &prefix, after, concurrency.clamp(1, 256), sender).await
         });
         Self::from_task(receiver, task)
     }
