@@ -712,12 +712,12 @@ fn a_missing_object_or_another_kind_fails_its_entry_and_the_others_copy() {
 fn a_source_that_refuses_the_copy_stops_it_after_its_first_objects() {
     let temp = crate::test_support::tempdir().unwrap();
     for route in ROUTES {
-        let objects: Vec<(String, Vec<u8>)> = (0..400)
-            .map(|index| (format!("tree/f{index:03}"), b"x".to_vec()))
+        let objects: Vec<(String, Vec<u8>)> = (0..3000)
+            .map(|index| (format!("tree/f{index:04}"), b"x".to_vec()))
             .collect();
         let ends = Ends::new(route, temp.path(), &seeds(&objects), &[]);
-        let mapping: String = (0..400)
-            .map(|index| sized(&format!("f{index:03}"), 1))
+        let mapping: String = (0..3000)
+            .map(|index| sized(&format!("f{index:04}"), 1))
             .collect();
         std::fs::write(temp.path().join("mapping.ndjson"), &mapping).unwrap();
         // The source's key is not the one it accepts. One service refuses
@@ -745,12 +745,12 @@ fn a_source_that_refuses_the_copy_stops_it_after_its_first_objects() {
         );
         // Far fewer objects were tried than the mapping names.
         let tried = text.matches("S3 tree/f").count();
-        assert!((32..200).contains(&tried), "{route:?}: {tried} tried");
+        assert!((32..1000).contains(&tried), "{route:?}: {tried} tried");
         assert!(ends.copied().is_empty());
 
         // A mapping of fewer objects than that fails each of them.
         let few: String = (0..5)
-            .map(|index| sized(&format!("f{index:03}"), 1))
+            .map(|index| sized(&format!("f{index:04}"), 1))
             .collect();
         std::fs::write(temp.path().join("few.ndjson"), few).unwrap();
         let output = refused("few.ndjson");

@@ -195,13 +195,19 @@ fn a_reader_waits_while_the_plan_has_all_it_takes_ahead() {
                 .map_err(|_| anyhow::anyhow!("S3 copy cancelled"))
         })
     });
-    let mut before = usize::MAX;
-    while before != read_lines.load(Relaxed) {
-        before = read_lines.load(Relaxed);
-        std::thread::sleep(Duration::from_millis(100));
+    // It reads past the window, and then only as far as the queue holds.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while read_lines.load(Relaxed) < 9 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reader never began"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
+    std::thread::sleep(Duration::from_millis(300));
     // The window's entries, those in the queue, and the one in hand.
-    assert!((9..=16).contains(&before), "{before} lines read ahead");
+    let ahead = read_lines.load(Relaxed);
+    assert!(ahead <= 16, "{ahead} lines read ahead");
     let mut taken = 0;
     while receiver.blocking_recv().is_some() {
         taken += 1;

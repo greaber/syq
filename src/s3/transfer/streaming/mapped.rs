@@ -86,8 +86,11 @@ struct Checks {
     seen: HashSet<Arc<[u8]>>,
     /// Every entry so far, while there are at most [`WINDOW`]: a mapping
     /// that ends within them is checked whole.
-    whole: Option<Vec<(u64, Arc<[u8]>, Option<DeclaredKind>)>>,
+    whole: Option<Vec<Destination>>,
 }
+
+/// An entry's line, destination and declared kind.
+type Destination = (u64, Arc<[u8]>, Option<DeclaredKind>);
 
 impl Checks {
     fn new(window: usize) -> Self {
