@@ -488,6 +488,11 @@ fn aws_endpoints_reach_one_service_within_a_partition() {
             true,
         ),
         (
+            at("https://s3-fips-us-gov-west-1.amazonaws.com"),
+            at("https://s3-fips.us-gov-west-1.amazonaws.com"),
+            true,
+        ),
+        (
             signing("eusc-de-east-1"),
             at("https://s3.eusc-de-east-1.amazonaws.eu"),
             true,

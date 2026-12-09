@@ -61,7 +61,7 @@ pub(crate) fn endpoint(host: &str) -> Option<Endpoint> {
         [rest @ .., "amazonaws", "com"] => {
             let gov = rest
                 .iter()
-                .any(|l| l.starts_with("us-gov-") || l.starts_with("s3-us-gov-"));
+                .any(|l| l.starts_with("us-gov-") || l.contains("-us-gov-"));
             (
                 rest,
                 if gov {
@@ -80,7 +80,10 @@ pub(crate) fn endpoint(host: &str) -> Option<Endpoint> {
         ["s3"] | ["s3-external-1"] => true,
         ["s3" | "s3-fips", r] | ["s3" | "s3-fips", "dualstack", r] => region(r),
         ["bucket", endpoint, "s3", r, "vpce"] => interface(endpoint, r),
-        [legacy] => legacy.strip_prefix("s3-").is_some_and(region),
+        [legacy] => legacy
+            .strip_prefix("s3-fips-")
+            .or_else(|| legacy.strip_prefix("s3-"))
+            .is_some_and(region),
         _ => false,
     };
     let s3 = general_purpose
@@ -124,6 +127,7 @@ mod tests {
             ("s3-us-west-2.amazonaws.com", Standard, true),
             ("s3.dualstack.eu-central-1.amazonaws.com", Standard, true),
             ("s3-fips.us-gov-west-1.amazonaws.com", GovCloud, true),
+            ("s3-fips-us-gov-west-1.amazonaws.com", GovCloud, true),
             ("s3.us-gov-east-1.amazonaws.com", GovCloud, true),
             ("s3-us-gov-west-1.amazonaws.com", GovCloud, true),
             (
