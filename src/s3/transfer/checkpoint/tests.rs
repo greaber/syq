@@ -523,16 +523,13 @@ fn accounts_are_told_apart_without_their_secrets() {
     assert_eq!(ambient(&key("one", "s")), ambient(&key("one", "other")));
     assert_ne!(ambient(&key("one", "s")), ambient(&[]));
 
-    // Temporary credentials with nothing else to name the account: two
-    // tenants of one endpoint must not share checkpoints, so the key tells
-    // them apart, and the token never matters.
+    // Temporary session credentials rotate on renewal, so the temporary key
+    // ID and session token do not change the identity (with or without a
+    // profile).
     let session = |id: &'static str, token: &'static str| {
         [("AWS_ACCESS_KEY_ID", id), ("AWS_SESSION_TOKEN", token)]
     };
-    assert_ne!(ambient(&session("one", "t")), ambient(&session("two", "t")));
-    assert_eq!(ambient(&session("one", "t")), ambient(&session("one", "u")));
-    // Under a profile the account has a name, and a renewed session is
-    // the same copy.
+    assert_eq!(ambient(&session("one", "t")), ambient(&session("two", "u")));
     let profiled = |id: &'static str, profile: &'static str| {
         [
             ("AWS_ACCESS_KEY_ID", id),
@@ -591,8 +588,7 @@ fn accounts_are_told_apart_without_their_secrets() {
         )
     };
     assert_ne!(own("one", None, None), own("two", None, None));
-    assert_ne!(own("one", Some("t"), None), own("two", Some("t"), None));
-    assert_eq!(own("one", Some("t"), None), own("one", Some("u"), None));
+    assert_eq!(own("one", Some("t"), None), own("two", Some("u"), None));
     assert_eq!(
         own("one", Some("t"), Some("p")),
         own("two", Some("t"), Some("p"))
@@ -736,4 +732,28 @@ fn identities_keep_their_fields_apart() {
         identity.0.finalize()
     };
     assert_ne!(optional(None), optional(Some("")));
+}
+
+#[test]
+fn watermark_probe_commits_a_real_wal_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = b"watermark-wal-probe";
+    {
+        let first = reopen(dir.path(), id);
+        assert!(first.save_watermark(&Watermark {
+            key: "tree/a".into(),
+            context: "ctx".into(),
+        }));
+    }
+    let db = database(dir.path(), id);
+    let wal = std::path::PathBuf::from(format!("{}-wal", db.display()));
+    let second = reopen(dir.path(), id);
+    let before = std::fs::metadata(&wal).map_or(0, |m| m.len());
+    let loaded = second.watermark().expect("watermark should load");
+    assert_eq!(loaded.key, "tree/a");
+    let after = std::fs::metadata(&wal).map_or(0, |m| m.len());
+    assert!(
+        after > before,
+        "watermark probe must commit real WAL bytes (before={before}, after={after})"
+    );
 }

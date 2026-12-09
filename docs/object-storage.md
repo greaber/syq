@@ -337,7 +337,7 @@ Only a copy of one prefix resumes this way. Copies with `--prune`, copies
 from several sources, copies to a new destination (`--into-new`, `--as-new`)
 and previews with `--dry-run` always start at the first key. So does a
 command that differs in anything that decides what is copied or written: the
-buckets, their endpoints, profiles, access keys or headers, the `--ignore`
+buckets, their endpoints, profiles, long-term access keys or headers, the `--ignore`
 rules (the rules in an `--ignore-from` file, not its name), `--where`,
 `--copy-if`, `--compare`, `--if-exists`, `--copy-metadata`, and the part
 size.

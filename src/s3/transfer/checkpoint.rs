@@ -201,7 +201,6 @@ impl Checkpoints {
         let replaceable = self.write(false, |db| {
             let transaction =
                 db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            transaction.execute("UPDATE watermark SET key = key", [])?;
             found = transaction
                 .query_row("SELECT key, context FROM watermark", [], |row| {
                     Ok(Watermark {
@@ -210,6 +209,15 @@ impl Checkpoints {
                     })
                 })
                 .optional()?;
+            if let Some(mark) = &found {
+                // Delete and reinsert so SQLite commits a real WAL page change
+                // rather than optimizing away a no-op UPDATE.
+                transaction.execute("DELETE FROM watermark", [])?;
+                transaction.execute(
+                    "INSERT INTO watermark (id, key, context) VALUES (1, ?1, ?2)",
+                    params![mark.key, mark.context],
+                )?;
+            }
             transaction.commit()
         });
         found.filter(|_| replaceable)
@@ -664,10 +672,10 @@ impl Identity {
                 ambient("AWS_SESSION_TOKEN").is_some(),
             ),
         };
-        self.optional(
-            "access key",
-            key.filter(|_| !temporary || profile.is_none()),
-        );
+        // Temporary session credentials rotate during long copies, so only
+        // long-term access key IDs go into the identity (profiles, roles, and
+        // endpoints still distinguish accounts).
+        self.optional("access key", key.filter(|_| !temporary));
         for (kind, headers) in headers.iter().enumerate() {
             for super::super::Header(header, value) in *headers {
                 self.field(&format!("header {kind}"), header);
