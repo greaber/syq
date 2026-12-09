@@ -10,8 +10,15 @@
 //! with the destination. A larger object is copied in parts: ranged GETs,
 //! each pinned to the ETag the first one returned with `If-Match`, feed
 //! UploadPart requests, and the parts pass through a hash of the whole
-//! contents in order when the source stores one to check. A failed or
-//! cancelled copy aborts its multipart upload.
+//! contents in order when the source stores one to check.
+//!
+//! A multipart upload is saved with the copy's checkpoints (`checkpoint`),
+//! and each part as the destination acknowledges it. A copy that is
+//! cancelled, or fails in a way a rerun may not, leaves the upload for the
+//! rerun, which uploads only the parts the destination does not hold. Any
+//! other failure, and any failure of an upload that could not be saved,
+//! aborts the upload, so that its parts do not stay billed for nothing.
+use super::checkpoint::Checkpoints;
 use super::*;
 use aws_sdk_s3::operation::{get_object::GetObjectOutput, head_object::HeadObjectOutput};
 
@@ -194,6 +201,86 @@ fn content_md5(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(bytes))
 }
 
+/// Why a copy in parts stopped.
+struct Stopped {
+    error: anyhow::Error,
+    /// Whether a rerun may not meet the failure again: a request that was
+    /// throttled, that a service in trouble refused, or that got no answer,
+    /// after its retries. A source that changed, a refused write and
+    /// contents that do not match their hash fail a rerun the same way.
+    transient: bool,
+}
+
+impl From<anyhow::Error> for Stopped {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            transient: false,
+        }
+    }
+}
+
+impl Stopped {
+    /// Keep the first failure as the one reported. An upload is left for a
+    /// rerun only if every failure may pass.
+    fn join(failure: &mut Option<Self>, stopped: Self) {
+        match failure {
+            Some(first) => first.transient &= stopped.transient,
+            None => *failure = Some(stopped),
+        }
+    }
+}
+
+/// A multipart upload that is ready for its parts.
+struct Started {
+    /// The source's ETag, which every read names.
+    etag: String,
+    upload_id: String,
+    /// Where the copy's checkpoints save the upload, if they did.
+    row: Option<i64>,
+    /// The hash the source stores, which the whole contents must match.
+    check: Option<Digest>,
+    /// The first part, when reading it is what showed the source's
+    /// attributes, with its room in memory.
+    first: Option<(bytes::Bytes, tokio::sync::OwnedSemaphorePermit)>,
+    /// The parts the destination holds from an earlier run, by their place
+    /// in the object.
+    held: HashMap<u64, CompletedPart>,
+}
+
+/// What the destination holds of a multipart upload an earlier run began.
+enum Uploaded {
+    /// Each part's ETag, SHA-256 checksum and size, by its number.
+    Parts(HashMap<i32, (String, Option<String>, Option<u64>)>),
+    /// The destination has no such upload.
+    Gone,
+    /// The destination will not say.
+    Refused,
+}
+
+/// The name a saved upload keeps for the checksum its parts were sent with.
+fn checksum_name(algorithm: Algorithm) -> &'static str {
+    match algorithm {
+        Algorithm::Sha256 => "sha256",
+        Algorithm::Md5 => "md5",
+        Algorithm::None => "none",
+    }
+}
+
+/// A hash of the headers that give a destination object its attributes, in
+/// the order of their names. An upload begun with others makes another
+/// object, and their values never reach the disk.
+fn attributes_hash(headers: &[(String, String)]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for (name, value) in headers {
+        for field in [name, value] {
+            hasher.update(&(field.len() as u64).to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 impl Engine {
     /// The client that reads the copy's source bucket.
     pub(super) fn source_client(&self) -> &Client {
@@ -288,7 +375,7 @@ impl Engine {
     /// The checksum each write sends: none over HTTPS unless
     /// `--integrity-checking` asks for a transfer check, as for uploads that
     /// another machine signs. Plain HTTP sends Content-MD5 regardless.
-    fn relay_checksums(&self) -> Algorithm {
+    pub(super) fn relay_checksums(&self) -> Algorithm {
         if self.args.hashing.transfer_integrity {
             Algorithm::cryptographic(self.options.endpoint.as_deref())
         } else {
@@ -316,7 +403,7 @@ impl Engine {
         offset: u64,
         length: u64,
         whole: bool,
-    ) -> Result<(GetObjectOutput, bytes::Bytes)> {
+    ) -> std::result::Result<(GetObjectOutput, bytes::Bytes), Stopped> {
         let bucket = self.options.route.source_bucket().unwrap();
         let range = (!whole).then(|| format!("bytes={}-{}", offset, offset + length - 1));
         let expected_range =
@@ -344,11 +431,12 @@ impl Engine {
                         || output.content_range() != expected_range.as_deref()
                     {
                         source.outage.responded();
-                        bail!(
+                        return Err(anyhow::anyhow!(
                             "S3 source object {:?} changed during the copy: expected {length} bytes at offset {offset} of {}; rerun the command",
                             relay.source_key,
                             relay.size
-                        );
+                        )
+                        .into());
                     }
                     let body = std::mem::replace(&mut output.body, ByteStream::from_static(b""));
                     // One buffer of the expected length, which the memory
@@ -373,27 +461,35 @@ impl Engine {
                     let status = error.raw_response().map(|r| r.status().as_u16());
                     if status == Some(412) {
                         source.outage.responded();
-                        bail!(
+                        return Err(anyhow::anyhow!(
                             "S3 source object {:?} changed during the copy; rerun the command",
                             relay.source_key
-                        );
+                        )
+                        .into());
                     }
-                    if attempt < self.source_retries() && retryable(&error) {
+                    let transient = retryable(&error);
+                    if attempt < self.source_retries() && transient {
                         self.wait_unless_cancelled(crate::s3::retry::error_delay(attempt, &error))
                             .await;
                         attempt += 1;
                         continue;
                     }
                     if !crate::s3::retry::permanent(&error) {
-                        source.outage.failed(retryable(&error));
+                        source.outage.failed(transient);
                     }
-                    return Err(client::get_error(error));
+                    return Err(Stopped {
+                        error: client::get_error(error),
+                        transient,
+                    });
                 }
             };
             // The response failed after its headers arrived.
             if attempt >= self.source_retries() {
                 source.outage.exhausted();
-                return Err(failure);
+                return Err(Stopped {
+                    error: failure,
+                    transient: true,
+                });
             }
             self.wait_unless_cancelled(crate::s3::retry::delay(attempt, false))
                 .await;
@@ -453,7 +549,8 @@ impl Engine {
         let etag = relay.etag.take();
         let (output, body) = self
             .read_source(source, &relay, etag.as_deref(), 0, size, true)
-            .await?;
+            .await
+            .map_err(|stopped| stopped.error)?;
         let head = match relay.head.take() {
             Some(head) => head,
             None => head_from_get(&output),
@@ -536,10 +633,78 @@ impl Engine {
             "{:?} needs {count} parts of {part_size} bytes; S3 allows 10,000",
             relay.source_key
         );
+        let checkpoints = self.checkpoints().await?;
+        let resumed = match checkpoints.upload(&relay.source_key, &relay.key) {
+            Some((row, saved)) => {
+                self.resume_relay(&mut relay, part_size, kind, checkpoints, row, saved)
+                    .await?
+            }
+            None => None,
+        };
+        let Started {
+            etag,
+            upload_id,
+            row,
+            check,
+            first,
+            held,
+        } = match resumed {
+            Some(started) => started,
+            None => {
+                self.start_relay(source, &mut relay, part_size, kind, checkpoints)
+                    .await?
+            }
+        };
+        let result = self
+            .relay_upload(
+                source,
+                &relay,
+                &etag,
+                &upload_id,
+                part_size,
+                first,
+                check,
+                held,
+                (checkpoints, row),
+            )
+            .await;
+        match result {
+            Ok(()) => {
+                if let Some(row) = row {
+                    checkpoints.remove_upload(row);
+                }
+                Ok(size)
+            }
+            Err(stopped) => {
+                // A saved upload stays for a rerun that could go on with
+                // it: after a cancellation, or a failure that may pass.
+                let resumable =
+                    row.is_some() && (stopped.transient || self.cancelled.load(Relaxed));
+                if !resumable {
+                    self.discard_relay(&relay.key, &upload_id, checkpoints, row)
+                        .await;
+                }
+                Err(stopped.error)
+            }
+        }
+    }
+
+    /// Begin a multipart upload: the object's first part brings the
+    /// attributes the upload starts with and the ETag that pins the other
+    /// parts, unless a HEAD found them.
+    async fn start_relay(
+        &self,
+        source: &Source,
+        relay: &mut Relay,
+        part_size: u64,
+        kind: &mut ObjectKind,
+        checkpoints: &Checkpoints,
+    ) -> Result<Started> {
         let first_buffer = source.buffer(part_size).await?;
         let (output, first) = self
-            .read_source(source, &relay, relay.etag.as_deref(), 0, part_size, false)
-            .await?;
+            .read_source(source, relay, relay.etag.as_deref(), 0, part_size, false)
+            .await
+            .map_err(|stopped| stopped.error)?;
         let etag = match relay.etag.take() {
             Some(etag) => etag,
             None => output.e_tag().context("S3 GET omitted ETag")?.to_owned(),
@@ -549,9 +714,10 @@ impl Engine {
             None => head_from_get(&output),
         };
         let (head, check, stored) =
-            relay_metadata(&relay.key, size, head, None, self.relay_hash())?;
+            relay_metadata(&relay.key, relay.size, head, None, self.relay_hash())?;
         *kind = stored;
         let headers = self.relay_headers(&head, relay.tags.as_deref());
+        let attributes = attributes_hash(&headers);
         let upload_id = {
             let _slot = self.tuning.requests.acquire().await;
             self.check_cancelled()?;
@@ -577,23 +743,222 @@ impl Engine {
                 .upload_id
                 .context("S3 omitted the multipart upload ID")?
         };
-        let result = self
-            .relay_upload(
-                source,
-                &relay,
-                &etag,
-                &upload_id,
+        // An upload that cannot be saved is copied all the same, and
+        // aborted if the copy fails: no rerun would find it.
+        let row = checkpoints.save_upload(
+            &relay.source_key,
+            &relay.key,
+            &checkpoint::Upload {
+                upload_id: upload_id.clone(),
+                source_etag: etag.clone(),
+                source_size: relay.size,
                 part_size,
-                (first, first_buffer),
-                check,
-            )
-            .await;
-        if result.is_err() {
-            self.abort_relay(&relay.key, &upload_id).await;
-        }
-        result.map(|()| size)
+                checksum: checksum_name(self.relay_checksums()).into(),
+                attributes,
+                parts: BTreeMap::new(),
+            },
+        );
+        Ok(Started {
+            etag,
+            upload_id,
+            row,
+            check,
+            first: Some((first, first_buffer)),
+            held: HashMap::new(),
+        })
     }
 
+    /// Go on with the multipart upload an earlier run saved, when it is
+    /// still the upload this copy would make. `None` when it is not: the
+    /// upload is aborted, and the copy begins another.
+    ///
+    /// The source's attributes come from a HEAD here, not from its first
+    /// part, which the destination may already hold.
+    async fn resume_relay(
+        &self,
+        relay: &mut Relay,
+        part_size: u64,
+        kind: &mut ObjectKind,
+        checkpoints: &Checkpoints,
+        row: i64,
+        saved: checkpoint::Upload,
+    ) -> Result<Option<Started>> {
+        let size = relay.size;
+        let discard = || self.discard_relay(&relay.key, &saved.upload_id, checkpoints, Some(row));
+        if relay.etag.is_none() || relay.head.is_none() {
+            match self.source_head(&relay.source_key, false).await? {
+                // The copy that begins afresh reports a source that changed
+                // after it was listed.
+                Some((object, _)) if object.size != size => {
+                    discard().await;
+                    return Ok(None);
+                }
+                Some((object, head)) => {
+                    relay.etag = Some(object.etag);
+                    relay.head = Some(head);
+                }
+                None => {
+                    discard().await;
+                    bail!("S3 source object {:?} is missing", relay.source_key);
+                }
+            }
+        }
+        let (Some(etag), Some(head)) = (relay.etag.clone(), relay.head.clone()) else {
+            unreachable!("a resumed copy knows its source's attributes")
+        };
+        let (head, check, stored) =
+            match relay_metadata(&relay.key, size, head, None, self.relay_hash()) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    discard().await;
+                    return Err(error);
+                }
+            };
+        *kind = stored;
+        let algorithm = self.relay_checksums();
+        let headers = self.relay_headers(&head, relay.tags.as_deref());
+        // The same source object, cut into the same parts, sent with the
+        // same checksums, to make the same destination object.
+        if saved.source_etag != etag
+            || saved.source_size != size
+            || saved.part_size != part_size
+            || saved.checksum != checksum_name(algorithm)
+            || saved.attributes != attributes_hash(&headers)
+        {
+            discard().await;
+            return Ok(None);
+        }
+        let listed = match self.uploaded_parts(&relay.key, &saved.upload_id).await? {
+            Uploaded::Parts(listed) => listed,
+            Uploaded::Gone => {
+                checkpoints.remove_upload(row);
+                return Ok(None);
+            }
+            Uploaded::Refused => {
+                discard().await;
+                return Ok(None);
+            }
+        };
+        // A part is the destination's when it lists the part as this copy
+        // saved it: an ETag alone is opaque, and a part listed that no run
+        // saved may be one whose upload never finished.
+        let mut held = HashMap::new();
+        for (number, part) in &saved.parts {
+            let (Some((listed_etag, listed_checksum, listed_size)), Some(index)) = (
+                listed.get(number),
+                u64::try_from(*number).ok().and_then(|n| n.checked_sub(1)),
+            ) else {
+                continue;
+            };
+            if index >= size.div_ceil(part_size) {
+                continue;
+            }
+            let length = part_size.min(size - index * part_size);
+            let same_checksum = match algorithm {
+                Algorithm::Sha256 => {
+                    part.checksum_sha256.is_some() && *listed_checksum == part.checksum_sha256
+                }
+                Algorithm::Md5 | Algorithm::None => true,
+            };
+            if *listed_etag == part.etag
+                && *listed_size == Some(length)
+                && part.size == length
+                && same_checksum
+            {
+                held.insert(
+                    index,
+                    CompletedPart::builder()
+                        .part_number(*number)
+                        .e_tag(listed_etag)
+                        .set_checksum_sha256(
+                            algorithm.header(Algorithm::Sha256, part.checksum_sha256.as_deref()),
+                        )
+                        .build(),
+                );
+            }
+        }
+        Ok(Some(Started {
+            etag,
+            upload_id: saved.upload_id,
+            row: Some(row),
+            check,
+            first: None,
+            held,
+        }))
+    }
+
+    /// Every part the destination holds of a multipart upload. A request
+    /// that may succeed later fails the copy and leaves the upload as it
+    /// is, for a rerun.
+    async fn uploaded_parts(&self, key: &str, upload_id: &str) -> Result<Uploaded> {
+        let mut parts = HashMap::new();
+        let mut marker: Option<String> = None;
+        loop {
+            let _slot = self.tuning.requests.acquire().await;
+            self.check_cancelled()?;
+            let result = self
+                .client
+                .list_parts()
+                .bucket(&self.options.bucket)
+                .key(key)
+                .upload_id(upload_id)
+                .set_part_number_marker(marker.clone())
+                .send()
+                .await;
+            let output = match result {
+                Ok(output) => output,
+                Err(error)
+                    if error
+                        .raw_response()
+                        .is_some_and(|response| response.status().as_u16() == 404) =>
+                {
+                    return Ok(Uploaded::Gone)
+                }
+                Err(error) if retryable(&error) || self.cancelled.load(Relaxed) => {
+                    return Err(error.into_service_error())
+                        .context("list the parts of an unfinished multipart upload")
+                }
+                // Such as a policy that lets this copy upload parts but not
+                // list them: no rerun could go on with the upload.
+                Err(error) => {
+                    self.progress.warning(&format!(
+                        "cannot list the parts of the unfinished multipart upload of {key:?} ({}); uploading it again from the start",
+                        aws_smithy_types::error::display::DisplayErrorContext(&error)
+                    ));
+                    return Ok(Uploaded::Refused);
+                }
+            };
+            for part in output.parts() {
+                if let (Some(number), Some(etag)) = (part.part_number(), part.e_tag()) {
+                    parts.insert(
+                        number,
+                        (
+                            etag.to_owned(),
+                            part.checksum_sha256().map(str::to_owned),
+                            part.size().and_then(|size| u64::try_from(size).ok()),
+                        ),
+                    );
+                }
+            }
+            if output.is_truncated() != Some(true) {
+                return Ok(Uploaded::Parts(parts));
+            }
+            let next = output
+                .next_part_number_marker()
+                .context("S3 parts listing omitted continuation")?
+                .to_owned();
+            anyhow::ensure!(
+                marker.as_ref() != Some(&next),
+                "S3 parts listing repeated its continuation marker"
+            );
+            marker = Some(next);
+        }
+    }
+
+    /// Read the parts the destination lacks and write them, then complete
+    /// the upload. `first` is the first part when it is already read, and
+    /// `held` the parts the destination holds from an earlier run. Each part
+    /// written is saved to `record`, where the upload is saved.
     #[allow(clippy::too_many_arguments)]
     async fn relay_upload<'a>(
         &'a self,
@@ -602,41 +967,63 @@ impl Engine {
         etag: &'a str,
         upload_id: &'a str,
         part_size: u64,
-        first: (bytes::Bytes, tokio::sync::OwnedSemaphorePermit),
+        first: Option<(bytes::Bytes, tokio::sync::OwnedSemaphorePermit)>,
         check: Option<Digest>,
-    ) -> Result<()> {
+        mut held: HashMap<u64, CompletedPart>,
+        record: (&'a Checkpoints, Option<i64>),
+    ) -> std::result::Result<(), Stopped> {
         use futures_util::{
             future::BoxFuture,
             stream::{FuturesOrdered, FuturesUnordered},
         };
         type Read = (u64, bytes::Bytes, tokio::sync::OwnedSemaphorePermit);
+        type Failed<T> = std::result::Result<T, Stopped>;
         let size = relay.size;
         let count = size.div_ceil(part_size);
+        let length = move |index: u64| part_size.min(size - index * part_size);
         let mut hasher = check.as_ref().map(|digest| digest.algorithm.hasher());
-        if let Some(hasher) = hasher.as_mut() {
-            hasher.update(&first.0);
-        }
         let workers = self.part_workers().max(1);
         let part = move |index: u64,
                          bytes: bytes::Bytes,
                          buffer: tokio::sync::OwnedSemaphorePermit|
-              -> BoxFuture<'a, Result<CompletedPart>> {
+              -> BoxFuture<'a, Failed<CompletedPart>> {
             Box::pin(self.relay_part(relay, upload_id, index as i32 + 1, bytes, buffer))
         };
         // Parts take their room in memory one at a time and in order, so
         // the earliest part an object waits for never waits behind its later
         // ones. They are read in parallel, hashed in order, and written in
-        // parallel.
+        // parallel. Each gives up its room as soon as it is written, the
+        // first like the others.
         let mut room: Option<BoxFuture<'a, (u64, Result<tokio::sync::OwnedSemaphorePermit>)>> =
             None;
-        let mut reads: FuturesOrdered<BoxFuture<'a, Result<Read>>> = FuturesOrdered::new();
-        let mut writes: FuturesUnordered<BoxFuture<'a, Result<CompletedPart>>> =
+        let mut reads: FuturesOrdered<BoxFuture<'a, Failed<Read>>> = FuturesOrdered::new();
+        let mut writes: FuturesUnordered<BoxFuture<'a, Failed<CompletedPart>>> =
             FuturesUnordered::new();
-        writes.push(part(0, first.0, first.1));
-        let mut next = 1;
+        let mut next = 0;
+        if let Some((bytes, buffer)) = first {
+            if let Some(hasher) = hasher.as_mut() {
+                hasher.update(&bytes);
+            }
+            writes.push(part(0, bytes, buffer));
+            next = 1;
+        }
         let mut parts = Vec::new();
         let mut failure = None;
         loop {
+            // A part the destination holds is not read again, unless the
+            // source stores a hash: then the whole contents pass through it
+            // here, as in a copy that was never interrupted, and a part held
+            // is read for the hash alone.
+            while hasher.is_none() && next < count {
+                let Some(done) = held.remove(&next) else {
+                    break;
+                };
+                self.progress
+                    .bytes_unchanged
+                    .fetch_add(length(next), Relaxed);
+                parts.push(done);
+                next += 1;
+            }
             if room.is_none()
                 && failure.is_none()
                 && next < count
@@ -645,10 +1032,9 @@ impl Engine {
             {
                 let index = next;
                 next += 1;
-                let length = part_size.min(size - index * part_size);
-                room = Some(Box::pin(
-                    async move { (index, source.buffer(length).await) },
-                ));
+                room = Some(Box::pin(async move {
+                    (index, source.buffer(length(index)).await)
+                }));
             }
             if room.is_none() && reads.is_empty() && writes.is_empty() {
                 break;
@@ -662,9 +1048,8 @@ impl Engine {
                     reads.push_back(Box::pin(async move {
                         let buffer = buffer?;
                         let offset = index * part_size;
-                        let length = part_size.min(size - offset);
                         let (_, bytes) = self
-                            .read_source(source, relay, Some(etag), offset, length, false)
+                            .read_source(source, relay, Some(etag), offset, length(index), false)
                             .await?;
                         Ok((index, bytes, buffer))
                     }));
@@ -674,36 +1059,60 @@ impl Engine {
                         if let Some(hasher) = hasher.as_mut() {
                             hasher.update(&bytes);
                         }
-                        writes.push(part(index, bytes, buffer));
+                        match held.remove(&index) {
+                            // Read for the hash alone: its room is free again.
+                            Some(done) => {
+                                self.progress
+                                    .bytes_unchanged
+                                    .fetch_add(length(index), Relaxed);
+                                parts.push(done);
+                            }
+                            None => writes.push(part(index, bytes, buffer)),
+                        }
                     }
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                    }
+                    Err(stopped) => Stopped::join(&mut failure, stopped),
                 },
                 Some(written) = writes.next(), if !writes.is_empty() => match written {
-                    Ok(completed) => parts.push(completed),
-                    Err(error) => {
-                        failure.get_or_insert(error);
+                    Ok(completed) => {
+                        if let (Some(row), Some(number), Some(etag)) =
+                            (record.1, completed.part_number(), completed.e_tag())
+                        {
+                            record.0.save_part(
+                                row,
+                                number,
+                                &checkpoint::Part {
+                                    size: length(number as u64 - 1),
+                                    etag: etag.to_owned(),
+                                    checksum_sha256: completed.checksum_sha256().map(str::to_owned),
+                                },
+                            );
+                        }
+                        parts.push(completed);
                     }
+                    Err(stopped) => Stopped::join(&mut failure, stopped),
                 },
             }
         }
-        if let Some(error) = failure {
-            return Err(error);
+        if let Some(stopped) = failure {
+            return Err(stopped);
         }
         let mut completed = parts;
-        anyhow::ensure!(
-            completed.len() as u64 == count,
-            "S3 copy of {:?} stopped before its last part",
-            relay.source_key
-        );
+        if completed.len() as u64 != count {
+            return Err(anyhow::anyhow!(
+                "S3 copy of {:?} stopped before its last part",
+                relay.source_key
+            )
+            .into());
+        }
         if let (Some(hasher), Some(check)) = (hasher, check) {
             let computed = Digest::from_hash(check.algorithm, &hasher.finalize()).value;
-            anyhow::ensure!(
-                computed == check.value,
-                "the contents read from the source do not match the {} hash stored with it",
-                check.algorithm.as_str()
-            );
+            if computed != check.value {
+                return Err(anyhow::anyhow!(
+                    "the contents read from the source do not match the {} hash stored with it",
+                    check.algorithm.as_str()
+                )
+                .into());
+            }
         }
         self.check_cancelled()?;
         completed.sort_by_key(|part| part.part_number());
@@ -728,14 +1137,13 @@ impl Engine {
         cancelled.as_mut().enable();
         self.check_cancelled()?;
         tokio::select! {
-            result = complete => {
-                result
-                    .map_err(|error| error.into_service_error())
-                    .context("complete multipart upload")?;
-            }
-            () = cancelled => bail!("S3 copy cancelled"),
+            result = complete => result.map(drop).map_err(|error| Stopped {
+                transient: retryable(&error),
+                error: anyhow::Error::new(error.into_service_error())
+                    .context("complete multipart upload"),
+            }),
+            () = cancelled => Err(anyhow::anyhow!("S3 copy cancelled").into()),
         }
-        Ok(())
     }
 
     /// Write one part, then give up its room in memory.
@@ -746,14 +1154,16 @@ impl Engine {
         number: i32,
         bytes: bytes::Bytes,
         _buffer: tokio::sync::OwnedSemaphorePermit,
-    ) -> Result<CompletedPart> {
+    ) -> std::result::Result<CompletedPart, Stopped> {
         let length = bytes.len() as u64;
         let algorithm = self.relay_checksums();
         let checksum = match algorithm {
             Algorithm::None => None,
             _ => {
                 let hashed = bytes.clone();
-                tokio::task::spawn_blocking(move || algorithm.digest(&hashed)).await?
+                tokio::task::spawn_blocking(move || algorithm.digest(&hashed))
+                    .await
+                    .map_err(anyhow::Error::from)?
             }
         };
         let mut slot = self.tuning.requests.acquire().await;
@@ -785,8 +1195,11 @@ impl Engine {
                 }
             })
             .await?
-            .map_err(|error| error.into_service_error())
-            .with_context(|| format!("upload part {number}"))?;
+            .map_err(|error| Stopped {
+                transient: retryable(&error),
+                error: anyhow::Error::new(error.into_service_error())
+                    .context(format!("upload part {number}")),
+            })?;
         slot.completed(length);
         self.progress.add_bytes(length);
         Ok(CompletedPart::builder()
@@ -796,11 +1209,27 @@ impl Engine {
             .build())
     }
 
+    /// Abort an upload that no rerun will go on with, and forget it once the
+    /// destination has: until then its record is what finds it again.
+    async fn discard_relay(
+        &self,
+        key: &str,
+        upload_id: &str,
+        checkpoints: &Checkpoints,
+        row: Option<i64>,
+    ) {
+        let aborted = self.abort_relay(key, upload_id).await;
+        if let Some(row) = row.filter(|_| aborted) {
+            checkpoints.remove_upload(row);
+        }
+    }
+
     /// Remove the parts of a copy that failed, which would otherwise stay
-    /// billed in the destination bucket.
-    async fn abort_relay(&self, key: &str, upload_id: &str) {
+    /// billed in the destination bucket. Returns whether the destination
+    /// holds them no longer.
+    async fn abort_relay(&self, key: &str, upload_id: &str) -> bool {
         let _slot = self.tuning.requests.acquire().await;
-        if let Err(error) = self
+        let Err(error) = self
             .client
             .abort_multipart_upload()
             .bucket(&self.options.bucket)
@@ -808,17 +1237,20 @@ impl Engine {
             .upload_id(upload_id)
             .send()
             .await
+        else {
+            return true;
+        };
+        if error
+            .raw_response()
+            .is_some_and(|response| response.status().as_u16() == 404)
         {
-            if error
-                .raw_response()
-                .is_none_or(|response| response.status().as_u16() != 404)
-            {
-                crate::output::diagnostic!(
-                    "syq: warning: could not abort the unfinished multipart upload of {key:?} ({}); remove it with provider tools or a lifecycle rule",
-                    aws_smithy_types::error::display::DisplayErrorContext(&error)
-                );
-            }
+            return true;
         }
+        crate::output::diagnostic!(
+            "syq: warning: could not abort the unfinished multipart upload of {key:?} ({}); remove it with provider tools or a lifecycle rule",
+            aws_smithy_types::error::display::DisplayErrorContext(&error)
+        );
+        false
     }
 }
 

@@ -19,6 +19,8 @@ struct Upload {
     key: String,
     headers: BTreeMap<String, String>,
     parts: BTreeMap<u32, Vec<u8>>,
+    /// The SHA-256 checksum each part was sent with, if it was.
+    checksums: BTreeMap<u32, String>,
 }
 
 #[derive(Default)]
@@ -38,6 +40,7 @@ struct State {
 #[derive(Clone, Debug)]
 struct Request {
     method: String,
+    bucket: String,
     key: String,
     query: BTreeMap<String, String>,
     headers: BTreeMap<String, String>,
@@ -62,7 +65,8 @@ struct Faults {
     throttle_range_from: Option<usize>,
     /// CompleteMultipartUpload is throttled, asking for a long wait.
     throttle_completion: bool,
-    /// PutObject of this key fails with an error retries cannot fix.
+    /// PutObject or CopyObject of this key fails with an error retries
+    /// cannot fix.
     fail_put: Option<String>,
     /// Listings are refused, as by a policy without `s3:ListBucket`.
     deny_listing: bool,
@@ -79,6 +83,17 @@ struct Faults {
     /// The next listing page asked for with a continuation token takes this
     /// long to answer.
     slow_continued_listing: Option<Duration>,
+    /// UploadPart of this part number is throttled, asking for a long wait.
+    throttle_part: Option<u32>,
+    /// ListParts fails with this status: 503 as a service in trouble
+    /// answers, 403 as a policy that does not allow it.
+    fail_list_parts: Option<u16>,
+    /// ListParts pages hold at most this many parts.
+    parts_page_size: Option<usize>,
+    /// ListParts reports this part with another ETag than it was given.
+    relist_part_differently: Option<u32>,
+    /// Requests signed with any access key are served.
+    any_access_key: bool,
 }
 
 /// Object requests in flight across the stores that share it, and the most
@@ -249,6 +264,14 @@ impl Store {
         );
     }
 
+    fn remove(&self, bucket: &str, key: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .objects
+            .remove(&(bucket.to_owned(), key.to_owned()));
+    }
+
     /// Every request arrived signed with this store's own access key.
     fn assert_only_own_credentials(&self) {
         let state = self.state.lock().unwrap();
@@ -311,6 +334,7 @@ fn serve_store(
         .collect();
     let request = Request {
         method: method.clone(),
+        bucket: bucket.clone(),
         key: key.clone(),
         query: query.clone(),
         headers: headers.clone(),
@@ -319,6 +343,7 @@ fn serve_store(
     if !headers
         .get("authorization")
         .is_some_and(|value| value.contains(&credential))
+        && !faults.lock().unwrap().any_access_key
     {
         let mut state = state.lock().unwrap();
         state.foreign.push(format!(
@@ -515,6 +540,62 @@ fn serve_store(
                 None => not_found(&mut socket),
             }
         }
+        "GET" if query.contains_key("uploadId") => {
+            if let Some(status) = faults.lock().unwrap().fail_list_parts {
+                let body: &[u8] = match status {
+                    403 => b"<Error><Code>AccessDenied</Code></Error>",
+                    _ => b"<Error><Code>SlowDown</Code></Error>",
+                };
+                return reply(&mut socket, status, &[], body, false);
+            }
+            let state = state.lock().unwrap();
+            let Some(upload) = state.uploads.get(&query["uploadId"]) else {
+                drop(state);
+                return reply(
+                    &mut socket,
+                    404,
+                    &[],
+                    b"<Error><Code>NoSuchUpload</Code></Error>",
+                    false,
+                );
+            };
+            let (page, different) = {
+                let faults = faults.lock().unwrap();
+                (
+                    faults.parts_page_size.unwrap_or(1000),
+                    faults.relist_part_differently,
+                )
+            };
+            let after: u32 = query
+                .get("part-number-marker")
+                .map_or(0, |marker| marker.parse().unwrap());
+            let mut parts = upload.parts.range(after + 1..);
+            let mut xml = String::from("<ListPartsResult>");
+            let mut last = after;
+            for (number, body) in parts.by_ref().take(page) {
+                let etag = if different == Some(*number) {
+                    "\"another\"".to_owned()
+                } else {
+                    format!("\"{}\"", md5_hex(body))
+                };
+                xml.push_str(&format!(
+                    "<Part><PartNumber>{number}</PartNumber><ETag>{}</ETag><Size>{}</Size>",
+                    xml_escape(&etag),
+                    body.len()
+                ));
+                if let Some(checksum) = upload.checksums.get(number) {
+                    xml.push_str(&format!("<ChecksumSHA256>{checksum}</ChecksumSHA256>"));
+                }
+                xml.push_str("</Part>");
+                last = *number;
+            }
+            let truncated = parts.next().is_some();
+            xml.push_str(&format!(
+                "<IsTruncated>{truncated}</IsTruncated><NextPartNumberMarker>{last}</NextPartNumberMarker></ListPartsResult>"
+            ));
+            drop(state);
+            reply(&mut socket, 200, &[], xml.as_bytes(), false);
+        }
         "GET" if query.contains_key("tagging") => {
             reply(
                 &mut socket,
@@ -603,6 +684,16 @@ fn serve_store(
                 );
                 return;
             }
+            if faults.lock().unwrap().throttle_part == Some(number) {
+                reply(
+                    &mut socket,
+                    503,
+                    &[("Retry-After".into(), "15".into())],
+                    b"<Error><Code>SlowDown</Code></Error>",
+                    false,
+                );
+                return;
+            }
             if let Some(md5) = headers.get("content-md5") {
                 assert_eq!(*md5, content_md5(&body));
             }
@@ -619,8 +710,21 @@ fn serve_store(
                 );
             };
             upload.parts.insert(number, body);
+            match headers.get("x-amz-checksum-sha256") {
+                Some(checksum) => upload.checksums.insert(number, checksum.clone()),
+                None => upload.checksums.remove(&number),
+            };
             drop(state);
             reply(&mut socket, 200, &[("ETag".into(), etag)], b"", false);
+        }
+        "PUT" if faults.lock().unwrap().fail_put.as_deref() == Some(key.as_str()) => {
+            reply(
+                &mut socket,
+                400,
+                &[],
+                b"<Error><Code>InvalidArgument</Code><Message>injected write failure</Message></Error>",
+                false,
+            );
         }
         "PUT" if headers.contains_key("x-amz-copy-source") => {
             let source = percent_encoding::percent_decode_str(
@@ -654,15 +758,6 @@ fn serve_store(
                 xml_escape(&etag)
             );
             reply(&mut socket, 200, &[], result.as_bytes(), false);
-        }
-        "PUT" if faults.lock().unwrap().fail_put.as_deref() == Some(key.as_str()) => {
-            reply(
-                &mut socket,
-                400,
-                &[],
-                b"<Error><Code>InvalidArgument</Code><Message>injected write failure</Message></Error>",
-                false,
-            );
         }
         "PUT" => {
             if let Some(md5) = headers.get("content-md5") {
@@ -706,6 +801,7 @@ fn serve_store(
                     key: key.clone(),
                     headers: object_headers(&headers),
                     parts: BTreeMap::new(),
+                    checksums: BTreeMap::new(),
                 },
             );
             drop(state);
@@ -857,6 +953,71 @@ fn configure(command: &mut Command, source: &Store, destination: &Store) {
             format!("src={SOURCE_SECRET}|dst={DESTINATION_SECRET}|b2=unused=="),
         )
         .env("SYQ_S3_RETRIES", "src=0|dst=0");
+}
+
+/// Give the copy a recovery cache it cannot use, so that nothing it saves
+/// for a rerun reaches the disk.
+fn without_cache(command: &mut Command, temp: &Path) {
+    let blocked = temp.join("no-cache");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    command.env("XDG_CACHE_HOME", blocked);
+}
+
+/// The checkpoint databases in the copy's recovery cache.
+fn databases(temp: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(temp.join("cache/syq/s3")) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "sqlite")
+        })
+        .collect()
+}
+
+/// Start `command`, interrupt it once `ready` holds, and wait for it to
+/// end. Returns its status, what it wrote to standard error, and how long
+/// it took to stop.
+fn interrupt(
+    command: &mut Command,
+    temp: &Path,
+    ready: impl Fn() -> bool,
+) -> (std::process::ExitStatus, String, Duration) {
+    let errors = temp.join("interrupted-stderr");
+    let mut child = command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&errors).unwrap())
+        .spawn_guarded()
+        .unwrap();
+    let text = || std::fs::read_to_string(&errors).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready() && std::time::Instant::now() < deadline {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the copy ended early: {}",
+            text()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready(), "the copy never got as far as the test waits for");
+    // Let the copy settle into its wait before interrupting it.
+    thread::sleep(Duration::from_millis(300));
+    let interrupted = std::time::Instant::now();
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if interrupted.elapsed() > Duration::from_secs(10) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the copy kept waiting after it was interrupted");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    (status, text(), interrupted.elapsed())
 }
 
 const BIG: usize = 12 * 1024 * 1024 + 5;
@@ -1347,6 +1508,9 @@ fn failed_parts_abort_the_upload_and_changed_sources_are_detected() {
         assert!(state.uploads.is_empty(), "no parts stay behind");
     }
     assert!(destination.object("backup", "big.bin").is_none());
+    // A rerun would fail the same way, so nothing is kept for one: neither
+    // the upload nor a record of it.
+    assert!(databases(temp.path()).is_empty());
 
     destination.faults.lock().unwrap().fail_part = None;
     source.faults.lock().unwrap().change_after_get = Some("logs/big.bin".into());
@@ -1359,6 +1523,7 @@ fn failed_parts_abort_the_upload_and_changed_sources_are_detected() {
     );
     assert_eq!(destination.state.lock().unwrap().aborted.len(), 2);
     assert!(destination.object("backup", "big.bin").is_none());
+    assert!(databases(temp.path()).is_empty());
 
     // The next run copies the object as it now is.
     let output = copy();
@@ -1788,8 +1953,12 @@ fn one_request_ceiling_covers_both_services() {
     assert!(most <= 2, "{most} requests at once across both services");
 }
 
+// An interrupted copy leaves its multipart upload for a rerun to go on with
+// when the upload is saved in the recovery cache, as an interrupted upload
+// of a file does (`resume`). One that could not be saved is aborted, within
+// the grace that cancellation leaves it: nothing would find it again.
 #[test]
-fn cancelling_during_a_retry_wait_aborts_the_multipart_upload() {
+fn cancelling_during_a_retry_wait_aborts_an_upload_that_was_not_saved() {
     let temp = crate::test_support::tempdir().unwrap();
     let big = big();
     let source = source_store(&big);
@@ -1798,7 +1967,8 @@ fn cancelling_during_a_retry_wait_aborts_the_multipart_upload() {
     source.faults.lock().unwrap().throttle_range_from = Some(5 * 1024 * 1024);
     let mut command = syq(temp.path());
     configure(&mut command, &source, &destination);
-    let mut child = command
+    without_cache(&mut command, temp.path());
+    command
         .env("SYQ_S3_RETRIES", "src=3|dst=0")
         .args([
             "cp",
@@ -1812,44 +1982,21 @@ fn cancelling_during_a_retry_wait_aborts_the_multipart_upload() {
             "big.bin",
             "--to",
             "dst://backup",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn_guarded()
-        .unwrap();
-    let throttled = || {
+        ]);
+    let (status, text, stopped) = interrupt(&mut command, temp.path(), || {
         source.log().iter().any(|r| {
             r.headers
                 .get("range")
                 .is_some_and(|range| range.starts_with("bytes=5242880-"))
         })
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !throttled() && std::time::Instant::now() < deadline {
-        assert!(child.try_wait().unwrap().is_none(), "the copy ended early");
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(throttled(), "the second part was never read");
-    // Let the copy settle into its wait before interrupting it.
-    thread::sleep(Duration::from_millis(300));
-    let interrupted = std::time::Instant::now();
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
-        }
-        if interrupted.elapsed() > Duration::from_secs(10) {
-            break None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    if status.is_none() {
-        child.kill().unwrap();
-        child.wait().unwrap();
-        panic!("the copy kept waiting after it was interrupted");
-    }
-    assert!(!status.unwrap().success());
-    assert!(interrupted.elapsed() < Duration::from_secs(8));
+    });
+    assert!(!status.success());
+    assert!(stopped < Duration::from_secs(8), "{stopped:?}");
+    assert_eq!(
+        text.matches("cannot use S3 recovery cache").count(),
+        1,
+        "{text}"
+    );
     let state = destination.state.lock().unwrap();
     assert_eq!(state.aborted, ["big.bin"]);
     assert!(state.uploads.is_empty());
@@ -1951,66 +2098,77 @@ fn map_takes_the_contents_of_a_bucket_path() {
 }
 
 #[test]
-fn cancelling_while_completion_waits_to_retry_aborts_the_upload() {
-    let temp = crate::test_support::tempdir().unwrap();
+fn cancelling_while_completion_waits_to_retry_keeps_or_aborts_the_upload() {
     let big = big();
-    let source = source_store(&big);
-    let destination = Store::start("destination-key", &[]);
-    destination.faults.lock().unwrap().throttle_completion = true;
-    let mut command = syq(temp.path());
-    configure(&mut command, &source, &destination);
-    let mut child = command
-        .env("SYQ_S3_RETRIES", "src=0|dst=3")
-        .args([
-            "cp",
-            "--no-progress",
-            "--performance-tuning",
-            "s3-part-size=5M",
-        ])
-        .args([
-            "--from",
-            "src://data/logs",
-            "big.bin",
-            "--to",
-            "dst://backup",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn_guarded()
-        .unwrap();
-    let completing = || {
-        destination
-            .log()
-            .iter()
-            .any(|r| r.method == "POST" && r.query.contains_key("uploadId"))
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !completing() && std::time::Instant::now() < deadline {
-        assert!(child.try_wait().unwrap().is_none(), "the copy ended early");
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(completing(), "the upload was never completed");
-    thread::sleep(Duration::from_millis(300));
-    let interrupted = std::time::Instant::now();
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
+    // With a recovery cache the upload stays, every part in place; without
+    // one it is aborted.
+    for saved in [true, false] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let source = source_store(&big);
+        let destination = Store::start("destination-key", &[]);
+        destination.faults.lock().unwrap().throttle_completion = true;
+        let copy = || {
+            let mut command = syq(temp.path());
+            configure(&mut command, &source, &destination);
+            if !saved {
+                without_cache(&mut command, temp.path());
+            }
+            command
+                .args([
+                    "cp",
+                    "--no-progress",
+                    "--performance-tuning",
+                    "s3-part-size=5M",
+                ])
+                .args([
+                    "--from",
+                    "src://data/logs",
+                    "big.bin",
+                    "--to",
+                    "dst://backup",
+                ]);
+            command
+        };
+        let (status, text, _) = interrupt(
+            copy().env("SYQ_S3_RETRIES", "src=0|dst=3"),
+            temp.path(),
+            || {
+                destination
+                    .log()
+                    .iter()
+                    .any(|r| r.method == "POST" && r.query.contains_key("uploadId"))
+            },
+        );
+        assert!(!status.success(), "{text}");
+        {
+            let state = destination.state.lock().unwrap();
+            if !saved {
+                assert_eq!(state.aborted, ["big.bin"]);
+                assert!(state.uploads.is_empty());
+                continue;
+            }
+            assert!(state.aborted.is_empty(), "{:?}", state.aborted);
+            assert_eq!(state.uploads.len(), 1);
+            let parts = &state.uploads.values().next().unwrap().parts;
+            assert_eq!(parts.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
         }
-        if interrupted.elapsed() > Duration::from_secs(10) {
-            break None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    if status.is_none() {
-        child.kill().unwrap();
-        child.wait().unwrap();
-        panic!("the copy kept waiting after it was interrupted");
+        // The rerun has nothing left to read or write: it asks which parts
+        // the destination holds and completes the upload.
+        destination.faults.lock().unwrap().throttle_completion = false;
+        source.clear_log();
+        destination.clear_log();
+        let output = copy().capture_output().unwrap();
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert!(destination.object("backup", "big.bin").unwrap().body == big);
+        assert!(!source.log().iter().any(|r| r.method == "GET"));
+        let log = destination.log();
+        assert!(!log.iter().any(|r| r.method == "PUT"), "{log:?}");
+        assert!(
+            !log.iter().any(|r| r.query.contains_key("uploads")),
+            "{log:?}"
+        );
+        assert!(databases(temp.path()).is_empty());
     }
-    assert!(!status.unwrap().success());
-    let state = destination.state.lock().unwrap();
-    assert_eq!(state.aborted, ["big.bin"]);
-    assert!(state.uploads.is_empty());
 }
 
 #[test]
@@ -2066,6 +2224,9 @@ fn a_failed_write_reports_the_kind_the_source_stored() {
         );
     }
 }
+
+#[path = "cross_provider/resume.rs"]
+mod resume;
 
 // These copies plan as they list only where the store documents byte order,
 // which debug builds let a loopback server stand in for.

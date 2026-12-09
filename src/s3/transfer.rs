@@ -1,5 +1,6 @@
 use super::Route;
 mod authorization;
+mod checkpoint;
 mod cross_copy;
 mod directory_permissions;
 mod discovery;
@@ -140,6 +141,9 @@ pub(super) struct Engine {
     /// ranges or trusting an ordered destination walk.
     source_unordered: std::sync::atomic::AtomicBool,
     destination_unordered: std::sync::atomic::AtomicBool,
+    /// What a copy between buckets saves for a rerun to resume from, opened
+    /// by the first part of the copy that can use it.
+    checkpoints: tokio::sync::OnceCell<checkpoint::Checkpoints>,
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -414,6 +418,7 @@ impl Engine {
             source,
             source_unordered: Default::default(),
             destination_unordered: Default::default(),
+            checkpoints: Default::default(),
         }))
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -4640,6 +4645,7 @@ mod tests {
             source: None,
             source_unordered: Default::default(),
             destination_unordered: Default::default(),
+            checkpoints: Default::default(),
             cancelled: Default::default(),
             cancel_wake: Default::default(),
             uploads: Default::default(),

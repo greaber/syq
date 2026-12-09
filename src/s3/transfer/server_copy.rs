@@ -309,6 +309,7 @@ impl Engine {
             self.clone().server_copy_inner().await
         }
         .await;
+        self.close_checkpoints();
         copied.map_err(|error| self.copy_error(error))
     }
 

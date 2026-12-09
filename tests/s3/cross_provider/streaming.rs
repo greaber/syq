@@ -1624,3 +1624,6 @@ fn misorder_restart_pages_unordered_sides_without_splitting() {
     );
     assert!(copied.text().contains("59 unchanged"), "{}", copied.text());
 }
+
+#[path = "watermark.rs"]
+mod watermark;
