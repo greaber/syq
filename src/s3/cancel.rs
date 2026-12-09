@@ -1,8 +1,8 @@
 //! Cancel every S3 request and streaming response.
 use aws_smithy_runtime_api::client::{
     http::{
-        http_client_fn, HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient,
-        SharedHttpConnector,
+        http_client_fn, HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
+        SharedHttpClient, SharedHttpConnector,
     },
     orchestrator::HttpRequest,
     result::ConnectorError,
@@ -25,8 +25,9 @@ struct State {
 
 /// How long a multipart upload's abort may still run after cancellation.
 /// Without it, an upload that has no recovery record stays on the server,
-/// and nothing would find it again. Requests have no read deadline, so the
-/// grace is what keeps cancellation prompt when the server does not answer.
+/// and nothing would find it again. Requests can wait a minute or more for a
+/// response, so the grace is what keeps cancellation prompt when the server
+/// does not answer.
 pub(super) const ABORT_GRACE: Duration = Duration::from_secs(5);
 
 /// Whether `request` aborts a multipart upload: S3 has no other `DELETE`
@@ -45,6 +46,26 @@ pub(in crate::s3) struct Cancellation {
 
 fn interrupted() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "S3 copy cancelled")
+}
+
+fn stalled_headers(limit: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "S3 response headers stalled for {}s without receiving a response",
+            limit.as_secs()
+        ),
+    )
+}
+
+fn stalled(limit: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "S3 response body stalled for {}s without receiving data",
+            limit.as_secs()
+        ),
+    )
 }
 
 impl Cancellation {
@@ -78,12 +99,23 @@ impl Cancellation {
     fn wrap(
         self: &Arc<Self>,
         request: HttpRequest,
+        header_timeout: Option<Duration>,
+        body_idle_timeout: Option<Duration>,
         send: impl FnOnce(HttpRequest) -> HttpConnectorFuture,
     ) -> HttpConnectorFuture {
         let grace = aborts_upload(&request).then_some(ABORT_GRACE);
         let request = send(request);
         let mut stop: Stop = Box::pin(self.clone().stopped(grace));
         HttpConnectorFuture::new(async move {
+            let header_wait = async {
+                match header_timeout {
+                    Some(limit) => {
+                        tokio::time::sleep(limit).await;
+                        limit
+                    }
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 _ = &mut stop => Err(ConnectorError::other(interrupted().into(), None)),
@@ -93,9 +125,13 @@ impl Cancellation {
                     *response.body_mut() = aws_smithy_types::body::SdkBody::from_body_1_x(ResponseBody {
                         body,
                         stop: Some(stop),
+                        idle_timeout: body_idle_timeout,
+                        deadline: None,
+                        armed: false,
                     });
                     Ok(response)
                 },
+                limit = header_wait => Err(ConnectorError::timeout(stalled_headers(limit).into())),
             }
         })
     }
@@ -104,15 +140,26 @@ impl Cancellation {
 type Stop = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
 /// Wraps `transport` so that `cancellation` stops each of its requests and
-/// response bodies.
+/// response bodies, header waits honor each request's `read_timeout` without
+/// splitting Hyper's connection pool across policies, and stalled response
+/// bodies time out when idle while being read.
 pub(super) fn client(
     transport: SharedHttpClient,
     cancellation: Arc<Cancellation>,
 ) -> SharedHttpClient {
     http_client_fn(move |settings, components| {
+        let header_timeout = settings.read_timeout();
+        let body_idle_timeout = Some(header_timeout.unwrap_or(super::client::BODY_IDLE_TIMEOUT));
+        // Strip `read_timeout` before forwarding to the inner HTTP client so
+        // `aws-smithy-http-client` keeps a single connection pool across
+        // uploads, control calls, and long server-side copy/complete requests.
+        let mut inner_settings = HttpConnectorSettings::builder();
+        inner_settings.set_connect_timeout(settings.connect_timeout());
         SharedHttpConnector::new(Connector {
-            inner: transport.http_connector(settings, components),
+            inner: transport.http_connector(&inner_settings.build(), components),
             cancellation: cancellation.clone(),
+            header_timeout,
+            body_idle_timeout,
         })
     })
 }
@@ -121,11 +168,17 @@ pub(super) fn client(
 struct Connector {
     inner: SharedHttpConnector,
     cancellation: Arc<Cancellation>,
+    header_timeout: Option<Duration>,
+    body_idle_timeout: Option<Duration>,
 }
 impl HttpConnector for Connector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        self.cancellation
-            .wrap(request, |request| self.inner.call(request))
+        self.cancellation.wrap(
+            request,
+            self.header_timeout,
+            self.body_idle_timeout,
+            |request| self.inner.call(request),
+        )
     }
 }
 
@@ -147,13 +200,18 @@ impl aws_sdk_s3::config::AsyncSleep for Sleep {
     }
 }
 
-// Keep cancellation active after headers arrive, including SDK deserialization
-// of control responses and streaming GET bodies. Otherwise a body with no
-// deadline could prevent the engine from draining after Ctrl-C.
+// Keep cancellation and idle-stall protection active after headers arrive,
+// including SDK deserialization of control responses and streaming GET bodies.
+// The idle deadline arms only while a poll is pending on the network and clears
+// on every received frame, so bandwidth pacing or slow local writes between
+// polls never count as a network stall.
 struct ResponseBody {
     body: aws_smithy_types::body::SdkBody,
     /// `None` once the request had to stop.
     stop: Option<Stop>,
+    idle_timeout: Option<Duration>,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    armed: bool,
 }
 impl http_body::Body for ResponseBody {
     type Data = bytes::Bytes;
@@ -169,9 +227,44 @@ impl http_body::Body for ResponseBody {
             .is_none_or(|stop| stop.as_mut().poll(cx).is_ready())
         {
             self.stop = None;
+            self.armed = false;
             return Poll::Ready(Some(Err(interrupted().into())));
         }
-        Pin::new(&mut self.body).poll_frame(cx)
+        match Pin::new(&mut self.body).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if frame.data_ref().is_none_or(|data| !data.is_empty()) {
+                    self.armed = false;
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(other) => {
+                self.armed = false;
+                Poll::Ready(other)
+            }
+            Poll::Pending => {
+                if let Some(limit) = self.idle_timeout {
+                    let this = self.get_mut();
+                    let deadline = match &mut this.deadline {
+                        Some(sleep) => {
+                            if !this.armed {
+                                sleep.as_mut().reset(tokio::time::Instant::now() + limit);
+                                this.armed = true;
+                            }
+                            sleep
+                        }
+                        None => {
+                            this.armed = true;
+                            this.deadline.insert(Box::pin(tokio::time::sleep(limit)))
+                        }
+                    };
+                    if deadline.as_mut().poll(cx).is_ready() {
+                        this.armed = false;
+                        return Poll::Ready(Some(Err(stalled(limit).into())));
+                    }
+                }
+                Poll::Pending
+            }
+        }
     }
 
     fn is_end_stream(&self) -> bool {

@@ -179,7 +179,7 @@ impl Engine {
         let mut requests = Vec::with_capacity(jobs.len());
         for object in objects {
             let (index, object) = object?;
-            let mut request = Unsigned::new("GET", &object.key).header("if-match", &object.etag);
+            let mut request = Unsigned::new("GET", &object.key);
             if let Some(version) = &object.version {
                 request = request.query("versionId", version);
             }

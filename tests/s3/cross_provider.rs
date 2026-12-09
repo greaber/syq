@@ -1143,22 +1143,18 @@ fn variables_configure_a_streaming_copy_between_two_services() {
         "dir"
     );
 
-    // The large object took three ranged reads pinned to one ETag, and
-    // three parts; new objects needed no HEAD at either end.
+    // The large object took three ranged reads without If-Match (each response's
+    // ETag is verified against the first) and three parts; new objects needed
+    // no HEAD at either end.
     let reads: Vec<_> = source
         .log()
         .into_iter()
         .filter(|request| request.method == "GET" && request.key == "logs/big.bin")
         .collect();
     assert_eq!(reads.len(), 3, "{reads:?}");
-    let etag = source.object("data", "logs/big.bin").unwrap().etag;
     assert!(reads.iter().all(|r| r.headers.contains_key("range")));
     assert!(
-        reads
-            .iter()
-            .filter(|r| r.headers.get("if-match") == Some(&etag))
-            .count()
-            >= 2,
+        reads.iter().all(|r| !r.headers.contains_key("if-match")),
         "{reads:?}"
     );
     let log = destination.log();

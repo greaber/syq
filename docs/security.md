@@ -657,9 +657,12 @@ bucket; run syq on the server to copy with such a key.
 
 Signed URLs last up to seven days, or until the signing credentials expire if
 that is sooner. Anyone who obtains the URLs, including a compromised server,
-can reuse them within their limits until they expire. Ending the command or
-stopping receiving stops further signing, but nothing revokes URLs already
-signed short of revoking the credentials that signed them.
+can reuse them within their limits until they expire; for an unversioned
+object, a download URL also reads newer contents written to that key until it
+expires (when the bucket returns a version ID or `--s3-version-id` is set, the
+URL pins that version). Ending the command or stopping receiving stops further
+signing, but nothing revokes URLs already signed short of revoking the
+credentials that signed them.
 
 ## SSH account access
 

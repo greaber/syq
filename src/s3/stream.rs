@@ -676,7 +676,7 @@ async fn upload(
                             )
                             .body(body)
                             .customize()
-                            .config_override(client::without_sdk_retries())
+                            .config_override(client::upload_config())
                             .disable_payload_signing()
                             .send()
                             .await)
@@ -790,6 +790,8 @@ async fn upload(
                 .set_parts(Some(completed.iter().map(|p| p.0.clone()).collect()))
                 .build(),
         )
+        .customize()
+        .config_override(client::long_response_timeouts())
         .send()
         .await;
     drop(_request);
@@ -835,46 +837,110 @@ async fn accept_existing(
         plan.key
     );
     let _request = plan.session.requests.acquire().await?;
-    let object = client
-        .get_object()
-        .bucket(&plan.options.bucket)
-        .key(&plan.key)
-        .send()
-        .await?;
-    anyhow::ensure!(
-        object.content_length() == Some(parts.iter().map(|(_, len)| *len as i64).sum()),
-        "destination contents differ: {} (--if-exists=error-if-different)",
-        plan.key
-    );
-    anyhow::ensure!(
-        client::Metadata::decode(object.metadata())?
-            .is_none_or(|m| m.kind == client::ObjectKind::File),
-        "destination object is not a regular file"
-    );
-    let etag = object
-        .e_tag()
-        .context("S3 omitted destination ETag")?
-        .to_owned();
-    let mut input = object.body.into_async_read();
-    let mut buffer = vec![0u8; 64 * 1024];
-    for (expected, length) in parts {
-        use crate::hashing::{Digest, HashAlgorithm};
-        let mut remaining = *length;
-        let mut hash = HashAlgorithm::Blake3.hasher();
-        while remaining > 0 {
-            let n = remaining.min(buffer.len() as u64) as usize;
-            input.read_exact(&mut buffer[..n]).await?;
-            hash.update(&buffer[..n]);
-            remaining -= n as u64;
+    let expected_len: i64 = parts.iter().map(|(_, len)| *len as i64).sum();
+    let mut captured_etag: Option<String> = None;
+    let etag = {
+        let mut attempt = 0;
+        loop {
+            let result = client
+                .get_object()
+                .bucket(&plan.options.bucket)
+                .key(&plan.key)
+                .customize()
+                .config_override(client::without_sdk_retries())
+                .send()
+                .await;
+            let object = match result {
+                Ok(object) => object,
+                Err(e) if super::transfer::retryable(&e) && attempt < plan.options.retries => {
+                    super::retry::after_error(attempt, &e).await;
+                    attempt += 1;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            anyhow::ensure!(
+                object.content_length() == Some(expected_len),
+                "destination contents differ: {} (--if-exists=error-if-different)",
+                plan.key
+            );
+            anyhow::ensure!(
+                client::Metadata::decode(object.metadata())?
+                    .is_none_or(|m| m.kind == client::ObjectKind::File),
+                "destination object is not a regular file"
+            );
+            let etag = object
+                .e_tag()
+                .context("S3 omitted destination ETag")?
+                .to_owned();
+            if let Some(captured) = &captured_etag {
+                anyhow::ensure!(
+                    *captured == etag,
+                    "S3 destination changed during comparison"
+                );
+            } else {
+                captured_etag = Some(etag.clone());
+            }
+            let mut input = object.body.into_async_read();
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut retry_error: Option<anyhow::Error> = None;
+            for (expected, length) in parts {
+                use crate::hashing::{Digest, HashAlgorithm};
+                let mut remaining = *length;
+                let mut hash = HashAlgorithm::Blake3.hasher();
+                while remaining > 0 {
+                    let n = remaining.min(buffer.len() as u64) as usize;
+                    let got = match tokio::time::timeout(
+                        client::BODY_IDLE_TIMEOUT,
+                        input.read(&mut buffer[..n]),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) => {
+                            retry_error =
+                                Some(anyhow::anyhow!("S3 destination response was truncated"));
+                            break;
+                        }
+                        Ok(Ok(got)) => got,
+                        Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {
+                            return Err(error.into());
+                        }
+                        Ok(Err(error)) => {
+                            retry_error = Some(error.into());
+                            break;
+                        }
+                        Err(_) => {
+                            retry_error = Some(anyhow::anyhow!(
+                                "S3 response body stalled for {}s without receiving data",
+                                client::BODY_IDLE_TIMEOUT.as_secs()
+                            ));
+                            break;
+                        }
+                    };
+                    hash.update(&buffer[..got]);
+                    remaining -= got as u64;
+                }
+                if retry_error.is_some() {
+                    break;
+                }
+                let actual = Digest::from_hash(HashAlgorithm::Blake3, &hash.finalize()).value;
+                anyhow::ensure!(
+                    expected.as_deref() == Some(actual.as_str()),
+                    "destination contents differ: {} (--if-exists=error-if-different)",
+                    plan.key
+                );
+            }
+            if let Some(error) = retry_error {
+                if attempt < plan.options.retries {
+                    super::backoff(attempt).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(error);
+            }
+            break etag;
         }
-        let actual = Digest::from_hash(HashAlgorithm::Blake3, &hash.finalize()).value;
-        anyhow::ensure!(
-            expected.as_deref() == Some(actual.as_str()),
-            "destination contents differ: {} (--if-exists=error-if-different)",
-            plan.key
-        );
-    }
-    drop(input);
+    };
     drop(_request);
     if metadata_update_flags(plan) != 0 {
         let _request = plan.session.requests.acquire().await?;
@@ -1022,7 +1088,7 @@ async fn upload_part(
                         .set_content_md5(content_md5)
                         .body(body)
                         .customize()
-                        .config_override(client::without_sdk_retries())
+                        .config_override(client::upload_config())
                         .disable_payload_signing()
                         .send()
                         .await)
@@ -1173,7 +1239,6 @@ async fn read_part(
             .bucket(&plan.options.bucket)
             .key(&plan.key)
             .range(&range)
-            .if_match(etag)
             .set_version_id(version.map(str::to_owned))
             .customize()
             .config_override(client::without_sdk_retries())
@@ -1209,7 +1274,16 @@ async fn read_part(
             .try_reserve_exact(usize::try_from(length)?)
             .context("allocate download part")?;
         let mut failed = false;
-        while let Some(chunk) = response.body.next().await {
+        loop {
+            let next =
+                match tokio::time::timeout(client::BODY_IDLE_TIMEOUT, response.body.next()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                };
+            let Some(chunk) = next else { break };
             match chunk {
                 Ok(chunk) => {
                     if chunk.len() as u64 > length - buffer.len() as u64 {

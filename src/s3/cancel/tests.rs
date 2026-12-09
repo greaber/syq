@@ -340,3 +340,165 @@ async fn multipart_aborts_still_go_out_for_a_while_after_cancellation() {
     }
     server.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn response_body_times_out_when_idle_but_not_when_paced_or_trickling() {
+    use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+    use aws_smithy_types::body::SdkBody;
+    use std::collections::VecDeque;
+
+    struct ScriptedBody {
+        chunks: VecDeque<(Duration, bytes::Bytes)>,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    }
+    impl http_body::Body for ScriptedBody {
+        type Data = bytes::Bytes;
+        type Error = io::Error;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            let Some(&(delay, _)) = self.chunks.front() else {
+                return Poll::Ready(None);
+            };
+            if !delay.is_zero() {
+                let sleep = self
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(delay)));
+                if sleep.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.sleep = None;
+            }
+            let (_, data) = self.chunks.pop_front().unwrap();
+            Poll::Ready(Some(Ok(http_body::Frame::data(data))))
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockConnector;
+    impl HttpConnector for MockConnector {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let uri = request.uri().to_owned();
+            HttpConnectorFuture::ready(Ok({
+                let chunks: VecDeque<(Duration, bytes::Bytes)> =
+                    if uri.contains("/paced-then-stalled") {
+                        VecDeque::from([
+                            (Duration::from_secs(30), bytes::Bytes::from_static(b"ok")),
+                            (Duration::from_secs(70), bytes::Bytes::from_static(b"late")),
+                        ])
+                    } else if uri.contains("/stalled") {
+                        VecDeque::from([
+                            (Duration::ZERO, bytes::Bytes::from_static(b"hi")),
+                            (Duration::from_secs(70), bytes::Bytes::from_static(b"late")),
+                        ])
+                    } else if uri.contains("/paced") {
+                        VecDeque::from([
+                            (Duration::ZERO, bytes::Bytes::from_static(b"aa")),
+                            (Duration::ZERO, bytes::Bytes::from_static(b"bb")),
+                        ])
+                    } else {
+                        VecDeque::from([
+                            (Duration::from_secs(30), bytes::Bytes::from_static(b"11")),
+                            (Duration::from_secs(30), bytes::Bytes::from_static(b"22")),
+                            (Duration::from_secs(30), bytes::Bytes::from_static(b"33")),
+                            (Duration::from_secs(30), bytes::Bytes::from_static(b"44")),
+                        ])
+                    };
+                let mut response = HttpResponse::new(
+                    200.try_into().unwrap(),
+                    SdkBody::from_body_1_x(ScriptedBody {
+                        chunks,
+                        sleep: None,
+                    }),
+                );
+                response.headers_mut().insert("etag", "\"v1\"");
+                response
+            }))
+        }
+    }
+
+    let cancellation = Arc::new(Cancellation::default());
+    let base = http_client_fn(|_, _| SharedHttpConnector::new(MockConnector));
+    let sdk =
+        aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version_latest()
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    "test", "test", None, None, "fixture",
+                ))
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .timeout_config(crate::s3::client::request_timeouts())
+                .stalled_stream_protection(
+                    aws_sdk_s3::config::StalledStreamProtectionConfig::disabled(),
+                )
+                .http_client(client(base, cancellation))
+                .build(),
+        );
+
+    // 1. Stalled after first chunk: times out at BODY_IDLE_TIMEOUT (60s).
+    let start = tokio::time::Instant::now();
+    let mut reply = sdk
+        .get_object()
+        .bucket("bucket")
+        .key("stalled")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.body.next().await.unwrap().unwrap().as_ref(), b"hi");
+    let err = anyhow::Error::from(reply.body.next().await.unwrap().unwrap_err());
+    assert!(
+        format!("{err:#}").contains("stalled"),
+        "expected stall error: {err:#}"
+    );
+    assert_eq!(start.elapsed(), crate::s3::client::BODY_IDLE_TIMEOUT);
+
+    // 2. Paused between caller polls (bandwidth pacing): does not time out.
+    let mut reply = sdk
+        .get_object()
+        .bucket("bucket")
+        .key("paced")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.body.next().await.unwrap().unwrap().as_ref(), b"aa");
+    tokio::time::sleep(Duration::from_secs(90)).await;
+    assert_eq!(reply.body.next().await.unwrap().unwrap().as_ref(), b"bb");
+    assert!(reply.body.next().await.is_none());
+
+    // 3. Steady trickle below idle timeout: succeeds well past 60s total.
+    let start = tokio::time::Instant::now();
+    let mut reply = sdk
+        .get_object()
+        .bucket("bucket")
+        .key("trickle")
+        .send()
+        .await
+        .unwrap();
+    let mut collected = Vec::new();
+    while let Some(chunk) = reply.body.next().await {
+        collected.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(&collected, b"11223344");
+    assert_eq!(start.elapsed(), Duration::from_secs(120));
+
+    // 4. Slow first chunk, long unpolled pacing gap, then stall: timer resets
+    // cleanly and times out at BODY_IDLE_TIMEOUT (60s) from the second poll.
+    let mut reply = sdk
+        .get_object()
+        .bucket("bucket")
+        .key("paced-then-stalled")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.body.next().await.unwrap().unwrap().as_ref(), b"ok");
+    tokio::time::sleep(Duration::from_secs(90)).await;
+    let poll_started = tokio::time::Instant::now();
+    let err = anyhow::Error::from(reply.body.next().await.unwrap().unwrap_err());
+    assert!(
+        format!("{err:#}").contains("stalled"),
+        "expected stall error after reset: {err:#}"
+    );
+    assert_eq!(poll_started.elapsed(), crate::s3::client::BODY_IDLE_TIMEOUT);
+}

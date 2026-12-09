@@ -50,7 +50,7 @@ pub(super) fn serve(
             return reply(socket, 200, &fields, b"", true);
         }
         assert_eq!(method, "GET");
-        assert_eq!(headers["if-match"], "\"object\"");
+        assert!(!headers.contains_key("if-match"));
         gate.1.store(true, Ordering::SeqCst);
         return reply(socket, 200, &fields, side.as_bytes(), false);
     }
@@ -173,10 +173,7 @@ pub(super) fn serve(
     if fault != "compare-wide-ranges" {
         gate.1.store(true, Ordering::SeqCst);
     }
-    assert_eq!(
-        headers.get("if-match").map(String::as_str),
-        Some("\"object\"")
-    );
+    assert_eq!(headers.get("if-match"), None);
     if fault == "compare-kind" {
         return reply(socket, 200, &fields, b"target", false);
     }

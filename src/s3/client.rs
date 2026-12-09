@@ -91,15 +91,56 @@ impl Intercept for OwnRetries {
     }
 }
 
-/// Only establishing a connection has a deadline. Request headers, response
-/// bodies, and pauses between bytes can all take arbitrarily long.
+/// Establishing a TCP/TLS connection must complete within this limit.
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Waiting for S3 response headers must not stall indefinitely. Uploads and
+/// long server-side operations override this per request.
+pub(super) const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum silence while actively awaiting response-body bytes.
+pub(super) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Server-side copies (up to 5 GiB) and large multipart completions can work on
+/// the provider for several minutes before answering on stores that do not
+/// stream early whitespace keepalives.
+pub(super) const LONG_RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Default per-request timeouts: bounded connection setup and header wait, with
+/// no total operation duration deadline so slow links making steady progress
+/// can still finish.
 pub(super) fn request_timeouts() -> TimeoutConfig {
     TimeoutConfig::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .disable_read_timeout()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(HEADER_TIMEOUT)
         .disable_operation_timeout()
         .disable_operation_attempt_timeout()
         .build()
+}
+
+/// Uploads stream a request body whose transmission time grows with object or
+/// part size and link bandwidth. Because the HTTP client's `read_timeout`
+/// covers sending the full request body plus awaiting response headers, uploads
+/// disable it while keeping connection setup and response-body idle limits.
+pub(super) fn upload_config() -> aws_sdk_s3::config::Builder {
+    without_sdk_retries().timeout_config(
+        TimeoutConfig::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .disable_read_timeout()
+            .disable_operation_timeout()
+            .disable_operation_attempt_timeout()
+            .build(),
+    )
+}
+
+/// Longer header and response-body idle limit for server-side copy and
+/// multipart completion operations.
+pub(super) fn long_response_timeouts() -> aws_sdk_s3::config::Builder {
+    aws_sdk_s3::config::Builder::new().timeout_config(
+        TimeoutConfig::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(LONG_RESPONSE_TIMEOUT)
+            .disable_operation_timeout()
+            .disable_operation_attempt_timeout()
+            .build(),
+    )
 }
 
 /// Time HEAD and LIST responses to their headers, less any wait for a

@@ -1876,7 +1876,7 @@ impl Engine {
                                 .set_metadata(Some(metadata.encode()))
                                 .set_if_none_match(must_be_new.then(|| "*".into()))
                                 .customize()
-                                .config_override(super::client::without_sdk_retries())
+                                .config_override(super::client::upload_config())
                                 .disable_payload_signing()
                                 .send()
                                 .await;
@@ -2001,7 +2001,7 @@ impl Engine {
                                             )
                                             .set_content_md5(content_md5)
                                             .customize()
-                                            .config_override(super::client::without_sdk_retries())
+                                            .config_override(super::client::upload_config())
                                             .disable_payload_signing()
                                             .send()
                                             .await;
@@ -2074,6 +2074,8 @@ impl Engine {
                             .build(),
                     )
                     .set_if_none_match(must_be_new.then(|| "*".into()))
+                    .customize()
+                    .config_override(super::client::long_response_timeouts())
                     .send()
                     .await
                     .map_err(|e| e.into_service_error())
@@ -2994,7 +2996,6 @@ impl Engine {
                     .get_object()
                     .bucket(&self.options.bucket)
                     .key(&job.key)
-                    .set_if_match(job.source_object.as_ref().map(|object| object.etag.clone()))
                     .set_version_id(
                         job.source_object
                             .as_ref()
@@ -3009,13 +3010,12 @@ impl Engine {
             None
         };
         let object = if let Some(output) = &initial {
-            let object = client::from_get(
-                &job.key,
-                job.size,
-                part_size,
-                self.options.source_version.as_deref(),
-                output,
-            )?;
+            let expected_version = self.options.source_version.as_deref().or_else(|| {
+                job.source_object
+                    .as_deref()
+                    .and_then(|object| object.version.as_deref())
+            });
+            let object = client::from_get(&job.key, job.size, part_size, expected_version, output)?;
             if let Some(known) = job.source_object.as_deref() {
                 anyhow::ensure!(
                     object.etag == known.etag && object.size == known.size,
@@ -3598,7 +3598,7 @@ impl Engine {
                     tokio::task::spawn_blocking(move || expected.verify_reader(&mut &f)).await??;
                 }
             }
-            // Fresh ranges validate If-Match, the ETag, and the total length.
+            // Fresh ranges validate the ETag, range, and total length.
             if object.version.is_none() && reused_partial {
                 let _slot = self.tuning.requests.acquire().await;
                 let final_object = client::head(&self.client, &self.options.bucket, &object.key)
@@ -3913,45 +3913,124 @@ impl Engine {
         }
         Ok((record, file))
     }
+    async fn get_pinned_body(
+        &self,
+        object: &Object,
+        attempt: u32,
+        answered: &mut bool,
+        retry_delay: &mut Option<Duration>,
+        unanswerable: &mut bool,
+    ) -> Result<ByteStream> {
+        let response = self
+            .client
+            .get_object()
+            .bucket(&self.options.bucket)
+            .key(&object.key)
+            .set_version_id(object.version.clone())
+            .customize()
+            .config_override(client::without_sdk_retries())
+            .send()
+            .await
+            .map_err(|e| {
+                if retryable(&e) {
+                    *retry_delay = Some(super::retry::error_delay(attempt, &e));
+                    anyhow::Error::new(e.into_service_error())
+                } else if client::archived(&e) {
+                    client::Archived.into()
+                } else if super::retry::permanent(&e) {
+                    *unanswerable = true;
+                    anyhow::Error::new(e.into_service_error())
+                } else {
+                    Permanent(format!(
+                        "S3 GET failed: {}",
+                        aws_smithy_types::error::display::DisplayErrorContext(&e)
+                    ))
+                    .into()
+                }
+            })?;
+        client::check_version(
+            self.options
+                .source_version
+                .as_deref()
+                .or(object.version.as_deref()),
+            response.version_id(),
+        )
+        .map_err(|error| Permanent(error.to_string()))?;
+        *answered = true;
+        if response.content_length() != Some(object.size as i64)
+            || response.content_range().is_some()
+            || response.e_tag() != Some(object.etag.as_str())
+        {
+            return Err(Permanent("S3 response length, range, or ETag differs".into()).into());
+        }
+        Ok(response.body)
+    }
     async fn get_small(
         &self,
         object: &Object,
-        initial: Option<ByteStream>,
+        mut initial: Option<ByteStream>,
         initial_slot: Option<super::tuning::Permit>,
     ) -> Result<Vec<u8>> {
-        let _slot = match initial_slot {
+        let mut slot = match initial_slot {
             Some(slot) => slot,
             None => self.tuning.requests.acquire().await,
         };
-        let body = match initial {
-            Some(body) => body,
-            None => {
-                let response = self
-                    .client
-                    .get_object()
-                    .bucket(&self.options.bucket)
-                    .key(&object.key)
-                    .if_match(&object.etag)
-                    .set_version_id(object.version.clone())
-                    .send()
-                    .await
-                    .map_err(client::get_error)?;
-                client::check_version(
-                    self.options.source_version.as_deref(),
-                    response.version_id(),
-                )?;
-                response.body
+        let mut attempt = 0;
+        loop {
+            self.check_cancelled()?;
+            let mut answered = initial.is_some();
+            let mut retry_delay = None;
+            let mut unanswerable = false;
+            let result: Result<Vec<u8>> = async {
+                let mut body = match initial.take() {
+                    Some(body) => body,
+                    None => {
+                        self.get_pinned_body(
+                            object,
+                            attempt,
+                            &mut answered,
+                            &mut retry_delay,
+                            &mut unanswerable,
+                        )
+                        .await?
+                    }
+                };
+                let mut bytes = Vec::with_capacity(object.size as usize);
+                while let Some(chunk) = next_body_chunk(&mut body).await? {
+                    if chunk.len() as u64 > object.size.saturating_sub(bytes.len() as u64) {
+                        return Err(Permanent("S3 response length differs".into()).into());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                if bytes.len() as u64 != object.size {
+                    bail!("S3 response length differs");
+                }
+                Ok(bytes)
             }
-        };
-        let mut bytes = Vec::new();
-        body.into_async_read()
-            .take(object.size + 1)
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() as u64 != object.size {
-            bail!("S3 response length differs");
+            .await;
+            match result {
+                Ok(bytes) => {
+                    slot.completed(bytes.len() as u64);
+                    self.outage.responded();
+                    return Ok(bytes);
+                }
+                Err(e)
+                    if attempt < self.options.retries && !unanswerable && !fast::permanent(&e) =>
+                {
+                    self.wait_unless_cancelled(
+                        retry_delay.unwrap_or_else(|| super::retry::delay(attempt, false)),
+                    )
+                    .await;
+                    attempt += 1;
+                }
+                Err(e) => {
+                    if !unanswerable {
+                        self.outage.failed(!answered && !fast::permanent(&e));
+                    }
+                    return Err(e);
+                }
+            }
         }
-        Ok(bytes)
     }
     /// Compare the existing file at `path` with `object` by their hashes,
     /// and return its digest if they match, with the file as it was before
@@ -4157,34 +4236,73 @@ impl Engine {
     }
     async fn remote_hash_as(&self, object: &Object, algorithm: HashAlgorithm) -> Result<String> {
         let mut slot = self.tuning.requests.acquire().await;
-        let output = self
-            .client
-            .get_object()
-            .bucket(&self.options.bucket)
-            .key(&object.key)
-            .if_match(&object.etag)
-            .set_version_id(object.version.clone())
-            .send()
-            .await
-            .map_err(client::get_error)?;
-        client::check_version(self.options.source_version.as_deref(), output.version_id())?;
-        let mut body = output.body.into_async_read();
-        let mut buffer = super::file_body::scratch();
-        let mut hash = algorithm.hasher();
-        let mut n = 0;
+        let mut attempt = 0;
         loop {
-            let got = body.read(&mut buffer).await?;
-            if got == 0 {
-                break;
+            self.check_cancelled()?;
+            let mut answered = false;
+            let mut retry_delay = None;
+            let mut unanswerable = false;
+            let result: Result<(u64, String)> = async {
+                let mut body = self
+                    .get_pinned_body(
+                        object,
+                        attempt,
+                        &mut answered,
+                        &mut retry_delay,
+                        &mut unanswerable,
+                    )
+                    .await?;
+                let mut hash = algorithm.hasher();
+                let mut n = 0u64;
+                while let Some(chunk) = next_body_chunk(&mut body).await? {
+                    if chunk.len() as u64 > object.size.saturating_sub(n) {
+                        return Err(Permanent(
+                            "S3 response was truncated or exceeded its advertised size".into(),
+                        )
+                        .into());
+                    }
+                    hash.update(&chunk);
+                    n += chunk.len() as u64;
+                }
+                if n != object.size {
+                    bail!("S3 response was truncated or exceeded its advertised size");
+                }
+                Ok((n, Digest::from_hash(algorithm, &hash.finalize()).value))
             }
-            hash.update(&buffer[..got]);
-            n += got as u64;
+            .await;
+            match result {
+                Ok((n, digest)) => {
+                    slot.completed(n);
+                    self.outage.responded();
+                    return Ok(digest);
+                }
+                Err(e)
+                    if attempt < self.options.retries && !unanswerable && !fast::permanent(&e) =>
+                {
+                    self.wait_unless_cancelled(
+                        retry_delay.unwrap_or_else(|| super::retry::delay(attempt, false)),
+                    )
+                    .await;
+                    attempt += 1;
+                }
+                Err(e) => {
+                    if !unanswerable {
+                        self.outage.failed(!answered && !fast::permanent(&e));
+                    }
+                    return Err(e);
+                }
+            }
         }
-        if n != object.size {
-            bail!("S3 response was truncated or exceeded its advertised size");
-        }
-        slot.completed(n);
-        Ok(Digest::from_hash(algorithm, &hash.finalize()).value)
+    }
+}
+async fn next_body_chunk(body: &mut ByteStream) -> Result<Option<bytes::Bytes>> {
+    match tokio::time::timeout(client::BODY_IDLE_TIMEOUT, body.next()).await {
+        Ok(Some(chunk)) => Ok(Some(chunk?)),
+        Ok(None) => Ok(None),
+        Err(_) => bail!(
+            "S3 response body stalled for {}s without receiving data",
+            client::BODY_IDLE_TIMEOUT.as_secs()
+        ),
     }
 }
 #[derive(Debug)]

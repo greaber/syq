@@ -114,9 +114,13 @@ Only `s3://` buckets work with `--auth-from` and in
 
 ### Retries
 
-With the default of 10, one request can keep retrying for a minute or more.
-If 8 requests in a row still fail, syq stops; rerun the command once the
-service is back.
+With the default of 10, one request can keep retrying for several minutes if
+the service stops answering. Read and control requests time out after 60
+seconds without response headers or body progress (10 minutes for server-side
+copy and multipart completion), and retry within that budget; slow downloads
+making steady progress, and uploads, have no fixed total duration limit. If 8
+requests in a row still fail, syq stops; rerun the command once the service is
+back.
 
 ### Listing large prefixes
 
@@ -366,9 +370,9 @@ syq cp --from s3://data/logs --to r2://backup/logs
 
 An object of up to one part (16 MiB unless you set
 `--performance-tuning s3-part-size=SIZE`, at most `1G`) takes one GET and one
-PUT. Larger objects go in parts. Each part's read names the ETag of the source
-object's first, so an object that changes during the copy fails rather than
-mixing versions.
+PUT. Larger objects go in parts. Each part's read checks its response ETag
+against the source object's first, so an object that changes during the copy
+fails rather than mixing versions.
 
 When you interrupt the copy, or a larger object fails for a reason that may
 pass, such as throttling that outlasts the retries, the object's multipart

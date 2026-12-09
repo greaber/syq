@@ -104,9 +104,15 @@ pub(super) fn serve(
             reply(socket, 200, &fields, b"", true);
         }
         "GET" if concurrent_update => {
-            assert_eq!(headers["if-match"], "\"destination\"");
+            assert!(!headers.contains_key("if-match"));
             gate.0.store(true, Ordering::Relaxed);
-            reply(socket, 200, &[], b"sample", false);
+            reply(
+                socket,
+                200,
+                &[("ETag".into(), "\"destination\"".into())],
+                b"sample",
+                false,
+            );
         }
         "GET" if target.contains("tagging") => {
             assert!(!source, "must preserve destination tags");

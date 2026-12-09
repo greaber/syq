@@ -27,6 +27,7 @@ struct Storage {
     client: aws_sdk_s3::Client,
     bucket: String,
     budget: Arc<Budget>,
+    retries: u32,
     // Permits count MiB reserved for in-flight range bodies across the scan.
     range_memory: tokio::sync::Semaphore,
     checksum_unsupported: AtomicBool,
@@ -202,52 +203,87 @@ impl Stored {
         version: Option<&str>,
     ) -> Result<(Option<client::Object>, Vec<u8>)> {
         let s = &self.storage;
+        let expected_etag = self
+            .object
+            .etag
+            .as_deref()
+            .context("S3 listing omitted ETag")?;
         let mut slot = s.budget.acquire().await;
         let size = self.object.size;
-        let mut get = s
-            .client
-            .get_object()
-            .bucket(&s.bucket)
-            .key(&self.object.key)
-            .if_match(
-                self.object
-                    .etag
-                    .as_deref()
-                    .context("S3 listing omitted ETag")?,
-            )
-            .set_version_id(version.map(str::to_owned));
         let ranged = len != size;
-        if ranged {
-            get = get.range(format!("bytes={offset}-{}", offset + len - 1));
-        }
-        let mut reply = get.send().await.map_err(client::get_error)?;
+        let range = ranged.then(|| format!("bytes={offset}-{}", offset + len - 1));
         let expected_range = ranged.then(|| format!("bytes {offset}-{}/{size}", offset + len - 1));
-        ensure!(
-            reply.content_length() == Some(len as i64)
-                && reply.content_range() == expected_range.as_deref()
-                && reply.e_tag() == self.object.etag.as_deref(),
-            "S3 GET returned a different object or range: {:?}",
-            self.object.key
-        );
-        client::check_version(version, reply.version_id())?;
-        let object = (offset == 0)
-            .then(|| client::from_get(&self.object.key, size, len, version, &reply))
-            .transpose()?;
-        let mut bytes = Vec::with_capacity(len as usize);
-        while let Some(chunk) = reply.body.try_next().await? {
+        let mut attempt = 0;
+        loop {
+            let sent = s
+                .client
+                .get_object()
+                .bucket(&s.bucket)
+                .key(&self.object.key)
+                .set_version_id(version.map(str::to_owned))
+                .set_range(range.clone())
+                .customize()
+                .config_override(client::without_sdk_retries())
+                .send()
+                .await;
+            let mut reply = match sent {
+                Ok(reply) => reply,
+                Err(error) if attempt < s.retries && super::transfer::retryable(&error) => {
+                    tokio::time::sleep(super::retry::error_delay(attempt, &error)).await;
+                    attempt += 1;
+                    continue;
+                }
+                Err(error) => return Err(client::get_error(error)),
+            };
             ensure!(
-                chunk.len() <= len as usize - bytes.len(),
-                "oversized S3 response"
+                reply.content_length() == Some(len as i64)
+                    && reply.content_range() == expected_range.as_deref()
+                    && reply.e_tag() == Some(expected_etag),
+                "S3 GET returned a different object or range: {:?}",
+                self.object.key
             );
-            bytes.extend_from_slice(&chunk);
+            client::check_version(version, reply.version_id())?;
+            let object = (offset == 0)
+                .then(|| client::from_get(&self.object.key, size, len, version, &reply))
+                .transpose()?;
+            let mut bytes = Vec::with_capacity(len as usize);
+            let mut retry_error = None;
+            loop {
+                match tokio::time::timeout(client::BODY_IDLE_TIMEOUT, reply.body.try_next()).await {
+                    Ok(Ok(Some(chunk))) => {
+                        ensure!(
+                            chunk.len() <= len as usize - bytes.len(),
+                            "oversized S3 response"
+                        );
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(error)) => {
+                        retry_error = Some(anyhow::Error::from(error));
+                        break;
+                    }
+                    Err(_) => {
+                        retry_error = Some(anyhow::anyhow!(
+                            "S3 response body stalled for {}s without receiving data: {:?}",
+                            client::BODY_IDLE_TIMEOUT.as_secs(),
+                            self.object.key
+                        ));
+                        break;
+                    }
+                }
+            }
+            if retry_error.is_none() && bytes.len() as u64 == len {
+                slot.completed(len);
+                return Ok((object, bytes));
+            }
+            let failure = retry_error
+                .unwrap_or_else(|| anyhow::anyhow!("truncated S3 GET: {:?}", self.object.key));
+            if attempt >= s.retries {
+                return Err(failure);
+            }
+            tokio::time::sleep(super::retry::delay(attempt, false)).await;
+            attempt += 1;
         }
-        ensure!(
-            bytes.len() as u64 == len,
-            "truncated S3 GET: {:?}",
-            self.object.key
-        );
-        slot.completed(len);
-        Ok((object, bytes))
     }
 }
 
@@ -519,6 +555,7 @@ pub(crate) fn scan(
                 client,
                 bucket: options.bucket.clone(),
                 budget,
+                retries: options.retries,
                 range_memory: tokio::sync::Semaphore::new(RANGE_MEMORY_MIB as usize),
                 checksum_unsupported: Default::default(),
                 provider_checksums: options
