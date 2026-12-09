@@ -292,45 +292,60 @@ impl Started {
     const WAITING: u8 = 0;
     const BEGUN: u8 = 1;
     const CLOSED: u8 = 2;
+    /// What the plan said of the destination is distrusted, and no job has
+    /// begun.
     const DISTRUSTED: u8 = 3;
+    /// It is distrusted, and a job has begun since.
+    const DISTRUSTED_BEGUN: u8 = 4;
 
-    /// A job is about to begin. False once the plan has failed: the jobs
-    /// still queued then do not begin.
-    fn begin(&self) -> bool {
-        matches!(
-            self.0
-                .compare_exchange(Self::WAITING, Self::BEGUN, SeqCst, SeqCst),
-            Ok(_) | Err(Self::BEGUN | Self::DISTRUSTED)
-        )
+    /// A job is about to begin: whether it may, and whether it may rely on
+    /// what the plan said of its destination key. One answer says both, so
+    /// that a plan that fails meanwhile cannot hide that its word was
+    /// distrusted.
+    fn begin(&self) -> Begin {
+        let before = self.0.fetch_update(SeqCst, SeqCst, |state| match state {
+            Self::WAITING => Some(Self::BEGUN),
+            Self::DISTRUSTED => Some(Self::DISTRUSTED_BEGUN),
+            _ => None,
+        });
+        match before {
+            Ok(Self::WAITING) | Err(Self::BEGUN) => Begin::Trusting,
+            Ok(_) | Err(Self::DISTRUSTED_BEGUN) => Begin::Distrusting,
+            // The plan has failed: the jobs still queued do not begin.
+            Err(_) => Begin::Never,
+        }
     }
 
-    /// The plan failed: no further job begins. Returns whether any had, or
-    /// may have: once the plan's word is distrusted, beginnings are no
-    /// longer told apart.
+    /// The plan failed: no further job begins. Returns whether any had.
     fn close(&self) -> bool {
         matches!(
             self.0.swap(Self::CLOSED, SeqCst),
-            Self::BEGUN | Self::DISTRUSTED
+            Self::BEGUN | Self::DISTRUSTED_BEGUN
         )
     }
 
     /// What the plan concluded from the destination's listing cannot
-    /// stand. True if no job had begun: every job, those already queued
-    /// too, then asks about its own key ([`Self::distrusted`]). False once
-    /// one has begun, relying on that listing.
+    /// stand. True if no job had begun relying on it: every job, those
+    /// already queued too, then asks about its own key
+    /// ([`Begin::Distrusting`]). False once one has.
     fn distrust(&self) -> bool {
         matches!(
             self.0
                 .compare_exchange(Self::WAITING, Self::DISTRUSTED, SeqCst, SeqCst),
-            Ok(_) | Err(Self::DISTRUSTED)
+            Ok(_) | Err(Self::DISTRUSTED | Self::DISTRUSTED_BEGUN)
         )
     }
+}
 
-    /// Whether a job that begins must ask about its destination key
-    /// itself, whatever the plan said of it.
-    fn distrusted(&self) -> bool {
-        self.0.load(SeqCst) == Self::DISTRUSTED
-    }
+/// How a job begins ([`Started::begin`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Begin {
+    /// With what the plan said of its destination key.
+    Trusting,
+    /// Asking about its destination key itself, whatever the plan said.
+    Distrusting,
+    /// Not at all.
+    Never,
 }
 
 impl Engine {
@@ -805,13 +820,10 @@ impl Engine {
                 // A job that does not begin never ends: the watermark
                 // stays before it.
                 engine.check_cancelled()?;
-                if !started.begin() {
-                    return Ok(());
-                }
-                let listed = if started.distrusted() {
-                    Listed::Unknown
-                } else {
-                    listed
+                let listed = match started.begin() {
+                    Begin::Never => return Ok(()),
+                    Begin::Distrusting => Listed::Unknown,
+                    Begin::Trusting => listed,
                 };
                 let result = engine
                     .copy_object(&mut job, listed)

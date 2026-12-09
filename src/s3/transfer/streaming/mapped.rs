@@ -13,9 +13,9 @@
 //! planned from the mapping alone, as a key is planned from its place in a
 //! listing: the source is sent no request for it until it is copied. A
 //! mapping can be older than the objects it names, so an object found with
-//! another size than its entry gave is looked up and copied as it is now
-//! ([`Engine::copy_object`]). Every other entry is looked up when it is
-//! planned, [`LOOKUPS`] of them at a time.
+//! another size than its entry gave, or not found, is looked up and copied
+//! as it is now ([`Engine::copy_object`]). Every other entry is looked up
+//! when it is planned, [`LOOKUPS`] of them at a time.
 //!
 //! The mapping is checked before anything is copied as far as that takes
 //! bounded memory. A regular file is read through once first ([`Checks`]).
@@ -23,9 +23,14 @@
 //! before its first job is queued, as a plan made first is: nothing is
 //! copied from one that is refused. In a larger one, what compares two
 //! entries is checked among each [`WINDOW`] entries in a row: duplicate
-//! destinations, a file with something beneath it ([`Recent`]), and in one
-//! bucket, a key that is both read and written. A problem its plan meets
-//! stops a copy that has already copied the objects before it.
+//! destinations, and a file with something beneath it ([`Recent`]). A
+//! problem its plan meets stops a copy that has already copied the objects
+//! before it.
+//!
+//! A key that one entry reads and another writes cannot be checked that
+//! way: missed, it would let the copy overwrite an object it has yet to
+//! read. So a copy within one bucket plans here only when its source and
+//! destination paths lie apart, where no key can be both ([`apart`]).
 //!
 //! The entries come in any order, so what the copy learns of its
 //! destination keys without asking about each ([`lookup::Lookup`]) follows
@@ -150,33 +155,40 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
 /// Read a mapping that can be read twice. Every line is checked before
 /// any entry is handed over, so a mapping of any size that the checks
 /// refuse is refused before anything is copied.
+///
+/// The second reading hands over exactly the entries the first counted: a
+/// file that changed between the two is refused, so that the plan never
+/// holds more than it was told to expect.
 fn read_twice(
     mut input: impl BufRead + std::io::Seek,
     window: usize,
     cancelled: &AtomicBool,
     mut send: impl FnMut(Read) -> Result<()>,
 ) -> Result<()> {
-    let pass = |input: &mut dyn BufRead, send: &mut dyn FnMut(Read) -> Result<()>| {
+    const CHANGED: &str = "--mapping: the mapping changed while it was being read";
+    let pass = |input: &mut dyn BufRead,
+                expected: Option<u64>,
+                send: &mut dyn FnMut(Read) -> Result<()>| {
         let mut reader = Reader::new(input);
         let mut checks = Checks::new(window);
         let mut entries = 0;
         while let Some((line, entry)) = reader.next()? {
             check_cancelled(cancelled)?;
+            anyhow::ensure!(expected.is_none_or(|expected| entries < expected), CHANGED);
             checks.entry(line, &entry)?;
             entries += 1;
             send(Read::Entry(line, Box::new(entry)))?;
         }
         checks.end()?;
+        anyhow::ensure!(expected.is_none_or(|expected| entries == expected), CHANGED);
         Ok::<_, anyhow::Error>(entries)
     };
-    let total = pass(&mut input, &mut |_| Ok(()))?;
+    let total = pass(&mut input, None, &mut |_| Ok(()))?;
     input
         .seek(std::io::SeekFrom::Start(0))
         .context("--mapping: read the mapping again")?;
     send(Read::Total(total))?;
-    // The file may have changed since: its lines are checked again as
-    // they are handed over.
-    pass(&mut input, &mut send)?;
+    pass(&mut input, Some(total), &mut send)?;
     Ok(())
 }
 
@@ -257,8 +269,8 @@ fn read(args: &Args, cancelled: &AtomicBool, send: impl FnMut(Read) -> Result<()
 /// accepts its credentials. One that reads a mapping sends the source no
 /// request before its first object, so a source that refuses the copy
 /// altogether would otherwise refuse every entry of the mapping in turn.
-/// The copy stops once [`REFUSALS`] objects have been refused and none has
-/// been copied or found unchanged.
+/// The copy stops once [`REFUSALS`] objects have been refused that way and
+/// none has been copied or found unchanged.
 #[derive(Default)]
 pub(super) struct Refusals {
     accepted: AtomicBool,
@@ -272,7 +284,7 @@ impl Refusals {
             Ok(_) => self.accepted.store(true, Relaxed),
             Err(error) if refused(error) && !self.accepted.load(Relaxed) => {
                 if self.refused.fetch_add(1, Relaxed) + 1 >= REFUSALS {
-                    bail!("storage refused each of the first {REFUSALS} objects the copy tried and none was copied, so the copy stopped without trying the rest of the mapping; check the credentials, region and bucket of both ends");
+                    bail!("storage refused the credentials, region or bucket for each of the first {REFUSALS} objects the copy tried and none was copied, so the copy stopped without trying the rest of the mapping");
                 }
             }
             Err(_) => {}
@@ -282,14 +294,16 @@ impl Refusals {
 }
 
 /// Whether a storage service refused a request as it refuses every request
-/// of a caller it does not accept: HTTP 403, a bucket in another region,
-/// or a GET it answered with one of the codes for a bad credential or
-/// bucket.
+/// of the copy: a bucket in another region, or a GET answered with a code
+/// for credentials it does not accept or a bucket it does not have.
+///
+/// A plain HTTP 403 or `AccessDenied` is not one: a service answers so for
+/// one object too, for a key its policy or encryption key denies, and for
+/// a missing key when the caller may not list the bucket. The objects
+/// after such a key may well be readable.
 fn refused(error: &anyhow::Error) -> bool {
     use aws_sdk_s3::error::ProvideErrorMetadata;
-    const CODES: [&str; 10] = [
-        "AccessDenied",
-        "AllAccessDisabled",
+    const CODES: [&str; 8] = [
         "AuthorizationHeaderMalformed",
         "ExpiredToken",
         "InvalidAccessKeyId",
@@ -301,7 +315,7 @@ fn refused(error: &anyhow::Error) -> bool {
     ];
     error
         .downcast_ref::<client::RequestFailure>()
-        .is_some_and(|failure| failure.denied() || failure.region_mismatch())
+        .is_some_and(client::RequestFailure::region_mismatch)
         || error.chain().any(|cause| {
             cause
                 .downcast_ref::<aws_sdk_s3::operation::get_object::GetObjectError>()
@@ -320,6 +334,8 @@ enum Resolved {
         key: String,
         path: String,
         kind: ObjectKind,
+        /// The metadata the entry sets, for its record.
+        metadata: Option<crate::mapping::Metadata>,
         error: anyhow::Error,
     },
 }
@@ -341,17 +357,14 @@ struct Entry {
     source: Option<Box<(Object, HeadObjectOutput)>>,
 }
 
-/// The destinations of the last [`WINDOW`] entries planned, and in a copy
-/// within one bucket their keys: what a later entry may collide with.
+/// The destinations of the last [`WINDOW`] entries planned: what a later
+/// entry may collide with.
 struct Recent {
     /// [`WINDOW`].
     window: usize,
-    /// Each entry's destination path and, in one bucket, its source and
-    /// destination keys.
-    order: VecDeque<(String, Option<(String, String)>)>,
+    /// Each entry's destination path, in order.
+    order: VecDeque<String>,
     claims: BTreeMap<String, bool>,
-    sources: HashMap<String, usize>,
-    targets: HashSet<String>,
 }
 
 impl Recent {
@@ -360,49 +373,29 @@ impl Recent {
             window,
             order: VecDeque::new(),
             claims: BTreeMap::new(),
-            sources: HashMap::new(),
-            targets: HashSet::new(),
         }
     }
 
-    /// Claim `path` for the object at `key`, as `local::claim` and
-    /// `server_copy::check_overlap` do over a whole plan.
-    fn claim(&mut self, key: &str, path: &str, directory: bool, same_bucket: bool) -> Result<()> {
-        let keys = if same_bucket {
-            let target = if directory {
-                format!("{path}/")
-            } else {
-                path.to_owned()
-            };
-            anyhow::ensure!(
-                key != target && !self.sources.contains_key(&target) && !self.targets.contains(key),
-                "S3 source and destination paths overlap in the same bucket"
-            );
-            Some((key.to_owned(), target))
-        } else {
-            None
-        };
+    /// Claim `path`, as `local::claim` does over a whole plan.
+    fn claim(&mut self, path: &str, directory: bool) -> Result<()> {
         local::claim(&mut self.claims, path, directory)?;
-        if let Some((source, target)) = &keys {
-            *self.sources.entry(source.clone()).or_default() += 1;
-            self.targets.insert(target.clone());
-        }
-        self.order.push_back((path.to_owned(), keys));
+        self.order.push_back(path.to_owned());
         if self.order.len() > self.window {
-            let (path, keys) = self.order.pop_front().unwrap();
-            self.claims.remove(&path);
-            if let Some((source, target)) = keys {
-                if let Some(count) = self.sources.get_mut(&source) {
-                    *count -= 1;
-                    if *count == 0 {
-                        self.sources.remove(&source);
-                    }
-                }
-                self.targets.remove(&target);
-            }
+            let left = self.order.pop_front().unwrap();
+            self.claims.remove(&left);
         }
         Ok(())
     }
+}
+
+/// Whether no key under the path `source` can be a key under the path
+/// `destination`: both are named, and neither is the other or lies in it.
+fn apart(source: &str, destination: &str) -> bool {
+    !source.is_empty()
+        && !destination.is_empty()
+        && source != destination
+        && !lies_beneath(source, destination)
+        && !lies_beneath(destination, source)
 }
 
 impl Engine {
@@ -417,6 +410,11 @@ impl Engine {
     /// create its destination cannot be run again after a mapping that
     /// turned out invalid part way; and a directory bucket's destination
     /// listing is complete or nothing.
+    ///
+    /// So does a copy within one bucket whose source and destination paths
+    /// are not [`apart`]: there one entry may write a key that another
+    /// reads, which only a check of the whole mapping is sure to find
+    /// before the first of them is copied.
     fn maps(&self) -> bool {
         // Debug builds let the S3 suite run one copy through both plans.
         #[cfg(debug_assertions)]
@@ -438,6 +436,34 @@ impl Engine {
             && self.options.directory_markers != super::super::super::DirectoryMarkers::Empty
             && listing::lists_in_key_order(destination)
             && !destination.ends_with("--xa-s3")
+            && (!self.same_bucket()
+                // A path that cannot be a key is the plan's to report.
+                || self
+                    .mapping_roots()
+                    .is_ok_and(|(base, target)| apart(&base, &target)))
+    }
+
+    /// Whether the copy reads and writes one bucket of one service. Two
+    /// prefixes can name one bucket: the clients know the endpoints they
+    /// actually reach.
+    fn same_bucket(&self) -> bool {
+        self.options.route.source_bucket() == Some(self.options.bucket.as_str())
+            && self.same_storage_service()
+    }
+
+    /// The path every source key of a mapping lies under, and the path
+    /// every destination key lies under.
+    fn mapping_roots(&self) -> Result<(String, String)> {
+        let base = local::key_path(
+            self.args
+                .native
+                .source_root
+                .as_deref()
+                .or(self.args.native.source_cwd.as_deref())
+                .unwrap_or(b"."),
+        )?;
+        let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
+        Ok((base, target))
     }
 
     /// Copy between buckets the objects a mapping names, planning as the
@@ -452,15 +478,7 @@ impl Engine {
         if std::env::var_os("SYQ_TEST_S3_REPORT_PLAN").is_some_and(|v| v == "1") {
             crate::output::diagnostic!("syq: test hook: copy plans as it reads its mapping");
         }
-        let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
-        let base = local::key_path(
-            self.args
-                .native
-                .source_root
-                .as_deref()
-                .or(self.args.native.source_cwd.as_deref())
-                .unwrap_or(b"."),
-        )?;
+        let (base, target) = self.mapping_roots()?;
         // The mapping is read on a thread of its own, which the runtime
         // does not wait for: a read of standard input cannot be stopped.
         let (lines, entries) = mpsc::channel(READ_AHEAD);
@@ -487,8 +505,6 @@ impl Engine {
             engine: self.clone(),
             base,
             target,
-            same_bucket: self.options.route.source_bucket() == Some(self.options.bucket.as_str())
-                && self.same_storage_service(),
             recent: Recent::new(window()),
             total: None,
             read: 0,
@@ -551,7 +567,11 @@ impl Engine {
         self.check_cancelled()?;
         let key = local::join(base, &local::key_path(&entry.src)?);
         let path = local::join(target, &local::key_path(&entry.dst)?);
-        if let (Some(size), None) = (entry.size, entry.kind) {
+        // A filter that asks for S3's time needs it: an entry without it
+        // would read as an object that has none.
+        let timed = entry.s3_last_modified.is_some()
+            || !self.args.selection.expressions.uses_source_s3_time();
+        if let (Some(size), None, true) = (entry.size, entry.kind, timed) {
             return Ok(Resolved::Object(Box::new(Entry {
                 key,
                 path,
@@ -573,6 +593,7 @@ impl Engine {
         let failed = |error: &str| {
             Ok(Resolved::Failed {
                 kind: declared.unwrap_or(ObjectKind::File),
+                metadata: entry.metadata,
                 error: anyhow::anyhow!("--mapping line {line}: {error}"),
                 key: key.clone(),
                 path: path.clone(),
@@ -605,8 +626,6 @@ struct Mapping {
     base: String,
     /// The destination, under which every job's path lies.
     target: String,
-    /// Whether the copy reads and writes one bucket.
-    same_bucket: bool,
     recent: Recent,
     /// The entries the mapping holds, where the reader has said.
     total: Option<u64>,
@@ -659,10 +678,19 @@ impl Mapping {
                     key,
                     path,
                     kind,
+                    metadata,
                     error,
                 } => {
                     self.read += 1;
-                    engine.settle(key.as_bytes(), &path, kind, &Err(error), None);
+                    let failed = Err(error);
+                    engine.settle_mapped(
+                        key.as_bytes(),
+                        &path,
+                        kind,
+                        &failed,
+                        None,
+                        metadata.as_ref(),
+                    );
                 }
                 Resolved::Object(entry) => {
                     self.read += 1;
@@ -720,8 +748,7 @@ impl Mapping {
         if path.is_empty() && !directory {
             bail!("cannot replace the destination directory with an object");
         }
-        self.recent
-            .claim(&key, &path, directory, self.same_bucket)?;
+        self.recent.claim(&path, directory)?;
         let expressions = &engine.args.selection.expressions;
         let (mut expression_path, mut expression_destination_path) = (String::new(), String::new());
         if expressions.active() {

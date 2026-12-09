@@ -220,93 +220,157 @@ fn a_reader_waits_while_the_plan_has_all_it_takes_ahead() {
 fn recent_claims_look_back_over_the_window() {
     // A file with something beneath it, among the entries still held.
     let mut recent = Recent::new(4);
-    recent.claim("s/a", "d/a", false, false).unwrap();
+    recent.claim("d/a", false).unwrap();
     assert_eq!(
-        recent
-            .claim("s/b", "d/a/under", false, false)
-            .unwrap_err()
-            .to_string(),
+        recent.claim("d/a/under", false).unwrap_err().to_string(),
         "file/directory collision at \"d/a\""
     );
     // A directory may hold others.
     let mut recent = Recent::new(4);
-    recent.claim("s/a/", "d/a", true, false).unwrap();
-    recent.claim("s/b", "d/a/under", false, false).unwrap();
+    recent.claim("d/a", true).unwrap();
+    recent.claim("d/a/under", false).unwrap();
     assert_eq!(
-        recent
-            .claim("s/c", "d/a/under", false, false)
-            .unwrap_err()
-            .to_string(),
+        recent.claim("d/a/under", false).unwrap_err().to_string(),
         "multiple sources map to \"d/a/under\""
     );
     // Beyond the window the file is forgotten, and no more is held.
     let mut recent = Recent::new(4);
-    recent.claim("s/a", "d/a", false, true).unwrap();
+    recent.claim("d/a", false).unwrap();
     for index in 0..1000 {
-        recent
-            .claim(&format!("s/{index}"), &format!("d/{index}"), false, true)
-            .unwrap();
-        assert!(recent.order.len() <= 5 && recent.claims.len() <= 5);
-        assert!(recent.sources.len() <= 5 && recent.targets.len() <= 5);
+        recent.claim(&format!("d/{index}"), false).unwrap();
+        assert!(recent.order.len() <= 4 && recent.claims.len() <= 4);
     }
-    recent.claim("s/z", "d/a/under", false, true).unwrap();
+    recent.claim("d/a/under", false).unwrap();
 }
 
 #[test]
-fn one_bucket_is_not_read_and_written_at_one_key() {
-    let overlap = "S3 source and destination paths overlap in the same bucket";
-    // An object onto itself.
-    let mut recent = Recent::new(8);
+fn paths_apart_share_no_key() {
+    for (source, destination, expected) in [
+        ("v1", "v2", true),
+        ("data/v1", "data/v2", true),
+        ("a", "ab", true),
+        ("a/b", "a/bc", true),
+        // One lies in the other, or they are one.
+        ("a", "a", false),
+        ("a", "a/b", false),
+        ("a/b", "a", false),
+        // The whole bucket holds every key.
+        ("", "a", false),
+        ("a", "", false),
+        ("", "", false),
+    ] {
+        assert_eq!(
+            apart(source, destination),
+            expected,
+            "{source:?} {destination:?}"
+        );
+        assert_eq!(
+            apart(destination, source),
+            expected,
+            "{destination:?} {source:?}"
+        );
+    }
+}
+
+/// A file whose contents are others when it is read again.
+struct Changing {
+    first: Cursor<Vec<u8>>,
+    again: Cursor<Vec<u8>>,
+    rewound: bool,
+}
+
+impl std::io::Read for Changing {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let now = if self.rewound {
+            &mut self.again
+        } else {
+            &mut self.first
+        };
+        std::io::Read::read(now, buffer)
+    }
+}
+
+impl std::io::Seek for Changing {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.rewound = true;
+        self.again.seek(to)
+    }
+}
+
+#[test]
+fn a_file_that_changed_between_its_two_readings_is_refused() {
+    let changed = |first: String, again: String, window: usize| {
+        let mut handed = Handed::default();
+        let input = std::io::BufReader::new(Changing {
+            first: Cursor::new(first.into_bytes()),
+            again: Cursor::new(again.into_bytes()),
+            rewound: false,
+        });
+        let read = read_twice(input, window, &AtomicBool::new(false), |read| {
+            handed.take(read)
+        });
+        (read, handed)
+    };
+    // The file grew: no more entries are handed over than were counted,
+    // however many it holds now.
+    for window in [8, 100_000] {
+        let (result, handed) = changed(lines(5), lines(50_000), window);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "--mapping: the mapping changed while it was being read"
+        );
+        assert_eq!(handed.totals, [5]);
+        assert_eq!(handed.lines.len(), 5);
+    }
+    // It shrank: the plan is told that the mapping did not end as counted.
+    let (result, handed) = changed(lines(5), lines(3), 8);
     assert_eq!(
-        recent.claim("k", "k", false, true).unwrap_err().to_string(),
-        overlap
+        result.unwrap_err().to_string(),
+        "--mapping: the mapping changed while it was being read"
     );
-    // A key written that an earlier entry read, and one read that an
-    // earlier entry wrote.
-    let mut recent = Recent::new(8);
-    recent.claim("a", "b", false, true).unwrap();
-    assert_eq!(
-        recent.claim("c", "a", false, true).unwrap_err().to_string(),
-        overlap
-    );
-    assert_eq!(
-        recent.claim("b", "d", false, true).unwrap_err().to_string(),
-        overlap
-    );
-    // A marker is written at its path with a slash.
-    let mut recent = Recent::new(8);
-    recent.claim("m/", "n", true, true).unwrap();
-    recent.claim("n", "o", false, true).unwrap();
-    assert_eq!(
-        recent.claim("n/", "p", true, true).unwrap_err().to_string(),
-        overlap
-    );
-    // One object may be read for several destinations.
-    let mut recent = Recent::new(8);
-    recent.claim("a", "x", false, true).unwrap();
-    recent.claim("a", "y", false, true).unwrap();
-    // Two buckets share no key.
-    let mut recent = Recent::new(8);
-    recent.claim("k", "k", false, false).unwrap();
+    assert_eq!(handed.lines.len(), 3);
+    // Unchanged in length, it is still checked again as it is handed over.
+    let (result, _) = changed(lines(5), lines(4) + "no entry\n", 8);
+    assert!(format!("{:#}", result.unwrap_err()).contains("--mapping line 5: "));
 }
 
 #[test]
 fn refusals_stop_a_copy_that_nothing_has_accepted() {
-    let refusal = || {
+    use aws_sdk_s3::operation::get_object::GetObjectError;
+    let coded = |code: &str| {
+        let metadata = aws_smithy_types::error::ErrorMetadata::builder()
+            .code(code)
+            .build();
+        Err(anyhow::Error::new(GetObjectError::generic(metadata)).context("S3 GET failed"))
+    };
+    // Credentials the source does not accept: the copy stops.
+    for code in [
+        "InvalidAccessKeyId",
+        "SignatureDoesNotMatch",
+        "ExpiredToken",
+        "NoSuchBucket",
+    ] {
+        let refusals = Refusals::default();
+        for _ in 1..REFUSALS {
+            refusals.answered(&coded(code)).unwrap();
+        }
+        let stopped = refusals.answered(&coded(code)).unwrap_err().to_string();
+        assert!(
+            stopped.contains("for each of the first 32 objects the copy tried"),
+            "{stopped}"
+        );
+    }
+    // A service answers HTTP 403 and `AccessDenied` for one object too: a
+    // key its policy denies, or a missing one that the caller may not
+    // list. The objects after such keys are still tried.
+    let denied = || {
         Err(anyhow::Error::new(std::io::Error::other("refused"))
             .context(client::RequestFailure::refused_for_test("S3 HEAD")))
     };
-    // Refused from the first object on: the copy stops.
-    let refusals = Refusals::default();
-    for _ in 1..REFUSALS {
-        refusals.answered(&refusal()).unwrap();
-    }
-    let stopped = refusals.answered(&refusal()).unwrap_err().to_string();
-    assert!(stopped.contains("storage refused each of the first 32 objects"));
-
-    // Other failures say nothing of the copy as a whole.
     let refusals = Refusals::default();
     for _ in 0..REFUSALS * 4 {
+        refusals.answered(&denied()).unwrap();
+        refusals.answered(&coded("AccessDenied")).unwrap();
         refusals
             .answered(&Err(anyhow::anyhow!("S3 copy source disappeared")))
             .unwrap();
@@ -316,11 +380,11 @@ fn refusals_stop_a_copy_that_nothing_has_accepted() {
     for accepted in [Ok(Some(1)), Ok(None)] {
         let refusals = Refusals::default();
         for _ in 0..REFUSALS / 2 {
-            refusals.answered(&refusal()).unwrap();
+            refusals.answered(&coded("InvalidAccessKeyId")).unwrap();
         }
         refusals.answered(&accepted).unwrap();
         for _ in 0..REFUSALS * 4 {
-            refusals.answered(&refusal()).unwrap();
+            refusals.answered(&coded("InvalidAccessKeyId")).unwrap();
         }
     }
 }

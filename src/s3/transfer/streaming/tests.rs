@@ -132,29 +132,52 @@ fn a_plan_that_fails_starts_afresh_only_before_any_copy_began() {
     // No job began: none will, and the copy can start afresh.
     let started = Started::default();
     assert!(!started.close());
-    assert!(!started.begin());
+    assert_eq!(started.begin(), Begin::Never);
     // One began: the others still queued do not.
     let started = Started::default();
-    assert!(started.begin());
-    assert!(started.begin());
+    assert_eq!(started.begin(), Begin::Trusting);
+    assert_eq!(started.begin(), Begin::Trusting);
     assert!(started.close());
-    assert!(!started.begin());
-    // What the plan said of the destination is distrusted before any job
-    // began: every job begins, and asks about its own key.
+    assert_eq!(started.begin(), Begin::Never);
+}
+
+#[test]
+fn a_plan_whose_word_is_distrusted_before_any_job_began_has_every_job_ask() {
+    // Every job begins, and asks about its own key.
     let started = Started::default();
-    assert!(!started.distrusted());
     assert!(started.distrust());
-    assert!(started.begin() && started.distrusted());
+    assert_eq!(started.begin(), Begin::Distrusting);
+    assert_eq!(started.begin(), Begin::Distrusting);
     assert!(started.distrust());
-    // The plan that fails afterwards had jobs that may have begun.
+    // A plan that fails afterwards had jobs that began.
     assert!(started.close());
-    assert!(!started.begin());
+    assert_eq!(started.begin(), Begin::Never);
+    // One that fails before any job began had none: its error does not say
+    // that the copy had begun.
+    let started = Started::default();
+    assert!(started.distrust());
+    assert!(!started.close());
     // Once a job has begun on the plan's word, that word cannot be taken
     // back.
     let started = Started::default();
-    assert!(started.begin());
+    assert_eq!(started.begin(), Begin::Trusting);
     assert!(!started.distrust());
-    assert!(!started.distrusted());
+    assert_eq!(started.begin(), Begin::Trusting);
+}
+
+#[test]
+fn a_job_learns_that_the_plan_is_distrusted_from_the_answer_that_lets_it_begin() {
+    // The job is told with the same answer, so a plan that fails between
+    // the two cannot make it rely on what was distrusted.
+    for _ in 0..200 {
+        let started = Arc::new(Started::default());
+        assert!(started.distrust());
+        let closing = started.clone();
+        let closer = std::thread::spawn(move || closing.close());
+        let begun = started.begin();
+        closer.join().unwrap();
+        assert_ne!(begun, Begin::Trusting);
+    }
 }
 
 fn key(key: &str) -> Key {

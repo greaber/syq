@@ -180,6 +180,19 @@ pub(super) fn check_overlap(sources: &[(String, bool)], targets: &[(String, bool
     Ok(())
 }
 
+/// Whether a copy failed because its source is not what a mapping's entry
+/// said: of another size, or gone.
+fn out_of_date(error: &anyhow::Error) -> bool {
+    use aws_sdk_s3::operation::get_object::GetObjectError;
+    error.chain().any(|cause| {
+        cause.is::<Resized>()
+            || cause.is::<Disappeared>()
+            || cause
+                .downcast_ref::<GetObjectError>()
+                .is_some_and(GetObjectError::is_no_such_key)
+    })
+}
+
 enum CopyPreparation {
     Skipped,
     Preview(u64),
@@ -483,6 +496,7 @@ impl Engine {
                     || self.args.native.target_existence == Existence::New
                     || (self.args.protects_existing_contents() && absent),
                 tags: None,
+                mapped_size: job.declares_size(),
             })));
         }
         // Provider checksums can matter only against an existing destination
@@ -512,7 +526,7 @@ impl Engine {
             }
         };
         let (source, existing) = tokio::try_join!(source, destination)?;
-        let (source, source_head) = source.context("S3 copy source disappeared")?;
+        let (source, source_head) = source.ok_or(Disappeared)?;
         if self.args.selection.expressions.active() {
             let source_file = source.expression_file();
             if !self
@@ -793,6 +807,7 @@ impl Engine {
                 head: Some(desired_head),
                 must_be_new,
                 tags,
+                mapped_size: false,
             })));
         }
         let (request, headers) = self.copy_request(
@@ -885,38 +900,51 @@ impl Engine {
         (request, object)
     }
 
-    /// Copy one object. A source that is not the size its mapping entry
-    /// gave is looked up and copied as it is now: the mapping may be older
-    /// than the object.
+    /// Copy one object. A mapping may be older than the object it names:
+    /// a source that is not the size its entry gave, or is no longer there,
+    /// is looked up as an entry without a size is when it is planned, and
+    /// copied as it is now.
     pub(super) async fn copy_object(
         &self,
         job: &mut Download,
-        listed: Listed,
+        mut listed: Listed,
     ) -> Result<Option<u64>> {
-        match self.copy_as_planned(job, listed).await {
-            Err(error)
-                if job.declares_size() && error.chain().any(|cause| cause.is::<Resized>()) =>
-            {
-                let source = match job.copy_source.take() {
-                    Some(source) => *source,
-                    None => self
-                        .source_head(&job.key, false)
-                        .await?
-                        .context("S3 copy source disappeared")?,
-                };
-                // What the copy counted for this object was the mapping's size.
-                self.progress
-                    .bytes_total
-                    .fetch_add(source.0.size.wrapping_sub(job.size), Relaxed);
-                job.size = source.0.size;
-                job.copy_source = Some(Box::new(source));
-                if let Some(mapping) = &mut job.mapping {
-                    mapping.declared_size = false;
-                }
-                self.copy_as_planned(job, listed).await
-            }
-            copied => copied,
+        let error = match self.copy_as_planned(job, listed).await {
+            Err(error) if job.declares_size() && out_of_date(&error) => error,
+            copied => return copied,
+        };
+        let source = match job.copy_source.take() {
+            Some(source) => *source,
+            None => match self.source_head(&job.key, false).await? {
+                Some(source) => source,
+                // The path may be a directory now, which a marker holds.
+                None => match self.source_head(&format!("{}/", job.key), false).await? {
+                    Some(marker) => {
+                        // The plan asked about the key of a file.
+                        listed = Listed::Unknown;
+                        marker
+                    }
+                    None => return Err(error),
+                },
+            },
+        };
+        // What the copy counted for this object was the mapping's size.
+        self.progress
+            .bytes_total
+            .fetch_add(source.0.size.wrapping_sub(job.size), Relaxed);
+        job.size = source.0.size;
+        job.kind = source.0.kind();
+        job.key.clone_from(&source.0.key);
+        job.copy_source = Some(Box::new(source));
+        if let Some(mapping) = &mut job.mapping {
+            mapping.declared_size = false;
         }
+        if job.kind == ObjectKind::Dir
+            && self.options.directory_markers == super::super::DirectoryMarkers::None
+        {
+            return Ok(None);
+        }
+        self.copy_as_planned(job, listed).await
     }
 
     async fn copy_as_planned(&self, job: &mut Download, listed: Listed) -> Result<Option<u64>> {

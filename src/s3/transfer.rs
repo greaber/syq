@@ -4342,6 +4342,16 @@ impl std::fmt::Display for Resized {
 }
 impl std::error::Error for Resized {}
 
+/// A copy inside one service found no object at its source key.
+#[derive(Debug)]
+struct Disappeared;
+impl std::fmt::Display for Disappeared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("S3 copy source disappeared")
+    }
+}
+impl std::error::Error for Disappeared {}
+
 #[derive(Debug)]
 struct Permanent(String);
 impl std::fmt::Display for Permanent {

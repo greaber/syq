@@ -97,6 +97,11 @@ pub(super) struct Relay {
     pub must_be_new: bool,
     /// The tags to give the destination, encoded, when selected.
     pub tags: Option<String>,
+    /// Whether `size` is a mapping's word for it, which no request has seen
+    /// at the source. An upload that an earlier run saved may be of the
+    /// object as it is now, so it is neither aborted nor gone on with until
+    /// the source has shown its size.
+    pub mapped_size: bool,
 }
 
 /// The attributes a GET reports, as a HEAD would.
@@ -359,8 +364,11 @@ impl Engine {
         );
         let _interval = self.progress.copying_interval();
         let result = if relay.size <= part_size {
-            // As when the object was larger in an earlier run.
-            self.forget_relay(&relay.source_key, &relay.key).await;
+            // As when the object was larger in an earlier run. A size that
+            // only a mapping gives is first seen in the object's GET.
+            if !relay.mapped_size {
+                self.forget_relay(&relay.source_key, &relay.key).await;
+            }
             self.relay_single(source, relay, kind).await
         } else {
             self.relay_parts(source, relay, part_size, kind).await
@@ -575,6 +583,11 @@ impl Engine {
             .read_source(source, &relay, etag.as_deref(), 0, size, true)
             .await
             .map_err(|stopped| stopped.error)?;
+        if relay.mapped_size {
+            // The object is the size its mapping gave, and takes one
+            // request.
+            self.forget_relay(&relay.source_key, &relay.key).await;
+        }
         let head = match relay.head.take() {
             Some(head) => head,
             None => head_from_get(&output),
@@ -833,6 +846,16 @@ impl Engine {
         };
         if relay.etag.is_none() || relay.head.is_none() {
             match self.source_head(&relay.source_key, false).await? {
+                // The saved upload may be of the object as it is, when the
+                // size is a mapping's: the copy looks the object up and
+                // comes back with its size.
+                Some((object, _)) if object.size != size && relay.mapped_size => {
+                    return Err(Resized(format!(
+                        "S3 source object {:?} is not the size its mapping gave",
+                        relay.source_key
+                    ))
+                    .into());
+                }
                 // The copy that begins afresh reports a source that changed
                 // after it was listed.
                 Some((object, _)) if object.size != size => {

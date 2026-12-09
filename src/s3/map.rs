@@ -170,12 +170,8 @@ enum Keys<'a> {
         token: Option<String>,
         more: bool,
     },
-    /// The first page, when checking the selector kept it, and then the
-    /// keys after it from ranges listed side by side, in byte order.
-    Ordered {
-        page: std::vec::IntoIter<listing::engine::Entry>,
-        rest: Option<Listing>,
-    },
+    /// Ranges listed side by side, in byte order.
+    Ordered(Listing),
 }
 
 impl Keys<'_> {
@@ -204,13 +200,7 @@ impl Keys<'_> {
                 *more = token.is_some();
                 *page = next.entries.into_iter();
             },
-            Self::Ordered { page, rest } => match page.next() {
-                Some(entry) => Ok(Some(key(entry))),
-                None => match rest {
-                    Some(listing) => listing.next().await,
-                    None => Ok(None),
-                },
-            },
+            Self::Ordered(listing) => listing.next().await,
         }
     }
 }
@@ -396,42 +386,18 @@ impl<W: Write> Mapping<'_, W> {
         let destination = std::str::from_utf8(destination)?;
         let contents = source.selection == SourceSelection::Contents;
         let keys = if ordered {
-            // A page read by itself shows the store's order too. The
-            // listing goes on after its last key, which the listing's first
-            // request names; a page that ended the prefix needs none.
-            let after = match &first {
+            // The page that checking the selector kept is the listing's
+            // first: the listing checks its order and follows its
+            // continuation token. One that started after the page's last
+            // key instead would never see a key the store returned out of
+            // order behind that token.
+            let (client, bucket, prefix) = (client.clone(), bucket.to_owned(), prefix.to_owned());
+            Keys::Ordered(match first {
                 Some(page) => {
-                    if !page
-                        .entries
-                        .windows(2)
-                        .all(|pair| pair[0].key < pair[1].key)
-                    {
-                        return Err(Misordered.into());
-                    }
-                    page.entries.last().map(|entry| entry.key.clone())
+                    Listing::start_with(client, bucket, true, prefix, page, self.concurrency)
                 }
-                None => None,
-            };
-            let rest = first
-                .as_ref()
-                .is_none_or(|page| page.next.is_some())
-                .then(|| {
-                    Listing::start(
-                        client.clone(),
-                        bucket.to_owned(),
-                        true,
-                        prefix.to_owned(),
-                        after,
-                        self.concurrency,
-                    )
-                });
-            Keys::Ordered {
-                page: first
-                    .map(|page| page.entries)
-                    .unwrap_or_default()
-                    .into_iter(),
-                rest,
-            }
+                None => Listing::start(client, bucket, true, prefix, None, self.concurrency),
+            })
         } else {
             let (entries, token, more) = match first {
                 Some(page) => {
