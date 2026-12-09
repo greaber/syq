@@ -15,6 +15,10 @@ pub(crate) struct ManifestEntry {
     pub kind: Option<DeclaredKind>,
     pub expected_hash: Option<crate::hashing::Digest>,
     pub metadata: Option<Metadata>,
+    /// The size the mapping gives for the source, and S3's modification
+    /// time for it in Unix seconds. A copy between buckets plans from them.
+    pub size: Option<u64>,
+    pub s3_last_modified: Option<i64>,
 }
 
 /// The manifest's `kind` field: disambiguation of the request, not a
@@ -91,14 +95,12 @@ pub(crate) struct WireEntry<P> {
     #[serde(default)]
     pub metadata: Option<Metadata>,
     #[serde(default)]
-    #[allow(dead_code)]
-    size: Option<u64>,
+    pub size: Option<u64>,
     #[serde(default)]
     #[allow(dead_code)]
     mtime: Option<i64>,
     #[serde(default)]
-    #[allow(dead_code)]
-    s3_last_modified: Option<i64>,
+    pub s3_last_modified: Option<i64>,
 }
 impl<P> WireEntry<P> {
     pub(crate) fn validate(&self) -> Result<Option<DeclaredKind>> {
@@ -134,7 +136,63 @@ pub(crate) fn parse_manifest_entry(text: &str) -> Result<ManifestEntry> {
         kind,
         expected_hash: entry.expected_hash,
         metadata: entry.metadata,
+        size: entry.size,
+        s3_last_modified: entry.s3_last_modified,
     })
+}
+
+/// A mapping read one entry at a time, for a copy that plans as it reads.
+/// It holds one line, of at most [`CHUNK_BYTES`]: no entry `syq map` writes
+/// comes near that, and input that never ends a line cannot fill memory.
+pub(crate) struct Reader<R> {
+    input: R,
+    line: Vec<u8>,
+    number: u64,
+    /// Bytes of the lines read so far.
+    pub bytes: u64,
+}
+
+impl<R: std::io::BufRead> Reader<R> {
+    pub(crate) fn new(input: R) -> Self {
+        Self {
+            input,
+            line: Vec::new(),
+            number: 0,
+            bytes: 0,
+        }
+    }
+
+    /// The next entry with its line number, or `None` at the end. Blank
+    /// lines are passed over, as [`read_mapping_manifest`] passes them.
+    pub(crate) fn next(&mut self) -> Result<Option<(u64, ManifestEntry)>> {
+        use std::io::{BufRead as _, Read as _};
+        loop {
+            self.line.clear();
+            let read = (&mut self.input)
+                .take(CHUNK_BYTES as u64 + 1)
+                .read_until(b'\n', &mut self.line)
+                .map_err(|e| anyhow::anyhow!("--mapping: read: {e}"))?;
+            if read == 0 {
+                return Ok(None);
+            }
+            self.number += 1;
+            self.bytes += read as u64;
+            let number = self.number;
+            if read > CHUNK_BYTES {
+                bail!("--mapping line {number}: line exceeds 1 MiB");
+            }
+            let text = std::str::from_utf8(&self.line)
+                .map_err(|_| anyhow::anyhow!("--mapping line {number}: line is not valid UTF-8"))?
+                .trim_end_matches('\n')
+                .trim_end_matches('\r');
+            if text.is_empty() {
+                continue;
+            }
+            let entry = parse_manifest_entry(text)
+                .map_err(|e| anyhow::anyhow!("--mapping line {number}: {e}"))?;
+            return Ok(Some((number, entry)));
+        }
+    }
 }
 
 pub(crate) fn validate_manifest_path(path: &[u8], which: &str) -> Result<()> {

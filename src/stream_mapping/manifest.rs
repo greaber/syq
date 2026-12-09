@@ -117,6 +117,8 @@ pub(super) fn parse(contents: &[u8]) -> Result<Manifest> {
                         kind,
                         expected_hash: record.expected_hash,
                         metadata: record.metadata,
+                        size: record.size,
+                        s3_last_modified: record.s3_last_modified,
                     },
                 ));
                 paths.extend_from_slice(line);

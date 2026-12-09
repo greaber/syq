@@ -301,8 +301,13 @@ impl Engine {
 
     pub(super) async fn server_copy(self: Arc<Self>) -> Result<()> {
         let copied = async {
-            // A copy that plans as it lists has nothing more to do, unless
-            // a store listed keys out of byte order before it copied any.
+            // A copy that plans as it reads its mapping has nothing more
+            // to do.
+            if self.map_copy().await? {
+                return Ok(());
+            }
+            // Nor has one that plans as it lists, unless a store listed
+            // keys out of byte order before it copied any.
             if let Some(streaming::Streamed::Done) = self.stream_copy().await? {
                 return Ok(());
             }
@@ -557,10 +562,14 @@ impl Engine {
                 .get_or_insert_with(Default::default)
                 .extend(metadata.encode());
         }
-        anyhow::ensure!(
-            source.size == job.size,
-            "S3 source size changed after planning"
-        );
+        if source.size != job.size {
+            let changed = "S3 source size changed after planning";
+            anyhow::ensure!(job.declares_size(), changed);
+            // The mapping's size is out of date: plan the copy again from
+            // what this lookup found.
+            job.copy_source = Some(Box::new((source, source_head)));
+            return Err(Resized(changed.into()).into());
+        }
         job.kind = source.kind();
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
@@ -876,11 +885,41 @@ impl Engine {
         (request, object)
     }
 
+    /// Copy one object. A source that is not the size its mapping entry
+    /// gave is looked up and copied as it is now: the mapping may be older
+    /// than the object.
     pub(super) async fn copy_object(
         &self,
         job: &mut Download,
         listed: Listed,
     ) -> Result<Option<u64>> {
+        match self.copy_as_planned(job, listed).await {
+            Err(error)
+                if job.declares_size() && error.chain().any(|cause| cause.is::<Resized>()) =>
+            {
+                let source = match job.copy_source.take() {
+                    Some(source) => *source,
+                    None => self
+                        .source_head(&job.key, false)
+                        .await?
+                        .context("S3 copy source disappeared")?,
+                };
+                // What the copy counted for this object was the mapping's size.
+                self.progress
+                    .bytes_total
+                    .fetch_add(source.0.size.wrapping_sub(job.size), Relaxed);
+                job.size = source.0.size;
+                job.copy_source = Some(Box::new(source));
+                if let Some(mapping) = &mut job.mapping {
+                    mapping.declared_size = false;
+                }
+                self.copy_as_planned(job, listed).await
+            }
+            copied => copied,
+        }
+    }
+
+    async fn copy_as_planned(&self, job: &mut Download, listed: Listed) -> Result<Option<u64>> {
         let work = self.prepare_copy(job, listed).await?;
         // A copy between services that leaves the object as it is has no
         // use for a multipart upload an earlier run left unfinished for it.

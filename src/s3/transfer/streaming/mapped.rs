@@ -1,0 +1,757 @@
+//! Copies between buckets that take their objects from a mapping, planning
+//! as they read it.
+//!
+//! A plan made first (`download_plan`) reads the whole mapping into memory,
+//! asks the source about every entry and keeps each answer until its object
+//! is copied. Here a thread reads the mapping an entry at a time ([`read`])
+//! and hands the entries over through a bounded queue; each becomes a job as
+//! the plan reaches it, and the jobs wait for a worker in the copy's bounded
+//! job queue. However many entries the mapping holds, the copy holds a
+//! bounded number of them.
+//!
+//! An entry that gives its object's `size`, and no `kind` to check, is
+//! planned from the mapping alone, as a key is planned from its place in a
+//! listing: the source is sent no request for it until it is copied. A
+//! mapping can be older than the objects it names, so an object found with
+//! another size than its entry gave is looked up and copied as it is now
+//! ([`Engine::copy_object`]). Every other entry is looked up when it is
+//! planned, [`LOOKUPS`] of them at a time.
+//!
+//! The mapping is checked before anything is copied as far as that takes
+//! bounded memory ([`Checks`]): a regular file is read through once first,
+//! and one of up to [`WINDOW`] entries is checked whole, as a plan made
+//! first checks it. In a larger one, what compares two entries is checked
+//! among each [`WINDOW`] entries in a row: duplicate destinations, a file
+//! with something beneath it ([`Recent`]), and in one bucket, a key that is
+//! both read and written.
+//!
+//! The entries come in any order, so what the copy learns of its
+//! destination keys without asking about each ([`lookup::Lookup`]) follows
+//! them only while that pays.
+use super::*;
+use crate::mapping::{DeclaredKind, ManifestEntry, Reader};
+use std::collections::VecDeque;
+use std::io::BufRead;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+/// The entries a check that compares two entries looks back over, and the
+/// most a mapping may hold and still be checked whole before anything is
+/// copied.
+pub(super) const WINDOW: usize = 65_536;
+/// The most bytes of lines held while a mapping that cannot be read twice
+/// (standard input, a pipe) is checked whole.
+const HELD_BYTES: u64 = 64 << 20;
+/// Entries read ahead of the plan.
+const READ_AHEAD: usize = 256;
+/// Entries whose source objects are looked up at a time, ahead of the plan.
+const LOOKUPS: usize = 32;
+/// Objects refused, with none copied or found unchanged, at which the copy
+/// stops ([`Refusals`]).
+const REFUSALS: usize = 32;
+
+/// What the reader hands the plan.
+#[derive(Debug)]
+enum Read {
+    /// The number of entries the mapping holds, where reading it to its end
+    /// first showed that.
+    Total(u64),
+    /// An entry and the number of its line.
+    Entry(u64, Box<ManifestEntry>),
+}
+
+/// What is checked of a mapping's entries as they are read, without a
+/// request: everything a plan made first refuses before it copies anything.
+struct Checks {
+    /// The destinations of the last [`WINDOW`] entries, in their order.
+    recent: VecDeque<Arc<[u8]>>,
+    seen: HashSet<Arc<[u8]>>,
+    /// Every entry so far, while there are at most [`WINDOW`]: a mapping
+    /// that ends within them is checked whole.
+    whole: Option<Vec<(u64, Arc<[u8]>, Option<DeclaredKind>)>>,
+}
+
+impl Checks {
+    fn new() -> Self {
+        Self {
+            recent: VecDeque::new(),
+            seen: HashSet::new(),
+            whole: Some(Vec::new()),
+        }
+    }
+
+    fn entry(&mut self, line: u64, entry: &ManifestEntry) -> Result<()> {
+        if entry.expected_hash.is_some() {
+            bail!("S3-to-S3 copies stay server-side; mapping expected hashes require reading object contents and are not supported");
+        }
+        for path in [&entry.src, &entry.dst] {
+            local::key_path(path).map_err(|e| anyhow::anyhow!("--mapping line {line}: {e:#}"))?;
+        }
+        let dst: Arc<[u8]> = entry.dst.as_slice().into();
+        if !self.seen.insert(dst.clone()) {
+            bail!(
+                "--mapping line {line}: duplicate destination {} (duplicate entries are errors; deduplicate in the generator)",
+                crate::completion_details::display_bytes(&dst)
+            );
+        }
+        self.recent.push_back(dst.clone());
+        if self.recent.len() > WINDOW {
+            let left = self.recent.pop_front().unwrap();
+            self.seen.remove(&left);
+        }
+        if let Some(whole) = &mut self.whole {
+            if whole.len() < WINDOW {
+                whole.push((line, dst, entry.kind));
+            } else {
+                self.whole = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// The mapping has ended: check it whole, if it was small enough.
+    fn end(&self) -> Result<()> {
+        match &self.whole {
+            Some(whole) => crate::mapping::validate_destinations(
+                whole.iter().map(|(line, dst, kind)| (*line, &**dst, *kind)),
+            ),
+            None => Ok(()),
+        }
+    }
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    anyhow::ensure!(!cancelled.load(Relaxed), "S3 copy cancelled");
+    Ok(())
+}
+
+/// Read a mapping that can be read twice. Every line is checked before
+/// any entry is handed over, so a mapping of any size that the checks
+/// refuse is refused before anything is copied.
+fn read_twice(
+    mut input: impl BufRead + std::io::Seek,
+    cancelled: &AtomicBool,
+    mut send: impl FnMut(Read) -> Result<()>,
+) -> Result<()> {
+    let pass = |input: &mut dyn BufRead, send: &mut dyn FnMut(Read) -> Result<()>| {
+        let mut reader = Reader::new(input);
+        let mut checks = Checks::new();
+        let mut entries = 0;
+        while let Some((line, entry)) = reader.next()? {
+            check_cancelled(cancelled)?;
+            checks.entry(line, &entry)?;
+            entries += 1;
+            send(Read::Entry(line, Box::new(entry)))?;
+        }
+        checks.end()?;
+        Ok::<_, anyhow::Error>(entries)
+    };
+    let total = pass(&mut input, &mut |_| Ok(()))?;
+    input
+        .seek(std::io::SeekFrom::Start(0))
+        .context("--mapping: read the mapping again")?;
+    send(Read::Total(total))?;
+    // The file may have changed since: its lines are checked again as
+    // they are handed over.
+    pass(&mut input, &mut send)?;
+    Ok(())
+}
+
+/// Read a mapping that can be read once: standard input, or a pipe. Its
+/// entries wait until it ends, and are then checked whole, unless it holds
+/// more than [`WINDOW`] entries or [`HELD_BYTES`]: from there on they are
+/// handed over as they are read and checked.
+fn read_once(
+    input: impl BufRead,
+    cancelled: &AtomicBool,
+    mut send: impl FnMut(Read) -> Result<()>,
+) -> Result<()> {
+    let mut reader = Reader::new(input);
+    let mut checks = Checks::new();
+    let mut held = Vec::new();
+    let mut holding = true;
+    while let Some((line, entry)) = reader.next()? {
+        check_cancelled(cancelled)?;
+        checks.entry(line, &entry)?;
+        if !holding {
+            send(Read::Entry(line, Box::new(entry)))?;
+            continue;
+        }
+        held.push((line, Box::new(entry)));
+        if checks.whole.is_none() || reader.bytes > HELD_BYTES {
+            holding = false;
+            checks.whole = None;
+            for (line, entry) in std::mem::take(&mut held) {
+                send(Read::Entry(line, entry))?;
+            }
+        }
+    }
+    checks.end()?;
+    if holding {
+        send(Read::Total(held.len() as u64))?;
+        for (line, entry) in held {
+            send(Read::Entry(line, entry))?;
+        }
+    }
+    Ok(())
+}
+
+/// Read the copy's mapping and hand its entries to `send`, which waits
+/// while the plan has as many as it takes ahead.
+fn read(
+    args: &Args,
+    cancelled: &AtomicBool,
+    send: impl FnMut(Read) -> Result<()>,
+) -> Result<()> {
+    let path = args.mapping.path.as_deref().context("missing mapping")?;
+    if path == b"-" {
+        return read_once(std::io::stdin().lock(), cancelled, send);
+    }
+    let named = || {
+        format!(
+            "--mapping {}",
+            crate::completion_details::display_bytes(path)
+        )
+    };
+    let file = crate::fsops::open_operator_file_read(
+        path,
+        if args.native.follow {
+            crate::proto::OperatorSymlinkPolicy::FollowAll
+        } else {
+            crate::proto::OperatorSymlinkPolicy::Refuse
+        },
+    )
+    .with_context(named)?;
+    let regular = file.metadata().with_context(named)?.is_file();
+    let input = std::io::BufReader::new(file);
+    if regular {
+        read_twice(input, cancelled, send)
+    } else {
+        read_once(input, cancelled, send)
+    }
+}
+
+/// The storage services' first answers about a copy's objects.
+///
+/// A copy that lists its source learns from the listing that the source
+/// accepts its credentials. One that reads a mapping sends the source no
+/// request before its first object, so a source that refuses the copy
+/// altogether would otherwise refuse every entry of the mapping in turn.
+/// The copy stops once [`REFUSALS`] objects have been refused and none has
+/// been copied or found unchanged.
+#[derive(Default)]
+pub(super) struct Refusals {
+    accepted: AtomicBool,
+    refused: AtomicUsize,
+}
+
+impl Refusals {
+    /// Count the outcome of one object, which has been reported.
+    pub(super) fn answered(&self, result: &Result<Option<u64>>) -> Result<()> {
+        match result {
+            Ok(_) => self.accepted.store(true, Relaxed),
+            Err(error) if refused(error) && !self.accepted.load(Relaxed) => {
+                if self.refused.fetch_add(1, Relaxed) + 1 >= REFUSALS {
+                    bail!("storage refused each of the first {REFUSALS} objects the copy tried and none was copied, so the copy stopped without trying the rest of the mapping; check the credentials, region and bucket of both ends");
+                }
+            }
+            Err(_) => {}
+        }
+        Ok(())
+    }
+}
+
+/// Whether a storage service refused a request as it refuses every request
+/// of a caller it does not accept: HTTP 403, a bucket in another region,
+/// or a GET it answered with one of the codes for a bad credential or
+/// bucket.
+fn refused(error: &anyhow::Error) -> bool {
+    use aws_sdk_s3::error::ProvideErrorMetadata;
+    const CODES: [&str; 10] = [
+        "AccessDenied",
+        "AllAccessDisabled",
+        "AuthorizationHeaderMalformed",
+        "ExpiredToken",
+        "InvalidAccessKeyId",
+        "InvalidToken",
+        "NoSuchBucket",
+        "PermanentRedirect",
+        "SignatureDoesNotMatch",
+        "TokenRefreshRequired",
+    ];
+    error
+        .downcast_ref::<client::RequestFailure>()
+        .is_some_and(|failure| failure.denied() || failure.region_mismatch())
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<aws_sdk_s3::operation::get_object::GetObjectError>()
+                .and_then(|error| error.code())
+                .is_some_and(|code| CODES.contains(&code))
+        })
+}
+
+/// A mapping entry, with what is known of its source.
+enum Resolved {
+    Total(u64),
+    Object(Box<Entry>),
+    /// The entry fails by itself, like an object that could not be copied.
+    Failed {
+        key: String,
+        path: String,
+        kind: ObjectKind,
+        error: anyhow::Error,
+    },
+}
+
+/// A source object on its way to becoming a job.
+struct Entry {
+    key: String,
+    /// The destination path.
+    path: String,
+    size: u64,
+    kind: ObjectKind,
+    /// Whether the object is a directory marker.
+    directory: bool,
+    /// S3's modification time, when the mapping gives it.
+    service_time: Option<(i64, u32)>,
+    metadata: Option<crate::mapping::Metadata>,
+    /// What a HEAD said of the object. `None` for one planned from its
+    /// entry's `size`.
+    source: Option<Box<(Object, HeadObjectOutput)>>,
+}
+
+/// The destinations of the last [`WINDOW`] entries planned, and in a copy
+/// within one bucket their keys: what a later entry may collide with.
+#[derive(Default)]
+struct Recent {
+    /// Each entry's destination path and, in one bucket, its source and
+    /// destination keys.
+    order: VecDeque<(String, Option<(String, String)>)>,
+    claims: BTreeMap<String, bool>,
+    sources: HashMap<String, usize>,
+    targets: HashSet<String>,
+}
+
+impl Recent {
+    /// Claim `path` for the object at `key`, as `local::claim` and
+    /// `server_copy::check_overlap` do over a whole plan.
+    fn claim(&mut self, key: &str, path: &str, directory: bool, same_bucket: bool) -> Result<()> {
+        let keys = if same_bucket {
+            let target = if directory {
+                format!("{path}/")
+            } else {
+                path.to_owned()
+            };
+            anyhow::ensure!(
+                key != target && !self.sources.contains_key(&target) && !self.targets.contains(key),
+                "S3 source and destination paths overlap in the same bucket"
+            );
+            Some((key.to_owned(), target))
+        } else {
+            None
+        };
+        local::claim(&mut self.claims, path, directory)?;
+        if let Some((source, target)) = &keys {
+            *self.sources.entry(source.clone()).or_default() += 1;
+            self.targets.insert(target.clone());
+        }
+        self.order.push_back((path.to_owned(), keys));
+        if self.order.len() > WINDOW {
+            let (path, keys) = self.order.pop_front().unwrap();
+            self.claims.remove(&path);
+            if let Some((source, target)) = keys {
+                if let Some(count) = self.sources.get_mut(&source) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.sources.remove(&source);
+                    }
+                }
+                self.targets.remove(&target);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Engine {
+    /// Whether this copy between buckets takes its jobs from a mapping as
+    /// it reads it.
+    ///
+    /// The others list everything first: a copy another machine signs for
+    /// prepares every request before any is sent; a move's removal needs
+    /// the whole plan; the path entries of a stream mapping share their
+    /// destination with its streams; `--s3-directory-markers=empty` needs
+    /// every entry to tell which directories are empty; a copy that must
+    /// create its destination cannot be run again after a mapping that
+    /// turned out invalid part way; and a directory bucket's destination
+    /// listing is complete or nothing.
+    fn maps(&self) -> bool {
+        // Debug builds let the S3 suite run one copy through both plans.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_S3_LIST_FIRST").is_some_and(|v| v == "1") {
+            return false;
+        }
+        let args = &self.args;
+        let destination = self.options.bucket.as_str();
+        args.mapping.path.is_some()
+            && args.mapping.parsed.is_none()
+            && args.streams.mapping_fd.is_none()
+            && self.authorization.is_none()
+            && !args.copy_policy.moving
+            && !args.delete
+            && !args.copy_policy.prune_before
+            && self.options.source_version.is_none()
+            && self.options.extra_destination_paths.is_empty()
+            && args.native.target_existence != Existence::New
+            && self.options.directory_markers != super::super::super::DirectoryMarkers::Empty
+            && listing::lists_in_key_order(destination)
+            && !destination.ends_with("--xa-s3")
+    }
+
+    /// Copy between buckets the objects a mapping names, planning as the
+    /// mapping is read. False when this copy lists everything first
+    /// instead, having done nothing here.
+    pub(in crate::s3::transfer) async fn map_copy(self: &Arc<Self>) -> Result<bool> {
+        if !self.maps() {
+            return Ok(false);
+        }
+        // The S3 suite confirms through this which copies plan this way.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_S3_REPORT_PLAN").is_some_and(|v| v == "1") {
+            crate::output::diagnostic!("syq: test hook: copy plans as it reads its mapping");
+        }
+        let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
+        let base = local::key_path(
+            self.args
+                .native
+                .source_root
+                .as_deref()
+                .or(self.args.native.source_cwd.as_deref())
+                .unwrap_or(b"."),
+        )?;
+        // The mapping is read on a thread of its own, which the runtime
+        // does not wait for: a read of standard input cannot be stopped.
+        let (lines, entries) = mpsc::channel(READ_AHEAD);
+        let (args, cancelled) = (self.args.clone(), self.cancelled.clone());
+        std::thread::Builder::new()
+            .name("syq-mapping".into())
+            .spawn(move || {
+                let send = |read| {
+                    lines
+                        .blocking_send(Ok(read))
+                        .map_err(|_| anyhow::anyhow!("S3 copy cancelled"))
+                };
+                if let Err(error) = read(&args, &cancelled, send) {
+                    let _ = lines.blocking_send(Err(error));
+                }
+            })
+            .context("start the mapping reader")?;
+        let (sender, receiver) = mpsc::channel(QUEUE);
+        let started = Arc::new(Started::default());
+        let mut planner = Planner::new(self.clone(), sender, target.clone())?;
+        planner.lookup.unordered_jobs(started.clone());
+        let mut mapping = Mapping {
+            engine: self.clone(),
+            base,
+            target,
+            same_bucket: self.options.route.source_bucket() == Some(self.options.bucket.as_str())
+                && self.same_storage_service(),
+            recent: Recent::default(),
+            total: None,
+            read: 0,
+            placed: false,
+        };
+        let planned = async {
+            let result = mapping.plan(&mut planner, entries).await;
+            // After a failed plan, the jobs still queued do not begin.
+            let begun = result.is_err() && started.close();
+            // Closing the queue lets the workers finish.
+            drop(planner.sender.take());
+            Ok::<_, anyhow::Error>((result, begun))
+        };
+        let copied = self.stream_jobs(
+            receiver,
+            started.clone(),
+            None,
+            Some(Arc::new(Refusals::default())),
+        );
+        // Workers that stop with an error end the plan too, which may be
+        // waiting for a mapping that is still being written.
+        let ((planned, begun), ()) = tokio::try_join!(planned, copied)?;
+        if let Err(error) = planned {
+            if begun && !self.cancelled.load(Relaxed) {
+                bail!("{error:#}; the copy had begun: the objects already copied stay, and the others were not copied");
+            }
+            return Err(error);
+        }
+        self.progress.scan_done.store(true, Relaxed);
+        self.progress.finish_transfer();
+        Ok(true)
+    }
+
+    /// The next entry the reader hands over, unless the copy is cancelled
+    /// first: the reader may wait long for a mapping's next line.
+    async fn next_entry(
+        &self,
+        entries: &mut mpsc::Receiver<Result<Read>>,
+    ) -> Option<Result<Read>> {
+        let cancelled = self.cancel_wake.notified();
+        tokio::pin!(cancelled);
+        // Register before checking the flag so a concurrent signal cannot be lost.
+        cancelled.as_mut().enable();
+        if let Err(error) = self.check_cancelled() {
+            return Some(Err(error));
+        }
+        tokio::select! {
+            read = entries.recv() => read,
+            () = &mut cancelled => Some(Err(anyhow::anyhow!("S3 copy cancelled"))),
+        }
+    }
+
+    /// Learn what an entry's source is: from the entry itself when it gives
+    /// the object's size and no kind to check, and otherwise from a HEAD,
+    /// of the key or of the directory marker of that name.
+    async fn resolve(&self, base: &str, target: &str, read: Result<Read>) -> Result<Resolved> {
+        let (line, entry) = match read? {
+            Read::Total(total) => return Ok(Resolved::Total(total)),
+            Read::Entry(line, entry) => (line, *entry),
+        };
+        self.check_cancelled()?;
+        let key = local::join(base, &local::key_path(&entry.src)?);
+        let path = local::join(target, &local::key_path(&entry.dst)?);
+        if let (Some(size), None) = (entry.size, entry.kind) {
+            return Ok(Resolved::Object(Box::new(Entry {
+                key,
+                path,
+                size,
+                kind: ObjectKind::File,
+                directory: false,
+                service_time: entry.s3_last_modified.map(|seconds| (seconds, 0)),
+                metadata: entry.metadata,
+                source: None,
+            })));
+        }
+        let mut source = self.source_head(&key, false).await?;
+        if source.is_none() {
+            source = self.source_head(&format!("{key}/"), false).await?;
+        }
+        let declared = entry
+            .kind
+            .and_then(|kind| kind.label().parse::<ObjectKind>().ok());
+        let failed = |error: &str| {
+            Ok(Resolved::Failed {
+                kind: declared.unwrap_or(ObjectKind::File),
+                error: anyhow::anyhow!("--mapping line {line}: {error}"),
+                key: key.clone(),
+                path: path.clone(),
+            })
+        };
+        let Some((object, head)) = source else {
+            return failed("S3 mapping source object or directory marker is missing");
+        };
+        // A kind S3 does not store, such as `special`, matches no object.
+        if entry.kind.is_some() && declared != Some(object.kind()) {
+            return failed("S3 source type does not match mapping");
+        }
+        Ok(Resolved::Object(Box::new(Entry {
+            path,
+            size: object.size,
+            kind: object.kind(),
+            directory: client::is_directory_marker(&object.key, object.size),
+            service_time: None,
+            metadata: entry.metadata,
+            key: object.key.clone(),
+            source: Some(Box::new((object, head))),
+        })))
+    }
+}
+
+/// The plan of a copy that reads a mapping.
+struct Mapping {
+    engine: Arc<Engine>,
+    /// What every source key lies under.
+    base: String,
+    /// The destination, under which every job's path lies.
+    target: String,
+    /// Whether the copy reads and writes one bucket.
+    same_bucket: bool,
+    recent: Recent,
+    /// The entries the mapping holds, where the reader has said.
+    total: Option<u64>,
+    /// Entries taken from the reader.
+    read: u64,
+    /// Whether the destination's existence has been checked.
+    placed: bool,
+}
+
+impl Mapping {
+    async fn plan(
+        &mut self,
+        planner: &mut Planner,
+        entries: mpsc::Receiver<Result<Read>>,
+    ) -> Result<()> {
+        let engine = self.engine.clone();
+        let (base, target) = (self.base.clone(), self.target.clone());
+        let reads = stream::unfold(entries, |mut entries| {
+            let engine = &engine;
+            async move {
+                engine
+                    .next_entry(&mut entries)
+                    .await
+                    .map(|read| (read, entries))
+            }
+        });
+        let resolved = reads
+            .map(|read| engine.resolve(&base, &target, read))
+            .buffered(LOOKUPS);
+        let mut resolved = std::pin::pin!(resolved);
+        while let Some(resolved) = resolved.next().await {
+            let resolved = resolved?;
+            // The reader has checked what it could before its first word.
+            self.place().await?;
+            match resolved {
+                Resolved::Total(total) => self.total = Some(total),
+                Resolved::Failed {
+                    key,
+                    path,
+                    kind,
+                    error,
+                } => {
+                    self.read += 1;
+                    engine.settle(key.as_bytes(), &path, kind, &Err(error), None);
+                }
+                Resolved::Object(entry) => {
+                    self.read += 1;
+                    self.object(planner, *entry).await?;
+                }
+            }
+        }
+        self.place().await?;
+        planner.begin_lookup(0, true).await
+    }
+
+    /// Check the destination's existence, once, as a plan made first does
+    /// when its plan is made.
+    async fn place(&mut self) -> Result<()> {
+        if !std::mem::replace(&mut self.placed, true) {
+            self.engine.check_upload_placement(Some(false)).await?;
+        }
+        Ok(())
+    }
+
+    /// A source object: decide whether it is copied, as `download_plan`
+    /// does for a mapping's entry, and queue its job.
+    async fn object(&mut self, planner: &mut Planner, entry: Entry) -> Result<()> {
+        let engine = self.engine.clone();
+        let progress = &engine.progress;
+        let Entry {
+            key,
+            path,
+            size,
+            kind,
+            directory,
+            service_time,
+            metadata,
+            source,
+        } = entry;
+        if !directory
+            && crate::scan::selected_file_is_ignored(planner.matcher.as_ref(), key.as_bytes())
+        {
+            progress.paths_ignored.fetch_add(1, Relaxed);
+            return Ok(());
+        }
+        if !directory && (size < planner.min || size > planner.max) {
+            progress.files_excluded.fetch_add(1, Relaxed);
+            return Ok(());
+        }
+        if path.is_empty() && !directory {
+            bail!("cannot replace the destination directory with an object");
+        }
+        self.recent
+            .claim(&key, &path, directory, self.same_bucket)?;
+        let expressions = &engine.args.selection.expressions;
+        let (mut expression_path, mut expression_destination_path) =
+            (String::new(), String::new());
+        if expressions.active() {
+            expression_destination_path = path
+                .strip_prefix(self.target.as_str())
+                .and_then(|s| s.strip_prefix('/'))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if self.target.is_empty() {
+                    &path
+                } else {
+                    path.rsplit('/').next().unwrap_or(&path)
+                })
+                .to_owned();
+            // Directory markers use the same path spelling as filesystem
+            // directories. A mapping keeps its complete source-relative
+            // path.
+            let expression_key = if directory {
+                key.trim_end_matches('/')
+            } else {
+                &key
+            };
+            expression_path = if self.base.is_empty() {
+                expression_key
+            } else {
+                expression_key
+                    .strip_prefix(self.base.as_str())
+                    .and_then(|s| s.strip_prefix('/'))
+                    .context("mapped S3 source is outside its base")?
+            }
+            .to_owned();
+            let known_source = source.as_ref().map(|source| source.0.expression_file());
+            let facts = known_source.as_ref().map_or(
+                crate::expression::Facts::S3Listing {
+                    size,
+                    directory_marker: directory,
+                    last_modified: service_time.filter(|_| expressions.uses_source_s3_time()),
+                },
+                crate::expression::Facts::Complete,
+            );
+            let selected = expressions.selects_known(facts, expression_path.as_bytes())?;
+            if selected == Some(false)
+                || (selected == Some(true)
+                    && expressions.permits_known(
+                        facts,
+                        expression_path.as_bytes(),
+                        crate::expression::Facts::Unread,
+                        expression_destination_path.as_bytes(),
+                    )? == Some(false))
+            {
+                progress.files_excluded.fetch_add(1, Relaxed);
+                return Ok(());
+            }
+        }
+        if kind == ObjectKind::Dir
+            && engine.options.directory_markers == super::super::super::DirectoryMarkers::None
+        {
+            return Ok(());
+        }
+        let declared_size = source.is_none();
+        let job = Download {
+            expression_path,
+            expression_destination_path,
+            kind,
+            key,
+            path,
+            size,
+            mapping: (metadata.is_some() || declared_size).then(|| {
+                Box::new(DownloadMapping {
+                    expected_hash: None,
+                    metadata,
+                    declared_size,
+                })
+            }),
+            copy_source: source,
+            source_object: None,
+        };
+        // Entries still to come, where the reader has counted them.
+        let remaining = self
+            .total
+            .map(|total| usize::try_from(total.saturating_sub(self.read)).unwrap_or(usize::MAX));
+        planner.send(job, None, remaining, None).await
+    }
+}
+
+#[cfg(test)]
+mod tests;

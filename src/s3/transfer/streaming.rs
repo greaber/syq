@@ -40,6 +40,7 @@ use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use tokio::sync::mpsc;
 
 mod lookup;
+mod mapped;
 #[cfg(test)]
 mod tests;
 mod watermark;
@@ -291,6 +292,7 @@ impl Started {
     const WAITING: u8 = 0;
     const BEGUN: u8 = 1;
     const CLOSED: u8 = 2;
+    const DISTRUSTED: u8 = 3;
 
     /// A job is about to begin. False once the plan has failed: the jobs
     /// still queued then do not begin.
@@ -298,13 +300,34 @@ impl Started {
         matches!(
             self.0
                 .compare_exchange(Self::WAITING, Self::BEGUN, SeqCst, SeqCst),
-            Ok(_) | Err(Self::BEGUN)
+            Ok(_) | Err(Self::BEGUN | Self::DISTRUSTED)
         )
     }
 
     /// The plan failed: no further job begins. Returns whether any had.
     fn close(&self) -> bool {
-        self.0.swap(Self::CLOSED, SeqCst) == Self::BEGUN
+        matches!(
+            self.0.swap(Self::CLOSED, SeqCst),
+            Self::BEGUN | Self::DISTRUSTED
+        )
+    }
+
+    /// What the plan concluded from the destination's listing cannot
+    /// stand. True if no job had begun: every job, those already queued
+    /// too, then asks about its own key ([`Self::distrusted`]). False once
+    /// one has begun, relying on that listing.
+    fn distrust(&self) -> bool {
+        matches!(
+            self.0
+                .compare_exchange(Self::WAITING, Self::DISTRUSTED, SeqCst, SeqCst),
+            Ok(_) | Err(Self::DISTRUSTED)
+        )
+    }
+
+    /// Whether a job that begins must ask about its destination key
+    /// itself, whatever the plan said of it.
+    fn distrusted(&self) -> bool {
+        self.0.load(SeqCst) == Self::DISTRUSTED
     }
 }
 
@@ -658,7 +681,7 @@ impl Engine {
             drop(planner.sender.take());
             (result, begun)
         };
-        let copied = self.stream_jobs(receiver, started.clone(), frontier.clone());
+        let copied = self.stream_jobs(receiver, started.clone(), frontier.clone(), None);
         let ((planned, begun), copied) = tokio::join!(planned, copied);
         if let Some(frontier) = &frontier {
             frontier.finish(|watermark| self.save_watermark(watermark));
@@ -743,12 +766,15 @@ impl Engine {
         ));
     }
 
-    /// Copy the planned jobs as they arrive.
+    /// Copy the planned jobs as they arrive. `refusals` counts the storage
+    /// services' first answers, for a copy that sends its source no request
+    /// before its first object.
     async fn stream_jobs(
         self: &Arc<Self>,
         mut receiver: mpsc::Receiver<Work>,
         started: Arc<Started>,
         frontier: Option<Arc<Frontier>>,
+        refusals: Option<Arc<mapped::Refusals>>,
     ) -> Result<()> {
         // Size the copy's concurrency from its first jobs.
         let mut first = Vec::new();
@@ -767,6 +793,7 @@ impl Engine {
             let engine = self.clone();
             let started = started.clone();
             let frontier = frontier.clone();
+            let refusals = refusals.clone();
             async move {
                 let Work {
                     mut job,
@@ -779,11 +806,27 @@ impl Engine {
                 if !started.begin() {
                     return Ok(());
                 }
+                let listed = if started.distrusted() {
+                    Listed::Unknown
+                } else {
+                    listed
+                };
                 let result = engine
                     .copy_object(&mut job, listed)
                     .await
                     .map_err(|error| engine.copy_error(error));
-                engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
+                let metadata = job.metadata();
+                engine.settle_mapped(
+                    job.key.as_bytes(),
+                    &job.path,
+                    job.kind,
+                    &result,
+                    None,
+                    metadata.as_ref(),
+                );
+                if let Some(refusals) = &refusals {
+                    refusals.answered(&result)?;
+                }
                 if let (Some(frontier), Some(ticket)) = (frontier, ticket) {
                     frontier.settle(ticket, result.is_ok(), |watermark| {
                         engine.save_watermark(watermark)

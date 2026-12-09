@@ -453,11 +453,11 @@ impl Engine {
                         || output.content_range() != expected_range.as_deref()
                     {
                         source.outage.responded();
-                        return Err(anyhow::anyhow!(
+                        return Err(anyhow::Error::new(Resized(format!(
                             "S3 source object {:?} changed during the copy: expected {length} bytes at offset {offset} of {}; rerun the command",
                             relay.source_key,
                             relay.size
-                        )
+                        )))
                         .into());
                     }
                     let body = std::mem::replace(&mut output.body, ByteStream::from_static(b""));
@@ -490,8 +490,19 @@ impl Engine {
                     if !crate::s3::retry::permanent(&error) {
                         source.outage.failed(transient);
                     }
+                    // The object no longer reaches the range asked for.
+                    let shorter = error
+                        .raw_response()
+                        .is_some_and(|response| response.status().as_u16() == 416);
                     return Err(Stopped {
-                        error: client::get_error(error),
+                        error: if shorter {
+                            anyhow::Error::new(Resized(format!(
+                                "S3 source object {:?} changed during the copy: it no longer holds {length} bytes at offset {offset}; rerun the command",
+                                relay.source_key
+                            )))
+                        } else {
+                            client::get_error(error)
+                        },
                         transient,
                     });
                 }
