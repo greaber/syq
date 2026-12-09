@@ -269,6 +269,7 @@ fn differing_reads_keep_only_differing_blocks() {
     assert_eq!(results[1].data.len(), limit);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn whole_file_hash_sees_a_resize_under_its_reader_thread() {
     use crate::hashing::{HashAlgorithm, HashPolicy};

@@ -75,7 +75,7 @@ pub(crate) fn parallel_file_hash(
     read(file, &mut vec![0; BUFFER])
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 thread_local! {
     /// Lets a test take the second thread on a file whose reads never wait.
     pub(crate) static OVERLAP_CACHED_READS: std::cell::Cell<bool> =
@@ -86,31 +86,20 @@ thread_local! {
 /// `check` with the bytes read so far before each read and before hashing
 /// what the read returned. Returns the size hashed.
 ///
-/// From 8 MiB on, once a read has waited for storage, a second thread reads
-/// each next chunk while this one hashes the last. Two buffers alternate,
-/// and a read still starts only after `check` accepted every byte before
-/// it. A cached file stays on one thread: moving its chunks between cores
-/// costs more than reading them.
+/// On Linux, from 8 MiB on, a file whose reads wait for storage has its
+/// remaining chunks read on a second thread. A cached file stays on this
+/// one: moving its chunks between cores costs more than reading them.
 pub(crate) fn sequential_file_hash(
     file: &std::fs::File,
     hasher: &mut Hasher,
     capacity: usize,
     check: &mut impl FnMut(&std::fs::File, u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<u64> {
-    use crate::read_ahead::Activity;
-    use anyhow::Context;
     use std::io::Read;
-    use std::sync::mpsc::sync_channel;
-    let waited = |before: Activity| {
-        #[cfg(test)]
-        if OVERLAP_CACHED_READS.get() {
-            return true;
-        }
-        Activity::sample().read_wait_since(before)
-    };
     let mut input = file;
     let mut buffer = vec![0u8; capacity];
     let mut size = 0u64;
+    #[cfg(target_os = "linux")]
     let mut large = None;
     loop {
         check(file, size)?;
@@ -121,24 +110,47 @@ pub(crate) fn sequential_file_hash(
         size += n as u64;
         check(file, size)?;
         hasher.update(&buffer[..n]);
-        if size < 8 << 20 {
-            continue;
-        }
-        match large {
-            None => {
-                // Advisory: the default read-ahead window is a fraction of
-                // one chunk.
-                #[cfg(target_os = "linux")]
-                unsafe {
-                    use std::os::fd::AsRawFd;
-                    libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        #[cfg(target_os = "linux")]
+        if size >= 8 << 20 {
+            use crate::read_ahead::Activity;
+            match large {
+                None => {
+                    // Advisory: the default read-ahead window is a fraction
+                    // of one chunk.
+                    unsafe {
+                        use std::os::fd::AsRawFd;
+                        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+                    }
+                    large = Some(Activity::sample());
                 }
-                large = Some(Activity::sample());
+                Some(before) => {
+                    let waited = Activity::sample().read_wait_since(before);
+                    #[cfg(test)]
+                    let waited = waited || OVERLAP_CACHED_READS.get();
+                    if waited {
+                        return overlapped_file_hash(file, hasher, size, buffer, check);
+                    }
+                }
             }
-            Some(before) if waited(before) => break,
-            Some(_) => {}
         }
     }
+}
+
+/// Continue `sequential_file_hash` after `size` bytes, reading each next
+/// chunk on a second thread while this one hashes the last. Two buffers
+/// alternate, and a read still starts only after `check` accepted every
+/// byte before it.
+#[cfg(target_os = "linux")]
+fn overlapped_file_hash(
+    file: &std::fs::File,
+    hasher: &mut Hasher,
+    mut size: u64,
+    buffer: Vec<u8>,
+    check: &mut impl FnMut(&std::fs::File, u64) -> anyhow::Result<()>,
+) -> anyhow::Result<u64> {
+    use anyhow::Context;
+    use std::io::Read;
+    use std::sync::mpsc::sync_channel;
     std::thread::scope(|scope| {
         // The closure owns this thread's channel ends, so returning from it,
         // with an error too, releases the reader before the scope joins it.
@@ -147,6 +159,7 @@ pub(crate) fn sequential_file_hash(
         std::thread::Builder::new()
             .name("syq-hash-read".into())
             .spawn_scoped(scope, move || {
+                let mut input = file;
                 while let Ok(mut buffer) = reader_empty.recv() {
                     let read = input.read(&mut buffer);
                     let last = !matches!(read, Ok(n) if n > 0);
@@ -173,7 +186,7 @@ pub(crate) fn sequential_file_hash(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::fs::File;
