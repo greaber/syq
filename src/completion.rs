@@ -1309,9 +1309,12 @@ fn value_completion(
             option if crate::cli::placement_option_name(option) => {
                 Some(ValueCompletion::DestinationPath)
             }
-            b"--mapping" | b"--results" | b"--ignore-from" => Some(ValueCompletion::LocalPath {
-                directories_only: false,
-            }),
+            // An inventory's manifest is most often a local file.
+            b"--mapping" | b"--results" | b"--ignore-from" | b"--s3-inventory" => {
+                Some(ValueCompletion::LocalPath {
+                    directories_only: false,
+                })
+            }
             b"--pscope" | b"--link-dest" => Some(ValueCompletion::LocalPath {
                 directories_only: true,
             }),

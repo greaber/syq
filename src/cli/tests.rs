@@ -3028,6 +3028,9 @@ mod coordinator_argv_roundtrip {
             "s3-profile",
             "s3-header",
             "s3-write-header",
+            // For copies between buckets, which no server runs.
+            "shard",
+            "s3-inventory",
         ]
         .into_iter()
         .map(str::to_owned)

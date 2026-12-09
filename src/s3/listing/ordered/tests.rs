@@ -865,10 +865,8 @@ async fn shards_hold_every_key_once_in_byte_order() {
                     .unwrap();
                 assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
                 // A name and everything beneath it go together.
-                let expected: Vec<&String> = all
-                    .iter()
-                    .filter(|key| owns(name("data/", key)))
-                    .collect();
+                let expected: Vec<&String> =
+                    all.iter().filter(|key| owns(name("data/", key))).collect();
                 assert!(keys.iter().eq(expected), "shard {index} of {count}");
                 together.extend(keys);
             }
@@ -923,7 +921,11 @@ async fn a_shard_lists_only_the_subdirectories_it_owns() {
     assert_eq!(pages, (names.len() + 1).div_ceil(1000));
     // And about one request for each subdirectory owned: none here is long.
     let owned_directories = names.iter().filter(|name| owns(name)).count();
-    assert!(calls.len() <= pages + owned_directories + 4, "{}", calls.len());
+    assert!(
+        calls.len() <= pages + owned_directories + 4,
+        "{}",
+        calls.len()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -946,9 +948,7 @@ async fn a_shard_after_a_key_goes_on_inside_its_subdirectory() {
             for at in places {
                 store.calls.borrow_mut().clear();
                 let after = all[at].as_str();
-                let keys = owned(&store, "data/", Some(after), 8, &owns)
-                    .await
-                    .unwrap();
+                let keys = owned(&store, "data/", Some(after), 8, &owns).await.unwrap();
                 assert!(keys == all[at + 1..], "after {after:?}");
                 // Nothing before the key's own subdirectory is listed.
                 for call in store.calls.borrow().iter().filter(|call| !call.delimiter) {
@@ -996,11 +996,9 @@ async fn a_slow_consumer_bounds_the_subdirectories_listed_ahead() {
     let listing = list_owned(&store, "data/", None, 32, &|_: &str| true, sender);
     tokio::pin!(listing);
     // Nothing is taken: the listing stops with a few subdirectories held.
-    assert!(
-        tokio::time::timeout(Duration::from_secs(60), &mut listing)
-            .await
-            .is_err()
-    );
+    assert!(tokio::time::timeout(Duration::from_secs(60), &mut listing)
+        .await
+        .is_err());
     let ahead = store.calls.borrow().len();
     assert!(ahead <= 1 + SUBTREES + BATCHES + 1, "{ahead} requests");
     // And goes on as its keys are taken.
@@ -1033,6 +1031,9 @@ async fn a_shard_fails_when_a_subdirectory_does() {
         let store = Memory::new(keys.clone());
         store.fail_at.set(fail_at);
         let error = owned(&store, "data/", None, 8, |_| true).await.unwrap_err();
-        assert!(format!("{error:#}").contains("the store failed"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("the store failed"),
+            "{error:#}"
+        );
     }
 }

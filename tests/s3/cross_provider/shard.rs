@@ -291,10 +291,7 @@ fn an_interrupted_shard_goes_on_inside_the_directory_it_was_in() {
                 .map(String::as_str)
                 .filter(|key| owner(top(key), count) == shard)
                 .collect();
-            let reached = owned
-                .iter()
-                .position(|key| *key == "tree/big/k04")
-                .unwrap();
+            let reached = owned.iter().position(|key| *key == "tree/big/k04").unwrap();
             let shard = format!("{shard}/{count}");
             // The listing of the directory fails after its first five keys.
             let first = runs.interrupted(&["--shard", &shard], 5, &owned[..=reached]);
@@ -362,7 +359,11 @@ fn a_shard_of_an_undocumented_order_starts_at_its_first_key_again() {
     let first = runs.undocumented(&["--shard", "1/1"]);
     fail(false);
     assert!(!first.output.status.success());
-    assert!(first.text().contains("S3 listing failed"), "{}", first.text());
+    assert!(
+        first.text().contains("S3 listing failed"),
+        "{}",
+        first.text()
+    );
     assert_eq!(runs.databases(), 0, "nothing is saved to go on from");
     let second = runs.undocumented(&["--shard", "1/1"]);
     assert!(second.output.status.success(), "{}", second.text());
@@ -370,8 +371,7 @@ fn a_shard_of_an_undocumented_order_starts_at_its_first_key_again() {
     assert!(second
         .requests
         .iter()
-        .all(|request| !request.query.contains_key("start-after")
-            || request.bucket != "data"));
+        .all(|request| !request.query.contains_key("start-after") || request.bucket != "data"));
     assert_eq!(runs.copied(), keys);
 }
 
@@ -387,10 +387,7 @@ fn shards_run_at_the_same_time_and_one_shard_runs_once() {
         .map(String::as_str)
         .filter(|key| owner(top(key), 2) == held)
         .collect();
-    let reached = owned
-        .iter()
-        .position(|key| *key == "tree/big/k04")
-        .unwrap();
+    let reached = owned.iter().position(|key| *key == "tree/big/k04").unwrap();
     let to = format!("{}/tree", runs.to());
     let released = Arc::new(AtomicBool::new(false));
     {
@@ -416,7 +413,10 @@ fn shards_run_at_the_same_time_and_one_shard_runs_once() {
         .iter()
         .all(|key| runs.destination.object("backup", key).is_some())
     {
-        assert!(std::time::Instant::now() < deadline, "the shard never began");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the shard never began"
+        );
         thread::sleep(Duration::from_millis(5));
     }
     // The other shard is a copy of its own, and runs to its end meanwhile.
@@ -452,7 +452,9 @@ fn a_shard_stops_when_its_store_lists_out_of_order() {
         assert!(!run.output.status.success(), "{}", run.text());
         assert!(
             run.text().contains("keys out of UTF-8 byte order")
-                && run.text().contains("a copy with --shard plans from listings in byte order"),
+                && run
+                    .text()
+                    .contains("a copy with --shard plans from listings in byte order"),
             "{}",
             run.text()
         );
@@ -507,31 +509,61 @@ fn a_shard_copies_one_bucket_path_between_buckets() {
     let buckets = "applies to copies between buckets";
     for (arguments, message) in [
         (
-            vec!["--from", "src://data/tree", "--into", "out", "--shard", "1/2"],
+            vec![
+                "--from",
+                "src://data/tree",
+                "--into",
+                "out",
+                "--shard",
+                "1/2",
+            ],
             buckets,
         ),
         (
             vec!["file", "--to", "dst://backup", "--shard", "1/2"],
             buckets,
         ),
-        (vec!["file", "--into", "out", "--shard", "1/2"], "S3 options require"),
+        (
+            vec!["file", "--into", "out", "--shard", "1/2"],
+            "S3 options require",
+        ),
         (
             vec![
-                "--from", "src://data", "--src-dir", "tree", "--src-dir", "other", "--to",
-                "dst://backup", "--shard", "1/2",
+                "--from",
+                "src://data",
+                "--src-dir",
+                "tree",
+                "--src-dir",
+                "other",
+                "--to",
+                "dst://backup",
+                "--shard",
+                "1/2",
             ],
             "name exactly one source",
         ),
         (
             vec![
-                "--from", "src://data", "--src-non-dir", "tree/a", "--to", "dst://backup",
-                "--shard", "1/2",
+                "--from",
+                "src://data",
+                "--src-non-dir",
+                "tree/a",
+                "--to",
+                "dst://backup",
+                "--shard",
+                "1/2",
             ],
             "name exactly one source",
         ),
         (
             vec![
-                "--from", "src://data", "--mapping", "mapping", "--to", "dst://backup", "--shard",
+                "--from",
+                "src://data",
+                "--mapping",
+                "mapping",
+                "--to",
+                "dst://backup",
+                "--shard",
                 "1/2",
             ],
             "cannot be combined with --mapping",
@@ -541,13 +573,30 @@ fn a_shard_copies_one_bucket_path_between_buckets() {
             "--s3-version-id reads one exact object",
         ),
         (
-            [&between[..2], &["--to", "dst://backup", "--into-new", "tree", "--shard", "1/2"]]
-                .concat(),
+            [
+                &between[..2],
+                &[
+                    "--to",
+                    "dst://backup",
+                    "--into-new",
+                    "tree",
+                    "--shard",
+                    "1/2",
+                ],
+            ]
+            .concat(),
             "cannot be combined with --into-new or --as-new",
         ),
         (
             [
-                &["--from", "src://data", "--src-dir", "tree", "--to", "dst://backup"][..],
+                &[
+                    "--from",
+                    "src://data",
+                    "--src-dir",
+                    "tree",
+                    "--to",
+                    "dst://backup",
+                ][..],
                 &["--as-new", "copy", "--shard", "1/2"],
             ]
             .concat(),
@@ -556,7 +605,15 @@ fn a_shard_copies_one_bucket_path_between_buckets() {
         (
             [
                 &between[..2],
-                &["--to", "dst://backup", "--into", "tree", "--prune-before", "--shard", "1/2"],
+                &[
+                    "--to",
+                    "dst://backup",
+                    "--into",
+                    "tree",
+                    "--prune-before",
+                    "--shard",
+                    "1/2",
+                ],
             ]
             .concat(),
             "cannot be combined with --prune-before",
@@ -564,14 +621,24 @@ fn a_shard_copies_one_bucket_path_between_buckets() {
         (
             [
                 &between[..],
-                &["--shard", "1/2", "--s3-directory-markers=empty", "--where", "src.size > 1B"],
+                &[
+                    "--shard",
+                    "1/2",
+                    "--s3-directory-markers=empty",
+                    "--where",
+                    "src.size > 1B",
+                ],
             ]
             .concat(),
             "plans from a complete listing",
         ),
         (
             vec![
-                "--from", "src://data/tree", "--to", "dst://fast--usw2-az1--x-s3/tree", "--shard",
+                "--from",
+                "src://data/tree",
+                "--to",
+                "dst://fast--usw2-az1--x-s3/tree",
+                "--shard",
                 "1/2",
             ],
             "not supported for S3 directory buckets",

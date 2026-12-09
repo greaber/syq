@@ -853,9 +853,8 @@ pub(super) async fn list_owned(
                 Some(Owned::Subtree(directory, from)) => {
                     let (sender, receiver) = mpsc::channel(BATCHES);
                     queue.push_back(Segment::Subtree(receiver));
-                    subtrees.push(async move {
-                        list(store, &directory, from, window, sender).await
-                    });
+                    subtrees
+                        .push(async move { list(store, &directory, from, window, sender).await });
                 }
                 None => break,
             }

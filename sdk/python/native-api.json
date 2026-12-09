@@ -59,6 +59,8 @@
         "s3-retries",
         "s3-write-header",
         "s3-directory-markers",
+        "shard",
+        "s3-inventory",
         "performance-tuning",
         "resource-limits",
         "integrity-checking",

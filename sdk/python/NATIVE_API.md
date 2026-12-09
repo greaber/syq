@@ -112,6 +112,8 @@ what they do.
 | `s3_header` | Iterable of `"NAME: VALUE"` headers added before signing to every S3 request |
 | `s3_write_header` | Like `s3_header`, but only on requests that create or replace objects |
 | `s3_directory_markers` | `"all"` (default), `"empty"`, or `"none"`: which directories get 0-byte `dir/` markers on an S3 destination |
+| `shard` | `"K/N"`: copy shard K of N of one bucket path to another bucket; see [copy a path in shards](https://greaber.github.io/syq/object-storage.html#copy-a-path-in-shards) |
+| `s3_inventory` | An AWS S3 Inventory `manifest.json`, as a local path or `PREFIX://BUCKET/KEY`, that lists the objects of a copy between buckets; see [copy from an inventory](https://greaber.github.io/syq/object-storage.html#copy-from-an-s3-inventory) |
 | `s3_retries` | Retries per S3 request after a temporary failure or throttling, 0 to 100; default 10 |
 | `coordinate_at`, `rsh`, `peer_auth` | As `--coordinate-at`, `--rsh`, and `--peer-auth` |
 | `pscope` | A [persistence scope](https://greaber.github.io/syq/persistence-reference.html#isolated-script-scopes) for connections and saved authorization choices |

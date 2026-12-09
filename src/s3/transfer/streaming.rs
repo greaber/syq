@@ -1007,9 +1007,7 @@ impl Planner {
                     self.source(selector, entry, Joined::Unlisted, last.then_some(0))
                         .await?;
                 }
-                None if self.engine.options.inventory.is_some() => {
-                    self.inventory(selector).await?
-                }
+                None if self.engine.options.inventory.is_some() => self.inventory(selector).await?,
                 None => {
                     let sources = match first.take() {
                         Some(sources) => sources,
@@ -1414,8 +1412,7 @@ impl Planner {
         let contents = selector.selection == SourceSelection::Contents;
         // The path beneath the selector's, as `key_path` spells it, by which
         // collisions and pruning know the object.
-        let (directory, kind, path, relative_path) = match entry.head.as_ref().filter(|_| !listed)
-        {
+        let (directory, kind, path, relative_path) = match entry.head.as_ref().filter(|_| !listed) {
             Some(exact) => (
                 client::is_directory_marker(&exact.0.key, exact.0.size),
                 exact.0.kind(),

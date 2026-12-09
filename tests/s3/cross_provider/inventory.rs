@@ -135,7 +135,10 @@ fn a_local_inventory_names_the_keys_and_the_source_is_never_listed() {
         b"unicode"
     );
     assert_eq!(
-        destination.object("backup", "tree/with space").unwrap().body,
+        destination
+            .object("backup", "tree/with space")
+            .unwrap()
+            .body,
         b"space"
     );
     // The inventory stands in for every listing of the source, and names
@@ -230,7 +233,12 @@ fn an_inventory_in_a_bucket_is_read_with_the_settings_of_its_prefix() {
     let files: [(&str, &[u8]); 1] = [("reports/data/part-1.csv.gz", &compressed)];
     let manifest = manifest("CSV", "data", &files);
     let held: Vec<Seed<'_>> = vec![
-        ("inventories", "reports/2026/manifest.json", manifest.as_bytes(), &[]),
+        (
+            "inventories",
+            "reports/2026/manifest.json",
+            manifest.as_bytes(),
+            &[],
+        ),
         ("inventories", files[0].0, files[0].1, &[]),
     ];
     // In a service of its own, behind a third prefix.
@@ -414,19 +422,28 @@ fn an_inventory_that_cannot_be_trusted_fails_the_copy() {
         &[("data.csv.gz", &compressed[..compressed.len() / 2])],
         &nothing,
     );
-    assert!(text.contains("S3 inventory data file \"data.csv.gz\""), "{text}");
+    assert!(
+        text.contains("S3 inventory data file \"data.csv.gz\""),
+        "{text}"
+    );
     let (text, copied) = failure(
         manifest("CSV", "data", &whole),
         &[("data.csv.gz", rows.as_bytes())],
         &nothing,
     );
-    assert!(text.contains("S3 inventory data file \"data.csv.gz\""), "{text}");
+    assert!(
+        text.contains("S3 inventory data file \"data.csv.gz\""),
+        "{text}"
+    );
     assert!(copied.is_empty());
     // Rows that are not the schema's, and one longer than any row may be.
     let short = "data,tree/a.txt,v1\n";
     let files: [(&str, &[u8]); 1] = [("data.csv", short.as_bytes())];
     let (text, copied) = failure(manifest("CSV", "data", &files), &files, &nothing);
-    assert!(text.contains("row has 3 fields where its schema names 8"), "{text}");
+    assert!(
+        text.contains("row has 3 fields where its schema names 8"),
+        "{text}"
+    );
     assert!(copied.is_empty());
     let long = format!("data,tree/{},v1,true,false,5,t,e\n", "k".repeat(2 << 20));
     let files: [(&str, &[u8]); 1] = [("data.csv", long.as_bytes())];
@@ -440,7 +457,10 @@ fn an_inventory_that_cannot_be_trusted_fails_the_copy() {
         "files": [{"key": "../outside.csv"}],
     });
     let (text, copied) = failure(escaping.to_string(), &[], &outside);
-    assert!(text.contains("is not a path beneath its manifest"), "{text}");
+    assert!(
+        text.contains("is not a path beneath its manifest"),
+        "{text}"
+    );
     assert!(copied.is_empty());
     let linked = serde_json::json!({
         "sourceBucket": "data", "fileFormat": "CSV", "fileSchema": SCHEMA,
@@ -450,7 +470,10 @@ fn an_inventory_that_cannot_be_trusted_fails_the_copy() {
         outside(temp);
         std::os::unix::fs::symlink(temp.join("outside.csv"), temp.join("inv/link.csv")).unwrap();
     });
-    assert!(text.contains("open S3 inventory data file \"link.csv\""), "{text}");
+    assert!(
+        text.contains("open S3 inventory data file \"link.csv\""),
+        "{text}"
+    );
     assert!(copied.is_empty());
     // And a manifest that is itself a symlink.
     let temp = crate::test_support::tempdir().unwrap();
@@ -504,19 +527,35 @@ fn an_inventory_copies_a_bucket_path_without_pruning() {
         "manifest.json",
     ];
     for (options, message) in [
-        (&["--prune"][..], "cannot be combined with --prune or --prune-before"),
-        (&["--prune-before"], "cannot be combined with --prune or --prune-before"),
+        (
+            &["--prune"][..],
+            "cannot be combined with --prune or --prune-before",
+        ),
+        (
+            &["--prune-before"],
+            "cannot be combined with --prune or --prune-before",
+        ),
         (
             &["--s3-directory-markers=empty"],
             "cannot be combined with --s3-directory-markers=empty",
         ),
-        (&["--s3-version-id", "v1"], "--s3-version-id reads one exact object"),
+        (
+            &["--s3-version-id", "v1"],
+            "--s3-version-id reads one exact object",
+        ),
     ] {
         refused("cp", &[&between[..], options].concat(), message);
     }
     for (arguments, message) in [
         (
-            vec!["--from", "src://data/tree", "--into", "out", "--s3-inventory", "m.json"],
+            vec![
+                "--from",
+                "src://data/tree",
+                "--into",
+                "out",
+                "--s3-inventory",
+                "m.json",
+            ],
             "applies to copies between buckets",
         ),
         (
@@ -529,35 +568,63 @@ fn an_inventory_copies_a_bucket_path_without_pruning() {
         ),
         (
             vec![
-                "--from", "src://data", "--src-dir", "tree", "--src-dir", "other", "--to",
-                "dst://backup", "--s3-inventory", "m.json",
+                "--from",
+                "src://data",
+                "--src-dir",
+                "tree",
+                "--src-dir",
+                "other",
+                "--to",
+                "dst://backup",
+                "--s3-inventory",
+                "m.json",
             ],
             "name exactly one source",
         ),
         (
             vec![
-                "--from", "src://data", "--src-non-dir", "tree/a.txt", "--to", "dst://backup",
-                "--s3-inventory", "m.json",
+                "--from",
+                "src://data",
+                "--src-non-dir",
+                "tree/a.txt",
+                "--to",
+                "dst://backup",
+                "--s3-inventory",
+                "m.json",
             ],
             "name exactly one source",
         ),
         (
             vec![
-                "--from", "src://data/tree", "--to", "dst://backup", "--into-new", "tree",
-                "--s3-inventory", "m.json",
+                "--from",
+                "src://data/tree",
+                "--to",
+                "dst://backup",
+                "--into-new",
+                "tree",
+                "--s3-inventory",
+                "m.json",
             ],
             "cannot be combined with --into-new or --as-new",
         ),
         (
             vec![
-                "--from", "src://data/tree", "--to", "dst://backup/tree", "--s3-inventory",
+                "--from",
+                "src://data/tree",
+                "--to",
+                "dst://backup/tree",
+                "--s3-inventory",
                 "src://inventories",
             ],
             "give the manifest's key",
         ),
         (
             vec![
-                "--from", "src://data/tree", "--to", "dst://backup/tree", "--s3-inventory",
+                "--from",
+                "src://data/tree",
+                "--to",
+                "dst://backup/tree",
+                "--s3-inventory",
                 "nowhere://inventories/manifest.json",
             ],
             "nowhere",
@@ -567,7 +634,14 @@ fn an_inventory_copies_a_bucket_path_without_pruning() {
     }
     refused(
         "mv",
-        &["--from", "src://data/tree", "--to", "dst://backup/tree", "--s3-inventory", "m.json"],
+        &[
+            "--from",
+            "src://data/tree",
+            "--to",
+            "dst://backup/tree",
+            "--s3-inventory",
+            "m.json",
+        ],
         "--s3-inventory is not available",
     );
     assert!(destination.keys("backup").is_empty());

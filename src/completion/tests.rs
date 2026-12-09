@@ -345,6 +345,41 @@ fn every_local_path_option_completes_paths_of_its_kind() {
 }
 
 #[test]
+fn an_inventory_manifest_completes_local_files() {
+    let mut meta = public_command("cp").unwrap();
+    meta.build();
+    assert!(matches!(
+        value_completion("cp", b"--s3-inventory", &meta),
+        Some(ValueCompletion::LocalPath {
+            directories_only: false
+        })
+    ));
+    // The shard is a pair of numbers, and completes no path.
+    assert!(!matches!(
+        value_completion("cp", b"--shard", &meta),
+        Some(ValueCompletion::LocalPath { .. })
+    ));
+    let options = values(filesystem_command_candidates("cp", &[], b"--s").unwrap());
+    for option in ["--shard", "--s3-inventory"] {
+        assert!(
+            options
+                .iter()
+                .any(|candidate| candidate.as_slice() == option.as_bytes()),
+            "{option}: {options:?}"
+        );
+    }
+    let hidden = values(filesystem_command_candidates("mv", &[], b"--s").unwrap());
+    for option in ["--shard", "--s3-inventory"] {
+        assert!(
+            !hidden
+                .iter()
+                .any(|candidate| candidate.as_slice() == option.as_bytes()),
+            "{option}"
+        );
+    }
+}
+
+#[test]
 fn native_option_looking_values_are_completed_as_options_unless_attached() {
     let options =
         values(filesystem_command_candidates("cp", &[b"--src-dir".to_vec()], b"--i").unwrap());

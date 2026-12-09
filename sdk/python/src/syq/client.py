@@ -649,6 +649,8 @@ def _s3_write_arguments(
     argv: list[Argument],
     headers: Iterable[str] | None,
     directory_markers: str | None = None,
+    shard: str | None = None,
+    inventory: str | os.PathLike[str] | None = None,
 ) -> None:
     if headers is not None:
         if isinstance(headers, (str, bytes)):
@@ -665,6 +667,19 @@ def _s3_write_arguments(
                 "s3_directory_markers must be 'all', 'empty', or 'none'"
             )
         argv.append(f"--s3-directory-markers={directory_markers}")
+    if shard is not None:
+        index, _, count = shard.partition("/") if isinstance(shard, str) else ("", "", "")
+        if not (
+            index.isascii() and index.isdigit() and not index.startswith("0")
+            and count.isascii() and count.isdigit() and not count.startswith("0")
+            and int(index) <= int(count)
+        ):
+            raise SyqInvocationError(
+                "shard must be 'K/N' with K from 1 to N, such as '3/8'"
+            )
+        argv.append(f"--shard={shard}")
+    if inventory is not None:
+        argv.append("--s3-inventory=" + _text_value(inventory, label="s3_inventory"))
 
 
 def _warn_only_existing(only_existing: bool) -> None:
@@ -1554,6 +1569,8 @@ class Client:
         s3_retries: int | None = None,
         s3_write_header: Iterable[str] | None = None,
         s3_directory_markers: str | None = None,
+        shard: str | None = None,
+        s3_inventory: str | os.PathLike[str] | None = None,
         auth_from: str | None = None,
         coordinate_at: str | None = None,
         rsh: str | None = None,
@@ -1636,7 +1653,8 @@ class Client:
         )
         _s3_arguments(argv, connection.s3_endpoint, connection.s3_region,
                       connection.s3_profile, connection.s3_header, s3_retries)
-        _s3_write_arguments(argv, s3_write_header, s3_directory_markers)
+        _s3_write_arguments(argv, s3_write_header, s3_directory_markers,
+                            shard, s3_inventory)
         if connection.auth_from is not None:
             argv.extend(("--auth-from", _text_arg(connection.auth_from, label="auth_from")))
         _append_remote_arguments(

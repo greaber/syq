@@ -22,10 +22,10 @@ pub(crate) mod outage;
 pub(crate) mod prefix;
 mod remove;
 pub(crate) use remove::RemoveFlags;
-pub(crate) mod shard;
 mod prune;
 mod read_recovery;
 mod retry;
+pub(crate) mod shard;
 mod state;
 pub(crate) mod stream;
 mod transfer;
@@ -637,8 +637,9 @@ impl Options {
         // A manifest in a bucket is read with the settings of its prefix.
         let manifest = match &inventory {
             Some(text) if prefix::is_storage(text) => {
-                let endpoint = prefix::Endpoint::parse(text)
-                    .context("--s3-inventory names a manifest as a local file or PREFIX://BUCKET/KEY")?;
+                let endpoint = prefix::Endpoint::parse(text).context(
+                    "--s3-inventory names a manifest as a local file or PREFIX://BUCKET/KEY",
+                )?;
                 anyhow::ensure!(
                     endpoint.path.is_some(),
                     "--s3-inventory {text} names a bucket; give the manifest's key, as in {text}/PATH/manifest.json"

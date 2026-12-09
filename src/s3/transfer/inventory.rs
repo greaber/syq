@@ -98,9 +98,8 @@ impl Columns {
         let names: Vec<&str> = schema.split(',').map(str::trim).collect();
         let position = |name: &str| names.iter().position(|field| *field == name);
         let required = |name: &str| {
-            position(name).with_context(|| {
-                format!("S3 inventory schema {schema:?} has no {name} field")
-            })
+            position(name)
+                .with_context(|| format!("S3 inventory schema {schema:?} has no {name} field"))
         };
         Ok(Self {
             count: names.len(),
@@ -327,7 +326,7 @@ impl Location {
         };
         let output = runtime
             .block_on(client.get_object().bucket(bucket).key(key).send())
-            .map_err(|error| client::get_error(error))
+            .map_err(client::get_error)
             .with_context(|| format!("read S3 inventory object {key:?}"))?;
         Ok(Body {
             body: output.body,
@@ -415,10 +414,7 @@ fn read_file(
             continue;
         };
         matched += 1;
-        if selection
-            .shard
-            .is_none_or(|shard| shard.owns_key(relative))
-        {
+        if selection.shard.is_none_or(|shard| shard.owns_key(relative)) {
             row(key)?;
         }
     }
@@ -508,8 +504,7 @@ mod tests {
     }
 
     fn gzip(bytes: &[u8]) -> Vec<u8> {
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(bytes).unwrap();
         encoder.finish().unwrap()
     }
@@ -580,7 +575,12 @@ mod tests {
         assert_eq!(columns.count, 2);
         for (bucket, format, schema, message) in [
             ("other", "CSV", SCHEMA, "is of bucket \"other\""),
-            ("data", "Parquet", SCHEMA, "configure the inventory to write CSV"),
+            (
+                "data",
+                "Parquet",
+                SCHEMA,
+                "configure the inventory to write CSV",
+            ),
             ("data", "ORC", SCHEMA, "format ORC is not supported"),
             ("data", "CSV", "Bucket, Size", "has no Key field"),
             ("data", "CSV", "Key, Size", "has no Bucket field"),
@@ -620,13 +620,8 @@ mod tests {
         let mut compressed = gzip(first.as_bytes());
         compressed.extend(gzip(second.as_bytes()));
         let checksum = md5_hex(&compressed).to_uppercase();
-        let (found, _) = keys(
-            "a.csv.gz",
-            &compressed,
-            Some(checksum),
-            &selection("logs/"),
-        )
-        .unwrap();
+        let (found, _) =
+            keys("a.csv.gz", &compressed, Some(checksum), &selection("logs/")).unwrap();
         assert_eq!(found, expected);
         // The whole bucket.
         let (found, matched) = keys("a.csv", rows.as_bytes(), None, &selection("")).unwrap();
@@ -650,7 +645,12 @@ mod tests {
             assert_eq!(matched, 80);
             assert!(!found.is_empty());
             for key in &found {
-                let name = key.strip_prefix("logs/").unwrap().split('/').next().unwrap();
+                let name = key
+                    .strip_prefix("logs/")
+                    .unwrap()
+                    .split('/')
+                    .next()
+                    .unwrap();
                 assert!(found.contains(&format!("logs/{name}")));
                 assert!(found.contains(&format!("logs/{name}/x")));
             }
@@ -685,11 +685,23 @@ mod tests {
         for (rows, message) in [
             ("data,logs/a.txt,v,true,false,1,t\n", "has 7 fields"),
             ("data,logs/a.txt,v,true,false,1,t,e,more\n", "has 9 fields"),
-            ("data,logs/a.txt,v,maybe,false,1,t,e\n", "neither true nor false"),
+            (
+                "data,logs/a.txt,v,maybe,false,1,t,e\n",
+                "neither true nor false",
+            ),
             ("data,logs/a.txt,v,true,,1,t,e\n", "neither true nor false"),
-            ("data,\"logs/a.txt,v,true,false,1,t,e\n", "inside a quoted field"),
-            ("data,\"logs\"x,v,true,false,1,t,e\n", "text after a quoted field"),
-            ("data,lo\"g\"s,v,true,false,1,t,e\n", "quote inside an unquoted field"),
+            (
+                "data,\"logs/a.txt,v,true,false,1,t,e\n",
+                "inside a quoted field",
+            ),
+            (
+                "data,\"logs\"x,v,true,false,1,t,e\n",
+                "text after a quoted field",
+            ),
+            (
+                "data,lo\"g\"s,v,true,false,1,t,e\n",
+                "quote inside an unquoted field",
+            ),
             ("data,lo\"gs,v,true,false,1,t,e\n", "inside a quoted field"),
             ("data,logs/%ff,v,true,false,1,t,e\n", "is not UTF-8"),
         ] {
@@ -722,7 +734,10 @@ mod tests {
             |_| Ok(()),
         )
         .unwrap_err();
-        assert!(format!("{error:#}").contains("row is longer than"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("row is longer than"),
+            "{error:#}"
+        );
         // A row at the limit is read.
         let mut record = Vec::new();
         let long = format!("{}\nnext\n", "k".repeat(ROW_LIMIT));
@@ -738,8 +753,9 @@ mod tests {
     fn quoted_fields_keep_commas_quotes_and_line_endings() {
         let mut record = Vec::new();
         let mut fields = Vec::new();
-        let mut reader =
-            std::io::BufReader::new(&b"\"a,b\",\"say \"\"hi\"\"\",\"two\nlines\",,plain\r\nx\n"[..]);
+        let mut reader = std::io::BufReader::new(
+            &b"\"a,b\",\"say \"\"hi\"\"\",\"two\nlines\",,plain\r\nx\n"[..],
+        );
         assert!(next_record(&mut reader, &mut record).unwrap());
         split_fields(&record, &mut fields).unwrap();
         assert_eq!(fields, ["a,b", "say \"hi\"", "two\nlines", "", "plain"]);
@@ -804,11 +820,19 @@ mod tests {
     #[test]
     fn a_local_manifest_cannot_name_files_outside_its_directory() {
         let row = b"data,a,v,true,false,1,t,e\n";
-        for key in ["../outside.csv", "/etc/passwd", "inv/../../outside.csv", "a//b.csv"] {
+        for key in [
+            "../outside.csv",
+            "/etc/passwd",
+            "inv/../../outside.csv",
+            "a//b.csv",
+        ] {
             let (temp, manifest) = local(&[("one.csv", row)], &[key]);
             std::fs::write(temp.path().join("outside.csv"), row).unwrap();
             let error = format!("{:#}", read_local(&manifest).unwrap_err());
-            assert!(error.contains("not a path beneath its manifest"), "{key:?}: {error}");
+            assert!(
+                error.contains("not a path beneath its manifest"),
+                "{key:?}: {error}"
+            );
         }
         // The directory itself is no data file.
         let (_temp, manifest) = local(&[("one.csv", row)], &[""]);
