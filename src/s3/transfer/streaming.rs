@@ -1072,6 +1072,17 @@ impl Planner {
                 // listed first: the listing only prunes.
                 _ if engine.args.existing || engine.args.ignore_existing => Joined::Unlisted,
                 (Some(_), Some(key)) => Joined::Present(key.size),
+                // The page that shows a key absent is older than the key's
+                // write. Where the policy would judge an object created
+                // since, or accept one a write that must create its object
+                // would refuse, the key is asked about, as it is when a
+                // prefix was shown empty or a listing follows the jobs.
+                (Some(_), None)
+                    if !(discovery::trusts_empty_prefix(&engine.args)
+                        && discovery::trusts_listed_absence_of(&engine.args, &source)) =>
+                {
+                    Joined::Unlisted
+                }
                 (Some(_), None) => Joined::Absent,
             };
             self.leave(selector, &source).await?;

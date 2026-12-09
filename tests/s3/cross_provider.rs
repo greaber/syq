@@ -105,6 +105,9 @@ struct Faults {
     /// GET and HEAD of keys that start with this are refused, as a policy
     /// refuses some objects of a bucket.
     deny_objects: Option<String>,
+    /// Once a listing of this bucket has read its keys, another writer
+    /// creates this key in it, newer than every source object.
+    create_after_listing: Option<(String, String)>,
 }
 
 /// Object requests in flight across the stores that share it, and the most
@@ -495,7 +498,7 @@ fn serve_store(
                 )
             };
             let mut items: Vec<Listed> = Vec::new();
-            let state = state.lock().unwrap();
+            let mut state = state.lock().unwrap();
             for ((b, k), stored) in &state.objects {
                 if *b != bucket || !k.starts_with(&prefix) || k.as_str() <= start_after.as_str() {
                     continue;
@@ -523,6 +526,22 @@ fn serve_store(
                         )),
                     )),
                 }
+            }
+            let created = faults
+                .lock()
+                .unwrap()
+                .create_after_listing
+                .take_if(|(created, _)| *created == bucket);
+            if let Some((bucket, key)) = created {
+                state.objects.insert(
+                    (bucket, key),
+                    Stored {
+                        body: b"newer".to_vec(),
+                        headers: BTreeMap::new(),
+                        etag: format!("\"{}\"", md5_hex(b"newer")),
+                        last_modified: WRITE_TIME,
+                    },
+                );
             }
             drop(state);
             if first_listed_last && !items.is_empty() {
