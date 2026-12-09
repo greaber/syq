@@ -303,16 +303,18 @@ impl Engine {
         let copied = async {
             // A copy that plans as it lists has nothing more to do, unless
             // a store listed keys out of byte order before it copied any.
-            if let Some(streaming::Streamed::Done) = self.stream_copy().await? {
-                return Ok(());
-            }
-            self.clone().server_copy_inner().await
+            let destination_unordered = match self.stream_copy().await? {
+                Some(streaming::Streamed::Done) => return Ok(()),
+                Some(streaming::Streamed::Unordered { destination }) => destination,
+                None => false,
+            };
+            self.clone().server_copy_inner(destination_unordered).await
         }
         .await;
         copied.map_err(|error| self.copy_error(error))
     }
 
-    async fn server_copy_inner(self: Arc<Self>) -> Result<()> {
+    async fn server_copy_inner(self: Arc<Self>, destination_unordered: bool) -> Result<()> {
         let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
         let DownloadPlan {
             jobs: mut plan,
@@ -321,8 +323,22 @@ impl Engine {
             ..
         } = self.download_plan(&target).await?;
         self.check_upload_placement(single_object).await?;
-        self.discover_destination(&mut plan, &prune.scopes, copy_destination_key)
-            .await?;
+        if destination_unordered
+            && !self.args.delete
+            && !self.args.existing
+            && !self.args.ignore_existing
+        {
+            // The streaming pass already saw this destination list out of
+            // byte order. Probe once for listability and emptiness, then
+            // let workers check keys with HEAD instead of walking in order.
+            if plan.len() >= 2 {
+                self.probe_destination(&self.destination_prefixes()?[0])
+                    .await?;
+            }
+        } else {
+            self.discover_destination(&mut plan, &prune.scopes, copy_destination_key)
+                .await?;
+        }
         let workers = self.object_workers(plan.iter().map(|p| p.size))?;
         self.progress.files_total.store(plan.len() as u64, Relaxed);
         self.progress

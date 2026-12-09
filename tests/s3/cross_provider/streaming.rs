@@ -1426,7 +1426,11 @@ fn a_pruning_copy_of_one_object_asks_about_it() {
 
 #[test]
 fn non_pruning_destination_inversion_falls_back_or_stops() {
-    let names: Vec<String> = (0..72).map(|i| format!("tree/k{i:03}")).collect();
+    // 142 keys on 70-key pages puts the misplaced first key on page 3, past
+    // `discovery::PAGES_BEFORE_COPY` (2): the fallback list-first copy must
+    // also distrust destination order and check keys with HEAD instead of
+    // declaring the misplaced key absent before page 3 arrives.
+    let names: Vec<String> = (0..142).map(|i| format!("tree/k{i:03}")).collect();
     let source: Vec<Seed<'_>> = names
         .iter()
         .map(|name| ("data", name.as_str(), &b"same"[..], &[][..]))
@@ -1437,7 +1441,7 @@ fn non_pruning_destination_inversion_falls_back_or_stops() {
         .collect();
 
     // Before previews begin: falls back cleanly to list-first with a warning
-    // and exact counts (0 to copy, 72 unchanged).
+    // and exact counts (0 to copy, 142 unchanged).
     let early: &dyn Fn(&Store, &Store) = &|_, destination| {
         let mut faults = destination.faults.lock().unwrap();
         faults.page_size = Some(70);
@@ -1459,7 +1463,7 @@ fn non_pruning_destination_inversion_falls_back_or_stops() {
         "{}",
         copied.text()
     );
-    assert!(copied.text().contains("72 unchanged"), "{}", copied.text());
+    assert!(copied.text().contains("142 unchanged"), "{}", copied.text());
 
     // After previews begin: fails loudly instead of silently reporting wrong
     // counts with exit 0.
@@ -1472,7 +1476,8 @@ fn non_pruning_destination_inversion_falls_back_or_stops() {
     let mut copy = Copy::tree(Route::Relay, &["--compare", "size", "--dry-run"])
         .onto(&destination)
         .prepared(late);
-    copy.source = &source;
+    copy.source = &source[..72];
+    copy.destination = &destination[..72];
     let copied = copy.run();
     assert!(!copied.output.status.success(), "{}", copied.text());
     assert!(

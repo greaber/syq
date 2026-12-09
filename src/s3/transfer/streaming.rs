@@ -263,7 +263,12 @@ pub(super) enum Streamed {
     Done,
     /// A store listed keys out of byte order before any object's copy
     /// began: list everything first. Nothing was copied or reported.
-    Unordered,
+    /// `destination` is true when the destination store itself (or the
+    /// single service shared by both sides) was found unordered, so the
+    /// restart must not rely on an ordered destination walk either.
+    Unordered {
+        destination: bool,
+    },
 }
 
 /// Whether any object's copy has begun.
@@ -458,17 +463,21 @@ impl Engine {
         Ok((selectors, single_object))
     }
 
+    fn same_storage_service(&self) -> bool {
+        self.options.route.is_server_copy()
+            || super::super::prefix::same_storage(
+                self.source_endpoint(),
+                self.options.endpoint.as_deref(),
+            )
+    }
+
     /// Refuse source and destination keys that overlap in one bucket, as
     /// `download_plan` does once it has listed everything.
     fn check_stream_overlap(&self, selectors: &[Selector], planner: &Planner) -> Result<()> {
         // Two prefixes can name one bucket of one service. The clients know
         // the endpoints they actually reach.
         let same_bucket = self.options.route.source_bucket() == Some(self.options.bucket.as_str())
-            && (self.options.route.is_server_copy()
-                || super::super::prefix::same_storage(
-                    self.source_endpoint(),
-                    self.options.endpoint.as_deref(),
-                ));
+            && self.same_storage_service();
         if !same_bucket {
             return Ok(());
         }
@@ -539,7 +548,9 @@ impl Engine {
                 Ok(None) => bail!("S3 source prefix {:?} contains no objects", selector.key),
                 Err(error) if unordered(&error) => {
                     self.warn_unordered(&error);
-                    return Ok(Some(Streamed::Unordered));
+                    return Ok(Some(Streamed::Unordered {
+                        destination: self.same_storage_service(),
+                    }));
                 }
                 Err(error) => return Err(error),
             }
@@ -586,7 +597,11 @@ impl Engine {
                 progress.files_total.store(0, Relaxed);
                 progress.bytes_total.store(0, Relaxed);
                 self.warn_unordered(&error);
-                return Ok(Some(Streamed::Unordered));
+                return Ok(Some(Streamed::Unordered {
+                    destination: planner.destination_unordered
+                        || planner.lookup.unordered()
+                        || self.same_storage_service(),
+                }));
             }
             // The planner stops with the workers when the copy is cancelled.
             Err(error) => return Err(copied.err().unwrap_or(error)),
@@ -705,6 +720,8 @@ struct Planner {
     queued: usize,
     /// The destination could not be listed: every key gets its HEAD.
     unlisted: bool,
+    /// The destination listing returned keys out of byte order.
+    destination_unordered: bool,
 }
 
 impl Planner {
@@ -736,6 +753,7 @@ impl Planner {
             first_prune: None,
             queued: 0,
             unlisted: false,
+            destination_unordered: false,
         })
     }
 
@@ -897,8 +915,11 @@ impl Planner {
     /// deletes nothing.
     fn destination_failed(&mut self, error: anyhow::Error) -> Result<()> {
         let engine = &self.engine;
+        if unordered(&error) {
+            self.destination_unordered = true;
+            return Err(error);
+        }
         if engine.cancelled.load(Relaxed)
-            || unordered(&error)
             || error
                 .downcast_ref::<client::RequestFailure>()
                 .is_some_and(client::RequestFailure::region_mismatch)

@@ -78,6 +78,11 @@ impl Lookup {
         !matches!(self.state, State::Waiting)
     }
 
+    /// Whether the destination returned keys out of byte order.
+    pub(super) fn unordered(&self) -> bool {
+        matches!(&self.state, State::Following(follower) if follower.unordered)
+    }
+
     /// Jobs to wait for before beginning, unless the plan ends first: as
     /// many as the lookup's request is worth making for.
     pub(super) fn least(&self) -> usize {
@@ -308,6 +313,7 @@ pub(super) struct Follower {
     shortfall: usize,
     pages: usize,
     stopped: bool,
+    unordered: bool,
 }
 
 impl Follower {
@@ -323,6 +329,7 @@ impl Follower {
             shortfall: 0,
             pages: 0,
             stopped: false,
+            unordered: false,
         }
     }
 
@@ -423,6 +430,7 @@ impl Follower {
                 // about the keys around it; stop or restart the copy so
                 // earlier decisions made from this order cannot stand.
                 self.stopped = true;
+                self.unordered = true;
                 return Err(Stopped::Fatal(Misordered.into()));
             }
             self.saved = 0;
