@@ -7,17 +7,16 @@
 /// A group of AWS regions with its own accounts and its own bucket names: a
 /// name is one bucket throughout a partition and another bucket in the next,
 /// and no request copies from one partition to another.
-///
-/// Partitions are told apart by DNS suffix. AWS GovCloud (US) is a partition
-/// of its own that shares `amazonaws.com` with the commercial regions, and
-/// counts with them here: taking two partitions for one only makes a check
-/// for overlapping keys refuse more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Partition {
-    /// `amazonaws.com`.
+    /// Commercial AWS (`amazonaws.com`, non-GovCloud regions).
     Standard,
-    /// `amazonaws.com.cn`.
+    /// AWS GovCloud (US) (`amazonaws.com`, `us-gov-*` regions).
+    GovCloud,
+    /// AWS China (`amazonaws.com.cn`, `cn-*` regions).
     China,
+    /// AWS European Sovereign Cloud (`amazonaws.eu`, `eusc-*` regions).
+    EuropeanSovereign,
 }
 
 impl Partition {
@@ -25,6 +24,10 @@ impl Partition {
     pub(crate) fn of_region(region: &str) -> Self {
         if region.starts_with("cn-") {
             Self::China
+        } else if region.starts_with("us-gov-") {
+            Self::GovCloud
+        } else if region.starts_with("eusc-") {
+            Self::EuropeanSovereign
         } else {
             Self::Standard
         }
@@ -55,8 +58,21 @@ pub(crate) struct Endpoint {
 pub(crate) fn endpoint(host: &str) -> Option<Endpoint> {
     let labels: Vec<&str> = host.split('.').collect();
     let (rest, partition) = match labels.as_slice() {
-        [rest @ .., "amazonaws", "com"] => (rest, Partition::Standard),
+        [rest @ .., "amazonaws", "com"] => {
+            let gov = rest
+                .iter()
+                .any(|l| l.starts_with("us-gov-") || l.starts_with("s3-us-gov-"));
+            (
+                rest,
+                if gov {
+                    Partition::GovCloud
+                } else {
+                    Partition::Standard
+                },
+            )
+        }
         [rest @ .., "amazonaws", "com", "cn"] => (rest, Partition::China),
+        [rest @ .., "amazonaws", "eu"] => (rest, Partition::EuropeanSovereign),
         _ => return None,
     };
     let interface = |endpoint: &str, r: &str| endpoint.starts_with("vpce-") && region(r);
@@ -81,14 +97,12 @@ pub(crate) fn endpoint(host: &str) -> Option<Endpoint> {
     })
 }
 
-/// Whether a host label is written as a region name is, such as `us-east-1`
-/// or `us-gov-west-1`.
+/// Whether a host label is written as a region name is, such as `us-east-1`,
+/// `us-gov-west-1`, or `eusc-de-east-1`.
 fn region(label: &str) -> bool {
-    label
-        .split('-')
-        .next()
-        .is_some_and(|area| area.len() == 2 && area.bytes().all(|b| b.is_ascii_lowercase()))
-        && label.len() > 3
+    label.split('-').next().is_some_and(|area| {
+        (area.len() == 2 && area.bytes().all(|b| b.is_ascii_lowercase())) || area == "eusc"
+    }) && label.len() > 3
         && label
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -102,14 +116,21 @@ mod tests {
 
     #[test]
     fn hosts_name_their_partition_and_whether_they_serve_general_purpose_buckets() {
-        use Partition::{China, Standard};
+        use Partition::{China, EuropeanSovereign, GovCloud, Standard};
         for (host, partition, general_purpose) in [
             ("s3.amazonaws.com", Standard, true),
             ("s3-external-1.amazonaws.com", Standard, true),
             ("s3.us-west-2.amazonaws.com", Standard, true),
             ("s3-us-west-2.amazonaws.com", Standard, true),
             ("s3.dualstack.eu-central-1.amazonaws.com", Standard, true),
-            ("s3-fips.us-gov-west-1.amazonaws.com", Standard, true),
+            ("s3-fips.us-gov-west-1.amazonaws.com", GovCloud, true),
+            ("s3.us-gov-east-1.amazonaws.com", GovCloud, true),
+            ("s3-us-gov-west-1.amazonaws.com", GovCloud, true),
+            (
+                "bucket.vpce-1a2b3c4d-5e6f.s3.us-gov-west-1.vpce.amazonaws.com",
+                GovCloud,
+                true,
+            ),
             ("s3-fips.dualstack.us-east-1.amazonaws.com", Standard, true),
             (
                 "bucket.vpce-1a2b3c4d-5e6f.s3.us-east-1.vpce.amazonaws.com",
@@ -121,6 +142,17 @@ mod tests {
             (
                 "bucket.vpce-1a2b3c4d-5e6f.s3.cn-north-1.vpce.amazonaws.com.cn",
                 China,
+                true,
+            ),
+            ("s3.eusc-de-east-1.amazonaws.eu", EuropeanSovereign, true),
+            (
+                "s3.dualstack.eusc-de-east-1.amazonaws.eu",
+                EuropeanSovereign,
+                true,
+            ),
+            (
+                "bucket.vpce-1a2b3c4d-5e6f.s3.eusc-de-east-1.vpce.amazonaws.eu",
+                EuropeanSovereign,
                 true,
             ),
             // S3, but not a path-style base for general purpose buckets.
@@ -187,7 +219,13 @@ mod tests {
     fn a_region_names_its_partition() {
         assert_eq!(Partition::of_region("cn-north-1"), Partition::China);
         assert_eq!(Partition::of_region("cn-northwest-1"), Partition::China);
-        for region in ["us-east-1", "eu-central-1", "us-gov-west-1", "auto", ""] {
+        assert_eq!(Partition::of_region("us-gov-west-1"), Partition::GovCloud);
+        assert_eq!(Partition::of_region("us-gov-east-1"), Partition::GovCloud);
+        assert_eq!(
+            Partition::of_region("eusc-de-east-1"),
+            Partition::EuropeanSovereign
+        );
+        for region in ["us-east-1", "eu-central-1", "auto", ""] {
             assert_eq!(
                 Partition::of_region(region),
                 Partition::Standard,

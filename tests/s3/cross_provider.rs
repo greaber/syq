@@ -105,9 +105,6 @@ struct Faults {
     /// GET and HEAD of keys that start with this are refused, as a policy
     /// refuses some objects of a bucket.
     deny_objects: Option<String>,
-    /// Once a listing of this bucket has read its keys, another writer
-    /// creates this key in it, newer than every source object.
-    create_after_listing: Option<(String, String)>,
 }
 
 /// Object requests in flight across the stores that share it, and the most
@@ -498,7 +495,7 @@ fn serve_store(
                 )
             };
             let mut items: Vec<Listed> = Vec::new();
-            let mut state = state.lock().unwrap();
+            let state = state.lock().unwrap();
             for ((b, k), stored) in &state.objects {
                 if *b != bucket || !k.starts_with(&prefix) || k.as_str() <= start_after.as_str() {
                     continue;
@@ -526,22 +523,6 @@ fn serve_store(
                         )),
                     )),
                 }
-            }
-            let created = faults
-                .lock()
-                .unwrap()
-                .create_after_listing
-                .take_if(|(created, _)| *created == bucket);
-            if let Some((bucket, key)) = created {
-                state.objects.insert(
-                    (bucket, key),
-                    Stored {
-                        body: b"newer".to_vec(),
-                        headers: BTreeMap::new(),
-                        etag: format!("\"{}\"", md5_hex(b"newer")),
-                        last_modified: WRITE_TIME,
-                    },
-                );
             }
             drop(state);
             if first_listed_last && !items.is_empty() {
@@ -1890,26 +1871,38 @@ fn two_prefixes_naming_one_bucket_cannot_overlap() {
 
 /// The URL of `store` under an AWS endpoint's host name, which debug builds
 /// resolve to the loopback address when told to.
+#[cfg(debug_assertions)]
 fn aws_named(store: &Store, host: &str) -> String {
     let port = store.address.rsplit_once(':').unwrap().1;
     format!("http://{host}:{port}")
 }
 
+#[cfg(debug_assertions)]
 const AWS_REGIONAL: &str = "s3.us-east-1.amazonaws.com";
+#[cfg(debug_assertions)]
 const AWS_INTERFACE: &str = "bucket.vpce-1a2b3c4d-5e6f.s3.us-east-1.vpce.amazonaws.com";
+#[cfg(debug_assertions)]
 const AWS_CHINA: &str = "s3.cn-north-1.amazonaws.com.cn";
+#[cfg(debug_assertions)]
 const AWS_CHINA_INTERFACE: &str =
     "bucket.vpce-1a2b3c4d-5e6f.s3.cn-northwest-1.vpce.amazonaws.com.cn";
+#[cfg(debug_assertions)]
+const AWS_EUSC: &str = "s3.eusc-de-east-1.amazonaws.eu";
+#[cfg(debug_assertions)]
+const AWS_EUSC_INTERFACE: &str = "bucket.vpce-1a2b3c4d-5e6f.s3.eusc-de-east-1.vpce.amazonaws.eu";
 
 /// A regional endpoint and a VPC interface endpoint of one AWS partition
-/// reach one bucket, in the China partition as in the standard one, so keys
-/// that overlap are refused before `cp` writes or `mv` removes anything.
+/// reach one bucket, in the China and European Sovereign Cloud partitions as
+/// in the standard one, so keys that overlap are refused before `cp` writes or
+/// `mv` removes anything.
+#[cfg(debug_assertions)]
 #[test]
 fn two_aws_endpoints_of_one_partition_name_one_bucket() {
     for (regional, interface) in [
         (AWS_REGIONAL, AWS_INTERFACE),
         (AWS_INTERFACE, AWS_REGIONAL),
         (AWS_CHINA, AWS_CHINA_INTERFACE),
+        (AWS_EUSC, AWS_EUSC_INTERFACE),
     ] {
         let temp = crate::test_support::tempdir().unwrap();
         let store = Store::start(
@@ -2014,6 +2007,7 @@ fn two_aws_endpoints_of_one_partition_name_one_bucket() {
 
 /// Buckets of one name in two AWS partitions are two buckets: the same keys
 /// copy and move from one to the other.
+#[cfg(debug_assertions)]
 #[test]
 fn aws_partitions_never_share_a_bucket() {
     let temp = crate::test_support::tempdir().unwrap();

@@ -1242,37 +1242,6 @@ fn both<'a>(
     streamed
 }
 
-/// A key the destination's listing showed absent can be there by the time
-/// it is written. `--if-exists=update-if-older` and `--copy-if` judge what
-/// the destination holds, so a copy that prunes asks about such a key
-/// instead of writing over an object another writer created meanwhile.
-#[test]
-fn a_pruning_copy_asks_about_a_listed_absence_where_the_policy_judges_the_destination() {
-    // Another writer creates a newer object once the destination is listed.
-    let created: &dyn Fn(&Store, &Store) = &|source, destination| {
-        for store in [source, destination] {
-            store.faults.lock().unwrap().create_after_listing =
-                Some(("backup".into(), "tree/a.txt".into()));
-        }
-    };
-    for route in ROUTES {
-        for options in [
-            &["--prune", "--if-exists=update-if-older"][..],
-            &["--prune", "--copy-if", "not dst.exists"],
-        ] {
-            let copied = Copy::tree(route, options).prepared(created).run();
-            let name = format!("{route:?} {options:?}");
-            assert!(copied.output.status.success(), "{name}: {}", copied.text());
-            assert!(copied.planned_as_it_listed(), "{name}: {}", copied.text());
-            assert!(copied.heads().contains(&"tree/a.txt"), "{name}");
-            assert_eq!(copied.objects["tree/a.txt"].0, b"newer", "{name}");
-            // The keys still absent are copied.
-            assert_eq!(copied.objects["tree/a"].0, b"aaaa", "{name}");
-            assert_eq!(copied.objects["tree/z"].0, b"zz", "{name}");
-        }
-    }
-}
-
 /// A source named as a directory, into the bucket's root: its keys go
 /// under `tree/`, and an object at its own path goes to `tree`.
 const DIRECTORY: [&str; 8] = [

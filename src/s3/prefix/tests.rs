@@ -475,7 +475,27 @@ fn aws_endpoints_reach_one_service_within_a_partition() {
         (
             at(REGIONAL),
             at("https://s3-fips.us-gov-west-1.amazonaws.com"),
+            false,
+        ),
+        (
+            signing("us-gov-west-1"),
+            at("https://s3-fips.us-gov-west-1.amazonaws.com"),
             true,
+        ),
+        (
+            at("https://s3.us-gov-east-1.amazonaws.com"),
+            at("https://s3-fips.us-gov-west-1.amazonaws.com"),
+            true,
+        ),
+        (
+            signing("eusc-de-east-1"),
+            at("https://s3.eusc-de-east-1.amazonaws.eu"),
+            true,
+        ),
+        (
+            at(REGIONAL),
+            at("https://s3.eusc-de-east-1.amazonaws.eu"),
+            false,
         ),
         (
             at(REGIONAL),

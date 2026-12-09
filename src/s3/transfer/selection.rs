@@ -79,47 +79,50 @@ pub(super) fn judge(
     path: &str,
     target: &str,
 ) -> Result<Judged> {
-    let (mut expression_path, mut expression_destination_path) = (String::new(), String::new());
-    if expressions.active() {
-        expression_destination_path = path
-            .strip_prefix(target)
-            .and_then(|s| s.strip_prefix('/'))
-            .filter(|s| !s.is_empty())
-            .unwrap_or(if target.is_empty() {
-                path
-            } else {
-                path.rsplit('/').next().unwrap_or(path)
-            })
-            .to_owned();
-        // Directory markers use the same path spelling as filesystem
-        // directories.
-        let key = if source.directory {
-            source.key.trim_end_matches('/')
-        } else {
-            source.key
-        };
-        expression_path = match named {
-            Named::Mapping { base: "" } => key.to_owned(),
-            Named::Mapping { base } => key
-                .strip_prefix(base)
-                .and_then(|s| s.strip_prefix('/'))
-                .context("mapped S3 source is outside its base")?
-                .to_owned(),
-            Named::Selector { key: selector } => {
-                let relative = if selector.is_empty() {
-                    key
-                } else {
-                    key.strip_prefix(selector)
-                        .and_then(|s| s.strip_prefix('/'))
-                        .unwrap_or("")
-                };
-                String::from_utf8(
-                    crate::expression::source_path(selector.as_bytes(), relative.as_bytes())
-                        .to_vec(),
-                )?
-            }
-        };
+    if !expressions.active() {
+        return Ok(Judged {
+            expression_path: String::new(),
+            expression_destination_path: String::new(),
+            selected: Some(true),
+            refused: false,
+        });
     }
+    let expression_destination_path = path
+        .strip_prefix(target)
+        .and_then(|s| s.strip_prefix('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if target.is_empty() {
+            path
+        } else {
+            path.rsplit('/').next().unwrap_or(path)
+        })
+        .to_owned();
+    // Directory markers use the same path spelling as filesystem directories.
+    let key = if source.directory {
+        source.key.trim_end_matches('/')
+    } else {
+        source.key
+    };
+    let expression_path = match named {
+        Named::Mapping { base: "" } => key.to_owned(),
+        Named::Mapping { base } => key
+            .strip_prefix(base)
+            .and_then(|s| s.strip_prefix('/'))
+            .context("mapped S3 source is outside its base")?
+            .to_owned(),
+        Named::Selector { key: selector } => {
+            let relative = if selector.is_empty() {
+                key
+            } else {
+                key.strip_prefix(selector)
+                    .and_then(|s| s.strip_prefix('/'))
+                    .unwrap_or("")
+            };
+            String::from_utf8(
+                crate::expression::source_path(selector.as_bytes(), relative.as_bytes()).to_vec(),
+            )?
+        }
+    };
     let read = source.read.map(Object::expression_file);
     let facts = read.as_ref().map_or(
         Facts::S3Listing {
