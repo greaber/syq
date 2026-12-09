@@ -223,6 +223,19 @@ By default, a new `--into` directory, and any missing directory above an
 `--into` or `--as` target, gets the mode `mkdir` would give it: `0777` limited
 by the umask on the destination.
 
+### Set-ID bits of replaced files
+
+When syq replaces an existing file, as it does by default when it updates
+one, the new file keeps the old file's setuid bit only if it ends with the
+same owner, and its setgid bit only if it ends with the same group. When root
+updates another account's file, for example, the file becomes root's and
+loses its setuid bit. Either bit is kept only on ext2, ext3, ext4, XFS, Btrfs,
+tmpfs, overlayfs, ZFS and F2FS on Linux, and on APFS and HFS+ volumes on macOS
+that are not set to ignore ownership. On NFS, FUSE, SMB and other filesystems
+a replaced file loses both bits, because the owners syq sees there may not be
+the real ones. Inside a Linux user namespace, an owner or group the namespace
+does not map, shown as `nobody` (usually ID 65534), never counts as the same.
+
 ### ACLs and extended attributes
 
 `acls` copies POSIX ACLs on Linux and native ACLs on macOS, and refuses to copy
@@ -263,6 +276,23 @@ owner permission and restore it afterwards, as `syq rsync` does by default.
 A [restricted copy](../remote-reference.md#limits-and-unsupported-options)
 with `--if-exists=keep` is the exception: it does not widen the existing
 directories the copy includes, so the changes in them still fail.
+
+## Snapshot links
+
+With [`--link-dest`](../copy-files.md#make-a-snapshot-from-an-earlier-copy),
+a regular file in the earlier snapshot is hard-linked into the new one when
+its size, modification time and the metadata the copy asks for match the
+source. Syq copies the file instead when the snapshot file needs different
+permissions or other requested metadata, has extended attributes or macOS
+file flags that a new copy wouldn't get, or lacks a security label a new copy
+would get. Attributes your account can't read, such as `trusted.*` attributes
+without root, aren't compared. With a local source, syq also copies a
+snapshot file that is the source file itself rather than linking it.
+
+A symlink in a `--link-dest` path is followed only with `--follow-dst` or
+`--follow`, as in the destination path, and symlinks inside the earlier
+snapshot are never followed. `--prune` refuses to run when a `--link-dest`
+directory is inside the directory it would prune.
 
 ## File descriptors
 

@@ -26,12 +26,12 @@
 # Reference
 
 - [Command reference](commands/index.md)
-  - [syq diff](commands/diff.md)
-  - [syq manifest](commands/manifest.md)
   - [cp](commands/cp.md)
   - [mv](commands/mv.md)
   - [rm](commands/rm.md)
   - [clean-partials](commands/clean-partials.md)
+  - [diff](commands/diff.md)
+  - [manifest](commands/manifest.md)
   - [find](commands/find.md)
   - [ls](commands/ls.md)
   - [map](commands/map.md)

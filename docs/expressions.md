@@ -78,10 +78,11 @@ Keys must be quoted literals. A missing value is `null`, and the two
 filesystem attributes on S3, to S3 attributes on filesystems, and to S3
 directory entries. An empty attribute or tag value still counts as present.
 Filesystem attribute names are the ones the system itself shows: on macOS,
-an attribute copied from Linux as `user.label` is named `label`.
-An attribute read runs only if evaluation reaches it. Each S3 object needs
-at most one HEAD for metadata (`s3:GetObject`) and one tagging request for
-tags (`s3:GetObjectTagging`), even when a filter checks multiple keys.
+an attribute copied from Linux as `user.label` is named `label`. Syq reads an
+attribute only when evaluation reaches it, so put cheaper conditions first.
+Each S3 object needs at most one HEAD for metadata (`s3:GetObject`) and one
+tagging request for tags (`s3:GetObjectTagging`), even when a filter checks
+multiple keys.
 
 ## Fields
 

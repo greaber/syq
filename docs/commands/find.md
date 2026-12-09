@@ -22,9 +22,9 @@ in it as level 1; [`syq ls`](ls.md) is `syq find --depth 1`. Symlinks inside
 directories are listed, never followed; `--follow` follows symlinks only in
 the paths you give.
 
-By default, output streams while the listing runs. Entries in one directory come in byte
-order on filesystems; on S3, entries from different directories arrive in no
-particular order. A nonzero exit status means the listing is incomplete. An
+By default, output streams while the listing runs. Entries in one directory
+come in byte order on filesystems; on S3, entries from different directories
+arrive in no particular order. A nonzero exit status means the listing is incomplete. An
 entry that can't be read is reported on stderr and skipped, and the listing
 goes on and fails at its end; a `PATH` that doesn't exist fails the command
 before anything prints.
@@ -36,12 +36,12 @@ prints the 20 largest files and keeps only 20 matches in memory.
 `--limit 0` checks the search roots and prints nothing.
 
 Sort by `path`, `name`, `size`, `mtime`, or `depth`. The default direction is
-ascending. Names and paths use raw byte order. Ties use ascending path
-order in either direction. If an S3 object and directory share that path and
-sort key, the directory prints first. Size uses the listed file size, and time uses
-filesystem modification time or S3 Last-Modified. Missing values sort first
-in ascending order and last in descending order. Depth counts direct
-children and individually named files as level 1.
+ascending. Names and paths use raw byte order, and ties use ascending path
+order in either direction; if an S3 object and directory share that path and
+sort key, the directory prints first. Size uses the listed file size, and
+time uses the filesystem modification time or S3 Last-Modified. Missing
+values sort first in ascending order and last in descending order. Depth
+counts direct children and individually named files as level 1.
 
 ## Output
 

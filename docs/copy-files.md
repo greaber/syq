@@ -25,13 +25,10 @@ arguments.
 syq cp https://example.org/data.csv --as data.csv
 ```
 
-Use `--into DIR` to keep the filename from the URL. Syq follows up to ten
-HTTP(S) redirects and refuses a redirect from HTTPS to HTTP. It checks the
-advertised length before publishing the file. When the server supplies a strong
-ETag or a Last-Modified time on HEAD, syq uses it to request the same
-representation on GET. A Last-Modified time on GET becomes the file's timestamp.
-A file the download replaces keeps its permissions, except set-ID bits.
-HTTP URLs are read-only. To copy a local path that starts with `http://` or
+Use `--into DIR` to keep the filename from the URL. The file gets the
+server's Last-Modified time, and a file the download replaces keeps its
+permissions, except set-ID bits. Syq follows up to ten redirects, but refuses
+one from HTTPS to HTTP. To copy a local path that starts with `http://` or
 `https://`, write it as `./http://…` or `./https://…`.
 
 ## See where files go
@@ -169,9 +166,9 @@ update only older ones, choose another policy with `--if-exists`:
 | `update-if-older` | Keep newer destinations; otherwise update differing contents |
 
 By default, a file counts as unchanged when its size and modification time
-match. Use [`--compare`](#check-file-contents) to choose another comparison. `error-if-different` compares
-contents before rejecting a file whose time differs, so it accepts identical
-files, except between S3 buckets (see
+match. Use [`--compare`](#check-file-contents) to choose another comparison.
+`error-if-different` compares contents before rejecting a file whose time
+differs, so it accepts identical files, except between S3 buckets (see
 [Copies between S3 buckets](object-storage.md#copies-between-s3-buckets)).
 `--as-new` and `--into-new` check only the destination you name; `--if-exists`
 applies to every entry the copy writes.
@@ -218,31 +215,27 @@ block size and controlled comparisons.
 syq cp --srcs-in project --into snapshots/today --link-dest=snapshots/yesterday
 ```
 
-For each file the copy needs to create or replace, syq looks for the same
-destination-relative name in the earlier snapshot. Relative `--link-dest`
-directories start at your current working directory. Supply up to 20 in the
-order syq should try them. A missing directory stops the copy. A symlink in a `--link-dest` path is followed only
-with `--follow-dst` or `--follow`, as in the destination path. Syq never
-follows symlinks inside the earlier snapshot.
+For each file the copy would create or replace, syq looks for the same name
+in the earlier snapshot, and hard-links a regular file whose size,
+modification time and requested metadata match instead of copying it. Add
+`--compare hash` to check the contents before sharing a file. Treat
+hard-linked snapshots as read-only: editing a shared file through either name
+changes both.
 
-A regular file with the same size, modification time and required metadata
-can be hardlinked into the new snapshot. Add `--compare hash` to check the contents
-before sharing a file. Treat hardlinked snapshots as read-only. Editing a
-shared file through either name changes both. When a snapshot file needs
-different permissions or other requested metadata, has extended attributes or
-macOS file flags that a new copy wouldn't get, or lacks a security label a new copy
-would get, syq creates an independent file. Attributes your account can't
-read, such as `trusted.*` attributes without root, aren't compared. With a local source,
-syq checks that the snapshot file and the source are distinct. On Linux, add `--dedupe` to let
-a filesystem such as XFS or Btrfs share identical ranges of these independent
-files. If linking or extent sharing is unavailable, for example because the
-earlier snapshot is on another filesystem, the copy still finishes and says
-why it used more space. `--prune` refuses to run when a `--link-dest`
-directory is inside the directory it would prune.
+Relative `--link-dest` directories start at your current working directory.
+Supply up to 20, in the order syq should try them; a missing one stops the
+copy. A matching file whose permissions or other metadata must differ is
+copied instead of linked; on Linux, add `--dedupe` to let a filesystem such
+as XFS or Btrfs share identical ranges of such a copy with the earlier file.
+Where linking or sharing is unavailable, for example because the earlier
+snapshot is on another filesystem, the copy still finishes and says why it
+used more space.
 
 These options apply to named filesystem copies into a local destination,
 including copies from an SSH server. S3 copies, descriptor streams, remote
-destinations and `--in-place` do not support them.
+destinations and `--in-place` do not support them. See
+[Snapshot links](commands/cp.md#snapshot-links) for which files are linked
+and how symlinks in these paths are treated.
 
 ## Preview changes
 
@@ -424,19 +417,13 @@ By default, new and updated files get the source's modification time. New
 files also get the source's read, write and execute permissions, limited by
 the umask or the directory's default ACL; existing files and directories keep
 theirs. The exception is the setuid and setgid bits of a file syq replaces, as
-it does by default when it updates one, which are checked separately: the new
-file keeps the setuid bit only if it ends with the same owner, and the setgid
-bit only if it ends with the same group. When root updates another account's
-file, for example, the file becomes root's and loses its setuid bit. Either bit
-is kept only on ext2, ext3, ext4, XFS, Btrfs, tmpfs, overlayfs, ZFS and F2FS on
-Linux, and on APFS and HFS+ volumes on macOS that are not set to ignore
-ownership. On NFS, FUSE, SMB and other filesystems a replaced file loses both
-bits, because the owners syq sees there may not be the real ones. Inside a
-Linux user namespace, an owner or group the namespace does not map, shown as
-`nobody` (usually ID 65534), never counts as the same. Files whose contents
-already match keep all their metadata, so if their times differ, they can be
-read again on every run; add `--copy-metadata=mtime` (alias `times`) to make
-the times match.
+it does by default when it updates one: the new file keeps the setuid bit
+only if it ends with the same owner, and the setgid bit only if it ends with
+the same group, and on some filesystems it loses both (see
+[Set-ID bits of replaced files](commands/cp.md#set-id-bits-of-replaced-files)).
+Files whose contents already match keep all their metadata, so if their times
+differ, they can be read again on every run; add `--copy-metadata=mtime`
+(alias `times`) to make the times match.
 
 To preserve more, choose what to copy, as with rsync's options:
 

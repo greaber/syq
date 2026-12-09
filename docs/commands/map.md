@@ -117,8 +117,7 @@ example `--include kind,size,mtime`. `size` and `mtime` (the modification time
 in Unix seconds) appear only on regular files. For an S3 source, `mtime` is the
 time syq stored with the object, if any, and `s3_last_modified` is S3's own
 time. `map` never downloads S3 objects, but requesting `kind` or `mtime` reads
-each object's metadata. On an AWS general purpose bucket it
-[lists the prefix in parallel](../object-storage.md#listing-large-prefixes).
+each object's metadata.
 
 `--where` selects entries with [expressions](../expressions.md) as in `cp`, and
 likewise keeps every directory. It can test fields you did not include:

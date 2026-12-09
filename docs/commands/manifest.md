@@ -1,12 +1,11 @@
 # syq manifest
 
 Record a file or directory tree's names, sizes, and content digests in a
-portable manifest.
-The manifest is a local file. The tree can be local, on an SSH host, or in an
-S3 bucket. Give the tree's path after the manifest filename, or use the
-endpoint's current directory or bucket prefix. Restricted helper endpoints
-reject listing. Use `--follow` to resolve symlinks in paths you give.
-Symlinks found inside a tree are recorded by target.
+portable manifest, and check a tree against it later. The manifest is a local
+file. The tree can be local, on an SSH host, or in an S3 bucket. Give the
+tree's path after the manifest filename, or use the endpoint's current
+directory or bucket prefix. Use `--follow` to resolve symlinks in the paths
+you give; symlinks found inside a tree are recorded by target.
 
 ```sh
 syq manifest create photos.ndjson /archive/photos
@@ -89,7 +88,7 @@ syq manifest create [OPTIONS] <FILE> [PATH]
 Verification uses the digest algorithm recorded in the manifest. For S3 it
 can reuse a stored syq digest or an AWS full-object SHA-256. If another tool
 may have changed the bytes while copying syq's metadata, use `--compare rehash`
-to read the current bytes. See [object storage](../object-storage.md) for
+to read the current bytes. See [Use S3 storage](../object-storage.md) for
 named endpoints and their credentials.
 
 Verification reports `missing`, `extra`, `size-mismatch`, `hash-mismatch`,

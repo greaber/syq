@@ -3,10 +3,11 @@
 Syq has no configuration file of its own: it uses your SSH configuration for
 SSH and your AWS configuration for S3 (see
 [S3 options](object-storage.md#s3-options)), and `SYQ_S3_*` variables for
-[other storage services](object-storage.md#other-storage-services). Commands without an `--rsh`
-option, such as `syq rm`, `syq receiver`, and `syq persist`, as well as
-completion and [receiving](receive.md), always run your `ssh`, so put per-host
-keys, ports, and jump hosts in your SSH configuration.
+[other storage services](object-storage.md#other-storage-services). Commands
+without an `--rsh` option, such as `syq rm`, `syq receiver`, and
+`syq persist`, as well as completion and [receiving](receive.md), always run
+your `ssh`, so put per-host keys, ports, and jump hosts in your SSH
+configuration.
 
 ## Add options through the environment
 
@@ -18,10 +19,8 @@ SYQ_CP_OPTIONS='--resource-limits bandwidth=10M' ./nightly-backup.sh
 ```
 
 The value is split with shell-style quoting and inserted before the command's
-other arguments. The variables apply only to the command you run, not to
-`syq mv`, which runs its own copy and removal. When `syq mv` moves files
-between two servers, the copy it starts on one of them ignores that server's
-variables too.
+other arguments. The variables apply only to the command you run: `syq mv`
+ignores them, although it runs a copy and a removal of its own.
 
 <a id="choose-authorization-through-the-environment"></a>
 
