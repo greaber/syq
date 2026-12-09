@@ -1,11 +1,22 @@
-//! Source-only S3 mapping generation. Objects are read one page at a time; HEAD
-//! requests are needed only for selector disambiguation or requested metadata.
+//! Source-only S3 mapping generation. HEAD requests are needed only for
+//! selector disambiguation or requested metadata.
+//!
+//! Where the store documents that it lists keys in UTF-8 byte order
+//! (`listing::lists_in_byte_order`), a prefix is listed in ranges side by
+//! side ([`Listing`]) and its keys still arrive one after another in that
+//! order. Elsewhere its pages are read one at a time, each asked for with the
+//! continuation token of the one before.
+use super::listing::ordered::{Listing, Misordered, Object as Key};
 use super::{client, listing, local};
 use crate::cli::{Args, SourceSelection};
 use crate::native_map::{Emitter, Field, Options};
 use anyhow::{bail, Context, Result};
+use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use futures_util::{stream, StreamExt, TryStreamExt};
 use std::{collections::HashSet, io::Write, sync::Arc};
+
+/// Objects whose requested metadata is read at a time, ahead of the output.
+const LOOKUPS: usize = 32;
 
 pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Result<()> {
     let mut storage = args.storage.options.clone().expect("S3 map options");
@@ -29,21 +40,10 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
             let store = listing::S3 {
                 client: client.clone(),
                 bucket: &storage.bucket,
-                // `map` reads pages one by one and never divides a listing.
+                // Pages read here are read one by one. A listing in ranges
+                // is a `Listing`, which takes the bucket for itself.
                 divides: false,
             };
-            let mut emitter = Emitter {
-                out,
-                fields: &options.include,
-                policy: args.selection.expressions.clone(),
-            };
-            let mut claims = HashSet::new();
-            let details = options
-                .include
-                .iter()
-                .any(|field| matches!(field, Field::Kind | Field::Mtime));
-            let service_time = options.include.contains(&Field::S3LastModified)
-                || args.selection.expressions.uses_source_s3_time();
             // Check every selector before writing anything: a mapping cut
             // short by a later selector's error still reads as complete to
             // `syq cp --mapping -` when the shell ignores the producer's
@@ -81,12 +81,14 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                     } else {
                         format!("{key}/")
                     };
-                    let mut page = listing::engine::read(checked_store, &prefix, false, None).await?;
+                    let mut page =
+                        listing::engine::read(checked_store, &prefix, false, None).await?;
                     while page.entries.is_empty() {
                         let Some(token) = page.next.take() else {
                             bail!("S3 source prefix {key:?} contains no objects");
                         };
-                        page = listing::engine::read(checked_store, &prefix, false, Some(&token)).await?;
+                        page = listing::engine::read(checked_store, &prefix, false, Some(&token))
+                            .await?;
                     }
                     Ok::<_, anyhow::Error>(Checked::Prefix(prefix, Some(page)))
                 })
@@ -103,143 +105,512 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                 });
             }
             drop(checks);
-            for ((source, destination), checked) in
-                options.sources.iter().zip(destinations).zip(checked)
-            {
-                let source_path = local::key_path(&source.path)?;
-                let contents = source.selection == SourceSelection::Contents;
-                let (prefix, first) = match checked {
-                    Checked::Prefix(prefix, page) => (prefix, page),
-                    Checked::Object(output) => {
-                        let key = local::join(&base, &source_path);
-                        let size = u64::try_from(
-                            output
-                                .content_length()
-                                .context("S3 HEAD omitted Content-Length")?,
-                        )?;
-                        let object_time = output.last_modified().map(|time| (time.secs(), time.subsec_nanos()));
-                        let expression_path = crate::expression::source_path(&source.path, b"");
-                        let selected = args.selection.expressions.selects_known(
-                            crate::expression::Facts::S3Listing {
-                                size,
-                                directory_marker: client::is_directory_marker(&key, size),
-                                last_modified: object_time,
-                            }, expression_path)?;
-                        if selected == Some(false) { continue; }
-                        let object = (details || selected.is_none())
-                            .then(|| client::from_head(&key, &output)).transpose()?;
-                        if selected.is_none() && !args.selection.expressions.selects(
-                            &object.as_ref().expect("expression metadata").expression_file(), expression_path)? {
-                            continue;
-                        }
-                        emit(
-                            &mut emitter,
-                            &mut claims,
-                            &source.path,
-                            &destination,
-                            size,
-                            object.as_ref(),
-                            output.last_modified().map(|time| time.secs()),
-                            false,
-                        )?;
-                        continue;
+            let mut mapping = Mapping {
+                args,
+                options,
+                client: &client,
+                store: &store,
+                bucket: &storage.bucket,
+                concurrency: storage.concurrency.min(client::LISTING_REQUESTS),
+                base: &base,
+                destinations: &destinations,
+                emitter: Emitter {
+                    out,
+                    fields: &options.include,
+                    policy: args.selection.expressions.clone(),
+                },
+                written: 0,
+            };
+            let ordered =
+                listing::lists_in_byte_order(storage.endpoint.as_deref(), &storage.bucket);
+            match mapping.write(&mut checked, ordered).await {
+                Err(error) if ordered && misordered(&error) => {
+                    // The entries written came from a listing in ranges,
+                    // which may have passed over keys the store returned
+                    // out of order: nothing shows which.
+                    if mapping.written != 0 {
+                        bail!(
+                            "{} after {} mapping entries were written; the mapping is incomplete and must not be used",
+                            error.root_cause(),
+                            mapping.written
+                        );
                     }
-                };
-                let mut next_page = first;
-                let mut token: Option<String> = None;
-                loop {
-                    let page = match next_page.take() {
-                        Some(page) => page,
-                        None => listing::engine::read(&store, &prefix, false, token.as_deref()).await?,
-                    };
-                    for entry in &page.entries {
-                        if entry.key.ends_with('/') && !client::is_directory_marker(&entry.key, entry.size) {
-                            bail!("S3 object {:?} ends in '/' but is not a directory marker and cannot be represented as a mapping path", entry.key);
-                        }
-                    }
-                    let mut objects = stream::iter(
-                        page.entries.into_iter().filter(|entry| !(contents && entry.key == prefix)),
-                    ).map(|entry| {
-                        let client = &client;
-                        let bucket = &storage.bucket;
-                        let prefix = &prefix;
-                        let source_path = &source_path;
-                        let destination = &destination;
-                        async move {
-                            let suffix = entry.key.strip_prefix(prefix)
-                                .context("S3 listing returned a key outside the requested prefix")?;
-                            let marker = client::is_directory_marker(&entry.key, entry.size);
-                            let suffix = if marker { suffix.strip_suffix('/').unwrap_or(suffix) } else { suffix };
-                            let src = if contents { suffix.to_owned() } else { local::join(source_path, suffix) };
-                            let dst = local::join(std::str::from_utf8(destination)?, suffix);
-                            let object_time = entry.last_modified.filter(|_| service_time);
-                            let expression_path = crate::expression::source_path(source_path.as_bytes(), suffix.as_bytes());
-                            let selected = args.selection.expressions.selects_known(
-                                crate::expression::Facts::S3Listing { size: entry.size, directory_marker: marker, last_modified: object_time },
-                                expression_path)?;
-                            if selected == Some(false) { return Ok(None); }
-                            let object = if details || selected.is_none() {
-                                Some(client::head(client, bucket, &entry.key).await?
-                                    .context("S3 source disappeared during mapping generation")?)
-                            } else { None };
-                            if selected.is_none() && !args.selection.expressions.selects(
-                                &object.as_ref().expect("expression metadata").expression_file(), expression_path)? {
-                                return Ok(None);
-                            }
-                            Ok::<_, anyhow::Error>(Some((src, dst, entry.size, object, object_time, marker)))
-                        }
-                    }).buffered(32);
-                    while let Some(record) = objects.try_next().await? {
-                        let Some((src, dst, size, object, object_time, marker)) = record else { continue; };
-                        emit(&mut emitter, &mut claims, src.as_bytes(), dst.as_bytes(), size,
-                            object.as_ref(), object_time.map(|(s, _)| s), marker)?;
-                    }
-                    token = page.next;
-                    if token.is_none() {
-                        break;
-                    }
+                    crate::output::diagnostic!(
+                        "syq map: {}; listing one page after another instead",
+                        error.root_cause()
+                    );
+                    mapping.write(&mut checked, false).await
                 }
+                written => written,
             }
-            Ok(())
         })
 }
 
 /// What checking a selector found: the object it names, or its prefix and,
 /// when kept, the first nonempty listing page beneath it.
 enum Checked {
-    Object(Box<aws_sdk_s3::operation::head_object::HeadObjectOutput>),
+    Object(Box<HeadObjectOutput>),
     Prefix(String, Option<listing::engine::Page>),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit(
-    out: &mut Emitter<'_, impl Write>,
-    claims: &mut HashSet<Vec<u8>>,
-    src: &[u8],
-    dst: &[u8],
-    size: u64,
-    object: Option<&client::Object>,
-    object_time: Option<i64>,
-    marker: bool,
-) -> Result<()> {
-    crate::mapping::validate_manifest_path(src, "src")?;
-    crate::mapping::validate_manifest_path(dst, "dst")?;
-    if !claims.insert(dst.to_vec()) {
-        bail!(
-            "S3 objects map to the same destination {:?}",
-            String::from_utf8_lossy(dst)
-        );
+/// Whether a store listed keys out of byte order.
+fn misordered(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<Misordered>())
+}
+
+/// The keys under a selector's prefix, in the order the mapping lists them.
+enum Keys<'a> {
+    /// One page after another, each asked for with the token of the one
+    /// before.
+    Pages {
+        store: &'a listing::S3<'a>,
+        prefix: &'a str,
+        page: std::vec::IntoIter<listing::engine::Entry>,
+        /// Continues the listing. `None` with `more` asks for its first page.
+        token: Option<String>,
+        more: bool,
+    },
+    /// The first page, when checking the selector kept it, and then the
+    /// keys after it from ranges listed side by side, in byte order.
+    Ordered {
+        page: std::vec::IntoIter<listing::engine::Entry>,
+        rest: Option<Listing>,
+    },
+}
+
+impl Keys<'_> {
+    async fn next(&mut self) -> Result<Option<Key>> {
+        let key = |entry: listing::engine::Entry| Key {
+            key: entry.key,
+            size: entry.size,
+            last_modified: entry.last_modified,
+        };
+        match self {
+            Self::Pages {
+                store,
+                prefix,
+                page,
+                token,
+                more,
+            } => loop {
+                if let Some(entry) = page.next() {
+                    return Ok(Some(key(entry)));
+                }
+                if !*more {
+                    return Ok(None);
+                }
+                let next = listing::engine::read(*store, prefix, false, token.as_deref()).await?;
+                *token = next.next;
+                *more = token.is_some();
+                *page = next.entries.into_iter();
+            },
+            Self::Ordered { page, rest } => match page.next() {
+                Some(entry) => Ok(Some(key(entry))),
+                None => match rest {
+                    Some(listing) => listing.next().await,
+                    None => Ok(None),
+                },
+            },
+        }
     }
-    let kind = object
-        .map(|object| object.kind().as_str())
-        .or(marker.then_some("dir"));
-    let mtime = object.and_then(|object| object.metadata.as_ref().map(|m| m.mtime));
-    out.entry(
-        src,
-        dst,
-        kind,
-        (!marker).then_some(size),
-        mtime,
-        object_time,
-    )
+}
+
+/// Destination paths already written that a later key could repeat: an
+/// object and the directory marker of the same name map to one path.
+enum Claims {
+    /// Every path written, for keys that come in no one order.
+    All(HashSet<Vec<u8>>),
+    /// The paths beneath one prefix that start the key the listing is at,
+    /// each starting the next. In byte order every key that starts with
+    /// another follows it before any other key, so these are all that a
+    /// later key can repeat, however many keys the prefix holds.
+    Ordered(Vec<String>),
+}
+
+impl Claims {
+    /// Claim `dst` for the key `relative` of the selector's prefix, whose
+    /// path beneath the prefix is `path`. False when it is already claimed.
+    fn claim(&mut self, relative: &str, path: &str, dst: &[u8]) -> bool {
+        match self {
+            Self::All(claimed) => claimed.insert(dst.to_vec()),
+            Self::Ordered(claimed) => {
+                while claimed
+                    .last()
+                    .is_some_and(|earlier| !relative.starts_with(earlier.as_str()))
+                {
+                    claimed.pop();
+                }
+                if claimed.iter().any(|earlier| earlier == path) {
+                    return false;
+                }
+                claimed.push(path.to_owned());
+                true
+            }
+        }
+    }
+}
+
+/// One selected object on its way to the output.
+struct Record {
+    /// The key and path beneath the selector's prefix.
+    relative: String,
+    path: String,
+    src: Vec<u8>,
+    dst: Vec<u8>,
+    size: u64,
+    object: Option<client::Object>,
+    object_time: Option<(i64, u32)>,
+    marker: bool,
+}
+
+struct Mapping<'a, W> {
+    args: &'a Args,
+    options: &'a Options,
+    client: &'a aws_sdk_s3::Client,
+    store: &'a listing::S3<'a>,
+    bucket: &'a str,
+    /// The most listing requests at a time.
+    concurrency: usize,
+    base: &'a str,
+    destinations: &'a [Vec<u8>],
+    emitter: Emitter<'a, W>,
+    /// Entries written so far.
+    written: u64,
+}
+
+impl<W: Write> Mapping<'_, W> {
+    /// Write every selector's entries. `ordered` lists prefixes in ranges
+    /// side by side, and fails with [`Misordered`] if the store returns keys
+    /// out of byte order.
+    async fn write(&mut self, checked: &mut [Checked], ordered: bool) -> Result<()> {
+        let options = self.options;
+        // One prefix listed in byte order needs only the paths that start
+        // the key it is at.
+        let mut claims = if ordered && matches!(checked, [Checked::Prefix(..)]) {
+            Claims::Ordered(Vec::new())
+        } else {
+            Claims::All(HashSet::new())
+        };
+        let destinations = self.destinations;
+        for ((source, destination), checked) in options
+            .sources
+            .iter()
+            .zip(destinations)
+            .zip(checked.iter_mut())
+        {
+            match checked {
+                Checked::Object(output) => {
+                    self.object(source, destination, output, &mut claims)?
+                }
+                Checked::Prefix(prefix, first) => {
+                    let first = first.take();
+                    self.prefix(source, destination, prefix, first, ordered, &mut claims)
+                        .await?
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the entry of a selector that names one object.
+    fn object(
+        &mut self,
+        source: &crate::native_map::Source,
+        destination: &[u8],
+        output: &HeadObjectOutput,
+        claims: &mut Claims,
+    ) -> Result<()> {
+        let expressions = &self.args.selection.expressions;
+        let key = local::join(self.base, &local::key_path(&source.path)?);
+        let size = u64::try_from(
+            output
+                .content_length()
+                .context("S3 HEAD omitted Content-Length")?,
+        )?;
+        let object_time = output
+            .last_modified()
+            .map(|time| (time.secs(), time.subsec_nanos()));
+        let expression_path = crate::expression::source_path(&source.path, b"");
+        let selected = expressions.selects_known(
+            crate::expression::Facts::S3Listing {
+                size,
+                directory_marker: client::is_directory_marker(&key, size),
+                last_modified: object_time,
+            },
+            expression_path,
+        )?;
+        if selected == Some(false) {
+            return Ok(());
+        }
+        let object = (self.details() || selected.is_none())
+            .then(|| client::from_head(&key, output))
+            .transpose()?;
+        if selected.is_none()
+            && !expressions.selects(
+                &object
+                    .as_ref()
+                    .expect("expression metadata")
+                    .expression_file(),
+                expression_path,
+            )?
+        {
+            return Ok(());
+        }
+        self.emit(
+            claims,
+            Record {
+                relative: String::new(),
+                path: String::new(),
+                src: source.path.clone(),
+                dst: destination.to_vec(),
+                size,
+                object,
+                object_time,
+                marker: false,
+            },
+        )
+    }
+
+    /// Whether the mapping includes fields that only a HEAD shows.
+    fn details(&self) -> bool {
+        self.options
+            .include
+            .iter()
+            .any(|field| matches!(field, Field::Kind | Field::Mtime))
+    }
+
+    /// Write the entries of everything under a selector's prefix. `first`
+    /// is its first nonempty page, when checking the selector kept it.
+    async fn prefix(
+        &mut self,
+        source: &crate::native_map::Source,
+        destination: &[u8],
+        prefix: &str,
+        first: Option<listing::engine::Page>,
+        ordered: bool,
+        claims: &mut Claims,
+    ) -> Result<()> {
+        let (args, client, bucket) = (self.args, self.client, self.bucket);
+        let details = self.details();
+        let service_time = self.options.include.contains(&Field::S3LastModified)
+            || args.selection.expressions.uses_source_s3_time();
+        let source_path = local::key_path(&source.path)?;
+        let destination = std::str::from_utf8(destination)?;
+        let contents = source.selection == SourceSelection::Contents;
+        let keys = if ordered {
+            // A page read by itself shows the store's order too. The
+            // listing goes on after its last key, which the listing's first
+            // request names; a page that ended the prefix needs none.
+            let after = match &first {
+                Some(page) => {
+                    if !page
+                        .entries
+                        .windows(2)
+                        .all(|pair| pair[0].key < pair[1].key)
+                    {
+                        return Err(Misordered.into());
+                    }
+                    page.entries.last().map(|entry| entry.key.clone())
+                }
+                None => None,
+            };
+            let rest = first
+                .as_ref()
+                .is_none_or(|page| page.next.is_some())
+                .then(|| {
+                    Listing::start(
+                        client.clone(),
+                        bucket.to_owned(),
+                        true,
+                        prefix.to_owned(),
+                        after,
+                        self.concurrency,
+                    )
+                });
+            Keys::Ordered {
+                page: first.map(|page| page.entries).unwrap_or_default().into_iter(),
+                rest,
+            }
+        } else {
+            let (entries, token, more) = match first {
+                Some(page) => {
+                    let more = page.next.is_some();
+                    (page.entries, page.next, more)
+                }
+                None => (Vec::new(), None, true),
+            };
+            Keys::Pages {
+                store: self.store,
+                prefix,
+                page: entries.into_iter(),
+                token,
+                more,
+            }
+        };
+        // A key that cannot be a mapping path ends the listing where it is
+        // met, before any request for the keys after it.
+        let keys = stream::try_unfold(keys, |mut keys| async move {
+            let Some(key) = keys.next().await? else {
+                return Ok(None);
+            };
+            if key.key.ends_with('/') && !client::is_directory_marker(&key.key, key.size) {
+                bail!("S3 object {:?} ends in '/' but is not a directory marker and cannot be represented as a mapping path", key.key);
+            }
+            Ok::<_, anyhow::Error>(Some((key, keys)))
+        });
+        let source_path = &source_path;
+        let records = keys
+            .map(|entry| async move {
+                let entry = entry?;
+                let marker = client::is_directory_marker(&entry.key, entry.size);
+                if contents && entry.key == prefix {
+                    return Ok(None);
+                }
+                let relative = entry
+                    .key
+                    .strip_prefix(prefix)
+                    .context("S3 listing returned a key outside the requested prefix")?;
+                let suffix = if marker {
+                    relative.strip_suffix('/').unwrap_or(relative)
+                } else {
+                    relative
+                };
+                let src = if contents {
+                    suffix.to_owned()
+                } else {
+                    local::join(source_path, suffix)
+                };
+                let dst = local::join(destination, suffix);
+                let object_time = entry.last_modified.filter(|_| service_time);
+                let expression_path =
+                    crate::expression::source_path(source_path.as_bytes(), suffix.as_bytes());
+                let selected = args.selection.expressions.selects_known(
+                    crate::expression::Facts::S3Listing {
+                        size: entry.size,
+                        directory_marker: marker,
+                        last_modified: object_time,
+                    },
+                    expression_path,
+                )?;
+                if selected == Some(false) {
+                    return Ok(None);
+                }
+                let object = if details || selected.is_none() {
+                    Some(
+                        client::head(client, bucket, &entry.key)
+                            .await?
+                            .context("S3 source disappeared during mapping generation")?,
+                    )
+                } else {
+                    None
+                };
+                if selected.is_none()
+                    && !args.selection.expressions.selects(
+                        &object
+                            .as_ref()
+                            .expect("expression metadata")
+                            .expression_file(),
+                        expression_path,
+                    )?
+                {
+                    return Ok(None);
+                }
+                Ok::<_, anyhow::Error>(Some(Record {
+                    path: suffix.to_owned(),
+                    relative: relative.to_owned(),
+                    src: src.into_bytes(),
+                    dst: dst.into_bytes(),
+                    size: entry.size,
+                    object,
+                    object_time,
+                    marker,
+                }))
+            })
+            .buffered(LOOKUPS);
+        let mut records = std::pin::pin!(records);
+        while let Some(record) = records.try_next().await? {
+            if let Some(record) = record {
+                self.emit(claims, record)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, claims: &mut Claims, record: Record) -> Result<()> {
+        let (src, dst) = (record.src.as_slice(), record.dst.as_slice());
+        crate::mapping::validate_manifest_path(src, "src")?;
+        crate::mapping::validate_manifest_path(dst, "dst")?;
+        if !claims.claim(&record.relative, &record.path, dst) {
+            bail!(
+                "S3 objects map to the same destination {:?}",
+                String::from_utf8_lossy(dst)
+            );
+        }
+        let object = record.object.as_ref();
+        let kind = object
+            .map(|object| object.kind().as_str())
+            .or(record.marker.then_some("dir"));
+        let mtime = object.and_then(|object| object.metadata.as_ref().map(|m| m.mtime));
+        self.emitter.entry(
+            src,
+            dst,
+            kind,
+            (!record.marker).then_some(record.size),
+            mtime,
+            record.object_time.map(|(seconds, _)| seconds),
+        )?;
+        self.written += 1;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Claims;
+
+    /// The paths a listing in byte order has to remember are those that
+    /// start the key it is at: an object, and later its name's marker.
+    #[test]
+    fn ordered_claims_find_an_object_and_its_marker_in_byte_order() {
+        let mut ordered = Claims::Ordered(Vec::new());
+        let mut all = Claims::All(Default::default());
+        // In byte order: `a`, `a-b`, `a.txt`, `a/`, `a/b`, `a/b/`, `b`.
+        for (relative, path, new) in [
+            ("a", "a", true),
+            ("a-b", "a-b", true),
+            ("a.txt", "a.txt", true),
+            ("a/", "a", false),
+            ("a/b", "a/b", true),
+            ("a/b/", "a/b", false),
+            ("b", "b", true),
+            ("c/", "c", true),
+            ("c/d", "c/d", true),
+        ] {
+            assert_eq!(ordered.claim(relative, path, path.as_bytes()), new, "{relative}");
+            assert_eq!(all.claim(relative, path, path.as_bytes()), new, "{relative}");
+        }
+        // Only the claims that start the last key are still held.
+        let Claims::Ordered(held) = ordered else {
+            unreachable!()
+        };
+        assert_eq!(held, ["c", "c/d"]);
+    }
+
+    /// However many keys a prefix holds, the claims held are those of the
+    /// key's own ancestors.
+    #[test]
+    fn ordered_claims_stay_bounded() {
+        let mut claims = Claims::Ordered(Vec::new());
+        let mut most = 0;
+        for directory in 0..200 {
+            for file in 0..200 {
+                let key = format!("d{directory:03}/f{file:03}");
+                assert!(claims.claim(&key, &key, key.as_bytes()));
+                if let Claims::Ordered(held) = &claims {
+                    most = most.max(held.len());
+                }
+            }
+        }
+        assert_eq!(most, 1);
+    }
 }
