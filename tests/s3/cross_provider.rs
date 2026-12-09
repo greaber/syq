@@ -102,6 +102,9 @@ struct Faults {
     any_access_key: bool,
     /// Reads of objects wait, to answer or to fail, until this is set.
     hold_reads: Option<Arc<AtomicBool>>,
+    /// GET and HEAD of keys that start with this are refused, as a policy
+    /// refuses some objects of a bucket.
+    deny_objects: Option<String>,
 }
 
 /// Object requests in flight across the stores that share it, and the most
@@ -389,6 +392,20 @@ fn serve_store(
         concurrency.most.fetch_max(now, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(40));
         concurrency.current.fetch_sub(1, Ordering::SeqCst);
+    }
+    let denied = faults.lock().unwrap().deny_objects.clone();
+    if matches!(method.as_str(), "GET" | "HEAD")
+        && query.keys().all(|name| name == "x-id")
+        && denied.is_some_and(|prefix| key.starts_with(&prefix))
+    {
+        reply(
+            &mut socket,
+            403,
+            &[],
+            b"<Error><Code>AccessDenied</Code></Error>",
+            method == "HEAD",
+        );
+        return;
     }
     let not_found = |socket: &mut TcpStream| {
         reply(

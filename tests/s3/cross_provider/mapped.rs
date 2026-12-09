@@ -344,12 +344,15 @@ fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping() {
             );
             let entries = ordered.stdout.iter().filter(|&&b| b == b'\n').count();
             assert_eq!(entries, objects.len(), "{selector:?}");
-            // The listing goes on after its first page's last key, and a
-            // long one starts ranges ahead, each after a directory's name.
-            assert!(!starts.is_empty(), "{selector:?}");
+            // The listing goes on with its first page's continuation
+            // token, and a long one starts ranges ahead, each after a
+            // directory's name: never after a key it has read.
+            assert!(
+                starts.iter().all(|start| start.ends_with('/')),
+                "{starts:?}"
+            );
             if objects.len() == 12_000 {
-                let ranges = starts.iter().filter(|start| start.ends_with('/')).count();
-                assert!(ranges >= 2, "{ranges} ranges: {starts:?}");
+                assert!(starts.len() >= 2, "{starts:?}");
             }
         }
     }
@@ -433,6 +436,34 @@ fn map_falls_back_before_it_writes_and_fails_after() {
         "{text}"
     );
     assert!(!text.contains("listing one page after another instead"));
+
+    // Four keys in pages of three: the first page is in order, and the
+    // first key comes behind its continuation token. A listing that went
+    // on after the first page's last key would never be given it, and
+    // would write a mapping without it.
+    let few: Vec<(String, Vec<u8>)> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|name| (format!("tree/{name}"), b"x".to_vec()))
+        .collect();
+    let ends = Ends::new(Route::Relay, temp.path(), &seeds(&few), &[]);
+    {
+        let mut faults = ends.source.faults.lock().unwrap();
+        faults.first_listed_last = true;
+        faults.page_size = Some(3);
+    }
+    let output = ends.map(&["--srcs-in", "tree"]);
+    assert!(!output.status.success(), "{}", output_text(&output));
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        text.contains(
+            "S3 listing returned keys out of UTF-8 byte order after 3 mapping entries were written"
+        ),
+        "{text}"
+    );
+    assert!(!ends
+        .asked_of_source()
+        .iter()
+        .any(|request| request.query.contains_key("start-after")));
 }
 
 #[test]
@@ -720,15 +751,9 @@ fn a_source_that_refuses_the_copy_stops_it_after_its_first_objects() {
             .map(|index| sized(&format!("f{index:04}"), 1))
             .collect();
         std::fs::write(temp.path().join("mapping.ndjson"), &mapping).unwrap();
-        // The source's key is not the one it accepts. One service refuses
-        // a listing of the destination too, which stops the copy at once:
-        // `--if-exists=keep` asks about each key instead.
-        let options: &[&str] = match route {
-            Route::Relay => &[],
-            Route::Server => &["--if-exists=keep"],
-        };
+        // The source's key is not the one it accepts.
         let refused = |mapping: &str| {
-            ends.copy(mapping, options)
+            ends.copy(mapping, &[])
                 .env(
                     "SYQ_S3_ACCESS_KEY_ID",
                     "src=another-key|dst=destination-key",
@@ -739,25 +764,153 @@ fn a_source_that_refuses_the_copy_stops_it_after_its_first_objects() {
         let output = refused("mapping.ndjson");
         let text = output_text(&output);
         assert!(!output.status.success(), "{route:?}: {text}");
-        assert!(
-            text.contains("storage refused each of the first 32 objects the copy tried and none was copied, so the copy stopped without trying the rest of the mapping"),
-            "{route:?}: {text}"
-        );
+        assert!(ends.copied().is_empty());
         // Far fewer objects were tried than the mapping names.
         let tried = text.matches("S3 tree/f").count();
-        assert!((32..1000).contains(&tried), "{route:?}: {tried} tried");
-        assert!(ends.copied().is_empty());
+        assert!(tried < 1000, "{route:?}: {tried} tried");
+        match route {
+            // The first reads say that the key is not one the source
+            // knows: the 32, and those that were in flight with them.
+            Route::Relay => {
+                assert!(
+                    text.contains("storage refused the credentials, region or bucket for each of the first 32 objects the copy tried and none was copied, so the copy stopped without trying the rest of the mapping"),
+                    "{text}"
+                );
+                assert!(tried >= 32, "{tried} tried");
+            }
+            // One service refuses the listing of the destination, before
+            // any object.
+            Route::Server => assert!(text.contains("InvalidAccessKeyId"), "{text}"),
+        }
 
         // A mapping of fewer objects than that fails each of them.
-        let few: String = (0..5)
-            .map(|index| sized(&format!("f{index:04}"), 1))
+        if route == Route::Relay {
+            let few: String = (0..5)
+                .map(|index| sized(&format!("f{index:04}"), 1))
+                .collect();
+            std::fs::write(temp.path().join("few.ndjson"), few).unwrap();
+            let output = refused("few.ndjson");
+            let text = output_text(&output);
+            assert_eq!(output.status.code(), Some(23), "{text}");
+            assert_eq!(text.matches("S3 tree/f").count(), 5, "{text}");
+            assert!(ends.copied().is_empty());
+        }
+    }
+}
+
+#[test]
+fn objects_refused_one_by_one_do_not_stop_the_copy_of_the_others() {
+    let temp = crate::test_support::tempdir().unwrap();
+    for route in ROUTES {
+        // A policy denies every object under `secret/`, as it would deny
+        // objects under a key the caller may not use, or answer for missing
+        // ones that the caller may not list.
+        let mut objects: Vec<(String, Vec<u8>)> = (0..60)
+            .map(|index| (format!("tree/secret/f{index:02}"), b"x".to_vec()))
             .collect();
-        std::fs::write(temp.path().join("few.ndjson"), few).unwrap();
-        let output = refused("few.ndjson");
+        objects.extend(
+            FILES
+                .iter()
+                .map(|(_, key, body, _)| ((*key).to_owned(), body.to_vec())),
+        );
+        let ends = Ends::new(route, temp.path(), &seeds(&objects), &[]);
+        ends.source.faults.lock().unwrap().deny_objects = Some("tree/secret/".into());
+        let mapping: String = (0..60)
+            .map(|index| sized(&format!("secret/f{index:02}"), 1))
+            .collect::<String>()
+            + &sizes();
+        // One object at a time, so that the 60 refusals come first.
+        let output = ends.cp(&mapping, false, &["--performance-tuning=s3-requests=1"]);
         let text = output_text(&output);
         assert_eq!(output.status.code(), Some(23), "{route:?}: {text}");
-        assert_eq!(text.matches("S3 tree/f").count(), 5, "{route:?}: {text}");
-        assert!(ends.copied().is_empty());
+        assert_eq!(
+            text.matches("S3 tree/secret/f").count(),
+            60,
+            "{route:?}: {text}"
+        );
+        assert!(!text.contains("storage refused"), "{route:?}: {text}");
+        assert_eq!(ends.copied(), files_copied(), "{route:?}");
+    }
+}
+
+#[test]
+fn a_filter_on_the_time_of_an_entry_without_one_asks_the_source() {
+    let temp = crate::test_support::tempdir().unwrap();
+    for route in ROUTES {
+        for filter in ["--where", "--copy-if"] {
+            for (expression, copied) in [
+                ("src.s3_last_modified is not null", true),
+                ("src.s3_last_modified is null", false),
+                (
+                    "src.s3_last_modified < timestamp('2030-01-01T00:00:00Z')",
+                    true,
+                ),
+            ] {
+                // The mapping gives sizes, and no S3 time.
+                let ends = Ends::new(route, temp.path(), FILES, &[]);
+                let output = ends.cp(&sizes(), false, &[filter, expression]);
+                let case = format!("{route:?} {filter} {expression}");
+                assert!(output.status.success(), "{case}: {}", output_text(&output));
+                let expected = if copied {
+                    files_copied()
+                } else {
+                    BTreeMap::new()
+                };
+                assert_eq!(ends.copied(), expected, "{case}");
+                // Each object was asked about: its entry does not say.
+                assert_eq!(heads(&ends.asked_of_source()).len(), SIZES.len(), "{case}");
+            }
+        }
+        // An entry that gives the time is planned from it: one it rules
+        // out costs no request.
+        let ends = Ends::new(route, temp.path(), FILES, &[]);
+        let timed: String = SIZES
+            .iter()
+            .map(|(path, size)| {
+                line(
+                    path,
+                    serde_json::json!({"size": size, "s3_last_modified": 1735689600}),
+                )
+            })
+            .collect();
+        let old = "src.s3_last_modified < timestamp('2020-01-01T00:00:00Z')";
+        let output = ends.cp(&timed, false, &["--where", old]);
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert!(ends.copied().is_empty(), "{route:?}");
+        assert!(ends.asked_of_source().is_empty(), "{route:?}");
+    }
+}
+
+#[test]
+fn a_path_that_became_a_directory_is_copied_as_its_marker() {
+    let temp = crate::test_support::tempdir().unwrap();
+    for route in ROUTES {
+        for (options, marker) in [
+            (&[][..], true),
+            (&["--s3-directory-markers=none"][..], false),
+        ] {
+            // The mapping gives `z` a file's size; it is a directory now.
+            let ends = Ends::new(route, temp.path(), FILES, &[]);
+            ends.source.remove("data", "tree/z");
+            ends.source.put("data", "tree/z/", b"");
+            let output = ends.cp(&sizes(), false, options);
+            let case = format!("{route:?} {options:?}");
+            assert!(output.status.success(), "{case}: {}", output_text(&output));
+            let mut expected = files_copied();
+            expected.remove("tree/z");
+            if marker {
+                expected.insert("tree/z/".into(), (Vec::new(), false));
+            }
+            assert_eq!(ends.copied(), expected, "{case}");
+        }
+        // Neither an object nor a marker: the entry fails, and the others
+        // copy.
+        let ends = Ends::new(route, temp.path(), FILES, &[]);
+        ends.source.remove("data", "tree/z");
+        let output = ends.cp(&sizes(), false, &[]);
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        assert!(output_text(&output).contains("S3 tree/z: "), "{route:?}");
+        assert_eq!(ends.copied().len(), SIZES.len() - 1, "{route:?}");
     }
 }
 
@@ -980,7 +1133,7 @@ fn a_long_mapping_from_standard_input_is_checked_as_it_arrives() {
 }
 
 #[test]
-fn a_file_with_something_beneath_it_and_one_bucket_read_and_written_are_refused() {
+fn a_file_with_something_beneath_it_is_refused() {
     let temp = crate::test_support::tempdir().unwrap();
     // `a` is a file, and the mapping's last entry is copied beneath its
     // path.
@@ -1019,30 +1172,90 @@ fn a_file_with_something_beneath_it_and_one_bucket_read_and_written_are_refused(
             );
         }
     }
-    // One bucket of one service: a key that is read is not written, and
-    // nothing is copied.
+}
+
+#[test]
+fn one_bucket_is_planned_as_it_is_read_only_where_no_key_is_both_read_and_written() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let within = |ends: &Ends, mapping: &str, from: &str, into: &str| {
+        std::fs::write(temp.path().join("mapping.ndjson"), mapping).unwrap();
+        ends.command()
+            .env(WINDOW, "8")
+            .args(["cp", "--no-progress", "--from", "src://data", "-C", from])
+            .args(["--mapping", "mapping.ndjson", "--to", "src://data"])
+            .args(["--into", into])
+            .capture_output()
+            .unwrap()
+    };
+    // Source and destination paths that lie apart share no key.
     let ends = Ends::new(Route::Server, temp.path(), FILES, &[]);
-    std::fs::write(
-        temp.path().join("mapping.ndjson"),
-        entry("a", "moved/a", serde_json::json!({"size": 4}))
-            + &entry("z", "a", serde_json::json!({"size": 2})),
-    )
-    .unwrap();
-    let output = ends
-        .command()
-        .args(["cp", "--no-progress", "--from", "src://data", "-C", "tree"])
-        .args(["--mapping", "mapping.ndjson", "--to", "src://data"])
-        .args(["--into", "tree"])
-        .capture_output()
-        .unwrap();
-    let text = output_text(&output);
-    assert!(!output.status.success(), "{text}");
-    assert!(
-        text.contains("S3 source and destination paths overlap in the same bucket"),
-        "{text}"
+    let output = within(&ends, &sizes(), "tree", "copy");
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(planned_as_it_read(&output));
+    assert_eq!(
+        ends.source.object("data", "copy/a.txt").unwrap().body,
+        b"alpha"
     );
-    assert!(ends.source.object("data", "tree/moved/a").is_none());
-    assert_eq!(ends.source.object("data", "tree/a").unwrap().body, b"aaaa");
+    assert_eq!(ends.source.keys("data").len(), FILES.len() + SIZES.len());
+
+    // Paths that are one, or lie one in the other, may: the whole mapping
+    // is checked first, however long it is. Here one key is written by the
+    // first entry and read by the last, far more entries apart than a copy
+    // that plans as it reads looks back over.
+    for (from, into, first, last, objects) in [
+        (
+            "all",
+            "all",
+            ("v1/x", "v2/x"),
+            ("v2/x", "v3/x"),
+            ["all/v1/x", "all/v2/x", "all/filler"],
+        ),
+        (
+            "all",
+            "all/in",
+            ("x", "v2"),
+            ("in/v2", "v3"),
+            ["all/x", "all/in/v2", "all/filler"],
+        ),
+        (
+            "all/in",
+            "all",
+            ("x", "in/v2"),
+            ("v2", "v3"),
+            ["all/in/x", "all/in/v2", "all/in/filler"],
+        ),
+    ] {
+        let stored: Vec<Seed<'_>> = objects
+            .iter()
+            .map(|key| ("data", *key, &b"old"[..], &[][..]))
+            .collect();
+        let ends = Ends::new(Route::Server, temp.path(), &stored, &[]);
+        let before = ends.source.keys("data");
+        let filler: String = (0..40)
+            .map(|index| {
+                entry(
+                    "filler",
+                    &format!("fill/{index:02}"),
+                    serde_json::json!({"size": 3}),
+                )
+            })
+            .collect();
+        let mapping = entry(first.0, first.1, serde_json::json!({"size": 3}))
+            + &filler
+            + &entry(last.0, last.1, serde_json::json!({"size": 3}));
+        let output = within(&ends, &mapping, from, into);
+        let text = output_text(&output);
+        let case = format!("{from} {into}");
+        assert!(!output.status.success(), "{case}: {text}");
+        assert!(!planned_as_it_read(&output), "{case}");
+        assert!(
+            text.contains("S3 source and destination paths overlap in the same bucket"),
+            "{case}: {text}"
+        );
+        // Nothing was written: every object is as it was.
+        assert_eq!(ends.source.keys("data"), before, "{case}");
+        assert!(!ends.source.log().iter().any(Request::writes), "{case}");
+    }
 }
 
 #[test]
@@ -1121,90 +1334,113 @@ fn the_mapping_is_read_no_further_ahead_than_the_copy_has_room_for() {
 #[test]
 fn a_multipart_upload_goes_on_in_a_rerun_of_the_mapping() {
     const PART: usize = 5 * 1024 * 1024;
-    let temp = crate::test_support::tempdir().unwrap();
     let big = big();
-    let ends = Ends {
-        route: Route::Relay,
-        temp: temp.path().to_owned(),
-        source: source_store(&big),
-        destination: Store::start("destination-key", &[]),
-    };
-    std::fs::write(
-        temp.path().join("mapping.ndjson"),
-        sized("big.bin", BIG as u64) + &sized("a.txt", 5),
-    )
-    .unwrap();
-    let copy = || {
-        let mut command = ends.command();
-        command
-            .args(["cp", "--no-progress", "--from", "src://data", "-C", "logs"])
-            .args(["--mapping", "mapping.ndjson", "--to", "dst://backup"])
-            .args(["--into", "logs"])
-            .args(["--performance-tuning", "s3-part-size=5M"]);
-        command
-    };
-    // Interrupted once the destination has the first part, while the read
-    // of the second waits out a throttle.
-    ends.source.faults.lock().unwrap().throttle_range_from = Some(PART);
-    let (status, text, _) = interrupt(
-        copy().env("SYQ_S3_RETRIES", "src=3|dst=0"),
-        temp.path(),
-        || {
-            ends.destination
-                .log()
-                .iter()
-                .any(|r| r.query.get("partNumber").is_some_and(|n| n == "1"))
-                && ends.source.log().iter().any(|r| {
-                    r.headers
-                        .get("range")
-                        .is_some_and(|range| range.starts_with("bytes=5242880-"))
-                })
-        },
-    );
-    assert!(!status.success(), "{text}");
-    assert!(text.contains("rerun the command to continue"), "{text}");
-    assert_eq!(ends.destination.state.lock().unwrap().uploads.len(), 1);
-    assert_eq!(databases(temp.path()).len(), 1);
-    ends.source.faults.lock().unwrap().throttle_range_from = None;
-    ends.clear_logs();
+    // The rerun's mapping gives the object's size, or one from before the
+    // object was what it is: of one request, or of parts cut elsewhere.
+    for rerun_size in [BIG as u64, 1, PART as u64 + 1] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let ends = Ends {
+            route: Route::Relay,
+            temp: temp.path().to_owned(),
+            source: source_store(&big),
+            destination: Store::start("destination-key", &[]),
+        };
+        let mapping = |size: u64| {
+            std::fs::write(
+                temp.path().join("mapping.ndjson"),
+                sized("big.bin", size) + &sized("a.txt", 5),
+            )
+            .unwrap();
+        };
+        let copy = || {
+            let mut command = ends.command();
+            command
+                .args(["cp", "--no-progress", "--from", "src://data", "-C", "logs"])
+                .args(["--mapping", "mapping.ndjson", "--to", "dst://backup"])
+                .args(["--into", "logs"])
+                .args(["--performance-tuning", "s3-part-size=5M"]);
+            command
+        };
+        // Interrupted once the destination has the first part, while the
+        // read of the second waits out a throttle.
+        mapping(BIG as u64);
+        ends.source.faults.lock().unwrap().throttle_range_from = Some(PART);
+        let (status, text, _) = interrupt(
+            copy().env("SYQ_S3_RETRIES", "src=3|dst=0"),
+            temp.path(),
+            || {
+                ends.destination
+                    .log()
+                    .iter()
+                    .any(|r| r.query.get("partNumber").is_some_and(|n| n == "1"))
+                    && ends.source.log().iter().any(|r| {
+                        r.headers
+                            .get("range")
+                            .is_some_and(|range| range.starts_with("bytes=5242880-"))
+                    })
+            },
+        );
+        assert!(!status.success(), "{text}");
+        assert!(text.contains("rerun the command to continue"), "{text}");
+        assert_eq!(ends.destination.state.lock().unwrap().uploads.len(), 1);
+        assert_eq!(databases(temp.path()).len(), 1);
+        ends.source.faults.lock().unwrap().throttle_range_from = None;
+        ends.clear_logs();
 
-    let output = copy().capture_output().unwrap();
-    assert!(output.status.success(), "{}", output_text(&output));
-    assert!(planned_as_it_read(&output));
-    assert!(
-        ends.destination
-            .object("backup", "logs/big.bin")
-            .unwrap()
-            .body
-            == big
-    );
-    assert_eq!(
-        ends.destination
-            .object("backup", "logs/a.txt")
-            .unwrap()
-            .body,
-        b"alpha"
-    );
-    // The upload goes on: no other begins, and the first part is neither
-    // read nor written again.
-    let log = ends.destination.log();
-    assert!(
-        !log.iter()
-            .any(|r| r.method == "POST" && r.query.contains_key("uploads")),
-        "{log:?}"
-    );
-    let mut parts: Vec<&str> = log
-        .iter()
-        .filter(|r| r.method == "PUT")
-        .filter_map(|r| r.query.get("partNumber").map(String::as_str))
-        .collect();
-    parts.sort_unstable();
-    assert_eq!(parts, ["2", "3"]);
-    assert!(!ends.source.log().iter().any(|r| r
-        .headers
-        .get("range")
-        .is_some_and(|range| range.starts_with("bytes=0-"))));
-    assert!(ends.destination.state.lock().unwrap().uploads.is_empty());
+        mapping(rerun_size);
+        let output = copy().capture_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{rerun_size}: {}",
+            output_text(&output)
+        );
+        assert!(planned_as_it_read(&output));
+        assert!(
+            ends.destination
+                .object("backup", "logs/big.bin")
+                .unwrap()
+                .body
+                == big,
+            "{rerun_size}"
+        );
+        assert_eq!(
+            ends.destination
+                .object("backup", "logs/a.txt")
+                .unwrap()
+                .body,
+            b"alpha"
+        );
+        // The upload goes on, whatever size the mapping gave: it is not
+        // aborted, no other begins, and the first part is neither read
+        // nor written again.
+        let log = ends.destination.log();
+        assert!(
+            !log.iter()
+                .any(|r| r.method == "POST" && r.query.contains_key("uploads")),
+            "{rerun_size}: {log:?}"
+        );
+        let mut parts: Vec<&str> = log
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .filter_map(|r| r.query.get("partNumber").map(String::as_str))
+            .collect();
+        parts.sort_unstable();
+        assert_eq!(parts, ["2", "3"], "{rerun_size}");
+        assert!(
+            !ends.source.log().iter().any(|r| r
+                .headers
+                .get("range")
+                .is_some_and(|range| range.starts_with("bytes=0-"))),
+            "{rerun_size}"
+        );
+        let state = ends.destination.state.lock().unwrap();
+        assert!(
+            state.aborted.is_empty(),
+            "{rerun_size}: {:?}",
+            state.aborted
+        );
+        assert!(state.uploads.is_empty(), "{rerun_size}");
+    }
 }
 
 #[test]
@@ -1253,5 +1489,21 @@ fn an_entry_with_metadata_is_copied_with_it_and_reported_with_it() {
             .unwrap();
         assert_eq!(record["metadata"]["mode"], 416, "{route:?}: {record}");
         assert_eq!(record["metadata"]["mtime"], 123, "{route:?}: {record}");
+
+        // An entry that fails when it is planned is reported with the
+        // metadata it asked for too.
+        let ends = Ends::new(route, temp.path(), FILES, &[]);
+        let mapping = line("absent", serde_json::json!({"metadata": {"mode": 416}}));
+        let output = ends.cp(&mapping, false, &["--results", "results.ndjson"]);
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        let results = std::fs::read_to_string(temp.path().join("results.ndjson")).unwrap();
+        std::fs::remove_file(temp.path().join("results.ndjson")).unwrap();
+        let record = results
+            .lines()
+            .map(|record| serde_json::from_str::<serde_json::Value>(record).unwrap())
+            .find(|record| record["dst"]["value"] == "tree/absent")
+            .unwrap();
+        assert_eq!(record["disposition"], "failed", "{route:?}: {record}");
+        assert_eq!(record["metadata"]["mode"], 416, "{route:?}: {record}");
     }
 }
