@@ -95,13 +95,18 @@ impl HttpConnector for Responses {
             .unwrap()
             .parse::<usize>()
             .unwrap();
-        assert_eq!(request.headers().get("if-match"), Some("\"fixture-v1\""));
+        assert_eq!(request.headers().get("if-match"), None);
         let mut requests = self.requests.lock().unwrap();
         requests.push((start, Instant::now()));
         let number = requests.len();
         drop(requests);
         let fault = self.fault;
         HttpConnectorFuture::new(async move {
+            if fault == "stalled-header" && number == 1 {
+                tokio::time::sleep(Duration::from_secs(70)).await;
+            } else if fault == "stalled-header-peers" && number == 1 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
             let mut response = HttpResponse::new(206.try_into().unwrap(), SdkBody::empty());
             if fault == "unreadable-metadata" {
                 let mut raw = response.try_into_http1x().unwrap();
@@ -111,17 +116,20 @@ impl HttpConnector for Responses {
                 );
                 response = HttpResponse::try_from(raw).unwrap();
             }
-            if fault == "changed" {
-                *response.status_mut() = 412.try_into().unwrap();
-                return Ok(response);
-            }
             if fault == "throttled" && number == 1 {
                 *response.status_mut() = 503.try_into().unwrap();
                 *response.body_mut() = SdkBody::from("<Error><Code>SlowDown</Code></Error>");
                 response.headers_mut().insert("x-amz-retry-after", "5000");
                 return Ok(response);
             }
-            response.headers_mut().insert("etag", "\"fixture-v1\"");
+            response.headers_mut().insert(
+                "etag",
+                if fault == "changed" {
+                    "\"fixture-v2\""
+                } else {
+                    "\"fixture-v1\""
+                },
+            );
             response
                 .headers_mut()
                 .insert("content-length", (size - start).to_string());
@@ -218,16 +226,22 @@ async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool,
     let path = RelativePath::new(b"destination").unwrap();
     let dropped = Arc::new(Mutex::new(None));
     let initial = if paced {
-        ByteStream::from(bytes.clone())
+        Some(ByteStream::from(bytes.clone()))
+    } else if matches!(fault, "stalled-header" | "stalled-header-peers") {
+        None
     } else {
         let mut body = Body::slow(&bytes, fault == "idle");
         if fault == "long-pause" {
             body.delay = Duration::from_secs(120);
             body.ready = Box::pin(tokio::time::sleep(Duration::from_secs(3600)));
+        } else if fault == "slow-trickle" {
+            body.delay = Duration::from_secs(30);
+            body.ready = Box::pin(tokio::time::sleep(Duration::from_secs(30)));
         }
         body.dropped = Some(dropped.clone());
-        ByteStream::new(SdkBody::from_body_1_x(body))
+        Some(ByteStream::new(SdkBody::from_body_1_x(body)))
     };
+    let started = Instant::now();
     let result = engine
         .download_single(
             &object,
@@ -235,22 +249,43 @@ async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool,
             &path,
             (&metadata, None, Default::default()),
             (None, None),
-            Some(initial),
+            initial,
             None,
         )
         .await;
+    let elapsed = started.elapsed();
     seed.await.unwrap();
     let failed = matches!(
         fault,
         "changed" | "corrupt" | "range" | "unreadable-metadata"
-    );
+    ) || (fault == "long-pause" && retries == 0);
     assert_eq!(result.is_err(), failed, "{fault}: {result:?}");
     if fault == "unreadable-metadata" {
         let message = format!("{:#}", result.as_ref().unwrap_err());
         assert!(message.contains("S3 GET failed"), "{message}");
         assert!(message.contains("Metadata"), "{message}");
     }
-    let expected_requests = if retries == 0 || !peers || paced || fault == "uniform" {
+    if fault == "stalled-header-peers" {
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "peer recovery should beat the header stall: {elapsed:?}"
+        );
+    } else if fault == "stalled-header" {
+        assert!(
+            elapsed >= client::BODY_IDLE_TIMEOUT && elapsed < Duration::from_secs(70),
+            "idle timeout should fire at 60s: {elapsed:?}"
+        );
+    } else if fault == "slow-trickle" {
+        assert!(
+            elapsed >= Duration::from_secs(1800),
+            "steady slow trickle must finish without timeout: {elapsed:?}"
+        );
+    }
+    let expected_requests = if matches!(fault, "stalled-header" | "stalled-header-peers") {
+        2
+    } else if fault == "long-pause" {
+        usize::from(retries > 0)
+    } else if retries == 0 || !peers || paced || matches!(fault, "uniform" | "slow-trickle") {
         0
     } else if matches!(fault, "truncated" | "throttled") {
         2
@@ -260,19 +295,27 @@ async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool,
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), expected_requests, "{fault}: {requests:?}");
     if let Some((offset, sent)) = requests.first() {
-        if fault == "idle" {
+        if matches!(
+            fault,
+            "idle" | "long-pause" | "stalled-header" | "stalled-header-peers"
+        ) {
             assert_eq!(*offset, 0);
         } else {
             assert!(*offset >= 16384, "{fault}: processed prefix fetched again");
         }
         // The first body is dropped by the recovery decision. The replacement
         // must not wait for the ordinary 100 ms transport-error backoff.
-        assert!(
-            *sent - dropped.lock().unwrap().unwrap() < Duration::from_millis(100),
-            "{fault}: delayed speculative restart"
-        );
+        if !matches!(
+            fault,
+            "long-pause" | "stalled-header" | "stalled-header-peers"
+        ) {
+            assert!(
+                *sent - dropped.lock().unwrap().unwrap() < Duration::from_millis(100),
+                "{fault}: delayed speculative restart"
+            );
+        }
     }
-    if requests.len() == 2 {
+    if requests.len() == 2 && !matches!(fault, "stalled-header" | "stalled-header-peers") {
         if fault == "throttled" {
             assert!(requests[1].1 - requests[0].1 >= Duration::from_secs(5));
         }
@@ -514,13 +557,28 @@ async fn uniformly_slow_or_retry_disabled_reads_are_not_restarted() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn downloads_without_peers_can_wait_through_long_pauses() {
-    copy("long-pause", 1, false, false).await;
-    copy("long-pause", 0, false, false).await;
+async fn stalled_download_without_peers_times_out_and_retries() {
+    for size in [SIZE, 256 * 1024] {
+        copy_sized(size, "long-pause", 1, false, false).await;
+        copy_sized(size, "long-pause", 0, false, false).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn direct_download_can_resume_after_a_long_pause_within_one_read() {
+async fn slow_download_making_steady_progress_can_take_hours() {
+    for size in [SIZE, 256 * 1024] {
+        copy_sized(size, "slow-trickle", 0, false, false).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_download_headers_recover_from_peers_and_timeout() {
+    copy("stalled-header-peers", 1, true, false).await;
+    copy("stalled-header", 1, false, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
     use std::os::unix::fs::FileExt;
     let dir = crate::test_support::tempdir().unwrap();
     let path = dir.path().join("large");
@@ -549,10 +607,11 @@ async fn direct_download_can_resume_after_a_long_pause_within_one_read() {
         mtime: 0,
     };
     let engine = super::buffer_tests::planning_engine(&["--s3-retries", "0"]);
-    let mut delayed = Body::slow(&bytes, true);
-    delayed.delay = Duration::from_secs(120);
-    delayed.ready = Box::pin(tokio::time::sleep(Duration::from_secs(3600)));
-    let body = ByteStream::new(SdkBody::from_body_1_x(delayed));
+    // 64 chunks of 1 KiB, 30s apart = 1920s inside one DIRECT_CHUNK read.
+    let mut steady = Body::slow(&bytes, false);
+    steady.delay = Duration::from_secs(30);
+    steady.ready = Box::pin(tokio::time::sleep(Duration::from_secs(30)));
+    let body = ByteStream::new(SdkBody::from_body_1_x(steady));
     let started = Instant::now();
     let hash = engine
         .download_fast_range(
@@ -567,7 +626,7 @@ async fn direct_download_can_resume_after_a_long_pause_within_one_read() {
         )
         .await
         .unwrap();
-    assert!(started.elapsed() >= Duration::from_secs(3600));
+    assert!(started.elapsed() >= Duration::from_secs(1800));
     output.finish().await.unwrap();
     let mut actual = vec![0; bytes.len()];
     file.read_exact_at(&mut actual, offset).unwrap();
@@ -576,6 +635,30 @@ async fn direct_download_can_resume_after_a_long_pause_within_one_read() {
         hash,
         Digest::hash_bytes(HashAlgorithm::Blake3, &bytes).value
     );
+
+    // A stalled direct-I/O read with no peers times out at BODY_IDLE_TIMEOUT.
+    let output = writer::Writer::with_readback(file.clone(), size, false).unwrap();
+    let mut stalled = Body::slow(&bytes, true);
+    stalled.delay = Duration::from_secs(120);
+    stalled.ready = Box::pin(tokio::time::sleep(Duration::from_secs(3600)));
+    let body = ByteStream::new(SdkBody::from_body_1_x(stalled));
+    let started = Instant::now();
+    let err = engine
+        .download_fast_range(
+            &object,
+            &output,
+            offset,
+            bytes.len() as u64,
+            Some(body),
+            None,
+            Some(HashAlgorithm::Blake3),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("stalled"), "{err:#}");
+    assert_eq!(started.elapsed(), client::BODY_IDLE_TIMEOUT);
+    output.finish().await.unwrap();
 }
 
 /// A GET that fails in a way no resend can fix, such as an expired storage
@@ -661,6 +744,102 @@ async fn permanent_get_failures_are_not_retried() {
             result.unwrap();
             assert_eq!(calls, 2);
             assert!(started.elapsed() >= Duration::from_millis(100));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn get_small_and_remote_hash_verify_etag_without_if_match_and_retry_stalls() {
+    #[derive(Debug, Clone)]
+    struct PinnedResponses {
+        mode: &'static str,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl HttpConnector for PinnedResponses {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            assert_eq!(request.headers().get("if-match"), None);
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mode = self.mode;
+            HttpConnectorFuture::ready(Ok({
+                let payload = b"target-bytes".to_vec();
+                let body = if mode == "stall" && call == 0 {
+                    let mut stalled = Body::slow(&payload, true);
+                    stalled.ready = Box::pin(tokio::time::sleep(Duration::from_secs(120)));
+                    SdkBody::from_body_1_x(stalled)
+                } else {
+                    SdkBody::from(payload.clone())
+                };
+                let mut response = HttpResponse::new(200.try_into().unwrap(), body);
+                response.headers_mut().insert(
+                    "etag",
+                    if mode == "etag-mismatch" {
+                        "\"other\""
+                    } else {
+                        "\"expected\""
+                    },
+                );
+                response
+                    .headers_mut()
+                    .insert("content-length", payload.len().to_string());
+                response
+            }))
+        }
+    }
+
+    let payload = b"target-bytes";
+    let object = Object {
+        key: "object".into(),
+        size: payload.len() as u64,
+        etag: "\"expected\"".into(),
+        version: None,
+        metadata: None,
+        checksums: Default::default(),
+        mtime: 0,
+    };
+
+    for mode in ["etag-mismatch", "stall"] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connector = PinnedResponses {
+            mode,
+            calls: calls.clone(),
+        };
+        let mut engine = super::buffer_tests::planning_engine(&["--s3-retries", "2"]);
+        engine.client = Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version_latest()
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    "test", "test", None, None, "fixture",
+                ))
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .http_client(http_client_fn(move |_, _| {
+                    SharedHttpConnector::new(connector.clone())
+                }))
+                .build(),
+        );
+
+        let small = engine.get_small(&object, None, None).await;
+        if mode == "etag-mismatch" {
+            assert!(small.is_err());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        } else {
+            assert_eq!(small.unwrap(), payload);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        }
+
+        calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        let hashed = engine.remote_hash_as(&object, HashAlgorithm::Blake3).await;
+        if mode == "etag-mismatch" {
+            assert!(hashed.is_err());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        } else {
+            assert_eq!(
+                hashed.unwrap(),
+                Digest::hash_bytes(HashAlgorithm::Blake3, payload).value
+            );
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
         }
     }
 }

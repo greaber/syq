@@ -63,8 +63,8 @@ impl Session {
                 .map_err(|e| e.into_service_error())
                 .context("inspect source object")?;
             client::check_version(plan.options.source_version.as_deref(), head.version_id())?;
-            let mut get = Unsigned::new("GET", &plan.key)
-                .header("if-match", head.e_tag().context("S3 HEAD omitted ETag")?);
+            head.e_tag().context("S3 HEAD omitted ETag")?;
+            let mut get = Unsigned::new("GET", &plan.key);
             // The reader names the same version; see `download`.
             if let Some(version) = plan.options.source_version.as_deref().or(head.version_id()) {
                 get = get.query("versionId", version);

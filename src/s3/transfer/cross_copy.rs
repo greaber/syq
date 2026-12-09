@@ -8,7 +8,7 @@
 //! An object of up to one part takes one GET and one PUT; its contents are
 //! hashed on the way, checked against a hash the source stores, and stored
 //! with the destination. A larger object is copied in parts: ranged GETs,
-//! each pinned to the ETag the first one returned with `If-Match`, feed
+//! each checking its response ETag against the first, feed
 //! UploadPart requests, and the parts pass through a hash of the whole
 //! contents in order when the source stores one to check.
 //!
@@ -190,7 +190,15 @@ pub(super) fn relay_metadata(
 /// failing as soon as it holds more.
 async fn read_body(mut body: ByteStream, length: u64) -> Result<bytes::Bytes> {
     let mut buffer = Vec::with_capacity(length as usize);
-    while let Some(chunk) = body.try_next().await? {
+    while let Some(chunk) = tokio::time::timeout(client::BODY_IDLE_TIMEOUT, body.try_next())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "S3 GET response body stalled for {}s without receiving data",
+                client::BODY_IDLE_TIMEOUT.as_secs()
+            )
+        })??
+    {
         anyhow::ensure!(
             buffer.len() + chunk.len() <= length as usize,
             "S3 GET returned more than the {length} bytes it announced"
@@ -366,7 +374,7 @@ impl Engine {
     /// Wait `delay`, or less once the copy is cancelled, so that a cancelled
     /// copy still aborts its multipart uploads within the grace that
     /// cancellation leaves them.
-    async fn wait_unless_cancelled(&self, delay: std::time::Duration) {
+    pub(super) async fn wait_unless_cancelled(&self, delay: std::time::Duration) {
         let notified = self.cancel_wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -425,7 +433,6 @@ impl Engine {
                 .bucket(bucket)
                 .key(&relay.source_key)
                 .set_version_id(relay.version.clone())
-                .set_if_match(etag.map(str::to_owned))
                 .set_range(range.clone())
                 .customize()
                 .config_override(client::without_sdk_retries())
@@ -434,6 +441,14 @@ impl Engine {
             let failure = match sent {
                 Ok(mut output) => {
                     client::check_version(relay.version.as_deref(), output.version_id())?;
+                    if etag.is_some_and(|expected| output.e_tag() != Some(expected)) {
+                        source.outage.responded();
+                        return Err(anyhow::anyhow!(
+                            "S3 source object {:?} changed during the copy; rerun the command",
+                            relay.source_key
+                        )
+                        .into());
+                    }
                     if output.content_length() != Some(length as i64)
                         || output.content_range() != expected_range.as_deref()
                     {
@@ -592,7 +607,7 @@ impl Engine {
                         .set_content_md5(content_md5)
                         .set_if_none_match(relay.must_be_new.then(|| "*".into()))
                         .customize()
-                        .config_override(client::without_sdk_retries())
+                        .config_override(client::upload_config())
                         .mutate_request(move |request| {
                             for (name, value) in headers.iter() {
                                 request.headers_mut().insert(name.clone(), value.clone());
@@ -1158,6 +1173,8 @@ impl Engine {
                     .build(),
             )
             .set_if_none_match(relay.must_be_new.then(|| "*".into()))
+            .customize()
+            .config_override(client::long_response_timeouts())
             .send();
         // The SDK's retry waits outlast cancellation by the abort grace;
         // stop at cancellation itself, so that the abort still fits in it.
@@ -1217,7 +1234,7 @@ impl Engine {
                         .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum))
                         .set_content_md5(content_md5)
                         .customize()
-                        .config_override(client::without_sdk_retries())
+                        .config_override(client::upload_config())
                         .disable_payload_signing()
                         .send()
                         .await)

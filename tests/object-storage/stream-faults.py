@@ -74,7 +74,7 @@ class Handler(fake_s3.Handler):
             child = b'<Contents><Key>object/child</Key><Size>1</Size></Contents>' if STATE.get('prefix_exists') else b''
             self.reply(200, b'<ListBucketResult><IsTruncated>false</IsTruncated>' + child + b'</ListBucketResult>')
             return
-        assert self.headers['If-Match'] == '"original"'
+        assert 'If-Match' not in self.headers, self.headers
         assert urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)['versionId'] == ['v1']
         start, end = map(int, self.headers['Range'].removeprefix('bytes=').split('-'))
         with LOCK:

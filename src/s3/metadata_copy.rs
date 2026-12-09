@@ -366,6 +366,8 @@ impl Prepared {
                             .copy_source(self.header("x-amz-copy-source"))
                             .copy_source_if_match(self.header("x-amz-copy-source-if-match"))
                             .copy_source_range(format!("bytes={start}-{end}"))
+                            .customize()
+                            .config_override(super::client::long_response_timeouts())
                             .send()
                             .await
                             .map_err(copy_error)?;
@@ -413,6 +415,8 @@ impl Prepared {
                 .set_if_none_match(
                     matches!(self.complete, Some(Condition::New)).then(|| "*".to_owned()),
                 )
+                .customize()
+                .config_override(super::client::long_response_timeouts())
                 .send()
                 .await
                 .map_err(|e| e.into_service_error())
@@ -436,6 +440,7 @@ async fn copy_object(client: &Client, bucket: &str, request: Unsigned) -> Result
         .key(&request.key)
         .copy_source(request.headers["x-amz-copy-source"].clone())
         .customize()
+        .config_override(super::client::long_response_timeouts())
         .map_request(move |mut http| {
             for (name, value) in &request.headers {
                 http.headers_mut().try_insert(name.clone(), value.clone())?;

@@ -453,7 +453,7 @@ fn serve(
                 gate.1.load(Ordering::Acquire),
                 "copied before inspecting the last source"
             );
-            assert_eq!(headers["if-match"], "\"planned\"");
+            assert!(!headers.contains_key("if-match"));
         }
         let data: &[u8] = if path.ends_with('/') { b"" } else { b"data" };
         reply(
@@ -2420,10 +2420,7 @@ fn serve(
             let _ = socket.write_all(&body);
             return;
         }
-        assert_eq!(
-            headers.get("if-match").map(String::as_str),
-            Some("\"fixture-v1\"")
-        );
+        assert_eq!(headers.get("if-match"), None);
         gate.1.store(true, Ordering::Release);
     }
     if fault == "corrupt" {

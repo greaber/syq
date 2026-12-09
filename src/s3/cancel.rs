@@ -25,8 +25,9 @@ struct State {
 
 /// How long a multipart upload's abort may still run after cancellation.
 /// Without it, an upload that has no recovery record stays on the server,
-/// and nothing would find it again. Requests have no read deadline, so the
-/// grace is what keeps cancellation prompt when the server does not answer.
+/// and nothing would find it again. Requests can wait a minute or more for a
+/// response, so the grace is what keeps cancellation prompt when the server
+/// does not answer.
 pub(super) const ABORT_GRACE: Duration = Duration::from_secs(5);
 
 /// Whether `request` aborts a multipart upload: S3 has no other `DELETE`
@@ -45,6 +46,16 @@ pub(in crate::s3) struct Cancellation {
 
 fn interrupted() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "S3 copy cancelled")
+}
+
+fn stalled(limit: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "S3 response body stalled for {}s without receiving data",
+            limit.as_secs()
+        ),
+    )
 }
 
 impl Cancellation {
@@ -78,6 +89,7 @@ impl Cancellation {
     fn wrap(
         self: &Arc<Self>,
         request: HttpRequest,
+        body_idle_timeout: Option<Duration>,
         send: impl FnOnce(HttpRequest) -> HttpConnectorFuture,
     ) -> HttpConnectorFuture {
         let grace = aborts_upload(&request).then_some(ABORT_GRACE);
@@ -93,6 +105,8 @@ impl Cancellation {
                     *response.body_mut() = aws_smithy_types::body::SdkBody::from_body_1_x(ResponseBody {
                         body,
                         stop: Some(stop),
+                        idle_timeout: body_idle_timeout,
+                        deadline: None,
                     });
                     Ok(response)
                 },
@@ -104,15 +118,22 @@ impl Cancellation {
 type Stop = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
 /// Wraps `transport` so that `cancellation` stops each of its requests and
-/// response bodies.
+/// response bodies, and stalled response bodies time out when idle while being
+/// read.
 pub(super) fn client(
     transport: SharedHttpClient,
     cancellation: Arc<Cancellation>,
 ) -> SharedHttpClient {
     http_client_fn(move |settings, components| {
+        let body_idle_timeout = Some(
+            settings
+                .read_timeout()
+                .unwrap_or(super::client::BODY_IDLE_TIMEOUT),
+        );
         SharedHttpConnector::new(Connector {
             inner: transport.http_connector(settings, components),
             cancellation: cancellation.clone(),
+            body_idle_timeout,
         })
     })
 }
@@ -121,11 +142,14 @@ pub(super) fn client(
 struct Connector {
     inner: SharedHttpConnector,
     cancellation: Arc<Cancellation>,
+    body_idle_timeout: Option<Duration>,
 }
 impl HttpConnector for Connector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         self.cancellation
-            .wrap(request, |request| self.inner.call(request))
+            .wrap(request, self.body_idle_timeout, |request| {
+                self.inner.call(request)
+            })
     }
 }
 
@@ -147,13 +171,17 @@ impl aws_sdk_s3::config::AsyncSleep for Sleep {
     }
 }
 
-// Keep cancellation active after headers arrive, including SDK deserialization
-// of control responses and streaming GET bodies. Otherwise a body with no
-// deadline could prevent the engine from draining after Ctrl-C.
+// Keep cancellation and idle-stall protection active after headers arrive,
+// including SDK deserialization of control responses and streaming GET bodies.
+// The idle deadline arms only while a poll is pending on the network and clears
+// on every received frame, so bandwidth pacing or slow local writes between
+// polls never count as a network stall.
 struct ResponseBody {
     body: aws_smithy_types::body::SdkBody,
     /// `None` once the request had to stop.
     stop: Option<Stop>,
+    idle_timeout: Option<Duration>,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 impl http_body::Body for ResponseBody {
     type Data = bytes::Bytes;
@@ -169,9 +197,33 @@ impl http_body::Body for ResponseBody {
             .is_none_or(|stop| stop.as_mut().poll(cx).is_ready())
         {
             self.stop = None;
+            self.deadline = None;
             return Poll::Ready(Some(Err(interrupted().into())));
         }
-        Pin::new(&mut self.body).poll_frame(cx)
+        match Pin::new(&mut self.body).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if frame.data_ref().is_none_or(|data| !data.is_empty()) {
+                    self.deadline = None;
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(other) => {
+                self.deadline = None;
+                Poll::Ready(other)
+            }
+            Poll::Pending => {
+                if let Some(limit) = self.idle_timeout {
+                    let deadline = self
+                        .deadline
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+                    if deadline.as_mut().poll(cx).is_ready() {
+                        self.deadline = None;
+                        return Poll::Ready(Some(Err(stalled(limit).into())));
+                    }
+                }
+                Poll::Pending
+            }
+        }
     }
 
     fn is_end_stream(&self) -> bool {

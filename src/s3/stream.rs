@@ -676,7 +676,7 @@ async fn upload(
                             )
                             .body(body)
                             .customize()
-                            .config_override(client::without_sdk_retries())
+                            .config_override(client::upload_config())
                             .disable_payload_signing()
                             .send()
                             .await)
@@ -790,6 +790,8 @@ async fn upload(
                 .set_parts(Some(completed.iter().map(|p| p.0.clone()).collect()))
                 .build(),
         )
+        .customize()
+        .config_override(client::long_response_timeouts())
         .send()
         .await;
     drop(_request);
@@ -863,9 +865,17 @@ async fn accept_existing(
         let mut hash = HashAlgorithm::Blake3.hasher();
         while remaining > 0 {
             let n = remaining.min(buffer.len() as u64) as usize;
-            input.read_exact(&mut buffer[..n]).await?;
-            hash.update(&buffer[..n]);
-            remaining -= n as u64;
+            let got = tokio::time::timeout(client::BODY_IDLE_TIMEOUT, input.read(&mut buffer[..n]))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "S3 response body stalled for {}s without receiving data",
+                        client::BODY_IDLE_TIMEOUT.as_secs()
+                    )
+                })??;
+            anyhow::ensure!(got != 0, "S3 destination response was truncated");
+            hash.update(&buffer[..got]);
+            remaining -= got as u64;
         }
         let actual = Digest::from_hash(HashAlgorithm::Blake3, &hash.finalize()).value;
         anyhow::ensure!(
@@ -1022,7 +1032,7 @@ async fn upload_part(
                         .set_content_md5(content_md5)
                         .body(body)
                         .customize()
-                        .config_override(client::without_sdk_retries())
+                        .config_override(client::upload_config())
                         .disable_payload_signing()
                         .send()
                         .await)
@@ -1173,7 +1183,6 @@ async fn read_part(
             .bucket(&plan.options.bucket)
             .key(&plan.key)
             .range(&range)
-            .if_match(etag)
             .set_version_id(version.map(str::to_owned))
             .customize()
             .config_override(client::without_sdk_retries())
@@ -1209,7 +1218,16 @@ async fn read_part(
             .try_reserve_exact(usize::try_from(length)?)
             .context("allocate download part")?;
         let mut failed = false;
-        while let Some(chunk) = response.body.next().await {
+        loop {
+            let next =
+                match tokio::time::timeout(client::BODY_IDLE_TIMEOUT, response.body.next()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                };
+            let Some(chunk) = next else { break };
             match chunk {
                 Ok(chunk) => {
                     if chunk.len() as u64 > length - buffer.len() as u64 {

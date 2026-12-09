@@ -239,7 +239,7 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
         ("download", example, NEAR, (8 * MIB, 64), Some(64)),
         ("download", example, FAR, (8 * MIB, 64), Some(256)),
         ("download", tigris, LOCAL, (64 * MIB, 4), Some(64)),
-        ("download", tigris, FAR, (16 * MIB, 8), Some(256)),
+        ("download", tigris, FAR, (16 * MIB, 64), Some(256)),
         ("copy", example, LOCAL, (256 * MIB, 256), Some(64)),
         ("copy", tigris, FAR, (256 * MIB, 256), Some(256)),
     ] {
@@ -392,7 +392,7 @@ async fn pending_read_exact_keeps_consumed_bytes_across_observations() {
     let (mut send, mut recv) = tokio::io::duplex(4);
     let writer = tokio::spawn(async move {
         send.write_all(b"ab").await.unwrap();
-        tokio::time::sleep(Duration::from_secs(120)).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
         send.write_all(b"cd").await.unwrap();
     });
     let mut bytes = [0; 4];

@@ -233,7 +233,6 @@ impl Engine {
                 Route::Relay { .. } => 32,
                 Route::Download if self.tuning.local() => 4,
                 Route::Upload if self.tuning.tigris() => 32,
-                Route::Download if self.tuning.tigris() => 8,
                 // The request limit, not this, bounds parts across objects.
                 Route::Upload | Route::Download => 64,
             }
@@ -310,22 +309,40 @@ impl Engine {
             // Whether the GET failed in a way no resend can fix.
             let mut unanswerable = false;
             let result = async {
+                let mut recover = |done: u64, waited: Duration| {
+                    if attempt != 0
+                        || self.options.retries == 0
+                        || done >= length
+                        || waited < next_check
+                    {
+                        return false;
+                    }
+                    next_check = waited + Duration::from_millis(250);
+                    recovery = self.tuning.reads.retry(length, body_started, waited);
+                    if recovery.is_some() {
+                        crate::s3::diagnostics::record(serde_json::json!({
+                            "phase": "download_slow_retry", "bytes": length,
+                            "received": done, "network_wait_s": waited.as_secs_f64(),
+                        }));
+                    }
+                    recovery.is_some()
+                };
                 let body = if let Some(body) = initial.take() {
                     body
                 } else {
                     let end = offset + length.saturating_sub(1);
-                    let response = self
+                    let send = self
                         .client
                         .get_object()
                         .bucket(&self.options.bucket)
                         .key(&object.key)
                         .set_range((length > 0).then(|| format!("bytes={attempt_offset}-{end}")))
-                        .if_match(&object.etag)
                         .set_version_id(object.version.clone())
                         .customize()
                         .config_override(crate::s3::client::without_sdk_retries())
-                        .send()
-                        .await
+                        .send();
+                    let response = read_body(send, &mut waited, |elapsed| recover(done, elapsed))
+                        .await?
                         .map_err(|e| {
                             if retryable(&e) {
                                 retry_delay = Some(crate::s3::retry::error_delay(attempt, &e));
@@ -364,24 +381,6 @@ impl Engine {
                         );
                     }
                     response.body
-                };
-                let mut recover = |done: u64, waited: Duration| {
-                    if attempt != 0
-                        || self.options.retries == 0
-                        || done >= length
-                        || waited < next_check
-                    {
-                        return false;
-                    }
-                    next_check = waited + Duration::from_millis(250);
-                    recovery = self.tuning.reads.retry(length, body_started, waited);
-                    if recovery.is_some() {
-                        crate::s3::diagnostics::record(serde_json::json!({
-                            "phase": "download_slow_retry", "bytes": length,
-                            "received": done, "network_wait_s": waited.as_secs_f64(),
-                        }));
-                    }
-                    recovery.is_some()
                 };
                 if !output.direct() {
                     let mut body = body;
@@ -464,12 +463,13 @@ impl Engine {
                 let mut buffer = writer::Aligned::pooled()?;
                 while done < length {
                     let want = (length - done).min(writer::DIRECT_CHUNK as u64) as usize;
-                    read_body(
-                        body.read_exact(&mut buffer.bytes_mut()[..want]),
+                    read_exact_body(
+                        &mut body,
+                        &mut buffer.bytes_mut()[..want],
                         &mut waited,
                         |elapsed| recover(done, elapsed),
                     )
-                    .await??;
+                    .await?;
                     anyhow::ensure!(
                         (offset + done).is_multiple_of(4096)
                             && (want.is_multiple_of(4096)
@@ -493,7 +493,7 @@ impl Engine {
                     anyhow::ensure!(!recover(done, waited), SlowRead);
                 }
                 let mut extra = [0];
-                if body.read(&mut extra).await? != 0 {
+                if read_body(body.read(&mut extra), &mut waited, |_| false).await?? != 0 {
                     return Err(Permanent("S3 body exceeded length".into()).into());
                 }
                 Ok::<String, anyhow::Error>(
@@ -572,10 +572,23 @@ impl std::fmt::Display for SlowRead {
 }
 impl std::error::Error for SlowRead {}
 
-// Keep a pending read alive across observations. In particular, cancelling
-// read_exact at each tick would lose track of bytes already consumed into its
-// buffer. A recovery discards that unfinished read; only previously processed
-// bytes, their hash and the pending write batch survive the writer barrier.
+#[derive(Debug)]
+struct StalledRead;
+impl std::fmt::Display for StalledRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "S3 response stalled for {}s without progress",
+            client::BODY_IDLE_TIMEOUT.as_secs()
+        )
+    }
+}
+impl std::error::Error for StalledRead {}
+
+// Keep a pending network wait alive across 1-second peer-recovery ticks, and
+// fail if no progress arrives within `BODY_IDLE_TIMEOUT`. A recovery discards
+// that unfinished read; only previously processed bytes, their hash and the
+// pending write batch survive the writer barrier.
 async fn read_body<F: std::future::Future>(
     read: F,
     waited: &mut Duration,
@@ -584,16 +597,40 @@ async fn read_body<F: std::future::Future>(
     let started = tokio::time::Instant::now();
     tokio::pin!(read);
     loop {
-        match tokio::time::timeout(Duration::from_secs(1), &mut read).await {
+        let remaining = client::BODY_IDLE_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(StalledRead.into());
+        }
+        let tick = remaining.min(Duration::from_secs(1));
+        match tokio::time::timeout(tick, &mut read).await {
             Ok(result) => {
                 *waited += started.elapsed();
                 return Ok(result);
             }
             Err(_) => {
-                anyhow::ensure!(!recover(*waited + started.elapsed()), SlowRead);
+                let elapsed = started.elapsed();
+                anyhow::ensure!(!recover(*waited + elapsed), SlowRead);
+                anyhow::ensure!(elapsed < client::BODY_IDLE_TIMEOUT, StalledRead);
             }
         }
     }
+}
+
+// Fill `dst` incrementally so that every received chunk resets the idle
+// deadline while `waited` still accumulates total network wait for peer
+// recovery.
+async fn read_exact_body<R: tokio::io::AsyncRead + Unpin>(
+    body: &mut R,
+    mut dst: &mut [u8],
+    waited: &mut Duration,
+    mut recover: impl FnMut(Duration) -> bool,
+) -> Result<()> {
+    while !dst.is_empty() {
+        let n = read_body(body.read(dst), waited, &mut recover).await??;
+        anyhow::ensure!(n != 0, "S3 body truncated");
+        dst = &mut dst[n..];
+    }
+    Ok(())
 }
 
 #[cfg(test)]

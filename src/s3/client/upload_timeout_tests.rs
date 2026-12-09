@@ -8,16 +8,19 @@ use aws_smithy_types::body::SdkBody;
 #[derive(Debug)]
 struct SlowTransport {
     read_timeout: Option<Duration>,
+    delay: Duration,
 }
 impl HttpConnector for SlowTransport {
     fn call(&self, mut request: HttpRequest) -> HttpConnectorFuture {
         let timeout = self.read_timeout;
+        let delay = self.delay;
         let upload = request.method() == "PUT";
+        let complete = request.method() == "POST" && request.uri().contains("uploadId=");
         HttpConnectorFuture::new(async move {
             let work = async move {
                 // Backpressure can leave a buffered body unpolled for much
                 // longer than the SDK's stalled-stream grace period.
-                tokio::time::sleep(Duration::from_secs(3600)).await;
+                tokio::time::sleep(delay).await;
                 if upload {
                     let mut bytes = Vec::new();
                     while let Some(frame) = futures_util::future::poll_fn(|cx| {
@@ -32,11 +35,21 @@ impl HttpConnector for SlowTransport {
                     assert_eq!(&bytes, b"slow upload");
                 }
                 // Body handoff is not server receipt. The provider may take
-                // another hour to receive the bytes and acknowledge the PUT.
-                tokio::time::sleep(Duration::from_secs(3600)).await;
-                let mut response = HttpResponse::new(200.try_into().unwrap(), SdkBody::empty());
+                // longer to receive the bytes and acknowledge the PUT.
+                tokio::time::sleep(delay).await;
+                let body = if complete {
+                    SdkBody::from(
+                        "<CompleteMultipartUploadResult><ETag>\"test\"</ETag></CompleteMultipartUploadResult>",
+                    )
+                } else {
+                    SdkBody::empty()
+                };
+                let len = body.content_length().unwrap_or(0);
+                let mut response = HttpResponse::new(200.try_into().unwrap(), body);
                 response.headers_mut().insert("etag", "\"test\"");
-                response.headers_mut().insert("content-length", "0");
+                response
+                    .headers_mut()
+                    .insert("content-length", len.to_string());
                 Ok(response)
             };
             if let Some(timeout) = timeout {
@@ -51,7 +64,9 @@ impl HttpConnector for SlowTransport {
 }
 
 #[derive(Debug)]
-struct RequestPolicy;
+struct RequestPolicy {
+    expected_read_timeout: Option<Duration>,
+}
 impl Intercept for RequestPolicy {
     fn name(&self) -> &'static str {
         "CheckRequestPolicy"
@@ -63,8 +78,8 @@ impl Intercept for RequestPolicy {
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         let timeout = cfg.load::<TimeoutConfig>().unwrap();
-        assert_eq!(timeout.connect_timeout(), Some(Duration::from_secs(15)));
-        assert_eq!(timeout.read_timeout(), None);
+        assert_eq!(timeout.connect_timeout(), Some(CONNECT_TIMEOUT));
+        assert_eq!(timeout.read_timeout(), self.expected_read_timeout);
         assert_eq!(timeout.operation_timeout(), None);
         assert_eq!(timeout.operation_attempt_timeout(), None);
         let protection = cfg
@@ -76,49 +91,53 @@ impl Intercept for RequestPolicy {
     }
 }
 
+fn test_client(delay: Duration) -> Client {
+    Client::from_conf(
+        aws_sdk_s3::config::Builder::new()
+            .behavior_version_latest()
+            .region(Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "test", "test", None, None, "fixture",
+            ))
+            .retry_config(RetryConfig::disabled())
+            .timeout_config(request_timeouts())
+            .stalled_stream_protection(
+                aws_sdk_s3::config::StalledStreamProtectionConfig::disabled(),
+            )
+            .http_client(http_client_fn(move |settings, _| {
+                assert_eq!(settings.connect_timeout(), Some(CONNECT_TIMEOUT));
+                SharedHttpConnector::new(SlowTransport {
+                    read_timeout: settings.read_timeout(),
+                    delay,
+                })
+            }))
+            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+            .build(),
+    )
+}
+
 #[tokio::test(start_paused = true)]
-async fn requests_can_take_hours_without_duration_or_stall_deadlines() {
-    let client =
-        Client::from_conf(
-            aws_sdk_s3::config::Builder::new()
-                .behavior_version_latest()
-                .region(Region::new("us-east-1"))
-                .credentials_provider(aws_sdk_s3::config::Credentials::new(
-                    "test", "test", None, None, "fixture",
-                ))
-                .retry_config(RetryConfig::disabled())
-                .timeout_config(request_timeouts())
-                .stalled_stream_protection(
-                    aws_sdk_s3::config::StalledStreamProtectionConfig::disabled(),
-                )
-                .interceptor(RequestPolicy)
-                .http_client(http_client_fn(|settings, _| {
-                    assert_eq!(settings.connect_timeout(), Some(Duration::from_secs(15)));
-                    SharedHttpConnector::new(SlowTransport {
-                        read_timeout: settings.read_timeout(),
-                    })
-                }))
-                .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-                .build(),
-        );
+async fn uploads_can_take_hours_while_reads_and_copies_have_header_timeouts() {
+    let slow = test_client(Duration::from_secs(3600));
     let start = tokio::time::Instant::now();
-    client
-        .put_object()
+    slow.put_object()
         .bucket("bucket")
         .key("object")
         .body(aws_sdk_s3::primitives::ByteStream::from_static(
             b"slow upload",
         ))
         .customize()
-        .config_override(without_sdk_retries())
-        .interceptor(RequestPolicy)
+        .config_override(upload_config())
+        .interceptor(RequestPolicy {
+            expected_read_timeout: None,
+        })
         .send()
         .await
         .unwrap();
     assert_eq!(start.elapsed(), Duration::from_secs(7200));
+
     let start = tokio::time::Instant::now();
-    client
-        .upload_part()
+    slow.upload_part()
         .bucket("bucket")
         .key("object")
         .upload_id("upload")
@@ -127,30 +146,75 @@ async fn requests_can_take_hours_without_duration_or_stall_deadlines() {
             b"slow upload",
         ))
         .customize()
-        .config_override(without_sdk_retries())
-        .interceptor(RequestPolicy)
+        .config_override(upload_config())
+        .interceptor(RequestPolicy {
+            expected_read_timeout: None,
+        })
         .send()
         .await
         .unwrap();
     assert_eq!(start.elapsed(), Duration::from_secs(7200));
+
     let start = tokio::time::Instant::now();
-    client
+    let head = slow
         .head_object()
         .bucket("bucket")
         .key("object")
+        .customize()
+        .interceptor(RequestPolicy {
+            expected_read_timeout: Some(HEADER_TIMEOUT),
+        })
         .send()
-        .await
-        .unwrap();
-    assert_eq!(start.elapsed(), Duration::from_secs(7200));
+        .await;
+    assert!(head.is_err(), "silent HEAD must time out");
+    assert_eq!(start.elapsed(), HEADER_TIMEOUT);
+
     let start = tokio::time::Instant::now();
-    client
+    let get = slow
         .get_object()
         .bucket("bucket")
         .key("object")
         .customize()
         .config_override(without_sdk_retries())
+        .interceptor(RequestPolicy {
+            expected_read_timeout: Some(HEADER_TIMEOUT),
+        })
+        .send()
+        .await;
+    assert!(get.is_err(), "silent GET must time out");
+    assert_eq!(start.elapsed(), HEADER_TIMEOUT);
+
+    let start = tokio::time::Instant::now();
+    let copy = slow
+        .copy_object()
+        .bucket("bucket")
+        .key("object")
+        .copy_source("bucket/source")
+        .customize()
+        .config_override(long_response_timeouts())
+        .interceptor(RequestPolicy {
+            expected_read_timeout: Some(LONG_RESPONSE_TIMEOUT),
+        })
+        .send()
+        .await;
+    assert!(copy.is_err(), "silent CopyObject must time out");
+    assert_eq!(start.elapsed(), LONG_RESPONSE_TIMEOUT);
+
+    // Server-side copy taking 2 minutes succeeds under LONG_RESPONSE_TIMEOUT.
+    let copy_ok = test_client(Duration::from_secs(60));
+    let start = tokio::time::Instant::now();
+    copy_ok
+        .complete_multipart_upload()
+        .bucket("bucket")
+        .key("object")
+        .upload_id("upload")
+        .customize()
+        .config_override(long_response_timeouts())
+        .interceptor(RequestPolicy {
+            expected_read_timeout: Some(LONG_RESPONSE_TIMEOUT),
+        })
         .send()
         .await
         .unwrap();
-    assert_eq!(start.elapsed(), Duration::from_secs(7200));
+    assert_eq!(start.elapsed(), Duration::from_secs(120));
 }
