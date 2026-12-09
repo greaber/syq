@@ -16,7 +16,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 rust-version = "1.94"
 license = "MIT"
@@ -24,10 +24,10 @@ repository = "https://github.com/greaber/syq"
 publish = ["crates-io"]
 
 [workspace.dependencies]
-syq-expr = { version = "=0.11.0", path = "crates/syq-expr" }
-syq-proto = { version = "=0.11.0", path = "crates/syq-proto" }
-syq-rooted = { version = "=0.11.0", path = "crates/syq-rooted" }
-syq-tune = { version = "=0.11.0", path = "crates/syq-tune" }
+syq-expr = { version = "=0.12.0", path = "crates/syq-expr" }
+syq-proto = { version = "=0.12.0", path = "crates/syq-proto" }
+syq-rooted = { version = "=0.12.0", path = "crates/syq-rooted" }
+syq-tune = { version = "=0.12.0", path = "crates/syq-tune" }
 
 anyhow = "1"
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["non-fips", "alloc"] }
