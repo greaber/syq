@@ -21,11 +21,11 @@ hold, and afterwards it removes only those entries; if it cannot read part of
 the sources, it stops before copying anything. It removes nothing unless the
 whole copy succeeded: a failed file, a refused file, or an entry the copy
 left out, such as a named pipe without `--copy-metadata=specials`, keeps
-every source where it was, and the command fails. Fix the problem and run the same command again; files that
-already reached the destination are not copied again. `--dry-run` previews the
-copy and the removal without changing anything. Interrupting `syq mv`, with
-Ctrl-C or a signal such as SIGTERM, stops the copy or removal it is running
-too; an interrupted copy removes nothing.
+every source where it was, and the command fails. Fix the problem and run the
+same command again; files that already reached the destination are not copied
+again. `--dry-run` previews the copy and the removal without changing anything.
+Interrupting `syq mv`, with Ctrl-C or a signal such as SIGTERM, stops the copy
+or removal it is running too; an interrupted copy removes nothing.
 
 The copy keeps what `syq cp` keeps: contents, modification times, and the
 permission bits of new files. Unlike GNU `mv`, it leaves out owners, extended

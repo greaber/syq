@@ -351,9 +351,10 @@ the one copied last stays. A problem found after the copy has begun stops it:
 the objects already copied stay, and the others are not copied.
 
 Some copies still read the whole mapping into memory and look up every entry
-before they copy, such as copies with `--auth-from` or `--into-new`. So does a
-copy within one bucket, unless its source path (`-C` or `--root`) and its
-destination path are both named and neither is the other or lies inside it.
+before they copy, such as copies to a directory bucket or copies with
+`--auth-from` or `--into-new`. So does a copy within one bucket, unless its
+source path (`-C` or `--root`) and its destination path are both named and
+neither is the other or lies inside it.
 
 ### Resume a copy between buckets
 

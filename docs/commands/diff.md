@@ -4,6 +4,7 @@ Compare two files or directory trees without changing them. Give two paths,
 or use `--srcs-in` and `--into` to compare directory contents. Each path is
 local unless you give its endpoint. Use `--follow` to resolve symlinks in
 the paths you give; symlinks found inside a tree are compared by target.
+Restricted helper endpoints reject listing.
 
 ```sh
 syq diff photos backup/photos

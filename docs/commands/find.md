@@ -24,10 +24,10 @@ the paths you give.
 
 By default, output streams while the listing runs. Entries in one directory
 come in byte order on filesystems; on S3, entries from different directories
-arrive in no particular order. A nonzero exit status means the listing is incomplete. An
-entry that can't be read is reported on stderr and skipped, and the listing
-goes on and fails at its end; a `PATH` that doesn't exist fails the command
-before anything prints.
+arrive in no particular order. A nonzero exit status means the listing is
+incomplete. An entry that can't be read is reported on stderr and skipped, and
+the listing goes on and fails at its end; a `PATH` that doesn't exist fails the
+command before anything prints.
 
 Use `--limit N` to stop after the first N matches across all paths. With
 `--sort FIELD[:asc|desc]`, the listing scans all matches before printing.

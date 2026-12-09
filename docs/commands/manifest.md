@@ -5,7 +5,8 @@ portable manifest, and check a tree against it later. The manifest is a local
 file. The tree can be local, on an SSH host, or in an S3 bucket. Give the
 tree's path after the manifest filename, or use the endpoint's current
 directory or bucket prefix. Use `--follow` to resolve symlinks in the paths
-you give; symlinks found inside a tree are recorded by target.
+you give; symlinks found inside a tree are recorded by target. Restricted
+helper endpoints reject listing.
 
 ```sh
 syq manifest create photos.ndjson /archive/photos
