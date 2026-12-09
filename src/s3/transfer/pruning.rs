@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
-struct Candidate {
+pub(super) struct Candidate {
     depth: usize,
     size: u64,
     path: Vec<u8>,
@@ -14,7 +14,61 @@ struct Candidate {
     identity: Option<(u64, u64)>,
 }
 
+impl Candidate {
+    /// A destination object, or directory marker, to delete.
+    pub(super) fn object(key: String, size: u64, directory: bool) -> Self {
+        let path = key.strip_suffix('/').filter(|_| directory).unwrap_or(&key);
+        Self {
+            depth: path.bytes().filter(|&b| b == b'/').count(),
+            size,
+            path: path.as_bytes().to_vec(),
+            key: Some(key),
+            identity: None,
+            kind: if directory { "dir" } else { "file" },
+        }
+    }
+}
+
 impl Engine {
+    /// Delete the destination-only objects that a copy which plans as it
+    /// lists found, as [`Self::prune`] deletes those it finds: nothing when
+    /// there are more than `--max-delete`, and only records in a dry run.
+    pub(super) async fn prune_objects(&self, mut found: Vec<Candidate>) -> Result<()> {
+        // Children first, as `deletion_candidates` orders them.
+        found.sort_by(|a, b| b.path.cmp(&a.path));
+        if !self.admit_deletions(&found)? {
+            return Ok(());
+        }
+        if self.args.dry_run {
+            for candidate in found {
+                self.check_cancelled()?;
+                self.deletion_finished(&candidate, Ok(()), "io");
+            }
+            return Ok(());
+        }
+        self.delete_objects(&found).await
+    }
+
+    /// Count the planned deletions and hold them to `--max-delete`. Returns
+    /// whether to go on and delete: more than the limit are all recorded as
+    /// blocked, which fails the copy unless it prunes before copying.
+    fn admit_deletions(&self, found: &[Candidate]) -> Result<bool> {
+        let count = found.len() as u64;
+        self.progress.deletions_planned.store(count, Relaxed);
+        if self.args.max_delete.is_some_and(|max| count > max) {
+            self.progress.deletions_blocked.store(count, Relaxed);
+            for c in found {
+                self.deletion_record(c, "blocked", Some("safety_limit"), None);
+            }
+            return if self.args.copy_policy.prune_before {
+                Ok(false)
+            } else {
+                Err(prune::Limit.into())
+            };
+        }
+        Ok(true)
+    }
+
     /// Remove destination-only entries. A local destination comes with its
     /// directory access, which widens owned directories pruning must enter
     /// or empty when the option is on.
@@ -52,18 +106,8 @@ impl Engine {
                 return Ok(());
             }
         };
-        let count = found.len() as u64;
-        self.progress.deletions_planned.store(count, Relaxed);
-        if self.args.max_delete.is_some_and(|max| count > max) {
-            self.progress.deletions_blocked.store(count, Relaxed);
-            for c in &found {
-                self.deletion_record(c, "blocked", Some("safety_limit"), None);
-            }
-            return if self.args.copy_policy.prune_before {
-                Ok(())
-            } else {
-                Err(prune::Limit.into())
-            };
+        if !self.admit_deletions(&found)? {
+            return Ok(());
         }
         if destination.is_none() && !self.args.dry_run {
             self.delete_objects(&found).await?;
@@ -277,7 +321,7 @@ impl Engine {
                         self.options.endpoint.as_deref(),
                         &self.options.bucket,
                         &prefix,
-                        self.options.concurrency,
+                        self.destination_listing_concurrency(),
                     )
                     .await?
                     .into_objects(),
@@ -333,7 +377,7 @@ impl Engine {
         Ok((found, unwritable))
     }
 
-    fn kept_recovery(&self, path: &[u8]) {
+    pub(super) fn kept_recovery(&self, path: &[u8]) {
         if self.args.verbose > 0 && prune::recovery(path) {
             self.progress.println(&format!(
                 "keeping recovery entry {}",
@@ -361,7 +405,7 @@ impl Engine {
                 .map(|prefix| crate::s3::listing::first_page_request(prefix, None)),
         )
         .await?;
-        let concurrency = self.options.concurrency;
+        let concurrency = self.destination_listing_concurrency();
         let slots = tokio::sync::Semaphore::new(concurrency.clamp(1, client::LISTING_REQUESTS));
         let mut listings = stream::iter(&prefixes)
             .map(|prefix| {

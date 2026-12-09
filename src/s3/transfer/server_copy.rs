@@ -114,7 +114,7 @@ fn same_contents(
     (etags && source.etag == old.etag) || quick_check
 }
 
-fn copy_destination_key(job: &Download) -> std::borrow::Cow<'_, str> {
+pub(super) fn copy_destination_key(job: &Download) -> std::borrow::Cow<'_, str> {
     if client::is_directory_marker(&job.key, job.size) {
         format!("{}/", job.path).into()
     } else {
@@ -198,7 +198,7 @@ enum CopyPreparation {
 }
 
 impl Engine {
-    fn copy_error(&self, error: anyhow::Error) -> anyhow::Error {
+    pub(super) fn copy_error(&self, error: anyhow::Error) -> anyhow::Error {
         if self.options.route.is_server_copy()
             && error
                 .downcast_ref::<client::RequestFailure>()
@@ -300,10 +300,16 @@ impl Engine {
     }
 
     pub(super) async fn server_copy(self: Arc<Self>) -> Result<()> {
-        self.clone()
-            .server_copy_inner()
-            .await
-            .map_err(|error| self.copy_error(error))
+        let copied = async {
+            // A copy that plans as it lists has nothing more to do, unless
+            // a store listed keys out of byte order before it copied any.
+            if let Some(streaming::Streamed::Done) = self.stream_copy().await? {
+                return Ok(());
+            }
+            self.clone().server_copy_inner().await
+        }
+        .await;
+        copied.map_err(|error| self.copy_error(error))
     }
 
     async fn server_copy_inner(self: Arc<Self>) -> Result<()> {
@@ -315,8 +321,22 @@ impl Engine {
             ..
         } = self.download_plan(&target).await?;
         self.check_upload_placement(single_object).await?;
-        self.discover_destination(&mut plan, &prune.scopes, copy_destination_key)
-            .await?;
+        if self.destination_unordered.load(Relaxed)
+            && !self.args.delete
+            && !self.args.existing
+            && !self.args.ignore_existing
+        {
+            // The streaming pass already saw this destination list out of
+            // byte order. Probe once for listability and emptiness, then
+            // let workers check keys with HEAD instead of walking in order.
+            if plan.len() >= 2 {
+                self.probe_destination(&self.destination_prefixes()?[0])
+                    .await?;
+            }
+        } else {
+            self.discover_destination(&mut plan, &prune.scopes, copy_destination_key)
+                .await?;
+        }
         let workers = self.object_workers(plan.iter().map(|p| p.size))?;
         self.progress.files_total.store(plan.len() as u64, Relaxed);
         self.progress
@@ -855,7 +875,11 @@ impl Engine {
         (request, object)
     }
 
-    async fn copy_object(&self, job: &mut Download, listed: Listed) -> Result<Option<u64>> {
+    pub(super) async fn copy_object(
+        &self,
+        job: &mut Download,
+        listed: Listed,
+    ) -> Result<Option<u64>> {
         let work = self.prepare_copy(job, listed).await?;
         self.execute_copy(job, work).await
     }

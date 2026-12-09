@@ -121,9 +121,15 @@ service is back.
 ### Listing large prefixes
 
 Before copying or removing a prefix, for `--prune`, and for `syq find` without
-`--depth`, syq lists the keys under it. On large prefixes, syq may divide the
-work into parallel listings, trading extra list requests (typically up to about
-a quarter more on large trees) for lower latency.
+`--depth`, syq lists the keys under it; a copy from an AWS bucket to another
+bucket can [list while it copies](#large-prefixes). On large prefixes, syq may
+divide the work into parallel listings, trading extra list requests (typically
+up to about a quarter more on large trees) for lower latency.
+
+On AWS general purpose buckets, which document that they list keys in UTF-8
+byte order, each of these listings covers a range of keys and relies on that
+order. Syq checks the order of the keys it reads, but could not notice a key
+returned out of order in a range that another listing had taken over.
 
 When a bucket policy allows listing only the requested prefix and denies
 narrower prefixes, copies and removals fall back to a sequential listing.
@@ -276,6 +282,31 @@ algorithm at both ends. For `--compare sha256`, matching full-object SHA-256
 checksums from the provider also count. Otherwise syq copies the object again,
 or reports an error with `--if-exists=error-if-different`. Server-side copies
 do not support `--hash-or-copy`, payload checks, or expected hashes.
+
+### Large prefixes
+
+AWS documents that general purpose buckets list keys in UTF-8 byte order. A
+copy from such a bucket lists it in that order and copies while the listing
+goes on, so the keys it holds in memory stay bounded however many objects the
+prefix has. With `--prune`, when the destination is such a bucket too, it
+lists the destination alongside and also holds the keys it is going to delete.
+
+Because copying starts before the listing ends, a problem the listing meets
+later, such as an object and a prefix with the same name, stops a copy that
+has already copied the objects before it. Nothing is deleted in that case.
+
+Other copies between buckets list everything before they copy, and hold
+every key: copies from other services, and with `--prune` copies to them;
+`syq mv`; copies with `--mapping`, `--auth-from`, `--prune-before`,
+`--s3-version-id`, or `--s3-directory-markers=empty` together with `--where`
+or `--copy-if`; copies from more than 16 sources or from sources whose
+destinations lie inside one another; and copies to directory buckets.
+
+If a bucket returns keys out of byte order after all, what syq does depends
+on whether it has begun to copy. Before any object's copy has begun, it says
+so and lists everything before copying instead. After that it stops with an
+error: the objects already copied stay, the others are not copied, and
+nothing is deleted.
 
 ### Copy between services
 

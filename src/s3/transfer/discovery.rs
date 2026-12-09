@@ -132,7 +132,7 @@ pub(super) const KEYS_PER_PAGE: usize = 64;
 /// Planned keys beneath a prefix worth its complete listing alongside the
 /// copy where the order is unknown. A smaller plan has its keys checked
 /// before a page could come back.
-const BACKGROUND_KEYS: usize = KEYS_PER_PAGE;
+pub(super) const BACKGROUND_KEYS: usize = KEYS_PER_PAGE;
 
 /// Prefixes listed at once. A copy whose requests another machine signs lists
 /// each named prefix on its own, and listing them one after another would
@@ -143,15 +143,15 @@ pub(super) const LISTINGS: usize = 16;
 
 /// Pages' worth of shortfall allowed before the listing stops, so one sparse
 /// stretch does not end a listing that pays for itself overall.
-const SLACK_PAGES: usize = 2;
+pub(super) const SLACK_PAGES: usize = 2;
 
 /// Pages each listing awaits before the copy starts. The copy sizes its
 /// request concurrency from the fastest listing response seen by then, and the
 /// first response also opened the connection.
-const PAGES_BEFORE_COPY: usize = 2;
+pub(super) const PAGES_BEFORE_COPY: usize = 2;
 
 /// The longest key S3 stores, in bytes.
-const MAX_KEY: usize = 1024;
+pub(super) const MAX_KEY: usize = 1024;
 
 const UNKNOWN: u64 = u64::MAX;
 const ABSENT: u64 = u64::MAX - 1;
@@ -323,7 +323,7 @@ pub(super) fn first_pages<'a>(
 /// A key just below `key`: a listing that starts after it begins at `key`.
 /// Keys between the two are listed needlessly, so stay close without
 /// inventing characters a provider might reject in a request.
-fn predecessor(key: &str) -> String {
+pub(super) fn predecessor(key: &str) -> String {
     let mut bound = key.to_owned();
     if let Some(last) = bound.pop() {
         let lower = (last as u32).checked_sub(1).and_then(char::from_u32);
@@ -629,7 +629,7 @@ impl Walk {
 
 /// Whether a page is what a listing in key order returns after `after`.
 /// Some S3-compatible services order keys differently or ignore the start.
-fn in_key_order(page: &Page, after: &str) -> bool {
+pub(super) fn in_key_order(page: &Page, after: &str) -> bool {
     page.entries
         .first()
         .is_none_or(|entry| entry.key.as_str() > after)
@@ -946,7 +946,7 @@ pub(super) fn known(
 /// follows must create its object, so a key it missed would fail the copy
 /// rather than be kept. Only a prefix shown empty, or a complete listing,
 /// spares that policy its HEAD.
-fn trusts_listed_absence_of(args: &Args, key: &str) -> bool {
+pub(super) fn trusts_listed_absence_of(args: &Args, key: &str) -> bool {
     !args.ignore_existing && trusts_absence_of(args, key)
 }
 

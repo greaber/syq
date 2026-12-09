@@ -64,6 +64,21 @@ struct Faults {
     throttle_completion: bool,
     /// PutObject of this key fails with an error retries cannot fix.
     fail_put: Option<String>,
+    /// Listings are refused, as by a policy without `s3:ListBucket`.
+    deny_listing: bool,
+    /// Listings of this exact prefix are refused.
+    deny_listing_prefix: Option<String>,
+    /// Listing pages hold at most this many entries.
+    page_size: Option<usize>,
+    /// Listings return their first entry last, on their last page: out of
+    /// byte order, behind a continuation token when there are two pages.
+    first_listed_last: bool,
+    /// A listing page asked for with a continuation token fails with an
+    /// error retries cannot fix.
+    fail_continued_listing: bool,
+    /// The next listing page asked for with a continuation token takes this
+    /// long to answer.
+    slow_continued_listing: Option<Duration>,
 }
 
 /// Object requests in flight across the stores that share it, and the most
@@ -283,14 +298,17 @@ fn serve_store(
         .map_or(0, |value| value.parse().unwrap());
     let mut body = vec![0; length];
     socket.read_exact(&mut body).unwrap();
-    let url = url::Url::parse(&format!("http://fixture{target}")).unwrap();
-    let path = percent_encoding::percent_decode_str(url.path())
+    // The path as sent: a URL parser would resolve a key's `.` segment.
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let path = percent_encoding::percent_decode_str(path)
         .decode_utf8()
         .unwrap()
         .into_owned();
     let (bucket, key) = path[1..].split_once('/').unwrap_or((&path[1..], ""));
     let (bucket, key) = (bucket.to_owned(), key.to_owned());
-    let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+    let query: BTreeMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
     let request = Request {
         method: method.clone(),
         key: key.clone(),
@@ -353,11 +371,66 @@ fn serve_store(
         fields
     };
     match method.as_str() {
+        "GET"
+            if query.contains_key("list-type") && {
+                let faults = faults.lock().unwrap();
+                faults.deny_listing
+                    || faults.deny_listing_prefix.as_deref().is_some_and(|prefix| {
+                        query.get("prefix").map(String::as_str) == Some(prefix)
+                    })
+            } =>
+        {
+            reply(
+                &mut socket,
+                403,
+                &[],
+                b"<Error><Code>AccessDenied</Code></Error>",
+                false,
+            );
+        }
+        "GET"
+            if query.contains_key("continuation-token")
+                && faults.lock().unwrap().fail_continued_listing =>
+        {
+            reply(
+                &mut socket,
+                400,
+                &[],
+                b"<Error><Code>InvalidArgument</Code><Message>injected listing failure</Message></Error>",
+                false,
+            );
+        }
         "GET" if query.contains_key("list-type") => {
+            if query.contains_key("continuation-token") {
+                let slow = faults.lock().unwrap().slow_continued_listing.take();
+                if let Some(slow) = slow {
+                    thread::sleep(slow);
+                }
+            }
             let prefix = query.get("prefix").cloned().unwrap_or_default();
             let delimiter = query.get("delimiter").cloned();
-            let start_after = query.get("start-after").cloned().unwrap_or_default();
+            // A token continues its own listing: it names where the page
+            // starts and the key the listing started after.
+            let token = query.get("continuation-token").map(|token| {
+                let (start, after) = token.split_once(' ').unwrap();
+                (start.parse::<usize>().unwrap(), after.to_owned())
+            });
+            assert!(
+                token.is_none() || !query.contains_key("start-after"),
+                "a page continues or starts, never both"
+            );
+            let start_after = match &token {
+                Some((_, after)) => after.clone(),
+                None => query.get("start-after").cloned().unwrap_or_default(),
+            };
             let max: usize = query.get("max-keys").map_or(1000, |n| n.parse().unwrap());
+            let (max, first_listed_last) = {
+                let faults = faults.lock().unwrap();
+                (
+                    faults.page_size.unwrap_or(max).min(max),
+                    faults.first_listed_last,
+                )
+            };
             let mut items: Vec<Listed> = Vec::new();
             let state = state.lock().unwrap();
             for ((b, k), stored) in &state.objects {
@@ -389,9 +462,11 @@ fn serve_store(
                 }
             }
             drop(state);
-            let start: usize = query
-                .get("continuation-token")
-                .map_or(0, |token| token.parse().unwrap());
+            if first_listed_last && !items.is_empty() {
+                let first = items.remove(0);
+                items.push(first);
+            }
+            let start = token.map_or(0, |(start, _)| start);
             let end = items.len().min(start + max);
             let truncated = end < items.len();
             let encode = |text: &str| -> String {
@@ -403,7 +478,8 @@ fn serve_store(
             );
             if truncated {
                 xml.push_str(&format!(
-                    "<NextContinuationToken>{end}</NextContinuationToken>"
+                    "<NextContinuationToken>{end} {}</NextContinuationToken>",
+                    xml_escape(&start_after)
                 ));
             }
             for (item, object) in &items[start..end] {
@@ -1990,3 +2066,9 @@ fn a_failed_write_reports_the_kind_the_source_stored() {
         );
     }
 }
+
+// These copies plan as they list only where the store documents byte order,
+// which debug builds let a loopback server stand in for.
+#[cfg(debug_assertions)]
+#[path = "cross_provider/streaming.rs"]
+mod streaming;

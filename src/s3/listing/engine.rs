@@ -378,7 +378,18 @@ pub(in crate::s3) async fn read(
     delimiter: bool,
     token: Option<&str>,
 ) -> Result<Page> {
-    let page = store.page(prefix, delimiter, token, None).await?;
+    read_after(store, prefix, delimiter, token, None).await
+}
+
+/// [`read`], for a first page that starts after the key `start_after`.
+pub(in crate::s3) async fn read_after(
+    store: &impl Store,
+    prefix: &str,
+    delimiter: bool,
+    token: Option<&str>,
+    start_after: Option<&str>,
+) -> Result<Page> {
+    let page = store.page(prefix, delimiter, token, start_after).await?;
     ensure!(
         page.entries.len() + page.prefixes.len() <= 1000,
         "S3 listing exceeded the requested page size"
