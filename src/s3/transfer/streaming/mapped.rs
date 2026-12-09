@@ -758,69 +758,35 @@ impl Mapping {
             metadata,
             source,
         } = entry;
-        if !directory
-            && crate::scan::selected_file_is_ignored(planner.matcher.as_ref(), key.as_bytes())
-        {
+        if selection::ignores_named(planner.matcher.as_ref(), &key, directory) {
             progress.paths_ignored.fetch_add(1, Relaxed);
             return Ok(());
         }
-        if path.is_empty() && !directory {
-            bail!("cannot replace the destination directory with an object");
-        }
+        selection::check_placement(&path, directory)?;
         self.recent.claim(&path, directory)?;
         let expressions = &engine.args.selection.expressions;
-        let (mut expression_path, mut expression_destination_path) = (String::new(), String::new());
-        if expressions.active() {
-            expression_destination_path = path
-                .strip_prefix(self.target.as_str())
-                .and_then(|s| s.strip_prefix('/'))
-                .filter(|s| !s.is_empty())
-                .unwrap_or(if self.target.is_empty() {
-                    &path
-                } else {
-                    path.rsplit('/').next().unwrap_or(&path)
-                })
-                .to_owned();
-            // Directory markers use the same path spelling as filesystem
-            // directories. A mapping keeps its complete source-relative
-            // path.
-            let expression_key = if directory {
-                key.trim_end_matches('/')
-            } else {
-                &key
-            };
-            expression_path = if self.base.is_empty() {
-                expression_key
-            } else {
-                expression_key
-                    .strip_prefix(self.base.as_str())
-                    .and_then(|s| s.strip_prefix('/'))
-                    .context("mapped S3 source is outside its base")?
-            }
-            .to_owned();
-            let known_source = source.as_ref().map(|source| source.0.expression_file());
-            let facts = known_source.as_ref().map_or(
-                crate::expression::Facts::S3Listing {
-                    size,
-                    directory_marker: directory,
-                    last_modified: service_time.filter(|_| expressions.uses_source_s3_time()),
-                },
-                crate::expression::Facts::Complete,
-            );
-            let selected = expressions.selects_known(facts, expression_path.as_bytes())?;
-            if selected == Some(false)
-                || (selected == Some(true)
-                    && expressions.permits_known(
-                        facts,
-                        expression_path.as_bytes(),
-                        crate::expression::Facts::Unread,
-                        expression_destination_path.as_bytes(),
-                    )? == Some(false))
-            {
-                progress.files_excluded.fetch_add(1, Relaxed);
-                return Ok(());
-            }
+        let judged = selection::judge(
+            expressions,
+            &selection::Source {
+                key: &key,
+                size,
+                directory,
+                service_time: service_time.filter(|_| expressions.uses_source_s3_time()),
+                read: source.as_ref().map(|source| &source.0),
+            },
+            selection::Named::Mapping { base: &self.base },
+            &path,
+            &self.target,
+        )?;
+        if judged.excluded() {
+            progress.files_excluded.fetch_add(1, Relaxed);
+            return Ok(());
         }
+        let selection::Judged {
+            expression_path,
+            expression_destination_path,
+            ..
+        } = judged;
         if kind == ObjectKind::Dir
             && engine.options.directory_markers == super::super::super::DirectoryMarkers::None
         {

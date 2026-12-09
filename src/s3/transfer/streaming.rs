@@ -562,7 +562,7 @@ impl Engine {
                     let directory = client::is_directory_marker(&object.key, object.size);
                     // A named object that the ignore rules leave out is not
                     // copied onto anything.
-                    if !directory && planner.leaves_out_named(object) {
+                    if selection::ignores_named(planner.matcher.as_ref(), &object.key, directory) {
                         continue;
                     }
                     sources.push((object.key.clone(), false));
@@ -923,11 +923,6 @@ impl Planner {
         })
     }
 
-    /// Whether the ignore rules leave out a named file.
-    fn leaves_out_named(&self, object: &Object) -> bool {
-        crate::scan::selected_file_is_ignored(self.matcher.as_ref(), object.key.as_bytes())
-    }
-
     async fn run(&mut self, selectors: &[Selector], mut first: Option<Listing>) -> Result<()> {
         for (index, selector) in selectors.iter().enumerate() {
             self.engine.check_cancelled()?;
@@ -1276,16 +1271,11 @@ impl Planner {
                 )
             }
         };
-        if !directory
-            && !listed
-            && crate::scan::selected_file_is_ignored(self.matcher.as_ref(), entry.key.as_bytes())
-        {
+        if !listed && selection::ignores_named(self.matcher.as_ref(), &entry.key, directory) {
             progress.paths_ignored.fetch_add(1, Relaxed);
             return Ok(Claim::None);
         }
-        if path.is_empty() && !directory {
-            bail!("cannot replace the destination directory with an object");
-        }
+        selection::check_placement(&path, directory)?;
         self.claims
             .claim(&selector.path, &relative_path, directory)?;
         // Where the plan stands at this key, for a rerun to go on from if
@@ -1312,68 +1302,26 @@ impl Planner {
                 self.protect(selector, &relative_path);
             }
         }
-        let expressions = &args.selection.expressions;
-        let expression_destination_path = if !expressions.active() {
-            String::new()
-        } else {
-            path.strip_prefix(self.target.as_str())
-                .and_then(|s| s.strip_prefix('/'))
-                .filter(|s| !s.is_empty())
-                .unwrap_or(if self.target.is_empty() {
-                    &path
-                } else {
-                    path.rsplit('/').next().unwrap_or(&path)
-                })
-                .to_owned()
-        };
-        // Directory markers use the same path spelling as filesystem
-        // directories.
-        let expression_key = if directory {
-            entry.key.trim_end_matches('/')
-        } else {
-            &entry.key
-        };
-        let expression_path = if !expressions.active() {
-            String::new()
-        } else {
-            let relative = if selector.key.is_empty() {
-                expression_key
-            } else {
-                expression_key
-                    .strip_prefix(selector.key.as_str())
-                    .and_then(|s| s.strip_prefix('/'))
-                    .unwrap_or("")
-            };
-            String::from_utf8(
-                crate::expression::source_path(selector.key.as_bytes(), relative.as_bytes())
-                    .to_vec(),
-            )?
-        };
-        let known_source = entry.exact.as_ref().map(|exact| exact.0.expression_file());
-        let facts = known_source.as_ref().map_or(
-            crate::expression::Facts::S3Listing {
+        let judged = selection::judge(
+            &args.selection.expressions,
+            &selection::Source {
+                key: &entry.key,
                 size: entry.size,
-                directory_marker: directory,
-                last_modified: entry.service_time,
+                directory,
+                service_time: entry.service_time,
+                read: entry.exact.as_ref().map(|exact| &exact.0),
             },
-            crate::expression::Facts::Complete,
-        );
-        let selected = expressions.selects_known(facts, expression_path.as_bytes())?;
-        if selected == Some(false)
-            || (selected == Some(true)
-                && expressions.permits_known(
-                    facts,
-                    expression_path.as_bytes(),
-                    crate::expression::Facts::Unread,
-                    expression_destination_path.as_bytes(),
-                )? == Some(false))
-        {
+            selection::Named::Selector { key: &selector.key },
+            &path,
+            &self.target,
+        )?;
+        if judged.excluded() {
             progress.files_excluded.fetch_add(1, Relaxed);
             return Ok(claim);
         }
         let job = Download {
-            expression_path,
-            expression_destination_path,
+            expression_path: judged.expression_path,
+            expression_destination_path: judged.expression_destination_path,
             kind,
             key: entry.key,
             path,
