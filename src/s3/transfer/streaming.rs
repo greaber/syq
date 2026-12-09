@@ -22,16 +22,17 @@
 //! everything beneath a key follows it directly in byte order.
 //!
 //! Only copies whose plan can be made this way, from listings whose store
-//! documents byte order, are planned so ([`Engine::streams`]); the others,
-//! and any copy whose store turns out to list keys out of byte order, list
-//! everything first.
+//! documents byte order, are planned so ([`Engine::streams`]); the others
+//! list everything first. So does a copy whose store turns out to list keys
+//! out of byte order before any object's copy has begun; one that has begun
+//! stops ([`Started`]).
 use super::super::listing::{
     self,
     ordered::{Listing, Misordered, Object as Key},
 };
 use super::*;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use tokio::sync::mpsc;
 
 mod lookup;
@@ -94,45 +95,64 @@ fn related(paths: &[String]) -> bool {
         })
 }
 
-/// Source files claimed beneath which the listing may still reach a key.
-/// In byte order every key that starts with a file's key follows it before
-/// any other, so the files whose keys start the current one are all that a
-/// later key can collide with.
+/// Whether `path` lies beneath `ancestor`, both relative to one directory.
+fn lies_beneath(path: &str, ancestor: &str) -> bool {
+    !path.is_empty()
+        && (ancestor.is_empty()
+            || path
+                .strip_prefix(ancestor)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// Source paths claimed that a later key of the listing may collide with.
+///
+/// In byte order every key that starts with another follows it before any
+/// other key, so the claims whose keys start the current one are all that a
+/// later key can meet: a file with something beneath it, or two keys of one
+/// path. Paths are as `local::key_path` spells them, which is not always as
+/// their keys do: `a/` and `a//` are one directory, and `.` and a file
+/// named as the source prefix are the source's own path.
 #[derive(Default)]
 struct Claims {
-    /// Each key starts the next.
-    files: Vec<String>,
+    /// Each path, with whether it is a directory. Each starts the next.
+    claimed: Vec<(String, bool)>,
+    /// Whether any path beneath the source's own is claimed. A file at the
+    /// source's own path can be listed after keys beneath it (`.`).
+    beneath: bool,
 }
 
 impl Claims {
-    /// Forget the files the listing has left behind at `relative`.
+    /// Forget the claims the listing has left behind at the key `relative`.
     fn leave(&mut self, relative: &str) {
         while self
-            .files
+            .claimed
             .last()
-            .is_some_and(|file| !relative.starts_with(file.as_str()))
+            .is_some_and(|(path, _)| !relative.starts_with(path.as_str()))
         {
-            self.files.pop();
+            self.claimed.pop();
         }
     }
 
     /// Claim `path`, relative to `root`, as `local::claim` does over a whole
     /// plan. The listing is at this path's key.
     fn claim(&mut self, root: &str, path: &str, directory: bool) -> Result<()> {
-        for file in &self.files {
-            if path == file {
+        for (claimed, is_directory) in &self.claimed {
+            if path == claimed {
                 bail!("multiple sources map to {:?}", local::join(root, path));
             }
-            if path
-                .strip_prefix(file.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-            {
-                bail!("file/directory collision at {:?}", local::join(root, file));
+            if !is_directory && lies_beneath(path, claimed) {
+                bail!(
+                    "file/directory collision at {:?}",
+                    local::join(root, claimed)
+                );
             }
         }
-        if !directory {
-            self.files.push(path.to_owned());
+        if !path.is_empty() {
+            self.beneath = true;
+        } else if !directory && self.beneath {
+            bail!("file/directory collision at {root:?}");
         }
+        self.claimed.push((path.to_owned(), directory));
         Ok(())
     }
 }
@@ -147,11 +167,15 @@ struct Kept {
     /// Directory markers only the destination holds, which stay if anything
     /// beneath them does.
     markers: Vec<Key>,
+    /// Files only the destination holds whose keys start the join's current
+    /// one. A directory marker of the same path follows its file, and
+    /// keeps it when pruning keeps the marker.
+    files: Vec<Key>,
 }
 
 impl Kept {
-    /// Move on to `relative`: markers with nothing kept beneath them are
-    /// `found` to delete.
+    /// Move on to the key `relative`: the files left behind, and the
+    /// markers with nothing kept beneath them, are `found` to delete.
     fn leave(&mut self, prefix: &str, relative: &str, found: &mut Vec<pruning::Candidate>) {
         while self
             .protected
@@ -160,13 +184,14 @@ impl Kept {
         {
             self.protected.pop();
         }
-        while self
-            .markers
-            .last()
-            .is_some_and(|marker| !relative.starts_with(&marker.key[prefix.len()..]))
-        {
-            let marker = self.markers.pop().unwrap();
-            found.push(pruning::Candidate::object(marker.key, marker.size, true));
+        for (waiting, directory) in [(&mut self.files, false), (&mut self.markers, true)] {
+            while waiting
+                .last()
+                .is_some_and(|entry| !relative.starts_with(&entry.key[prefix.len()..]))
+            {
+                let entry = waiting.pop().unwrap();
+                found.push(pruning::Candidate::object(entry.key, entry.size, directory));
+            }
         }
     }
 
@@ -176,8 +201,10 @@ impl Kept {
         self.markers.clear();
     }
 
-    fn protect(&mut self, path: &str) {
+    /// Keep `path`, with everything beneath it and the file waiting at it.
+    fn protect(&mut self, prefix: &str, path: &str) {
         self.claim();
+        self.files.retain(|file| &file.key[prefix.len()..] != path);
         self.protected.push(path.to_owned());
     }
 
@@ -192,19 +219,21 @@ impl Kept {
     }
 }
 
-/// What a source key claims of its destination path, for pruning.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What a source key claims for pruning: the directory or the file at a
+/// path beneath the selector's.
+#[derive(PartialEq, Eq)]
 enum Claim {
     None,
-    Directory,
-    File,
+    Directory(String),
+    File(String),
 }
 
 /// A source directory marker waiting to learn whether anything selected
 /// lies beneath it (`--s3-directory-markers=empty`).
 struct Marker {
-    /// Its key relative to the selector's prefix, ending with `/`.
-    relative: String,
+    /// What starts the keys beneath its directory, relative to the
+    /// selector's prefix: its path and a slash.
+    beneath: String,
     job: Download,
     listed: Option<Listed>,
 }
@@ -232,12 +261,41 @@ enum Joined {
 /// How a copy that planned as it listed ended.
 pub(super) enum Streamed {
     Done,
-    /// A store listed keys out of byte order: list everything first.
-    /// `placed` when the destination's placement was checked before the
-    /// copy began, which may since have created it.
-    Unordered {
-        placed: bool,
-    },
+    /// A store listed keys out of byte order before any object's copy
+    /// began: list everything first. Nothing was copied or reported.
+    Unordered,
+}
+
+/// Whether any object's copy has begun.
+///
+/// A listing found out of byte order ends a plan made as it listed. While no
+/// job has begun, nothing has been written, counted or reported, and the
+/// copy can start afresh from a plan listed first. Once one has, that plan
+/// would meet what this one did: objects it created would be refused as
+/// existing, counted again as unchanged, or judged after an overwrite. So
+/// the copy stops instead.
+#[derive(Default)]
+struct Started(AtomicU8);
+
+impl Started {
+    const WAITING: u8 = 0;
+    const BEGUN: u8 = 1;
+    const CLOSED: u8 = 2;
+
+    /// A job is about to begin. False once the plan has failed: the jobs
+    /// still queued then do not begin.
+    fn begin(&self) -> bool {
+        matches!(
+            self.0
+                .compare_exchange(Self::WAITING, Self::BEGUN, SeqCst, SeqCst),
+            Ok(_) | Err(Self::BEGUN)
+        )
+    }
+
+    /// The plan failed: no further job begins. Returns whether any had.
+    fn close(&self) -> bool {
+        self.0.swap(Self::CLOSED, SeqCst) == Self::BEGUN
+    }
 }
 
 impl Engine {
@@ -466,7 +524,7 @@ impl Engine {
             .map(|(key, _, _)| self.source_listing(&directory_prefix(key)));
         let (selectors, single_object) = self.stream_selectors(named, &target).await?;
         let (sender, receiver) = mpsc::channel(QUEUE);
-        let abandoned = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(Started::default());
         let mut planner = Planner::new(self.clone(), sender, target)?;
         self.check_stream_overlap(&selectors, &planner)?;
         // The first prefix shows that it holds something before anything
@@ -481,41 +539,61 @@ impl Engine {
                 Ok(None) => bail!("S3 source prefix {:?} contains no objects", selector.key),
                 Err(error) if unordered(&error) => {
                     self.warn_unordered(&error);
-                    return Ok(Some(Streamed::Unordered { placed: false }));
+                    return Ok(Some(Streamed::Unordered));
                 }
                 Err(error) => return Err(error),
             }
         }
         self.check_upload_placement(single_object).await?;
+        // What the plan counts before any job begins, to take back if the
+        // copy starts afresh.
+        let progress = &self.progress;
+        let counted = (
+            progress.paths_ignored.load(Relaxed),
+            progress.files_excluded.load(Relaxed),
+        );
         let planned = async {
             let result = planner.run(&selectors, first).await;
-            if result.is_err() {
-                // Jobs still queued are left to the rerun, or to the copy
-                // that lists everything first.
-                abandoned.store(true, Relaxed);
-            }
+            // After a failed plan, the jobs still queued do not begin.
+            let begun = result.is_err() && started.close();
             // Closing the queue lets the workers finish.
             drop(planner.sender.take());
-            result
+            (result, begun)
         };
-        let copied = self.stream_jobs(receiver, abandoned.clone());
-        let (planned, copied) = tokio::join!(planned, copied);
-        self.progress.scan_done.store(true, Relaxed);
+        let copied = self.stream_jobs(receiver, started.clone());
+        let ((planned, begun), copied) = tokio::join!(planned, copied);
         match planned {
             // A store that does not list in byte order cannot be joined key
-            // by key, and nothing has been deleted on the strength of its
-            // order: what this copy did shows as unchanged to the copy that
-            // lists everything first.
+            // by key. Nothing is deleted on the strength of its order.
             Err(error) if unordered(&error) && !self.cancelled.load(Relaxed) => {
                 copied?;
+                if begun && self.args.dry_run {
+                    bail!(
+                        "{} after the preview began; nothing was changed",
+                        error.root_cause()
+                    );
+                }
+                if begun {
+                    bail!(
+                        "{} after the copy began; the objects already copied stay, the others were not copied, and nothing was deleted",
+                        error.root_cause()
+                    );
+                }
+                // Nothing was copied, counted or reported: the copy starts
+                // afresh from a plan listed first.
+                progress.paths_ignored.store(counted.0, Relaxed);
+                progress.files_excluded.store(counted.1, Relaxed);
+                progress.files_total.store(0, Relaxed);
+                progress.bytes_total.store(0, Relaxed);
                 self.warn_unordered(&error);
-                return Ok(Some(Streamed::Unordered { placed: true }));
+                return Ok(Some(Streamed::Unordered));
             }
             // The planner stops with the workers when the copy is cancelled.
             Err(error) => return Err(copied.err().unwrap_or(error)),
             Ok(()) => copied?,
         }
-        self.progress.finish_transfer();
+        progress.scan_done.store(true, Relaxed);
+        progress.finish_transfer();
         if self.args.delete {
             self.check_cancelled()?;
             if self.progress.errors.load(Relaxed) != 0 {
@@ -544,7 +622,7 @@ impl Engine {
     async fn stream_jobs(
         self: &Arc<Self>,
         mut receiver: mpsc::Receiver<Work>,
-        abandoned: Arc<AtomicBool>,
+        started: Arc<Started>,
     ) -> Result<()> {
         // Size the copy's concurrency from its first jobs.
         let mut first = Vec::new();
@@ -561,11 +639,11 @@ impl Engine {
         let workers = self.object_workers(first.iter().map(|work| work.job.size))?;
         super::super::admission::parallel_stream(receiver, first, workers, |work: Work| {
             let engine = self.clone();
-            let abandoned = abandoned.clone();
+            let started = started.clone();
             async move {
                 let Work { mut job, listed } = work;
                 engine.check_cancelled()?;
-                if abandoned.load(Relaxed) {
+                if !started.begin() {
                     return Ok(());
                 }
                 let result = engine
@@ -600,12 +678,17 @@ struct Planner {
     /// The source marker waiting, if any: one that waits has nothing
     /// planned beneath it, and so no other marker.
     marker: Option<Marker>,
+    /// The path of the last job planned for the selector, beneath its own,
+    /// where markers wait to learn whether their directories are empty.
+    planned: Option<String>,
     /// For a copy that does not prune, what is known of the destination.
     lookup: lookup::Lookup,
     /// Jobs waiting for the lookup to begin.
     held: Vec<Download>,
-    /// Destination objects to delete.
+    /// Destination objects to delete, of which this many were found
+    /// before the selector in hand.
     found: Vec<pruning::Candidate>,
+    found_before: usize,
     /// Why deletions cannot be planned, if they cannot.
     prune_failed: Option<anyhow::Error>,
     /// The destination could not be listed: every key gets its HEAD.
@@ -632,8 +715,10 @@ impl Planner {
             claims: Claims::default(),
             kept: Kept::default(),
             marker: None,
+            planned: None,
             held: Vec::new(),
             found: Vec::new(),
+            found_before: 0,
             prune_failed: None,
             unlisted: false,
         })
@@ -669,7 +754,8 @@ impl Planner {
                         Some(sources) => sources,
                         None => self.engine.source_listing(&selector.source_prefix),
                     };
-                    self.join(selector, sources, last).await?;
+                    self.join(selector, sources, last, selectors.len() == 1)
+                        .await?;
                 }
             }
         }
@@ -679,16 +765,35 @@ impl Planner {
     /// Forget what the selector before this one left: each has its own
     /// keys, paths and destination.
     fn begin_selector(&mut self) {
-        self.claims.files.clear();
-        self.kept.protected.clear();
-        self.kept.markers.clear();
+        self.claims = Claims::default();
+        self.kept = Kept::default();
+        self.found_before = self.found.len();
+        self.planned = None;
         self.subtrees.clear();
         self.lookup.restart();
     }
 
+    /// Keep `path`, beneath the selector's, and everything beneath it.
+    fn protect(&mut self, selector: &Selector, path: &str) {
+        if path.is_empty() {
+            // The selector's whole destination is kept. A file at its own
+            // path can be listed after keys found to delete (`.`).
+            self.found.truncate(self.found_before);
+            self.kept.files.clear();
+        }
+        self.kept.protect(&selector.destination_prefix, path);
+    }
+
     /// Plan everything under a selector's prefix, joined with the
-    /// destination's listing when the copy prunes.
-    async fn join(&mut self, selector: &Selector, mut sources: Listing, last: bool) -> Result<()> {
+    /// destination's listing when the copy prunes. `last` and `only` say
+    /// whether the selector is the copy's last, and its only one.
+    async fn join(
+        &mut self,
+        selector: &Selector,
+        mut sources: Listing,
+        last: bool,
+        only: bool,
+    ) -> Result<()> {
         let engine = self.engine.clone();
         let pruning = engine.args.delete;
         self.begin_selector();
@@ -733,26 +838,28 @@ impl Planner {
                 {
                     let key = destinations.as_mut().unwrap().next().await?.unwrap();
                     self.leave(selector, destination).await?;
-                    self.destination(selector, key, Claim::None);
+                    self.destination(selector, key, &Claim::None);
                     continue;
                 }
                 (Some(source), _) => source,
                 (None, Some(_)) => unreachable!(),
             };
-            found = true;
+            let first = !std::mem::replace(&mut found, true);
             let matched = match &mut destinations {
                 Some(listing) if destination.as_ref() == Some(&source) => listing.next().await?,
                 _ => None,
             };
+            let key = sources.next().await?.unwrap();
             let joined = match (&destinations, &matched) {
                 (None, _) => Joined::Unlisted,
                 // These policies ask about each key, as when the plan is
                 // listed first: the listing only prunes.
                 _ if engine.args.existing || engine.args.ignore_existing => Joined::Unlisted,
+                // So does a copy of one object.
+                _ if only && first && sources.remaining() == Some(0) => Joined::Unlisted,
                 (Some(_), Some(key)) => Joined::Present(key.size),
                 (Some(_), None) => Joined::Absent,
             };
-            let key = sources.next().await?.unwrap();
             self.leave(selector, &source).await?;
             // Source keys still to come, where the listing shows that.
             let remaining = sources.remaining().filter(|_| last);
@@ -767,7 +874,7 @@ impl Planner {
             };
             let claim = self.source(selector, entry, joined, remaining).await?;
             if let Some(matched) = matched {
-                self.destination(selector, matched, claim);
+                self.destination(selector, matched, &claim);
             }
         }
         if !found {
@@ -806,7 +913,7 @@ impl Planner {
         if self
             .marker
             .as_ref()
-            .is_some_and(|marker| !relative.starts_with(&marker.relative))
+            .is_some_and(|marker| !relative.starts_with(&marker.beneath))
         {
             self.send_marker().await?;
         }
@@ -823,8 +930,8 @@ impl Planner {
 
     async fn finish_selector(&mut self, selector: &Selector) -> Result<()> {
         self.send_marker().await?;
-        // No key follows: the markers still waiting have nothing beneath
-        // them.
+        // No key follows: the files still waiting are the destination's
+        // alone, and the markers have nothing beneath them.
         self.kept.protected.clear();
         self.kept
             .leave(&selector.destination_prefix, "", &mut self.found);
@@ -833,7 +940,7 @@ impl Planner {
 
     /// A destination object, with what the source object of the same key
     /// claims, if there is one: keep it, or find it to delete.
-    fn destination(&mut self, selector: &Selector, entry: Key, claim: Claim) {
+    fn destination(&mut self, selector: &Selector, entry: Key, claim: &Claim) {
         if !self.engine.args.delete {
             return;
         }
@@ -852,7 +959,7 @@ impl Planner {
             })
         {
             self.engine.kept_recovery(path.as_bytes());
-            self.kept.protect(relative);
+            self.protect(selector, relative);
             return;
         }
         // Ignored keys need not be representable as local paths.
@@ -860,9 +967,11 @@ impl Planner {
             self.prune_failed.get_or_insert(error);
             return;
         }
+        // A source key spelled another way than its path claims another
+        // path than this key's.
         let claimed = match claim {
-            Claim::Directory => directory,
-            Claim::File => !directory,
+            Claim::Directory(claimed) => directory && claimed == relative,
+            Claim::File(claimed) => !directory && claimed == relative,
             Claim::None => false,
         };
         // The selector's own directory is always claimed.
@@ -872,8 +981,7 @@ impl Planner {
         if directory {
             self.kept.markers.push(entry);
         } else {
-            self.found
-                .push(pruning::Candidate::object(entry.key, entry.size, false));
+            self.kept.files.push(entry);
         }
     }
 
@@ -891,11 +999,14 @@ impl Planner {
         let progress = &engine.progress;
         let listed = entry.exact.is_none();
         let contents = selector.selection == SourceSelection::Contents;
-        let (directory, kind, path) = match &entry.exact {
+        // The path beneath the selector's, as `key_path` spells it, by which
+        // collisions and pruning know the object.
+        let (directory, kind, path, relative_path) = match &entry.exact {
             Some(exact) => (
                 client::is_directory_marker(&exact.0.key, exact.0.size),
                 exact.0.kind(),
                 selector.path.clone(),
+                String::new(),
             ),
             None => {
                 let directory = client::is_directory_marker(&entry.key, entry.size);
@@ -940,14 +1051,13 @@ impl Planner {
                 } else {
                     ObjectKind::File
                 };
-                (directory, kind, local::join(&selector.path, &suffix))
+                (
+                    directory,
+                    kind,
+                    local::join(&selector.path, &suffix),
+                    suffix,
+                )
             }
-        };
-        // The path beneath the selector's, by which pruning knows it.
-        let relative_path = if directory {
-            entry.relative.trim_end_matches('/')
-        } else {
-            entry.relative.as_str()
         };
         if !directory
             && !listed
@@ -958,27 +1068,27 @@ impl Planner {
         }
         if !directory && (entry.size < self.min || entry.size > self.max) {
             progress.files_excluded.fetch_add(1, Relaxed);
-            self.kept.protect(relative_path);
+            self.protect(selector, &relative_path);
             return Ok(Claim::None);
         }
         if path.is_empty() && !directory {
             bail!("cannot replace the destination directory with an object");
         }
         self.claims
-            .claim(&selector.path, relative_path, directory)?;
+            .claim(&selector.path, &relative_path, directory)?;
         let mut claim = Claim::None;
         if args.delete {
             if directory {
                 self.kept.claim();
-                claim = Claim::Directory;
+                claim = Claim::Directory(relative_path.clone());
             } else if !args.ignore_existing
                 && !args.existing
                 && !args.selection.expressions.active()
             {
                 self.kept.claim();
-                claim = Claim::File;
+                claim = Claim::File(relative_path.clone());
             } else {
-                self.kept.protect(relative_path);
+                self.protect(selector, &relative_path);
             }
         }
         let expressions = &args.selection.expressions;
@@ -1051,7 +1161,13 @@ impl Planner {
             copy_source: entry.exact,
             source_object: None,
         };
+        // The join answers for the destination key spelled as the source's
+        // is. A source key spelled another way than its path (a file named
+        // as its directory, `.`, a marker with more than one slash) is
+        // copied to another key, which is asked about instead.
+        let spelled = format!("{}{}", selector.destination_prefix, entry.relative);
         let joined = match joined {
+            _ if *server_copy::copy_destination_key(&job) != spelled => None,
             Joined::Unlisted => None,
             Joined::Present(size) => Some(Listed::Present(size)),
             Joined::Absent => Some(Listed::Absent),
@@ -1063,9 +1179,18 @@ impl Planner {
                 // Anything copied beneath a marker shows that its directory
                 // is not empty: the marker waiting holds this key.
                 self.marker = None;
+                // What starts the keys beneath a directory's path, and
+                // whether the job planned last is one of them.
+                let beneath = directory_prefix(&relative_path);
+                let occupied = self
+                    .planned
+                    .replace(relative_path)
+                    .is_some_and(|planned| planned.starts_with(&beneath));
                 if kind == ObjectKind::Dir {
-                    // A marker for the destination itself is never empty.
-                    if !job.path.is_empty() {
+                    // A marker for the destination itself is never empty,
+                    // and nor is one listed after keys of its directory, as
+                    // one spelled with more than one slash is.
+                    if !job.path.is_empty() && !occupied {
                         // What the destination holds is asked now, while
                         // the listing that follows the jobs is here.
                         let listed = match joined {
@@ -1073,7 +1198,7 @@ impl Planner {
                             None => self.lookup.known(&job, remaining).await?,
                         };
                         self.marker = Some(Marker {
-                            relative: entry.relative,
+                            beneath,
                             job,
                             listed,
                         });

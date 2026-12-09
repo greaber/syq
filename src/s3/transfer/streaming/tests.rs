@@ -56,8 +56,89 @@ fn files_waiting_for_a_collision_stay_few() {
         let key = format!("dir/file-{index:05}");
         claims.leave(&key);
         claims.claim("", &key, false).unwrap();
-        assert!(claims.files.len() <= 1);
+        assert!(claims.claimed.len() <= 2);
     }
+}
+
+/// Claim each key's path as the planner does: `(key, path, directory)`,
+/// with the keys in byte order and each path as `key_path` spells it.
+fn claim_spelled(entries: &[(&str, &str, bool)]) -> Result<()> {
+    let mut claims = Claims::default();
+    for (key, path, directory) in entries {
+        claims.leave(key);
+        claims.claim("dst", path, *directory)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn paths_spelled_another_way_than_their_keys_collide_as_paths() {
+    // A file named as the source prefix is the source's own path, which
+    // everything else lies beneath.
+    let error = claim_spelled(&[("", "", false), ("x", "x", false)]).unwrap_err();
+    assert_eq!(error.to_string(), "file/directory collision at \"dst\"");
+    // `.` is that path too, and is listed after keys beneath it.
+    let error = claim_spelled(&[("!a", "!a", false), (".", "", false)]).unwrap_err();
+    assert_eq!(error.to_string(), "file/directory collision at \"dst\"");
+    let error = claim_spelled(&[("", "", false), (".", "", false)]).unwrap_err();
+    assert_eq!(error.to_string(), "multiple sources map to \"dst\"");
+    // The source's own marker is a directory, with anything beneath it.
+    assert!(claim_spelled(&[("", "", true), ("!a", "!a", false), ("x/", "x", true)]).is_ok());
+    let error = claim_spelled(&[("", "", true), ("!a", "!a", false), ("/", "", true)]).unwrap_err();
+    assert_eq!(error.to_string(), "multiple sources map to \"dst\"");
+    // Markers with one slash and with two are one directory, however many
+    // keys of it lie between them.
+    let error = claim_spelled(&[
+        ("a/", "a", true),
+        ("a/!b", "a/!b", false),
+        ("a/-c/", "a/-c", true),
+        ("a//", "a", true),
+    ])
+    .unwrap_err();
+    assert_eq!(error.to_string(), "multiple sources map to \"dst/a\"");
+    assert!(claim_spelled(&[
+        ("a/", "a", true),
+        ("a/b", "a/b", false),
+        ("a0/", "a0", true)
+    ])
+    .is_ok());
+}
+
+#[test]
+fn a_protected_directory_keeps_the_file_of_its_path() {
+    let mut kept = Kept::default();
+    let mut found = Vec::new();
+    // The file `a` is the destination's alone, and so are those after it.
+    kept.leave("p/", "a", &mut found);
+    kept.files.push(key("p/a"));
+    kept.leave("p/", "a-b", &mut found);
+    kept.files.push(key("p/a-b"));
+    assert!(found.is_empty());
+    // The marker `a/` follows them, and pruning keeps it: `a` stays.
+    kept.leave("p/", "a/", &mut found);
+    assert_eq!(found.len(), 1);
+    kept.protect("p/", "a");
+    assert!(kept.files.is_empty());
+    assert!(kept.shields("a/x"));
+    // A file nothing keeps is found once the join has left it.
+    kept.leave("p/", "b", &mut found);
+    kept.files.push(key("p/b"));
+    kept.leave("p/", "c", &mut found);
+    assert_eq!(found.len(), 2);
+}
+
+#[test]
+fn a_plan_that_fails_starts_afresh_only_before_any_copy_began() {
+    // No job began: none will, and the copy can start afresh.
+    let started = Started::default();
+    assert!(!started.close());
+    assert!(!started.begin());
+    // One began: the others still queued do not.
+    let started = Started::default();
+    assert!(started.begin());
+    assert!(started.begin());
+    assert!(started.close());
+    assert!(!started.begin());
 }
 
 fn key(key: &str) -> Key {
@@ -91,7 +172,7 @@ fn destination_markers_wait_for_what_is_kept_beneath_them() {
     kept.leave("p/", "d/", &mut found);
     kept.markers.push(key("p/d/"));
     kept.leave("p/", "d/keep", &mut found);
-    kept.protect("d/keep");
+    kept.protect("p/", "d/keep");
     assert!(kept.shields("d/keep"));
     assert!(kept.shields("d/keep/deep/er"));
     assert!(!kept.shields("d/keep-not"));

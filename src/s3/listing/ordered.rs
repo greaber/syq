@@ -487,12 +487,23 @@ impl Walk {
         if std::mem::take(&mut self.ranges[index].unproven) {
             self.unproven -= 1;
         }
+        // The whole page is checked, the keys past the range's end too:
+        // those are another range's to hand over, but show the store's
+        // order all the same.
+        let ascending = page
+            .entries
+            .first()
+            .is_none_or(|entry| entry.key.as_str() > self.ranges[index].last.as_str())
+            && page
+                .entries
+                .windows(2)
+                .all(|pair| pair[0].key < pair[1].key);
+        if !ascending {
+            return Err(Misordered.into());
+        }
         let mut objects = Vec::with_capacity(page.entries.len());
         let mut crossed = false;
         'keys: for entry in page.entries {
-            if entry.key.as_str() <= self.ranges[index].last.as_str() {
-                return Err(Misordered.into());
-            }
             while self.ranges[index]
                 .through
                 .as_deref()

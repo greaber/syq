@@ -384,6 +384,13 @@ fn a_rerun_copies_nothing_and_asks_only_about_keys_it_finds() {
 
 /// What two copies of one command leave behind and report.
 fn same_outcome(name: &str, streamed: &Copied, listed: &Copied) {
+    // A command that is refused shows nothing about either plan.
+    assert_ne!(
+        streamed.output.status.code(),
+        Some(2),
+        "{name}: {}",
+        streamed.text()
+    );
     assert_eq!(
         streamed.output.status.code(),
         listed.output.status.code(),
@@ -615,11 +622,28 @@ fn sources_named_in_every_way_decide_as_the_plan_listed_first_does() {
                 "--prune",
             ],
             // The whole bucket.
-            vec!["--from", "src://data", "--to", &into, "--prune"],
+            vec![
+                "--from",
+                "src://data",
+                "--srcs-in",
+                ".",
+                "--to",
+                &into,
+                "--prune",
+            ],
         ];
         if route == Route::Relay {
             cases.extend([
-                vec!["--from", "src://data", "tree", "--to", to, "--prune"],
+                vec![
+                    "--from",
+                    "src://data",
+                    "tree",
+                    "--to",
+                    to,
+                    "--into",
+                    ".",
+                    "--prune",
+                ],
                 vec![
                     "--from",
                     "src://data",
@@ -755,20 +779,28 @@ fn a_refused_destination_listing_leaves_keep_copies_to_their_heads() {
 
 #[test]
 fn keys_out_of_order_behind_a_token_fall_back_without_losing_or_pruning_any() {
+    let source: &[Seed<'static>] = &[
+        ("data", "tree/a", b"from a", &[]),
+        ("data", "tree/m", b"from m", &[]),
+        ("data", "tree/z", b"from z", &[]),
+    ];
+    let existing: &[Seed<'static>] = &[
+        ("backup", "tree/a", b"old a", &[]),
+        ("backup", "tree/extra", b"extra", &[]),
+        ("backup", "tree/z", b"old z", &[]),
+    ];
     for route in ROUTES {
         // Each store in turn returns its first key last: `z` on the first
-        // page and `a` behind its continuation token.
-        for misordered in ["source", "destination"] {
-            let source: &[Seed<'static>] = &[
-                ("data", "tree/a", b"from a", &[]),
-                ("data", "tree/m", b"from m", &[]),
-                ("data", "tree/z", b"from z", &[]),
-            ];
-            let destination: &[Seed<'static>] = &[
-                ("backup", "tree/a", b"old a", &[]),
-                ("backup", "tree/extra", b"extra", &[]),
-                ("backup", "tree/z", b"old z", &[]),
-            ];
+        // page and `a` behind its continuation token. No object's copy has
+        // begun by then.
+        for (misordered, options, destination) in [
+            ("source", &["--prune"][..], existing),
+            ("destination", &["--prune"], existing),
+            ("source", &["--prune", "--dry-run"], existing),
+            ("destination", &["--prune", "--dry-run"], existing),
+            // The copy that starts afresh creates each object once.
+            ("source", &["--if-exists=error"], &[]),
+        ] {
             let prepare: &dyn Fn(&Store, &Store) = &|source, destination| {
                 // Inside one service the source holds both buckets.
                 let store = if misordered == "source" || route == Route::Server {
@@ -780,18 +812,36 @@ fn keys_out_of_order_behind_a_token_fall_back_without_losing_or_pruning_any() {
                 faults.page_size = Some(2);
                 faults.first_listed_last = true;
             };
-            let mut copy = Copy::tree(route, &["--prune"])
-                .onto(destination)
-                .prepared(prepare);
-            copy.source = source;
-            let copied = copy.run();
-            let name = format!("{route:?}, {misordered} out of order");
+            let copy = || {
+                let mut copy = Copy::tree(route, options)
+                    .onto(destination)
+                    .prepared(prepare);
+                copy.source = source;
+                copy
+            };
+            let copied = copy().run();
+            let name = format!("{route:?} {options:?}, {misordered} out of order");
             assert!(copied.output.status.success(), "{name}: {}", copied.text());
+            assert!(copied.planned_as_it_listed(), "{name}");
             let warnings = copied
                 .text()
                 .matches("out of UTF-8 byte order; listing every key before copying instead")
                 .count();
             assert_eq!(warnings, 1, "{name}: {}", copied.text());
+            // Nothing is counted or written twice: the copy reports what one
+            // that listed everything first reports.
+            same_outcome(&name, &copied, &copy().listing_first().run());
+            if options.contains(&"--dry-run") {
+                assert!(
+                    copied
+                        .text()
+                        .contains("1 deletions planned, 1 would be removed"),
+                    "{name}: {}",
+                    copied.text()
+                );
+                assert_eq!(copied.objects["tree/a"].0, b"old a", "{name}");
+                continue;
+            }
             // Every source key arrived, and only the key the source lacks
             // went: `a`, which the listings showed late, is neither lost
             // nor deleted.
@@ -808,11 +858,13 @@ fn keys_out_of_order_behind_a_token_fall_back_without_losing_or_pruning_any() {
                     "{name}"
                 );
             }
-            assert!(
-                copied.text().contains("1 deletions planned, 1 removed"),
-                "{name}: {}",
-                copied.text()
-            );
+            if options.contains(&"--prune") {
+                assert!(
+                    copied.text().contains("1 deletions planned, 1 removed"),
+                    "{name}: {}",
+                    copied.text()
+                );
+            }
             // A continuation token is never replaced by a start.
             for request in copied.source.iter().chain(&copied.destination) {
                 assert!(
@@ -1084,7 +1136,7 @@ fn a_destination_without_documented_order_is_listed_whole_or_asked_about() {
 }
 
 #[test]
-fn a_fallback_after_copies_began_goes_on_into_the_destination_they_created() {
+fn a_listing_out_of_order_after_copies_began_stops_the_copy() {
     // The source returns its first key last, behind a continuation token
     // that takes a while to answer: the first page's objects are copied
     // before the key out of order shows.
@@ -1094,52 +1146,257 @@ fn a_fallback_after_copies_began_goes_on_into_the_destination_they_created() {
         ("data", "tree/c", b"from c", &[]),
         ("data", "tree/d", b"from d", &[]),
     ];
+    let existing: &[Seed<'static>] = &[("backup", "tree/extra", b"extra", &[])];
     let misordered: &dyn Fn(&Store, &Store) = &|source, _| {
         let mut faults = source.faults.lock().unwrap();
         faults.page_size = Some(2);
         faults.first_listed_last = true;
         faults.slow_continued_listing = Some(Duration::from_secs(3));
     };
-    // The destination must be new: by the time the copy lists everything
-    // instead, the first objects have created it.
-    let arguments = [
-        "--from",
-        "src://data",
-        "--srcs-in",
-        "tree",
-        "--to",
-        "dst://backup",
-        "--into-new",
-        "fresh",
+    for (options, destination, kept) in [
+        (
+            &["--prune"][..],
+            existing,
+            &["tree/b", "tree/c", "tree/extra"][..],
+        ),
+        // A copy that started afresh would refuse the objects this one
+        // created.
+        (&["--if-exists=error"], &[], &["tree/b", "tree/c"]),
+    ] {
+        let mut copy = Copy::tree(Route::Relay, options)
+            .onto(destination)
+            .prepared(misordered);
+        copy.source = source;
+        let copied = copy.run();
+        assert_eq!(
+            copied.output.status.code(),
+            Some(1),
+            "{options:?}: {}",
+            copied.text()
+        );
+        assert!(
+            copied
+                .text()
+                .contains("out of UTF-8 byte order after the copy began"),
+            "{options:?}: {}",
+            copied.text()
+        );
+        assert!(
+            !copied.text().contains("listing every key before copying"),
+            "{options:?}: {}",
+            copied.text()
+        );
+        // What was copied stays. Nothing else was copied, nothing was
+        // copied or asked about again, and nothing was deleted.
+        assert_eq!(copied.keys(), kept, "{options:?}: {}", copied.text());
+        let mut written: Vec<&str> = copied
+            .destination
+            .iter()
+            .filter(|request| request.writes())
+            .map(|request| request.key.as_str())
+            .collect();
+        written.sort_unstable();
+        assert_eq!(written, ["tree/b", "tree/c"], "{options:?}");
+        assert!(
+            copied.text().contains("Copied 2 files") && copied.text().contains("0 unchanged"),
+            "{options:?}: {}",
+            copied.text()
+        );
+        assert!(
+            !copied.text().contains("already exists"),
+            "{options:?}: {}",
+            copied.text()
+        );
+    }
+}
+
+/// One relay planned both ways, which must come out the same.
+fn both<'a>(
+    name: &str,
+    source: &'a [Seed<'a>],
+    destination: &'a [Seed<'a>],
+    arguments: &[&'a str],
+    prepare: &'a dyn Fn(&Store, &Store),
+) -> Copied {
+    let copy = || {
+        let mut copy = Copy::new(Route::Relay, arguments)
+            .onto(destination)
+            .prepared(prepare);
+        copy.source = source;
+        copy
+    };
+    let streamed = copy().run();
+    let listed = copy().listing_first().run();
+    assert!(
+        !streamed.text().contains("Usage:"),
+        "{name}: {}",
+        streamed.text()
+    );
+    assert!(
+        streamed.planned_as_it_listed(),
+        "{name}: {}",
+        streamed.text()
+    );
+    assert!(!listed.planned_as_it_listed(), "{name}");
+    same_outcome(name, &streamed, &listed);
+    streamed
+}
+
+/// A source named as a directory, into the bucket's root: its keys go
+/// under `tree/`, and an object at its own path goes to `tree`.
+const DIRECTORY: [&str; 8] = [
+    "--from",
+    "src://data",
+    "--src-dir",
+    "tree",
+    "--to",
+    "dst://backup",
+    "--into",
+    ".",
+];
+
+#[test]
+fn keys_spelled_another_way_than_their_paths_copy_to_the_keys_of_their_paths() {
+    let nothing: &dyn Fn(&Store, &Store) = &|_, _| {};
+    // The destination holds a newer object at the source's own path, which
+    // is no key of the listing of what lies beneath it.
+    let newer: &dyn Fn(&Store, &Store) = &|_, destination| {
+        destination.put("backup", "tree", b"newer");
+    };
+    let judged = [&DIRECTORY[..], &["--prune", "--if-exists=update-if-older"]].concat();
+    // An object named as the source's prefix, and one named `.`, are files
+    // at the source's own path.
+    for key in ["tree/", "tree/."] {
+        let source: &[Seed<'_>] = &[("data", key, b"older", &[])];
+        let copied = both(key, source, &[], &judged, newer);
+        assert!(copied.output.status.success(), "{key}: {}", copied.text());
+        assert_eq!(copied.objects["tree"].0, b"newer", "{key}");
+        // Where nothing is there, the file is copied to that path.
+        let copied = both(key, source, &[], &judged, nothing);
+        assert_eq!(copied.objects["tree"].0, b"older", "{key}");
+    }
+    // Such a file has nothing beneath it, whichever is listed first.
+    for keys in [["tree/", "tree/x"], ["tree/!a", "tree/."]] {
+        let source: Vec<Seed<'_>> = keys
+            .iter()
+            .map(|key| ("data", *key, &b"contents"[..], &[][..]))
+            .collect();
+        let copied = both(keys[1], &source, &[], &DIRECTORY, nothing);
+        assert!(!copied.output.status.success(), "{keys:?}");
+        assert!(
+            copied
+                .text()
+                .contains("file/directory collision at \"tree\""),
+            "{keys:?}: {}",
+            copied.text()
+        );
+        assert!(copied.objects.is_empty(), "{keys:?}");
+    }
+    // Markers with one slash and with two are one directory.
+    let source: &[Seed<'_>] = &[
+        ("data", "tree/a/", b"", &[]),
+        ("data", "tree/a/!b", b"contents", &[]),
+        ("data", "tree/a//", b"", &[]),
     ];
-    let mut copy = Copy::new(Route::Relay, &arguments).prepared(misordered);
-    copy.source = source;
-    let copied = copy.run();
-    assert!(copied.output.status.success(), "{}", copied.text());
-    assert!(copied.planned_as_it_listed());
-    assert_eq!(
-        copied.text().matches("out of UTF-8 byte order").count(),
-        1,
+    let copied = both("a/ and a//", source, &[], &DIRECTORY, nothing);
+    assert!(!copied.output.status.success());
+    assert!(
+        copied.text().contains("multiple sources map to \"tree/a\""),
         "{}",
         copied.text()
     );
-    assert_eq!(copied.keys(), ["fresh/a", "fresh/b", "fresh/c", "fresh/d"]);
-    for key in ["a", "b", "c", "d"] {
-        assert_eq!(
-            copied.objects[&format!("fresh/{key}")].0,
-            format!("from {key}").as_bytes()
-        );
-    }
-    // No object was written twice: the two the first plan copied showed as
-    // unchanged to the second.
-    let written: Vec<&str> = copied
-        .destination
-        .iter()
-        .filter(|request| request.method == "PUT")
-        .map(|request| request.key.as_str())
-        .collect();
-    assert_eq!(written.len(), 4, "{written:?}");
-    let first: BTreeSet<&str> = written[..2].iter().copied().collect();
-    assert_eq!(first, BTreeSet::from(["fresh/b", "fresh/c"]), "{written:?}");
-    assert!(copied.text().contains(" 2 unchanged"), "{}", copied.text());
+    // One with two slashes alone is the directory's marker: it is listed
+    // after keys of its directory, which is then not empty, and it keeps
+    // the destination's marker of one slash.
+    let source: &[Seed<'_>] = &[
+        ("data", "tree/a/!b", b"contents", &[]),
+        ("data", "tree/a//", b"", &[]),
+    ];
+    let empty = [&DIRECTORY[..], &["--s3-directory-markers", "empty"]].concat();
+    let copied = both("a// with a key before it", source, &[], &empty, nothing);
+    assert_eq!(copied.keys(), ["tree/a/!b"], "{}", copied.text());
+    let existing: &[Seed<'_>] = &[
+        ("backup", "tree/a/", b"", &[]),
+        ("backup", "tree/a/old", b"old", &[]),
+    ];
+    let pruned = [&DIRECTORY[..], &["--prune"]].concat();
+    let copied = both("a// onto a/", source, existing, &pruned, nothing);
+    assert_eq!(copied.keys(), ["tree/a/", "tree/a/!b"], "{}", copied.text());
+    // A file at the source's own path that `--where` leaves to its
+    // destination keeps everything there, the keys listed before it too.
+    let source: &[Seed<'_>] = &[("data", "tree/.", b"contents", &[])];
+    let existing: &[Seed<'_>] = &[
+        ("backup", "tree/!old", b"old", &[]),
+        ("backup", "tree/zold", b"old", &[]),
+    ];
+    let selected = [&DIRECTORY[..], &["--prune", "--where", "src.size > 0B"]].concat();
+    let copied = both(". with --where", source, existing, &selected, nothing);
+    assert!(copied.output.status.success(), "{}", copied.text());
+    assert_eq!(copied.keys(), ["tree", "tree/!old", "tree/zold"]);
+}
+
+#[test]
+fn an_ignored_directory_marker_keeps_the_file_of_its_path() {
+    let nothing: &dyn Fn(&Store, &Store) = &|_, _| {};
+    let source: &[Seed<'_>] = &[("data", "tree/z", b"contents", &[])];
+    // The file `a` is listed before the marker `a/` that the rule matches,
+    // with other keys between them.
+    let existing: &[Seed<'_>] = &[
+        ("backup", "tree/a", b"file", &[]),
+        ("backup", "tree/a-b", b"other", &[]),
+        ("backup", "tree/a/", b"", &[]),
+        ("backup", "tree/a/under", b"under", &[]),
+    ];
+    let ignored = [&DIRECTORY[..], &["--prune", "--ignore", "a/"]].concat();
+    let copied = both("ignored marker", source, existing, &ignored, nothing);
+    assert!(copied.output.status.success(), "{}", copied.text());
+    assert_eq!(
+        copied.keys(),
+        ["tree/a", "tree/a/", "tree/a/under", "tree/z"],
+        "{}",
+        copied.text()
+    );
+    let preview = [&ignored[..], &["--dry-run"]].concat();
+    let copied = both(
+        "ignored marker, dry run",
+        source,
+        existing,
+        &preview,
+        nothing,
+    );
+    assert!(
+        copied
+            .text()
+            .contains("1 deletions planned, 1 would be removed"),
+        "{}",
+        copied.text()
+    );
+    // Without the marker, the rule matches no key of the file's path.
+    let existing: &[Seed<'_>] = &[
+        ("backup", "tree/a", b"file", &[]),
+        ("backup", "tree/a/under", b"under", &[]),
+    ];
+    let copied = both("ignored directory", source, existing, &ignored, nothing);
+    assert_eq!(
+        copied.keys(),
+        ["tree/a/under", "tree/z"],
+        "{}",
+        copied.text()
+    );
+}
+
+#[test]
+fn a_pruning_copy_of_one_object_asks_about_it() {
+    // What the destination listing shows absent is copied unasked, and a
+    // dry run then takes a symlink for a file. One object is asked about,
+    // as when everything is listed first.
+    let source: &[Seed<'_>] = &[("data", "tree/link", b"target", LINK)];
+    let options = [&DIRECTORY[..], &["--prune", "--dry-run"]].concat();
+    let copied = both("one symlink", source, &[], &options, &|_, _| {});
+    assert!(copied.output.status.success(), "{}", copied.text());
+    assert!(
+        copied.text().contains("Would copy 0 files"),
+        "{}",
+        copied.text()
+    );
 }

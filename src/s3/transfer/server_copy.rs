@@ -302,21 +302,17 @@ impl Engine {
     pub(super) async fn server_copy(self: Arc<Self>) -> Result<()> {
         let copied = async {
             // A copy that plans as it lists has nothing more to do, unless
-            // a store listed keys out of byte order.
-            let placed = match self.stream_copy().await? {
-                Some(streaming::Streamed::Done) => return Ok(()),
-                Some(streaming::Streamed::Unordered { placed }) => placed,
-                None => false,
-            };
-            self.clone().server_copy_inner(placed).await
+            // a store listed keys out of byte order before it copied any.
+            if let Some(streaming::Streamed::Done) = self.stream_copy().await? {
+                return Ok(());
+            }
+            self.clone().server_copy_inner().await
         }
         .await;
         copied.map_err(|error| self.copy_error(error))
     }
 
-    /// Copy between buckets from a plan listed first. `placed` when the
-    /// destination's placement has been checked already.
-    async fn server_copy_inner(self: Arc<Self>, placed: bool) -> Result<()> {
+    async fn server_copy_inner(self: Arc<Self>) -> Result<()> {
         let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
         let DownloadPlan {
             jobs: mut plan,
@@ -324,9 +320,7 @@ impl Engine {
             single_object,
             ..
         } = self.download_plan(&target).await?;
-        if !placed {
-            self.check_upload_placement(single_object).await?;
-        }
+        self.check_upload_placement(single_object).await?;
         self.discover_destination(&mut plan, &prune.scopes, copy_destination_key)
             .await?;
         let workers = self.object_workers(plan.iter().map(|p| p.size))?;

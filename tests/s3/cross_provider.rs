@@ -296,14 +296,17 @@ fn serve_store(
         .map_or(0, |value| value.parse().unwrap());
     let mut body = vec![0; length];
     socket.read_exact(&mut body).unwrap();
-    let url = url::Url::parse(&format!("http://fixture{target}")).unwrap();
-    let path = percent_encoding::percent_decode_str(url.path())
+    // The path as sent: a URL parser would resolve a key's `.` segment.
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let path = percent_encoding::percent_decode_str(path)
         .decode_utf8()
         .unwrap()
         .into_owned();
     let (bucket, key) = path[1..].split_once('/').unwrap_or((&path[1..], ""));
     let (bucket, key) = (bucket.to_owned(), key.to_owned());
-    let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+    let query: BTreeMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
     let request = Request {
         method: method.clone(),
         key: key.clone(),

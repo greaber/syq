@@ -468,6 +468,47 @@ async fn a_key_out_of_order_behind_a_token_is_reported() {
     }
 }
 
+#[test]
+fn a_key_out_of_order_past_the_end_of_a_range_is_reported() {
+    let page = |keys: &[&str]| Page {
+        entries: keys.iter().map(|key| entry((*key).to_owned())).collect(),
+        prefixes: Vec::new(),
+        next: None,
+        complete: true,
+    };
+    // Two ranges, both being listed: up to `b/`, and after it.
+    let divided = || {
+        let mut walk = Walk::new("", 4);
+        assert_eq!(walk.cut(0, "", vec!["b/".into()], 1, None), 1);
+        walk.ranges[1].started = true;
+        walk.in_flight = 1;
+        (walk.ranges[0].id, walk)
+    };
+    // The first range's page goes past its end, which the second range
+    // has: the range ends there, and hands over only its own keys.
+    let (first, mut walk) = divided();
+    walk.keys(first, page(&["a/1", "a/2", "b/1", "b/2"]))
+        .unwrap();
+    assert!(walk.ranges[0].finished);
+    let keys: Vec<&str> = walk.ranges[0].buffered[0]
+        .iter()
+        .map(|object| object.key.as_str())
+        .collect();
+    assert_eq!(keys, ["a/1", "a/2"]);
+    // A key of the first range after one of the second is out of order,
+    // though the range was about to stop reading.
+    for keys in [
+        &["a/1", "b/1", "a/2"][..],
+        &["a/1", "b/1", "b/2", "a/2", "b/3"],
+        &["b/1", "a/1"],
+        &["a/1", "b/2", "b/1"],
+    ] {
+        let (first, mut walk) = divided();
+        let error = walk.keys(first, page(keys)).unwrap_err();
+        assert!(error.is::<Misordered>(), "{keys:?}: {error:#}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn children_out_of_order_are_reported() {
     struct Unsorted(Memory);

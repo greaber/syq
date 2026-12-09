@@ -126,6 +126,11 @@ bucket can [list while it copies](#large-prefixes). On large prefixes, syq may
 divide the work into parallel listings, trading extra list requests (typically
 up to about a quarter more on large trees) for lower latency.
 
+On AWS general purpose buckets, which document that they list keys in UTF-8
+byte order, each of these listings covers a range of keys and relies on that
+order. Syq checks the order of the keys it reads, but could not notice a key
+returned out of order in a range that another listing had taken over.
+
 When a bucket policy allows listing only the requested prefix and denies
 narrower prefixes, copies and removals fall back to a sequential listing.
 `syq find` does the same if nothing has printed yet; otherwise it fails and
@@ -295,9 +300,13 @@ every key: copies from other services, and with `--prune` copies to them;
 `syq mv`; copies with `--mapping`, `--auth-from`, `--prune-before`,
 `--s3-version-id`, or `--s3-directory-markers=empty` together with `--where`
 or `--copy-if`; copies from more than 16 sources or from sources whose
-destinations lie inside one another; and copies to directory buckets. If a
-bucket returns keys out of byte order after all, syq says so and lists
-everything before copying instead.
+destinations lie inside one another; and copies to directory buckets.
+
+If a bucket returns keys out of byte order after all, what syq does depends
+on whether it has begun to copy. Before any object's copy has begun, it says
+so and lists everything before copying instead. After that it stops with an
+error: the objects already copied stay, the others are not copied, and
+nothing is deleted.
 
 ### Copy between services
 
