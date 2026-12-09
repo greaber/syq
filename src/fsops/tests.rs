@@ -269,6 +269,45 @@ fn differing_reads_keep_only_differing_blocks() {
     assert_eq!(results[1].data.len(), limit);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn whole_file_hash_sees_a_resize_under_its_reader_thread() {
+    use crate::hashing::{HashAlgorithm, HashPolicy};
+    let directory = crate::test_support::tempdir().unwrap();
+    let path = directory.path().join("source");
+    crate::hashing::OVERLAP_CACHED_READS.set(true);
+    for comparison in [false, true] {
+        fs::write(&path, vec![7; 10 << 20]).unwrap();
+        let mut operations = FsOps::new();
+        operations.comparison = comparison;
+        operations.set_hash_policy(HashPolicy {
+            algorithm: HashAlgorithm::Sha256,
+            transfer_integrity: false,
+            transfer_hash_type: None,
+        });
+        let result =
+            operations.file_hash_checked(path.as_os_str().as_bytes(), None, &mut |_, size| {
+                if size == 9 << 20 {
+                    File::options()
+                        .write(true)
+                        .open(&path)?
+                        .set_len(size + 4096)?;
+                }
+                Ok(())
+            });
+        if comparison {
+            let error = result.unwrap_err().to_string();
+            assert_eq!(error, "file changed while hashing");
+        } else {
+            let expected = HashAlgorithm::Sha256.hash(&vec![7; (9 << 20) + 4096]);
+            assert!(matches!(
+                result.unwrap(),
+                Response::FileHash { size, hash } if size == (9 << 20) + 4096 && hash == expected
+            ));
+        }
+    }
+}
+
 #[test]
 fn selected_hash_is_independent_of_payload_integrity() {
     use crate::hashing::{HashAlgorithm, HashPolicy};

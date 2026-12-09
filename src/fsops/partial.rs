@@ -3542,7 +3542,7 @@ impl FsOps {
         source: Option<&RegisteredPath>,
         check: &mut impl FnMut(&File, u64) -> Result<()>,
     ) -> Result<Response> {
-        let mut f = if source.is_some()
+        let f = if source.is_some()
             || (self.destination_root.is_none() && !self.source_roots.is_empty())
         {
             if let Some((_, target)) = self.source_content_target(source)? {
@@ -3569,18 +3569,7 @@ impl FsOps {
             let capacity = before
                 .as_ref()
                 .map_or(1 << 20, |m| m.len().clamp(1, 1 << 20) as usize);
-            let mut buf = vec![0u8; capacity];
-            let mut size = 0u64;
-            loop {
-                check(&f, size)?;
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                size += n as u64;
-                check(&f, size)?;
-                h.update(&buf[..n]);
-            }
+            let size = crate::hashing::sequential_file_hash(&f, &mut h, capacity, check)?;
             (size, h.finalize())
         };
         if let Some(before) = before {
