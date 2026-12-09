@@ -16,6 +16,52 @@ fn run(t: &Tmp, args: &[&str], code: i32) -> Output {
     output
 }
 
+/// A comparison that hashes nothing starts no hashing workers, so it needs
+/// no descriptors for them: it runs where a shell or a container permits
+/// 256 open files, whatever the number of processors.
+#[test]
+fn comparisons_without_hashing_run_under_a_low_descriptor_limit() {
+    use std::os::unix::process::CommandExt;
+    let t = Tmp::new();
+    for dir in ["one", "two"] {
+        write(&t.path(&format!("{dir}/a/f")), b"file");
+        set_mtime(&t.path(&format!("{dir}/a/f")), 5);
+    }
+    for arguments in [
+        &["diff", "one", "two"][..],
+        &["diff", "--compare", "size", "one", "two"],
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.args(arguments).current_dir(&t.0);
+        // syq raises a low soft limit to the hard one, so lower both.
+        // getrlimit and setrlimit are async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                limit.rlim_max = limit.rlim_max.min(256);
+                limit.rlim_cur = limit.rlim_max;
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.run().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[test]
 fn metadata_content_and_output_status() {
     let t = Tmp::new();

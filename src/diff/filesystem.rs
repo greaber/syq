@@ -18,9 +18,16 @@ pub(super) fn scan(
     let location = &args.native.locations[0];
     let endpoint = crate::transfer::endpoint(location, args)?;
     let mut ctl = crate::transfer::connect_ctl(&endpoint, args)?;
-    let count = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(16);
+    // Only a comparison of contents opens connections to hash files on. The
+    // others read everything from the scan, and reserve no descriptors for
+    // workers they never start.
+    let count = if mode == Mode::Content {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(16)
+    } else {
+        0
+    };
     let roots = crate::transfer::register_source_roots(
         &mut *ctl,
         std::slice::from_ref(location),
