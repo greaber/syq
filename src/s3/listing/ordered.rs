@@ -513,6 +513,7 @@ impl Walk {
         if !ascending {
             return Err(Misordered.into());
         }
+        let decided = page.ensure_decided();
         let mut objects = Vec::with_capacity(page.entries.len());
         let mut crossed = false;
         'keys: for entry in page.entries {
@@ -556,10 +557,13 @@ impl Walk {
         } else if let Some(token) = page.next {
             range.token = Some(token);
         } else {
-            // The prefix holds nothing after this range's last key. Ranges
+            // The prefix holds nothing after this range's last key, if the
+            // page says so: one that neither continues nor ends the listing
+            // would leave the keys after it to be taken for absent. Ranges
             // listed ahead find that for themselves; those not started
             // have nothing to list, and the range before each takes its
             // place.
+            decided?;
             range.finished = true;
             let mut after = index + 1;
             while after < self.ranges.len() {

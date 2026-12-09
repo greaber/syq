@@ -304,10 +304,7 @@ impl Store for Complete<'_> {
         start_after: Option<&str>,
     ) -> Result<engine::Page> {
         let page = self.0.page(prefix, delimiter, token, start_after).await?;
-        ensure!(
-            page.next.is_some() || page.complete,
-            "incomplete S3 listing"
-        );
+        page.ensure_decided()?;
         Ok(page)
     }
 }

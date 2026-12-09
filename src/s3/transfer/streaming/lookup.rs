@@ -471,6 +471,9 @@ impl Follower {
                             .all(|entry| entry.key.starts_with(self.prefix.as_str())),
                         "S3 listing returned a key outside the requested prefix"
                     );
+                    // The keys after a last page are absent only if the
+                    // page says that it is the last.
+                    page.ensure_decided()?;
                     Ok(page)
                 });
             let page = match page {

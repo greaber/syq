@@ -244,6 +244,9 @@ mod follower {
         fail_at: Cell<usize>,
         /// Return the keys of the page after the first in reverse.
         misorder: Cell<bool>,
+        /// Give no token with a page that has keys after it, and do not
+        /// say that the listing ends with it.
+        undecided: Cell<bool>,
     }
 
     impl Memory {
@@ -253,6 +256,7 @@ mod follower {
                 calls: RefCell::default(),
                 fail_at: Cell::new(0),
                 misorder: Cell::new(false),
+                undecided: Cell::new(false),
             }
         }
     }
@@ -299,6 +303,12 @@ mod follower {
             let next = more.then(|| entries.last().unwrap().key.clone());
             if self.misorder.get() && token.is_some() {
                 entries.reverse();
+            }
+            if more && self.undecided.get() {
+                return Ok(Page {
+                    entries,
+                    ..Page::default()
+                });
             }
             Ok(Page {
                 entries,
@@ -514,6 +524,27 @@ mod follower {
         assert_eq!(ok, 100);
         assert!(unordered(&misordered.expect("expected misordered error")));
         assert_eq!(store.calls.borrow().len(), 2);
+    }
+
+    /// A page without a token that does not say the listing ends with it
+    /// decides nothing about the keys after it.
+    #[tokio::test]
+    async fn a_page_that_neither_continues_nor_ends_the_listing_shows_no_absence() {
+        let store = Memory::new(numbered(0..1000, 1));
+        store.undecided.set(true);
+        let mut follower = Follower::new("dst/".into());
+        match follower.lookup(&store, "dst/k00150", None).await {
+            Err(Stopped::Fatal(error)) => assert!(
+                format!("{error:#}").contains("incomplete S3 listing"),
+                "{error:#}"
+            ),
+            other => panic!("unexpected lookup result: {other:?}"),
+        }
+        // The store holds this key, after the page it gave.
+        assert_eq!(
+            follower.lookup(&store, "dst/k00500", None).await.unwrap(),
+            Listed::Unknown
+        );
     }
 
     #[tokio::test]

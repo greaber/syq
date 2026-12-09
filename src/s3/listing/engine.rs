@@ -74,6 +74,22 @@ pub(in crate::s3) struct Page {
     pub complete: bool,
 }
 
+impl Page {
+    /// Fail unless the response said whether the listing goes on: it gave
+    /// the token of the next page, or said that this page is the last. A
+    /// service that leaves out whether a page was truncated, or gives a
+    /// token with a page it calls the last, may hold keys after it. A
+    /// listing that takes those keys to be absent, to prune them from a
+    /// destination or to write without asking, calls this first.
+    pub fn ensure_decided(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.next.is_some() || self.complete,
+            "incomplete S3 listing"
+        );
+        Ok(())
+    }
+}
+
 pub(in crate::s3) trait Store {
     fn ordered(&self) -> bool {
         true
