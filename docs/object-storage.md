@@ -321,9 +321,9 @@ listing after it:
 syq: resuming after "logs/2024/03/17.gz": an earlier run of this copy finished every source key up to it, and this run does not look at them again
 ```
 
-An object that failed is copied again, and so is every object after it. The
-keys before the saved one are not looked at, so a change made to them since
-the first run waits for the next complete copy. A copy that finishes without
+An object that failed is copied again, and every object after it is
+compared again. The keys before the saved one are not looked at, so a change
+made to them since the first run waits for the next complete copy. A copy that finishes without
 errors forgets the key, and the run after it lists the whole prefix again.
 
 Only a copy of one prefix resumes this way. Copies with `--prune`, copies
