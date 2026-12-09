@@ -583,28 +583,51 @@ impl Engine {
                 source: None,
             })));
         }
-        let mut source = self.source_head(&key, false).await?;
-        if source.is_none() {
-            source = self.source_head(&format!("{key}/"), false).await?;
-        }
         let declared = entry
             .kind
             .and_then(|kind| kind.label().parse::<ObjectKind>().ok());
-        let failed = |error: &str| {
+        let failed = |error: anyhow::Error| {
             Ok(Resolved::Failed {
                 kind: declared.unwrap_or(ObjectKind::File),
                 metadata: entry.metadata,
-                error: anyhow::anyhow!("--mapping line {line}: {error}"),
+                error,
                 key: key.clone(),
                 path: path.clone(),
             })
         };
+        let is_denied = |error: &anyhow::Error| {
+            !self.cancelled.load(Relaxed)
+                && !refused(error)
+                && error
+                    .downcast_ref::<client::RequestFailure>()
+                    .is_some_and(client::RequestFailure::denied)
+        };
+        let mut source = match self.source_head(&key, false).await {
+            Ok(source) => source,
+            Err(error) if is_denied(&error) => {
+                return failed(error.context(format!("--mapping line {line}")));
+            }
+            Err(error) => return Err(error),
+        };
+        if source.is_none() {
+            source = match self.source_head(&format!("{key}/"), false).await {
+                Ok(source) => source,
+                Err(error) if is_denied(&error) => {
+                    return failed(error.context(format!("--mapping line {line}")));
+                }
+                Err(error) => return Err(error),
+            };
+        }
         let Some((object, head)) = source else {
-            return failed("S3 mapping source object or directory marker is missing");
+            return failed(anyhow::anyhow!(
+                "--mapping line {line}: S3 mapping source object or directory marker is missing"
+            ));
         };
         // A kind S3 does not store, such as `special`, matches no object.
         if entry.kind.is_some() && declared != Some(object.kind()) {
-            return failed("S3 source type does not match mapping");
+            return failed(anyhow::anyhow!(
+                "--mapping line {line}: S3 source type does not match mapping"
+            ));
         }
         Ok(Resolved::Object(Box::new(Entry {
             path,

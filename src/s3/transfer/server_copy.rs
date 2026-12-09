@@ -920,6 +920,12 @@ impl Engine {
                 // The path may be a directory now, which a marker holds.
                 None => match self.source_head(&format!("{}/", job.key), false).await? {
                     Some(marker) => {
+                        // Any unfinished upload recorded under the old file
+                        // key will never be resumed once the marker replaces it.
+                        if self.source.is_some() {
+                            self.forget_relay(&job.key, &copy_destination_key(job))
+                                .await;
+                        }
                         // The plan asked about the key of a file.
                         listed = Listed::Unknown;
                         marker

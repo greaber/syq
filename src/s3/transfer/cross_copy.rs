@@ -358,10 +358,18 @@ impl Engine {
             .as_ref()
             .context("a copy between services needs its source client")?;
         let part_size = self.part_size(relay.size);
-        anyhow::ensure!(
-            part_size <= BUFFER_BYTES,
-            "parts of {part_size} bytes do not fit the {BUFFER_BYTES}-byte memory budget of a copy between services"
-        );
+        if part_size > BUFFER_BYTES {
+            if relay.mapped_size {
+                return Err(Resized(format!(
+                    "S3 source object {:?} is not the size its mapping gave",
+                    relay.source_key
+                ))
+                .into());
+            }
+            anyhow::bail!(
+                "parts of {part_size} bytes do not fit the {BUFFER_BYTES}-byte memory budget of a copy between services"
+            );
+        }
         let _interval = self.progress.copying_interval();
         let result = if relay.size <= part_size {
             // As when the object was larger in an earlier run. A size that
@@ -878,7 +886,10 @@ impl Engine {
                 }
                 None => {
                     let _ = discard().await;
-                    bail!("S3 source object {:?} is missing", relay.source_key);
+                    return Err(anyhow::Error::new(Disappeared).context(format!(
+                        "S3 source object {:?} is missing",
+                        relay.source_key
+                    )));
                 }
             }
         }

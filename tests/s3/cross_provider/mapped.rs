@@ -1511,3 +1511,131 @@ fn an_entry_with_metadata_is_copied_with_it_and_reported_with_it() {
         assert_eq!(record["metadata"]["mode"], 416, "{route:?}: {record}");
     }
 }
+
+#[test]
+fn a_per_object_denial_during_planning_fails_only_its_entry() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let files: &[Seed<'_>] = &[
+        ("data", "tree/secret/blocked", b"nope", &[]),
+        ("data", "tree/a", b"aaaa", &[]),
+    ];
+    for route in ROUTES {
+        let ends = Ends::new(route, temp.path(), files, &[]);
+        ends.source.faults.lock().unwrap().deny_objects = Some("tree/secret/".into());
+        let mapping = line(
+            "secret/blocked",
+            serde_json::json!({"size": 4, "metadata": {"mode": 416}}),
+        ) + &sized("a", 4);
+        let output = ends.cp(
+            &mapping,
+            false,
+            &[
+                "--where",
+                "src.s3_last_modified is not null",
+                "--results",
+                "results.ndjson",
+            ],
+        );
+        let text = output_text(&output);
+        assert_eq!(output.status.code(), Some(23), "{route:?}: {text}");
+        assert_eq!(
+            ends.holder().object("backup", "tree/a").unwrap().body,
+            b"aaaa",
+            "{route:?}"
+        );
+        let results = std::fs::read_to_string(temp.path().join("results.ndjson")).unwrap();
+        std::fs::remove_file(temp.path().join("results.ndjson")).unwrap();
+        let record = results
+            .lines()
+            .map(|record| serde_json::from_str::<serde_json::Value>(record).unwrap())
+            .find(|record| record["dst"]["value"] == "tree/secret/blocked")
+            .unwrap();
+        assert_eq!(record["disposition"], "failed", "{route:?}: {record}");
+        assert_eq!(record["metadata"]["mode"], 416, "{route:?}: {record}");
+    }
+}
+
+#[test]
+fn a_mapping_size_above_the_relay_part_limit_is_refreshed_before_refusal() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let ends = Ends::new(Route::Relay, temp.path(), FILES, &[]);
+    // 11 TiB forces part_size() above the 1 GiB relay buffer cap; because
+    // the size is only from the mapping, the relay must refresh live first.
+    let mapping = sized("a", 11 * (1u64 << 40));
+    let output = ends.cp(&mapping, false, &[]);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(planned_as_it_read(&output));
+    assert_eq!(
+        ends.destination.object("backup", "tree/a").unwrap().body,
+        b"aaaa"
+    );
+}
+
+#[test]
+fn a_resumed_multipart_replaced_by_a_directory_marker_copies_the_marker() {
+    const PART: usize = 5 << 20;
+    const BIG: usize = 2 * PART + 7;
+    let big: Vec<u8> = (0..BIG).map(|i| (i % 251) as u8).collect();
+    // Cover both a 1-entry mapping (prepare_copy HEAD path) and a 2-entry
+    // mapping (Listed::Absent -> relay_parts -> resume_relay path).
+    for extra in [false, true] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let mut seeds: Vec<Seed<'_>> = vec![("data", "logs/big.bin", &big, &[])];
+        let mut mapping = sized("big.bin", BIG as u64);
+        if extra {
+            seeds.push(("data", "logs/a.txt", b"alpha", &[]));
+            mapping.push_str(&sized("a.txt", 5));
+        }
+        let ends = Ends::new(Route::Relay, temp.path(), &seeds, &[]);
+        std::fs::write(temp.path().join("mapping.ndjson"), &mapping).unwrap();
+        let copy = || {
+            let mut command = ends.command();
+            command
+                .args(["cp", "--no-progress", "--from", "src://data", "-C", "logs"])
+                .args(["--mapping", "mapping.ndjson", "--to", "dst://backup"])
+                .args(["--into", "logs"])
+                .args(["--performance-tuning", "s3-part-size=5M"]);
+            command
+        };
+        ends.source.faults.lock().unwrap().throttle_range_from = Some(PART);
+        let (status, text, _) = interrupt(
+            copy().env("SYQ_S3_RETRIES", "src=3|dst=0"),
+            temp.path(),
+            || {
+                ends.destination
+                    .log()
+                    .iter()
+                    .any(|r| r.query.get("partNumber").is_some_and(|n| n == "1"))
+                    && ends.source.log().iter().any(|r| {
+                        r.headers
+                            .get("range")
+                            .is_some_and(|range| range.starts_with("bytes=5242880-"))
+                    })
+            },
+        );
+        assert!(!status.success(), "extra={extra}: {text}");
+        assert_eq!(ends.destination.state.lock().unwrap().uploads.len(), 1);
+        ends.source.faults.lock().unwrap().throttle_range_from = None;
+        {
+            let mut state = ends.source.state.lock().unwrap();
+            state
+                .objects
+                .remove(&("data".to_owned(), "logs/big.bin".to_owned()));
+        }
+        ends.source.put("data", "logs/big.bin/", b"");
+        let output = copy().capture_output().unwrap();
+        assert!(
+            output.status.success(),
+            "extra={extra}: {}",
+            output_text(&output)
+        );
+        assert!(
+            ends.destination.object("backup", "logs/big.bin/").is_some(),
+            "extra={extra}"
+        );
+        assert!(
+            ends.destination.state.lock().unwrap().uploads.is_empty(),
+            "extra={extra}"
+        );
+    }
+}

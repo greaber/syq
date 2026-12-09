@@ -387,8 +387,8 @@ one destination that are further apart are both copied, and the one copied
 last stays. A longer mapping from `--mapping -` is checked as it arrives. A
 problem found after a long mapping's copy has begun stops the copy: the
 objects already copied stay, and the others are not copied. A line longer
-than 1 MiB is refused, and so is a mapping file that grows or shrinks while
-it is read.
+than 1 MiB is refused, and so is a mapping file whose entry count changes
+while it is read.
 
 Some copies read the whole mapping into memory and look up every entry
 before they copy: those with `--auth-from`, `--s3-directory-markers=empty`
