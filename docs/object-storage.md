@@ -87,12 +87,9 @@ neither before sending any request.
 
 Each entry is `PREFIX=VALUE`, or a bare `VALUE`. Separate a variable's entries
 with `|`, as in `SYQ_S3_REGION='aws=us-east-1|r2=auto'`, and repeat an option
-instead: `--s3-region aws=us-east-1 --s3-region r2=auto`. A value may contain
-`=`; text before the first `=` counts as a prefix only when it is one (a
-lowercase letter, then lowercase letters, digits, `+` or `-`) and a value that
-does not start with `=` follows, so a bare base64 secret ending in `=` stays
-whole. Write the prefix out for any other value that starts like
-`PREFIX=`, as in `s3=abc=def`.
+instead: `--s3-region aws=us-east-1 --s3-region r2=auto`. A bare value may
+end in `=`, as a base64 secret does. Write the prefix out for a value that
+itself starts like `PREFIX=`, as in `s3=abc=def`.
 
 For each prefix, a setting comes from the first of:
 
@@ -115,12 +112,12 @@ Only `s3://` buckets work with `--auth-from` and in
 ### Retries
 
 With the default of 10, one request can keep retrying for several minutes if
-the service stops answering. Read and control requests time out after 60
-seconds without response headers or body progress (10 minutes for server-side
-copy and multipart completion), and retry within that budget; slow downloads
-making steady progress, and uploads, have no fixed total duration limit. If 8
-requests in a row still fail, syq stops; rerun the command once the service is
-back.
+the service stops answering. A request other than an upload counts as failed,
+and is retried, when the service sends nothing for 60 seconds; a copy inside
+the service, or the request that completes a multipart upload, may take 10
+minutes to answer. A transfer that keeps making progress has no time limit.
+If 8 requests in a row still fail, syq stops; rerun the command once the
+service is back.
 
 ### Listing large prefixes
 
@@ -129,18 +126,6 @@ Before copying or removing a prefix, for `--prune`, and for `syq find` without
 bucket can [list while it copies](#large-prefixes). On large prefixes, syq may
 divide the work into parallel listings, trading extra list requests (typically
 up to about a quarter more on large trees) for lower latency.
-
-On AWS general purpose buckets, which document that they list keys in UTF-8
-byte order, each of these listings covers a range of keys and relies on that
-order. Syq checks the order of the keys it reads, but could not notice a key
-returned out of order in a range that another listing had taken over.
-
-`syq map` lists such a bucket in ranges too and still writes its entries in
-key order, holding a bounded number of keys however many the prefix has. From
-other services it reads one page after another. If the bucket returns keys
-out of byte order after all, `map` says so and reads one page after another
-when it has written nothing yet; after that it fails, and the entries already
-written are not a complete mapping.
 
 When a bucket policy allows listing only the requested prefix and denies
 narrower prefixes, copies and removals fall back to a sequential listing.
@@ -203,15 +188,16 @@ listing. On S3 directory buckets whose names end with `--x-s3` or `--xa-s3`,
 multipart upload.
 
 Conditions on `path`, `name`, `extension`, `size`, `s3_last_modified`,
-`etag`, `storage_class`, a
-directory's `kind`, and whether `kind` is `"dir"` use the listing alone. Tag conditions use `GetObjectTagging` and need
-`s3:GetObjectTagging` permission. User metadata and stored Unix fields,
-including whether the object is a file or a symlink that syq stored, need a HEAD request for each object the listed fields haven't ruled
-out, as do `--include` `kind`, `mtime`, `mode`, `uid` and `gid`; syq sends
-those requests in parallel. `--long` and the default `--json` fields do not
-need a HEAD request on their own; without one, objects (including symlinks)
-print as files and directory markers as directories. Without `--s3-region`, syq
-also asks AWS where the bucket is, with one HEAD request for the bucket itself.
+`etag`, `storage_class`, a directory's `kind`, and whether `kind` is `"dir"`
+use the listing alone. Tag conditions send a tagging request for each object
+and need `s3:GetObjectTagging` permission. User metadata and stored Unix
+fields, including whether the object is a file or a symlink that syq stored,
+need a HEAD request for each object the listed fields haven't ruled out, as
+do `--include` `kind`, `mtime`, `mode`, `uid` and `gid`. `--long` and the
+default `--json` fields do not need a HEAD request on their own; without one,
+objects (including symlinks) print as files and directory markers as
+directories. Without `--s3-region`, syq also asks AWS where the bucket is,
+with one HEAD request for the bucket itself.
 
 <a id="metadata-and-integrity"></a>
 <a id="overwrites-and-recovery"></a>
@@ -259,9 +245,9 @@ Copies between buckets with the same prefix run inside the service, so both
 buckets must use the same endpoint, region, and credentials. To copy between
 services, give the buckets different prefixes; see
 [Copy between services](#copy-between-services). New or changed copies keep
-the source's user metadata, content headers, and tags. To update these on objects
-whose contents already match, select them with `--copy-metadata`, along with
-`mtime`, `permissions` or `ownership` if you need them:
+the source's user metadata, content headers, and tags. To update these on
+objects whose contents already match, select them with `--copy-metadata`,
+along with `mtime`, `permissions` or `ownership` if you need them:
 
 | Selection | Source attribute to match |
 |---|---|
@@ -297,58 +283,37 @@ do not support `--hash-or-copy`, payload checks, or expected hashes.
 
 ### Large prefixes
 
-AWS documents that general purpose buckets list keys in UTF-8 byte order. A
-copy from such a bucket lists it in that order and copies while the listing
-goes on, so the keys it holds in memory stay bounded however many objects the
-prefix has. With `--prune`, when the destination is such a bucket too, it
-lists the destination alongside and also holds the keys it is going to delete.
-
-Because copying starts before the listing ends, a problem the listing meets
-later, such as an object and a prefix with the same name, stops a copy that
-has already copied the objects before it. Nothing is deleted in that case.
+A copy from an AWS general purpose bucket to another bucket copies while it
+lists, so the memory it uses does not grow with the number of objects. With
+`--prune`, when the destination is such a bucket too, it also holds the keys
+it is going to delete. Because copying starts before the listing ends, a
+problem the listing meets later, such as an object and a prefix with the same
+name, stops a copy that has already copied the objects before it. Nothing is
+deleted in that case.
 
 Other copies between buckets list everything before they copy, and hold
-every key: copies from other services, and with `--prune` copies to them;
-`syq mv`; copies with `--auth-from`, `--prune-before`,
-`--s3-version-id`, or `--s3-directory-markers=empty` together with `--where`
-or `--copy-if`; copies from more than 16 sources or from sources whose
-destinations lie inside one another; and copies to directory buckets. A copy
-with `--mapping` lists no source at all; see
-[Copy a mapping between buckets](#copy-a-mapping-between-buckets).
-
-If a bucket returns keys out of byte order after all, what syq does depends
-on whether it has begun to copy. Before any object's copy has begun, it says
-so and lists everything before copying instead. After that it stops with an
-error: the objects already copied stay, the others are not copied, and
-nothing is deleted.
+every key. Among them are copies from other storage services, copies to them
+with `--prune`, `syq mv`, copies to directory buckets, and copies with
+`--auth-from`, `--prune-before` or `--s3-version-id`. A copy with `--mapping`
+lists no source at all.
 
 ### Copy a mapping between buckets
 
-A copy between buckets reads its [mapping](mappings.md) a line at a time and
-copies while it reads, from a file or from `--mapping -`. The memory it uses
-stays bounded however long the mapping is, and it sends the source bucket no
-listing request, whichever service the source is.
+A copy between buckets reads its [mapping](mappings.md) while it copies, from
+a file or from `--mapping -`. The memory it uses does not grow with the
+mapping's length, and it sends the source bucket no listing request, whichever
+service the source is.
 
-An entry that gives the object's `size`, and no `kind`, is planned from the
-mapping alone. Syq sends the source nothing about that object until it copies
-it, and then only what a copy that lists the prefix sends: the GET that reads
-it for a [copy between services](#copy-between-services), or one HEAD and the
-copy request inside one service. An entry without `size`, or with `kind`,
-costs one HEAD when it is planned, and a second when no object has its name
-and syq looks for a directory marker.
-
-`--min-size` and `--max-size` use the entry's `size`. `--where` and
-`--copy-if` use its `size` and `s3_last_modified` to rule an entry out
-without a request; an entry they do not rule out is tested again against the
-object itself when it is copied, which takes a HEAD. An entry without
-`s3_last_modified` is looked up when a filter asks for that time.
+Give each entry its object's `size` and no `kind`, and syq plans the copy
+from the mapping alone; any other entry costs an extra HEAD request. `--where`
+and `--copy-if` can rule an entry out by its `size` and `s3_last_modified`
+without a request, and test an entry that passes again against the object
+itself when it is copied.
 
 A mapping can be older than the objects it names. An object that no longer
-has the size its entry gives is looked up and copied as it is now, and one
-whose path has become a directory is copied as its marker. One that is gone
-fails, and the others still copy. If the storage service rejects the
-credentials, region or bucket for each of the first 32 objects the copy
-tries, the copy stops there instead of trying every entry.
+has the size its entry gives is copied as it is now, and one whose path has
+become a directory is copied as its marker. One that is gone fails, and the
+others still copy.
 
 So one listing can feed several copies. List the prefix once with sizes,
 divide the lines, and run each part on its own machine:
@@ -374,130 +339,97 @@ another. Give each part its own file name: copies between services that run
 on one machine with the same `--mapping` name, such as `-`, share one record
 of [unfinished large objects](#resume-a-copy-between-buckets), and only one
 of them at a time can use it. Mapping lines made from any other list with
-sizes, such as an S3 Inventory report, are planned the same way.
+sizes, such as an S3 Inventory report, work the same way.
 
 Syq reads a mapping file through once before it copies anything, so a
-malformed line refuses the run whatever the file's length. A mapping of up to
-65,536 entries is checked whole, and nothing is copied from one that is
-refused. From `--mapping -` or a pipe, its lines must also take no more than
-64 MiB for that. In a longer one, each entry is compared with the 65,536
-before it: two entries with one destination, or an entry copied beneath
-another entry's file, are found only that close together. Two entries with
-one destination that are further apart are both copied, and the one copied
-last stays. A longer mapping from `--mapping -` is checked as it arrives. A
-problem found after a long mapping's copy has begun stops the copy: the
-objects already copied stay, and the others are not copied. A line longer
-than 1 MiB is refused, and so is a mapping file whose entry count changes
-while it is read.
+malformed line refuses the run, and it checks a mapping of up to 65,536
+entries whole, as [other copies do](commands/map.md#mapping-restrictions). In
+a longer one, or one from `--mapping -` of more than 64 MiB, it notices two
+entries with the same destination, or an entry beneath another entry's file,
+only within 65,536 entries of each other; further apart, both are copied and
+the one copied last stays. A problem found after the copy has begun stops it:
+the objects already copied stay, and the others are not copied.
 
-Some copies read the whole mapping into memory and look up every entry
-before they copy: those with `--auth-from`, `--s3-directory-markers=empty`
-or `--into-new`, copies to a directory bucket, and the path entries of a
-[stream mapping](stream-mappings.md). So does a copy within one bucket,
-unless its source path (`-C` or `--root`) and its destination path are both
-named and neither is the other or lies inside it: only then can no key be
-both read and written, however long the mapping.
+Some copies still read the whole mapping into memory and look up every entry
+before they copy, such as copies to a directory bucket or copies with
+`--auth-from` or `--into-new`. So does a copy within one bucket, unless its
+source path (`-C` or `--root`) and its destination path are both named and
+neither is the other or lies inside it.
 
 ### Resume a copy between buckets
 
-A copy that lists and copies at once need not list its prefix from the start
-when it is run again after being interrupted: by Ctrl-C or a signal, by a
-storage service that stopped answering, or by a listing that failed part
-way. While it runs, syq saves the last key up to which every object was
-copied or found as it should be. The same command, run again, says which key
-that is and starts its listing after it:
+A copy that [copies while it lists](#large-prefixes) need not list its prefix
+from the start when it is run again after being interrupted: by Ctrl-C or a
+signal, by a storage service that stopped answering, or by a listing that
+failed part way. The same command, run again, says where it goes on:
 
 ```text
 syq: resuming after "logs/2024/03/17.gz": an earlier run of this copy finished every source key up to it, and this run does not look at them again
 ```
 
 An object that failed before the interruption is copied again, and every
-object after the saved key is compared again. The keys before it are not
-looked at, so a change made to them since the first run waits for the next
-complete copy.
-
-Only an interrupted copy leaves a key to go on from. A copy that reaches the
-end of its listing forgets the key, even when some objects failed: the next
-run looks at the whole prefix again and tries those objects with it.
-Otherwise an object that fails every time would keep changes to the keys
-before it from ever being copied.
+object after that key is compared again. The keys before it are not looked
+at, so a change made to them since the first run waits for the next complete
+copy. A copy that reaches the end of its listing starts at the first key next
+time, even when some objects failed.
 
 Only a copy of one prefix resumes this way. Copies with `--prune`, copies
 from several sources, copies to a new destination (`--into-new`, `--as-new`)
 and previews with `--dry-run` always start at the first key. So does a
 command that differs in anything that decides what is copied or written: the
-buckets, their endpoints, profiles, long-term access keys or headers, the `--ignore`
-rules (the rules in an `--ignore-from` file, not its name), `--where`,
-`--copy-if`, `--compare`, `--if-exists`, `--copy-metadata`, and the part
-size.
+buckets, their endpoints, profiles, long-term access keys or headers, the
+ignore rules, `--where`, `--copy-if`, `--compare`, `--if-exists`,
+`--copy-metadata`, and the part size.
 
 A [copy between services](#copy-between-services) also resumes the large
-objects that were in flight. Syq keeps both records in
-`~/.cache/syq/s3`. Without a cache directory it can write, it says so once
-and copies as usual, without saving its progress. Only one copy with the
-same settings uses the saved progress at a time: started while another is
-running, a copy that resumes from a key stops with an error, and any other
-copy between services fails each large object.
+objects that were in flight. Syq keeps both records in `~/.cache/syq/s3`;
+without a cache directory it can write, it says so once and copies without
+saving its progress. Only one copy with the same settings uses the saved
+progress at a time: started while another is running, a copy that resumes
+from a key stops with an error, and any other copy between services fails
+each large object.
 
 ### Copy between services
 
 When the buckets have different prefixes, as in
-`--from s3://data --to r2://backup`, each service gets its own client, with its
-own credentials, endpoint, region, retries and request limit, and syq copies
-each object through the machine where it runs. The data crosses that
-machine's network twice but never touches its disk, and at most 1 GiB of it is
-in memory at once. `--resource-limits s3-requests=N` limits both services'
-requests together.
+`--from s3://data --to r2://backup`, each service gets its own credentials,
+endpoint, region, retries and request limit, and syq copies each object
+through the machine where it runs:
 
 ```sh
 syq cp --from s3://data/logs --to r2://backup/logs
 ```
 
-An object of up to one part (16 MiB unless you set
-`--performance-tuning s3-part-size=SIZE`, at most `1G`) takes one GET and one
-PUT. Larger objects go in parts. Each part's read checks its response ETag
-against the source object's first, so an object that changes during the copy
-fails rather than mixing versions.
+The data crosses that machine's network twice but never touches its disk, and
+at most 1 GiB of it is in memory at once. `--resource-limits s3-requests=N`
+limits both services' requests together. An object that changes during the
+copy fails rather than mixing versions.
 
-When you interrupt the copy, or a larger object fails for a reason that may
-pass, such as throttling that outlasts the retries, the object's multipart
-upload stays at the destination. Running the same command again asks the
-destination which parts it holds and uploads only the others. It keeps a
-part only if the destination lists it exactly as the first run recorded it.
-If the source object, the part size or what the copy would write has
-changed, or the destination does not let the copy list the parts, it aborts
-the old upload and starts the object again. It also aborts the old upload of
-an object that now fits in one request or that the destination already
-holds. Where the destination refuses the abort, an object that would start
-again fails instead and names the upload, so that its parts are not left
-behind unnoticed.
-
-A failure that a rerun would meet again, such as a source that changed or a
-write the destination refuses, aborts the upload at once, and so does any
-failure when syq
-[could not save its progress](#resume-a-copy-between-buckets). An upload
-left by a command that you give up or change is not found again: remove its
-parts with provider tools or a lifecycle rule.
+An object larger than one part (16 MiB unless you set
+`--performance-tuning s3-part-size=SIZE`, at most `1G`) is copied as a
+multipart upload. When you interrupt the copy, or such an object fails for a
+reason that may pass, such as throttling that outlasts the retries, its
+upload stays at the destination, and running the same command again uploads
+only the parts the destination lacks. If the source object, the part size or
+what the copy would write has changed, the rerun aborts the old upload and
+starts the object again. An upload left by a command that you give up or
+change is not found again: remove its parts with provider tools or a
+lifecycle rule.
 
 The destination keeps the source's user metadata and content headers; tags
 and storage class are copied only when selected with `--copy-metadata`. Syq
 also stores its own metadata with each object: the source's, or for an object
-without it, the source's Last-Modified time as its modification time. An
-object copied in one request also gets the hash of its contents, checked
-against a hash the source stores; a larger object keeps the source's hash,
-checked as its parts arrive. A resumed upload of an object with a stored
-hash reads the parts the destination already holds once more for that
-check, without uploading them again; other objects skip those parts
-entirely. With `--integrity-checking transfer=ALGORITHM`,
-each request also sends a checksum of what it writes for the destination to
-check, and a new hash uses that algorithm.
+without it, the source's Last-Modified time as its modification time. It
+checks the data against a hash the source stores, and with
+`--integrity-checking transfer=ALGORITHM` each request also sends a checksum
+of what it writes for the destination to check.
 
 A rerun compares objects without reading them. Matching sizes and stored
 modification times count as unchanged, as do syq's stored hashes or the
 provider's whole-object checksums; ETags don't count, since services need not
-compute them alike. An explicit `--compare` mode works as for copies within one service. A destination object the listing shows absent needs
-no HEAD request; an existing one of the same size needs one at each end.
-Mappings with expected hashes and `--auth-from` are unsupported here.
+compute them alike. An explicit `--compare` mode works as for copies within
+one service. Mappings with expected hashes and `--auth-from` are unsupported
+here.
 
 Two prefixes can name one bucket, when their endpoints reach the same service.
 Syq then refuses source and destination keys that overlap, as for buckets with
@@ -620,10 +552,6 @@ In a versioned bucket, `rm` and `cp --prune` keep older versions. Use
 delete markers, or `--s3-version-id ID` for one version. Deleting a marker can
 reveal an older version. Preview version deletions with `--dry-run -v`. When
 deleting an exact directory-marker version, keep the trailing `/` in its key.
-
-Syq normally deletes up to 1,000 objects per request. A partial failure lists
-the affected objects. If the endpoint rejects batch deletion with HTTP 501,
-syq switches to individual requests.
 
 On Tigris, permanent version deletion needs a Tigris endpoint
 (`t3.storage.dev` or under `tigris.dev`). Through a custom proxy hostname it

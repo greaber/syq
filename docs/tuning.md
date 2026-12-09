@@ -56,7 +56,7 @@ Use these keys for `syq cp` with S3 endpoints:
 | `s3-requests` | Automatic | 1–65536 simultaneous data requests across objects, counting the requests that check whether an object needs copying; excludes idle sockets and other metadata requests, apart from each object's own metadata requests in a copy between buckets |
 | `s3-objects` | Automatic | 1–65536 objects in progress, including preparation and finalization |
 | `s3-parts-per-object` | Automatic | 1–1024 simultaneous parts or ranges per object |
-| `s3-part-size` | 16 MiB for uploads, 8 MiB for downloads, 256 MiB for copies between buckets; adjusted for some providers and fast links | 5 MiB–5 GiB per upload part or download range. Larger parts take fewer requests; smaller ones let one object use more requests at once and resend less after a failure |
+| `s3-part-size` | 16 MiB for uploads and copies between services, 8 MiB for downloads, 256 MiB for copies inside one service; adjusted for some providers and fast links | 5 MiB–5 GiB per upload part or download range. Larger parts take fewer requests; smaller ones let one object use more requests at once and resend less after a failure |
 
 The concurrency limits are nested. For example:
 
@@ -122,14 +122,13 @@ syq tuning-cache clear
 The HTML file plots worker counts and progress with the evidence for each
 decision, and `export` without an ID exports every recorded transfer. On
 direct TCP copies, that evidence includes queueing delay, ECN marks, and
-retransmissions sampled from the coordinating side's TCP sockets where the OS
-reports them (retransmissions reflect outbound traffic from the coordinator,
-not a remote sender on a download, and macOS does not report ECN counts): when
-more workers add measured congestion without speeding up the copy, syq returns
-to fewer workers and the viewer marks that step. These records can change
-between versions and are not part of the [automation results](automation.md)
-contract. Clearing history also resets remembered counts. When a server
-coordinates a copy, the history is on that server; S3 copies record none.
+retransmissions, measured on the machine that runs the copy where its OS
+reports them. The retransmissions are of data that machine sent, so they say
+nothing about a server's sending in a download, and macOS reports no ECN
+counts. These records can change between versions and are not part of the
+[automation results](automation.md) contract. Clearing history also resets
+remembered counts. When a server coordinates a copy, the history is on that
+server; S3 copies record none.
 
 Very short copies, such as empty or single-file copies, often leave no record.
 Copies that run longer save progress periodically and appear as `incomplete`

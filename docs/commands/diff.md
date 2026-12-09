@@ -3,7 +3,7 @@
 Compare two files or directory trees without changing them. Give two paths,
 or use `--srcs-in` and `--into` to compare directory contents. Each path is
 local unless you give its endpoint. Use `--follow` to resolve symlinks in
-the paths you give. Symlinks discovered inside a tree are compared by target.
+the paths you give; symlinks found inside a tree are compared by target.
 Restricted helper endpoints reject listing.
 
 ```sh
@@ -21,24 +21,21 @@ Choose the comparison with `--compare`.
 | `blake3` or `hash`, `sha256` | Sizes and content digests match. Each filesystem hashes on its own host. S3 can supply a stored syq digest or an AWS full-object SHA-256. |
 | `blake3,rehash` or `hash,rehash`, `sha256,rehash` | Sizes and content digests match after reading current object bytes, even if an object has a stored digest. |
 
-The default S3-to-S3 comparison only needs listings. Identical contents can
-have different ETags, and an S3 symlink can have the same ETag as a file
-containing its target text. Against a filesystem, syq checks S3 metadata for
-equal-size files whose upload times differ and for candidate symlinks. Use
-`--compare hash,rehash` when syq metadata might have been copied to changed
-objects. See [object storage](../object-storage.md) for endpoint settings.
+Between two buckets, the default comparison needs only their listings. It
+can report identical contents as modified, since their ETags can differ, and
+it can't tell a symlink that syq stored from a file holding the link's target
+text. Use `--compare hash,rehash` when another tool may have copied syq's
+stored metadata onto changed objects. See
+[Use S3 storage](../object-storage.md) for endpoint settings.
 
 Use `--where` with the same `src.` fields as `syq cp` to select files on each
 side. Each difference prints `only-left`, `only-right`, `modified`, or
-`kind-changed` and a relative path. A dot denotes the operand itself.
-`--json` writes newline-delimited JSON with a tagged UTF-8 or base64 path.
-Exit status **0** means identical, **1** means different, and **2** means
-the comparison failed. Read the exit status even if some output arrived.
-
-A filesystem scan sorts each directory's children. Syq streams S3 listings
-a page at a time and reports an error for duplicate or out-of-order keys, or
-if a key names both a file and a directory. AWS directory buckets allow
-unordered listings, so syq sorts their selected prefix in memory.
+`kind-changed` and a relative path, where `.` stands for the path you gave
+itself. `--json` writes one JSON object per line, with the path tagged as
+UTF-8 or base64. Exit status **0** means identical, **1** means different,
+and **2** means the comparison failed. Read the exit status even if some
+output arrived. On S3, the comparison fails when a key names both a file and
+a directory.
 
 <!-- CLI: diff -->
 ```text

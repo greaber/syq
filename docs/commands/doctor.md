@@ -80,9 +80,6 @@ atomic replacement; copies then fall back to the slower way.
 | hard links | Whether the filesystem has hard links: `yes`, `no`, or `unknown` for a type syq doesn't know |
 | atomic replace | `yes` when copies first try to replace an existing file in one step there; `no` when they move the old one aside first |
 
-On kernel filesystems such as `/proc` and `/sys`, individual entries may be
-readable. Their contents and the operations they accept depend on the entry.
-
 ## JSON report
 
 `--json` writes the report as one JSON object: `schema` (`"syq.doctor"`),

@@ -7,14 +7,13 @@ what it copied.
 
 By default (`--compare metadata`), syq skips regular files whose size and
 modification time match. With `syq cp --compare size`, equal sizes are enough,
-even when the contents or timestamps differ. `syq cp`
-compares timestamps at the precision the destination keeps, so a destination
-that truncates fractions of a second still matches. `syq rsync` compares whole
-seconds, as rsync does. When the destination is on FAT, which keeps times in
-two-second steps, times less than two seconds apart match, except when you
-copy to one existing file named as the destination or use `syq rsync
---existing`. A larger difference counts as a change, even when the source is
-older.
+even when the contents or timestamps differ. `syq cp` compares timestamps at
+the precision the destination keeps, so a destination that truncates
+fractions of a second still matches. `syq rsync` compares whole seconds, as
+rsync does. When the destination is on FAT, which keeps times in two-second
+steps, times less than two seconds apart match, except when you copy to one
+existing file named as the destination or use `syq rsync --existing`. A
+larger difference counts as a change, even when the source is older.
 
 Copies between local files and S3 compare timestamps exactly, using the time
 syq stores with each uploaded object. Downloads of objects without one use
@@ -36,10 +35,10 @@ size and timestamp, but can rewrite files that already match; see
 Syq stores a hash with each object it uploads. In copies between local files
 and S3, when sizes match but timestamps differ, syq compares the local file
 with that hash, if the object has one, instead of copying it. For an object
-without one, it uses a full-object checksum reported by S3, preferring CRC64NVME
-to SHA-256. With `--compare hash`, it compares every file whose size matches, reading any
-object without a stored BLAKE3 hash. Naming another digest uses the stored hash
-only when its algorithm matches. Digest comparisons and
+without one, it uses a full-object checksum that S3 reports. With
+`--compare hash`, it compares every file whose size matches, reading any
+object without a stored BLAKE3 hash. Naming another digest uses the stored
+hash only when its algorithm matches. In these copies, digest comparisons and
 `--if-exists=error-if-different` never rely on checksums S3 reports, because
 an S3-compatible service need not have checked them against the data.
 
@@ -91,7 +90,10 @@ matches. Dry runs don't check expectations.
 
 ## Compare without copying
 
-Use `--dry-run --compare hash` to compare without copying, with `-v` to list each
+[`syq diff`](commands/diff.md) compares two files or trees without changing
+them, and [`syq manifest`](commands/manifest.md) records a tree's digests so
+that you can check a copy against them later. To see what a particular copy
+would change, use `--dry-run --compare hash` instead, with `-v` to list each
 difference:
 
 ```sh

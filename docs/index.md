@@ -60,6 +60,8 @@ updated when they differ, and other files there stay unless you add
 | Preview changes | [Preview changes](copy-files.md#preview-changes) |
 | Skip build files or use `.gitignore` | [Ignoring paths](copy-files.md#ignoring-paths) |
 | Mirror a directory | [Mirror a directory](copy-files.md#mirror-a-directory) |
+| Move files instead of copying them | [`syq mv`](commands/mv.md) |
+| Compare two trees, or check a copy later | [`syq diff`](commands/diff.md) and [`syq manifest`](commands/manifest.md) |
 | Find or list files locally, on SSH, or in S3 | [`syq find`](commands/find.md) and [`syq ls`](commands/ls.md) |
 | Remove files in parallel | [Remove files](remove.md) |
 | Send files to my laptop from a server’s shell | [Use your laptop from a server](receive.md) |

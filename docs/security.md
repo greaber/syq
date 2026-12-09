@@ -272,13 +272,12 @@ attributes. On `x86_64` and `aarch64`, a seccomp-bpf filter also denies
 `execve` and other high-risk system calls the receiver never needs (such as
 `ptrace`, `mount`, `bpf`, and `io_uring_setup`).
 
-An SSH worker process waiting on a handed-over session receives the same
-filter with Landlock limited to `/dev/null`, and a local copy's receiver helper
-applies the seccomp filter. A restricted source coordinating a copy to another
-server still launches `ssh`, so it leaves `execve` and filesystem paths
-unfiltered. On older kernels without Landlock or in containers that block
-`PR_SET_NO_NEW_PRIVS` or seccomp, syq continues without those kernel limits so
-copies still work, and reports the sandbox status when `SYQ_DEBUG` is set.
+A restricted source that runs a copy to another server has to start `ssh`,
+so it is not confined this way. On older kernels without Landlock, or in
+containers that block `PR_SET_NO_NEW_PRIVS` or seccomp, syq continues without
+those kernel limits so that copies still work, and reports the sandbox status
+when `SYQ_DEBUG` is set. [`syq doctor`](commands/doctor.md) shows what a
+machine's kernel offers.
 
 An enrollment outlives removing or revoking your login key on hostB; end it with
 `syq receiver revoke`. See

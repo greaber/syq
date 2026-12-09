@@ -123,8 +123,7 @@ removes the symlinks and special files it copied; syq keeps them, and every
 directory.
 
 Just before removing a file, syq checks that it is still the file the copy
-read, finding it through the source directory it opened without following
-symlinks. Someone who can rename entries in that directory can still swap in
+read. Someone who can rename entries in its directory can still swap in
 another file between that check and the removal (see
 [Limits of path protection](security.md#limits-of-path-protection)), so use
 `--remove-source-files` on files nothing else is changing.
@@ -193,6 +192,10 @@ ranges into sparse holes. See the
 | Early deletion | `--delete-before`, `--delete-during`, `--force` |
 | Other comparison and output controls | `--size-only`, `--modify-window` (FAT destinations are compared at two seconds automatically), `--chmod`, `--log-file`, `--out-format` |
 | Daemon connections | `rsync://`, `host::module` |
+
+For hard-linked snapshots, use
+[`syq cp --link-dest`](copy-files.md#make-a-snapshot-from-an-earlier-copy)
+instead of `syq rsync`.
 
 Symlinks are copied with their targets unchanged. `--insecure-links` only
 relaxes the ownership check on symlinks in paths you type; it does not follow
