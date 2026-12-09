@@ -5,6 +5,7 @@ mod cross_copy;
 mod directory_permissions;
 mod discovery;
 mod fast;
+mod inventory;
 mod pruning;
 mod server_copy;
 mod streaming;

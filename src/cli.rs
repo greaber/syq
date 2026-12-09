@@ -3039,6 +3039,26 @@ fn parse_native_copy_with_env(
             "--s3-version-id requires one exact S3 source object; prefixes, multiple keys and mappings are unsupported"
         );
     }
+    // These plan one bucket path from its listing, or from an inventory of
+    // it, so they take one source that names a path.
+    if let Some(options) = &s3_options {
+        for (option, given) in [
+            ("--shard", options.shard.is_some()),
+            ("--s3-inventory", options.inventory.is_some()),
+        ] {
+            if !given {
+                continue;
+            }
+            anyhow::ensure!(
+                mapping.is_none() && copy.stream_mapping_fd.is_none(),
+                "{option} cannot be combined with --mapping or --stream-mapping-fd: it copies one bucket path"
+            );
+            anyhow::ensure!(
+                locations.len() == 1 && locations[0].selection != SourceSelection::File,
+                "{option} copies one bucket path; name exactly one source, with --from PREFIX://BUCKET/PATH, --srcs-in or --src-dir"
+            );
+        }
+    }
 
     let chosen = PLACEMENT_OPTIONS
         .iter()
@@ -3181,6 +3201,26 @@ fn parse_native_copy_with_env(
     if let Some(options) = &args.storage.options {
         if args.devices {
             bail!("--copy-metadata=specials is not supported for S3 copies");
+        }
+        let selects = args.selection.where_expression.is_some() || args.selection.copy_if.is_some();
+        if options.shard.is_some() {
+            if args.copy_policy.prune_before {
+                bail!("--shard cannot be combined with --prune-before: a shard plans as it lists and learns what to remove only once its copies are done; use --prune");
+            }
+            if options.directory_markers == crate::s3::DirectoryMarkers::Empty && selects {
+                bail!("--shard cannot be combined with --s3-directory-markers=empty and --where or --copy-if: that copy plans from a complete listing");
+            }
+        }
+        if options.inventory.is_some() && args.delete {
+            bail!("--s3-inventory cannot be combined with --prune or --prune-before: an inventory is hours or days old, and pruning from it could remove objects the source has gained since");
+        }
+        if (options.shard.is_some() || options.inventory.is_some())
+            && args.native.target_existence == Existence::New
+        {
+            bail!(
+                "{} cannot be combined with --into-new or --as-new: the copy may be run again, or in several shards, and only its first run could create the destination",
+                if options.shard.is_some() { "--shard" } else { "--s3-inventory" }
+            );
         }
         if options.route.is_server_copy() && (args.hash_or_copy || args.hashing.transfer_integrity)
         {

@@ -944,3 +944,6 @@ fn an_interrupted_copy_goes_on_with_its_keys_and_its_unfinished_upload() {
     );
     assert_eq!(runs.databases(), 0);
 }
+
+#[path = "shard.rs"]
+mod shard;

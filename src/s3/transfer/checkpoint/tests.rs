@@ -712,6 +712,38 @@ fn every_setting_that_decides_the_copy_changes_its_identity() {
 }
 
 #[test]
+fn each_shard_and_each_inventory_is_a_copy_of_its_own() {
+    // The identities above, of copies without these options, stand as they
+    // were: the options are named only when given.
+    let plain = copy_identity(&copy(&[]));
+    let identities: Vec<String> = [
+        &["--shard", "1/1"][..],
+        &["--shard", "1/2"],
+        &["--shard", "2/2"],
+        &["--shard", "1/3"],
+        &["--shard", "2/3"],
+        &["--shard", "12/13"],
+        &["--shard", "1/213"],
+        &["--s3-inventory", "manifest.json"],
+        &["--s3-inventory", "other/manifest.json"],
+        &["--s3-inventory", "s3://inventories/data/manifest.json"],
+        &["--s3-inventory", "manifest.json", "--shard", "1/2"],
+        &["--s3-inventory", "manifest.json", "--shard", "2/2"],
+    ]
+    .iter()
+    .map(|options| copy_identity(&copy(options)))
+    .collect();
+    for (index, identity) in identities.iter().enumerate() {
+        assert_ne!(*identity, plain);
+        assert!(!identities[..index].contains(identity), "{index}");
+    }
+    assert_eq!(
+        identities[1],
+        copy_identity(&copy(&["--shard", "1/2", "--no-progress"]))
+    );
+}
+
+#[test]
 fn identities_keep_their_fields_apart() {
     let hash = |fields: &[(&str, &str)]| {
         let mut identity = Identity(blake3::Hasher::new());

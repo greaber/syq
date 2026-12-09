@@ -823,6 +823,15 @@ fn identity(
     }
     identity.optional("min size", args.min_size.as_deref());
     identity.optional("max size", args.max_size.as_deref());
+    // Named only when given, so that a copy without them keeps the identity
+    // it had before these options existed. Each shard of a copy is a copy
+    // of its own, with its own checkpoints.
+    if let Some(shard) = destination.shard {
+        identity.field("shard", shard.to_string());
+    }
+    if let Some(inventory) = &destination.inventory {
+        identity.field("inventory", &inventory.manifest);
+    }
     identity.0.finalize().as_bytes().to_vec()
 }
 

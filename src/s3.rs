@@ -22,6 +22,7 @@ pub(crate) mod outage;
 pub(crate) mod prefix;
 mod remove;
 pub(crate) use remove::RemoveFlags;
+pub(crate) mod shard;
 mod prune;
 mod read_recovery;
 mod retry;
@@ -200,6 +201,22 @@ pub(crate) struct WriteFlags {
         help_heading = "Object storage"
     )]
     s3_directory_markers: DirectoryMarkers,
+    /// Copy shard K of N of one bucket path: run the same command with every K from 1 to N, on any machines, to copy it all. Each top-level name under the path, with everything beneath it, belongs to one shard
+    #[arg(long, value_name = "K/N", help_heading = "Object storage")]
+    shard: Option<shard::Shard>,
+    /// Copy the objects an AWS S3 Inventory lists instead of listing the source bucket: the inventory's manifest.json, as a local file or PREFIX://BUCKET/KEY (CSV inventories)
+    #[arg(long, value_name = "MANIFEST", help_heading = "Object storage")]
+    s3_inventory: Option<String>,
+}
+
+/// Where `--s3-inventory` reads its manifest, and the data files it names.
+#[derive(Clone, Debug)]
+pub(crate) struct Inventory {
+    /// The manifest as given: a local path, or `PREFIX://BUCKET/KEY`.
+    pub manifest: String,
+    /// For a manifest in a bucket, the bucket, the manifest's key and the
+    /// settings of the bucket's prefix.
+    pub bucket: Option<(String, String, Box<prefix::Service>)>,
 }
 
 /// Requests that create or replace an object and so carry its settings:
@@ -293,6 +310,10 @@ pub(crate) struct Options {
     pub credentials: Option<prefix::Credentials>,
     /// For a copy between two prefixes, the source's settings.
     pub source_service: Option<Box<prefix::Service>>,
+    /// The shard of the source path this copy takes (`--shard`).
+    pub shard: Option<shard::Shard>,
+    /// The inventory that lists the copy's objects (`--s3-inventory`).
+    pub inventory: Option<Inventory>,
 }
 impl Options {
     fn for_bucket(bucket: String, service: prefix::Service) -> Self {
@@ -315,7 +336,23 @@ impl Options {
             prefix: service.prefix,
             credentials: service.credentials,
             source_service: None,
+            shard: None,
+            inventory: None,
         }
+    }
+
+    /// Settings for a client of the bucket that holds the inventory's
+    /// manifest, which reads objects as a download does.
+    pub fn for_inventory(&self) -> Option<Self> {
+        let (bucket, _, service) = self.inventory.as_ref()?.bucket.as_ref()?;
+        Some(Self {
+            route: Route::Download,
+            concurrency: self.concurrency,
+            part_size: self.part_size,
+            automatic_concurrency: self.automatic_concurrency,
+            automatic_part_size: self.automatic_part_size,
+            ..Self::for_bucket(bucket.clone(), (**service).clone())
+        })
     }
 
     /// Settings for a client of the source bucket in a copy between two
@@ -335,6 +372,8 @@ impl Options {
             credentials: service.credentials.clone(),
             source_service: None,
             extra_destination_paths: Vec::new(),
+            shard: None,
+            inventory: None,
             ..self.clone()
         })
     }
@@ -472,6 +511,8 @@ impl Options {
                 "s3_write_header",
                 "s3_directory_markers",
                 "s3_retries",
+                "shard",
+                "s3_inventory",
             ]
             .iter()
             .any(|id| explicit(id))
@@ -557,8 +598,61 @@ impl Options {
         };
         let source = from.map(parse_endpoint).transpose()?;
         let destination = to.map(parse_endpoint).transpose()?;
+        let shard = matches
+            .try_get_one::<shard::Shard>("shard")
+            .ok()
+            .flatten()
+            .copied();
+        let inventory = matches
+            .try_get_one::<String>("s3_inventory")
+            .ok()
+            .flatten()
+            .cloned();
+        for (option, given) in [
+            ("--shard", shard.is_some()),
+            ("--s3-inventory", inventory.is_some()),
+        ] {
+            if !given {
+                continue;
+            }
+            anyhow::ensure!(
+                source.is_some() && destination.is_some() && !server,
+                "{option} applies to copies between buckets: name both with --from PREFIX://BUCKET and --to PREFIX://BUCKET"
+            );
+            anyhow::ensure!(
+                !explicit("auth_from") && !started_elsewhere,
+                "{option} cannot be combined with --auth-from"
+            );
+            anyhow::ensure!(
+                source_version.is_none(),
+                "{option} copies a bucket path; --s3-version-id reads one exact object"
+            );
+        }
+        if let (Some(_), Some(source), Some(destination)) = (shard, &source, &destination) {
+            shard::check_buckets([&source.bucket, &destination.bucket])?;
+        }
+        if inventory.is_some() && directory_markers == DirectoryMarkers::Empty {
+            bail!("--s3-inventory cannot be combined with --s3-directory-markers=empty: an inventory does not list keys in order, so a copy cannot tell which directories are empty without holding every key");
+        }
+        // A manifest in a bucket is read with the settings of its prefix.
+        let manifest = match &inventory {
+            Some(text) if prefix::is_storage(text) => {
+                let endpoint = prefix::Endpoint::parse(text)
+                    .context("--s3-inventory names a manifest as a local file or PREFIX://BUCKET/KEY")?;
+                anyhow::ensure!(
+                    endpoint.path.is_some(),
+                    "--s3-inventory {text} names a bucket; give the manifest's key, as in {text}/PATH/manifest.json"
+                );
+                Some(endpoint)
+            }
+            Some(text) => {
+                anyhow::ensure!(!text.is_empty(), "--s3-inventory requires a manifest");
+                None
+            }
+            None => None,
+        };
         let mut prefixes: Vec<&str> = Vec::new();
-        for endpoint in [&source, &destination].into_iter().flatten() {
+        for endpoint in [&source, &destination, &manifest].into_iter().flatten() {
             if !prefixes.contains(&endpoint.prefix.as_str()) {
                 prefixes.push(&endpoint.prefix);
             }
@@ -623,11 +717,24 @@ impl Options {
             }
             _ => None,
         };
+        let inventory = inventory.map(|text| Inventory {
+            manifest: text,
+            bucket: manifest.map(|endpoint| {
+                let service = resolved.get(&endpoint.prefix).clone();
+                (
+                    endpoint.bucket,
+                    endpoint.path.unwrap_or_default(),
+                    Box::new(service),
+                )
+            }),
+        });
         Ok(Some(Self {
             source_version,
             route,
             source_service,
             directory_markers,
+            shard,
+            inventory,
             automatic_concurrency: tuning.s3_part_workers.is_none(),
             automatic_part_size: tuning.s3_part_size.is_none(),
             concurrency,

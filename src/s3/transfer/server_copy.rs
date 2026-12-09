@@ -306,6 +306,11 @@ impl Engine {
             if let Some(streaming::Streamed::Done) = self.stream_copy().await? {
                 return Ok(());
             }
+            // A plan listed first takes every key of the source.
+            anyhow::ensure!(
+                !self.planned_apart(),
+                "a copy with --shard or --s3-inventory cannot list every key before copying"
+            );
             self.clone().server_copy_inner().await
         }
         .await;

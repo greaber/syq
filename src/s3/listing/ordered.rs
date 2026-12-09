@@ -29,6 +29,11 @@
 //! counted, and a range starts ahead only while they stay within a share of
 //! the pages listed (`Walk::affordable`), as for the listing in parts
 //! (`engine::parts`).
+//!
+//! A copy that takes one shard of a prefix lists only the top-level names
+//! it owns ([`list_owned`]): the prefix's own level with a delimiter, one
+//! page after another, and each subdirectory it owns as a listing of its
+//! own. The keys still arrive in byte order.
 use super::engine::{self, Page, Store};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::{stream::FuturesUnordered, StreamExt};
@@ -730,6 +735,231 @@ pub(super) async fn list(
     }
 }
 
+/// Subdirectories that a listing by top-level names holds at a time: the
+/// one its consumer is in, and those listed ahead of it.
+const SUBTREES: usize = 8;
+
+/// Which top-level names of a prefix a listing takes.
+pub(in crate::s3) type Owns = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// What a listing by top-level names takes from a page of the prefix's own
+/// level, in key order.
+enum Owned {
+    /// An object directly under the prefix.
+    Object(Object),
+    /// A subdirectory, and the key its listing starts after, if any.
+    Subtree(String, Option<String>),
+}
+
+/// A stretch of consecutive keys on its way to the consumer.
+enum Segment {
+    Objects(Vec<Object>),
+    /// A subdirectory, whose listing sends its keys here.
+    Subtree(mpsc::Receiver<Batch>),
+}
+
+/// A store whose requests, from every listing that shares it, stay within
+/// a number at a time.
+struct Limited<'a, S> {
+    inner: &'a S,
+    slots: tokio::sync::Semaphore,
+}
+
+impl<S: Store> Store for Limited<'_, S> {
+    fn ordered(&self) -> bool {
+        self.inner.ordered()
+    }
+    fn slash_only(&self) -> bool {
+        self.inner.slash_only()
+    }
+    fn divides(&self) -> bool {
+        self.inner.divides()
+    }
+    async fn page(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        token: Option<&str>,
+        start_after: Option<&str>,
+    ) -> Result<Page> {
+        let _slot = self.slots.acquire().await?;
+        self.inner.page(prefix, delimiter, token, start_after).await
+    }
+}
+
+/// The keys the consumer is waiting for: those of the first segment.
+async fn first(queue: &mut VecDeque<Segment>) -> Option<Batch> {
+    match queue.front_mut() {
+        Some(Segment::Subtree(keys)) => keys.recv().await,
+        _ => None,
+    }
+}
+
+/// Send to `out`, in byte order, every key under `prefix` whose top-level
+/// name `owns` takes: the part of the key, after the prefix, before its
+/// first slash. With `after`, only the keys after that one. At most
+/// `concurrency` requests run at a time.
+///
+/// The prefix's own level is listed with a delimiter, one page after
+/// another from its start, and never from a key: stores differ in what a
+/// delimiter listing that starts after a key returns. The objects it shows
+/// are taken or left by their names. A subdirectory that is taken is listed
+/// by [`list`], a few of them at a time ([`SUBTREES`]), and the others are
+/// never listed at all. Everything under a subdirectory sorts where its
+/// name does among the names of its level, so the keys leave in byte order.
+///
+/// A listing that starts after a key passes the names before that key's
+/// without listing them, and goes on inside the subdirectory that holds
+/// the key, from the key, before the names that follow.
+///
+/// Fails with [`Misordered`] when the store returns names or keys out of
+/// order.
+pub(super) async fn list_owned(
+    store: &impl Store,
+    prefix: &str,
+    after: Option<String>,
+    concurrency: usize,
+    owns: &(dyn Fn(&str) -> bool + Sync),
+    out: mpsc::Sender<Batch>,
+) -> Result<()> {
+    ensure!(
+        (1..=256).contains(&concurrency),
+        "concurrency must be between 1 and 256"
+    );
+    let store = &Limited {
+        inner: store,
+        slots: tokio::sync::Semaphore::new(concurrency),
+    };
+    // The subdirectories listed ahead share the requests with the one the
+    // consumer is in.
+    let window = (concurrency / 4).max(1);
+    let mut subtrees = FuturesUnordered::new();
+    // What the page in hand still holds, and the segments started.
+    let mut owned: VecDeque<Owned> = VecDeque::new();
+    let mut queue: VecDeque<Segment> = VecDeque::new();
+    let mut held: Option<Vec<Object>> = None;
+    let mut token: Option<String> = None;
+    let mut page = None;
+    let mut paging = true;
+    // The last name of the prefix's own level, to check the order by.
+    let mut last: Option<String> = None;
+    loop {
+        while queue.len() < SUBTREES {
+            match owned.pop_front() {
+                Some(Owned::Object(object)) => match queue.back_mut() {
+                    Some(Segment::Objects(objects)) => objects.push(object),
+                    _ => queue.push_back(Segment::Objects(vec![object])),
+                },
+                Some(Owned::Subtree(directory, from)) => {
+                    let (sender, receiver) = mpsc::channel(BATCHES);
+                    queue.push_back(Segment::Subtree(receiver));
+                    subtrees.push(async move {
+                        list(store, &directory, from, window, sender).await
+                    });
+                }
+                None => break,
+            }
+        }
+        if held.is_none() && matches!(queue.front(), Some(Segment::Objects(_))) {
+            if let Some(Segment::Objects(objects)) = queue.pop_front() {
+                held = Some(objects);
+            }
+        }
+        if paging && page.is_none() && owned.is_empty() {
+            let token = token.take();
+            page = Some(Box::pin(async move {
+                engine::read(store, prefix, true, token.as_deref()).await
+            }));
+        }
+        if page.is_none()
+            && owned.is_empty()
+            && queue.is_empty()
+            && held.is_none()
+            && subtrees.is_empty()
+        {
+            // Nothing follows: the consumer need not wait to learn it.
+            let _ = out
+                .send(Batch {
+                    objects: Vec::new(),
+                    last: true,
+                })
+                .await;
+            return Ok(());
+        }
+        let waiting = held.is_none() && matches!(queue.front(), Some(Segment::Subtree(_)));
+        tokio::select! {
+            biased;
+            permit = out.reserve(), if held.is_some() => {
+                let permit = permit.map_err(|_| anyhow!("S3 listing was abandoned"))?;
+                permit.send(Batch { objects: held.take().unwrap(), last: false });
+            }
+            batch = first(&mut queue), if waiting => match batch {
+                Some(batch) if batch.objects.is_empty() => {}
+                Some(batch) => held = Some(batch.objects),
+                // The subdirectory's listing has ended. If it failed, its
+                // error is taken below before this listing can end.
+                None => {
+                    queue.pop_front();
+                }
+            },
+            listed = async { page.as_mut().unwrap().await }, if page.is_some() => {
+                page = None;
+                let listed: Page = listed?;
+                paging = listed.next.is_some();
+                token = listed.next;
+                // Objects and subdirectories come in separate lists, each
+                // in order: take them together in the order of their names.
+                let mut objects = listed.entries.into_iter().peekable();
+                let mut directories = listed.prefixes.into_iter().peekable();
+                loop {
+                    let object = match (objects.peek(), directories.peek()) {
+                        (None, None) => break,
+                        (Some(object), Some(directory)) => object.key < *directory,
+                        (object, _) => object.is_some(),
+                    };
+                    let name = if object {
+                        objects.peek().unwrap().key.as_str()
+                    } else {
+                        directories.peek().unwrap().as_str()
+                    };
+                    if last.as_deref().is_some_and(|last| name <= last) {
+                        return Err(Misordered.into());
+                    }
+                    last = Some(name.to_owned());
+                    if object {
+                        let entry = objects.next().unwrap();
+                        if owns(&entry.key[prefix.len()..])
+                            && after.as_deref().is_none_or(|after| entry.key.as_str() > after)
+                        {
+                            owned.push_back(Owned::Object(Object {
+                                key: entry.key,
+                                size: entry.size,
+                                last_modified: entry.last_modified,
+                            }));
+                        }
+                        continue;
+                    }
+                    let directory = directories.next().unwrap();
+                    if !owns(&directory[prefix.len()..directory.len() - 1]) {
+                        continue;
+                    }
+                    let from = match after.as_deref() {
+                        // The key lies in this subdirectory: go on from it.
+                        Some(after) if after.starts_with(directory.as_str()) => {
+                            Some(after.to_owned())
+                        }
+                        // Everything here sorts before the key.
+                        Some(after) if directory.as_str() < after => continue,
+                        _ => None,
+                    };
+                    owned.push_back(Owned::Subtree(directory, from));
+                }
+            }
+            Some(listed) = subtrees.next(), if !subtrees.is_empty() => listed?,
+        }
+    }
+}
+
 /// A bucket that outlives the borrow [`super::S3`] takes, for a listing
 /// that runs as a task.
 struct Bucket {
@@ -805,6 +1035,38 @@ impl Listing {
                 divides,
             };
             list(&store, &prefix, after, concurrency.clamp(1, 256), sender).await
+        });
+        Self::from_task(receiver, task)
+    }
+
+    /// Like [`Self::start`], for the keys whose top-level names `owns`
+    /// takes ([`list_owned`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::s3) fn start_owned(
+        client: aws_sdk_s3::Client,
+        bucket: String,
+        divides: bool,
+        prefix: String,
+        after: Option<String>,
+        concurrency: usize,
+        owns: Owns,
+    ) -> Self {
+        let (sender, receiver) = mpsc::channel(BATCHES);
+        let task = tokio::spawn(async move {
+            let store = Bucket {
+                client,
+                bucket,
+                divides,
+            };
+            list_owned(
+                &store,
+                &prefix,
+                after,
+                concurrency.clamp(1, 256),
+                &*owns,
+                sender,
+            )
+            .await
         });
         Self::from_task(receiver, task)
     }

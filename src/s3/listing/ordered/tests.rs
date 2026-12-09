@@ -779,3 +779,260 @@ async fn a_listing_task_that_fails_or_panics_never_looks_finished() {
         assert!(listing.peek().await.is_err());
     }
 }
+
+/// The keys under `prefix` whose top-level names `owns` takes, after
+/// `after` if given, in the order they arrived.
+async fn owned(
+    store: &Memory,
+    prefix: &str,
+    after: Option<&str>,
+    concurrency: usize,
+    owns: impl Fn(&str) -> bool + Sync,
+) -> Result<Vec<String>> {
+    store.peak.set(0);
+    let (sender, mut receiver) = mpsc::channel(BATCHES);
+    let mut keys = Vec::new();
+    let mut last = false;
+    let listing = list_owned(
+        store,
+        prefix,
+        after.map(str::to_owned),
+        concurrency,
+        &owns,
+        sender,
+    );
+    let reading = async {
+        while let Some(batch) = receiver.recv().await {
+            assert!(!last, "a batch followed the one marked last");
+            last = batch.last;
+            keys.extend(batch.objects.into_iter().map(|object| object.key));
+        }
+    };
+    let (result, ()) = tokio::join!(listing, reading);
+    result?;
+    assert!(store.peak.get() <= concurrency);
+    assert!(last, "the last batch was not marked");
+    Ok(keys)
+}
+
+/// The top-level name of `key` under `prefix`.
+fn name<'a>(prefix: &str, key: &'a str) -> &'a str {
+    key[prefix.len()..].split('/').next().unwrap()
+}
+
+/// A share of the names, as a shard takes them.
+fn share(index: usize, count: usize) -> impl Fn(&str) -> bool + Sync {
+    move |name: &str| name.bytes().map(usize::from).sum::<usize>() % count == index
+}
+
+/// Directories of every size beside objects of their level, with names
+/// that sort around the '/' of a directory.
+fn mixed() -> Vec<String> {
+    let mut keys = tree(1, 30, 60);
+    keys.extend((0..1500).map(|f| format!("data/d005/sub/f{f:05}")));
+    keys.extend((0..2500).map(|f| format!("data/root-{f:05}")));
+    keys.extend(
+        [
+            "data/",
+            "data/a",
+            "data/a/",
+            "data/a/child",
+            "data/a/deep/er",
+            "data/a.txt",
+            "data/a0",
+            "data/d004!",
+            "data/d004",
+            "data//slash",
+            "other/x",
+        ]
+        .map(String::from),
+    );
+    keys
+}
+
+#[tokio::test(start_paused = true)]
+async fn shards_hold_every_key_once_in_byte_order() {
+    let store = Memory::new(mixed());
+    let all = store.under("data/");
+    for divides in [true, false] {
+        store.divides.set(divides);
+        for (count, concurrency) in [(1, 1), (2, 8), (3, 32), (8, 4)] {
+            let mut together = Vec::new();
+            for index in 0..count {
+                let owns = share(index, count);
+                let keys = owned(&store, "data/", None, concurrency, &owns)
+                    .await
+                    .unwrap();
+                assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+                // A name and everything beneath it go together.
+                let expected: Vec<&String> = all
+                    .iter()
+                    .filter(|key| owns(name("data/", key)))
+                    .collect();
+                assert!(keys.iter().eq(expected), "shard {index} of {count}");
+                together.extend(keys);
+            }
+            together.sort();
+            assert!(together == all, "{count} shards differ from the store");
+        }
+    }
+    // A file, its directory marker and what lies beneath have one name.
+    let owns = |name: &str| name == "a";
+    assert_eq!(
+        owned(&store, "data/", None, 8, owns).await.unwrap(),
+        ["data/a", "data/a/", "data/a/child", "data/a/deep/er"]
+    );
+    // A prefix that holds nothing, and one whose names are all another's.
+    assert!(owned(&store, "none/", None, 8, |_| true)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(owned(&store, "data/", None, 8, |_| false)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shard_lists_only_the_subdirectories_it_owns() {
+    let store = Memory::new(mixed());
+    let owns = share(1, 4);
+    store.calls.borrow_mut().clear();
+    let keys = owned(&store, "data/", None, 8, &owns).await.unwrap();
+    assert!(!keys.is_empty());
+    let calls = store.calls.borrow();
+    let mut pages = 0;
+    for call in calls.iter() {
+        if call.prefix == "data/" {
+            // The prefix's own level: with a delimiter, from its start.
+            assert!(call.delimiter && call.start_after.is_none());
+            pages += 1;
+        } else {
+            let directory = name("data/", &call.prefix);
+            assert!(owns(directory), "listed {:?}", call.prefix);
+        }
+    }
+    // One page for every thousand names of the level, however many keys
+    // lie beneath them.
+    let names: BTreeSet<&str> = store
+        .keys
+        .iter()
+        .filter(|key| key.starts_with("data/"))
+        .map(|key| name("data/", key))
+        .collect();
+    assert_eq!(pages, (names.len() + 1).div_ceil(1000));
+    // And about one request for each subdirectory owned: none here is long.
+    let owned_directories = names.iter().filter(|name| owns(name)).count();
+    assert!(calls.len() <= pages + owned_directories + 4, "{}", calls.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shard_after_a_key_goes_on_inside_its_subdirectory() {
+    let store = Memory::new(mixed());
+    for divides in [true, false] {
+        store.divides.set(divides);
+        for (index, count) in [(0, 1), (0, 3), (2, 3)] {
+            let owns = share(index, count);
+            let all = owned(&store, "data/", None, 8, &owns).await.unwrap();
+            // After keys of every kind: an object of the level, a marker,
+            // keys in the middle and at the end of a subdirectory, and one
+            // deep inside.
+            let mut places: Vec<usize> = (0..all.len()).step_by(all.len() / 23 + 1).collect();
+            places.extend(all.iter().enumerate().filter_map(|(at, key)| {
+                (key.ends_with('/') || key.contains("/sub/f00700") || key.ends_with("f00000"))
+                    .then_some(at)
+            }));
+            places.push(all.len() - 1);
+            for at in places {
+                store.calls.borrow_mut().clear();
+                let after = all[at].as_str();
+                let keys = owned(&store, "data/", Some(after), 8, &owns)
+                    .await
+                    .unwrap();
+                assert!(keys == all[at + 1..], "after {after:?}");
+                // Nothing before the key's own subdirectory is listed.
+                for call in store.calls.borrow().iter().filter(|call| !call.delimiter) {
+                    assert!(
+                        after.starts_with(&call.prefix) || call.prefix.as_str() > after,
+                        "listed {:?} after {after:?}",
+                        call.prefix
+                    );
+                }
+            }
+        }
+    }
+    // A key that sorts between two names, held by neither.
+    let all = owned(&store, "data/", None, 8, |_| true).await.unwrap();
+    let keys = owned(&store, "data/", Some("data/d004/zzz"), 8, |_| true)
+        .await
+        .unwrap();
+    let rest: Vec<&String> = all
+        .iter()
+        .filter(|key| key.as_str() > "data/d004/zzz")
+        .collect();
+    assert!(keys.iter().eq(rest));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shard_of_a_flat_prefix_pages_through_it_once() {
+    let store = Memory::new((0..5000).map(|f| format!("flat/f{f:05}")));
+    let mut together = 0;
+    for index in 0..4 {
+        store.calls.borrow_mut().clear();
+        let keys = owned(&store, "flat/", None, 16, share(index, 4))
+            .await
+            .unwrap();
+        assert!((1000..1500).contains(&keys.len()), "{}", keys.len());
+        together += keys.len();
+        assert_eq!(store.calls.borrow().len(), 5);
+    }
+    assert_eq!(together, 5000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_consumer_bounds_the_subdirectories_listed_ahead() {
+    let store = Memory::new((0..400).map(|d| format!("data/d{d:03}/f")));
+    let (sender, mut receiver) = mpsc::channel(BATCHES);
+    let listing = list_owned(&store, "data/", None, 32, &|_: &str| true, sender);
+    tokio::pin!(listing);
+    // Nothing is taken: the listing stops with a few subdirectories held.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(60), &mut listing)
+            .await
+            .is_err()
+    );
+    let ahead = store.calls.borrow().len();
+    assert!(ahead <= 1 + SUBTREES + BATCHES + 1, "{ahead} requests");
+    // And goes on as its keys are taken.
+    let reading = async {
+        let mut keys = 0;
+        while let Some(batch) = receiver.recv().await {
+            keys += batch.objects.len();
+        }
+        keys
+    };
+    let (result, keys) = tokio::join!(listing, reading);
+    result.unwrap();
+    assert_eq!(keys, 400);
+    assert_eq!(store.calls.borrow().len(), 401);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shard_fails_when_a_subdirectory_does() {
+    // A key out of order behind a token, deep in a subdirectory.
+    let mut keys: Vec<String> = (0..2500).map(|f| format!("data/big/f{f:05}")).collect();
+    keys.push("data/a".into());
+    keys.push("data/z/f".into());
+    let store = Memory::new(keys.clone());
+    store.divides.set(false);
+    *store.late.borrow_mut() = Some("data/big/f00000".into());
+    let error = owned(&store, "data/", None, 8, |_| true).await.unwrap_err();
+    assert!(error.is::<Misordered>(), "{error:#}");
+    // A request that fails, at the prefix's level or beneath it.
+    for fail_at in 1..=5 {
+        let store = Memory::new(keys.clone());
+        store.fail_at.set(fail_at);
+        let error = owned(&store, "data/", None, 8, |_| true).await.unwrap_err();
+        assert!(format!("{error:#}").contains("the store failed"), "{error:#}");
+    }
+}

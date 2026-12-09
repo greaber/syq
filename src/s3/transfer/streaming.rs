@@ -30,6 +30,13 @@
 //! A copy of one prefix that does not prune also saves how far it has come:
 //! the key up to which every job has finished, which a rerun starts its
 //! listing after ([`watermark`]).
+//!
+//! Two kinds of copy are only ever planned here, whatever their stores
+//! document. A copy that takes one shard of a prefix (`--shard`) lists the
+//! top-level names it owns, in the source and, when it prunes, in the
+//! destination: the join needs both in byte order, which a listing one page
+//! after another shows or fails for want of. A copy from an inventory
+//! (`--s3-inventory`) lists no source at all ([`Planner::inventory`]).
 use super::super::listing::{
     self,
     ordered::{Listing, Misordered, Object as Key},
@@ -55,6 +62,8 @@ const SAMPLE_WAIT: Duration = Duration::from_secs(1);
 /// in its own key order, so the destination listing that follows the jobs
 /// starts again for each, where a plan listed first sorts them all together.
 const SELECTORS: usize = 16;
+/// Keys of an inventory looked up at a time, ahead of the plan.
+const LOOKUPS: usize = 64;
 
 /// One object to copy, with what is known of its destination key.
 struct Work {
@@ -255,7 +264,11 @@ struct Entry {
     /// Relative to the selector's source prefix.
     relative: String,
     service_time: Option<(i64, u32)>,
-    exact: Option<Box<(Object, HeadObjectOutput)>>,
+    /// What a HEAD said of the object, where the plan asked.
+    head: Option<Box<(Object, HeadObjectOutput)>>,
+    /// Whether the copy names the object itself, not a prefix that holds
+    /// it.
+    named: bool,
 }
 
 /// What the destination listing joined with a source key says about it.
@@ -329,6 +342,9 @@ impl Engine {
     /// sources are sorted into one ([`SELECTORS`]). These list everything
     /// first.
     fn streams(&self, target: &str) -> bool {
+        if self.planned_apart() {
+            return true;
+        }
         // Debug builds let the S3 suite run one copy through both plans.
         #[cfg(debug_assertions)]
         if std::env::var_os("SYQ_TEST_S3_LIST_FIRST").is_some_and(|v| v == "1") {
@@ -404,13 +420,66 @@ impl Engine {
     /// everything there after that key.
     fn source_listing(&self, prefix: &str, after: Option<String>) -> Listing {
         let bucket = self.options.route.source_bucket().unwrap();
-        Listing::start(
+        self.listing(
             self.source_client().clone(),
-            bucket.to_owned(),
+            bucket,
             listing::lists_in_byte_order(self.source_endpoint(), bucket),
-            prefix.to_owned(),
+            prefix,
             after,
-            self.options.concurrency.min(client::LISTING_REQUESTS),
+        )
+    }
+
+    /// The start of a listing of `prefix` in byte order: of every key, or
+    /// for a copy that takes a shard, of the keys whose top-level names the
+    /// shard owns. A source key and the destination key it is copied to
+    /// have one top-level name, so the shard's two listings hold the keys
+    /// the join compares.
+    fn listing(
+        &self,
+        client: Client,
+        bucket: &str,
+        divides: bool,
+        prefix: &str,
+        after: Option<String>,
+    ) -> Listing {
+        let concurrency = self.options.concurrency.min(client::LISTING_REQUESTS);
+        match self.options.shard {
+            Some(shard) => Listing::start_owned(
+                client,
+                bucket.to_owned(),
+                divides,
+                prefix.to_owned(),
+                after,
+                concurrency,
+                Arc::new(move |name: &str| shard.owns(name)),
+            ),
+            None => Listing::start(
+                client,
+                bucket.to_owned(),
+                divides,
+                prefix.to_owned(),
+                after,
+                concurrency,
+            ),
+        }
+    }
+
+    /// Whether this copy has no plan listed first: it takes a shard of its
+    /// source, or the keys an inventory lists.
+    pub(super) fn planned_apart(&self) -> bool {
+        self.options.shard.is_some() || self.options.inventory.is_some()
+    }
+
+    /// A copy without a plan listed first met a listing out of byte order.
+    fn out_of_order(&self, error: &anyhow::Error) -> anyhow::Error {
+        anyhow::anyhow!(
+            "{}; a copy with {} plans from listings in byte order and cannot go on. Nothing was copied or deleted",
+            error.root_cause(),
+            if self.options.shard.is_some() {
+                "--shard"
+            } else {
+                "--s3-inventory"
+            }
         )
     }
 
@@ -422,10 +491,19 @@ impl Engine {
     /// must see every source key again to tell which destination keys have
     /// none; a preview changes nothing to go on from; and a copy that must
     /// create its destination cannot be run again.
+    ///
+    /// An inventory's keys come in no order. And a listing that starts
+    /// after a key is relied on only where the store documents byte order:
+    /// every other copy that resumes is of such a store, and a shard of
+    /// another store starts at its first key.
     fn resumes(&self, selectors: &[Selector]) -> bool {
+        let source = self.options.route.source_bucket().unwrap();
         !self.args.delete
             && !self.args.dry_run
             && self.args.native.target_existence != Existence::New
+            && self.options.inventory.is_none()
+            && (self.options.shard.is_none()
+                || listing::lists_in_byte_order(self.source_endpoint(), source))
             && matches!(selectors, [only] if only.exact.is_none())
     }
 
@@ -563,11 +641,21 @@ impl Engine {
         let named = self.stream_names(&target)?;
         // A source named as a prefix is listed while the names are looked
         // up, as a plan listed first overlaps the two.
+        let lists = self.options.inventory.is_none();
         let mut first = named
             .first()
-            .filter(|(_, _, selection)| names_prefix(*selection))
+            .filter(|(_, _, selection)| lists && names_prefix(*selection))
             .map(|(key, _, _)| self.source_listing(&directory_prefix(key), None));
         let (selectors, single_object) = self.stream_selectors(named, &target).await?;
+        if let Some(object) = selectors
+            .iter()
+            .find(|selector| self.planned_apart() && selector.exact.is_some())
+        {
+            bail!(
+                "--shard and --s3-inventory copy a bucket path, and {:?} names one object",
+                object.key
+            );
+        }
         let (sender, receiver) = mpsc::channel(QUEUE);
         let started = Arc::new(Started::default());
         let mut planner = Planner::new(self.clone(), sender, target)?;
@@ -604,7 +692,7 @@ impl Engine {
         // else is asked of the destination, as a plan listed first does.
         if let Some(selector) = selectors
             .first()
-            .filter(|selector| selector.exact.is_none())
+            .filter(|selector| lists && selector.exact.is_none())
         {
             let sources =
                 first.get_or_insert_with(|| self.source_listing(&selector.source_prefix, None));
@@ -612,9 +700,12 @@ impl Engine {
                 Ok(Some(_)) => {}
                 // Nothing follows the key an earlier run reached. That run
                 // found objects under the prefix: see that it still holds
-                // one, as a copy from its first key would.
+                // one, as a copy from its first key would. A shard that
+                // owns none of the prefix's names sees the same of it, so
+                // that only a prefix that holds objects is ever copied, or
+                // pruned to.
                 Ok(None)
-                    if resumed
+                    if (resumed || self.options.shard.is_some())
                         && client::prefix_exists(
                             self.source_client(),
                             self.options.route.source_bucket().unwrap(),
@@ -635,6 +726,9 @@ impl Engine {
                     // The plan listed first starts at the first key.
                     if resumes {
                         self.clear_watermark();
+                    }
+                    if self.planned_apart() {
+                        return Err(self.out_of_order(&error));
                     }
                     self.warn_unordered(&error);
                     return Ok(Some(Streamed::Unordered));
@@ -684,6 +778,9 @@ impl Engine {
                         "{} after the copy began; the objects already copied stay, the others were not copied, and nothing was deleted",
                         error.root_cause()
                     );
+                }
+                if self.planned_apart() {
+                    return Err(self.out_of_order(&error));
                 }
                 // Nothing was copied, counted or reported: the copy starts
                 // afresh from a plan listed first.
@@ -903,11 +1000,15 @@ impl Planner {
                         size: object.size,
                         relative: String::new(),
                         service_time: None,
-                        exact: Some(exact.clone()),
+                        head: Some(exact.clone()),
+                        named: true,
                     };
                     self.begin_selector();
                     self.source(selector, entry, Joined::Unlisted, last.then_some(0))
                         .await?;
+                }
+                None if self.engine.options.inventory.is_some() => {
+                    self.inventory(selector).await?
                 }
                 None => {
                     let sources = match first.take() {
@@ -954,16 +1055,15 @@ impl Planner {
         let pruning = engine.args.delete;
         self.begin_selector();
         let mut destinations = (pruning && !self.unlisted).then(|| {
-            Listing::start(
+            engine.listing(
                 engine.client.clone(),
-                engine.options.bucket.clone(),
+                &engine.options.bucket,
                 listing::lists_in_byte_order(
                     engine.options.endpoint.as_deref(),
                     &engine.options.bucket,
                 ),
-                selector.destination_prefix.clone(),
+                &selector.destination_prefix,
                 None,
-                engine.options.concurrency.min(client::LISTING_REQUESTS),
             )
         });
         let source_at = selector.source_prefix.len();
@@ -977,7 +1077,9 @@ impl Planner {
                 self.planned = Some(mark.planned);
                 true
             }
-            None => false,
+            // A shard may own none of the prefix's names: the copy saw
+            // that the prefix holds objects before it planned.
+            None => engine.options.shard.is_some(),
         };
         loop {
             engine.check_cancelled()?;
@@ -1035,7 +1137,8 @@ impl Planner {
                     .last_modified
                     .filter(|_| engine.args.selection.expressions.uses_source_s3_time()),
                 key: key.key,
-                exact: None,
+                head: None,
+                named: false,
             };
             let claim = self.source(selector, entry, joined, remaining).await?;
             if let Some(matched) = matched {
@@ -1044,6 +1147,147 @@ impl Planner {
         }
         if !found {
             bail!("S3 source prefix {:?} contains no objects", selector.key);
+        }
+        self.finish_selector(selector).await
+    }
+
+    /// Whether the ignore rules leave out a key listed under the selector's
+    /// prefix, which is then counted as they count it.
+    fn ignores(&mut self, selector: &Selector, key: &str, directory: bool) -> Result<bool> {
+        let Some(exclusion) = client::exclusion(
+            self.matcher.as_ref(),
+            &selector.source_prefix,
+            key,
+            directory,
+            &self.subtrees,
+        ) else {
+            return Ok(false);
+        };
+        // A filename-only exclusion still encounters the key and preserves
+        // its path validation.
+        if exclusion == client::Exclusion::File {
+            local::key_path(key.as_bytes())?;
+        }
+        if let client::Exclusion::Subtree(subtree) = exclusion {
+            // The keys of a directory follow one another: only the one the
+            // listing is in needs remembering.
+            if !self.subtrees.contains(subtree) {
+                self.subtrees.clear();
+            }
+        }
+        let excluded = exclusion.count(&mut self.subtrees);
+        self.engine
+            .progress
+            .paths_ignored
+            .fetch_add(excluded, Relaxed);
+        Ok(true)
+    }
+
+    /// Plan the objects an inventory lists under a selector's prefix,
+    /// without listing the source bucket.
+    ///
+    /// The inventory gives keys alone, and is hours or days old. Each key
+    /// the copy takes is looked up with a HEAD, a number of them at a time
+    /// in the order of their rows, and planned from what that says: the
+    /// object as it is now, as a listing would show it. A key whose object
+    /// is gone fails, like any object that cannot be copied.
+    ///
+    /// The rows are in no order the plan can rely on, so nothing here
+    /// waits for later keys: `--prune` and `--s3-directory-markers=empty`
+    /// are refused with an inventory, and two keys that collide are
+    /// noticed only when one follows the other.
+    async fn inventory(&mut self, selector: &Selector) -> Result<()> {
+        use futures_util::stream::FuturesOrdered;
+        let engine = self.engine.clone();
+        self.begin_selector();
+        let location = engine
+            .inventory_location()
+            .await?
+            .context("S3 copy has no inventory")?;
+        let selection = inventory::Selection {
+            bucket: engine.options.route.source_bucket().unwrap().to_owned(),
+            prefix: selector.source_prefix.clone(),
+            shard: engine.options.shard,
+        };
+        let (sender, mut rows) = mpsc::channel(QUEUE);
+        let cancelled = engine.cancelled.clone();
+        let reader = tokio::task::spawn_blocking(move || {
+            inventory::read(&location, &selection, &cancelled, &sender)
+        });
+        let mut heads = FuturesOrdered::new();
+        let mut file = 0;
+        let mut reading = true;
+        let planned = async {
+            loop {
+                engine.check_cancelled()?;
+                tokio::select! {
+                    biased;
+                    Some(looked) = heads.next(), if !heads.is_empty() => {
+                        let (row, head): (inventory::Row, Result<_>) = looked?;
+                        // Each data file has an order of its own.
+                        if row.file != file {
+                            file = row.file;
+                            self.lookup.restart();
+                        }
+                        let (object, head): (Object, HeadObjectOutput) = match head {
+                            Ok(Some(found)) => found,
+                            Ok(None) => {
+                                let gone = anyhow::anyhow!(
+                                    "the inventory lists this object, and the bucket no longer holds it"
+                                );
+                                engine.settle(row.key.as_bytes(), &row.key, ObjectKind::File, &Err(gone), None);
+                                continue;
+                            }
+                            Err(error) => {
+                                engine.settle(row.key.as_bytes(), &row.key, ObjectKind::File, &Err(error), None);
+                                continue;
+                            }
+                        };
+                        let entry = Entry {
+                            relative: row.key[selector.source_prefix.len()..].to_owned(),
+                            size: object.size,
+                            service_time: None,
+                            key: row.key,
+                            head: Some(Box::new((object, head))),
+                            named: false,
+                        };
+                        self.source(selector, entry, Joined::Unlisted, None).await?;
+                    }
+                    row = rows.recv(), if reading && heads.len() < LOOKUPS => {
+                        let Some(row) = row else {
+                            reading = false;
+                            continue;
+                        };
+                        // A key the ignore rules leave out needs no request.
+                        if self.ignores(selector, &row.key, row.key.ends_with('/'))? {
+                            continue;
+                        }
+                        let engine = engine.clone();
+                        heads.push_back(tokio::spawn(async move {
+                            let head = engine.source_head(&row.key, false).await;
+                            (row, head)
+                        }));
+                    }
+                    else => return Ok::<_, anyhow::Error>(()),
+                }
+            }
+        }
+        .await;
+        // The reader stops when nothing takes its rows.
+        drop(rows);
+        let read = reader.await.context("S3 inventory reader stopped")?;
+        // Why the inventory could not be read says more than that the plan
+        // lost its rows.
+        let matched = match (read, planned) {
+            (Err(error), _) => return Err(error),
+            (Ok(_), Err(error)) => return Err(error),
+            (Ok(matched), Ok(())) => matched,
+        };
+        if matched == 0 {
+            bail!(
+                "S3 inventory lists no objects under source prefix {:?}",
+                selector.key
+            );
         }
         self.finish_selector(selector).await
     }
@@ -1166,11 +1410,12 @@ impl Planner {
         let engine = self.engine.clone();
         let args = &engine.args;
         let progress = &engine.progress;
-        let listed = entry.exact.is_none();
+        let listed = !entry.named;
         let contents = selector.selection == SourceSelection::Contents;
         // The path beneath the selector's, as `key_path` spells it, by which
         // collisions and pruning know the object.
-        let (directory, kind, path, relative_path) = match &entry.exact {
+        let (directory, kind, path, relative_path) = match entry.head.as_ref().filter(|_| !listed)
+        {
             Some(exact) => (
                 client::is_directory_marker(&exact.0.key, exact.0.size),
                 exact.0.kind(),
@@ -1180,27 +1425,7 @@ impl Planner {
             None => {
                 let directory = client::is_directory_marker(&entry.key, entry.size);
                 // Keys the ignore rules exclude are no part of the source.
-                if let Some(exclusion) = client::exclusion(
-                    self.matcher.as_ref(),
-                    &selector.source_prefix,
-                    &entry.key,
-                    directory,
-                    &self.subtrees,
-                ) {
-                    // A filename-only exclusion still encounters the key
-                    // and preserves its path validation.
-                    if exclusion == client::Exclusion::File {
-                        local::key_path(entry.key.as_bytes())?;
-                    }
-                    if let client::Exclusion::Subtree(subtree) = exclusion {
-                        // The keys of a directory follow one another: only
-                        // the one the listing is in needs remembering.
-                        if !self.subtrees.contains(subtree) {
-                            self.subtrees.clear();
-                        }
-                    }
-                    let excluded = exclusion.count(&mut self.subtrees);
-                    progress.paths_ignored.fetch_add(excluded, Relaxed);
+                if self.ignores(selector, &entry.key, directory)? {
                     return Ok(Claim::None);
                 }
                 if entry.relative.is_empty()
@@ -1306,7 +1531,7 @@ impl Planner {
                     .to_vec(),
             )?
         };
-        let known_source = entry.exact.as_ref().map(|exact| exact.0.expression_file());
+        let known_source = entry.head.as_ref().map(|head| head.0.expression_file());
         let facts = known_source.as_ref().map_or(
             crate::expression::Facts::S3Listing {
                 size: entry.size,
@@ -1336,7 +1561,7 @@ impl Planner {
             path,
             size: entry.size,
             mapping: None,
-            copy_source: entry.exact,
+            copy_source: entry.head,
             source_object: None,
         };
         // The join answers for the destination key spelled as the source's
