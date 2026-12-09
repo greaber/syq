@@ -171,8 +171,16 @@ struct Download {
 struct DownloadMapping {
     expected_hash: Option<Digest>,
     metadata: Option<crate::mapping::Metadata>,
+    /// Whether the job's size is the one its mapping entry gives, which no
+    /// request has yet seen at the source.
+    declared_size: bool,
 }
 impl Download {
+    /// Whether the size is a mapping's word for it. An object found with
+    /// another size is looked up and copied as it is now.
+    fn declares_size(&self) -> bool {
+        self.mapping.as_ref().is_some_and(|m| m.declared_size)
+    }
     fn expected_hash(&self) -> Option<&Digest> {
         self.mapping.as_ref().and_then(|m| m.expected_hash.as_ref())
     }
@@ -886,6 +894,20 @@ impl Engine {
         result: &Result<Option<u64>>,
         expected: Option<&Digest>,
     ) {
+        self.settle_mapped(src, dst, kind, result, expected, None);
+    }
+
+    /// [`Self::settle`], with the `metadata` a mapping entry sets when the
+    /// copy has not installed its mapping's metadata with the results.
+    fn settle_mapped(
+        &self,
+        src: &[u8],
+        dst: &str,
+        kind: ObjectKind,
+        result: &Result<Option<u64>>,
+        expected: Option<&Digest>,
+        metadata: Option<&crate::mapping::Metadata>,
+    ) {
         let action = match kind {
             ObjectKind::Dir => "create_directory",
             ObjectKind::Symlink => "create_symlink",
@@ -928,7 +950,7 @@ impl Engine {
                             reason,
                         });
                     } else {
-                        writer.emit_operation_expected(
+                        writer.emit_operation_mapped(
                             &crate::results::OperationRecord {
                                 action,
                                 src: Some(src),
@@ -943,6 +965,7 @@ impl Engine {
                                 message: None,
                             },
                             expected,
+                            metadata,
                         );
                     }
                 }
@@ -959,7 +982,7 @@ impl Engine {
                 let message = format!("S3 {dst}: {error:#}");
                 self.progress.error(&message);
                 if let Some(writer) = self.progress.results_writer() {
-                    writer.emit_operation_expected(
+                    writer.emit_operation_mapped(
                         &crate::results::OperationRecord {
                             action,
                             src: Some(src),
@@ -974,6 +997,7 @@ impl Engine {
                             message: Some(&message),
                         },
                         expected,
+                        metadata,
                     );
                 }
             }
@@ -2735,6 +2759,7 @@ impl Engine {
                         Box::new(DownloadMapping {
                             expected_hash: expected_hash.clone(),
                             metadata,
+                            declared_size: false,
                         })
                     }),
                     copy_source: copy_source.take().map(Box::new),
@@ -4305,6 +4330,28 @@ async fn next_body_chunk(body: &mut ByteStream) -> Result<Option<bytes::Bytes>> 
         ),
     }
 }
+/// The source object is not the size the copy planned it with. An object
+/// whose size was a mapping's word for it is looked up and copied as it is
+/// now ([`Engine::copy_object`]); any other fails with this.
+#[derive(Debug)]
+struct Resized(String);
+impl std::fmt::Display for Resized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Resized {}
+
+/// A copy inside one service found no object at its source key.
+#[derive(Debug)]
+struct Disappeared;
+impl std::fmt::Display for Disappeared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("S3 copy source disappeared")
+    }
+}
+impl std::error::Error for Disappeared {}
+
 #[derive(Debug)]
 struct Permanent(String);
 impl std::fmt::Display for Permanent {

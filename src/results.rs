@@ -875,6 +875,18 @@ impl ResultsWriter {
         self.emit_operation_listed(op, expected, ReceiverListing::Unlisted);
     }
 
+    /// An operation record for a mapping entry that sets `metadata`, from a
+    /// copy that takes its entries as it reads them and so installs no
+    /// [`Self::mapping_metadata`].
+    pub(crate) fn emit_operation_mapped(
+        &self,
+        op: &OperationRecord,
+        expected: Option<&crate::hashing::Digest>,
+        metadata: Option<&crate::mapping::Metadata>,
+    ) {
+        self.emit_operation_with(op, expected, ReceiverListing::Unlisted, metadata);
+    }
+
     /// An operation record; a restricted receiver lists the changes it made,
     /// and the failures `listing` says it lists, itself.
     pub(crate) fn emit_operation_listed(
@@ -882,6 +894,16 @@ impl ResultsWriter {
         op: &OperationRecord,
         expected: Option<&crate::hashing::Digest>,
         listing: ReceiverListing,
+    ) {
+        self.emit_operation_with(op, expected, listing, None);
+    }
+
+    fn emit_operation_with(
+        &self,
+        op: &OperationRecord,
+        expected: Option<&crate::hashing::Digest>,
+        listing: ReceiverListing,
+        metadata: Option<&crate::mapping::Metadata>,
     ) {
         if self.destination_reports {
             if op.disposition == "succeeded" {
@@ -911,11 +933,11 @@ impl ResultsWriter {
         if let Some(expected) = expected {
             object.insert("expected_hash".into(), serde_json::json!(expected));
         }
-        if let Some(metadata) = self
-            .mapping_metadata
-            .get()
-            .and_then(|entries| entries.get(op.dst))
-        {
+        if let Some(metadata) = metadata.or_else(|| {
+            self.mapping_metadata
+                .get()
+                .and_then(|entries| entries.get(op.dst))
+        }) {
             object.insert("metadata".into(), serde_json::json!(metadata));
         }
         self.write(record);

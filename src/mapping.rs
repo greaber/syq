@@ -15,6 +15,10 @@ pub(crate) struct ManifestEntry {
     pub kind: Option<DeclaredKind>,
     pub expected_hash: Option<crate::hashing::Digest>,
     pub metadata: Option<Metadata>,
+    /// The size the mapping gives for the source, and S3's modification
+    /// time for it in Unix seconds. A copy between buckets plans from them.
+    pub size: Option<u64>,
+    pub s3_last_modified: Option<i64>,
 }
 
 /// The manifest's `kind` field: disambiguation of the request, not a
@@ -91,14 +95,12 @@ pub(crate) struct WireEntry<P> {
     #[serde(default)]
     pub metadata: Option<Metadata>,
     #[serde(default)]
-    #[allow(dead_code)]
-    size: Option<u64>,
+    pub size: Option<u64>,
     #[serde(default)]
     #[allow(dead_code)]
     mtime: Option<i64>,
     #[serde(default)]
-    #[allow(dead_code)]
-    s3_last_modified: Option<i64>,
+    pub s3_last_modified: Option<i64>,
 }
 impl<P> WireEntry<P> {
     pub(crate) fn validate(&self) -> Result<Option<DeclaredKind>> {
@@ -134,7 +136,63 @@ pub(crate) fn parse_manifest_entry(text: &str) -> Result<ManifestEntry> {
         kind,
         expected_hash: entry.expected_hash,
         metadata: entry.metadata,
+        size: entry.size,
+        s3_last_modified: entry.s3_last_modified,
     })
+}
+
+/// A mapping read one entry at a time, for a copy that plans as it reads.
+/// It holds one line, of at most [`CHUNK_BYTES`]: no entry `syq map` writes
+/// comes near that, and input that never ends a line cannot fill memory.
+pub(crate) struct Reader<R> {
+    input: R,
+    line: Vec<u8>,
+    number: u64,
+    /// Bytes of the lines read so far.
+    pub bytes: u64,
+}
+
+impl<R: std::io::BufRead> Reader<R> {
+    pub(crate) fn new(input: R) -> Self {
+        Self {
+            input,
+            line: Vec::new(),
+            number: 0,
+            bytes: 0,
+        }
+    }
+
+    /// The next entry with its line number, or `None` at the end. Blank
+    /// lines are passed over, as [`read_mapping_manifest`] passes them.
+    pub(crate) fn next(&mut self) -> Result<Option<(u64, ManifestEntry)>> {
+        use std::io::{BufRead as _, Read as _};
+        loop {
+            self.line.clear();
+            let read = (&mut self.input)
+                .take(CHUNK_BYTES as u64 + 1)
+                .read_until(b'\n', &mut self.line)
+                .map_err(|e| anyhow::anyhow!("--mapping: read: {e}"))?;
+            if read == 0 {
+                return Ok(None);
+            }
+            self.number += 1;
+            self.bytes += read as u64;
+            let number = self.number;
+            if read > CHUNK_BYTES {
+                bail!("--mapping line {number}: line exceeds 1 MiB");
+            }
+            let text = std::str::from_utf8(&self.line)
+                .map_err(|_| anyhow::anyhow!("--mapping line {number}: line is not valid UTF-8"))?
+                .trim_end_matches('\n')
+                .trim_end_matches('\r');
+            if text.is_empty() {
+                continue;
+            }
+            let entry = parse_manifest_entry(text)
+                .map_err(|e| anyhow::anyhow!("--mapping line {number}: {e}"))?;
+            return Ok(Some((number, entry)));
+        }
+    }
 }
 
 pub(crate) fn validate_manifest_path(path: &[u8], which: &str) -> Result<()> {
@@ -549,6 +607,64 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unknown field `expected_digest`"));
+    }
+
+    #[test]
+    fn a_reader_takes_one_entry_at_a_time_and_carries_what_a_copy_plans_from() {
+        let sized = r#"{"src":{"encoding":"utf-8","value":"a"},"dst":{"encoding":"utf-8","value":"b"},"size":7,"mtime":3,"s3_last_modified":1700000000}"#;
+        let parsed = parse_manifest_entry(sized).unwrap();
+        assert_eq!(
+            (parsed.size, parsed.s3_last_modified),
+            (Some(7), Some(1700000000))
+        );
+        let plain = parse_manifest_entry(entry("a", "b").trim_end()).unwrap();
+        assert_eq!((plain.size, plain.s3_last_modified), (None, None));
+
+        // Blank lines and either line ending are passed over; a last line
+        // needs no newline.
+        let text = format!("\n{}\r\n\r\n{sized}", entry("a", "c").trim_end());
+        let mut reader = Reader::new(std::io::Cursor::new(text.as_bytes()));
+        let (line, first) = reader.next().unwrap().unwrap();
+        assert_eq!((line, first.dst.as_slice()), (2, &b"c"[..]));
+        let (line, second) = reader.next().unwrap().unwrap();
+        assert_eq!((line, second.size), (4, Some(7)));
+        assert!(reader.next().unwrap().is_none());
+        assert_eq!(reader.bytes, text.len() as u64);
+
+        let mut reader = Reader::new(std::io::Cursor::new(&b"\n{\n"[..]));
+        let error = reader.next().unwrap_err().to_string();
+        assert!(error.starts_with("--mapping line 2: "), "{error}");
+        let mut reader = Reader::new(std::io::Cursor::new(&b"\xff\n"[..]));
+        assert_eq!(
+            reader.next().unwrap_err().to_string(),
+            "--mapping line 1: line is not valid UTF-8"
+        );
+    }
+
+    #[test]
+    fn a_reader_holds_no_line_longer_than_a_chunk() {
+        // A line of exactly the limit, its newline included, is read.
+        let base = entry("s", "d");
+        let base = base.trim_end();
+        let fits = format!("{base}{}\n", " ".repeat(CHUNK_BYTES - base.len() - 1));
+        assert_eq!(fits.len(), CHUNK_BYTES);
+        let mut reader = Reader::new(std::io::Cursor::new(fits.as_bytes()));
+        assert!(reader.next().unwrap().is_some());
+        // One byte more is refused, and input that never ends a line is
+        // refused once that much of it has been read.
+        let long = format!("{base}{}\n", " ".repeat(CHUNK_BYTES - base.len()));
+        let mut reader = Reader::new(std::io::Cursor::new(long.as_bytes()));
+        assert_eq!(
+            reader.next().unwrap_err().to_string(),
+            "--mapping line 1: line exceeds 1 MiB"
+        );
+        let endless = std::io::BufReader::new(std::io::repeat(b'x'));
+        let mut reader = Reader::new(endless);
+        assert_eq!(
+            reader.next().unwrap_err().to_string(),
+            "--mapping line 1: line exceeds 1 MiB"
+        );
+        assert!(reader.line.capacity() <= 4 * CHUNK_BYTES);
     }
 
     #[test]

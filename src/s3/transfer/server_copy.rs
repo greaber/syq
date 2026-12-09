@@ -180,6 +180,19 @@ pub(super) fn check_overlap(sources: &[(String, bool)], targets: &[(String, bool
     Ok(())
 }
 
+/// Whether a copy failed because its source is not what a mapping's entry
+/// said: of another size, or gone.
+fn out_of_date(error: &anyhow::Error) -> bool {
+    use aws_sdk_s3::operation::get_object::GetObjectError;
+    error.chain().any(|cause| {
+        cause.is::<Resized>()
+            || cause.is::<Disappeared>()
+            || cause
+                .downcast_ref::<GetObjectError>()
+                .is_some_and(GetObjectError::is_no_such_key)
+    })
+}
+
 enum CopyPreparation {
     Skipped,
     Preview(u64),
@@ -301,8 +314,13 @@ impl Engine {
 
     pub(super) async fn server_copy(self: Arc<Self>) -> Result<()> {
         let copied = async {
-            // A copy that plans as it lists has nothing more to do, unless
-            // a store listed keys out of byte order before it copied any.
+            // A copy that plans as it reads its mapping has nothing more
+            // to do.
+            if self.map_copy().await? {
+                return Ok(());
+            }
+            // Nor has one that plans as it lists, unless a store listed
+            // keys out of byte order before it copied any.
             if let Some(streaming::Streamed::Done) = self.stream_copy().await? {
                 return Ok(());
             }
@@ -478,6 +496,7 @@ impl Engine {
                     || self.args.native.target_existence == Existence::New
                     || (self.args.protects_existing_contents() && absent),
                 tags: None,
+                mapped_size: job.declares_size(),
             })));
         }
         // Provider checksums can matter only against an existing destination
@@ -507,7 +526,7 @@ impl Engine {
             }
         };
         let (source, existing) = tokio::try_join!(source, destination)?;
-        let (source, source_head) = source.context("S3 copy source disappeared")?;
+        let (source, source_head) = source.ok_or(Disappeared)?;
         if self.args.selection.expressions.active() {
             let source_file = source.expression_file();
             if !self
@@ -557,10 +576,14 @@ impl Engine {
                 .get_or_insert_with(Default::default)
                 .extend(metadata.encode());
         }
-        anyhow::ensure!(
-            source.size == job.size,
-            "S3 source size changed after planning"
-        );
+        if source.size != job.size {
+            let changed = "S3 source size changed after planning";
+            anyhow::ensure!(job.declares_size(), changed);
+            // The mapping's size is out of date: plan the copy again from
+            // what this lookup found.
+            job.copy_source = Some(Box::new((source, source_head)));
+            return Err(Resized(changed.into()).into());
+        }
         job.kind = source.kind();
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
@@ -784,6 +807,7 @@ impl Engine {
                 head: Some(desired_head),
                 must_be_new,
                 tags,
+                mapped_size: false,
             })));
         }
         let (request, headers) = self.copy_request(
@@ -876,11 +900,60 @@ impl Engine {
         (request, object)
     }
 
+    /// Copy one object. A mapping may be older than the object it names:
+    /// a source that is not the size its entry gave, or is no longer there,
+    /// is looked up as an entry without a size is when it is planned, and
+    /// copied as it is now.
     pub(super) async fn copy_object(
         &self,
         job: &mut Download,
-        listed: Listed,
+        mut listed: Listed,
     ) -> Result<Option<u64>> {
+        let error = match self.copy_as_planned(job, listed).await {
+            Err(error) if job.declares_size() && out_of_date(&error) => error,
+            copied => return copied,
+        };
+        let source = match job.copy_source.take() {
+            Some(source) => *source,
+            None => match self.source_head(&job.key, false).await? {
+                Some(source) => source,
+                // The path may be a directory now, which a marker holds.
+                None => match self.source_head(&format!("{}/", job.key), false).await? {
+                    Some(marker) => {
+                        // Any unfinished upload recorded under the old file
+                        // key will never be resumed once the marker replaces it.
+                        if self.source.is_some() {
+                            self.forget_relay(&job.key, &copy_destination_key(job))
+                                .await;
+                        }
+                        // The plan asked about the key of a file.
+                        listed = Listed::Unknown;
+                        marker
+                    }
+                    None => return Err(error),
+                },
+            },
+        };
+        // What the copy counted for this object was the mapping's size.
+        self.progress
+            .bytes_total
+            .fetch_add(source.0.size.wrapping_sub(job.size), Relaxed);
+        job.size = source.0.size;
+        job.kind = source.0.kind();
+        job.key.clone_from(&source.0.key);
+        job.copy_source = Some(Box::new(source));
+        if let Some(mapping) = &mut job.mapping {
+            mapping.declared_size = false;
+        }
+        if job.kind == ObjectKind::Dir
+            && self.options.directory_markers == super::super::DirectoryMarkers::None
+        {
+            return Ok(None);
+        }
+        self.copy_as_planned(job, listed).await
+    }
+
+    async fn copy_as_planned(&self, job: &mut Download, listed: Listed) -> Result<Option<u64>> {
         let work = self.prepare_copy(job, listed).await?;
         // A copy between services that leaves the object as it is has no
         // use for a multipart upload an earlier run left unfinished for it.

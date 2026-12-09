@@ -132,13 +132,52 @@ fn a_plan_that_fails_starts_afresh_only_before_any_copy_began() {
     // No job began: none will, and the copy can start afresh.
     let started = Started::default();
     assert!(!started.close());
-    assert!(!started.begin());
+    assert_eq!(started.begin(), Begin::Never);
     // One began: the others still queued do not.
     let started = Started::default();
-    assert!(started.begin());
-    assert!(started.begin());
+    assert_eq!(started.begin(), Begin::Trusting);
+    assert_eq!(started.begin(), Begin::Trusting);
     assert!(started.close());
-    assert!(!started.begin());
+    assert_eq!(started.begin(), Begin::Never);
+}
+
+#[test]
+fn a_plan_whose_word_is_distrusted_before_any_job_began_has_every_job_ask() {
+    // Every job begins, and asks about its own key.
+    let started = Started::default();
+    assert!(started.distrust());
+    assert_eq!(started.begin(), Begin::Distrusting);
+    assert_eq!(started.begin(), Begin::Distrusting);
+    assert!(started.distrust());
+    // A plan that fails afterwards had jobs that began.
+    assert!(started.close());
+    assert_eq!(started.begin(), Begin::Never);
+    // One that fails before any job began had none: its error does not say
+    // that the copy had begun.
+    let started = Started::default();
+    assert!(started.distrust());
+    assert!(!started.close());
+    // Once a job has begun on the plan's word, that word cannot be taken
+    // back.
+    let started = Started::default();
+    assert_eq!(started.begin(), Begin::Trusting);
+    assert!(!started.distrust());
+    assert_eq!(started.begin(), Begin::Trusting);
+}
+
+#[test]
+fn a_job_learns_that_the_plan_is_distrusted_from_the_answer_that_lets_it_begin() {
+    // The job is told with the same answer, so a plan that fails between
+    // the two cannot make it rely on what was distrusted.
+    for _ in 0..200 {
+        let started = Arc::new(Started::default());
+        assert!(started.distrust());
+        let closing = started.clone();
+        let closer = std::thread::spawn(move || closing.close());
+        let begun = started.begin();
+        closer.join().unwrap();
+        assert_ne!(begun, Begin::Trusting);
+    }
 }
 
 fn key(key: &str) -> Key {
@@ -279,6 +318,91 @@ mod follower {
             listed.push(follower.lookup(store, key, remaining).await.unwrap());
         }
         listed
+    }
+
+    /// Ask about `keys` in the order given, as a mapping's entries come.
+    async fn follow_any_order(store: &Memory, keys: &[String]) -> Vec<Listed> {
+        let mut follower = Follower::new("dst/".into()).in_any_order();
+        let mut listed = Vec::new();
+        for key in keys {
+            listed.push(follower.lookup(store, key, None).await.unwrap());
+        }
+        listed
+    }
+
+    /// Whatever order keys are asked about in, a key the store holds is
+    /// never taken for an absent one, nor an absent one for one it holds.
+    fn assert_never_wrong(store: &Memory, keys: &[String], listed: &[Listed]) {
+        for (key, listed) in keys.iter().zip(listed) {
+            match listed {
+                Listed::Unknown => {}
+                Listed::Absent => assert!(!store.keys.contains(key), "{key}"),
+                Listed::Present(size) => {
+                    assert!(store.keys.contains(key), "{key}");
+                    assert_eq!(*size, key.len() as u64);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_in_sorted_runs_are_decided_by_a_listing_that_starts_again() {
+        let store = Memory::new(numbered(0..2000, 2));
+        // Two runs, each in order, as two selectors' entries are.
+        let mut asked = numbered(0..2000, 1);
+        asked.extend(numbered(0..2000, 1));
+        let listed = follow_any_order(&store, &asked).await;
+        assert_never_wrong(&store, &asked, &listed);
+        // Every key of both runs is decided: the listing started again at
+        // the second run's first key.
+        assert!(listed.iter().all(|listed| *listed != Listed::Unknown));
+        let starts = store
+            .calls
+            .borrow()
+            .iter()
+            .filter(|(token, _)| token.is_none())
+            .count();
+        assert_eq!(starts, 2);
+    }
+
+    #[tokio::test]
+    async fn keys_in_no_order_end_the_listing_after_a_few_pages() {
+        let store = Memory::new(numbered(0..4000, 2));
+        // Each key far from the one before, as in a shuffled mapping.
+        let asked: Vec<String> = (0..4000)
+            .map(|index| format!("dst/k{:05}", (index * 1777) % 4000))
+            .collect();
+        let listed = follow_any_order(&store, &asked).await;
+        assert_never_wrong(&store, &asked, &listed);
+        // Pages that decide a key or two each are not worth their cost:
+        // the listing stops, and the keys are asked about on their own.
+        assert!(
+            store.calls.borrow().len() <= 8,
+            "{:?}",
+            store.calls.borrow().len()
+        );
+        assert!(listed[100..]
+            .iter()
+            .all(|listed| *listed == Listed::Unknown));
+
+        // The same keys in reverse order: each sorts before the last.
+        let store = Memory::new(numbered(0..4000, 2));
+        let asked: Vec<String> = numbered(0..4000, 1).into_iter().rev().collect();
+        let listed = follow_any_order(&store, &asked).await;
+        assert_never_wrong(&store, &asked, &listed);
+        assert!(store.calls.borrow().len() <= 8);
+    }
+
+    #[tokio::test]
+    async fn a_listing_in_one_order_leaves_a_key_behind_it_to_its_own_request() {
+        let store = Memory::new(numbered(0..400, 2));
+        let mut follower = Follower::new("dst/".into());
+        let ahead = follower.lookup(&store, "dst/k00300", None).await.unwrap();
+        assert_eq!(ahead, Listed::Present(10));
+        // Behind the listing: it does not start again for it.
+        let behind = follower.lookup(&store, "dst/k00100", None).await.unwrap();
+        assert_eq!(behind, Listed::Unknown);
+        assert_eq!(store.calls.borrow().len(), 1);
     }
 
     fn numbered(range: std::ops::Range<usize>, step: usize) -> Vec<String> {

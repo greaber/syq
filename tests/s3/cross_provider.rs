@@ -100,6 +100,11 @@ struct Faults {
     relist_part_differently: Option<u32>,
     /// Requests signed with any access key are served.
     any_access_key: bool,
+    /// Reads of objects wait, to answer or to fail, until this is set.
+    hold_reads: Option<Arc<AtomicBool>>,
+    /// GET and HEAD of keys that start with this are refused, as a policy
+    /// refuses some objects of a bucket.
+    deny_objects: Option<String>,
 }
 
 /// Object requests in flight across the stores that share it, and the most
@@ -388,6 +393,20 @@ fn serve_store(
         thread::sleep(Duration::from_millis(40));
         concurrency.current.fetch_sub(1, Ordering::SeqCst);
     }
+    let denied = faults.lock().unwrap().deny_objects.clone();
+    if matches!(method.as_str(), "GET" | "HEAD")
+        && query.keys().all(|name| name == "x-id")
+        && denied.is_some_and(|prefix| key.starts_with(&prefix))
+    {
+        reply(
+            &mut socket,
+            403,
+            &[],
+            b"<Error><Code>AccessDenied</Code></Error>",
+            method == "HEAD",
+        );
+        return;
+    }
     let not_found = |socket: &mut TcpStream| {
         reply(
             socket,
@@ -625,6 +644,13 @@ fn serve_store(
             );
         }
         "GET" => {
+            let held = faults.lock().unwrap().hold_reads.clone();
+            if let Some(released) = held {
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                while !released.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
             let stored = state
                 .lock()
                 .unwrap()
@@ -669,10 +695,18 @@ fn serve_store(
                         .unwrap()
                         .split_once('-')
                         .unwrap();
-                    let (start, end): (usize, usize) = (
-                        start.parse().unwrap(),
-                        end.parse::<usize>().unwrap().min(size - 1),
-                    );
+                    let start: usize = start.parse().unwrap();
+                    if start >= size {
+                        reply(
+                            &mut socket,
+                            416,
+                            &[],
+                            b"<Error><Code>InvalidRange</Code></Error>",
+                            false,
+                        );
+                        return;
+                    }
+                    let end = end.parse::<usize>().unwrap().min(size - 1);
                     fields.push((
                         "Content-Range".into(),
                         format!("bytes {start}-{end}/{size}"),
@@ -2257,3 +2291,9 @@ mod resume;
 #[cfg(debug_assertions)]
 #[path = "cross_provider/streaming.rs"]
 mod streaming;
+
+// And these tell from a debug build's report that a copy planned as it read
+// its mapping.
+#[cfg(debug_assertions)]
+#[path = "cross_provider/mapped.rs"]
+mod mapped;

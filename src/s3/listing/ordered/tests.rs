@@ -574,6 +574,93 @@ async fn a_key_out_of_order_behind_a_token_is_reported() {
     }
 }
 
+/// List everything under `prefix` for a caller that has read the first
+/// page itself, as `syq map` has when it checks a selector. Returns the
+/// keys in the order they arrived.
+async fn listed_from_a_first_page(
+    store: &Memory,
+    prefix: &str,
+    concurrency: usize,
+) -> Result<Vec<String>> {
+    let first = store.page(prefix, false, None, None).await?;
+    let (sender, mut receiver) = mpsc::channel(BATCHES);
+    let mut keys = Vec::new();
+    let listing = list_from(store, prefix, None, Some(first), concurrency, sender);
+    let reading = async {
+        while let Some(batch) = receiver.recv().await {
+            keys.extend(batch.objects.into_iter().map(|object| object.key));
+        }
+    };
+    let (result, ()) = tokio::join!(listing, reading);
+    result?;
+    Ok(keys)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_page_the_caller_read_is_the_listings_own() {
+    for keys in [tree(2, 12, 400), tree(1, 3, 100), tree(3, 6, 40)] {
+        for concurrency in [1, 8, 32] {
+            let store = Memory::new(keys.clone());
+            let listed = listed_from_a_first_page(&store, "data/", concurrency)
+                .await
+                .unwrap();
+            assert_eq!(listed, store.under("data/"), "{concurrency}");
+            let calls = store.calls.borrow();
+            // The first page is asked for once, by the caller, and the
+            // listing goes on with its token.
+            let firsts = calls
+                .iter()
+                .filter(|call| {
+                    !call.delimiter && call.token.is_none() && call.start_after.is_none()
+                })
+                .count();
+            assert_eq!(firsts, 1);
+            if store.keys.len() > 1000 {
+                assert!(
+                    calls[1].token.is_some() || calls[1].delimiter,
+                    "{:?}",
+                    calls[1]
+                );
+                assert!(calls
+                    .iter()
+                    .any(|call| !call.delimiter && call.token.is_some()));
+            } else {
+                // A page that ended the prefix takes no further request.
+                assert_eq!(calls.len(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_out_of_order_behind_the_callers_first_page_is_reported() {
+    for divides in [true, false] {
+        let mut keys: Vec<String> = (0..1500).map(|i| format!("tree/k{i:05}")).collect();
+        keys.push("tree/z".into());
+        let store = Memory::new(keys);
+        store.divides.set(divides);
+        // The page behind the first page's token begins with a key that
+        // sorts before the first's. A listing that started after the first
+        // page's last key would never be given it.
+        *store.late.borrow_mut() = Some("tree/a".into());
+        let error = listed_from_a_first_page(&store, "tree/", 8)
+            .await
+            .unwrap_err();
+        assert!(error.is::<Misordered>(), "{error:#}");
+    }
+    // A first page that is itself out of order is reported before any
+    // request.
+    let store = Memory::new(["tree/a".to_owned(), "tree/b".to_owned()]);
+    let mut first = store.page("tree/", false, None, None).await.unwrap();
+    first.entries.reverse();
+    let (sender, _receiver) = mpsc::channel(BATCHES);
+    let error = list_from(&store, "tree/", None, Some(first), 8, sender)
+        .await
+        .unwrap_err();
+    assert!(error.is::<Misordered>(), "{error:#}");
+    assert_eq!(store.calls.borrow().len(), 1);
+}
+
 #[test]
 fn a_key_out_of_order_past_the_end_of_a_range_is_reported() {
     let page = |keys: &[&str]| Page {

@@ -97,6 +97,11 @@ pub(super) struct Relay {
     pub must_be_new: bool,
     /// The tags to give the destination, encoded, when selected.
     pub tags: Option<String>,
+    /// Whether `size` is a mapping's word for it, which no request has seen
+    /// at the source. An upload that an earlier run saved may be of the
+    /// object as it is now, so it is neither aborted nor gone on with until
+    /// the source has shown its size.
+    pub mapped_size: bool,
 }
 
 /// The attributes a GET reports, as a HEAD would.
@@ -353,14 +358,25 @@ impl Engine {
             .as_ref()
             .context("a copy between services needs its source client")?;
         let part_size = self.part_size(relay.size);
-        anyhow::ensure!(
-            part_size <= BUFFER_BYTES,
-            "parts of {part_size} bytes do not fit the {BUFFER_BYTES}-byte memory budget of a copy between services"
-        );
+        if part_size > BUFFER_BYTES {
+            if relay.mapped_size {
+                return Err(Resized(format!(
+                    "S3 source object {:?} is not the size its mapping gave",
+                    relay.source_key
+                ))
+                .into());
+            }
+            anyhow::bail!(
+                "parts of {part_size} bytes do not fit the {BUFFER_BYTES}-byte memory budget of a copy between services"
+            );
+        }
         let _interval = self.progress.copying_interval();
         let result = if relay.size <= part_size {
-            // As when the object was larger in an earlier run.
-            self.forget_relay(&relay.source_key, &relay.key).await;
+            // As when the object was larger in an earlier run. A size that
+            // only a mapping gives is first seen in the object's GET.
+            if !relay.mapped_size {
+                self.forget_relay(&relay.source_key, &relay.key).await;
+            }
             self.relay_single(source, relay, kind).await
         } else {
             self.relay_parts(source, relay, part_size, kind).await
@@ -453,11 +469,11 @@ impl Engine {
                         || output.content_range() != expected_range.as_deref()
                     {
                         source.outage.responded();
-                        return Err(anyhow::anyhow!(
+                        return Err(anyhow::Error::new(Resized(format!(
                             "S3 source object {:?} changed during the copy: expected {length} bytes at offset {offset} of {}; rerun the command",
                             relay.source_key,
                             relay.size
-                        )
+                        )))
                         .into());
                     }
                     let body = std::mem::replace(&mut output.body, ByteStream::from_static(b""));
@@ -490,8 +506,19 @@ impl Engine {
                     if !crate::s3::retry::permanent(&error) {
                         source.outage.failed(transient);
                     }
+                    // The object no longer reaches the range asked for.
+                    let shorter = error
+                        .raw_response()
+                        .is_some_and(|response| response.status().as_u16() == 416);
                     return Err(Stopped {
-                        error: client::get_error(error),
+                        error: if shorter {
+                            anyhow::Error::new(Resized(format!(
+                                "S3 source object {:?} changed during the copy: it no longer holds {length} bytes at offset {offset}; rerun the command",
+                                relay.source_key
+                            )))
+                        } else {
+                            client::get_error(error)
+                        },
                         transient,
                     });
                 }
@@ -564,6 +591,11 @@ impl Engine {
             .read_source(source, &relay, etag.as_deref(), 0, size, true)
             .await
             .map_err(|stopped| stopped.error)?;
+        if relay.mapped_size {
+            // The object is the size its mapping gave, and takes one
+            // request.
+            self.forget_relay(&relay.source_key, &relay.key).await;
+        }
         let head = match relay.head.take() {
             Some(head) => head,
             None => head_from_get(&output),
@@ -641,11 +673,21 @@ impl Engine {
     ) -> Result<u64> {
         let size = relay.size;
         let count = size.div_ceil(part_size);
-        anyhow::ensure!(
-            count <= 10_000,
-            "{:?} needs {count} parts of {part_size} bytes; S3 allows 10,000",
-            relay.source_key
-        );
+        if count > 10_000 {
+            // A mapping's size may be out of date: the object is looked up
+            // before it is refused for its size.
+            if relay.mapped_size {
+                return Err(Resized(format!(
+                    "S3 source object {:?} has yet to show the size its mapping gave",
+                    relay.source_key
+                ))
+                .into());
+            }
+            bail!(
+                "{:?} needs {count} parts of {part_size} bytes; S3 allows 10,000",
+                relay.source_key
+            );
+        }
         let checkpoints = self.checkpoints().await?;
         let resumed = match checkpoints.left_upload(&relay.source_key, &relay.key) {
             Some((row, saved)) => {
@@ -822,6 +864,16 @@ impl Engine {
         };
         if relay.etag.is_none() || relay.head.is_none() {
             match self.source_head(&relay.source_key, false).await? {
+                // The saved upload may be of the object as it is, when the
+                // size is a mapping's: the copy looks the object up and
+                // comes back with its size.
+                Some((object, _)) if object.size != size && relay.mapped_size => {
+                    return Err(Resized(format!(
+                        "S3 source object {:?} is not the size its mapping gave",
+                        relay.source_key
+                    ))
+                    .into());
+                }
                 // The copy that begins afresh reports a source that changed
                 // after it was listed.
                 Some((object, _)) if object.size != size => {
@@ -834,7 +886,10 @@ impl Engine {
                 }
                 None => {
                     let _ = discard().await;
-                    bail!("S3 source object {:?} is missing", relay.source_key);
+                    return Err(anyhow::Error::new(Disappeared).context(format!(
+                        "S3 source object {:?} is missing",
+                        relay.source_key
+                    )));
                 }
             }
         }

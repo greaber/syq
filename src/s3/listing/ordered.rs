@@ -474,6 +474,17 @@ impl Walk {
         count
     }
 
+    /// Take `page` as the answer to the listing's first request, which the
+    /// caller sent.
+    fn first(&mut self, page: Page) -> Result<()> {
+        let root = &mut self.ranges[0];
+        root.started = true;
+        root.in_flight = true;
+        let id = root.id;
+        self.in_flight += 1;
+        self.keys(id, page)
+    }
+
     /// Take a page of a range's keys.
     fn keys(&mut self, id: usize, page: Page) -> Result<()> {
         self.in_flight -= 1;
@@ -689,6 +700,21 @@ pub(super) async fn list(
     concurrency: usize,
     out: mpsc::Sender<Batch>,
 ) -> Result<()> {
+    list_from(store, prefix, after, None, concurrency, out).await
+}
+
+/// [`list`], with `first` as the answer to the listing's first request, for
+/// a caller that has sent that request itself. The listing goes on from the
+/// page's continuation token like any other, so a key the store returned
+/// out of order behind that token is seen too.
+async fn list_from(
+    store: &impl Store,
+    prefix: &str,
+    after: Option<String>,
+    first: Option<Page>,
+    concurrency: usize,
+    out: mpsc::Sender<Batch>,
+) -> Result<()> {
     ensure!(
         (1..=256).contains(&concurrency),
         "concurrency must be between 1 and 256"
@@ -702,6 +728,9 @@ pub(super) async fn list(
         1
     };
     let mut walk = Walk::new(prefix, after, window);
+    if let Some(page) = first {
+        walk.first(page)?;
+    }
     let mut active = FuturesUnordered::new();
     loop {
         for request in walk.requests() {
@@ -805,6 +834,31 @@ impl Listing {
                 divides,
             };
             list(&store, &prefix, after, concurrency.clamp(1, 256), sender).await
+        });
+        Self::from_task(receiver, task)
+    }
+
+    /// Go on with a listing of every key under `prefix` whose first page
+    /// the caller has read, with no delimiter and from the prefix's first
+    /// key: `first` is that page, and the listing hands its keys over
+    /// before those of the pages it reads itself.
+    pub(in crate::s3) fn start_with(
+        client: aws_sdk_s3::Client,
+        bucket: String,
+        divides: bool,
+        prefix: String,
+        first: Page,
+        concurrency: usize,
+    ) -> Self {
+        let (sender, receiver) = mpsc::channel(BATCHES);
+        let task = tokio::spawn(async move {
+            let store = Bucket {
+                client,
+                bucket,
+                divides,
+            };
+            let concurrency = concurrency.clamp(1, 256);
+            list_from(&store, &prefix, None, Some(first), concurrency, sender).await
         });
         Self::from_task(receiver, task)
     }

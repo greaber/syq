@@ -40,6 +40,7 @@ use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use tokio::sync::mpsc;
 
 mod lookup;
+mod mapped;
 #[cfg(test)]
 mod tests;
 mod watermark;
@@ -291,21 +292,60 @@ impl Started {
     const WAITING: u8 = 0;
     const BEGUN: u8 = 1;
     const CLOSED: u8 = 2;
+    /// What the plan said of the destination is distrusted, and no job has
+    /// begun.
+    const DISTRUSTED: u8 = 3;
+    /// It is distrusted, and a job has begun since.
+    const DISTRUSTED_BEGUN: u8 = 4;
 
-    /// A job is about to begin. False once the plan has failed: the jobs
-    /// still queued then do not begin.
-    fn begin(&self) -> bool {
-        matches!(
-            self.0
-                .compare_exchange(Self::WAITING, Self::BEGUN, SeqCst, SeqCst),
-            Ok(_) | Err(Self::BEGUN)
-        )
+    /// A job is about to begin: whether it may, and whether it may rely on
+    /// what the plan said of its destination key. One answer says both, so
+    /// that a plan that fails meanwhile cannot hide that its word was
+    /// distrusted.
+    fn begin(&self) -> Begin {
+        let before = self.0.fetch_update(SeqCst, SeqCst, |state| match state {
+            Self::WAITING => Some(Self::BEGUN),
+            Self::DISTRUSTED => Some(Self::DISTRUSTED_BEGUN),
+            _ => None,
+        });
+        match before {
+            Ok(Self::WAITING) | Err(Self::BEGUN) => Begin::Trusting,
+            Ok(_) | Err(Self::DISTRUSTED_BEGUN) => Begin::Distrusting,
+            // The plan has failed: the jobs still queued do not begin.
+            Err(_) => Begin::Never,
+        }
     }
 
     /// The plan failed: no further job begins. Returns whether any had.
     fn close(&self) -> bool {
-        self.0.swap(Self::CLOSED, SeqCst) == Self::BEGUN
+        matches!(
+            self.0.swap(Self::CLOSED, SeqCst),
+            Self::BEGUN | Self::DISTRUSTED_BEGUN
+        )
     }
+
+    /// What the plan concluded from the destination's listing cannot
+    /// stand. True if no job had begun relying on it: every job, those
+    /// already queued too, then asks about its own key
+    /// ([`Begin::Distrusting`]). False once one has.
+    fn distrust(&self) -> bool {
+        matches!(
+            self.0
+                .compare_exchange(Self::WAITING, Self::DISTRUSTED, SeqCst, SeqCst),
+            Ok(_) | Err(Self::DISTRUSTED | Self::DISTRUSTED_BEGUN)
+        )
+    }
+}
+
+/// How a job begins ([`Started::begin`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Begin {
+    /// With what the plan said of its destination key.
+    Trusting,
+    /// Asking about its destination key itself, whatever the plan said.
+    Distrusting,
+    /// Not at all.
+    Never,
 }
 
 impl Engine {
@@ -658,7 +698,7 @@ impl Engine {
             drop(planner.sender.take());
             (result, begun)
         };
-        let copied = self.stream_jobs(receiver, started.clone(), frontier.clone());
+        let copied = self.stream_jobs(receiver, started.clone(), frontier.clone(), None);
         let ((planned, begun), copied) = tokio::join!(planned, copied);
         if let Some(frontier) = &frontier {
             frontier.finish(|watermark| self.save_watermark(watermark));
@@ -743,12 +783,15 @@ impl Engine {
         ));
     }
 
-    /// Copy the planned jobs as they arrive.
+    /// Copy the planned jobs as they arrive. `refusals` counts the storage
+    /// services' first answers, for a copy that sends its source no request
+    /// before its first object.
     async fn stream_jobs(
         self: &Arc<Self>,
         mut receiver: mpsc::Receiver<Work>,
         started: Arc<Started>,
         frontier: Option<Arc<Frontier>>,
+        refusals: Option<Arc<mapped::Refusals>>,
     ) -> Result<()> {
         // Size the copy's concurrency from its first jobs.
         let mut first = Vec::new();
@@ -767,6 +810,7 @@ impl Engine {
             let engine = self.clone();
             let started = started.clone();
             let frontier = frontier.clone();
+            let refusals = refusals.clone();
             async move {
                 let Work {
                     mut job,
@@ -776,14 +820,27 @@ impl Engine {
                 // A job that does not begin never ends: the watermark
                 // stays before it.
                 engine.check_cancelled()?;
-                if !started.begin() {
-                    return Ok(());
-                }
+                let listed = match started.begin() {
+                    Begin::Never => return Ok(()),
+                    Begin::Distrusting => Listed::Unknown,
+                    Begin::Trusting => listed,
+                };
                 let result = engine
                     .copy_object(&mut job, listed)
                     .await
                     .map_err(|error| engine.copy_error(error));
-                engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
+                let metadata = job.metadata();
+                engine.settle_mapped(
+                    job.key.as_bytes(),
+                    &job.path,
+                    job.kind,
+                    &result,
+                    None,
+                    metadata.as_ref(),
+                );
+                if let Some(refusals) = &refusals {
+                    refusals.answered(&result)?;
+                }
                 if let (Some(frontier), Some(ticket)) = (frontier, ticket) {
                     frontier.settle(ticket, result.is_ok(), |watermark| {
                         engine.save_watermark(watermark)

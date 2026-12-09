@@ -46,6 +46,9 @@ pub(super) struct Lookup {
     prefix: String,
     mode: Mode,
     state: State,
+    /// For a copy whose jobs come in any order, whether any has begun
+    /// ([`Self::unordered_jobs`]).
+    started: Option<Arc<Started>>,
 }
 
 impl Lookup {
@@ -71,7 +74,20 @@ impl Lookup {
             engine,
             mode,
             state: State::Waiting,
+            started: None,
         })
+    }
+
+    /// The jobs come in no one order, as a mapping lists them. The listing
+    /// that follows them starts again at a key that sorts before those it
+    /// has passed, while such pages pay their way.
+    ///
+    /// Such a copy has no plan listed first to start afresh from, so a
+    /// destination that lists keys out of byte order before any job has
+    /// begun (`started`) only ends the listing: every key, those already
+    /// planned too, is then asked about on its own.
+    pub(super) fn unordered_jobs(&mut self, started: Arc<Started>) {
+        self.started = Some(started);
     }
 
     pub(super) fn begun(&self) -> bool {
@@ -127,7 +143,13 @@ impl Lookup {
                 }
             }
             Mode::Whole => self.whole(planned).await?,
-            Mode::Follow => State::Following(Box::new(Follower::new(self.prefix.clone()))),
+            Mode::Follow => {
+                let mut follower = Follower::new(self.prefix.clone());
+                if self.started.is_some() {
+                    follower = follower.in_any_order();
+                }
+                State::Following(Box::new(follower))
+            }
         };
         Ok(())
     }
@@ -269,6 +291,19 @@ impl Lookup {
                 match follower.lookup(&store, key, remaining).await {
                     Ok(Listed::Absent) if !trusted => Listed::Unknown,
                     Ok(listed) => listed,
+                    Err(Stopped::Fatal(error))
+                        if follower.unordered
+                            && self
+                                .started
+                                .as_ref()
+                                .is_some_and(|started| started.distrust()) =>
+                    {
+                        self.engine.progress.warning(&format!(
+                            "{}; checking each destination key with its own request instead",
+                            error.root_cause()
+                        ));
+                        Listed::Unknown
+                    }
                     Err(Stopped::Fatal(error)) => return Err(error),
                     Err(Stopped::Later(error)) => {
                         self.engine.progress.warning(&format!(
@@ -314,6 +349,8 @@ pub(super) struct Follower {
     pages: usize,
     stopped: bool,
     unordered: bool,
+    /// Whether keys are asked about in any order, not only in theirs.
+    any_order: bool,
 }
 
 impl Follower {
@@ -330,7 +367,14 @@ impl Follower {
             pages: 0,
             stopped: false,
             unordered: false,
+            any_order: false,
         }
+    }
+
+    /// Keys are asked about in any order, as a mapping lists them.
+    pub(super) fn in_any_order(mut self) -> Self {
+        self.any_order = true;
+        self
     }
 
     pub(super) fn restart(&mut self) {
@@ -359,9 +403,25 @@ impl Follower {
         loop {
             if let Some(floor) = &self.floor {
                 if key <= floor.as_str() {
-                    // Behind the listing: a directory marker that waited
-                    // for the keys beneath it.
-                    return Ok(Listed::Unknown);
+                    if !self.any_order {
+                        // Behind the listing: a directory marker that
+                        // waited for the keys beneath it.
+                        return Ok(Listed::Unknown);
+                    }
+                    // A mapping's keys come in any order. The page in hand
+                    // is left behind like one that did not reach the key,
+                    // and the listing starts again at this key, unless
+                    // such pages have decided too few keys to be worth
+                    // their cost.
+                    self.shortfall =
+                        (self.shortfall + discovery::KEYS_PER_PAGE).saturating_sub(self.saved);
+                    if self.shortfall > discovery::SLACK_PAGES * discovery::KEYS_PER_PAGE {
+                        self.stopped = true;
+                        return Ok(Listed::Unknown);
+                    }
+                    self.saved = 0;
+                    self.restart();
+                    continue;
                 }
                 if self.complete || key <= self.passed.as_str() {
                     self.saved += 1;
