@@ -312,3 +312,152 @@ async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client()
     assert_eq!(session.parts.available_permits(), 2);
     server.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn accept_existing_retries_stalled_comparison_body() {
+    use aws_smithy_runtime_api::client::{
+        http::{http_client_fn, HttpConnector, HttpConnectorFuture, SharedHttpConnector},
+        orchestrator::{HttpRequest, HttpResponse},
+    };
+    use aws_smithy_types::body::SdkBody;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct StallingBody {
+        first: Option<bytes::Bytes>,
+        sleep: Pin<Box<tokio::time::Sleep>>,
+    }
+    impl http_body::Body for StallingBody {
+        type Data = bytes::Bytes;
+        type Error = aws_smithy_types::body::Error;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            if let Some(chunk) = self.first.take() {
+                return Poll::Ready(Some(Ok(http_body::Frame::data(chunk))));
+            }
+            match self.sleep.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct MockComparison {
+        calls: Arc<AtomicUsize>,
+        second_etag: &'static str,
+    }
+    impl HttpConnector for MockComparison {
+        fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
+            let call = self.calls.fetch_add(1, Relaxed);
+            let second_etag = self.second_etag;
+            HttpConnectorFuture::ready(Ok({
+                let payload = b"same-payload";
+                let (body, etag) = if call == 0 {
+                    (
+                        SdkBody::from_body_1_x(StallingBody {
+                            first: Some(bytes::Bytes::from_static(b"same")),
+                            sleep: Box::pin(tokio::time::sleep(Duration::from_secs(120))),
+                        }),
+                        "\"existing\"",
+                    )
+                } else {
+                    (SdkBody::from(&payload[..]), second_etag)
+                };
+                let mut response = HttpResponse::new(200.try_into().unwrap(), body);
+                response.headers_mut().insert("etag", etag);
+                response
+                    .headers_mut()
+                    .insert("content-length", payload.len().to_string());
+                response
+            }))
+        }
+    }
+
+    let payload = b"same-payload";
+    let digest =
+        crate::hashing::Digest::hash_bytes(crate::hashing::HashAlgorithm::Blake3, payload).value;
+    let args = Args::parse_args(
+        &[
+            "cp",
+            "--quiet",
+            "--src-fd",
+            "0",
+            "--to",
+            "s3://fixture",
+            "--as",
+            "object",
+            "--if-exists=error-if-different",
+            "--s3-retries",
+            "2",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let controls = Controls::new(&args, Report::start(&args).unwrap());
+    let options = args.storage.options.unwrap();
+
+    for (second_etag, expect_ok) in [("\"existing\"", true), ("\"replaced\"", false)] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let connector = MockComparison {
+            calls: calls.clone(),
+            second_etag,
+        };
+        let client = Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version_latest()
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    "fixture", "fixture", None, None, "fixture",
+                ))
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .http_client(http_client_fn(move |_, _| {
+                    SharedHttpConnector::new(connector.clone())
+                }))
+                .build(),
+        );
+        let session = Session {
+            authorization: None,
+            client: client.clone(),
+            options: options.clone(),
+            cancellation: Arc::default(),
+            parts: Arc::new(tokio::sync::Semaphore::new(2)),
+            requests: tokio::sync::Semaphore::new(2).into(),
+            objects: tokio::sync::Semaphore::new(2).into(),
+            bandwidth: None,
+            content_md5: Default::default(),
+        };
+        let plan = Plan {
+            session: &session,
+            controls: &controls,
+            options: options.clone(),
+            placement: crate::descriptor_copy::StreamPlacement::default(),
+            key: "object".into(),
+            target: "object".into(),
+            source_meta: None,
+        };
+        let mut metadata_update = None;
+        let result = accept_existing(
+            &client,
+            &plan,
+            &[(Some(digest.clone()), payload.len() as u64)],
+            None,
+            &mut metadata_update,
+        )
+        .await;
+        assert_eq!(calls.load(Relaxed), 2);
+        if expect_ok {
+            result.unwrap();
+        } else {
+            assert!(
+                format!("{:#}", result.unwrap_err()).contains("changed during comparison"),
+                "expected changed-ETag rejection"
+            );
+        }
+    }
+}

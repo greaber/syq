@@ -480,15 +480,6 @@ impl Engine {
                     }
                 }
                 Err(error) => {
-                    let status = error.raw_response().map(|r| r.status().as_u16());
-                    if status == Some(412) {
-                        source.outage.responded();
-                        return Err(anyhow::anyhow!(
-                            "S3 source object {:?} changed during the copy; rerun the command",
-                            relay.source_key
-                        )
-                        .into());
-                    }
                     let transient = retryable(&error);
                     if attempt < self.source_retries() && transient {
                         self.wait_unless_cancelled(crate::s3::retry::error_delay(attempt, &error))

@@ -381,24 +381,30 @@ async fn response_body_times_out_when_idle_but_not_when_paced_or_trickling() {
         fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
             let uri = request.uri().to_owned();
             HttpConnectorFuture::ready(Ok({
-                let chunks: VecDeque<(Duration, bytes::Bytes)> = if uri.contains("/stalled") {
-                    VecDeque::from([
-                        (Duration::ZERO, bytes::Bytes::from_static(b"hi")),
-                        (Duration::from_secs(70), bytes::Bytes::from_static(b"late")),
-                    ])
-                } else if uri.contains("/paced") {
-                    VecDeque::from([
-                        (Duration::ZERO, bytes::Bytes::from_static(b"aa")),
-                        (Duration::ZERO, bytes::Bytes::from_static(b"bb")),
-                    ])
-                } else {
-                    VecDeque::from([
-                        (Duration::from_secs(30), bytes::Bytes::from_static(b"11")),
-                        (Duration::from_secs(30), bytes::Bytes::from_static(b"22")),
-                        (Duration::from_secs(30), bytes::Bytes::from_static(b"33")),
-                        (Duration::from_secs(30), bytes::Bytes::from_static(b"44")),
-                    ])
-                };
+                let chunks: VecDeque<(Duration, bytes::Bytes)> =
+                    if uri.contains("/paced-then-stalled") {
+                        VecDeque::from([
+                            (Duration::from_secs(30), bytes::Bytes::from_static(b"ok")),
+                            (Duration::from_secs(70), bytes::Bytes::from_static(b"late")),
+                        ])
+                    } else if uri.contains("/stalled") {
+                        VecDeque::from([
+                            (Duration::ZERO, bytes::Bytes::from_static(b"hi")),
+                            (Duration::from_secs(70), bytes::Bytes::from_static(b"late")),
+                        ])
+                    } else if uri.contains("/paced") {
+                        VecDeque::from([
+                            (Duration::ZERO, bytes::Bytes::from_static(b"aa")),
+                            (Duration::ZERO, bytes::Bytes::from_static(b"bb")),
+                        ])
+                    } else {
+                        VecDeque::from([
+                            (Duration::from_secs(30), bytes::Bytes::from_static(b"11")),
+                            (Duration::from_secs(30), bytes::Bytes::from_static(b"22")),
+                            (Duration::from_secs(30), bytes::Bytes::from_static(b"33")),
+                            (Duration::from_secs(30), bytes::Bytes::from_static(b"44")),
+                        ])
+                    };
                 let mut response = HttpResponse::new(
                     200.try_into().unwrap(),
                     SdkBody::from_body_1_x(ScriptedBody {
@@ -476,4 +482,23 @@ async fn response_body_times_out_when_idle_but_not_when_paced_or_trickling() {
     }
     assert_eq!(&collected, b"11223344");
     assert_eq!(start.elapsed(), Duration::from_secs(120));
+
+    // 4. Slow first chunk, long unpolled pacing gap, then stall: timer resets
+    // cleanly and times out at BODY_IDLE_TIMEOUT (60s) from the second poll.
+    let mut reply = sdk
+        .get_object()
+        .bucket("bucket")
+        .key("paced-then-stalled")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.body.next().await.unwrap().unwrap().as_ref(), b"ok");
+    tokio::time::sleep(Duration::from_secs(90)).await;
+    let poll_started = tokio::time::Instant::now();
+    let err = anyhow::Error::from(reply.body.next().await.unwrap().unwrap_err());
+    assert!(
+        format!("{err:#}").contains("stalled"),
+        "expected stall error after reset: {err:#}"
+    );
+    assert_eq!(poll_started.elapsed(), crate::s3::client::BODY_IDLE_TIMEOUT);
 }

@@ -3010,13 +3010,12 @@ impl Engine {
             None
         };
         let object = if let Some(output) = &initial {
-            let object = client::from_get(
-                &job.key,
-                job.size,
-                part_size,
-                self.options.source_version.as_deref(),
-                output,
-            )?;
+            let expected_version = self.options.source_version.as_deref().or_else(|| {
+                job.source_object
+                    .as_deref()
+                    .and_then(|object| object.version.as_deref())
+            });
+            let object = client::from_get(&job.key, job.size, part_size, expected_version, output)?;
             if let Some(known) = job.source_object.as_deref() {
                 anyhow::ensure!(
                     object.etag == known.etag && object.size == known.size,
@@ -3942,16 +3941,26 @@ impl Engine {
                     *unanswerable = true;
                     anyhow::Error::new(e.into_service_error())
                 } else {
-                    Permanent(client::get_error(e).to_string()).into()
+                    Permanent(format!(
+                        "S3 GET failed: {}",
+                        aws_smithy_types::error::display::DisplayErrorContext(&e)
+                    ))
+                    .into()
                 }
             })?;
         client::check_version(
-            self.options.source_version.as_deref(),
+            self.options
+                .source_version
+                .as_deref()
+                .or(object.version.as_deref()),
             response.version_id(),
         )
         .map_err(|error| Permanent(error.to_string()))?;
         *answered = true;
-        if response.e_tag() != Some(object.etag.as_str()) {
+        if response.content_length() != Some(object.size as i64)
+            || response.content_range().is_some()
+            || response.e_tag() != Some(object.etag.as_str())
+        {
             return Err(Permanent("S3 response length, range, or ETag differs".into()).into());
         }
         Ok(response.body)
@@ -4006,7 +4015,7 @@ impl Engine {
                     return Ok(bytes);
                 }
                 Err(e)
-                    if attempt < self.options.retries && !unanswerable && !is_permanent_get(&e) =>
+                    if attempt < self.options.retries && !unanswerable && !fast::permanent(&e) =>
                 {
                     self.wait_unless_cancelled(
                         retry_delay.unwrap_or_else(|| super::retry::delay(attempt, false)),
@@ -4016,7 +4025,7 @@ impl Engine {
                 }
                 Err(e) => {
                     if !unanswerable {
-                        self.outage.failed(!answered && !is_permanent_get(&e));
+                        self.outage.failed(!answered && !fast::permanent(&e));
                     }
                     return Err(e);
                 }
@@ -4268,7 +4277,7 @@ impl Engine {
                     return Ok(digest);
                 }
                 Err(e)
-                    if attempt < self.options.retries && !unanswerable && !is_permanent_get(&e) =>
+                    if attempt < self.options.retries && !unanswerable && !fast::permanent(&e) =>
                 {
                     self.wait_unless_cancelled(
                         retry_delay.unwrap_or_else(|| super::retry::delay(attempt, false)),
@@ -4278,17 +4287,13 @@ impl Engine {
                 }
                 Err(e) => {
                     if !unanswerable {
-                        self.outage.failed(!answered && !is_permanent_get(&e));
+                        self.outage.failed(!answered && !fast::permanent(&e));
                     }
                     return Err(e);
                 }
             }
         }
     }
-}
-fn is_permanent_get(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<Permanent>().is_some()
-        || error.downcast_ref::<client::Archived>().is_some()
 }
 async fn next_body_chunk(body: &mut ByteStream) -> Result<Option<bytes::Bytes>> {
     match tokio::time::timeout(client::BODY_IDLE_TIMEOUT, body.next()).await {

@@ -1,8 +1,8 @@
 //! Cancel every S3 request and streaming response.
 use aws_smithy_runtime_api::client::{
     http::{
-        http_client_fn, HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient,
-        SharedHttpConnector,
+        http_client_fn, HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
+        SharedHttpClient, SharedHttpConnector,
     },
     orchestrator::HttpRequest,
     result::ConnectorError,
@@ -48,6 +48,16 @@ fn interrupted() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "S3 copy cancelled")
 }
 
+fn stalled_headers(limit: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "S3 response headers stalled for {}s without receiving a response",
+            limit.as_secs()
+        ),
+    )
+}
+
 fn stalled(limit: Duration) -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
@@ -89,6 +99,7 @@ impl Cancellation {
     fn wrap(
         self: &Arc<Self>,
         request: HttpRequest,
+        header_timeout: Option<Duration>,
         body_idle_timeout: Option<Duration>,
         send: impl FnOnce(HttpRequest) -> HttpConnectorFuture,
     ) -> HttpConnectorFuture {
@@ -96,6 +107,15 @@ impl Cancellation {
         let request = send(request);
         let mut stop: Stop = Box::pin(self.clone().stopped(grace));
         HttpConnectorFuture::new(async move {
+            let header_wait = async {
+                match header_timeout {
+                    Some(limit) => {
+                        tokio::time::sleep(limit).await;
+                        limit
+                    }
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 _ = &mut stop => Err(ConnectorError::other(interrupted().into(), None)),
@@ -107,9 +127,11 @@ impl Cancellation {
                         stop: Some(stop),
                         idle_timeout: body_idle_timeout,
                         deadline: None,
+                        armed: false,
                     });
                     Ok(response)
                 },
+                limit = header_wait => Err(ConnectorError::timeout(stalled_headers(limit).into())),
             }
         })
     }
@@ -118,21 +140,25 @@ impl Cancellation {
 type Stop = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
 /// Wraps `transport` so that `cancellation` stops each of its requests and
-/// response bodies, and stalled response bodies time out when idle while being
-/// read.
+/// response bodies, header waits honor each request's `read_timeout` without
+/// splitting Hyper's connection pool across policies, and stalled response
+/// bodies time out when idle while being read.
 pub(super) fn client(
     transport: SharedHttpClient,
     cancellation: Arc<Cancellation>,
 ) -> SharedHttpClient {
     http_client_fn(move |settings, components| {
-        let body_idle_timeout = Some(
-            settings
-                .read_timeout()
-                .unwrap_or(super::client::BODY_IDLE_TIMEOUT),
-        );
+        let header_timeout = settings.read_timeout();
+        let body_idle_timeout = Some(header_timeout.unwrap_or(super::client::BODY_IDLE_TIMEOUT));
+        // Strip `read_timeout` before forwarding to the inner HTTP client so
+        // `aws-smithy-http-client` keeps a single connection pool across
+        // uploads, control calls, and long server-side copy/complete requests.
+        let mut inner_settings = HttpConnectorSettings::builder();
+        inner_settings.set_connect_timeout(settings.connect_timeout());
         SharedHttpConnector::new(Connector {
-            inner: transport.http_connector(settings, components),
+            inner: transport.http_connector(&inner_settings.build(), components),
             cancellation: cancellation.clone(),
+            header_timeout,
             body_idle_timeout,
         })
     })
@@ -142,14 +168,17 @@ pub(super) fn client(
 struct Connector {
     inner: SharedHttpConnector,
     cancellation: Arc<Cancellation>,
+    header_timeout: Option<Duration>,
     body_idle_timeout: Option<Duration>,
 }
 impl HttpConnector for Connector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        self.cancellation
-            .wrap(request, self.body_idle_timeout, |request| {
-                self.inner.call(request)
-            })
+        self.cancellation.wrap(
+            request,
+            self.header_timeout,
+            self.body_idle_timeout,
+            |request| self.inner.call(request),
+        )
     }
 }
 
@@ -182,6 +211,7 @@ struct ResponseBody {
     stop: Option<Stop>,
     idle_timeout: Option<Duration>,
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    armed: bool,
 }
 impl http_body::Body for ResponseBody {
     type Data = bytes::Bytes;
@@ -197,27 +227,38 @@ impl http_body::Body for ResponseBody {
             .is_none_or(|stop| stop.as_mut().poll(cx).is_ready())
         {
             self.stop = None;
-            self.deadline = None;
+            self.armed = false;
             return Poll::Ready(Some(Err(interrupted().into())));
         }
         match Pin::new(&mut self.body).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if frame.data_ref().is_none_or(|data| !data.is_empty()) {
-                    self.deadline = None;
+                    self.armed = false;
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(other) => {
-                self.deadline = None;
+                self.armed = false;
                 Poll::Ready(other)
             }
             Poll::Pending => {
                 if let Some(limit) = self.idle_timeout {
-                    let deadline = self
-                        .deadline
-                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+                    let this = self.get_mut();
+                    let deadline = match &mut this.deadline {
+                        Some(sleep) => {
+                            if !this.armed {
+                                sleep.as_mut().reset(tokio::time::Instant::now() + limit);
+                                this.armed = true;
+                            }
+                            sleep
+                        }
+                        None => {
+                            this.armed = true;
+                            this.deadline.insert(Box::pin(tokio::time::sleep(limit)))
+                        }
+                    };
                     if deadline.as_mut().poll(cx).is_ready() {
-                        self.deadline = None;
+                        this.armed = false;
                         return Poll::Ready(Some(Err(stalled(limit).into())));
                     }
                 }

@@ -114,11 +114,13 @@ Only `s3://` buckets work with `--auth-from` and in
 
 ### Retries
 
-With the default of 10, one request can keep retrying for a minute or more.
-Read and control requests time out after 60 seconds without response headers or
-body progress, and retry within that budget; slow downloads making steady
-progress, and uploads, have no fixed total duration limit. If 8 requests in a
-row still fail, syq stops; rerun the command once the service is back.
+With the default of 10, one request can keep retrying for several minutes if
+the service stops answering. Read and control requests time out after 60
+seconds without response headers or body progress (10 minutes for server-side
+copy and multipart completion), and retry within that budget; slow downloads
+making steady progress, and uploads, have no fixed total duration limit. If 8
+requests in a row still fail, syq stops; rerun the command once the service is
+back.
 
 ### Listing large prefixes
 

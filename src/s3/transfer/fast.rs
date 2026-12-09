@@ -362,7 +362,10 @@ impl Engine {
                             }
                         })?;
                     client::check_version(
-                        self.options.source_version.as_deref(),
+                        self.options
+                            .source_version
+                            .as_deref()
+                            .or(object.version.as_deref()),
                         response.version_id(),
                     )
                     .map_err(|error| Permanent(error.to_string()))?;
@@ -552,7 +555,7 @@ impl Engine {
 }
 
 /// A GET error that no resend can fix, although the service answered.
-fn permanent(error: &anyhow::Error) -> bool {
+pub(super) fn permanent(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Permanent>().is_some()
         || error.downcast_ref::<client::Archived>().is_some()
 }

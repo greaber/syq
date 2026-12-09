@@ -763,6 +763,15 @@ async fn get_small_and_remote_hash_verify_etag_without_if_match_and_retry_stalls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mode = self.mode;
             HttpConnectorFuture::ready(Ok({
+                if mode == "access-denied" {
+                    let body = SdkBody::from(
+                        "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
+                    );
+                    return HttpConnectorFuture::ready(Ok(HttpResponse::new(
+                        403.try_into().unwrap(),
+                        body,
+                    )));
+                }
                 let payload = b"target-bytes".to_vec();
                 let body = if mode == "stall" && call == 0 {
                     let mut stalled = Body::slow(&payload, true);
@@ -780,6 +789,9 @@ async fn get_small_and_remote_hash_verify_etag_without_if_match_and_retry_stalls
                         "\"expected\""
                     },
                 );
+                if mode == "version-mismatch" {
+                    response.headers_mut().insert("x-amz-version-id", "v2");
+                }
                 response
                     .headers_mut()
                     .insert("content-length", payload.len().to_string());
@@ -789,17 +801,22 @@ async fn get_small_and_remote_hash_verify_etag_without_if_match_and_retry_stalls
     }
 
     let payload = b"target-bytes";
-    let object = Object {
-        key: "object".into(),
-        size: payload.len() as u64,
-        etag: "\"expected\"".into(),
-        version: None,
-        metadata: None,
-        checksums: Default::default(),
-        mtime: 0,
-    };
 
-    for mode in ["etag-mismatch", "stall"] {
+    for mode in [
+        "etag-mismatch",
+        "version-mismatch",
+        "access-denied",
+        "stall",
+    ] {
+        let object = Object {
+            key: "object".into(),
+            size: payload.len() as u64,
+            etag: "\"expected\"".into(),
+            version: (mode == "version-mismatch").then(|| "v1".into()),
+            metadata: None,
+            checksums: Default::default(),
+            mtime: 0,
+        };
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let connector = PinnedResponses {
             mode,
@@ -821,25 +838,31 @@ async fn get_small_and_remote_hash_verify_etag_without_if_match_and_retry_stalls
         );
 
         let small = engine.get_small(&object, None, None).await;
-        if mode == "etag-mismatch" {
-            assert!(small.is_err());
-            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-        } else {
+        if mode == "stall" {
             assert_eq!(small.unwrap(), payload);
             assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        } else {
+            let err = format!("{:#}", small.unwrap_err());
+            if mode == "access-denied" {
+                assert!(err.contains("AccessDenied"), "lost service error: {err}");
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
         }
 
         calls.store(0, std::sync::atomic::Ordering::Relaxed);
         let hashed = engine.remote_hash_as(&object, HashAlgorithm::Blake3).await;
-        if mode == "etag-mismatch" {
-            assert!(hashed.is_err());
-            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-        } else {
+        if mode == "stall" {
             assert_eq!(
                 hashed.unwrap(),
                 Digest::hash_bytes(HashAlgorithm::Blake3, payload).value
             );
             assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        } else {
+            let err = format!("{:#}", hashed.unwrap_err());
+            if mode == "access-denied" {
+                assert!(err.contains("AccessDenied"), "lost service error: {err}");
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
         }
     }
 }
