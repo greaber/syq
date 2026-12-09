@@ -333,13 +333,15 @@ command that differs in anything that decides what is copied or written: the
 buckets, their endpoints, profiles, access keys or headers, the `--ignore`
 rules (the rules in an `--ignore-from` file, not its name), `--where`,
 `--copy-if`, `--compare`, `--if-exists`, `--copy-metadata`, and the part
-size. A second copy with the same settings, started while the first is
-running, stops with an error.
+size.
 
 A [copy between services](#copy-between-services) also resumes the large
 objects that were in flight. Syq keeps both records in
 `~/.cache/syq/s3`. Without a cache directory it can write, it says so once
-and copies as usual, without saving its progress.
+and copies as usual, without saving its progress. Only one copy with the
+same settings uses the saved progress at a time: started while another is
+running, a copy that resumes from a key stops with an error, and any other
+copy between services fails each large object.
 
 ### Copy between services
 
