@@ -126,6 +126,93 @@ impl Runs {
     fn databases(&self) -> usize {
         databases(self.temp.path()).len()
     }
+
+    /// Start `command`, a copy whose source listing waits after its first
+    /// `page` keys until the copy has written, or tried to write, each
+    /// destination key of `written`. Returns once the listing goes on, so
+    /// that what the copy has finished by then does not depend on timing.
+    fn start_gated(
+        &self,
+        command: &mut Command,
+        page: usize,
+        written: &[&str],
+    ) -> std::process::Child {
+        let released = Arc::new(AtomicBool::new(false));
+        {
+            let mut faults = self.source.faults.lock().unwrap();
+            faults.page_size = Some(page);
+            faults.hold_continued_listing = Some(released.clone());
+        }
+        self.source.clear_log();
+        self.destination.clear_log();
+        let mut child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn_guarded()
+            .unwrap();
+        let tried = |key: &str| {
+            self.holder().log().iter().any(|request| {
+                request.method == "PUT"
+                    && request.bucket == "backup"
+                    && request.key == key
+                    && !request.query.contains_key("partNumber")
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !written.iter().all(|key| tried(key)) {
+            if child.try_wait().unwrap().is_some() || std::time::Instant::now() > deadline {
+                released.store(true, Ordering::SeqCst);
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "the copy did not write {written:?}: {}",
+                    output_text(&output)
+                );
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        released.store(true, Ordering::SeqCst);
+        child
+    }
+
+    /// Wait for a copy that [`Self::start_gated`] started.
+    fn finish(&self, child: std::process::Child) -> Run {
+        let output = child.wait_with_output().unwrap();
+        {
+            let mut faults = self.source.faults.lock().unwrap();
+            faults.page_size = None;
+            faults.hold_continued_listing = None;
+        }
+        let mut requests = self.source.log();
+        requests.extend(self.destination.log());
+        Run { output, requests }
+    }
+
+    /// Run `command`, a copy that is interrupted: its source listing fails
+    /// after its first `page` keys, once the copy has written or tried to
+    /// write each destination key of `written`.
+    fn interrupt(&self, command: &mut Command, page: usize, written: &[&str]) -> Run {
+        self.source.faults.lock().unwrap().fail_continued_listing = true;
+        let child = self.start_gated(command, page, written);
+        let run = self.finish(child);
+        self.source.faults.lock().unwrap().fail_continued_listing = false;
+        assert!(!run.output.status.success(), "{}", run.text());
+        assert!(run.text().contains("S3 listing failed"), "{}", run.text());
+        run
+    }
+
+    /// A copy of the tree with `options` that is interrupted, as
+    /// [`Self::interrupt`].
+    fn interrupted(&self, options: &[&str], page: usize, written: &[&str]) -> Run {
+        let to = format!("{}/tree", self.to());
+        self.interrupt(
+            self.command()
+                .args(["--from", "src://data/tree", "--to", &to])
+                .args(options),
+            page,
+            written,
+        )
+    }
 }
 
 /// The destination keys of [`SOURCE`] copied whole.
@@ -137,28 +224,20 @@ fn whole() -> Vec<String> {
         .collect()
 }
 
+/// The first five keys of [`SOURCE`]'s tree, each of which is copied.
+const FIRST: [&str; 5] = ["tree/a", "tree/a-b", "tree/a.txt", "tree/b/", "tree/b/one"];
+
 #[test]
-fn a_rerun_goes_on_after_the_last_key_before_the_first_that_failed() {
+fn an_interrupted_copy_goes_on_after_the_last_key_it_finished() {
     for route in ROUTES {
         let runs = Runs::new(route, SOURCE);
-        runs.fail_write(Some("tree/b/two"));
-        let first = runs.copy(&[]);
-        assert_eq!(
-            first.output.status.code(),
-            Some(23),
-            "{route:?}: {}",
-            first.text()
-        );
+        let first = runs.interrupted(&[], 5, &FIRST);
         assert!(first.text().contains("test hook: copy plans as it lists"));
         assert_eq!(first.starts(), [None], "{route:?}");
         assert_eq!(first.resumed_after(), None);
-        // The keys after the one that failed were copied all the same.
-        let mut copied = whole();
-        copied.retain(|key| key != "tree/b/two");
-        assert_eq!(runs.copied(), copied, "{route:?}");
+        assert_eq!(runs.copied(), FIRST, "{route:?}");
         assert_eq!(runs.databases(), 1);
 
-        runs.fail_write(None);
         let second = runs.copy(&[]);
         assert!(second.output.status.success(), "{}", second.text());
         assert_eq!(second.resumed_after().as_deref(), Some("tree/b/one"));
@@ -168,8 +247,7 @@ fn a_rerun_goes_on_after_the_last_key_before_the_first_that_failed() {
             second.starts()
         );
         // Nothing at or before that key is asked about, read or written
-        // again; the key that failed is copied, and those after it are
-        // looked at once more.
+        // again, and every key after it is.
         let objects = second.objects();
         assert!(
             objects.iter().all(|key| *key > "tree/b/one"),
@@ -177,7 +255,8 @@ fn a_rerun_goes_on_after_the_last_key_before_the_first_that_failed() {
         );
         assert!(objects.contains("tree/b/two") && objects.contains("tree/z"));
         assert_eq!(runs.copied(), whole(), "{route:?}");
-        // A copy that finished leaves nothing to go on from.
+        // A copy that reached the end of its listing leaves nothing to go
+        // on from.
         assert_eq!(runs.databases(), 0);
         let third = runs.copy(&[]);
         assert!(third.output.status.success(), "{}", third.text());
@@ -189,28 +268,79 @@ fn a_rerun_goes_on_after_the_last_key_before_the_first_that_failed() {
 }
 
 #[test]
-fn a_rerun_sees_that_its_prefix_still_holds_objects() {
-    let fail_last = || {
-        let runs = Runs::new(Route::Relay, SOURCE);
-        runs.fail_write(Some("tree/z"));
-        let first = runs.copy(&[]);
-        assert_eq!(first.output.status.code(), Some(23), "{}", first.text());
-        runs.fail_write(None);
-        runs
-    };
-    // Nothing follows the key the copy reached, and the prefix still holds
-    // the keys before it: there is nothing left to copy.
-    let runs = fail_last();
-    runs.source.remove("data", "tree/z");
+fn a_key_that_failed_before_the_interruption_is_copied_again() {
+    let runs = Runs::new(Route::Relay, SOURCE);
+    runs.fail_write(Some("tree/a.txt"));
+    let first = runs.interrupted(&[], 5, &FIRST);
+    assert!(first.text().contains("injected write failure"));
+    runs.fail_write(None);
     let second = runs.copy(&[]);
     assert!(second.output.status.success(), "{}", second.text());
-    assert_eq!(second.resumed_after().as_deref(), Some("tree/link"));
+    // The keys after the one that failed were copied, but the copy goes on
+    // from before it.
+    assert_eq!(second.resumed_after().as_deref(), Some("tree/a-b"));
+    let objects = second.objects();
+    assert!(objects.iter().all(|key| *key > "tree/a-b"), "{objects:?}");
+    assert!(objects.contains("tree/a.txt") && objects.contains("tree/b/one"));
+    assert_eq!(runs.copied(), whole());
+    assert_eq!(runs.databases(), 0);
+}
+
+#[test]
+fn a_copy_whose_listing_ran_to_its_end_starts_at_the_first_key_again() {
+    for route in ROUTES {
+        // One object fails in every run, as one that the copy may not read.
+        // The copy was not interrupted, so the next run looks at every key
+        // again: going on from before that object would hide every change
+        // to the keys before it for as long as it fails.
+        let runs = Runs::new(route, SOURCE);
+        runs.fail_write(Some("tree/b/two"));
+        let first = runs.copy(&[]);
+        assert_eq!(
+            first.output.status.code(),
+            Some(23),
+            "{route:?}: {}",
+            first.text()
+        );
+        assert_eq!(runs.databases(), 0, "{route:?}");
+        // A key before the one that fails changes in the meantime.
+        runs.source.put("data", "tree/a", b"changed since");
+        let second = runs.copy(&[]);
+        assert_eq!(second.output.status.code(), Some(23), "{}", second.text());
+        assert_eq!(second.resumed_after(), None, "{route:?}");
+        assert_eq!(second.starts(), [None], "{route:?}");
+        assert_eq!(
+            runs.holder().object("backup", "tree/a").unwrap().body,
+            b"changed since",
+            "{route:?}"
+        );
+        assert_eq!(runs.databases(), 0, "{route:?}");
+        runs.fail_write(None);
+        let third = runs.copy(&[]);
+        assert!(third.output.status.success(), "{}", third.text());
+        assert_eq!(runs.copied(), whole(), "{route:?}");
+    }
+}
+
+#[test]
+fn a_rerun_sees_that_its_prefix_still_holds_objects() {
+    // Nothing follows the key the copy reached, and the prefix still holds
+    // the keys before it: there is nothing left to copy.
+    let runs = Runs::new(Route::Relay, SOURCE);
+    runs.interrupted(&[], 5, &FIRST);
+    for key in whole().iter().filter(|key| key.as_str() > "tree/b/one") {
+        runs.source.remove("data", key);
+    }
+    let second = runs.copy(&[]);
+    assert!(second.output.status.success(), "{}", second.text());
+    assert_eq!(second.resumed_after().as_deref(), Some("tree/b/one"));
     assert!(second.objects().is_empty(), "{:?}", second.objects());
     assert_eq!(runs.databases(), 0);
 
     // The prefix holds nothing any more: the copy fails as one from its
     // first key does, and the copy after that starts there.
-    let runs = fail_last();
+    let runs = Runs::new(Route::Relay, SOURCE);
+    runs.interrupted(&[], 5, &FIRST);
     for key in whole() {
         runs.source.remove("data", &key);
     }
@@ -236,7 +366,7 @@ fn a_copy_with_other_settings_starts_at_the_first_key() {
         std::fs::write(runs.temp.path().join("rules"), contents).unwrap();
     };
     // What each run is given, and whether the second goes on from the first.
-    let cases: [(&str, Change<'_>, Change<'_>, bool); 5] = [
+    let cases: [(&str, Change<'_>, Change<'_>, bool); 6] = [
         ("the same", &|_, _| {}, &|_, _| {}, true),
         // The rules a file holds, not its name.
         (
@@ -285,20 +415,27 @@ fn a_copy_with_other_settings_starts_at_the_first_key() {
             },
             false,
         ),
+        // Metadata that the copy brings existing objects up to date with:
+        // the objects before the key it reached need it too.
+        (
+            "permissions",
+            &|_, _| {},
+            &|_, command| {
+                command.arg("--copy-metadata=permissions");
+            },
+            false,
+        ),
     ];
     for (name, first, second, resumes) in cases {
         let runs = Runs::new(Route::Relay, SOURCE);
-        let copy = |change: Change<'_>| {
+        let command = |change: Change<'_>| {
             let mut command = runs.command();
             command.args(["--from", "src://data/tree", "--to", "dst://backup/tree"]);
             change(&runs, &mut command);
-            runs.run(&mut command)
+            command
         };
-        runs.fail_write(Some("tree/d/file"));
-        let run = copy(first);
-        assert_eq!(run.output.status.code(), Some(23), "{name}: {}", run.text());
-        runs.fail_write(None);
-        let run = copy(second);
+        runs.interrupt(&mut command(first), 5, &FIRST);
+        let run = runs.run(&mut command(second));
         assert!(run.output.status.success(), "{name}: {}", run.text());
         assert_eq!(run.resumed_after().is_some(), resumes, "{name}");
         assert_eq!(
@@ -308,17 +445,15 @@ fn a_copy_with_other_settings_starts_at_the_first_key() {
             run.starts()
         );
         assert_eq!(run.objects().contains("tree/a"), !resumes, "{name}");
-        assert!(runs.copied().contains(&"tree/d/file".to_owned()), "{name}");
+        assert!(runs.copied().contains(&"tree/z".to_owned()), "{name}");
     }
     // Neither a secret nor a header's value is in the cache by name.
     let runs = Runs::new(Route::Relay, SOURCE);
-    runs.fail_write(Some("tree/d/file"));
-    let run = runs.run(
-        runs.command()
-            .args(["--from", "src://data/tree", "--to", "dst://backup/tree"])
-            .args(["--s3-header", "src=X-Trace: header-value-in-plain"]),
+    runs.interrupted(
+        &["--s3-header", "src=X-Trace: header-value-in-plain"],
+        5,
+        &FIRST,
     );
-    assert_eq!(run.output.status.code(), Some(23), "{}", run.text());
     assert_eq!(runs.databases(), 1);
     for entry in std::fs::read_dir(runs.temp.path().join("cache/syq/s3")).unwrap() {
         let entry = entry.unwrap();
@@ -341,78 +476,159 @@ fn a_copy_with_other_settings_starts_at_the_first_key() {
 }
 
 #[test]
-fn copies_that_cannot_go_on_from_one_key_start_at_the_first() {
-    for route in ROUTES {
-        // A copy that prunes, one of two sources, and one that must create
-        // its destination: none saves how far it came.
-        let to = match route {
-            Route::Relay => "dst://backup",
-            Route::Server => "src://backup",
-        };
-        let whole_tree = format!("{to}/tree");
-        let cases: [(&str, Vec<&str>); 3] = [
-            (
-                "prune",
-                vec!["--from", "src://data/tree", "--to", &whole_tree, "--prune"],
-            ),
-            (
-                "two sources",
-                vec![
-                    "--from",
-                    "src://data",
-                    "tree/b",
-                    "tree/d",
-                    "--to",
-                    to,
-                    "--into",
-                    "tree",
-                ],
-            ),
-            (
-                "a new destination",
-                vec![
-                    "--from",
-                    "src://data",
-                    "tree",
-                    "--to",
-                    to,
-                    "--as-new",
-                    "tree",
-                ],
-            ),
-        ];
-        for (name, arguments) in cases {
-            let runs = Runs::new(route, SOURCE);
-            runs.fail_write(Some("tree/d/file"));
-            let first = runs.run(runs.command().args(&arguments));
-            assert_eq!(
-                first.output.status.code(),
-                Some(23),
-                "{route:?} {name}: {}",
-                first.text()
-            );
-            assert!(
-                first.text().contains("test hook: copy plans as it lists"),
-                "{route:?} {name}"
-            );
-            assert_eq!(runs.databases(), 0, "{route:?} {name}");
-            runs.fail_write(None);
-            let second = runs.run(runs.command().args(&arguments));
-            assert_eq!(second.resumed_after(), None, "{route:?} {name}");
-            assert!(
-                second.starts().iter().all(Option::is_none),
-                "{route:?} {name}: {:?}",
-                second.starts()
-            );
-            assert_eq!(runs.databases(), 0, "{route:?} {name}");
-        }
+fn a_bucket_of_the_same_name_elsewhere_is_another_copy() {
+    // Two services hold buckets of the same names with the same keys, and
+    // the AWS environment says which one `s3://` reaches.
+    let runs = Runs::new(Route::Server, SOURCE);
+    let elsewhere = Store::start("source-key", SOURCE);
+    let copy = |store: &Store| {
+        let mut command = syq(runs.temp.path());
+        command
+            .env("AWS_ACCESS_KEY_ID", "source-key")
+            .env("AWS_SECRET_ACCESS_KEY", SOURCE_SECRET)
+            .env("AWS_ENDPOINT_URL_S3", &store.address)
+            .env(DOCUMENTED.0, DOCUMENTED.1)
+            .env(REPORT_PLAN.0, REPORT_PLAN.1)
+            .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
+            .args(["--from", "s3://data/tree", "--to", "s3://backup/tree"]);
+        command
+    };
+    let first = runs.interrupt(&mut copy(&runs.source), 5, &FIRST);
+    assert!(first.text().contains("test hook: copy plans as it lists"));
+    assert_eq!(runs.databases(), 1);
 
-        // A preview neither goes on from what a copy saved nor disturbs it.
+    let output = copy(&elsewhere).capture_output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(
+        !output_text(&output).contains("resuming"),
+        "{}",
+        output_text(&output)
+    );
+    let listed: Vec<_> = elsewhere
+        .log()
+        .into_iter()
+        .filter(|request| request.bucket == "data" && request.query.contains_key("list-type"))
+        .collect();
+    assert!(!listed.is_empty());
+    assert!(listed
+        .iter()
+        .all(|request| !request.query.contains_key("start-after")));
+    assert_eq!(
+        elsewhere.keys("backup").into_iter().collect::<Vec<_>>(),
+        whole()
+    );
+
+    // The first service's copy still goes on where it stopped.
+    let second = runs.run(&mut copy(&runs.source));
+    assert!(second.output.status.success(), "{}", second.text());
+    assert_eq!(second.resumed_after().as_deref(), Some("tree/b/one"));
+    assert_eq!(runs.copied(), whole());
+}
+
+#[test]
+fn a_database_that_cannot_be_written_does_not_hold_later_copies_to_its_key() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let runs = Runs::new(Route::Relay, SOURCE);
+    runs.interrupted(&[], 5, &FIRST);
+    let database = databases(runs.temp.path()).pop().unwrap();
+    std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o400)).unwrap();
+    // A key the copy could read but never clear would have every later run
+    // skip the keys before it. The copy says once that it cannot use the
+    // cache, and looks at every key, this time and the next.
+    runs.source.put("data", "tree/a", b"changed since");
+    for _ in 0..2 {
+        let run = runs.copy(&[]);
+        assert!(run.output.status.success(), "{}", run.text());
+        assert_eq!(run.resumed_after(), None, "{}", run.text());
+        assert_eq!(run.starts(), [None]);
+        assert_eq!(
+            run.text().matches("cannot use S3 recovery cache").count(),
+            1,
+            "{}",
+            run.text()
+        );
+        assert!(run.objects().contains("tree/a"));
+        assert_eq!(runs.copied(), whole());
+        assert_eq!(
+            runs.destination.object("backup", "tree/a").unwrap().body,
+            b"changed since"
+        );
+    }
+    std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn copies_that_cannot_go_on_from_one_key_start_at_the_first() {
+    // A copy that prunes, one of two sources, and one that must create its
+    // destination: none saves how far it came.
+    let cases: [(&str, Vec<&str>, usize, &[&str]); 3] = [
+        (
+            "prune",
+            vec![
+                "--from",
+                "src://data/tree",
+                "--to",
+                "dst://backup/tree",
+                "--prune",
+            ],
+            5,
+            &FIRST,
+        ),
+        (
+            "two sources",
+            vec![
+                "--from",
+                "src://data",
+                "tree/b",
+                "tree/d",
+                "--to",
+                "dst://backup",
+                "--into",
+                "tree",
+            ],
+            2,
+            &["tree/b/one"],
+        ),
+        (
+            "a new destination",
+            vec![
+                "--from",
+                "src://data",
+                "tree",
+                "--to",
+                "dst://backup",
+                "--as-new",
+                "tree",
+            ],
+            5,
+            &FIRST,
+        ),
+    ];
+    for (name, arguments, page, written) in cases {
+        let runs = Runs::new(Route::Relay, SOURCE);
+        let first = runs.interrupt(runs.command().args(&arguments), page, written);
+        assert!(
+            first.text().contains("test hook: copy plans as it lists"),
+            "{name}"
+        );
+        assert_eq!(runs.databases(), 0, "{name}");
+        let second = runs.run(runs.command().args(&arguments));
+        assert_eq!(second.resumed_after(), None, "{name}");
+        assert!(
+            second.starts().iter().all(Option::is_none),
+            "{name}: {:?}",
+            second.starts()
+        );
+        assert_eq!(runs.databases(), 0, "{name}");
+    }
+
+    // A preview neither goes on from what a copy saved nor disturbs it.
+    for route in ROUTES {
         let runs = Runs::new(route, SOURCE);
-        runs.fail_write(Some("tree/d/file"));
-        let first = runs.copy(&[]);
-        assert_eq!(first.output.status.code(), Some(23), "{}", first.text());
-        runs.fail_write(None);
+        runs.interrupted(&[], 5, &FIRST);
         let preview = runs.copy(&["--dry-run"]);
         assert!(preview.output.status.success(), "{}", preview.text());
         assert_eq!(preview.resumed_after(), None, "{route:?}");
@@ -421,7 +637,7 @@ fn copies_that_cannot_go_on_from_one_key_start_at_the_first() {
         assert_eq!(runs.databases(), 1, "{route:?}");
         let second = runs.copy(&[]);
         assert!(second.output.status.success(), "{}", second.text());
-        assert_eq!(second.resumed_after().as_deref(), Some("tree/d/deep/"));
+        assert_eq!(second.resumed_after().as_deref(), Some("tree/b/one"));
         assert_eq!(runs.copied(), whole(), "{route:?}");
     }
 }
@@ -430,11 +646,8 @@ fn copies_that_cannot_go_on_from_one_key_start_at_the_first() {
 fn a_listing_out_of_order_forgets_how_far_the_copy_came() {
     for route in ROUTES {
         let runs = Runs::new(route, SOURCE);
-        runs.fail_write(Some("tree/b/two"));
-        let first = runs.copy(&[]);
-        assert_eq!(first.output.status.code(), Some(23), "{}", first.text());
+        runs.interrupted(&[], 5, &FIRST);
         assert_eq!(runs.databases(), 1);
-        runs.fail_write(None);
         // The listing after the key the copy reached is out of byte order:
         // a key's place then says nothing about the keys before it.
         runs.source.faults.lock().unwrap().first_listed_last = true;
@@ -459,6 +672,80 @@ fn a_listing_out_of_order_forgets_how_far_the_copy_came() {
 }
 
 #[test]
+fn a_listing_out_of_order_forgets_the_key_of_a_copy_that_is_then_cancelled() {
+    let big = big();
+    // Out of byte order, the first key comes last, on the second page.
+    let source: &[Seed<'_>] = &[
+        ("data", "tree/0", b"0", &[]),
+        ("data", "tree/1", b"1", &[]),
+        ("data", "tree/big.bin", &big, &[]),
+        ("data", "tree/z", b"z", &[]),
+    ];
+    let runs = Runs::new(Route::Relay, source);
+    let sized = ["--performance-tuning", "s3-part-size=5M"];
+    {
+        let mut faults = runs.source.faults.lock().unwrap();
+        faults.first_listed_last = true;
+        // The large object's second part waits out a throttle, so the copy
+        // is still at work when the listing shows its disorder.
+        faults.throttle_range_from = Some(5 * 1024 * 1024);
+    }
+    let mut child = runs.start_gated(
+        runs.command()
+            .env("SYQ_S3_RETRIES", "src=3|dst=0")
+            .args(["--from", "src://data/tree", "--to", "dst://backup/tree"])
+            .args(sized),
+        3,
+        &["tree/1", "tree/z"],
+    );
+    // The second page has gone out: let the plan meet it, then interrupt
+    // the copy while it waits for the object in flight.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let in_flight = || {
+        runs.destination
+            .log()
+            .iter()
+            .any(|r| r.query.get("partNumber").is_some_and(|n| n == "1"))
+    };
+    while !in_flight() && std::time::Instant::now() < deadline {
+        assert!(child.try_wait().unwrap().is_none(), "the copy ended early");
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let first = runs.finish(child);
+    assert!(!first.output.status.success(), "{}", first.text());
+    assert_eq!(runs.copied(), ["tree/1", "tree/z"]);
+    {
+        let mut faults = runs.source.faults.lock().unwrap();
+        faults.first_listed_last = false;
+        faults.throttle_range_from = None;
+    }
+
+    // The keys that copy finished say nothing about the keys before them:
+    // the next run starts at the first, and still goes on with the upload.
+    let second = runs.copy(&sized);
+    assert!(second.output.status.success(), "{}", second.text());
+    assert_eq!(second.resumed_after(), None, "{}", second.text());
+    assert!(second.objects().contains("tree/0"));
+    assert_eq!(
+        runs.copied(),
+        ["tree/0", "tree/1", "tree/big.bin", "tree/z"]
+    );
+    assert!(!second
+        .requests
+        .iter()
+        .any(|r| r.method == "POST" && r.query.contains_key("uploads")));
+    assert!(
+        runs.destination
+            .object("backup", "tree/big.bin")
+            .unwrap()
+            .body
+            == big
+    );
+}
+
+#[test]
 fn a_rerun_decides_about_later_keys_as_a_copy_that_was_never_interrupted() {
     // A file with a key beneath its name: the copy stops there, whichever
     // run meets the second key.
@@ -471,12 +758,14 @@ fn a_rerun_decides_about_later_keys_as_a_copy_that_was_never_interrupted() {
     for route in ROUTES {
         let runs = Runs::new(route, colliding);
         // The first two keys are copied before the listing brings the third.
-        {
-            let mut faults = runs.source.faults.lock().unwrap();
-            faults.page_size = Some(2);
-            faults.slow_continued_listing = Some(Duration::from_millis(2500));
-        }
-        let first = runs.copy(&[]);
+        let to = format!("{}/tree", runs.to());
+        let child = runs.start_gated(
+            runs.command()
+                .args(["--from", "src://data/tree", "--to", &to]),
+            2,
+            &["tree/0", "tree/a"],
+        );
+        let first = runs.finish(child);
         assert!(!first.output.status.success());
         assert!(
             first.text().contains("file/directory collision"),
@@ -511,40 +800,45 @@ fn a_rerun_decides_about_later_keys_as_a_copy_that_was_never_interrupted() {
         ("data", "tree/z", b"z", &[]),
     ];
     let options = ["--s3-directory-markers", "empty", "--ignore", "*.tmp"];
-    for route in ROUTES {
-        let uninterrupted = Runs::new(route, markers);
-        let run = uninterrupted.copy(&options);
-        assert!(run.output.status.success(), "{}", run.text());
-        let expected = uninterrupted.copied();
+    let expected = [
+        "tree/a",
+        "tree/c/!x",
+        "tree/d",
+        "tree/m/",
+        "tree/n",
+        "tree/o/kept",
+        "tree/z",
+    ];
+    let uninterrupted = Runs::new(Route::Relay, markers);
+    let run = uninterrupted.copy(&options);
+    assert!(run.output.status.success(), "{}", run.text());
+    assert_eq!(uninterrupted.copied(), expected);
+    // Interrupt the copy after so many keys of the listing, and go on: the
+    // keys it has written by then, and the key the rerun goes on after.
+    let cases: [(Route, usize, &[&str], &str); 7] = [
+        // The marker `c//` is next: its directory holds a key copied.
+        (Route::Relay, 2, &expected[..2], "tree/c/!x"),
+        (Route::Server, 2, &expected[..2], "tree/c/!x"),
+        (Route::Relay, 3, &expected[..2], "tree/c/!x"),
+        // The marker `m/` waits to learn that its directory is empty.
+        (Route::Relay, 5, &expected[..3], "tree/d"),
+        (Route::Relay, 6, &expected[..3], "tree/d"),
+        // The marker `o/` waits, and a key beneath it follows.
+        (Route::Relay, 8, &expected[..5], "tree/n"),
+        (Route::Server, 8, &expected[..5], "tree/n"),
+    ];
+    for (route, page, written, reached) in cases {
+        let runs = Runs::new(route, markers);
+        runs.interrupted(&options, page, written);
+        assert_eq!(runs.copied(), written, "{route:?} {page}");
+        let second = runs.copy(&options);
+        assert!(second.output.status.success(), "{}", second.text());
         assert_eq!(
-            expected,
-            [
-                "tree/a",
-                "tree/c/!x",
-                "tree/d",
-                "tree/m/",
-                "tree/n",
-                "tree/o/kept",
-                "tree/z"
-            ]
+            second.resumed_after().as_deref(),
+            Some(reached),
+            "{route:?} {page}"
         );
-        // Stop the copy at each key in turn, and go on.
-        for failing in ["tree/d", "tree/m/", "tree/n", "tree/o/kept", "tree/z"] {
-            let runs = Runs::new(route, markers);
-            runs.fail_write(Some(failing));
-            let first = runs.copy(&options);
-            assert_eq!(
-                first.output.status.code(),
-                Some(23),
-                "{route:?} {failing}: {}",
-                first.text()
-            );
-            runs.fail_write(None);
-            let second = runs.copy(&options);
-            assert!(second.output.status.success(), "{}", second.text());
-            assert!(second.resumed_after().is_some(), "{route:?} {failing}");
-            assert_eq!(runs.copied(), expected, "{route:?} {failing}");
-        }
+        assert_eq!(runs.copied(), expected, "{route:?} {page}");
     }
 }
 

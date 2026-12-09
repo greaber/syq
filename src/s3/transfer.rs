@@ -144,6 +144,8 @@ pub(super) struct Engine {
     /// What a copy between buckets saves for a rerun to resume from, opened
     /// by the first part of the copy that can use it.
     checkpoints: tokio::sync::OnceCell<checkpoint::Checkpoints>,
+    /// Whether an earlier run left checkpoints that this one opened.
+    checkpoints_left: tokio::sync::OnceCell<bool>,
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -419,6 +421,7 @@ impl Engine {
             source_unordered: Default::default(),
             destination_unordered: Default::default(),
             checkpoints: Default::default(),
+            checkpoints_left: Default::default(),
         }))
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -4646,6 +4649,7 @@ mod tests {
             source_unordered: Default::default(),
             destination_unordered: Default::default(),
             checkpoints: Default::default(),
+            checkpoints_left: Default::default(),
             cancelled: Default::default(),
             cancel_wake: Default::default(),
             uploads: Default::default(),

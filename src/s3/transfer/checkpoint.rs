@@ -24,7 +24,9 @@
 //! that header before it opens a database for writing, without locking the
 //! file, reading its log or creating anything beside it, and leaves a
 //! database of a newer version exactly as it found it. A later schema has to
-//! keep to this: write its version to the main file before anything else.
+//! keep to this. A migration that runs while the database keeps a log must
+//! fold the log into the main file, so that the header holds the new
+//! version, before it writes anything an older build could not read.
 use super::super::state;
 use super::*;
 use crate::lock_file::LockFile;
@@ -72,6 +74,10 @@ pub(super) struct Checkpoints {
     readable: AtomicBool,
     /// False once a write failed: nothing more is saved.
     writable: AtomicBool,
+    /// The watermark could not be cleared: it must not outlast this copy.
+    stale: AtomicBool,
+    /// The destination keys of the uploads earlier runs left unfinished.
+    left: HashSet<String>,
 }
 
 struct Store {
@@ -86,7 +92,7 @@ struct Store {
 impl Checkpoints {
     /// A copy that saves nothing.
     pub fn disabled() -> Self {
-        Self::new(None)
+        Self::new(None, HashSet::new())
     }
 
     /// Open the database of the copy `identity` names. Fails only when
@@ -101,9 +107,17 @@ impl Checkpoints {
         }
     }
 
+    /// Whether an earlier run of the copy `identity` names left a database.
+    /// Nothing is created to find out.
+    pub fn left(identity: &[u8]) -> bool {
+        crate::user_dirs::cache_dir().is_some_and(|base| {
+            std::fs::symlink_metadata(base.join("syq/s3").join(database_name(identity))).is_ok()
+        })
+    }
+
     fn open_at(directory: PathBuf, identity: &[u8]) -> Result<Self> {
         match Store::open(&directory, identity) {
-            Ok(store) => Ok(Self::new(Some(store))),
+            Ok((store, left)) => Ok(Self::new(Some(store), left)),
             Err(error) if state::blocked(&error) => Err(error),
             Err(error) => {
                 state::warn(&format!("{error:#}"));
@@ -112,11 +126,13 @@ impl Checkpoints {
         }
     }
 
-    fn new(store: Option<Store>) -> Self {
+    fn new(store: Option<Store>, left: HashSet<String>) -> Self {
         Self {
             readable: AtomicBool::new(store.is_some()),
             writable: AtomicBool::new(store.is_some()),
+            stale: AtomicBool::new(false),
             store,
+            left,
         }
     }
 
@@ -176,17 +192,27 @@ impl Checkpoints {
         }
     }
 
+    /// The watermark an earlier run saved, if this run can replace it. One
+    /// that could be read but never cleared would hold every later run to
+    /// the key it names, so it is rewritten as it is read; a database that
+    /// does not take the write is not gone by.
     pub fn watermark(&self) -> Option<Watermark> {
-        self.read(|db| {
-            db.query_row("SELECT key, context FROM watermark", [], |row| {
-                Ok(Watermark {
-                    key: row.get(0)?,
-                    context: row.get(1)?,
+        let mut found = None;
+        let replaceable = self.write(false, |db| {
+            let transaction =
+                db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            transaction.execute("UPDATE watermark SET key = key", [])?;
+            found = transaction
+                .query_row("SELECT key, context FROM watermark", [], |row| {
+                    Ok(Watermark {
+                        key: row.get(0)?,
+                        context: row.get(1)?,
+                    })
                 })
-            })
-            .optional()
-        })
-        .flatten()
+                .optional()?;
+            transaction.commit()
+        });
+        found.filter(|_| replaceable)
     }
 
     pub fn save_watermark(&self, watermark: &Watermark) -> bool {
@@ -200,13 +226,25 @@ impl Checkpoints {
         })
     }
 
+    /// Forget the watermark. If it cannot be cleared, the database goes
+    /// with it when the copy ends, where no unfinished upload needs it.
     pub fn clear_watermark(&self) {
-        self.write(true, |db| db.execute("DELETE FROM watermark", []).map(drop));
+        if !self.write(true, |db| db.execute("DELETE FROM watermark", []).map(drop)) {
+            self.stale.store(true, Relaxed);
+        }
+    }
+
+    /// The upload an earlier run left unfinished for these keys.
+    pub fn left_upload(&self, source_key: &str, destination_key: &str) -> Option<(i64, Upload)> {
+        self.left
+            .contains(destination_key)
+            .then(|| self.upload(source_key, destination_key))
+            .flatten()
     }
 
     /// The unfinished upload of `source_key` to `destination_key`, with the
     /// row it is saved in.
-    pub fn upload(&self, source_key: &str, destination_key: &str) -> Option<(i64, Upload)> {
+    fn upload(&self, source_key: &str, destination_key: &str) -> Option<(i64, Upload)> {
         self.read(|db| {
             let found = db
                 .query_row(
@@ -324,15 +362,17 @@ impl Checkpoints {
         let Some(db) = store.db.lock().unwrap().take() else {
             return;
         };
+        let holds = |table: &str| {
+            db.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM {table})"),
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(true)
+        };
         let empty = self.readable.load(Relaxed)
-            && db
-                .query_row(
-                    "SELECT NOT EXISTS (SELECT 1 FROM uploads)
-                     AND NOT EXISTS (SELECT 1 FROM watermark)",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )
-                .unwrap_or(false);
+            && !holds("uploads")
+            && (self.stale.load(Relaxed) || !holds("watermark"));
         // Closing the only connection folds the write-ahead log into the
         // database and removes the log.
         if db.close().is_err() || !empty {
@@ -374,16 +414,27 @@ fn insert_part(db: &Connection, upload: i64, number: i32, part: &Part) -> rusqli
     .map(drop)
 }
 
+/// The lock and the database of the copy `identity` names share this.
+fn database_stem(identity: &[u8]) -> String {
+    format!("checkpoint-{}", blake3::hash(identity).to_hex())
+}
+
+fn database_name(identity: &[u8]) -> String {
+    format!("{}.sqlite", database_stem(identity))
+}
+
 impl Store {
-    fn open(directory: &Path, identity: &[u8]) -> Result<Self> {
+    /// Open the copy's database, with the destination keys of the uploads
+    /// that earlier runs left in it.
+    fn open(directory: &Path, identity: &[u8]) -> Result<(Self, HashSet<String>)> {
         let root = state::private_directory(directory)?;
-        let stem = format!("checkpoint-{}", blake3::hash(identity).to_hex());
+        let stem = database_stem(identity);
         let lock = state::lock_record(
             &root,
             &stem,
             "another S3 copy with the same source, destination and options is running; retry after it finishes",
         )?;
-        let name = format!("{stem}.sqlite");
+        let name = database_name(identity);
         let relative = RelativePath::new(name.as_bytes())?;
         // SQLite opens the database by its path, and refuses a symlink in
         // any part of it. The directory's own path is resolved here; the
@@ -411,18 +462,26 @@ impl Store {
             }
             Err(error) => return Err(error),
         }
-        Ok(Self {
-            db: std::sync::Mutex::new(Some(open_database(&path)?)),
+        let db = open_database(&path)?;
+        let left = db
+            .prepare("SELECT destination_key FROM uploads")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<HashSet<String>>>()?;
+        let store = Self {
+            db: std::sync::Mutex::new(Some(db)),
             root,
             name,
             _lock: lock,
-        })
+        };
+        Ok((store, left))
     }
 }
 
 /// The schema version in the header of the database file at `path`. SQLite
 /// reads it as from read-only media: it takes no lock, ignores a write-ahead
-/// log, and creates no file beside the database.
+/// log, and creates no file beside the database. The header is therefore
+/// all it sees: a version that only the log holds stays unseen here, which
+/// is why every schema puts its version into the main file first.
 fn stored_version(path: &Path) -> Result<i64> {
     let mut uri = String::from("file:");
     for byte in path.as_os_str().as_bytes() {
@@ -451,6 +510,13 @@ fn open_database(path: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    // SQLite opens a database it may not write read-only, without a word.
+    // What such a database holds could be read but never replaced.
+    anyhow::ensure!(
+        !db.is_readonly(rusqlite::MAIN_DB)?,
+        "S3 checkpoint database {} cannot be written",
+        path.display()
+    );
     // The copy holds the database's lock, so nothing else should; do not
     // hold the copy up for a tool that has it open all the same.
     db.busy_timeout(Duration::from_millis(100))?;
@@ -538,28 +604,38 @@ impl Identity {
         }
     }
 
+    fn flag(&mut self, name: &str, value: bool) {
+        self.field(name, if value { "1" } else { "0" });
+    }
+
     /// One end of the copy: where its bucket is and whose it is.
     ///
-    /// The account is told from the settings that choose it, the profile
-    /// and the ID of a long-term access key, without asking the credential
-    /// provider a second time: that can prompt, or take a request, and the
-    /// key of temporary credentials changes with every session.
+    /// The account is told from the settings that choose it, without asking
+    /// the credential provider a second time: that can prompt, or take a
+    /// request. A profile or a long-term access key names an account. The
+    /// key of temporary credentials changes with every session, so it is
+    /// left out where a profile names the account; where nothing else
+    /// tells two accounts apart it is all there is, and a copy then starts
+    /// at its first key again once the session is renewed.
     fn end(
         &mut self,
         name: &str,
         options: &Options,
         bucket: &str,
         headers: &[&[super::super::Header]],
+        env: &Env<'_>,
     ) {
         self.field(name, bucket);
         self.field("prefix", &options.prefix);
+        // The endpoint the client reaches: connecting has put the one the
+        // AWS environment or profile gives an `s3://` bucket here.
         self.field("endpoint", options.endpoint.as_deref().unwrap_or("AWS"));
         self.optional("region", options.region.as_deref());
         // Only `s3://` buckets read the AWS environment.
         let ambient = |variable: &str| {
             options
                 .ambient()
-                .then(|| std::env::var_os(variable))
+                .then(|| env(variable))
                 .flatten()
                 .map(|value| value.as_bytes().to_vec())
         };
@@ -568,7 +644,16 @@ impl Identity {
             .as_ref()
             .map(|profile| profile.as_bytes().to_vec())
             .or_else(|| ambient("AWS_PROFILE"));
-        self.optional("profile", profile);
+        self.optional("profile", profile.as_deref());
+        // What else decides whose credentials the AWS environment gives.
+        for variable in [
+            "AWS_ROLE_ARN",
+            "AWS_WEB_IDENTITY_TOKEN_FILE",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        ] {
+            self.optional(variable, ambient(variable));
+        }
         let (key, temporary) = match &options.credentials {
             Some(credentials) => (
                 Some(credentials.access_key_id.as_bytes().to_vec()),
@@ -579,7 +664,10 @@ impl Identity {
                 ambient("AWS_SESSION_TOKEN").is_some(),
             ),
         };
-        self.optional("access key", key.filter(|_| !temporary));
+        self.optional(
+            "access key",
+            key.filter(|_| !temporary || profile.is_none()),
+        );
         for (kind, headers) in headers.iter().enumerate() {
             for super::super::Header(header, value) in *headers {
                 self.field(&format!("header {kind}"), header);
@@ -587,6 +675,147 @@ impl Identity {
             }
         }
     }
+}
+
+/// How the identity reads the environment.
+type Env<'a> = dyn Fn(&str) -> Option<std::ffi::OsString> + 'a;
+
+/// What names a copy between buckets: every setting that decides which
+/// objects it selects, where it puts them and what it writes there, for the
+/// `destination` and `source` services its clients reach and the `checksum`
+/// its parts are sent with. Nothing here is stored; a database is named by
+/// the hash.
+///
+/// Every value goes in under a name, spelled out here rather than taken
+/// from how a type prints, so that renaming a type or a variant cannot
+/// change the identity of a copy that is under way. A test pins the result.
+fn identity(
+    args: &Args,
+    destination: &Options,
+    source: &Options,
+    checksum: &str,
+    env: &Env<'_>,
+) -> Vec<u8> {
+    use crate::cli::{CopyCompare, IfExists};
+    use crate::proto::flags;
+    use crate::s3::DirectoryMarkers;
+    let mut identity = Identity(blake3::Hasher::new());
+    identity.field("syq.s3.checkpoint", "1");
+    identity.flag("relay", destination.route.is_relay());
+    identity.end(
+        "source",
+        source,
+        destination.route.source_bucket().unwrap_or_default(),
+        &[&source.headers],
+        env,
+    );
+    identity.optional("source version", destination.source_version.as_deref());
+    identity.end(
+        "destination",
+        destination,
+        &destination.bucket,
+        &[&destination.headers, &destination.write_headers],
+        env,
+    );
+    for location in &args.native.locations {
+        identity.field("location", &location.path);
+        identity.optional("host", location.host.as_deref());
+        identity.field(
+            "selection",
+            match location.selection {
+                SourceSelection::Rsync => "rsync",
+                SourceSelection::Named => "named",
+                SourceSelection::Contents => "contents",
+                SourceSelection::NamedNoFollow => "named-no-follow",
+                SourceSelection::File => "file",
+                SourceSelection::Directory => "directory",
+            },
+        );
+    }
+    identity.optional("root", args.native.source_root.as_deref());
+    identity.optional("cwd", args.native.source_cwd.as_deref());
+    identity.optional("mapping", args.mapping.path.as_deref());
+    for extra in &destination.extra_destination_paths {
+        identity.field("extra destination", extra);
+    }
+    identity.field(
+        "placement",
+        match args.native.placement {
+            Placement::Rsync => "rsync",
+            Placement::Into => "into",
+            Placement::As => "as",
+        },
+    );
+    identity.field(
+        "target",
+        match args.native.target_existence {
+            Existence::Any => "any",
+            Existence::New => "new",
+            Existence::Existing => "existing",
+        },
+    );
+    let policy = &args.copy_policy;
+    match policy.compare {
+        CopyCompare::Metadata => identity.field("compare", "metadata"),
+        CopyCompare::Size => identity.field("compare", "size"),
+        CopyCompare::Digest(algorithm) => identity.field("compare digest", algorithm.as_str()),
+    }
+    identity.optional("if exists", policy.if_exists.map(IfExists::as_str));
+    identity.field(
+        "directory markers",
+        match destination.directory_markers {
+            DirectoryMarkers::All => "all",
+            DirectoryMarkers::Empty => "empty",
+            DirectoryMarkers::None => "none",
+        },
+    );
+    let selected = &args.storage.metadata;
+    // The metadata a copy brings existing objects up to date with decides
+    // which of them it rewrites.
+    let metadata = args.matching_meta_flags();
+    for (name, value) in [
+        ("prune", args.delete),
+        ("prune before", policy.prune_before),
+        ("moving", policy.moving),
+        ("update", args.update),
+        ("only existing", args.existing),
+        ("keep existing", args.ignore_existing),
+        ("permissions", metadata & flags::MODE != 0),
+        ("owner", metadata & flags::OWNER != 0),
+        ("group", metadata & flags::GROUP != 0),
+        ("times", metadata & flags::TIMES != 0),
+        ("content-type", selected.content_type),
+        ("content-encoding", selected.content_encoding),
+        ("content-language", selected.content_language),
+        ("content-disposition", selected.content_disposition),
+        ("cache-control", selected.cache_control),
+        ("expires", selected.expires),
+        ("website-redirect", selected.website_redirect),
+        ("user-metadata", selected.user_metadata),
+        ("tags", selected.tags),
+        ("storage-class", selected.storage_class),
+        ("transfer integrity", args.hashing.transfer_integrity),
+        ("automatic part size", destination.automatic_part_size),
+    ] {
+        identity.flag(name, value);
+    }
+    identity.optional("max delete", args.max_delete.map(|limit| limit.to_string()));
+    identity.field("hash", args.hashing.algorithm.as_str());
+    identity.optional(
+        "transfer hash",
+        args.hashing.transfer_hash_type.map(|hash| hash.as_str()),
+    );
+    identity.field("part size", destination.part_size.to_string());
+    identity.field("checksum", checksum);
+    identity.optional("where", args.selection.where_expression.as_deref());
+    identity.optional("copy if", args.selection.copy_if.as_deref());
+    // The rules themselves, not the names of the files they came from.
+    for line in &args.selection.ignore_lines {
+        identity.field("ignore", line);
+    }
+    identity.optional("min size", args.min_size.as_deref());
+    identity.optional("max size", args.max_size.as_deref());
+    identity.0.finalize().as_bytes().to_vec()
 }
 
 impl Engine {
@@ -605,6 +834,28 @@ impl Engine {
             .await
     }
 
+    /// The copy's checkpoints if they are open, or if an earlier run left
+    /// any to open: where an upload that this run has no use for is found.
+    /// A copy that only looks for one creates nothing, and is not stopped
+    /// by another copy that holds the checkpoints.
+    pub(super) async fn earlier_checkpoints(&self) -> Option<&Checkpoints> {
+        if let Some(checkpoints) = self.checkpoints.get() {
+            return Some(checkpoints);
+        }
+        let left = self
+            .checkpoints_left
+            .get_or_init(|| async {
+                if self.args.dry_run {
+                    return false;
+                }
+                let identity = self.checkpoint_identity();
+                let left = tokio::task::spawn_blocking(move || Checkpoints::left(&identity));
+                left.await.is_ok_and(|left| left) && self.checkpoints().await.is_ok()
+            })
+            .await;
+        self.checkpoints.get().filter(|_| *left)
+    }
+
     /// Close the copy's checkpoints, if it opened any.
     pub(super) fn close_checkpoints(&self) {
         if let Some(checkpoints) = self.checkpoints.get() {
@@ -612,83 +863,16 @@ impl Engine {
         }
     }
 
-    /// What names this copy between buckets: every setting that decides
-    /// which objects it selects, where it puts them, and what it writes
-    /// there. Nothing here is stored; a database is named by its hash.
     fn checkpoint_identity(&self) -> Vec<u8> {
-        let args = &self.args;
-        let options = &self.options;
-        let mut identity = Identity(blake3::Hasher::new());
-        identity.field("syq.s3.checkpoint", "1");
-        let source = self
-            .source
-            .as_ref()
-            .map_or(options, |source| &source.options);
-        identity.field("relay", [u8::from(options.route.is_relay())]);
-        identity.end(
-            "source",
-            source,
-            options.route.source_bucket().unwrap_or_default(),
-            &[&source.headers],
-        );
-        identity.optional("source version", options.source_version.as_deref());
-        identity.end(
-            "destination",
-            options,
-            &options.bucket,
-            &[&options.headers, &options.write_headers],
-        );
-        for location in &args.native.locations {
-            identity.field("location", &location.path);
-            identity.optional("host", location.host.as_deref());
-            identity.field("selection", format!("{:?}", location.selection));
-        }
-        identity.optional("root", args.native.source_root.as_deref());
-        identity.optional("cwd", args.native.source_cwd.as_deref());
-        identity.optional("mapping", args.mapping.path.as_deref());
-        for extra in &options.extra_destination_paths {
-            identity.field("extra destination", extra);
-        }
-        let policy = &args.copy_policy;
-        identity.field(
-            "policy",
-            format!(
-                "{:?} {:?} {:?} {:?} {:?} {} {} {} {} {} {} {:?} {:?} {:?} {}",
-                args.native.placement,
-                args.native.target_existence,
-                policy.compare,
-                policy.if_exists,
-                options.directory_markers,
-                args.delete,
-                policy.prune_before,
-                policy.moving,
-                args.update,
-                args.existing,
-                args.ignore_existing,
-                args.max_delete,
-                args.storage.metadata,
-                args.hashing,
-                policy.copy_mtime_metadata,
-            ),
-        );
-        identity.field(
-            "parts",
-            format!(
-                "{} {} {:?}",
-                options.part_size,
-                options.automatic_part_size,
-                self.relay_checksums()
-            ),
-        );
-        identity.optional("where", args.selection.where_expression.as_deref());
-        identity.optional("copy if", args.selection.copy_if.as_deref());
-        // The rules themselves, not the names of the files they came from.
-        for line in &args.selection.ignore_lines {
-            identity.field("ignore", line);
-        }
-        identity.optional("min size", args.min_size.as_deref());
-        identity.optional("max size", args.max_size.as_deref());
-        identity.0.finalize().as_bytes().to_vec()
+        identity(
+            &self.args,
+            &self.options,
+            self.source
+                .as_ref()
+                .map_or(&self.options, |source| &source.options),
+            cross_copy::checksum_name(self.relay_checksums()),
+            &|variable| std::env::var_os(variable),
+        )
     }
 }
 

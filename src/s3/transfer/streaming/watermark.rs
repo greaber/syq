@@ -5,10 +5,16 @@
 //! the key of the last job before the first that has not finished well: one
 //! still waiting or copying, one that failed, or one a cancelled copy never
 //! began. A job that fails therefore holds the watermark before its key for
-//! the rest of the run, and the rerun copies it again. A key that is not
-//! copied (one the ignore rules leave out, a directory marker still waiting
-//! to learn whether its directory is empty) is no job, and the watermark
-//! passes it only with the next job that finishes.
+//! the rest of the run. A key that is not copied (one the ignore rules leave
+//! out, a directory marker still waiting to learn whether its directory is
+//! empty) is no job, and the watermark passes it only with the next job
+//! that finishes.
+//!
+//! Only a copy that was interrupted leaves its watermark: one that is
+//! cancelled, or whose listing fails. A copy whose listing ran to its end
+//! forgets it, even when objects failed, and the next run looks at every
+//! key again. Otherwise an object that fails in every run would keep every
+//! change before it from ever being copied.
 //!
 //! Only the jobs that have not finished are kept, each with the mark of the
 //! job planned before it, so the memory this takes is bounded by the jobs

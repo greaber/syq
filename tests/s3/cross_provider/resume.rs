@@ -568,3 +568,155 @@ fn a_hash_the_source_stores_is_checked_over_the_parts_kept_too() {
     assert!(state.uploads.is_empty());
     assert!(databases(temp.path()).is_empty());
 }
+
+#[test]
+fn an_upload_that_cannot_be_aborted_keeps_its_record_and_fails_the_object() {
+    let big = big();
+    let mut other = big.clone();
+    other[0] ^= 1;
+    type Stale<'a> = &'a dyn Fn(&Store, &Store);
+    // The upload is not one the rerun can go on with: the source object was
+    // replaced, or the destination will not say which parts it holds.
+    let cases: [(&str, Stale<'_>, Stale<'_>); 2] = [
+        (
+            "another source",
+            &|source, _| source.put("data", "logs/big.bin", &other),
+            &|_, _| {},
+        ),
+        (
+            "parts not listed",
+            &|_, destination| destination.faults.lock().unwrap().fail_list_parts = Some(403),
+            &|_, destination| destination.faults.lock().unwrap().fail_list_parts = None,
+        ),
+    ];
+    for (name, stale, restore) in cases {
+        let temp = crate::test_support::tempdir().unwrap();
+        let source = source_store(&big);
+        let destination = Store::start("destination-key", &[]);
+        interrupt_after_first_part(temp.path(), &source, &destination, &[]);
+        stale(&source, &destination);
+        // Nor may the copy abort it. Beginning another upload would leave
+        // this one's parts billed with nothing to find them by, so the
+        // object fails instead, and the record stays.
+        destination.faults.lock().unwrap().refuse_abort = true;
+        for _ in 0..2 {
+            let output = big_copy(temp.path(), &source, &destination)
+                .capture_output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(23),
+                "{name}: {}",
+                output_text(&output)
+            );
+            let text = output_text(&output);
+            assert!(text.contains("could not be aborted"), "{name}: {text}");
+            assert!(text.contains("upload-1"), "{name}: {text}");
+            assert!(!destination.log().iter().any(starts_upload), "{name}");
+            assert_eq!(
+                unfinished(&destination),
+                ("upload-1".into(), vec![1]),
+                "{name}"
+            );
+            assert_eq!(databases(temp.path()).len(), 1, "{name}");
+            assert!(destination.object("backup", "big.bin").is_none(), "{name}");
+        }
+
+        // Once it may, the old upload goes and the object is copied.
+        destination.faults.lock().unwrap().refuse_abort = false;
+        restore(&source, &destination);
+        let output = big_copy(temp.path(), &source, &destination)
+            .capture_output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {}", output_text(&output));
+        let expected = source.object("data", "logs/big.bin").unwrap().body;
+        assert!(
+            destination.object("backup", "big.bin").unwrap().body == expected,
+            "{name}"
+        );
+        let state = destination.state.lock().unwrap();
+        assert!(state.uploads.is_empty(), "{name}");
+        assert!(databases(temp.path()).is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn an_object_no_longer_copied_in_parts_gives_up_its_unfinished_upload() {
+    let big = big();
+    // The object is now small enough for one request.
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = source_store(&big);
+    let destination = Store::start("destination-key", &[]);
+    interrupt_after_first_part(temp.path(), &source, &destination, &[]);
+    source.put("data", "logs/big.bin", b"small now");
+    let output = big_copy(temp.path(), &source, &destination)
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(
+        destination.object("backup", "big.bin").unwrap().body,
+        b"small now"
+    );
+    let log = destination.log();
+    assert!(!log.iter().any(starts_upload), "{log:?}");
+    assert!(parts_written(&log).is_empty(), "{log:?}");
+    {
+        let state = destination.state.lock().unwrap();
+        assert_eq!(state.aborted, ["big.bin"]);
+        assert!(state.uploads.is_empty());
+    }
+    assert!(databases(temp.path()).is_empty());
+
+    // The destination already holds the object as it should be: nothing is
+    // copied, and the upload goes all the same.
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = source_store(&big);
+    let destination = Store::start("destination-key", &[]);
+    let by_size = ["--compare", "size"];
+    interrupt_after_first_part(temp.path(), &source, &destination, &by_size);
+    destination.put("backup", "big.bin", &big);
+    let output = big_copy(temp.path(), &source, &destination)
+        .args(by_size)
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(offsets_read(&source.log()).is_empty());
+    assert!(!destination.log().iter().any(|r| r.method == "PUT"));
+    {
+        let state = destination.state.lock().unwrap();
+        assert_eq!(state.aborted, ["big.bin"]);
+        assert!(state.uploads.is_empty());
+    }
+    assert!(databases(temp.path()).is_empty());
+
+    // An upload that cannot be aborted keeps its record, for a later run to
+    // abort; the object is copied in the meantime.
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = source_store(&big);
+    let destination = Store::start("destination-key", &[]);
+    interrupt_after_first_part(temp.path(), &source, &destination, &[]);
+    source.put("data", "logs/big.bin", b"small now");
+    destination.faults.lock().unwrap().refuse_abort = true;
+    let output = big_copy(temp.path(), &source, &destination)
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(
+        output_text(&output).contains("could not abort the unfinished multipart upload"),
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(
+        destination.object("backup", "big.bin").unwrap().body,
+        b"small now"
+    );
+    assert_eq!(unfinished(&destination), ("upload-1".into(), vec![1]));
+    assert_eq!(databases(temp.path()).len(), 1);
+    destination.faults.lock().unwrap().refuse_abort = false;
+    let output = big_copy(temp.path(), &source, &destination)
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(destination.state.lock().unwrap().uploads.is_empty());
+    assert!(databases(temp.path()).is_empty());
+}

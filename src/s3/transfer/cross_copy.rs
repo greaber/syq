@@ -18,6 +18,11 @@
 //! rerun, which uploads only the parts the destination does not hold. Any
 //! other failure, and any failure of an upload that could not be saved,
 //! aborts the upload, so that its parts do not stay billed for nothing.
+//!
+//! A saved upload that no run will go on with is aborted too: before the
+//! object starts again, and when the object now takes one request or is
+//! left as it is. A record is forgotten only once its upload is gone, and an
+//! object does not start again while its old upload cannot be aborted.
 use super::checkpoint::Checkpoints;
 use super::*;
 use aws_sdk_s3::operation::{get_object::GetObjectOutput, head_object::HeadObjectOutput};
@@ -259,7 +264,7 @@ enum Uploaded {
 }
 
 /// The name a saved upload keeps for the checksum its parts were sent with.
-fn checksum_name(algorithm: Algorithm) -> &'static str {
+pub(super) fn checksum_name(algorithm: Algorithm) -> &'static str {
     match algorithm {
         Algorithm::Sha256 => "sha256",
         Algorithm::Md5 => "md5",
@@ -346,6 +351,8 @@ impl Engine {
         );
         let _interval = self.progress.copying_interval();
         let result = if relay.size <= part_size {
+            // As when the object was larger in an earlier run.
+            self.forget_relay(&relay.source_key, &relay.key).await;
             self.relay_single(source, relay, kind).await
         } else {
             self.relay_parts(source, relay, part_size, kind).await
@@ -634,7 +641,7 @@ impl Engine {
             relay.source_key
         );
         let checkpoints = self.checkpoints().await?;
-        let resumed = match checkpoints.upload(&relay.source_key, &relay.key) {
+        let resumed = match checkpoints.left_upload(&relay.source_key, &relay.key) {
             Some((row, saved)) => {
                 self.resume_relay(&mut relay, part_size, kind, checkpoints, row, saved)
                     .await?
@@ -791,13 +798,28 @@ impl Engine {
         saved: checkpoint::Upload,
     ) -> Result<Option<Started>> {
         let size = relay.size;
-        let discard = || self.discard_relay(&relay.key, &saved.upload_id, checkpoints, Some(row));
+        // An upload this copy cannot go on with is aborted before another
+        // begins. One that cannot be aborted keeps its record, which is all
+        // that would find it again, and fails the object until it is gone:
+        // beginning another would leave its parts billed with nothing left
+        // to say so.
+        let discard = || async {
+            let aborted = self
+                .discard_relay(&relay.key, &saved.upload_id, checkpoints, Some(row))
+                .await;
+            anyhow::ensure!(
+                aborted,
+                "the multipart upload {:?} that an earlier run left unfinished could not be aborted; let the copy abort it, or abort it with provider tools or a lifecycle rule, and rerun the command",
+                saved.upload_id
+            );
+            Ok(())
+        };
         if relay.etag.is_none() || relay.head.is_none() {
             match self.source_head(&relay.source_key, false).await? {
                 // The copy that begins afresh reports a source that changed
                 // after it was listed.
                 Some((object, _)) if object.size != size => {
-                    discard().await;
+                    discard().await?;
                     return Ok(None);
                 }
                 Some((object, head)) => {
@@ -805,7 +827,7 @@ impl Engine {
                     relay.head = Some(head);
                 }
                 None => {
-                    discard().await;
+                    let _ = discard().await;
                     bail!("S3 source object {:?} is missing", relay.source_key);
                 }
             }
@@ -817,7 +839,7 @@ impl Engine {
             match relay_metadata(&relay.key, size, head, None, self.relay_hash()) {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    discard().await;
+                    let _ = discard().await;
                     return Err(error);
                 }
             };
@@ -832,7 +854,7 @@ impl Engine {
             || saved.checksum != checksum_name(algorithm)
             || saved.attributes != attributes_hash(&headers)
         {
-            discard().await;
+            discard().await?;
             return Ok(None);
         }
         let listed = match self.uploaded_parts(&relay.key, &saved.upload_id).await? {
@@ -842,7 +864,7 @@ impl Engine {
                 return Ok(None);
             }
             Uploaded::Refused => {
-                discard().await;
+                discard().await?;
                 return Ok(None);
             }
         };
@@ -1216,19 +1238,34 @@ impl Engine {
             .build())
     }
 
+    /// Abort the multipart upload that an earlier run left unfinished for an
+    /// object this run copies in one request, or leaves as it is: no run
+    /// would go on with it, and its parts would stay billed.
+    pub(super) async fn forget_relay(&self, source_key: &str, key: &str) {
+        let Some(checkpoints) = self.earlier_checkpoints().await else {
+            return;
+        };
+        if let Some((row, saved)) = checkpoints.left_upload(source_key, key) {
+            self.discard_relay(key, &saved.upload_id, checkpoints, Some(row))
+                .await;
+        }
+    }
+
     /// Abort an upload that no rerun will go on with, and forget it once the
     /// destination has: until then its record is what finds it again.
+    /// Returns whether the destination holds it no longer.
     async fn discard_relay(
         &self,
         key: &str,
         upload_id: &str,
         checkpoints: &Checkpoints,
         row: Option<i64>,
-    ) {
+    ) -> bool {
         let aborted = self.abort_relay(key, upload_id).await;
         if let Some(row) = row.filter(|_| aborted) {
             checkpoints.remove_upload(row);
         }
+        aborted
     }
 
     /// Remove the parts of a copy that failed, which would otherwise stay

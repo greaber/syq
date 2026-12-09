@@ -83,6 +83,12 @@ struct Faults {
     /// The next listing page asked for with a continuation token takes this
     /// long to answer.
     slow_continued_listing: Option<Duration>,
+    /// Listing pages asked for with a continuation token wait, to answer or
+    /// to fail, until this is set.
+    hold_continued_listing: Option<Arc<AtomicBool>>,
+    /// AbortMultipartUpload is refused, as by a policy that does not allow
+    /// it.
+    refuse_abort: bool,
     /// UploadPart of this part number is throttled, asking for a long wait.
     throttle_part: Option<u32>,
     /// ListParts fails with this status: 503 as a service in trouble
@@ -287,6 +293,17 @@ impl Drop for Store {
     }
 }
 
+/// Wait until the test lets continued listings go on.
+fn hold_continued_listing(faults: &Mutex<Faults>) {
+    let Some(released) = faults.lock().unwrap().hold_continued_listing.clone() else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !released.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn serve_store(
     mut socket: TcpStream,
     access_key: &str,
@@ -417,6 +434,7 @@ fn serve_store(
             if query.contains_key("continuation-token")
                 && faults.lock().unwrap().fail_continued_listing =>
         {
+            hold_continued_listing(faults);
             reply(
                 &mut socket,
                 400,
@@ -431,6 +449,7 @@ fn serve_store(
                 if let Some(slow) = slow {
                     thread::sleep(slow);
                 }
+                hold_continued_listing(faults);
             }
             let prefix = query.get("prefix").cloned().unwrap_or_default();
             let delimiter = query.get("delimiter").cloned();
@@ -891,6 +910,15 @@ fn serve_store(
             drop(state);
             response.push_str("</DeleteResult>");
             reply(&mut socket, 200, &[], response.as_bytes(), false);
+        }
+        "DELETE" if query.contains_key("uploadId") && faults.lock().unwrap().refuse_abort => {
+            reply(
+                &mut socket,
+                403,
+                &[],
+                b"<Error><Code>AccessDenied</Code></Error>",
+                false,
+            );
         }
         "DELETE" if query.contains_key("uploadId") => {
             let mut state = state.lock().unwrap();

@@ -882,6 +882,17 @@ impl Engine {
         listed: Listed,
     ) -> Result<Option<u64>> {
         let work = self.prepare_copy(job, listed).await?;
+        // A copy between services that leaves the object as it is has no
+        // use for a multipart upload an earlier run left unfinished for it.
+        if self.options.route.is_relay()
+            && !matches!(
+                work,
+                CopyPreparation::Relay(_) | CopyPreparation::Preview(_)
+            )
+        {
+            self.forget_relay(&job.key, &copy_destination_key(job))
+                .await;
+        }
         self.execute_copy(job, work).await
     }
 

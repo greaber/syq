@@ -663,14 +663,15 @@ impl Engine {
         if let Some(frontier) = &frontier {
             frontier.finish(|watermark| self.save_watermark(watermark));
         }
+        // In a listing out of byte order no key says how far a copy has
+        // come, whether or not the copy was also cancelled.
+        if resumes && planned.as_ref().is_err_and(unordered) {
+            self.clear_watermark();
+        }
         match planned {
             // A store that does not list in byte order cannot be joined key
             // by key. Nothing is deleted on the strength of its order.
             Err(error) if unordered(&error) && !self.cancelled.load(Relaxed) => {
-                // Nor does a key say how far a copy of it has come.
-                if resumes {
-                    self.clear_watermark();
-                }
                 copied?;
                 if begun && self.args.dry_run {
                     bail!(
@@ -725,9 +726,11 @@ impl Engine {
                     .await?;
             }
         }
-        // Every key was copied or found as it should be: the next run
-        // looks at them all again.
-        if resumes && self.progress.errors.load(Relaxed) == 0 && !self.cancelled.load(Relaxed) {
+        // The listing ran to its end, and every key had its turn. The next
+        // run looks at them all again, those before an object that failed
+        // too: only a copy that was interrupted goes on from a key, or one
+        // object that keeps failing would hide every change before it.
+        if resumes && !self.cancelled.load(Relaxed) {
             self.clear_watermark();
         }
         Ok(Some(Streamed::Done))

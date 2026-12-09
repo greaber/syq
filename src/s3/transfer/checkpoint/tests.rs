@@ -360,41 +360,359 @@ fn what_is_not_this_copys_database_is_left_alone() {
 }
 
 #[test]
-fn a_cache_that_cannot_be_written_never_fails_the_copy() {
+fn a_database_that_cannot_be_written_is_not_gone_by() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
     let temp = crate::test_support::tempdir().unwrap();
     let directory = temp.path().join("cache");
+    let saved = Watermark {
+        key: "prefix/k".into(),
+        context: "{}".into(),
+    };
     let checkpoints = Checkpoints::open_at(directory.clone(), b"copy").unwrap();
     let row = checkpoints.save_upload("s", "d", &upload()).unwrap();
     checkpoints.save_part(row, 1, &part(1));
+    assert!(checkpoints.save_watermark(&saved));
     drop(checkpoints);
-
-    // What an earlier run saved is still found in a cache that has since
-    // become read-only, and nothing this run does there is an error.
     let path = database(&directory, b"copy");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let checkpoints = reopen(&directory, b"copy");
-    let found = checkpoints.upload("s", "d");
-    let saved = checkpoints.save_upload("s", "other", &upload());
-    checkpoints.save_part(row, 2, &part(2));
-    checkpoints.remove_upload(row);
-    checkpoints.close();
-    drop(checkpoints);
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(saved.is_none());
-    // Either the read-only database could be read, or it was left alone.
-    if let Some((_, found)) = found {
-        assert_eq!(found.parts, BTreeMap::from([(1, part(1))]));
+    let contents = std::fs::read(&path).unwrap();
+
+    // What a copy could read but never replace or clear would hold every
+    // later run to it: a watermark it skips keys by, an upload it adds
+    // parts to. Neither is found in a database that is read-only, in a
+    // cache that is, or in both. Nothing the copy does there is an error.
+    for (file, cache) in [(0o400, 0o700), (0o600, 0o500), (0o400, 0o500)] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(file)).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(cache)).unwrap();
+        let checkpoints = reopen(&directory, b"copy");
+        let usable = checkpoints.saves();
+        let found = (
+            checkpoints.watermark(),
+            checkpoints.left_upload("s", "d"),
+            checkpoints.save_upload("s", "other", &upload()),
+        );
+        checkpoints.save_part(row, 2, &part(2));
+        checkpoints.remove_upload(row);
+        checkpoints.clear_watermark();
+        checkpoints.close();
+        drop(checkpoints);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!usable, "{file:o} {cache:o}");
+        assert_eq!(found, (None, None, None), "{file:o} {cache:o}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            contents,
+            "{file:o} {cache:o}"
+        );
     }
+
+    // Writable again, it is the database the first copy left.
     let checkpoints = reopen(&directory, b"copy");
+    assert_eq!(checkpoints.watermark(), Some(saved));
     assert_eq!(
-        checkpoints.upload("s", "d").unwrap().1.parts,
+        checkpoints.left_upload("s", "d").unwrap().1.parts,
         BTreeMap::from([(1, part(1))])
     );
+}
+
+/// Make every write to the open database fail, as when its disk is full.
+fn refuse_writes(checkpoints: &Checkpoints) {
+    let store = checkpoints.store.as_ref().unwrap();
+    let db = store.db.lock().unwrap();
+    db.as_ref()
+        .unwrap()
+        .pragma_update(None, "query_only", true)
+        .unwrap();
+}
+
+#[test]
+fn a_watermark_that_cannot_be_cleared_does_not_outlast_its_copy() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let directory = temp.path().join("cache");
+    let saved = Watermark {
+        key: "prefix/k".into(),
+        context: "{}".into(),
+    };
+    let path = database(&directory, b"copy");
+
+    // The copy went on from the watermark and finished, and then could not
+    // clear it: the database goes instead.
+    let checkpoints = Checkpoints::open_at(directory.clone(), b"copy").unwrap();
+    assert!(checkpoints.save_watermark(&saved));
+    assert_eq!(checkpoints.watermark(), Some(saved.clone()));
+    refuse_writes(&checkpoints);
+    checkpoints.clear_watermark();
+    assert!(!checkpoints.saves());
+    drop(checkpoints);
+    assert!(!path.exists());
+    assert!(reopen(&directory, b"copy").watermark().is_none());
+
+    // A watermark that cannot be rewritten when it is read is not gone by
+    // in the first place.
+    let checkpoints = reopen(&directory, b"copy");
+    assert!(checkpoints.save_watermark(&saved));
+    refuse_writes(&checkpoints);
+    assert_eq!(checkpoints.watermark(), None);
+    drop(checkpoints);
+
+    // An unfinished upload still needs the database: its record is what
+    // finds the upload again.
+    let checkpoints = reopen(&directory, b"copy");
+    assert!(checkpoints.save_watermark(&saved));
+    let row = checkpoints.save_upload("s", "d", &upload()).unwrap();
+    refuse_writes(&checkpoints);
+    checkpoints.clear_watermark();
+    drop(checkpoints);
+    let checkpoints = reopen(&directory, b"copy");
+    assert_eq!(checkpoints.left_upload("s", "d").unwrap().0, row);
+}
+
+#[test]
+fn only_uploads_that_earlier_runs_left_are_looked_for() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let directory = temp.path().join("cache");
+    let checkpoints = Checkpoints::open_at(directory.clone(), b"copy").unwrap();
+    let row = checkpoints.save_upload("s", "d", &upload()).unwrap();
+    // An upload this run began is this run's to finish, not one to find.
+    assert!(checkpoints.left_upload("s", "d").is_none());
+    assert_eq!(checkpoints.upload("s", "d").unwrap().0, row);
+    drop(checkpoints);
+    let checkpoints = reopen(&directory, b"copy");
+    assert_eq!(checkpoints.left_upload("s", "d").unwrap().0, row);
+    assert!(checkpoints.left_upload("other", "d").is_none());
+    assert!(checkpoints.left_upload("s", "other").is_none());
+}
+
+/// One end of a copy as the identity sees it, for a bucket named with
+/// `prefix` and the environment `env`.
+fn end(prefix: &str, change: impl FnOnce(&mut Options), env: &[(&str, &str)]) -> blake3::Hash {
+    let mut options = Options::for_bucket(
+        "data".into(),
+        crate::s3::prefix::Service {
+            prefix: prefix.into(),
+            endpoint: Some("https://storage.example".into()),
+            ..Default::default()
+        },
+    );
+    change(&mut options);
+    let mut identity = Identity(blake3::Hasher::new());
+    identity.end(
+        "source",
+        &options,
+        "data",
+        &[&options.headers],
+        &|variable| {
+            env.iter()
+                .find(|(name, _)| *name == variable)
+                .map(|(_, value)| std::ffi::OsString::from(value))
+        },
+    );
+    identity.0.finalize()
+}
+
+#[test]
+fn accounts_are_told_apart_without_their_secrets() {
+    let ambient = |env: &[(&str, &str)]| end("s3", |_| {}, env);
+    let key = |id: &'static str, secret: &'static str| {
+        [("AWS_ACCESS_KEY_ID", id), ("AWS_SECRET_ACCESS_KEY", secret)]
+    };
+    // A long-term key names its account, whatever its secret.
+    assert_ne!(ambient(&key("one", "s")), ambient(&key("two", "s")));
+    assert_eq!(ambient(&key("one", "s")), ambient(&key("one", "other")));
+    assert_ne!(ambient(&key("one", "s")), ambient(&[]));
+
+    // Temporary credentials with nothing else to name the account: two
+    // tenants of one endpoint must not share checkpoints, so the key tells
+    // them apart, and the token never matters.
+    let session = |id: &'static str, token: &'static str| {
+        [("AWS_ACCESS_KEY_ID", id), ("AWS_SESSION_TOKEN", token)]
+    };
+    assert_ne!(ambient(&session("one", "t")), ambient(&session("two", "t")));
+    assert_eq!(ambient(&session("one", "t")), ambient(&session("one", "u")));
+    // Under a profile the account has a name, and a renewed session is
+    // the same copy.
+    let profiled = |id: &'static str, profile: &'static str| {
+        [
+            ("AWS_ACCESS_KEY_ID", id),
+            ("AWS_SESSION_TOKEN", "t"),
+            ("AWS_PROFILE", profile),
+        ]
+    };
+    assert_eq!(
+        ambient(&profiled("one", "work")),
+        ambient(&profiled("two", "work"))
+    );
+    assert_ne!(
+        ambient(&profiled("one", "work")),
+        ambient(&profiled("one", "home"))
+    );
+
+    // What else decides whose credentials the AWS environment gives.
+    for variable in [
+        "AWS_PROFILE",
+        "AWS_ROLE_ARN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    ] {
+        assert_ne!(
+            ambient(&[(variable, "one")]),
+            ambient(&[(variable, "two")]),
+            "{variable}"
+        );
+        assert_ne!(ambient(&[(variable, "one")]), ambient(&[]), "{variable}");
+        // Another prefix never reads the AWS environment.
+        assert_eq!(
+            end("r2", |_| {}, &[(variable, "one")]),
+            end("r2", |_| {}, &[]),
+            "{variable}"
+        );
+    }
+    assert_eq!(
+        end("r2", |_| {}, &key("one", "s")),
+        end("r2", |_| {}, &key("two", "s"))
+    );
+
+    // A prefix's own keys and profile, by the same rules.
+    let own = |id: &str, token: Option<&str>, profile: Option<&str>| {
+        end(
+            "r2",
+            |options| {
+                options.credentials = Some(crate::s3::prefix::Credentials {
+                    access_key_id: id.into(),
+                    secret_access_key: "secret".into(),
+                    session_token: token.map(str::to_owned),
+                });
+                options.profile = profile.map(str::to_owned);
+            },
+            &[],
+        )
+    };
+    assert_ne!(own("one", None, None), own("two", None, None));
+    assert_ne!(own("one", Some("t"), None), own("two", Some("t"), None));
+    assert_eq!(own("one", Some("t"), None), own("one", Some("u"), None));
+    assert_eq!(
+        own("one", Some("t"), Some("p")),
+        own("two", Some("t"), Some("p"))
+    );
+    assert_ne!(own("one", None, Some("p")), own("two", None, Some("p")));
+
+    // And where the bucket is.
+    let at = |endpoint: Option<&str>| {
+        end(
+            "s3",
+            |options| options.endpoint = endpoint.map(str::to_owned),
+            &[],
+        )
+    };
+    assert_ne!(
+        at(Some("https://one.example")),
+        at(Some("https://two.example"))
+    );
+    assert_ne!(at(Some("https://one.example")), at(None));
+}
+
+/// The arguments of a copy between two buckets, with `options`.
+fn copy(options: &[&str]) -> Args {
+    let argv: Vec<std::ffi::OsString> = ["cp", "--s3-region", "us-east-1"]
+        .iter()
+        .chain(options)
+        .chain(&["--from", "s3://data/tree", "--to", "s3://backup/copy"])
+        .map(std::ffi::OsString::from)
+        .collect();
+    let mut args = Args::parse_args(&argv).unwrap();
+    // The ignore rules are read after the arguments, as before a copy.
+    args.read_copy_inputs().unwrap();
+    args
+}
+
+/// The identity of the copy `args` describe, between two fixed services.
+fn copy_identity(args: &Args) -> String {
+    let mut destination = args.storage.options.clone().unwrap();
+    // Whatever the environment of the test gave the options.
+    destination.endpoint = Some("https://destination.example".into());
+    destination.profile = Some("archive".into());
+    destination.credentials = None;
+    destination.headers = vec![crate::s3::Header("X-Every".into(), "1".into())];
+    destination.write_headers = vec![crate::s3::Header("X-Write".into(), "2".into())];
+    let mut source = destination.clone();
+    source.endpoint = Some("https://source.example".into());
+    source.write_headers = Vec::new();
+    let hash = identity(args, &destination, &source, "sha256", &|variable| {
+        (variable == "AWS_ROLE_ARN").then(|| "arn:aws:iam::1:role/copier".into())
+    });
+    blake3::Hash::from_bytes(hash.try_into().unwrap())
+        .to_hex()
+        .to_string()
+}
+
+#[test]
+fn the_identity_of_a_copy_does_not_change_between_builds() {
+    // A build that names the same copy otherwise would not find the uploads
+    // and the watermark that this one saved. Change these values only with
+    // the settings that go into an identity, never for a change in how a
+    // type is named or printed.
+    assert_eq!(
+        copy_identity(&copy(&[])),
+        "86c2bf324d8c999691f6052004fb0410eaf5d58b7f6f478da712123ba099119e"
+    );
+    assert_eq!(
+        copy_identity(&copy(&[
+            "--ignore",
+            "*.tmp",
+            "--where",
+            "src.size > 2B",
+            "--copy-if",
+            "src.size > 3B",
+            "--compare",
+            "sha256",
+            "--if-exists=keep",
+            "--s3-directory-markers",
+            "empty",
+            "--copy-metadata=permissions,ownership,tags,storage-class",
+            "--performance-tuning",
+            "s3-part-size=8M",
+        ])),
+        "21c0ee87bc1e37350931bd2d9263bfa2c964b7f3542bba5b12043c2302401cee"
+    );
+}
+
+#[test]
+fn every_setting_that_decides_the_copy_changes_its_identity() {
+    let plain = copy_identity(&copy(&[]));
+    for options in [
+        &["--ignore", "*.tmp"][..],
+        &["--where", "src.size > 2B"],
+        &["--copy-if", "src.size > 2B"],
+        &["--compare", "size"],
+        &["--compare", "sha256"],
+        &["--if-exists=keep"],
+        &["--if-exists=update-if-older"],
+        &["--only-existing"],
+        &["--prune"],
+        &["--s3-directory-markers", "empty"],
+        &["--s3-directory-markers", "none"],
+        &["--copy-metadata=permissions"],
+        &["--copy-metadata=ownership"],
+        &["--copy-metadata=mtime"],
+        &["--copy-metadata=tags"],
+        &["--copy-metadata=storage-class"],
+        &["--copy-metadata=user-metadata"],
+        &["--performance-tuning", "s3-part-size=8M"],
+    ] {
+        assert_ne!(copy_identity(&copy(options)), plain, "{options:?}");
+    }
+    // Settings that only decide how fast the copy goes do not.
+    for options in [
+        &["--no-progress"][..],
+        &["--s3-retries", "7"],
+        &["--resource-limits", "s3-requests=4"],
+        &["-v"],
+    ] {
+        assert_eq!(copy_identity(&copy(options)), plain, "{options:?}");
+    }
 }
 
 #[test]

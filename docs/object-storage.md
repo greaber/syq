@@ -312,19 +312,26 @@ nothing is deleted.
 ### Resume a copy between buckets
 
 A copy that lists and copies at once need not list its prefix from the start
-when it is run again after an interruption or a failure. While it runs, syq
-saves the last key up to which every object was copied or found as it should
-be. The same command, run again, says which key that is and starts its
-listing after it:
+when it is run again after being interrupted: by Ctrl-C or a signal, by a
+storage service that stopped answering, or by a listing that failed part
+way. While it runs, syq saves the last key up to which every object was
+copied or found as it should be. The same command, run again, says which key
+that is and starts its listing after it:
 
 ```text
 syq: resuming after "logs/2024/03/17.gz": an earlier run of this copy finished every source key up to it, and this run does not look at them again
 ```
 
-An object that failed is copied again, and every object after it is
-compared again. The keys before the saved one are not looked at, so a change
-made to them since the first run waits for the next complete copy. A copy that finishes without
-errors forgets the key, and the run after it lists the whole prefix again.
+An object that failed before the interruption is copied again, and every
+object after the saved key is compared again. The keys before it are not
+looked at, so a change made to them since the first run waits for the next
+complete copy.
+
+Only an interrupted copy leaves a key to go on from. A copy that reaches the
+end of its listing forgets the key, even when some objects failed: the next
+run looks at the whole prefix again and tries those objects with it.
+Otherwise an object that fails every time would keep changes to the keys
+before it from ever being copied.
 
 Only a copy of one prefix resumes this way. Copies with `--prune`, copies
 from several sources, copies to a new destination (`--into-new`, `--as-new`)
@@ -367,11 +374,18 @@ When you interrupt the copy, or a larger object fails for a reason that may
 pass, such as throttling that outlasts the retries, the object's multipart
 upload stays at the destination. Running the same command again asks the
 destination which parts it holds and uploads only the others. It keeps a
-part only if the destination lists it exactly as the first run recorded it,
-and starts the object again if the source object, the part size or what the
-copy would write has changed. A failure that a rerun would meet again, such
-as a source that changed or a write the destination refuses, aborts the
-upload at once, and so does any failure when syq
+part only if the destination lists it exactly as the first run recorded it.
+If the source object, the part size or what the copy would write has
+changed, or the destination does not let the copy list the parts, it aborts
+the old upload and starts the object again. It also aborts the old upload of
+an object that now fits in one request or that the destination already
+holds. Where the destination refuses the abort, an object that would start
+again fails instead and names the upload, so that its parts are not left
+behind unnoticed.
+
+A failure that a rerun would meet again, such as a source that changed or a
+write the destination refuses, aborts the upload at once, and so does any
+failure when syq
 [could not save its progress](#resume-a-copy-between-buckets). An upload
 left by a command that you give up or change is not found again: remove its
 parts with provider tools or a lifecycle rule.
