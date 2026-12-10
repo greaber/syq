@@ -219,7 +219,7 @@ cc = "1"
 tokio = { version = "1", features = ["test-util"] }
 libc.workspace = true
 serde_json.workspace = true
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 
 # BLAKE3 uses C/NEON on ARM, unlike the x86 assembly backend. Keep it
 # optimized in debug/test builds so hashing does not dominate race-test waits.
