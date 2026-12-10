@@ -4,6 +4,171 @@ User-facing changes are recorded here starting with the release after
 [0.5.2](https://github.com/greaber/syq/releases/tag/v0.5.2).
 Earlier releases have notes on [GitHub Releases](https://github.com/greaber/syq/releases).
 
+## 0.12.0 — 2026-12-10
+
+Changes since 0.11.0. Syq adds `syq mv`, `syq diff`, `syq manifest`, and
+`syq doctor`; replaces `--hash` with `--compare`; streams copies directly
+between different S3-compatible storage services with resumable checkpoints;
+adds snapshot deduplication (`--link-dest`, `--dedupe`), HTTP(S) downloads,
+S3 version pinning, rsync filter rules and `-R`/`--remove-source-files`/`-i`,
+Linux receiver sandboxing, and broad memory and speed improvements across
+filesystem, SSH, and S3 operations.
+
+### Upgrade notes
+
+- **Install the same version on every machine.** As before, machines running
+  different syq versions refuse to work together.
+- **`--compare` replaces `--hash` and `--integrity-checking compare=...`.**
+  Use `--compare hash` (or `blake3`, `sha256`, `md5`, `xxh3-128`, `size`, or
+  the default `metadata`) with `syq cp`, and pass `compare=` instead of
+  `hash=True` in the Python SDK. The syq-specific
+  `--integrity-checking compare=...` option is removed from both CLI syntaxes;
+  `--integrity-checking transfer=...` and rsync `-c` / `--checksum` are
+  unchanged.
+- **Set-ID bits on replaced files.** When `syq cp` replaces an existing file,
+  the new file keeps the old file's setuid bit only if it ends with the same
+  owner and its setgid bit only if it ends with the same group, and only on
+  trusted local filesystems (ext2/3/4, XFS, Btrfs, tmpfs, overlayfs, ZFS, and
+  F2FS on Linux; APFS and HFS+ volumes that enforce ownership on macOS). On
+  NFS, FUSE, SMB, and other filesystems, both bits are stripped; inside a
+  Linux user namespace on a trusted filesystem, an unmapped owner prevents
+  setuid retention and an unmapped group prevents setgid retention
+  independently.
+- **Streaming bucket `--mapping` collision checks and partial writes.** For
+  bucket-to-bucket copies that stream a mapping larger than 65,536 entries
+  (or `--mapping -` over 64 MiB), syq checks duplicate destinations and
+  file-versus-directory conflicts within a 65,536-entry window instead of
+  refusing the whole mapping before copying. Entries targeting the same key
+  further apart can overwrite each other, and a planning error encountered
+  after copying begins leaves already-copied objects in place. See
+  [Copy a mapping between buckets](docs/object-storage.md#copy-a-mapping-between-buckets).
+- **Literal `./~` destinations.** A destination starting with `./~` now stays
+  literal instead of expanding to the home directory.
+- **AWS endpoint-ignore settings.** `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true`
+  and the profile setting `ignore_configured_endpoint_urls = true` now take
+  effect for `s3://` operations (an explicit `--s3-endpoint` still takes
+  precedence).
+- **Pre-signed S3 download URLs for unversioned objects.** S3 `GetObject`
+  requests and pre-signed GET URLs no longer send `If-Match` (verifying the
+  response ETag and version ID instead) so edge-cached stores can serve reads
+  locally. For an unversioned object, an already-issued download URL can read
+  newer contents written to that key until it expires; versioned buckets and
+  `--s3-version-id` still pin the version.
+
+### New
+
+- **`syq mv`** moves files, directories, and symlinks locally, over SSH, and
+  to, from, or between S3 buckets. Same-filesystem local moves to new names
+  rename atomically; other moves record the source listing, copy while
+  comparing existing destination files by digest (`--compare`, defaulting to
+  BLAKE3 or, between buckets, any stored syq hash or whole-object checksum),
+  and remove only listed entries once the entire copy succeeds.
+- **`syq diff` and `syq manifest`** compare files or directory trees across
+  local filesystems, SSH servers, and S3 buckets (`--compare` with
+  `metadata`, `size`, `hash`/`blake3`, `sha256`, and optional `,rehash`, plus
+  `--where` and `--json`), and record or verify portable NDJSON digest
+  manifests (`syq manifest create` / `verify`).
+- **Copy between different S3-compatible storage services.** Name services by
+  custom prefixes (`PREFIX://BUCKET[/PATH]`, such as `r2://bucket/prefix`)
+  configured with repeatable `[PREFIX=]VALUE` `--s3-*` options or `SYQ_S3_*`
+  environment variables, and stream objects directly between services without
+  staging to disk. Copies between buckets also save SQLite checkpoints under
+  `~/.cache/syq/s3/`: interrupted multipart relays between services reuse
+  already-uploaded parts on any provider, and qualifying single-prefix copies
+  that plan as they list from AWS general-purpose buckets resume after the
+  last completed source key (skipping earlier keys until the next complete
+  copy). See
+  [Resume a copy between buckets](docs/object-storage.md#resume-a-copy-between-buckets).
+- **`--compare`** selects how `syq cp` and `syq mv` compare existing regular
+  files (`metadata`, `size`, `hash`/`blake3`, `sha256`, `md5`, or `xxh3-128`;
+  `syq mv` accepts digest modes only).
+- **Snapshot links (`--link-dest` and `--dedupe`).** `syq cp` can hard-link
+  matching regular files from up to 20 earlier local snapshot directories
+  (`--link-dest`), and on Linux `--dedupe` shares identical extents on
+  reflinking filesystems (such as XFS or Btrfs) when metadata differences
+  prevent a hard link.
+- **HTTP(S) URL downloads and S3 version pinning.** `syq cp` downloads a
+  single `http://` or `https://` URL to a staged local file (following up to
+  10 redirects without HTTPS-to-HTTP downgrades), and `--s3-version-id` pins
+  single-object S3 copies to an exact object version. Archived S3 objects
+  (such as Glacier or Deep Archive) report whether a restore is needed or
+  already in progress when read.
+- **`syq rsync` compatibility additions:** filter rules (`--exclude`,
+  `--include`, `--exclude-from`, `--include-from`, `-f`/`--filter`,
+  `--delete-excluded`), `-R`/`--relative`, `--remove-source-files`, and
+  `-i`/`--itemize-changes`.
+- **`syq find` and `syq ls` enhancements:** `--sort FIELD[:asc|desc]`
+  (`path`, `name`, `size`, `mtime`, `depth`), `--limit N`, `--print0` alias
+  for `--null`, and `find`/`ls`-only `--where` expression fields
+  `xattr(...)`, `has_xattr(...)`, `etag`, `storage_class`, `s3_meta(...)`,
+  `s3_tag(...)`, and `has_s3_tag(...)`.
+- **`syq doctor`** inspects the local host's open-file limit, TCP statistics,
+  SSH and agent reachability, kernel sandboxing support, directory
+  writability, and (with `--path DIR`) filesystem details.
+- **Linux receiver sandboxing.** As defense in depth for supported
+  restricted-receiver roles on Linux, the receiver confines itself in the
+  kernel with Landlock (limiting filesystem access to approved paths, or to
+  the destination's parent when creating a destination, replacing an exact
+  path, or widening directories) and seccomp-bpf on `x86_64` and `aarch64`
+  (denying `execve`, `ptrace`, `mount`, `bpf`, `io_uring_setup`, and other
+  unnecessary syscalls). A restricted source coordinating a server-to-server
+  copy is not confined, and older kernels or restricted containers fall back
+  cleanly. See
+  [Destination permissions](docs/security.md#destination-permissions).
+- **Python SDK:** replaces `hash=` with `compare=` on copy methods and adds
+  `sort=` and `limit=` to `find()` and `ls()`.
+
+### Performance
+
+- **Streaming and bounded-memory bucket copies:** copies from AWS
+  general-purpose buckets plan and queue objects as listing runs (joining
+  listings key-by-key under `--prune` when both sides list in byte order),
+  `syq map` lists AWS prefixes in parallel in byte order with bounded
+  duplicate tracking, and most `syq cp --mapping` copies between buckets
+  stream entries through a bounded queue (directory buckets, `--auth-from`,
+  `--into-new`, and overlapping same-bucket copies still load the whole
+  mapping; see
+  [Copy a mapping between buckets](docs/object-storage.md#copy-a-mapping-between-buckets)).
+- **S3 throughput and resilience:** multi-VIP DNS rotation within address
+  families, pooled aligned `O_DIRECT` buffers, reusing provider full-object
+  `CRC64NVME`/`SHA256` checksums for default timestamp-mismatch quick-checks
+  on local-S3 copies, higher per-file download concurrency on Tigris, and
+  bounded stall recovery on a single shared connection pool (60-second header
+  and body idle timeouts on ordinary reads, 600-second response limits on
+  server-side copies and multipart completion, and no header timeout on
+  uploads so slow uploads can finish).
+- **Filesystem, SSH, and wire hot paths:** zero-copy vectored writes and
+  pooled `Response::Block` frame slicing on the TCP wire protocol;
+  `SEEK_DATA`/`SEEK_HOLE` sparse extent transport so holes are neither read
+  nor transmitted; macOS `getattrlistbulk` and Linux `getdents64` `d_type`
+  directory scanning (skipping `fstatat` for ignored entries) and reusable
+  APFS clone staging directories; overlapping reads and hashing of large
+  uncached files on Linux; compact queued job storage for lower planner
+  memory; skipping redundant same-size `ftruncate` calls; local
+  cross-filesystem receiver copies for medium files (such as ZFS to XFS); and
+  TCP congestion-aware concurrency tuning using OS queueing delay, ECN, and
+  retransmission signals.
+
+### Fixes
+
+- Fixed S3 same-service bucket overlap checks for AWS China partitions and
+  VPC interface endpoints, destination-absence checks under `--prune` with
+  `--if-exists=update-if-older` or `--copy-if`, and rejecting truncated S3
+  ordered listings that neither continue nor report completion.
+- Fixed S3 batch deletions to send `Content-MD5` and fall back to individual
+  deletions when a service returns HTTP 501.
+- Fixed macOS S3 `--as` downloads failing with `EACCES` when replacing an
+  unreadable destination file.
+- Fixed `syq diff` without hashing opening unnecessary hashing-worker
+  descriptors under low open-file limits.
+- Respected inherited `SIGINT`/`SIGTERM` ignores in Tokio operations and
+  retried transient macOS `EPERM` errors during Python SDK process-group
+  cleanup.
+- Fixed `globset` POSIX character-class handling in S3 expression pushdown
+  and updated `serde_json` and other Cargo dependencies for security
+  advisories.
+- Audited and tightened documentation across guides and command references.
+
 ## 0.11.0 — 2026-11-27
 
 Changes since 0.10.1. Syq adds `syq find` and `syq ls` across local
