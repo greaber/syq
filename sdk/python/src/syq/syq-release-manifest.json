@@ -3,66 +3,66 @@
     "linux-aarch64": {
       "archive": {
         "name": "syq-linux-aarch64.gz",
-        "sha256": "6e36a54f1107ce14b1a5d8e3fc25c648fa4ec00aebb307d6e18daec96427d6f4",
-        "size": 12408975
+        "sha256": "5806a794ee91ba452fc27fecdedd0d656acf817c7608567d6e6c5cd562109a11",
+        "size": 13444104
       },
       "binary": {
         "name": "syq-linux-aarch64",
-        "sha256": "85ef67bb9201bd29a8fd1f3d18cd27e79e82e873280a20b2ec63b86a8adcdc83",
-        "size": 25240664
+        "sha256": "c3384d42e3003afac397daf4ede006ec91f8a8e21b8a324107c5e8240183e58c",
+        "size": 27600344
       }
     },
     "linux-x86_64": {
       "archive": {
         "name": "syq-linux-x86_64.gz",
-        "sha256": "2c3209413dd9d5200ed81c6d65a75c45cf6f6ad4e5d2ebef7ed0defcaed67d68",
-        "size": 13170538
+        "sha256": "d49386159ab590332d3d6259e31f8e94dbe3ed5b54ad09a55474fce0e9f2ecb0",
+        "size": 14279776
       },
       "binary": {
         "name": "syq-linux-x86_64",
-        "sha256": "1e935a33eb62aa68c0ed52d1b09ad158b06945a6c0e45dd85074f09f56371d25",
-        "size": 29731504
+        "sha256": "a25b157f59c202adbba918ce42adc8bc4f69219a159c179d90de798c24583b78",
+        "size": 32510640
       }
     },
     "macos-arm64": {
       "archive": {
         "name": "syq-macos-arm64.gz",
-        "sha256": "9d09539452146c32e0755a36e9e7735a6dfb6439143620e9af76ec4c7f28334c",
-        "size": 10821718
+        "sha256": "4232fe0620ab81f02ce879347b57def5646aaf607835ff27127c6107a77c5175",
+        "size": 11796066
       },
       "binary": {
         "name": "syq-macos-arm64",
-        "sha256": "3bff511891a254fce3405abc55346d827e8b99cc45e9f71c7863b91c8dff570b",
-        "size": 22692352
+        "sha256": "47fe2a5f8b9817771b559e23e61873ba1d24ab00c2ab3ddd3c3344175573fa42",
+        "size": 24992592
       }
     },
     "macos-x86_64": {
       "archive": {
         "name": "syq-macos-x86_64.gz",
-        "sha256": "70d3f302fcbf9903dd67062da36d9208a096cd20baa5925a962c8fd1f8fb25e2",
-        "size": 15178803
+        "sha256": "ca3bf354a199b28efb0f873e3d5b6795a11e436bbd24a40f8ebd36ec1653af66",
+        "size": 16313782
       },
       "binary": {
         "name": "syq-macos-x86_64",
-        "sha256": "4d0c1a3830ead2679ae548ad3fd1568616fb141b49790afb143fdc86b2ad1655",
-        "size": 36019948
+        "sha256": "86a73ec735a8e1f6a81236683686ce4e2b282da46fd8545329fd0cdbbbb4170f",
+        "size": 38737300
       }
     }
   },
   "homebrew_formula": {
     "name": "syq.rb",
-    "sha256": "dd40281b20e09ccc8f389e6b958c655848edc767b15be3578cf95f05e327f2ff",
+    "sha256": "e3b0d3ed832cdd78602b37a9f9bcf8be7bf30dfd6fbef7be112ed6ddc1187e4c",
     "size": 1075
   },
   "installer": {
     "name": "install.sh",
-    "sha256": "5165894790fff9da296a5b4c3b8241d9d272a9c953297d3bf60b939a99cfe56a",
-    "size": 6921
+    "sha256": "74b03bc08288dd15d7527fb80c950436a568632bcbd8d649c1976f1b635bd084",
+    "size": 7397
   },
   "repository": "https://github.com/greaber/syq",
   "schema": 1,
-  "signature": "8kl1lZdgXcGXea8dbK4iWLJrFWzygqY3H5tt9TQkHNvRuYiSF+aj+u726GTMnxSEQe6fx/iSRqJxTOulxLHHCA==",
+  "signature": "82U9BDwVZYkML3nDU7caXAbY/RMYBDNElpW8IgD57xfWGKM3Y8nECtbItFu9iVifzpU+gxcRHfk/bGHYEn3kBA==",
   "signature_scheme": "ed25519-jcs-v1",
-  "tag": "v0.11.0",
-  "version": "0.11.0"
+  "tag": "v0.12.0",
+  "version": "0.12.0"
 }
