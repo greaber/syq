@@ -30,8 +30,18 @@ filesystem, SSH, and S3 operations.
   owner and its setgid bit only if it ends with the same group, and only on
   trusted local filesystems (ext2/3/4, XFS, Btrfs, tmpfs, overlayfs, ZFS, and
   F2FS on Linux; APFS and HFS+ volumes that enforce ownership on macOS). On
-  NFS, FUSE, SMB, other filesystems, and unmapped Linux user-namespace IDs,
-  both bits are stripped.
+  NFS, FUSE, SMB, and other filesystems, both bits are stripped; inside a
+  Linux user namespace on a trusted filesystem, an unmapped owner prevents
+  setuid retention and an unmapped group prevents setgid retention
+  independently.
+- **Streaming bucket `--mapping` collision checks and partial writes.** For
+  bucket-to-bucket copies that stream a mapping larger than 65,536 entries
+  (or `--mapping -` over 64 MiB), syq checks duplicate destinations and
+  file-versus-directory conflicts within a 65,536-entry window instead of
+  refusing the whole mapping before copying. Entries targeting the same key
+  further apart can overwrite each other, and a planning error encountered
+  after copying begins leaves already-copied objects in place. See
+  [Copy a mapping between buckets](docs/object-storage.md#copy-a-mapping-between-buckets).
 - **Literal `./~` destinations.** A destination starting with `./~` now stays
   literal instead of expanding to the home directory.
 - **AWS endpoint-ignore settings.** `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true`
@@ -49,9 +59,10 @@ filesystem, SSH, and S3 operations.
 
 - **`syq mv`** moves files, directories, and symlinks locally, over SSH, and
   to, from, or between S3 buckets. Same-filesystem local moves to new names
-  rename atomically; other moves record the source listing, copy with digest
-  comparison (`--compare`, defaulting to BLAKE3), and remove only listed
-  entries once the entire copy succeeds.
+  rename atomically; other moves record the source listing, copy while
+  comparing existing destination files by digest (`--compare`, defaulting to
+  BLAKE3 or, between buckets, any stored syq hash or whole-object checksum),
+  and remove only listed entries once the entire copy succeeds.
 - **`syq diff` and `syq manifest`** compare files or directory trees across
   local filesystems, SSH servers, and S3 buckets (`--compare` with
   `metadata`, `size`, `hash`/`blake3`, `sha256`, and optional `,rehash`, plus
@@ -61,9 +72,13 @@ filesystem, SSH, and S3 operations.
   custom prefixes (`PREFIX://BUCKET[/PATH]`, such as `r2://bucket/prefix`)
   configured with repeatable `[PREFIX=]VALUE` `--s3-*` options or `SYQ_S3_*`
   environment variables, and stream objects directly between services without
-  staging to disk. Copies between buckets save SQLite checkpoints under
-  `~/.cache/syq/s3/` so interrupted multipart relays and streaming bucket
-  copies resume where they stopped.
+  staging to disk. Copies between buckets also save SQLite checkpoints under
+  `~/.cache/syq/s3/`: interrupted multipart relays between services reuse
+  already-uploaded parts on any provider, and qualifying single-prefix copies
+  that plan as they list from AWS general-purpose buckets resume after the
+  last completed source key (skipping earlier keys until the next complete
+  copy). See
+  [Resume a copy between buckets](docs/object-storage.md#resume-a-copy-between-buckets).
 - **`--compare`** selects how `syq cp` and `syq mv` compare existing regular
   files (`metadata`, `size`, `hash`/`blake3`, `sha256`, `md5`, or `xxh3-128`;
   `syq mv` accepts digest modes only).
@@ -90,11 +105,16 @@ filesystem, SSH, and S3 operations.
 - **`syq doctor`** inspects the local host's open-file limit, TCP statistics,
   SSH and agent reachability, kernel sandboxing support, directory
   writability, and (with `--path DIR`) filesystem details.
-- **Linux receiver sandboxing.** Restricted receivers on Linux confine
-  themselves in the kernel with Landlock (limiting filesystem access to
-  approved paths) and seccomp-bpf on `x86_64` and `aarch64` (denying
-  `execve`, `ptrace`, `mount`, `bpf`, `io_uring_setup`, and other unnecessary
-  syscalls), falling back cleanly on older kernels or restricted containers.
+- **Linux receiver sandboxing.** As defense in depth for supported
+  restricted-receiver roles on Linux, the receiver confines itself in the
+  kernel with Landlock (limiting filesystem access to approved paths, or to
+  the destination's parent when creating a destination, replacing an exact
+  path, or widening directories) and seccomp-bpf on `x86_64` and `aarch64`
+  (denying `execve`, `ptrace`, `mount`, `bpf`, `io_uring_setup`, and other
+  unnecessary syscalls). A restricted source coordinating a server-to-server
+  copy is not confined, and older kernels or restricted containers fall back
+  cleanly. See
+  [Destination permissions](docs/security.md#destination-permissions).
 - **Python SDK:** replaces `hash=` with `compare=` on copy methods and adds
   `sort=` and `limit=` to `find()` and `ls()`.
 
@@ -104,14 +124,19 @@ filesystem, SSH, and S3 operations.
   general-purpose buckets plan and queue objects as listing runs (joining
   listings key-by-key under `--prune` when both sides list in byte order),
   `syq map` lists AWS prefixes in parallel in byte order with bounded
-  duplicate tracking, and `syq cp --mapping` between buckets streams mapping
-  entries through a bounded queue without holding the whole mapping in memory.
+  duplicate tracking, and most `syq cp --mapping` copies between buckets
+  stream entries through a bounded queue (directory buckets, `--auth-from`,
+  `--into-new`, and overlapping same-bucket copies still load the whole
+  mapping; see
+  [Copy a mapping between buckets](docs/object-storage.md#copy-a-mapping-between-buckets)).
 - **S3 throughput and resilience:** multi-VIP DNS rotation within address
   families, pooled aligned `O_DIRECT` buffers, reusing provider full-object
   `CRC64NVME`/`SHA256` checksums for default timestamp-mismatch quick-checks
   on local-S3 copies, higher per-file download concurrency on Tigris, and
-  60-second header and body idle stall recovery on a single shared connection
-  pool.
+  bounded stall recovery on a single shared connection pool (60-second header
+  and body idle timeouts on ordinary reads, 600-second response limits on
+  server-side copies and multipart completion, and no header timeout on
+  uploads so slow uploads can finish).
 - **Filesystem, SSH, and wire hot paths:** zero-copy vectored writes and
   pooled `Response::Block` frame slicing on the TCP wire protocol;
   `SEEK_DATA`/`SEEK_HOLE` sparse extent transport so holes are neither read
