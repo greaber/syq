@@ -149,10 +149,11 @@ python3 scripts/agent-coordination.py review start --pr 123 --agent implementati
   --brief target/task-brief.md
 ```
 
-Without `--reviewer` or `--model`, the script falls back to its built-in Claude
-default; pass `--reviewer`, `--model`, and `--effort xhigh` explicitly per
-`AGENTS.md`. [Reviewer settings](#reviewer-settings) lists the built-in
-defaults and the model, effort, and permission flags each reviewer uses. The tool resolves the GitHub PR head and repository
+Without `--reviewer`, the script defaults to Claude; without `--model`, it uses
+the selected reviewer's built-in model. Pass `--reviewer`, `--model`, and
+`--effort xhigh` explicitly per `AGENTS.md`. [Reviewer settings](#reviewer-settings)
+lists the built-in defaults and the model, effort, and permission flags each
+reviewer uses. The tool resolves the GitHub PR head and repository
 identity, checks that your clean task branch matches it, fetches the head/base
 commits using matching configured repository URLs, and creates one worktree and
 one reviewer session per request. Later rounds advance that worktree without
