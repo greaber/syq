@@ -19,12 +19,17 @@ not evidence that the user asked for or agreed to it.
 
 When reviewing, separate what the task called for from what the PR adds
 beyond it: new workflows or triggers, recurring CI or hosting cost, new
-policy or defaults, broadened guarantees, or behavior in unrelated areas.
+policy or defaults, broadened guarantees, unflagged edits to pre-existing
+tests, or behavior in unrelated areas.
 Report each such addition at the top of the review, stating its cost or
 consequence, even when the PR explains it and even when the implementation is
 sound. Do not file it as a deliberate choice that needs no action. The
 requesting agent must take it to the user, who decides whether the expansion
 stays; "the PR says it is intentional" is not that decision.
+
+Flag any edit to a pre-existing test that weakens, relaxes, or alters a
+pinned contract — especially if the implementing agent did not call it out
+explicitly with a reason.
 
 ## Review reports
 
