@@ -27,7 +27,25 @@ The macOS suite is `gh workflow run macos.yml --ref <task-branch>`. Each run
 occupies a macOS runner for half an hour or more. On a task branch it runs SDK
 packaging and the release tooling suites only when the branch changes them or
 with `-f complete=true`, and a newer dispatch on the same branch cancels the
-older run.
+older run. Do not rerun it after it passed at the same commit, or after a
+passing run on the branch, unless later commits could change its result.
+
+## Local Docker suites (`real-ssh` and `s3`)
+
+Two suites cover behavior Rust unit/local tests cannot reach. Both run in
+Docker and can run locally or in CI (`suites='real-ssh s3'`):
+
+```bash
+scripts/test-real-ssh.py          # use --case <name> while iterating
+scripts/test-s3.py                # disposable local S3 (~1 min after build)
+```
+
+`tests/real-ssh/README.md` describes the three-container OpenSSH coverage. The
+S3 suite covers upload, download, server copy, expressions, directory markers,
+pruning, streams, and listing. Decide from scenarios, not just changed files
+(copy planning, expressions, directory creation, and restricted-receiver
+behavior reach both suites). Neither runs in `cargo test` or post-merge CI;
+nightly and full manual `ci.yml` runs include both.
 
 ## The `dispatched-checks` merge gate
 
