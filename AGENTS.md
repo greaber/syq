@@ -35,7 +35,7 @@ Cutting a release, creating/pushing a release tag, approving a publication deplo
 
 - **Always `xhigh` effort:** Run coding, debugging, and reviews at `xhigh` unless asked otherwise. Pass effort explicitly in T3 `delegate_task` (`reasoningEffort: "xhigh"` Codex, `effort: "xhigh"` Claude, `thought_level: "xhigh"` Antigravity).
 - **OpenAI work agents:** Use only GPT 6.3 Astra (`gpt-6.3-astra`) for work, including research, coding, debugging, delegates and independent reviews. If unavailable, report the blocker; never substitute another OpenAI model. This does not restrict non-OpenAI agents or background text generation such as thread titles.
-- **Coding delegation:** Use `GPT 6.3 Astra` (`xhigh`) by default; `Neon` or `Fable 5.2` (`xhigh`) for high-stakes designs. On high-stakes/subtle designs (concurrency, state machines, wire/storage redesigns), consider asking the user about parallel independent worktree implementations.
+- **Coding delegation:** `GPT 6.3 Astra` (`xhigh`) for fast iteration; `Neon` or `Fable 5.2` (`xhigh`) when first-pass systems/CI cleanliness matters more than wall time. On high-stakes/subtle designs (concurrency, state machines, wire/storage redesigns), consider asking the user about parallel independent worktree implementations.
 - **Independent clean-context review:** Every PR gets clean-context review via T3 `delegate_task` (fresh delegate per round with brief, prior findings, fixes, and declined reasons—never `t3_thread_send`), or via `scripts/agent-coordination.py review` ([`scripts/agent-coordination.md`](scripts/agent-coordination.md)) outside T3 Code with explicit `--reviewer`, `--model`, and `--effort xhigh` flags. Reviewers follow [`.claude/skills/syq-review/SKILL.md`](.claude/skills/syq-review/SKILL.md).
   - **Ordinary PRs:** `GPT 6.3 Astra` (`xhigh`), capped at **1–2 full passes** (plus a brief confirmation of small round-2 fixes); pair with `Neon` or `Fable 5.2` (`xhigh`) when cross-family signoff helps.
   - **Complex/high-stakes PRs** (security, protocol, authorization, data integrity, concurrency, or large changes): **`GPT 6.3 Astra` (`xhigh`, 1–2 full passes)** **+ required `Fable 5.2` (`xhigh`)** (optional `Neon` `xhigh`).
@@ -90,4 +90,4 @@ Record CPU time (user + sys) and exact peak memory per process alongside elapsed
   - `macos.yml` only for platform-sensitive changes (platform-differing paths, filesystem/process behavior, packaging).
   Load [`.claude/skills/syq-ci/SKILL.md`](.claude/skills/syq-ci/SKILL.md) for dispatch flags, local Docker suite details, focused remote Linux/macOS checks, resolving failed dispatched checks (resolve without asking only when you introduced the check by mistake with requirements covered or a replacement run passed with its link recorded; otherwise ask), and acknowledging repaired `master` runs. Release validation follows `.agents/skills/syq-release/SKILL.md`.
 
-<!-- guidance-synced: ab270a20 -->
+<!-- guidance-synced: 2331b2f8 -->
