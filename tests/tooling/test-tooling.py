@@ -85,7 +85,7 @@ class TmuxSshHelperTests(unittest.TestCase):
 
             env = {
                 "HOME": str(fake_home),
-                "PATH": f"{stub_bin}:/usr/bin:/bin",
+                "PATH": f"{stub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                 "SSH_AUTH_SOCK": "/tmp/stale.sock",
                 "SSH_CONNECTION": "1.2.3.4 22 5.6.7.8 22",
                 "UNRELATED_VAR": "keep-me",
