@@ -292,13 +292,15 @@ therefore runs any command it chooses as your user, without asking and, for
 Codex, without a sandbox. Start reviews only where you would run that tool the
 same way yourself.
 
-`--model MODEL` and `--effort LEVEL` override the defaults; lower effort suits
-small or test-only changes. For Codex, `--model gpt-6.1-sol` selects GPT-6.1
-Sol instead of GPT-6 Astra:
+`--model MODEL` and `--effort LEVEL` override the script's built-in defaults
+above. Per `AGENTS.md`, keep `--effort xhigh` and pass `--reviewer` and
+`--model` explicitly (for example `--reviewer codex --model gpt-6.2-sol` on
+ordinary PRs, or `--reviewer codex --model gpt-6.2-astra` plus
+`--reviewer claude --model claude-fable-5-2` on complex PRs):
 
 ```sh
 python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
-  --reviewer codex --model gpt-6.1-sol --effort high --additional-reviewer \
+  --reviewer codex --model gpt-6.2-sol --effort xhigh \
   --brief target/task-brief.md
 ```
 
