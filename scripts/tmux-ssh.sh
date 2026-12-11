@@ -5,12 +5,34 @@
 #   source scripts/tmux-ssh.sh               # update SSH_* in the current bash/zsh shell
 
 _syq_tmux_ssh_restore() {
-  local env_out ssh_lines
-  env_out="$(tmux show-env -s 2>/dev/null)" || return 0
-  ssh_lines="$(printf '%s\n' "$env_out" | grep -E '^(SSH_|unset SSH_)' || true)"
-  if [ -n "$ssh_lines" ]; then
-    eval "$ssh_lines"
-  fi
+  local env_out name val seen=" " nl
+  nl="$(printf '\n.')"
+  nl="${nl%.}"
+  env_out="$(tmux show-env 2>/dev/null)" || return 0
+  while IFS= read -r name; do
+    case "$name" in
+      -SSH_*) name="${name#-}" ;;
+      SSH_*=*) name="${name%%=*}" ;;
+      *) continue ;;
+    esac
+    case "$name" in
+      ''|*[!A-Za-z0-9_]*) continue ;;
+    esac
+    case "$seen" in
+      *" $name "*) continue ;;
+    esac
+    seen="${seen}${name} "
+    if val="$(tmux show-env "$name" 2>/dev/null && printf .)"; then
+      val="${val%.}"
+      val="${val%"$nl"}"
+      case "$val" in
+        "-${name}") unset "$name" ;;
+        "${name}="*) export "${name}=${val#"${name}="}" ;;
+      esac
+    fi
+  done <<EOF
+$env_out
+EOF
 }
 
 _syq_tmux_ssh_restore
