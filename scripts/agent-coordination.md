@@ -145,12 +145,15 @@ The PR description by itself is not evidence of what the user requested.
 
 ```sh
 python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
+  --reviewer codex --model gpt-6.2-sol --effort xhigh \
   --brief target/task-brief.md
 ```
 
-Claude is the default reviewer; choose `--reviewer codex` for a Codex reviewer.
-[Reviewer settings](#reviewer-settings) lists the model, effort, and permission
-flags each one uses. The tool resolves the GitHub PR head and repository
+Without `--reviewer`, the script defaults to Claude; without `--model`, it uses
+the selected reviewer's built-in model. Pass `--reviewer`, `--model`, and
+`--effort xhigh` explicitly per `AGENTS.md`. [Reviewer settings](#reviewer-settings)
+lists the built-in defaults and the model, effort, and permission flags each
+reviewer uses. The tool resolves the GitHub PR head and repository
 identity, checks that your clean task branch matches it, fetches the head/base
 commits using matching configured repository URLs, and creates one worktree and
 one reviewer session per request. Later rounds advance that worktree without
@@ -202,8 +205,9 @@ with `review stop-loop` and start a new request. Use the same tool version for
 all participants in a review request.
 
 To request an independent second reviewer, run another `review start` with
-`--additional-reviewer`, choosing Claude (the default) or Codex with
-`--reviewer`. It gets its own session, process, worktree, reports, round limit,
+`--additional-reviewer` and explicit `--reviewer`, `--model`, and `--effort
+xhigh` flags (per `AGENTS.md`, e.g. Codex Astra plus Claude Fable 5.2 on
+complex PRs). It gets its own session, process, worktree, reports, round limit,
 and reviewer settings, all reused across its own rounds. Each request is triaged
 separately; there is no automatic agreement rule between reviewers. Use collect
 or triage mode when you want to compare their reports before deciding on fixes.
@@ -292,13 +296,15 @@ therefore runs any command it chooses as your user, without asking and, for
 Codex, without a sandbox. Start reviews only where you would run that tool the
 same way yourself.
 
-`--model MODEL` and `--effort LEVEL` override the defaults; lower effort suits
-small or test-only changes. For Codex, `--model gpt-6.1-sol` selects GPT-6.1
-Sol instead of GPT-6 Astra:
+`--model MODEL` and `--effort LEVEL` override the script's built-in defaults
+above. Per `AGENTS.md`, keep `--effort xhigh` and pass `--reviewer` and
+`--model` explicitly (for example `--reviewer codex --model gpt-6.2-sol` on
+ordinary PRs, or `--reviewer codex --model gpt-6.2-astra` plus
+`--reviewer claude --model claude-fable-5-2` on complex PRs):
 
 ```sh
 python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
-  --reviewer codex --model gpt-6.1-sol --effort high --additional-reviewer \
+  --reviewer codex --model gpt-6.2-sol --effort xhigh \
   --brief target/task-brief.md
 ```
 

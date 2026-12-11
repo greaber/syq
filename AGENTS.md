@@ -171,11 +171,10 @@ the conversation instead.
 - Durable task work belongs in commits on the task branch. Changes intended for
   `master` go through a pull request; do not commit them directly on `master` or
   merge task branches from the coordination checkout.
-- Merge your own task's pull request once each of its review requests reaches
-  `complete` (with findings fixed or declined with a reason) and
-  `scripts/branch-status.py` has no failing branch checks, when it is a clear
-  improvement within the task and any remaining choices are technical (where
-  the agent has the relevant
+- Merge your own task's pull request once each required review finishes (with
+  findings fixed or declined with a reason) and `scripts/branch-status.py` has
+  no failing branch checks, when it is a clear improvement within the task and
+  any remaining choices are technical (where the agent has the relevant
   context). When reporting the merge, note any minor edge-case shifts worth
   knowing in plain English.
 - Ask before merging (unless the user already asked to merge that pull
@@ -259,21 +258,13 @@ workspace crate on crates.io, perform only the requested action.
 Never move or force-update a release tag, and never delete one that has
 reached any published destination. The skill holds the full tag lifecycle.
 
-## Reviews
+## Delegation and reviews
 
-Every change gets an independent review before it merges: at least one
-reviewer that starts from clean context and did not write the change. The
-implementing or coordinating agent starts the review and follows it itself
-with `scripts/agent-coordination.py review` (see
-[`scripts/agent-coordination.md`](scripts/agent-coordination.md)). The tool
-carries reports and later rounds, so the user starts nothing and passes
-nothing along. The default reviewer, Claude Opus 5.5 at `xhigh` effort
-without approval prompts, suits most PRs. For security, protocol,
-authorization or data-integrity changes, and for large PRs, also add
-`--additional-reviewer --reviewer codex` with GPT-6 Astra (the default) or
-GPT-6.1 Sol (`--model gpt-6.1-sol`): a second model occasionally finds
-important issues Opus misses. Lower effort is fine for small or test-only
-changes.
+- **Always use `xhigh` effort:** Run coding, debugging, and review tasks at `xhigh` effort unless the user explicitly asks otherwise. When calling T3 `delegate_task`, pass the provider's effort option explicitly (`reasoningEffort: "xhigh"` for Codex, `effort: "xhigh"` for Claude, `thought_level: "xhigh"` for Antigravity) so provider defaults cannot silently drop to `low` or `medium`.
+- **Coding delegation:** Use **`GPT 6.2 Sol` (`xhigh`)** for fast, low-cost iteration; use **`Neon` (`xhigh`)** or **`Fable 5.2` (`xhigh`)** when first-pass systems/CI cleanliness matters more than wall time. For genuinely difficult or high-stakes tasks (subtle concurrency, state machines, wire/storage redesigns), consider asking the user whether to run **parallel independent implementations** in separate worktrees (`Neon`, `Fable 5.2`, `GPT 6.2 Sol`), then pick the strongest base and incorporate the best parts.
+- **Independent review:** Every change gets at least one independent clean-context review before it merges: a reviewer that starts from clean context and did not write the change. The implementing or coordinating agent starts and follows reviews itself via T3 `delegate_task` (each review or re-check is a fresh `delegate_task` with brief, prior findings, fixes, and declined reasons — never `t3_thread_send`), or via `scripts/agent-coordination.py review` (see [`scripts/agent-coordination.md`](scripts/agent-coordination.md)) when running outside T3 Code — passing explicit `--reviewer`, `--model`, and `--effort xhigh` flags to override the script's older defaults — so the user starts nothing and passes nothing along.
+  - **Ordinary PRs:** Run 1 pass of **`GPT 6.2 Sol` (`xhigh`)** as a fast adversarial bug hunter. Cap full Codex review passes (`Sol` / `Astra`) at **1–2 passes** with author triage rather than looping until `approve` (a brief focused confirmation check of small fixes from round 2 is still fine so no edit merges unreviewed). Pair with **`Neon` (`xhigh`)** or **`Fable 5.2` (`xhigh`)** when cross-family signoff is useful.
+  - **Complex or high-stakes PRs** (security, protocol, authorization, data-integrity, concurrency, or large changes): escalate the Codex pass to **`GPT 6.2 Astra` (`xhigh`)** (1–2 full passes max) **and require `Fable 5.2` (`xhigh`)** (optionally adding **`Neon` (`xhigh`)**). Prefer cross-family coverage rather than relying solely on same-family review.
 
 When you are the reviewer, follow
 [`.claude/skills/syq-review/SKILL.md`](.claude/skills/syq-review/SKILL.md).
@@ -440,6 +431,8 @@ performance claim, or replacing an existing copy or I/O path.
 
 ## Verification
 
+**Flag edits to pre-existing tests**: Never silently modify a pre-existing test to make it pass or satisfy a reviewer. Call out every edit to existing tests explicitly with the reason.
+
 **Fix problems, don't skip work**: When a check, test, or verification step fails because a tool isn't installed or a dependency is missing, use the repository's pinned, project-local setup method and retry. Do not silently skip the step. Do not install or upgrade tools globally, use unpinned package sources, or change system configuration without explicit user approval. If the repository has no suitable local setup path or the remaining fix requires privileges or credentials, ask the user for help. This applies broadly — missing tools, broken environments, configuration issues, or any other blocker. The default is to fix the problem, not work around it by skipping.
 
 `scripts/setup.sh` is that setup. Run it without arguments to install the
@@ -585,3 +578,5 @@ Nightly should run every test in the repository. Leaving a test out of
 nightly needs the user's explicit agreement. Full validation remains required
 before release. Pay particular attention to remote, TCP, platform-specific,
 and performance behavior when choosing checks.
+
+<!-- guidance-synced: 032ee325 -->
