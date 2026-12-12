@@ -296,6 +296,11 @@ fn distant_downloads_pair_only_automatic_ranges_with_room_for_parallel_requests(
     engine.tuning.observe_control(Duration::from_millis(1));
     assert_eq!(sizes(&engine, 8 * GIB), (64, 64));
 
+    let wide = planning_engine(&["--performance-tuning=s3-parts-per-object=512,s3-requests=512"]);
+    wide.tuning.observe_control(Duration::from_millis(100));
+    assert_eq!(sizes(&wide, 4 * GIB), (8, 8));
+    assert_eq!(sizes(&wide, 32 * GIB), (8, 16));
+
     for (flag, expected) in [
         ("--performance-tuning=s3-part-size=8M", 8),
         ("--performance-tuning=s3-part-size=12M", 12),

@@ -269,7 +269,7 @@ impl Engine {
     pub(super) fn download_range_size(&self, size: u64, part_size: u64) -> u64 {
         if self.options.automatic_part_size
             && part_size == 8 << 20
-            && size >= 4 * MULTIPART_REQUESTS as u64 * (2 * part_size)
+            && size >= 4 * MULTIPART_REQUESTS.max(self.part_workers()) as u64 * (2 * part_size)
             && self.tuning.far()
         {
             2 * part_size
