@@ -1576,6 +1576,28 @@ impl Worker {
                 return Ok(Plan::Matched);
             }
 
+            // A file a grouped comparison already found different, or could not
+            // patch, is copied whole without comparing it again.
+            let reuse_blocks = !job.compared && self.opts.reuses_blocks();
+            let checksum = self.opts.checksum && !job.compared;
+            let final_file = job
+                .dst_entry
+                .as_deref()
+                .filter(|entry| entry.kind() == Kind::File);
+            // A local whole-file copy only needs to find the first difference.
+            // Probe before looking for a snapshot so a match keeps its inode
+            // and a snapshot miss doesn't start the comparison over.
+            let mut known_different = false;
+            if checksum && self.opts.same_host && !reuse_blocks && size > 0 && !job.replace {
+                if let Some(existing) = final_file {
+                    if existing.size() == size && self.matches_final_windows(&job)? {
+                        self.finish_matched_basis(idx, &job)?;
+                        return Ok(Plan::Matched);
+                    }
+                    known_different = true;
+                }
+            }
+
             if opts.snapshots.enabled()
                 && !job.resume_partial
                 && !self.sched.is_aborted()
@@ -1585,12 +1607,10 @@ impl Worker {
                     TargetCondition::MatchesFingerprint { .. }
                 )
             {
-                if !job.replace
+                if !known_different
+                    && !job.replace
                     && self.opts.checksum
-                    && job
-                        .dst_entry
-                        .as_ref()
-                        .is_some_and(|entry| entry.kind() == Kind::File && entry.size() == size)
+                    && final_file.is_some_and(|entry| entry.size() == size)
                 {
                     let diff = self.diff_final_and_hold(&job)?;
                     if diff.ranges.is_empty() && diff.held_len == Some(size) {
@@ -1621,31 +1641,6 @@ impl Worker {
 
             // Only a new file is written in place (`--in-place=new`).
             let inplace = job.inplace;
-            // A file a grouped comparison already found different, or could not
-            // patch, is copied whole without comparing it again.
-            let reuse_blocks = !job.compared && self.opts.reuses_blocks();
-            let checksum = self.opts.checksum && !job.compared;
-            let final_file = job
-                .dst_entry
-                .as_deref()
-                .filter(|entry| entry.kind() == Kind::File);
-            // An explicit content check decides whether an existing file needs
-            // copying; it does not change how the copy is made. Without block
-            // reuse a differing file is replaced whole, so on the same host probe
-            // equality and stop at the first difference rather than hashing both
-            // files to the end; the windows cost no round trips there. A matching
-            // file finishes through its retained inode. Remote copies keep their
-            // single exchange below.
-            let mut known_different = false;
-            if checksum && self.opts.same_host && !reuse_blocks && size > 0 && !job.replace {
-                if let Some(existing) = final_file {
-                    if existing.size() == size && self.matches_final_windows(&job)? {
-                        self.finish_matched_basis(idx, &job)?;
-                        return Ok(Plan::Matched);
-                    }
-                    known_different = true;
-                }
-            }
             // Same-machine copy: let the receiver move the bytes directly (kernel
             // offload, or an eligible sequential userspace writer) instead of
             // framing, hashing and scheduling them through the transport.
