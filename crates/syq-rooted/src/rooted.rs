@@ -58,7 +58,7 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(all(test, target_os = "macos"))]
 use crate::test_support::macos_clone as macos_clone_support;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub mod directory_gate;
 mod operator;
 mod publication;
@@ -804,6 +804,26 @@ impl Root {
             #[cfg(any(target_os = "linux", test))]
             _turn: directory_gate::turn(self.identity, _parents),
         })
+    }
+
+    /// Limit batches only on the root's own APFS volume. Check a nested
+    /// parent once per batch in case it is on another mount. This lookup
+    /// only affects scheduling. Creation and publication still resolve and
+    /// validate their own paths.
+    #[cfg(target_os = "macos")]
+    pub fn apfs_batch_gate(&self, path: &RelativePath) -> Option<Arc<directory_gate::Gate>> {
+        let dev = self.identity.dev;
+        if !self.parent_is_apfs(dev, &self.directory).ok()? {
+            return None;
+        }
+        let (parents, _) = path.leaf().ok()?;
+        if !parents.is_empty() {
+            let parent = self.resolve_parent(path).ok()?;
+            if parent.directory.metadata().ok()?.dev() != dev {
+                return None;
+            }
+        }
+        Some(directory_gate::apfs_gate(dev))
     }
 
     pub fn identity(&self) -> RootIdentity {

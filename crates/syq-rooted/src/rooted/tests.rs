@@ -40,6 +40,29 @@ fn relative(path: &[u8]) -> RelativePath {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn apfs_batches_share_a_gate_across_parents_and_open_roots() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = Root::open(temp.path()).unwrap();
+    let child = temp.path().join("child");
+    fs::create_dir(&child).unwrap();
+    let nested = Root::open(&child).unwrap();
+    let gate = root.apfs_batch_gate(&relative(b"file"));
+    let apfs = filesystem_is(&root.directory, b"apfs").unwrap();
+    assert_eq!(gate.is_some(), apfs);
+    if let Some(gate) = gate {
+        let sibling = root.apfs_batch_gate(&relative(b"child/file")).unwrap();
+        let reopened = nested.apfs_batch_gate(&relative(b"other")).unwrap();
+        assert!(Arc::ptr_eq(&gate, &sibling));
+        assert!(Arc::ptr_eq(&gate, &reopened));
+    }
+    assert!(root.apfs_batch_gate(&relative(b"missing/file")).is_none());
+    let other = Root::open(temp.path()).unwrap();
+    other.root_is_apfs.set(false).unwrap();
+    assert!(other.apfs_batch_gate(&relative(b"child/file")).is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn apfs_clone_is_private_independent_and_never_replaces_a_partial() {
     if !macos_clone_support::available() {
         return;

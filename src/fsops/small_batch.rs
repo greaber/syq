@@ -1812,13 +1812,21 @@ impl FsOps {
             return;
         };
         let (root, directory) = (first.root.clone(), first.relative.clone());
+        // Keep the gate across the run, but take separate turns for creation
+        // and publication so that file writes never occupy a slot.
+        #[cfg(target_os = "macos")]
+        let gate = root.apfs_batch_gate(&directory);
+        #[cfg(target_os = "macos")]
+        let turn = || gate.as_ref().map(crate::rooted::directory_gate::apfs_turn);
+        #[cfg(not(target_os = "macos"))]
+        let turn = || root.mutation_turn(&directory).ok();
         let source = |index: usize| sources.get(index).and_then(Option::as_ref);
         let mut stages = Vec::with_capacity(run.len());
         let mut retry = Vec::new();
         {
             // A turn only schedules. If it cannot be taken, the operations
             // themselves report what is wrong with the path.
-            let _turn = root.mutation_turn(&directory).ok();
+            let _turn = turn();
             let reuse_clone_staging = run.len() > 1;
             #[cfg(target_os = "macos")]
             let first_index = run[0].0;
@@ -1946,7 +1954,7 @@ impl FsOps {
                 .iter()
                 .any(|(index, _)| puts[*index].replaces)
                 .then(|| root.replacement_turn());
-            let _turn = root.mutation_turn(&directory).ok();
+            let _turn = turn();
             // Reopen from the root at the start of publication. Only ordinary
             // renames borrow this handle. Leave its descriptor available if
             // any publication in the run needs to open its own parent.
