@@ -8189,17 +8189,19 @@ fn start_rule(workers: usize, network_destination: bool) -> StartRule {
 
 #[test]
 fn only_known_local_storage_qualifies_for_cpu_based_tree_startup() {
-    for kind in ["ext", "xfs", "btrfs", "tmpfs", "zfs", "apfs", "overlay"] {
-        assert!(local_tree_storage(Some(kind)), "{kind}");
-    }
+    assert_eq!(local_tree_floor(Some("tmpfs")), 2);
+    assert_eq!(local_tree_floor(Some("xfs")), 4);
+    assert_eq!(local_tree_floor(Some("zfs")), 4);
     for kind in [
         None,
         Some("nfs"),
         Some("smbfs"),
         Some("ceph"),
         Some("other"),
+        Some("overlay"),
+        Some("apfs"),
     ] {
-        assert!(!local_tree_storage(kind), "{kind:?}");
+        assert_eq!(local_tree_floor(kind), usize::MAX, "{kind:?}");
     }
 }
 

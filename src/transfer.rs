@@ -117,13 +117,14 @@ fn initial_range_workers(
     limit.min((capacity.min(usize::MAX as u64) as usize).max(1))
 }
 
-// Mounts with network latency can need many outstanding requests even on a
-// single CPU. Only reduce the start when both endpoint hints identify local storage.
-fn local_tree_storage(kind: Option<&str>) -> bool {
-    matches!(
-        kind,
-        Some("ext" | "xfs" | "btrfs" | "tmpfs" | "zfs" | "apfs" | "overlay")
-    )
+// Even a single CPU needs outstanding reads to cover cache misses on disk.
+// Network or unmeasured mounts retain the ordinary start.
+fn local_tree_floor(kind: Option<&str>) -> usize {
+    match kind {
+        Some("tmpfs") => 2,
+        Some("xfs" | "zfs") => 4,
+        _ => usize::MAX,
+    }
 }
 
 /// How many workers a copy starts with, from what is known when they start.
@@ -4918,14 +4919,18 @@ fn run_transfer(
             *history_context.borrow_mut() = Some(key);
         }
         if autotune
-            && opts.same_host
+            && opts.copy_policy(bwlimit.is_some()).prefer_whole_files()
             && selected_history.is_none()
             && !network_destination
-            && local_tree_storage(source_filesystem.as_ref().map(|fs| fs.kind.as_str()))
-            && local_tree_storage(destination_filesystem.as_ref().map(|fs| fs.kind.as_str()))
         {
-            if let Ok(cpus) = std::thread::available_parallelism() {
-                tree_start_limit.set(cpus.get().saturating_mul(2));
+            let floor = local_tree_floor(source_filesystem.as_ref().map(|fs| fs.kind.as_str()))
+                .max(local_tree_floor(
+                    destination_filesystem.as_ref().map(|fs| fs.kind.as_str()),
+                ));
+            if floor < args.transfer.connections {
+                if let Ok(cpus) = std::thread::available_parallelism() {
+                    tree_start_limit.set(floor.max(cpus.get().saturating_mul(2)));
+                }
             }
         }
         if let Some(history) = progress.tuning_history.get() {

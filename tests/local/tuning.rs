@@ -2967,12 +2967,9 @@ fn network_destinations_keep_remembered_starting_counts() {
     // A remembered count can lower a small tree's start...
     remember(2);
     assert_eq!(copy("small", "small-remembered"), (2, true));
-    // ...and sets the start for larger files.
+    // ...and can exceed the cold start for larger files, even on one CPU.
     remember(24);
-    assert_eq!(
-        copy("large", "large-remembered").0,
-        24.min(expected_local_start() as i64)
-    );
+    assert_eq!(copy("large", "large-remembered"), (24, true));
 }
 
 #[cfg(debug_assertions)]
@@ -3013,6 +3010,35 @@ fn remote_network_destinations_start_within_the_ssh_limit() {
         let (workers, flagged) = started_workers(&t.path("history.sqlite"));
         assert_eq!(flagged, network);
         assert_eq!(workers, if network { 8 } else { 1 });
+    }
+}
+
+#[test]
+fn forced_range_paths_keep_the_streaming_start_for_small_trees() {
+    let data = vec![1; 160 * 1024];
+    for path in ["ranges", "streaming"] {
+        let t = Tmp::new();
+        for file in 0..600 {
+            write(&t.path(&format!("source/d{}/f{file}", file % 8)), &data);
+        }
+        let output = history_command(&t)
+            .args([
+                "cp",
+                &format!("--performance-tuning=copy-path={path}"),
+                "--srcs-in",
+                &t.s("source"),
+                "--into",
+                &t.s("destination"),
+                "--no-progress",
+            ])
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert_same_tree(&t.path("source"), &t.path("destination"));
+        let (workers, network) = started_workers(&t.path("history.sqlite"));
+        if !network {
+            assert!((5..=6).contains(&workers), "{path}: {workers}");
+        }
     }
 }
 
@@ -3060,17 +3086,15 @@ fn network_destinations_start_larger_small_file_trees_while_planning() {
                 )
                 .unwrap();
             let event: serde_json::Value = serde_json::from_str(&context).unwrap();
-            let local = ["source_type", "destination_type"].iter().all(|key| {
-                matches!(
-                    event["data"][*key].as_str(),
-                    Some("ext" | "xfs" | "btrfs" | "tmpfs" | "zfs" | "apfs" | "overlay")
-                )
-            });
-            let cap = std::thread::available_parallelism()
-                .ok()
-                .filter(|_| local)
-                .map_or(32, |cpus| 2 * cpus.get() as i64);
-            assert!((4.min(cap)..=5.min(cap)).contains(&workers), "{workers}");
+            let ram = cfg!(target_os = "linux")
+                && ["source_type", "destination_type"]
+                    .iter()
+                    .all(|key| event["data"][*key].as_str() == Some("tmpfs"));
+            if ram && std::thread::available_parallelism().is_ok_and(|n| n.get() == 1) {
+                assert_eq!(workers, 2);
+            } else {
+                assert!((4..=5).contains(&workers), "{workers}");
+            }
         }
     }
 }
