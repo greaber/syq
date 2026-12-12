@@ -4231,6 +4231,127 @@ fn checksum_inplace_compares_before_writing_over_ssh_and_tcp() {
 }
 
 #[cfg(debug_assertions)]
+fn named_file_push(t: &Tmp, names: &[String]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .arg("cp")
+        .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+        .args([
+            "--to",
+            "fake",
+            "--into",
+            &t.s("dst"),
+            "--no-tcp",
+            "--no-progress",
+        ])
+        .arg("--rsh")
+        .arg(fake_rsh(t))
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"));
+    command
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_files_past_the_small_copy_limit_share_a_destination_lookup() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..65).rev().map(|i| format!("file-{i}")).collect();
+    for (i, name) in names.iter().enumerate() {
+        for side in ["src", "dst"] {
+            let path = t.path(&format!("{side}/{name}"));
+            write(&path, &vec![b'x'; i + 1]);
+            set_mtime(&path, 1_600_000_000);
+        }
+    }
+
+    let out = named_file_push(&t, &names).run().unwrap();
+    assert_output_ok(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("unchanged (65 files)"), "{stdout}");
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    // One root check and one lookup for all the leaves.
+    assert_eq!(destination_lookup_count(&lookups), 2, "{lookups}");
+    assert_eq!(widest_destination_lookup(&lookups), 65, "{lookups}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_files_filtered_in_the_middle_keep_lookup_positions() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..65).map(|i| format!("file-{i}")).collect();
+    for (i, name) in names.iter().enumerate() {
+        for side in ["src", "dst"] {
+            let path = t.path(&format!("{side}/{name}"));
+            write(&path, &vec![b'x'; i + 1]);
+            set_mtime(&path, 1_600_000_000);
+        }
+    }
+    write(&t.path("dst/file-32"), b"excluded");
+    let out = named_file_push(&t, &names)
+        .args(["--where", "src.name != 'file-32'"])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path("dst/file-32")), b"excluded");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("unchanged (64 files)"), "{stdout}");
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert_eq!(destination_lookup_count(&lookups), 2, "{lookups}");
+    assert_eq!(widest_destination_lookup(&lookups), 64, "{lookups}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_files_report_only_selected_conflicts_in_argument_order() {
+    let t = Tmp::new();
+    existing_destination_tree(&t, false);
+    let out = named_file_push(&t, &["c".into(), "b".into(), "a".into()])
+        .args(["--ignore=b", "--if-exists=error"])
+        .run()
+        .unwrap();
+    assert!(!out.status.success());
+    let errors = stderr_of(&out);
+    let first = errors.find("dst/c").unwrap();
+    let last = errors.find("dst/a").unwrap();
+    assert!(first < last && !errors.contains("dst/b"), "{errors}");
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert_eq!(widest_destination_lookup(&lookups), 2, "{lookups}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_files_refresh_later_lookups_after_a_metadata_repair() {
+    let t = Tmp::new();
+    existing_destination_tree(&t, false);
+    fs::set_permissions(t.path("src/a"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(t.path("dst/a"), fs::Permissions::from_mode(0o644)).unwrap();
+    let held = t.path("repair-held");
+    let release = t.path("repair-release");
+    let mut child = named_file_push(&t, &["a".into(), "b".into(), "c".into()])
+        .arg("--copy-metadata=permissions")
+        .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
+        .env("SYQ_TEST_QUICK_META_READY_FILE", &held)
+        .env("SYQ_TEST_QUICK_META_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "first file's permission repair");
+    write(&t.path("dst/c"), b"changed during repair");
+    release_confinement_barrier(&release);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert_eq!(read(&t.path("dst/c")), b"c");
+    assert_eq!(fs::metadata(t.path("dst/a")).unwrap().mode() & 0o777, 0o600);
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert_eq!(widest_destination_lookup(&lookups), 3, "{lookups}");
+}
+
+#[cfg(debug_assertions)]
 #[test]
 fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
     let policies: [&[&str]; 6] = [
