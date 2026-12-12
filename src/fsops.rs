@@ -680,6 +680,8 @@ pub struct FsOps {
     /// A served range's allocation, given back once its bytes were sent, for
     /// the next `read_range` on this connection (`reuse_read_buffer`).
     read_buffer: Option<Vec<u8>>,
+    /// A local source can lend its range buffer to the outgoing compressor.
+    pub(crate) compress_ranges: bool,
     partial_candidates: HashMap<FileLocation, HashMap<PathBytes, Vec<PathBytes>>>,
     partial_directory_order: VecDeque<FileLocation>,
     /// Devices this connection has probed for whether a new file can be
@@ -1064,6 +1066,7 @@ impl FsOps {
             finalize_repeated: false,
             comparison_window: None,
             read_buffer: None,
+            compress_ranges: false,
             partial_candidates: HashMap::new(),
             partial_directory_order: VecDeque::new(),
             fixed_wide_mode_devices: HashMap::new(),

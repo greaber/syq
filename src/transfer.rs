@@ -2039,7 +2039,7 @@ struct WorkerConnector {
 impl WorkerConnector {
     fn source(&self, reuse_control: bool) -> Result<Box<dyn Conn>> {
         self.src_ep.connect_with_sources(
-            self.compress,
+            self.compress && !self.opts.same_host,
             self.sources.clone(),
             reuse_control,
             Some(&self.setups),

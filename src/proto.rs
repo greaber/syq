@@ -2844,10 +2844,15 @@ impl<W: Write> FrameWriter<W> {
             })?;
             return self.w.flush();
         }
+        let payload = Self::serialize(msg)?;
+        self.write_payload(payload)
+    }
+
+    fn serialize<T: Serialize + SizeHint>(msg: &T) -> io::Result<Vec<u8>> {
         let payload = postcard::to_extend(msg, Vec::with_capacity(msg.size_hint()))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Self::check_message_size(payload.len(), msg.frame_limit())?;
-        self.write_payload(payload)
+        Ok(payload)
     }
 
     /// As `write_msg`, but free the message once it is encoded, so that its
@@ -2857,14 +2862,59 @@ impl<W: Write> FrameWriter<W> {
             return self.write_msg(&msg);
         }
         self.write_preamble()?;
-        let payload = postcard::to_extend(&msg, Vec::with_capacity(msg.size_hint()))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        Self::check_message_size(payload.len(), msg.frame_limit())?;
+        let payload = Self::serialize(&msg)?;
         drop(msg);
         self.write_payload(payload)
     }
 
+    /// Return a local range's allocation to its producer after writing.
+    /// Its contents are scratch once the frame has been serialized.
+    pub(crate) fn write_request(&mut self, req: Request) -> io::Result<Option<Vec<u8>>> {
+        if !matches!(req, Request::WriteRange { .. }) {
+            self.write_owned(req)?;
+            return Ok(None);
+        }
+        let payload = if self.compress {
+            self.write_preamble()?;
+            Some(Self::serialize(&req)?)
+        } else {
+            self.write_msg(&req)?;
+            None
+        };
+        let Request::WriteRange { data, .. } = req else {
+            unreachable!("matched above")
+        };
+        let mut buffer = data.into_recyclable_vec();
+        if let Some(payload) = payload {
+            // Use the source allocation instead of keeping a third block per
+            // worker. A long header or a tight buffer uses the usual scratch.
+            if let Some(scratch) = buffer.as_mut().filter(|buf| {
+                payload.len() > COMPRESS_MIN
+                    && self
+                        .compression
+                        .output_bound(payload.len())
+                        .is_ok_and(|n| n <= buf.capacity())
+            }) {
+                let len = scratch.len();
+                self.compression.swap_output(scratch);
+                let result = self.write_frame(payload);
+                self.compression.swap_output(scratch);
+                scratch.truncate(len);
+                result?;
+            } else {
+                self.write_payload(payload)?;
+            }
+        }
+        Ok(buffer)
+    }
+
     fn write_payload(&mut self, payload: Vec<u8>) -> io::Result<()> {
+        self.write_frame(payload)?;
+        self.compression.finish_frame();
+        Ok(())
+    }
+
+    fn write_frame(&mut self, payload: Vec<u8>) -> io::Result<()> {
         let encoded = if self.compress && payload.len() > COMPRESS_MIN {
             self.compression.encode(&payload).ok().flatten()
         } else {
@@ -2890,7 +2940,6 @@ impl<W: Write> FrameWriter<W> {
                 ));
             }
         }
-        self.compression.finish_frame();
         Ok(())
     }
 }

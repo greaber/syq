@@ -1509,16 +1509,7 @@ impl Conn for RemoteConn {
         self.deferred.sent += 1;
         // The peer may have to send replies before it reads this request.
         let _sending = self.rx.as_ref().and_then(Replies::sending);
-        if let Request::WriteRange { .. } = &req {
-            self.w.write_msg(&req).map_err(|e| self.io_err(e.into()))?;
-            let Request::WriteRange { data, .. } = req else {
-                unreachable!("matched above")
-            };
-            return Ok(data.into_recyclable_vec());
-        }
-        // Free a request's data once it is encoded, before it is compressed.
-        self.w.write_owned(req).map_err(|e| self.io_err(e.into()))?;
-        Ok(None)
+        self.w.write_request(req).map_err(|e| self.io_err(e.into()))
     }
     fn send_expecting_ok(&mut self, req: Request, what: &'static str) -> Result<()> {
         self.send(req)?;
@@ -4341,6 +4332,7 @@ impl Endpoint {
                         unreachable!("destination workers require an isolated receiver")
                     }
                     ConnectionRole::SourceWorker { roots, .. } => {
+                        conn.ops.compress_ranges = compress;
                         let mut initialize = || -> Result<()> {
                             #[cfg(debug_assertions)]
                             {
