@@ -381,6 +381,23 @@ fn local_reversal_keeps_the_pre_probe_baseline_and_respects_limits() {
 }
 
 #[test]
+fn a_failed_local_halving_refines_the_bracket_before_another_increase() {
+    let mut p = Policy::new(32, MIN, MAX).with_transport(TransportProfile::Local);
+    for score in [100., 60., 80.] {
+        measure(&mut p, score);
+    }
+    assert_eq!(p.history, [32, 64, 16, 32]);
+    for _ in 1..PROBE_EVERY {
+        measure(&mut p, 100.);
+        assert_eq!(p.n, 32);
+    }
+    measure(&mut p, 100.);
+    assert_eq!(p.n, 24);
+    measure(&mut p, 115.);
+    assert_eq!(p.settled(), 24);
+}
+
+#[test]
 fn wide_reversal_requires_a_bad_first_local_doubling() {
     use TransportProfile::{Local, Ssh, Tcp};
     for mut p in [

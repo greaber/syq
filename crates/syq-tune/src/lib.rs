@@ -1152,6 +1152,7 @@ impl Policy {
                 // On a contended filesystem the best count can be many steps
                 // below the start. Only a clear loss on a full doubling warrants
                 // a wide probe; return to fine steps as soon as the gains taper.
+                let wide_reduction = self.local_discovery && direction == Direction::Down;
                 self.local_discovery &= match direction {
                     Direction::Up => self.n / STARTUP_STEP == from && score < base * 0.8,
                     Direction::Down => score >= base * 1.2,
@@ -1214,6 +1215,9 @@ impl Policy {
                     // backoff ceiling before reopening those connections.
                     let retry = if self.last_congestion_rejection.is_some() {
                         self.upward_max_backoff_ticks
+                    } else if wide_reduction {
+                        // Missing by half still leaves the intervening counts untested.
+                        PROBE_EVERY
                     } else {
                         self.retry_after(direction)
                     };
