@@ -97,9 +97,9 @@ impl Trace {
         sched: &dyn WorkSource,
         workers: usize,
         rate: Option<f64>,
-        sample: Duration,
+        horizon: Duration,
     ) -> bool {
-        let required = required_remaining_activity(rate, workers, sample);
+        let required = activity_for_horizon(rate, workers, horizon);
         if self.recorder.is_none() {
             return sched.work_left_for(workers, required, FILE_CREDIT);
         }
@@ -201,10 +201,10 @@ impl Trace {
         policy: &mut Policy,
         reason: &str,
         rate: Option<f64>,
-        sample: Duration,
+        horizon: Duration,
     ) {
         let before = self.recorder.as_ref().map(|_| snapshot(policy));
-        let required = required_remaining_activity(rate, policy.n, sample);
+        let required = activity_for_horizon(rate, policy.n, horizon);
         policy.cancel_unapplied();
         self.waiting = None;
         self.event(

@@ -205,6 +205,45 @@ mod integration_tests {
     }
 
     #[test]
+    fn rejected_tail_probe_does_not_open_another_connection() {
+        struct StopAfterDecision(Arc<Sched>, AtomicUsize);
+        impl Meter for StopAfterDecision {
+            fn bytes(&self) -> u64 {
+                if self.1.fetch_add(1, Relaxed) > 0 {
+                    self.0.abort();
+                }
+                0
+            }
+            fn files(&self) -> u64 {
+                0
+            }
+            fn set_active(&self, _: usize) {}
+        }
+
+        // There is still a file in the queue, but too little to use a
+        // new worker. The connection forecast includes the pending probe.
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        sched.push_file(crate::sched::tests::test_job(b"pending", 1 << 20));
+        sched.scan_done();
+        assert!(sched.needs_worker_capacity());
+        let gate = Gate::new(2);
+        gate.mark_ready(0);
+        gate.mark_ready(1);
+        let mut policy = Policy::new(2, 1, 4).with_transport(TransportProfile::Ssh);
+        assert_eq!(policy.observe(100.0), 4);
+        let final_policy = run_with_interval(
+            policy,
+            gate,
+            sched.clone(),
+            Arc::new(StopAfterDecision(sched, AtomicUsize::new(0))),
+            |_| panic!("opening a connection for an inadmissible probe"),
+            Duration::from_millis(5),
+        );
+        assert_eq!(final_policy.n, 2);
+        assert_eq!(final_policy.active(), 2);
+    }
+
+    #[test]
     fn driver_explores_while_all_queued_files_belong_to_shareable_batches() {
         struct ActiveCopy {
             sched: Arc<Sched>,
