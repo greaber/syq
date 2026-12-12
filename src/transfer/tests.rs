@@ -3472,7 +3472,9 @@ fn ssh_update_start_tracks_actual_replacements_not_just_a_populated_directory() 
         let sched = Sched::new(4 * MIB, 32 * MIB);
         let checked = std::cell::Cell::new(Some(0));
         sched.push_file(update(b"existing", 4 * MIB));
-        assert_eq!(ssh_update_start(128, &checked, &sched), 32);
+        assert_eq!(ssh_update_start(128, &checked, &sched), 64);
+        assert_eq!(ssh_update_start(65, &checked, &sched), 33);
+        assert_eq!(ssh_update_start(48, &checked, &sched), 32);
         assert_eq!(ssh_update_start(8, &checked, &sched), 8);
         assert_eq!(
             ssh_update_start(128, &std::cell::Cell::new(None), &sched),

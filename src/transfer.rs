@@ -104,10 +104,10 @@ const FAST_BATCH_READ_BYTES: u64 = 4 << 20;
 const LOCAL_GROUP_FILES: usize = 64;
 
 // SSH measurements from sending new files can overstate the concurrency
-// needed to compare updates. Above the SSH history penalty knee, wait for
-// fresh evidence before growing further. A new or large file restores the
-// full hint as soon as the planner queues it.
-const SSH_UPDATE_START: usize = 32;
+// needed to compare updates. Back off at most one doubling: same-size files
+// can still differ throughout. A new, resized or large file lets the planner
+// request the full hint again.
+const SSH_UPDATE_FLOOR: usize = 32;
 
 fn ssh_update_start(
     workers: usize,
@@ -126,7 +126,7 @@ fn ssh_update_start(
                 .is_some_and(|dst| dst.kind() == Kind::File && dst.size() == size)
     }) {
         checked.set(Some(jobs.len()));
-        workers.min(SSH_UPDATE_START)
+        workers.min(SSH_UPDATE_FLOOR.max(workers.div_ceil(2)))
     } else {
         checked.set(None);
         workers
@@ -4921,7 +4921,7 @@ fn run_transfer(
                 .flatten();
             if let Some(hint) = &hint {
                 args.transfer.connections = hint.workers.min(maximum_workers);
-                if args.transfer.connections > SSH_UPDATE_START
+                if args.transfer.connections > SSH_UPDATE_FLOOR
                     && !hint.refine
                     && profile == tune::TransportProfile::Ssh
                     && !src_ep.is_remote()
@@ -4952,8 +4952,13 @@ fn run_transfer(
         print_transport_diagnostics(args, &src_ep, &dst_ep);
         if args.verbose >= 2 {
             if let Some(hint) = &selected_history {
+                let action = if ssh_updates_checked.get().is_some() {
+                    "considering"
+                } else {
+                    "starting with"
+                };
                 crate::output::diagnostic!(
-                    "syq: auto-tuning: starting with {} connections from transfer {} ({} match)",
+                    "syq: auto-tuning: {action} {} connections from transfer {} ({} match)",
                     args.transfer.connections,
                     hint.run,
                     hint.matched
