@@ -246,6 +246,17 @@ impl Engine {
                 .unwrap_or(usize::MAX),
         )
     }
+
+    // A few ranges on a fast link can hash in parallel and feed larger
+    // batches to one writer. At 16 ranges that holds up to 8 MiB of payload
+    // in the active batches per file, besides the queue and SDK buffers.
+    // Keep the usual pacing granularity under a bandwidth cap.
+    pub(super) fn parallel_buffered_ranges(&self, workers: usize) -> bool {
+        self.tuning.local()
+            && (2..=16).contains(&workers)
+            && self.tuning.request_limit() > 1
+            && self.bandwidth.is_none()
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn download_fast_range(
         &self,
@@ -293,6 +304,10 @@ impl Engine {
         let mut hash = algorithm.map(HashAlgorithm::hasher);
         let mut batch = Vec::new();
         let mut batch_size = 0;
+        let batch_limit = match &output {
+            DownloadSink::Writer(writer) => writer.batch_size(),
+            DownloadSink::Memory(_) => writer::BUFFERED_CHUNK,
+        };
         let mut fragments = bytes::BytesMut::new();
         loop {
             self.check_cancelled()?;
@@ -403,15 +418,15 @@ impl Engine {
                             tree.update(&bytes);
                         }
                         while !bytes.is_empty() {
-                            if batch_size == 0 && bytes.len() >= 128 * 1024 {
-                                self.pace(128 * 1024).await?;
+                            if batch_size == 0 && bytes.len() >= batch_limit {
+                                self.pace(batch_limit as u64).await?;
                                 output
-                                    .write(bytes.split_to(128 * 1024), offset + done)
+                                    .write(bytes.split_to(batch_limit), offset + done)
                                     .await?;
-                                done += 128 * 1024;
+                                done += batch_limit as u64;
                                 continue;
                             }
-                            let n = bytes.len().min(128 * 1024 - batch_size);
+                            let n = bytes.len().min(batch_limit - batch_size);
                             let chunk = bytes.split_to(n);
                             // Tiny slices can pin much larger SDK buffers and
                             // exhaust the scatter limit with only a few bytes.
@@ -425,7 +440,7 @@ impl Engine {
                             }
                             batch_size += n;
                             done += n as u64;
-                            if batch_size == 128 * 1024
+                            if batch_size == batch_limit
                                 || batch.len() + usize::from(!fragments.is_empty()) >= 16
                             {
                                 flush_fragments(&mut batch, &mut fragments);
