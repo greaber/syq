@@ -140,6 +140,66 @@ fn link_dest_hash_rejects_same_time_and_size_and_keeps_equal_destination() {
     assert_eq!(inode(&tree, "dst/item"), inode(&tree, "old/item"));
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn link_dest_hash_miss_stops_at_the_first_different_block() {
+    let source = vec![b'a'; (128 << 10) + 7];
+    let mut changed = source.clone();
+    changed[0] = b'b';
+    for tuning in [
+        "comparison-block-size=64K",
+        "comparison-block-size=64K,copy-path=ranges",
+    ] {
+        let tree = Tmp::new();
+        fixture(&tree, "src/item", &source);
+        fixture(&tree, "dst/item", &changed);
+        fs::create_dir(tree.path("old")).unwrap();
+        let hashes = tree.path("hashes");
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&tree.0)
+            .args(["cp", "--compare=hash", "--link-dest=old"])
+            .args(["--performance-tuning", tuning, "src/item", "--into", "dst"])
+            .env("SYQ_TEST_BASIS_HASH_EVENTS", &hashes)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&tree.path("dst/item")) == source, "{tuning}");
+        assert_eq!(
+            fs::read_to_string(hashes).unwrap(),
+            "hash 0 65536\n",
+            "{tuning}"
+        );
+    }
+}
+
+#[test]
+fn link_dest_hash_keeps_a_match_and_links_a_late_difference() {
+    let tree = Tmp::new();
+    let mut data = vec![b'a'; (128 << 10) + 7];
+    for name in ["src/item", "dst/item", "old/item"] {
+        fixture(&tree, name, &data);
+    }
+    let before = inode(&tree, "dst/item");
+    set_mtime(&tree.path("dst/item"), TIME - 10);
+    let args = [
+        "--compare=hash",
+        "--link-dest=old",
+        "--copy-metadata=mtime",
+        "--performance-tuning=comparison-block-size=64K",
+        "src/item",
+        "--into",
+        "dst",
+    ];
+    copy(&tree, &args);
+    assert_eq!(inode(&tree, "dst/item"), before);
+    assert_eq!(tree.path("dst/item").metadata().unwrap().mtime(), TIME);
+
+    *data.last_mut().unwrap() = b'b';
+    fixture(&tree, "dst/item", &data);
+    copy(&tree, &args);
+    assert_eq!(inode(&tree, "dst/item"), inode(&tree, "old/item"));
+}
+
 #[test]
 fn link_dest_refuses_symlink_descendants_and_operator_paths() {
     use std::os::unix::fs::symlink;
