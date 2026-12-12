@@ -4281,6 +4281,32 @@ fn named_files_past_the_small_copy_limit_share_a_destination_lookup() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn named_files_filtered_in_the_middle_keep_lookup_positions() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..65).map(|i| format!("file-{i}")).collect();
+    for (i, name) in names.iter().enumerate() {
+        for side in ["src", "dst"] {
+            let path = t.path(&format!("{side}/{name}"));
+            write(&path, &vec![b'x'; i + 1]);
+            set_mtime(&path, 1_600_000_000);
+        }
+    }
+    write(&t.path("dst/file-32"), b"excluded");
+    let out = named_file_push(&t, &names)
+        .args(["--where", "src.name != 'file-32'"])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path("dst/file-32")), b"excluded");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("unchanged (64 files)"), "{stdout}");
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert_eq!(destination_lookup_count(&lookups), 2, "{lookups}");
+    assert_eq!(widest_destination_lookup(&lookups), 64, "{lookups}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn named_files_report_only_selected_conflicts_in_argument_order() {
     let t = Tmp::new();
     existing_destination_tree(&t, false);

@@ -2085,14 +2085,14 @@ impl Planner<'_> {
         for mut m in buffered {
             // As with early scan lookups, a control request (in particular
             // a metadata repair) can invalidate every remaining observation.
-            if let Some(entry) = stats
-                .next()
-                .filter(|_| self.dst.requests_sent() == observed)
-            {
-                m.other_stats = Some(std::collections::HashMap::from([(
-                    m.others[0].dst.clone(),
-                    entry,
-                )]));
+            if let Some(file) = m.others.first() {
+                if let Some(entry) = stats
+                    .next()
+                    .filter(|_| self.dst.requests_sent() == observed)
+                {
+                    m.other_stats =
+                        Some(std::collections::HashMap::from([(file.dst.clone(), entry)]));
+                }
             }
             self.apply_mapped(m)?;
         }
@@ -2128,13 +2128,16 @@ impl Planner<'_> {
         // requests by path bytes, including long destination prefixes.
         let mut paths = Vec::new();
         for mapped in buffered {
-            let [file] = mapped.others.as_slice() else {
-                return Ok(Vec::new());
-            };
-            if !mapped.dirs.is_empty() || file.e.kind != Kind::File || !file.e.path.is_empty() {
-                return Ok(Vec::new());
+            match (mapped.dirs.as_slice(), mapped.others.as_slice()) {
+                ([], []) => continue,
+                ([], [file]) if file.e.kind == Kind::File && file.e.path.is_empty() => {
+                    paths.push(file.dst.clone());
+                }
+                _ => return Ok(Vec::new()),
             }
-            paths.push(file.dst.clone());
+        }
+        if paths.len() < 2 {
+            return Ok(Vec::new());
         }
         self.stat_many(paths)
     }
