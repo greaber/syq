@@ -3427,6 +3427,7 @@ impl Engine {
             && digests
                 .iter()
                 .any(|digest| digest.algorithm == HashAlgorithm::Blake3);
+        let workers = self.part_workers();
         let output = super::writer::Writer::with_readback(
             file.clone(),
             object.size,
@@ -3434,7 +3435,9 @@ impl Engine {
                 || digests
                     .iter()
                     .any(|digest| !stream_blake3 || digest.algorithm != HashAlgorithm::Blake3),
-        )?;
+        )?
+        .with_parallel_ranges(self.parallel_buffered_ranges(workers));
+        let object = Arc::new(object);
         let parts = object.size.div_ceil(part_size);
         let _interval = self.progress.copying_interval();
         let failed = std::sync::atomic::AtomicBool::new(false);
@@ -3444,7 +3447,8 @@ impl Engine {
                 let output = output.clone();
                 let file = file.clone();
                 let record = record.clone();
-                let object = &object;
+                let object = object.clone();
+                let engine = self.clone();
                 let state = &state;
                 let initial = if index == 0 { initial.take() } else { None };
                 let slot = if index == 0 {
@@ -3472,20 +3476,33 @@ impl Engine {
                             return Ok::<_, anyhow::Error>((index, None));
                         }
                     }
-                    let mut tree = stream_blake3.then(|| subtrees::Part::new(offset, length));
-                    let hash = self
-                        .download_fast_range(
-                            object,
-                            &output,
-                            offset,
-                            length,
-                            initial,
-                            slot,
-                            Some(range_algorithm),
-                            tree.as_mut(),
-                        )
-                        .await?;
-                    output.flush().await?;
+                    let parallel = output.parallel_ranges();
+                    let range = async move {
+                        let mut tree = stream_blake3.then(|| subtrees::Part::new(offset, length));
+                        let hash = engine
+                            .download_fast_range(
+                                &object,
+                                &output,
+                                offset,
+                                length,
+                                initial,
+                                slot,
+                                Some(range_algorithm),
+                                tree.as_mut(),
+                            )
+                            .await?;
+                        output.flush().await?;
+                        Ok::<_, anyhow::Error>((hash, tree.map(subtrees::Part::finish)))
+                    };
+                    let (hash, pieces) = if parallel {
+                        // Dropping a JoinHandle detaches the range. A JoinSet
+                        // aborts it if the enclosing download is cancelled.
+                        let mut task = tokio::task::JoinSet::new();
+                        task.spawn(Box::pin(range));
+                        task.join_next().await.expect("one download range")??
+                    } else {
+                        range.await?
+                    };
                     let mut record = record.lock().await;
                     record.state.parts.insert(index, hash);
                     record.dirty = true;
@@ -3497,10 +3514,10 @@ impl Engine {
                         record.saved = tokio::time::Instant::now();
                         record.dirty = false;
                     }
-                    Ok((index, tree.map(subtrees::Part::finish)))
+                    Ok((index, pieces))
                 }
             })
-            .buffer_unordered(self.part_workers())
+            .buffer_unordered(workers)
             .inspect(|result| {
                 if result.is_err() {
                     failed.store(true, Relaxed);

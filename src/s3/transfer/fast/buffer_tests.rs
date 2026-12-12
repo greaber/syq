@@ -275,6 +275,24 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
     }
 }
 
+#[test]
+fn parallel_buffered_ranges_need_a_nearby_endpoint_and_room_for_multiple_requests() {
+    let mut engine = planning_engine(&[]);
+    assert!(!engine.parallel_buffered_ranges(4));
+    engine.tuning.observe_control(Duration::from_millis(40));
+    assert!(!engine.parallel_buffered_ranges(4));
+    engine.tuning.observe_control(Duration::from_millis(1));
+    assert!(engine.parallel_buffered_ranges(engine.part_workers()));
+    assert!(engine.parallel_buffered_ranges(16));
+    assert!(!engine.parallel_buffered_ranges(64));
+    assert!(!engine.parallel_buffered_ranges(1));
+    engine.tuning.requests.set_limit(1);
+    assert!(!engine.parallel_buffered_ranges(4));
+    engine.tuning.requests.set_limit(4);
+    engine.bandwidth = Some(crate::bwlimit::BandwidthLimit::new(1 << 20));
+    assert!(!engine.parallel_buffered_ranges(4));
+}
+
 #[tokio::test]
 async fn fragmented_downloads_release_receive_buffers_and_preserve_bytes() {
     use std::sync::atomic::{AtomicUsize, Ordering};

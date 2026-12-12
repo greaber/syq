@@ -8,6 +8,9 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+pub(super) const BUFFERED_CHUNK: usize = 128 * 1024;
+const QUEUE_BYTES: usize = 1024 * 1024;
+
 enum Message {
     Write(bytes::Bytes, u64),
     WriteBatch(Vec<bytes::Bytes>, u64),
@@ -19,6 +22,7 @@ pub(super) struct Writer {
     direct: Option<Arc<File>>,
     file: Arc<File>,
     size: u64,
+    parallel_ranges: bool,
 }
 impl Writer {
     pub fn with_readback(file: Arc<File>, size: u64, readback: bool) -> Result<Self> {
@@ -32,16 +36,31 @@ impl Writer {
             direct,
             file,
             size,
+            parallel_ranges: false,
         })
+    }
+    pub fn with_parallel_ranges(mut self, enabled: bool) -> Self {
+        self.parallel_ranges = enabled && !self.direct();
+        self
+    }
+    pub fn parallel_ranges(&self) -> bool {
+        self.parallel_ranges
+    }
+    pub fn batch_size(&self) -> usize {
+        if self.parallel_ranges {
+            512 * 1024
+        } else {
+            BUFFERED_CHUNK
+        }
     }
     // Downloads waiting for network data must not reserve blocking threads.
     // Clones share the queue once the first buffered write needs it.
     fn sender(&self) -> &mpsc::Sender<Message> {
         self.send.get_or_init(|| {
             let file = self.file.clone();
-            // At most eight batches of 128 KiB queued per destination. SDK chunks can share
-            // larger backing allocations with the active response reader.
-            let (send, mut recv) = mpsc::channel::<Message>(8);
+            // Queue at most 1 MiB per destination, including when parallel
+            // ranges send larger batches. Chunks can share SDK allocations.
+            let (send, mut recv) = mpsc::channel::<Message>(QUEUE_BYTES / self.batch_size());
             tokio::spawn(async move {
                 let mut error = None;
                 while let Some(message) = recv.recv().await {
@@ -558,6 +577,32 @@ mod tests {
             std::io::ErrorKind::StorageFull
         );
         write_batch_with(&[], 0, |_, _| panic!("empty batch should not write")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_ranges_share_the_same_queue_budget_and_completion_barrier() {
+        let dir = crate::test_support::tempdir().unwrap();
+        for parallel in [false, true] {
+            let path = dir.path().join("output");
+            let file = Arc::new(File::create(&path).unwrap());
+            let writer = Writer::with_readback(file, 1 << 20, true)
+                .unwrap()
+                .with_parallel_ranges(parallel);
+            let batch = writer.batch_size();
+            assert_eq!(batch, if parallel { 512 << 10 } else { 128 << 10 });
+            assert_eq!(writer.sender().max_capacity() * batch, 1 << 20);
+            let other = writer.clone();
+            for index in (0..QUEUE_BYTES / batch).rev() {
+                let bytes = bytes::Bytes::from(vec![index as u8; batch]);
+                other.write(bytes, (index * batch) as u64).await.unwrap();
+            }
+            writer.finish().await.unwrap();
+            let data = std::fs::read(path).unwrap();
+            assert_eq!(data.len(), QUEUE_BYTES);
+            for (index, chunk) in data.chunks(batch).enumerate() {
+                assert!(chunk.iter().all(|&b| b == index as u8));
+            }
+        }
     }
 
     #[tokio::test]
