@@ -14,12 +14,11 @@
 //! - While N fills the limit, the limit doubles, and once a change has been
 //!   undone, or from the start of a batch that planning asks to grow
 //!   gradually, grows by an eighth.
-//! - A step up whose added requests carry less than half their share of the
-//!   rate (`PAYING`), in two windows, is undone to what the new rate needs at
-//!   the old rate per request. Steps down by an eighth follow, until one
-//!   costs its share of the rate and is undone in turn, so that the limit
-//!   follows a path that saturates at fewer requests. Below one request
-//!   there is nothing to try, so steps up follow.
+//! - A step up that gains too little rate in two windows is undone to what
+//!   the new rate needs at the old rate per request. Steps down by an eighth
+//!   follow until one costs enough rate to undo in turn, or the limit hits
+//!   one request. Gradual steps accept smaller gains than doubling does,
+//!   unless the service has asked for fewer requests in this batch.
 //! - When the service asks for fewer requests (HTTP 429 or 503), the limit
 //!   halves as the response arrives, whether or not a window is open or the
 //!   request is then retried. Requests admitted before that halving ran into
@@ -253,10 +252,13 @@ pub(super) struct Sample {
     pub rate: f64,
 }
 
-/// Growth pays while each request added carries at least this fraction of
-/// what a request already in flight carries on average: doubling the
-/// requests must raise the rate by at least 41%.
+/// Minimum elasticity to justify more requests. Doubling must gain 41%
+/// before risking another doubling. Keep that stricter test after a refusal.
 const PAYING: f64 = 0.5;
+/// Near saturation, losing a few percent on each step down can give up
+/// much of the rate before the limit turns around. In gradual tuning, a
+/// step of an eighth costs few extra slots, so a gain of about 2% pays.
+const GRADUAL_PAYING: f64 = 0.15;
 
 /// A window's limit and what it measured.
 #[derive(Clone, Copy, Debug)]
@@ -284,6 +286,8 @@ pub(super) struct Policy {
     /// A change has been undone or the service throttled, so growth no
     /// longer doubles.
     settled: bool,
+    /// The service asked for fewer requests during this batch.
+    throttled: bool,
     /// Steps lower the limit, after a step up did not pay, until one costs
     /// as much rate as the requests it removed.
     down: bool,
@@ -305,8 +309,13 @@ impl Policy {
         };
         let step = (limit / 8).max(1);
         if let Some(before) = self.reference.filter(|before| before.limit != limit) {
+            let paying = if self.settled && !self.throttled {
+                GRADUAL_PAYING
+            } else {
+                PAYING
+            };
             match here.elasticity(&before) {
-                Some(paid) if limit > before.limit && paid < PAYING => {
+                Some(paid) if limit > before.limit && paid < paying => {
                     if !self.doubted {
                         self.doubted = true;
                         return limit;
@@ -319,7 +328,7 @@ impl Policy {
                     return self.change(here, needed.clamp(before.limit, limit - 1));
                 }
                 // The requests a step down removed carried their share: back.
-                Some(paid) if limit < before.limit && paid > PAYING => {
+                Some(paid) if limit < before.limit && paid > paying => {
                     self.down = false;
                     return self.change(here, before.limit.min(max));
                 }
@@ -357,6 +366,7 @@ impl Policy {
     pub fn throttled(&mut self, limit: usize) -> usize {
         *self = Self {
             settled: true,
+            throttled: true,
             ..Self::default()
         };
         (limit / 2).max(1)
