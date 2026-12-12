@@ -84,13 +84,17 @@ impl Compressor {
         }
     }
 
+    pub fn output_bound(&self, len: usize) -> io::Result<usize> {
+        match self.policy.mode {
+            Mode::Lz4 => Ok(lz4::block::compress_bound(len)? + 4),
+            _ => Ok(zstd::zstd_safe::compress_bound(len)),
+        }
+    }
+
     /// Every eligible frame is attempted, including after incompressible data.
     /// A compressed representation must save at least 1%, including its prefix.
     pub fn encode(&mut self, input: &[u8]) -> io::Result<Option<(u8, usize)>> {
-        let bound = match self.policy.mode {
-            Mode::Lz4 => lz4::block::compress_bound(input.len())? + 4,
-            _ => zstd::zstd_safe::compress_bound(input.len()),
-        };
+        let bound = self.output_bound(input.len())?;
         if self.output.len() < bound {
             self.output
                 .try_reserve_exact(bound - self.output.len())
@@ -124,6 +128,12 @@ impl Compressor {
             }
         };
         Ok((len <= input.len().saturating_sub(input.len().div_ceil(100))).then_some((flag, len)))
+    }
+
+    /// Lend the compressor an allocation whose original contents are no
+    /// longer needed. Swap it back after writing the frame.
+    pub fn swap_output(&mut self, buffer: &mut Vec<u8>) {
+        std::mem::swap(&mut self.output, buffer);
     }
 
     pub fn output(&self, len: usize) -> &[u8] {

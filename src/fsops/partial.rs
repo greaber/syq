@@ -67,15 +67,29 @@ impl SourceReader<'_> {
         Ok(Some(extents))
     }
 
-    fn dense_block(&mut self, off: u64, len: u32) -> Result<Vec<u8>> {
+    fn dense_block(&mut self, off: u64, len: u32, compress: bool) -> Result<Vec<u8>> {
         let len = len as usize;
+        // The codecs need about 0.4% headroom. Allow twice that on bulk
+        // reads for the frame metadata as well. Growing after serialization
+        // can leave another whole block resident in the worker's allocator.
+        let capacity = if compress && len >= 64 << 10 {
+            (len + len / 128).min(MAX_READ_BYTES as usize)
+        } else {
+            len
+        };
         let mut data = match self.buffer.take() {
             Some(mut data) => {
-                data.reserve_exact(len.saturating_sub(data.len()));
+                if data.capacity() < len {
+                    data.reserve_exact(capacity - data.len());
+                }
                 data.resize(len, 0);
                 data
             }
-            None => vec![0; len],
+            None => {
+                let mut data = vec![0; capacity];
+                data.truncate(len);
+                data
+            }
         };
         if let Err(e) = self.dense_into(&mut data, off) {
             *self.buffer = Some(data);
@@ -2926,6 +2940,7 @@ impl FsOps {
             bail!("read length {len} exceeds the {MAX_READ_BYTES}-byte protocol limit");
         }
         let path = resolve(path);
+        let compress = self.compress_ranges;
         let mut reader = self.source_reader(&path, source, attempt)?;
         if let Some(extents) = reader
             .sparse_range(off, len)
@@ -2949,7 +2964,7 @@ impl FsOps {
             });
         }
         let data = reader
-            .dense_block(off, len)
+            .dense_block(off, len, compress)
             .with_context(|| format!("read {} @{off}+{len}", path.display()))?;
         Ok(Response::Block {
             off,
@@ -2980,7 +2995,7 @@ impl FsOps {
         let path = resolve(path);
         let data = self
             .source_reader(&path, source, attempt)?
-            .dense_block(0, len)
+            .dense_block(0, len, false)
             .with_context(|| format!("read {} @0+{len}", path.display()))?;
         let hash = self.dense_range_hash(&data);
         Ok((data, hash))

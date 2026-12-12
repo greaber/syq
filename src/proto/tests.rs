@@ -215,6 +215,69 @@ fn owned_messages_frame_as_borrowed_ones_do() {
 }
 
 #[test]
+fn compressed_range_writes_use_the_read_buffer_without_changing_the_frame() {
+    let mut random = vec![0; 128 << 10];
+    blake3::Hasher::new().finalize_xof().fill(&mut random);
+    let directory = crate::test_support::tempdir().unwrap();
+    let path = directory.path().join("source");
+    let repeated = vec![7; random.len()];
+    let parts: [&[u8]; 3] = [&random, &repeated, b"tail"];
+    std::fs::write(&path, parts.concat()).unwrap();
+    for codec in [crate::compression::LZ4, crate::compression::ZSTD] {
+        let mut ops = crate::fsops::FsOps::new();
+        ops.compress_ranges = true;
+        let mut offset = 0;
+        for (bytes, expected) in parts.into_iter().zip([0, codec, 0]) {
+            let Response::Block { data, hash, .. } = ops
+                .read_range(
+                    path.as_os_str().as_encoded_bytes(),
+                    None,
+                    0,
+                    offset,
+                    bytes.len() as u32,
+                )
+                .unwrap()
+            else {
+                panic!("expected a dense read")
+            };
+            assert_eq!(&*data, bytes);
+            let ptr = data.as_ptr();
+            let request = Request::WriteRange {
+                path: b"file".to_vec(),
+                inplace: false,
+                copy_id: [1; 16],
+                attempt: 0,
+                off: offset,
+                hash,
+                data,
+            };
+            let mut reference = Vec::new();
+            let mut wire = Vec::new();
+            let mut baseline = FrameWriter::with_preamble_written(&mut reference, true);
+            let mut writer = FrameWriter::with_preamble_written(&mut wire, true);
+            if codec == crate::compression::ZSTD {
+                for w in [&mut baseline, &mut writer] {
+                    w.compression
+                        .observe_write(4 << 20, std::time::Duration::from_secs(1));
+                }
+            }
+            baseline.write_msg(&request).unwrap();
+            let buffer = writer.write_request(request).unwrap().unwrap();
+            drop((writer, baseline));
+            assert!(reference == wire);
+            assert_eq!(buffer.as_ptr(), ptr);
+            assert_eq!(buffer.len(), bytes.len());
+            assert_eq!(wire[4], expected);
+            if expected != 0 {
+                assert_eq!(&buffer[..wire.len() - 5], &wire[5..]);
+            }
+            ops.reuse_read_buffer(buffer);
+            offset += bytes.len() as u64;
+        }
+    }
+}
+
+#[test]
 fn direct_frame_passes_large_payload_to_transport_without_copying() {
     struct ObservePayload {
         pointer: *const u8,
