@@ -3457,6 +3457,35 @@ fn dry_run_location_labels_include_explicit_ssh_port() {
 }
 
 #[test]
+fn ssh_update_start_tracks_actual_replacements_not_just_a_populated_directory() {
+    const MIB: u64 = 1 << 20;
+    let update = |name: &[u8], size| {
+        let mut job = pipeline_job(name, size);
+        job.dst_entry = Some(job.entry.to_entry());
+        job
+    };
+    for different in [pipeline_job(b"new", 4 * MIB), update(b"large", 64 * MIB), {
+        let mut job = update(b"resized", 4 * MIB);
+        job.dst_entry.as_mut().unwrap().size += 1;
+        job
+    }] {
+        let sched = Sched::new(4 * MIB, 32 * MIB);
+        let checked = std::cell::Cell::new(Some(0));
+        sched.push_file(update(b"existing", 4 * MIB));
+        assert_eq!(ssh_update_start(128, &checked, &sched), 32);
+        assert_eq!(ssh_update_start(8, &checked, &sched), 8);
+        assert_eq!(
+            ssh_update_start(128, &std::cell::Cell::new(None), &sched),
+            128
+        );
+        sched.push_file(different);
+        assert_eq!(ssh_update_start(128, &checked, &sched), 128);
+        sched.push_file(update(b"more", 4 * MIB));
+        assert_eq!(ssh_update_start(128, &checked, &sched), 128);
+    }
+}
+
+#[test]
 fn ssh_startup_workers_are_bounded_by_files_and_splittable_ranges() {
     const MIB: u64 = 1 << 20;
     for (bytes, expected) in [(0, 1), (32, 1), (63, 1), (64, 2), (128, 4), (512, 8)] {
