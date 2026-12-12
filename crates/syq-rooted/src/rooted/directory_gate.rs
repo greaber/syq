@@ -1,22 +1,23 @@
-//! Park excess contenders before entering directory mutation syscalls on Linux.
+//! Park excess contenders before entering directory mutation syscalls.
 //!
-//! This is process-local admission, not a correctness lock. The key combines
-//! the open root's identity with the validated parent spelling: separate roots
-//! for the same inode share admission, but different descendant aliases may
-//! miss that optimization. Path resolution and publication checks remain with
-//! the caller. Copying permits must not span data writes or metadata inspection;
-//! deletion batches may validate each entry while holding their turn.
+//! Admission is process-local. Linux combines the open root's identity with
+//! the validated parent spelling, so separate roots for the same inode share
+//! admission but different descendant aliases may miss that optimization.
+//! APFS batches share admission across directories on the same volume.
+//! Path resolution and publication checks remain with the caller. Copying
+//! permits must not span data writes or metadata inspection. Deletion batches
+//! may validate each entry while holding their turn.
 //!
-//! A single operation takes a permit for its one syscall. A batch takes a
-//! turn instead and changes many entries before the next contender wakes, so
-//! the directory is handed over once per burst rather than once per file.
+//! On Linux a single operation takes a permit for its one syscall. A batch
+//! takes a turn and changes many entries before the next contender wakes.
+#[cfg(any(target_os = "linux", test))]
 use super::RootIdentity;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
-// The kernel changes a directory's entries under one lock, so only one
+// Linux changes a directory's entries under one lock, so only one
 // mutation proceeds at a time however many threads ask. A second contender
 // keeps that lock busy while the first does the unlocked part of its call;
 // any further one only spins. Independent directories have independent
@@ -29,6 +30,7 @@ const MUTATORS: usize = 2;
 // gains a little from the same bound, and tmpfs, ZFS and NFS are unmoved by
 // it. XFS roots do not take this permit: they free inodes per allocation
 // group and replaced files faster with every worker.
+#[cfg(any(target_os = "linux", test))]
 const REPLACERS: usize = 8;
 
 thread_local! {
@@ -37,6 +39,7 @@ thread_local! {
     static TURNS: Cell<usize> = const { Cell::new(0) };
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Eq, Hash, PartialEq)]
 struct Directory {
     root: RootIdentity,
@@ -98,7 +101,7 @@ impl Drop for Permit {
 
 /// A permit held across several changes by the thread that took it. The
 /// turn stays on that thread: its scope is what exempts nested operations.
-pub(super) struct Turn {
+pub struct Turn {
     _permit: Permit,
     _thread: PhantomData<*const ()>,
 }
@@ -109,13 +112,13 @@ impl Drop for Turn {
     }
 }
 
-struct Registry {
-    gates: HashMap<Directory, Weak<Gate>>,
+struct Registry<K> {
+    gates: HashMap<K, Weak<Gate>>,
     sweep_at: usize,
     limit: usize,
 }
 
-impl Registry {
+impl<K: Eq + std::hash::Hash> Registry<K> {
     fn new() -> Self {
         Self {
             gates: HashMap::new(),
@@ -124,7 +127,7 @@ impl Registry {
         }
     }
 
-    fn gate(&mut self, key: Directory) -> Arc<Gate> {
+    fn gate(&mut self, key: K) -> Arc<Gate> {
         if self.gates.len() > self.sweep_at {
             self.gates.retain(|_, gate| gate.strong_count() != 0);
             self.sweep_at = self.gates.len().saturating_mul(2).max(1024);
@@ -143,6 +146,7 @@ impl Registry {
 /// Admit one more thread to replacing files on this filesystem. Callers take
 /// it before any directory turn, so that a thread waiting here keeps no
 /// directory from its other contender.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn replacement(device: u64) -> Permit {
     static FILESYSTEMS: OnceLock<Mutex<HashMap<u64, Arc<Gate>>>> = OnceLock::new();
     let gate = FILESYSTEMS
@@ -155,10 +159,40 @@ pub(super) fn replacement(device: u64) -> Permit {
     gate.acquire()
 }
 
+// APFS creates and renames contend even between unrelated directories.
+// Share four slots between the two kinds of burst on each volume.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn apfs_gate(device: u64) -> Arc<Gate> {
+    static VOLUMES: OnceLock<Mutex<Registry<u64>>> = OnceLock::new();
+    VOLUMES
+        .get_or_init(|| {
+            Mutex::new(Registry {
+                limit: 4,
+                ..Registry::new()
+            })
+        })
+        .lock()
+        .unwrap()
+        .gate(device)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn apfs_turn(gate: &Arc<Gate>) -> Turn {
+    enter(if TURNS.with(Cell::get) == 0 {
+        gate.acquire()
+    } else {
+        Permit(None)
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn turn(root: RootIdentity, parents: &[u8]) -> Turn {
     // A nested turn waits for nothing either: waiting for a second directory
     // while holding the first could deadlock two batches.
-    let permit = acquire(root, parents);
+    enter(acquire(root, parents))
+}
+
+fn enter(permit: Permit) -> Turn {
     TURNS.with(|turns| turns.set(turns.get() + 1));
     Turn {
         _permit: permit,
@@ -166,11 +200,12 @@ pub(super) fn turn(root: RootIdentity, parents: &[u8]) -> Turn {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn acquire(root: RootIdentity, parents: &[u8]) -> Permit {
     if TURNS.with(Cell::get) != 0 {
         return Permit(None);
     }
-    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    static REGISTRY: OnceLock<Mutex<Registry<Directory>>> = OnceLock::new();
     let key = Directory {
         root,
         parents: parents.to_vec(),
@@ -190,7 +225,7 @@ pub(super) fn acquire(root: RootIdentity, parents: &[u8]) -> Permit {
 /// Its callers retain the root and release a turn before taking another one.
 #[cfg(target_os = "linux")]
 pub fn deletion(root: RootIdentity, parents: &[u8]) -> Permit {
-    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    static REGISTRY: OnceLock<Mutex<Registry<Directory>>> = OnceLock::new();
     let gate = REGISTRY
         .get_or_init(|| {
             Mutex::new(Registry {
@@ -314,6 +349,34 @@ mod tests {
             drop(held);
             waited.recv().unwrap();
         });
+    }
+
+    #[test]
+    fn apfs_turns_share_four_slots_per_volume_and_never_wait_on_themselves() {
+        let device = u64::MAX - 2;
+        let gate = apfs_gate(device);
+        assert_eq!(gate.limit, 4);
+        let other = apfs_gate(device - 1);
+        let full = Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let _turn = apfs_turn(&apfs_gate(device));
+                    full.wait();
+                    // Even with every slot occupied, a nested turn can
+                    // proceed without acquiring this or another volume.
+                    let _nested = apfs_turn(&apfs_gate(device));
+                    let _elsewhere = apfs_turn(&other);
+                    let active = gate.state.lock().unwrap().active;
+                    let elsewhere = other.state.lock().unwrap().active;
+                    full.wait();
+                    assert_eq!((active, elsewhere), (4, 0));
+                });
+            }
+        });
+        assert_eq!(gate.state.lock().unwrap().active, 0);
+        let _publication = apfs_turn(&gate);
+        assert_eq!(gate.state.lock().unwrap().active, 1);
     }
 
     #[test]
