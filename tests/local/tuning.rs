@@ -3050,8 +3050,27 @@ fn network_destinations_start_larger_small_file_trees_while_planning() {
         if network {
             assert_eq!(workers, expected_local_start() as i64);
         } else {
-            // A worker per 128 files queued when planning started workers.
-            assert!((4..=5).contains(&workers), "{workers}");
+            // A worker per 128 files queued, bounded by the local CPU allowance.
+            let db = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
+            let context: String = db
+                .query_row(
+                    "SELECT data FROM events WHERE json_extract(data,'$.kind')='context'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let event: serde_json::Value = serde_json::from_str(&context).unwrap();
+            let local = ["source_type", "destination_type"].iter().all(|key| {
+                matches!(
+                    event["data"][*key].as_str(),
+                    Some("ext" | "xfs" | "btrfs" | "tmpfs" | "zfs" | "apfs" | "overlay")
+                )
+            });
+            let cap = std::thread::available_parallelism()
+                .ok()
+                .filter(|_| local)
+                .map_or(32, |cpus| 2 * cpus.get() as i64);
+            assert!((4.min(cap)..=5.min(cap)).contains(&workers), "{workers}");
         }
     }
 }
