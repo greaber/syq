@@ -795,9 +795,11 @@ fn decisions_include_comparison_evidence_and_unapplied_candidates() {
     assert_eq!(decision["data"]["after"]["requested"], 16);
     let end = events.iter().find(|e| e["kind"] == "policy_end").unwrap();
     assert_eq!(end["data"]["policy"]["startup_doubling"], false);
-    assert!(events
+    let cancelled = events
         .iter()
-        .any(|e| e["data"]["reason"] == "insufficient_remaining_work"));
+        .find(|e| e["data"]["reason"] == "insufficient_remaining_work")
+        .unwrap();
+    assert_eq!(cancelled["data"]["minimum_remaining_activity"], 600);
     assert!(events
         .iter()
         .any(|e| e["data"]["disposition"] == "final_partial"));

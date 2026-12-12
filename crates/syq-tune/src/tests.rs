@@ -329,13 +329,13 @@ fn prepared_ssh_growth_still_budgets_for_measurement_and_large_counts() {
     let mut policy = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
     measure(&mut policy, 100.0);
     assert_eq!(policy.observe(200.0), 32);
-    assert_eq!(policy.probe_horizon(SAMPLE, false), SAMPLE * 3);
-    assert_eq!(policy.probe_horizon(SAMPLE, true), SAMPLE * 2);
+    assert_eq!(policy.probe_activity(Some(200.0), SAMPLE, false), 1500);
+    assert_eq!(policy.probe_activity(Some(200.0), SAMPLE, true), 1000);
     // Starting new connections and large probes still requires three windows.
     assert_eq!(required_remaining_activity(Some(200.0), 32, SAMPLE), 1500);
     policy.activated();
     assert_eq!(policy.observe(400.0), 64);
-    assert_eq!(policy.probe_horizon(SAMPLE, true), SAMPLE * 3);
+    assert_eq!(policy.probe_activity(Some(200.0), SAMPLE, true), 1500);
 }
 
 #[test]

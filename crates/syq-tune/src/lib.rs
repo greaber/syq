@@ -313,12 +313,12 @@ fn sample_interval() -> Duration {
 }
 
 fn required_remaining_activity(rate: Option<f64>, workers: usize, sample: Duration) -> u64 {
-    activity_for_horizon(rate, workers, sample.mul_f64(MEASUREMENT_SAMPLES))
+    activity_for_samples(rate, workers, sample, MEASUREMENT_SAMPLES)
 }
 
-fn activity_for_horizon(rate: Option<f64>, workers: usize, horizon: Duration) -> u64 {
+fn activity_for_samples(rate: Option<f64>, workers: usize, sample: Duration, samples: f64) -> u64 {
     match rate.filter(|rate| rate.is_finite() && *rate >= 0.0) {
-        Some(rate) => (rate * horizon.as_secs_f64())
+        Some(rate) => (rate * sample.as_secs_f64() * samples)
             .ceil()
             .clamp(0.0, u64::MAX as f64) as u64,
         None => (workers as u64).saturating_mul(TAIL_FALLBACK_BYTES_PER_WORKER),
@@ -837,13 +837,13 @@ impl Policy {
                         && base > 0.0 && score >= 1.5 * base)
     }
 
-    fn probe_horizon(&self, sample: Duration, ready_growth: bool) -> Duration {
+    fn probe_activity(&self, rate: Option<f64>, sample: Duration, ready_growth: bool) -> u64 {
         if ready_growth && self.n <= SSH_TAIL_PROBE_LIMIT {
             // Setup has already finished. Leave a full measurement window
             // even if the next doubling doubles throughput again.
-            sample.saturating_mul(2)
+            activity_for_samples(rate, self.n, sample, 2.0)
         } else {
-            sample.mul_f64(MEASUREMENT_SAMPLES)
+            required_remaining_activity(rate, self.n, sample)
         }
     }
 
@@ -1885,16 +1885,20 @@ pub fn run_with_interval<S: WorkSource>(
         // A proposed candidate is part of plan.connect, even if it wasn't
         // prepared. Check the tail before opening connections for it. A
         // rollback (Hold) always bypasses probe admission.
-        let horizon = policy.probe_horizon(sample, immediate && gate.ready_through(policy.n));
+        let required = policy.probe_activity(
+            observations.last_rate,
+            sample,
+            immediate && gate.ready_through(policy.n),
+        );
         if policy.n != active
             && matches!(policy.state, State::Explore { .. })
-            && !trace.enough_work(sched.as_ref(), policy.n, observations.last_rate, horizon)
+            && !trace.enough_work_for(sched.as_ref(), policy.n, required)
         {
-            trace.cancel(
+            trace.cancel_with_minimum(
                 &mut policy,
                 "insufficient_remaining_work",
                 observations.last_rate,
-                horizon,
+                required,
             );
             continue;
         }
@@ -1943,11 +1947,11 @@ pub fn run_with_interval<S: WorkSource>(
                         sched.abort();
                         break;
                     }
-                    trace.cancel(
+                    trace.cancel_with_minimum(
                         &mut policy,
                         "candidate_setup_failed",
                         observations.last_rate,
-                        horizon,
+                        required,
                     );
                     gate.clear_failed_from(active);
                     continue;
