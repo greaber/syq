@@ -51,6 +51,27 @@ fn a_step_up_that_does_not_pay_is_undone_to_what_the_rate_needs() {
 }
 
 #[test]
+fn gradual_steps_keep_a_modest_gain_unless_the_service_throttled() {
+    let mut policy = Policy::default();
+    let at = |requests: f64, rate: f64| sample(requests, requests / rate);
+    // Doubling does nothing. Try fewer than the original 32 requests.
+    assert_eq!(policy.observe(32, 256, at(32.0, 320.0)), 64);
+    assert_eq!(policy.observe(64, 256, at(64.0, 320.0)), 64);
+    assert_eq!(policy.observe(64, 256, at(64.0, 320.0)), 32);
+    assert_eq!(policy.observe(32, 256, at(32.0, 320.0)), 28);
+    // Losing 4% per step would compound. Restore the four slots and try
+    // another four when the rate recovers.
+    assert_eq!(policy.observe(28, 256, at(28.0, 308.0)), 32);
+    assert_eq!(policy.observe(32, 256, at(32.0, 320.0)), 36);
+
+    // After a refusal, a similar gain no longer justifies a full step.
+    assert_eq!(policy.throttled(36), 18);
+    assert_eq!(policy.observe(18, 256, at(18.0, 180.0)), 20);
+    assert_eq!(policy.observe(20, 256, at(20.0, 186.0)), 20);
+    assert_eq!(policy.observe(20, 256, at(20.0, 186.0)), 19);
+}
+
+#[test]
 fn steps_down_that_reach_one_request_probe_upwards_again() {
     let mut policy = Policy::default();
     // The path carries the same rate however many requests share it.
@@ -603,6 +624,30 @@ async fn requests_stop_growing_where_the_path_saturates() {
         "{}",
         run.rate(5.0, 20.0) / mib
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn gradual_steps_follow_more_bandwidth_on_a_long_round_trip() {
+    let mib = (1 << 20) as f64;
+    let service = Service {
+        rtt: Duration::from_millis(80),
+        bytes: 2 << 20,
+        bandwidth: Some(128.0 * mib),
+        ..Service::far_small_objects()
+    };
+    let faster = Service {
+        bandwidth: Some(512.0 * mib),
+        ..service
+    };
+    let (budget, outage) = new_budget(None, None);
+    budget.configure(INITIAL_REQUESTS, 256, false);
+    let run = simulate(&budget, &outage, service, 256, 60, Some((20.0, faster))).await;
+    // Each extra request saves only a little waiting once the path is busy.
+    // Keep enough in flight to use most of the path, even as it speeds up.
+    for (from, to, capacity) in [(10.0, 20.0, 128.0), (40.0, 60.0, 512.0)] {
+        let rate = run.rate(from, to) / mib;
+        assert!(rate >= 0.75 * capacity, "{from}..{to}: {rate} MiB/s");
+    }
 }
 
 #[tokio::test(start_paused = true)]
