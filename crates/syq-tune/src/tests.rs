@@ -352,6 +352,59 @@ fn uncached_start_reaches_full_rate_without_accepting_slower_reductions() {
 }
 
 #[test]
+fn local_discovery_can_find_a_much_smaller_optimum() {
+    let mut p = Policy::new(32, MIN, MAX).with_transport(TransportProfile::Local);
+    for (count, rate, next) in [(32, 100., 64), (64, 60., 16), (16, 140., 8), (8, 200., 4)] {
+        assert_eq!(p.active(), count);
+        measure(&mut p, rate);
+        assert_eq!(p.n, next);
+        assert_eq!(p.settled(), count.min(32));
+    }
+    measure(&mut p, 220.);
+    assert_eq!((p.settled(), p.n), (4, 3));
+    measure(&mut p, 215.);
+    assert_eq!((p.settled(), p.n), (4, 4));
+}
+
+#[test]
+fn local_reversal_keeps_the_pre_probe_baseline_and_respects_limits() {
+    let mut p = Policy::new(32, 20, MAX).with_transport(TransportProfile::Local);
+    measure(&mut p, 100.);
+    p.observe(50.);
+    assert_eq!((p.n, p.active(), p.settled()), (20, 64, 32));
+    let mut cancelled = p.clone();
+    cancelled.cancel_unapplied();
+    assert_eq!((cancelled.n, cancelled.settled()), (32, 32));
+    p.activated();
+    measure(&mut p, 90.);
+    assert_eq!((p.n, p.settled()), (32, 32));
+}
+
+#[test]
+fn wide_reversal_requires_a_bad_first_local_doubling() {
+    use TransportProfile::{Local, Ssh, Tcp};
+    for mut p in [
+        Policy::new(32, MIN, MAX).with_transport(Ssh),
+        Policy::new(32, MIN, MAX).with_transport(Tcp),
+        Policy::refine(32, MIN, MAX).with_transport(Local),
+        Policy::new(32, MIN, 48).with_transport(Local),
+    ] {
+        measure(&mut p, 100.);
+        measure(&mut p, 50.);
+        assert_eq!(p.n, 32);
+    }
+    let mut local = Policy::new(32, MIN, MAX).with_transport(Local);
+    measure(&mut local, 100.);
+    measure(&mut local, 85.);
+    assert_eq!(local.n, 32);
+    let mut growing = Policy::new(16, MIN, MAX).with_transport(Local);
+    for score in [100., 150., 65.] {
+        measure(&mut growing, score);
+    }
+    assert_eq!(growing.history, [16, 32, 64, 32]);
+}
+
+#[test]
 fn a_failed_up_probe_does_not_immediately_bounce_down() {
     let mut p = Policy::refine(10, MIN, MAX);
     measure(&mut p, 100.0); // 10 -> 13

@@ -5,7 +5,8 @@
 //! one time-weighted window supplies the baseline and scores each probe.
 //! Sustained throughput collapse can end a probe early.
 //! A fresh start doubles; strong gains restore doubling after a historical
-//! plateau proves obsolete. Failed experiments restore the previous count.
+//! plateau proves obsolete. A large loss on the first local doubling starts
+//! a search below the original count. Failed probes retain their baseline.
 //! Elapsed time bounds directional backoff (upward 30–120 s depending on
 //! transport, 60 s down), independently
 //! of how many measurements stabilize. Upward wins ties; small inconclusive
@@ -190,7 +191,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 11;
+pub const POLICY_VERSION: u32 = 12;
 const STARTUP_STEP: usize = 2;
 
 /// Minimum absolute queueing-delay increase (microseconds) before treating an
@@ -609,6 +610,8 @@ pub struct Policy {
     active: usize,
     /// Initial discovery doubles unless closely matched evidence supports refinement.
     startup_doubling: bool,
+    /// A fresh local copy may reverse its first doubling and search by halves.
+    local_discovery: bool,
     require_gain: bool,
     state: State,
     points: BTreeMap<usize, Point>,
@@ -649,6 +652,7 @@ impl Policy {
             peak: n,
             active: n,
             startup_doubling: true,
+            local_discovery: false,
             require_gain: false,
             state: State::Initial,
             points: BTreeMap::new(),
@@ -676,6 +680,7 @@ impl Policy {
     /// ceilings) without altering non-transfer callers.
     pub fn with_transport(mut self, profile: TransportProfile) -> Self {
         self.upward_max_backoff_ticks = profile.upward_max_backoff_ticks();
+        self.local_discovery = profile == TransportProfile::Local && self.startup_doubling;
         self
     }
 
@@ -913,6 +918,7 @@ impl Policy {
             self.n = from;
             self.state = State::Hold;
             self.startup_doubling = false;
+            self.local_discovery = false;
             // Provisioning is not throughput evidence, but retrying the same
             // unavailable candidate on the very next measurement is wasteful.
             self.due[direction.index()] = self.tick + PROBE_EVERY;
@@ -999,7 +1005,11 @@ impl Policy {
                     }
                     return lower;
                 }
-                step_down(self.n).max(self.min)
+                if self.local_discovery {
+                    self.n.div_ceil(STARTUP_STEP).max(self.min)
+                } else {
+                    step_down(self.n).max(self.min)
+                }
             }
             Direction::Up => {
                 if self.n >= self.max {
@@ -1043,6 +1053,7 @@ impl Policy {
         let target = self.target(direction);
         if !self.set_candidate(target) {
             self.startup_doubling = false;
+            self.local_discovery = false;
             // Bounds suppress probes in begin_due_probe, but the count can
             // later move away from a bound. Keep a finite retry deadline so
             // that direction can become eligible again, with normal backoff.
@@ -1138,6 +1149,13 @@ impl Policy {
                     Direction::Up => base < score * (1.0 - NEAR_BEST_TOLERANCE),
                     Direction::Down => score * (1.0 - NEAR_BEST_TOLERANCE) > base,
                 };
+                // On a contended filesystem the best count can be many steps
+                // below the start. Only a clear loss on a full doubling warrants
+                // a wide probe; return to fine steps as soon as the gains taper.
+                self.local_discovery &= match direction {
+                    Direction::Up => self.n / STARTUP_STEP == from && score < base * 0.8,
+                    Direction::Down => score >= base * 1.2,
+                };
                 self.comparisons += 1;
                 let idx = direction.index();
                 let inverse = direction.opposite().index();
@@ -1205,7 +1223,7 @@ impl Policy {
                     self.due[inverse] = self.due[inverse].max(self.tick + PROBE_EVERY);
                     self.set_candidate(from);
                     self.state = State::Hold;
-                    if self.require_gain && direction == Direction::Up {
+                    if (self.require_gain || self.local_discovery) && direction == Direction::Up {
                         // An unhelpful increase is also a reason to check
                         // whether fewer workers improve throughput under contention.
                         self.begin(Direction::Down, base, base_congestion);
@@ -1800,6 +1818,7 @@ pub fn run_with_interval<S: WorkSource>(
                 // start. Keep cached/fine search fine, rather than restarting
                 // uncached doubling when the available work changes.
                 startup_doubling: policy.startup_doubling,
+                local_discovery: policy.local_discovery,
                 upward_max_backoff_ticks: policy.upward_max_backoff_ticks,
                 ..Policy::new(requested, policy.min, policy.max)
             };

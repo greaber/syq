@@ -861,6 +861,26 @@ fn fixture(curve: Curve) -> Scenario {
 }
 
 #[test]
+fn severe_local_contention_is_discovered_before_the_first_regular_retry() {
+    let mut s = fixture(Curve::Decline {
+        per_worker: 0.25,
+        cap: 1.0,
+        loss: 0.3,
+    });
+    s.start = 32;
+    s.setup_secs = 0.0;
+    let policy = Policy::new(s.start, MIN, LIMIT).with_transport(TransportProfile::Local);
+    let out = copy(&s, policy, &mut Rng(1));
+    assert!(
+        out.reached_near_best
+            .is_some_and(|t| t < PROBE_EVERY as f64 * SAMPLE_SECS),
+        "{:?}",
+        out.policy.history
+    );
+    assert_eq!(out.policy.settled(), 4);
+}
+
+#[test]
 fn oracle_integrates_a_shift_between_sample_boundaries() {
     let curve = Curve::Shift {
         per_worker: 100.0,
