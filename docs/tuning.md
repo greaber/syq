@@ -56,7 +56,7 @@ Use these keys for `syq cp` with S3 endpoints:
 | `s3-requests` | Automatic | 1–65536 simultaneous data requests across objects, counting the requests that check whether an object needs copying; excludes idle sockets and other metadata requests, apart from each object's own metadata requests in a copy between buckets |
 | `s3-objects` | Automatic | 1–65536 objects in progress, including preparation and finalization |
 | `s3-parts-per-object` | Automatic | 1–1024 simultaneous parts or ranges per object |
-| `s3-part-size` | 16 MiB for uploads and copies between services, 8 MiB for downloads, 256 MiB for copies inside one service; adjusted for some providers and fast links | 5 MiB–5 GiB per upload part or download range. Larger parts take fewer requests; smaller ones let one object use more requests at once and resend less after a failure |
+| `s3-part-size` | 16 MiB for uploads and copies between services, usually 8 MiB for downloads, 256 MiB for copies inside one service. Large downloads can use 16 MiB ranges on high-latency links. Some providers and fast links use other sizes | 5 MiB–5 GiB per upload part or download range. Larger parts take fewer requests; smaller ones let one object use more requests at once and resend less after a failure |
 
 The concurrency limits are nested. For example:
 
