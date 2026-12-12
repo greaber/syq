@@ -2080,7 +2080,20 @@ impl Planner<'_> {
             }
         }
         before_apply();
-        for m in buffered {
+        let mut stats = self.named_file_stats(&buffered)?.into_iter();
+        let observed = self.dst.requests_sent();
+        for mut m in buffered {
+            // As with early scan lookups, a control request (in particular
+            // a metadata repair) can invalidate every remaining observation.
+            if let Some(entry) = stats
+                .next()
+                .filter(|_| self.dst.requests_sent() == observed)
+            {
+                m.other_stats = Some(std::collections::HashMap::from([(
+                    m.others[0].dst.clone(),
+                    entry,
+                )]));
+            }
             self.apply_mapped(m)?;
         }
         if !self.collision {
@@ -2088,6 +2101,42 @@ impl Planner<'_> {
         }
         self.retire_planning_state();
         Ok(())
+    }
+
+    /// A named file has a scan batch of its own. Once all claims have
+    /// passed, look up their destinations together, keeping replay in source
+    /// order. Only plain stats qualify: strict and rich lookups can fail on
+    /// a later file before an earlier one has had its turn.
+    fn named_file_stats(&mut self, buffered: &[Mapped]) -> Result<Vec<Option<Entry>>> {
+        let opts = self.opts;
+        if buffered.len() < 2
+            || !self.looks_up_batches()
+            || self.dst.requests_sent().is_none()
+            || self.root_access_check.is_some()
+            || self.mutation_root_condition != TargetCondition::Any
+            || opts.src_remote
+            || opts.restricted_receiver
+            || opts.rsync_creation
+            || opts.hardlinks
+            || opts.inplace
+            || opts.expressions.update.is_some()
+            || opts.inode_preservation.any()
+        {
+            return Ok(Vec::new());
+        }
+        // One entry per source root at most. stat_many also splits
+        // requests by path bytes, including long destination prefixes.
+        let mut paths = Vec::new();
+        for mapped in buffered {
+            let [file] = mapped.others.as_slice() else {
+                return Ok(Vec::new());
+            };
+            if !mapped.dirs.is_empty() || file.e.kind != Kind::File || !file.e.path.is_empty() {
+                return Ok(Vec::new());
+            }
+            paths.push(file.dst.clone());
+        }
+        self.stat_many(paths)
     }
 
     /// Everything after the mapping loop: stat, create directories, filter,
