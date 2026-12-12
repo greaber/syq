@@ -99,7 +99,19 @@ impl Trace {
         rate: Option<f64>,
         sample: Duration,
     ) -> bool {
-        let required = required_remaining_activity(rate, workers, sample);
+        self.enough_work_for(
+            sched,
+            workers,
+            required_remaining_activity(rate, workers, sample),
+        )
+    }
+
+    pub(super) fn enough_work_for(
+        &mut self,
+        sched: &dyn WorkSource,
+        workers: usize,
+        required: u64,
+    ) -> bool {
         if self.recorder.is_none() {
             return sched.work_left_for(workers, required, FILE_CREDIT);
         }
@@ -203,8 +215,18 @@ impl Trace {
         rate: Option<f64>,
         sample: Duration,
     ) {
-        let before = self.recorder.as_ref().map(|_| snapshot(policy));
         let required = required_remaining_activity(rate, policy.n, sample);
+        self.cancel_with_minimum(policy, reason, rate, required);
+    }
+
+    pub(super) fn cancel_with_minimum(
+        &mut self,
+        policy: &mut Policy,
+        reason: &str,
+        rate: Option<f64>,
+        required: u64,
+    ) {
+        let before = self.recorder.as_ref().map(|_| snapshot(policy));
         policy.cancel_unapplied();
         self.waiting = None;
         self.event(

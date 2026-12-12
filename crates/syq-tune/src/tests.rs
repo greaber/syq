@@ -304,6 +304,41 @@ fn remaining_work_requirement_scales_with_rate_not_worker_count() {
 }
 
 #[test]
+fn faster_ssh_growth_requires_a_strong_gain_on_a_full_doubling() {
+    let mut policy = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
+    assert!(!policy.strong_ssh_gain(100.0));
+    measure(&mut policy, 100.0);
+    assert_eq!(policy.active(), 16);
+    assert!(!policy.strong_ssh_gain(149.0));
+    assert!(policy.strong_ssh_gain(150.0));
+
+    for mut other in [
+        Policy::new(8, MIN, MAX),
+        Policy::new(8, MIN, MAX).with_transport(TransportProfile::Local),
+        Policy::new(8, MIN, MAX).with_transport(TransportProfile::Tcp),
+        Policy::refine(8, MIN, MAX).with_transport(TransportProfile::Ssh),
+        Policy::new(8, MIN, 12).with_transport(TransportProfile::Ssh),
+    ] {
+        measure(&mut other, 100.0);
+        assert!(!other.strong_ssh_gain(200.0));
+    }
+}
+
+#[test]
+fn prepared_ssh_growth_still_budgets_for_measurement_and_large_counts() {
+    let mut policy = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
+    measure(&mut policy, 100.0);
+    assert_eq!(policy.observe(200.0), 32);
+    assert_eq!(policy.probe_activity(Some(200.0), SAMPLE, false), 1500);
+    assert_eq!(policy.probe_activity(Some(200.0), SAMPLE, true), 1000);
+    // Starting new connections and large probes still requires three windows.
+    assert_eq!(required_remaining_activity(Some(200.0), 32, SAMPLE), 1500);
+    policy.activated();
+    assert_eq!(policy.observe(400.0), 64);
+    assert_eq!(policy.probe_activity(Some(200.0), SAMPLE, true), 1500);
+}
+
+#[test]
 fn upward_probe_refreshes_its_baseline_while_warming() {
     let mut policy = Policy::refine(10, MIN, MAX);
     policy.observe(100.0);

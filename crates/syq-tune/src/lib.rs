@@ -13,7 +13,9 @@
 //! increases stay active while uncertain reductions restore the higher count.
 //!
 //! Candidate workers are connected while the current count remains active.
-//! They become active only when the whole candidate set is ready. Connected
+//! They become active only when the whole candidate set is ready. After a
+//! strong SSH gain, prepared workers can start immediately. Up to 32 workers,
+//! the tuner can then omit setup time from its remaining-work check. Connected
 //! workers park when no longer active. The driver prepares likely upward
 //! candidates ahead of decisions and retains rollback capacity during probes.
 //! Between probes, surplus connections can close when there is enough time
@@ -191,7 +193,10 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 12;
+pub const POLICY_VERSION: u32 = 13;
+/// Match the point where SSH history starts penalizing extra workers more.
+/// Opening a session ahead of time does not pay for its transfer buffers.
+const SSH_TAIL_PROBE_LIMIT: usize = 32;
 const STARTUP_STEP: usize = 2;
 
 /// Minimum absolute queueing-delay increase (microseconds) before treating an
@@ -308,8 +313,12 @@ fn sample_interval() -> Duration {
 }
 
 fn required_remaining_activity(rate: Option<f64>, workers: usize, sample: Duration) -> u64 {
+    activity_for_samples(rate, workers, sample, MEASUREMENT_SAMPLES)
+}
+
+fn activity_for_samples(rate: Option<f64>, workers: usize, sample: Duration, samples: f64) -> u64 {
     match rate.filter(|rate| rate.is_finite() && *rate >= 0.0) {
-        Some(rate) => (rate * sample.as_secs_f64() * MEASUREMENT_SAMPLES)
+        Some(rate) => (rate * sample.as_secs_f64() * samples)
             .ceil()
             .clamp(0.0, u64::MAX as f64) as u64,
         None => (workers as u64).saturating_mul(TAIL_FALLBACK_BYTES_PER_WORKER),
@@ -612,6 +621,8 @@ pub struct Policy {
     startup_doubling: bool,
     /// A fresh local copy may reverse its first doubling and search by halves.
     local_discovery: bool,
+    /// Only SSH transfers starting with coarse search qualify for a faster ramp.
+    ssh_discovery: bool,
     require_gain: bool,
     state: State,
     points: BTreeMap<usize, Point>,
@@ -653,6 +664,7 @@ impl Policy {
             active: n,
             startup_doubling: true,
             local_discovery: false,
+            ssh_discovery: false,
             require_gain: false,
             state: State::Initial,
             points: BTreeMap::new(),
@@ -681,6 +693,7 @@ impl Policy {
     pub fn with_transport(mut self, profile: TransportProfile) -> Self {
         self.upward_max_backoff_ticks = profile.upward_max_backoff_ticks();
         self.local_discovery = profile == TransportProfile::Local && self.startup_doubling;
+        self.ssh_discovery = profile == TransportProfile::Ssh && self.startup_doubling;
         self
     }
 
@@ -812,6 +825,26 @@ impl Policy {
     /// Whether the live policy completed a comparison; not a persistence gate.
     pub fn measured(&self) -> bool {
         self.comparisons > 0
+    }
+
+    /// Only a measured doubling can justify accelerating the next SSH probe.
+    fn strong_ssh_gain(&self, score: f64) -> bool {
+        self.ssh_discovery
+            && self.startup_doubling
+            && matches!(self.state,
+                State::Explore { from, base, direction: Direction::Up, .. }
+                    if from.checked_mul(STARTUP_STEP) == Some(self.active)
+                        && base > 0.0 && score >= 1.5 * base)
+    }
+
+    fn probe_activity(&self, rate: Option<f64>, sample: Duration, ready_growth: bool) -> u64 {
+        if ready_growth && self.n <= SSH_TAIL_PROBE_LIMIT {
+            // Setup has already finished. Leave a full measurement window
+            // even if the next doubling doubles throughput again.
+            activity_for_samples(rate, self.n, sample, 2.0)
+        } else {
+            required_remaining_activity(rate, self.n, sample)
+        }
     }
 
     fn probe_base(&self) -> Option<f64> {
@@ -1793,8 +1826,14 @@ pub fn run_with_interval<S: WorkSource>(
     let policy_start = Instant::now();
     let mut observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
     meter.set_active(active);
+    let mut ready_growth = false;
     loop {
-        sched.wait_for_tuning(poll);
+        // A successful doubling can leave the next workers parked for a
+        // whole poll. Recheck admission immediately, once per decision.
+        let immediate = std::mem::take(&mut ready_growth);
+        if !immediate {
+            sched.wait_for_tuning(poll);
+        }
         policy.advance_time(policy_start.elapsed(), sample);
         if sched.is_aborted() || sched.finished() {
             break;
@@ -1823,6 +1862,7 @@ pub fn run_with_interval<S: WorkSource>(
                 // uncached doubling when the available work changes.
                 startup_doubling: policy.startup_doubling,
                 local_discovery: policy.local_discovery,
+                ssh_discovery: policy.ssh_discovery,
                 upward_max_backoff_ticks: policy.upward_max_backoff_ticks,
                 ..Policy::new(requested, policy.min, policy.max)
             };
@@ -1839,6 +1879,27 @@ pub fn run_with_interval<S: WorkSource>(
             gate.set_active(requested);
             meter.set_active(requested);
             observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
+            continue;
+        }
+
+        // A proposed candidate is part of plan.connect, even if it wasn't
+        // prepared. Check the tail before opening connections for it. A
+        // rollback (Hold) always bypasses probe admission.
+        let required = policy.probe_activity(
+            observations.last_rate,
+            sample,
+            immediate && gate.ready_through(policy.n),
+        );
+        if policy.n != active
+            && matches!(policy.state, State::Explore { .. })
+            && !trace.enough_work_for(sched.as_ref(), policy.n, required)
+        {
+            trace.cancel_with_minimum(
+                &mut policy,
+                "insufficient_remaining_work",
+                observations.last_rate,
+                required,
+            );
             continue;
         }
 
@@ -1877,17 +1938,6 @@ pub fn run_with_interval<S: WorkSource>(
         // Apply reductions immediately. An increase leaves the current set
         // active while its candidate workers connect in the background.
         if policy.n != active {
-            if matches!(policy.state, State::Explore { .. })
-                && !trace.enough_work(sched.as_ref(), policy.n, observations.last_rate, sample)
-            {
-                trace.cancel(
-                    &mut policy,
-                    "insufficient_remaining_work",
-                    observations.last_rate,
-                    sample,
-                );
-                continue;
-            }
             if policy.n > active {
                 for id in gate.begin_warming(policy.n) {
                     spawn(id);
@@ -1897,11 +1947,11 @@ pub fn run_with_interval<S: WorkSource>(
                         sched.abort();
                         break;
                     }
-                    trace.cancel(
+                    trace.cancel_with_minimum(
                         &mut policy,
                         "candidate_setup_failed",
                         observations.last_rate,
-                        sample,
+                        required,
                     );
                     gate.clear_failed_from(active);
                     continue;
@@ -1947,12 +1997,14 @@ pub fn run_with_interval<S: WorkSource>(
             sample,
         ) {
             if active == policy.n {
+                let strong_gain = congestion.is_none() && policy.strong_ssh_gain(score.rate);
                 trace.observe_with_congestion(
                     &mut policy,
                     score.rate,
                     congestion,
                     "sequential_evidence",
                 );
+                ready_growth = strong_gain && policy.n > active && gate.ready_through(policy.n);
                 if policy.n != active && crate::output::debug() {
                     if let Some(assessment) = policy.last_congestion_rejection() {
                         crate::output::diagnostic!(
