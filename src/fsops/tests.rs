@@ -5587,7 +5587,7 @@ fn a_new_stage_shows_the_mode_its_probe_left() {
 #[test]
 fn partial_discovery_is_exact_and_directory_cache_is_bounded() {
     let temporary = crate::test_support::tempdir().unwrap();
-    let mut ops = destination_ops(temporary.path());
+    let ops = destination_ops(temporary.path());
     for index in 0..PARTIAL_DIRECTORY_CACHE_MAX + 2 {
         let directory = temporary.path().join(index.to_string());
         fs::create_dir(&directory).unwrap();
@@ -5601,9 +5601,271 @@ fn partial_discovery_is_exact_and_directory_cache_is_bounded() {
         let (file, other) = (target("file"), target("file-other"));
         assert_eq!(ops.candidate_partials(&file), vec![candidate]);
         assert!(ops.candidate_partials(&other).is_empty());
-        assert!(ops.partial_candidates.len() <= PARTIAL_DIRECTORY_CACHE_MAX);
-        assert!(ops.partial_directory_order.len() <= PARTIAL_DIRECTORY_CACHE_MAX);
+        let (directories, names) = ops.descriptor_session.partials.size();
+        assert_eq!(directories, (index + 1).min(PARTIAL_DIRECTORY_CACHE_MAX));
+        assert_eq!(names, directories);
     }
+}
+
+#[test]
+fn partial_cache_evicts_directories_without_truncating_discovery() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let ops = destination_ops(dir.path());
+    for n in [
+        255,
+        256,
+        257,
+        PARTIAL_CACHE_NAMES - 1,
+        PARTIAL_CACHE_NAMES,
+        PARTIAL_CACHE_NAMES + 1,
+        PARTIAL_CACHE_NAMES * 2,
+        64,
+    ] {
+        let folder = dir.path().join(n.to_string());
+        fs::create_dir(&folder).unwrap();
+        for i in 0..n {
+            fs::write(folder.join(format!(".f{i}.syq-tmp.abcdefghijklmnop")), []).unwrap();
+        }
+        // Query a miss first. Every match must come from the index
+        // regardless of the order the directory returned its entries.
+        let absent = ops
+            .destination_mutation_target(format!("{n}/absent").as_bytes())
+            .unwrap();
+        assert_eq!(
+            ops.descriptor_session.partials.contains(&absent),
+            Some(false)
+        );
+        for i in 0..n {
+            let target = ops
+                .destination_mutation_target(format!("{n}/f{i}").as_bytes())
+                .unwrap();
+            assert_eq!(
+                ops.candidate_partials(&target),
+                [format!("{n}/.f{i}.syq-tmp.abcdefghijklmnop").into_bytes()]
+            );
+        }
+        // Move on to other directories. Repeated lookups in the same
+        // directory do not tell us that a neighbouring listing is idle.
+        for other in 0..PARTIAL_DIRECTORY_CACHE_MAX * 2 {
+            let path = format!("empty-{n}-{other}");
+            fs::create_dir(dir.path().join(&path)).unwrap();
+            let missing = ops
+                .destination_mutation_target(format!("{path}/absent").as_bytes())
+                .unwrap();
+            assert_eq!(
+                ops.descriptor_session.partials.contains(&missing),
+                Some(false)
+            );
+            assert_eq!(
+                ops.descriptor_session.partials.contains(&absent),
+                Some(false)
+            );
+        }
+        let (directories, cached) = ops.descriptor_session.partials.size();
+        assert!(directories <= PARTIAL_DIRECTORY_CACHE_MAX);
+        assert!(cached <= PARTIAL_CACHE_NAMES.max(n));
+        if n > PARTIAL_CACHE_NAMES {
+            assert_eq!(cached, n);
+        }
+    }
+}
+
+#[test]
+fn cycling_past_the_directory_bound_preserves_hits() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let capacity = PARTIAL_DIRECTORY_CACHE_MAX;
+    for i in 0..=4 * capacity {
+        let path = dir.path().join(i.to_string());
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join(".file.syq-tmp.abcdefghijklmnop"), []).unwrap();
+    }
+    for count in [
+        capacity - 1,
+        capacity,
+        capacity + 1,
+        88,
+        2 * capacity - 1,
+        2 * capacity,
+        2 * capacity + 1,
+        4 * capacity + 1,
+    ] {
+        let ops = destination_ops(dir.path());
+        let partials = &ops.descriptor_session.partials;
+        let targets = (0..count)
+            .map(|i| {
+                ops.destination_mutation_target(format!("{i}/file").as_bytes())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        for pass in 0..8 {
+            for target in &targets {
+                // Discovery, preparation and publication for each file.
+                assert_eq!(partials.contains(target), Some(true));
+                assert_eq!(partials.names(target).unwrap().len(), 1);
+                assert_eq!(partials.remove(target, |_| false), Some(true));
+            }
+            assert_eq!(partials.size().0, count.min(capacity));
+            let misses = count.saturating_sub(capacity);
+            // Even well past twice the capacity, demand real hits.
+            let budget = (2 * misses).min(count - capacity / 4);
+            assert!(
+                partials.scans() <= count + pass * budget,
+                "{count} directories, pass {pass}: {} scans",
+                partials.scans()
+            );
+        }
+    }
+}
+
+#[test]
+fn interleaving_large_directories_scans_each_only_once() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let ops = destination_ops(dir.path());
+    let partials = &ops.descriptor_session.partials;
+    // Each directory individually reaches the old aggregate cache size.
+    let sizes = [
+        PARTIAL_CACHE_NAMES - 1,
+        PARTIAL_CACHE_NAMES,
+        PARTIAL_CACHE_NAMES + 1,
+    ];
+    for n in sizes {
+        let folder = dir.path().join(n.to_string());
+        fs::create_dir(&folder).unwrap();
+        for i in 0..n {
+            fs::write(folder.join(format!(".f{i}.syq-tmp.abcdefghijklmnop")), []).unwrap();
+        }
+    }
+    for i in 0..=PARTIAL_CACHE_NAMES {
+        for n in sizes {
+            let target = ops
+                .destination_mutation_target(format!("{n}/f{i}").as_bytes())
+                .unwrap();
+            assert_eq!(partials.contains(&target), Some(i < n));
+            if i == 0 {
+                // A worker comparing several groups of neighbours in
+                // this directory must not age out another worker's scan.
+                for _ in 0..1025 {
+                    assert_eq!(partials.contains(&target), Some(true));
+                }
+            }
+            if i < n {
+                assert_eq!(partials.remove(&target, |_| true), Some(false));
+            }
+        }
+        assert_eq!(partials.scans(), sizes.len());
+    }
+}
+
+#[test]
+fn unavailable_directory_is_not_an_observed_partial_or_an_empty_query() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let mut ops = destination_ops(dir.path());
+    let observe = |ops: &mut FsOps| {
+        ops.prepare(
+            PartialTarget {
+                path: b"later/file",
+                id: &[9; 16],
+            },
+            PrepareOptions {
+                size: 1,
+                inplace: false,
+                mode: 0o600,
+                attempt: 0,
+                create_if_missing: false,
+                group: None,
+                update: None,
+            },
+        )
+        .unwrap()
+    };
+    let ask = |ops: &mut FsOps| {
+        let request = |path: &[u8], len| ExistingRead {
+            path: path.to_vec(),
+            len,
+            condition: TargetCondition::Any,
+        };
+        ops.hash_existing_batch(
+            64 << 10,
+            &[request(b"later/absent", 0), request(b"later/file", 1)],
+            0,
+        )
+    };
+    // Without a directory the absence-only query has no usable answer.
+    assert!(ask(&mut ops)[0].is_err());
+    let parent = dir.path().join("later");
+    fs::create_dir(&parent).unwrap();
+    fs::write(parent.join("file"), b"a").unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+    let seen = observe(&mut ops);
+    let answers = ask(&mut ops);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    // A worker able to read a known file can still compare it even
+    // when it cannot list the directory. Neither operation saw a donor.
+    assert!(!seen.has_candidates);
+    let hash = answers[1].as_ref().unwrap();
+    assert!(!hash.partials);
+    assert_eq!(hash.hashes.len(), 1);
+    assert!(ask(&mut ops)[0].as_ref().is_ok_and(|h| !h.partials));
+}
+
+#[test]
+fn failed_directory_discovery_is_unknown_and_retried() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let ops = destination_ops(dir.path());
+    fs::create_dir(dir.path().join("later")).unwrap();
+    let target = ops.destination_mutation_target(b"later/name").unwrap();
+    fs::remove_dir(dir.path().join("later")).unwrap();
+    assert_eq!(ops.descriptor_session.partials.contains(&target), None);
+    assert_eq!(ops.descriptor_session.partials.size(), (0, 0));
+    fs::create_dir(dir.path().join("later")).unwrap();
+    fs::write(
+        dir.path().join("later/.name.syq-tmp.abcdefghijklmnop"),
+        b"donor",
+    )
+    .unwrap();
+    assert_eq!(
+        ops.candidate_partials(&target),
+        [b"later/.name.syq-tmp.abcdefghijklmnop".to_vec()]
+    );
+}
+
+#[test]
+fn workers_share_complete_partial_lists_and_forget_only_removed_names() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let owner = destination_ops(dir.path());
+    let partials = &owner.descriptor_session.partials;
+    let target = owner.destination_mutation_target(b"foo").unwrap();
+    for suffix in ["abcdefghijklmnop", "ponmlkjihgfedcba"] {
+        fs::write(dir.path().join(format!(".foo.syq-tmp.{suffix}")), b"donor").unwrap();
+    }
+    fs::write(
+        dir.path().join(".foobar.syq-tmp.abcdefghijklmnop"),
+        b"other",
+    )
+    .unwrap();
+    fs::write(dir.path().join(".syq-tmp.abcdefghijklmnop"), b"ambiguous").unwrap();
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let worker = FsOps::with_descriptor_session(owner.descriptor_session.clone());
+            let target = &target;
+            s.spawn(move || assert_eq!(worker.candidate_partials(target).len(), 2));
+        }
+    });
+    assert_eq!(partials.size(), (1, 3));
+    // Stand in for a live writer that prevents removing the second name.
+    assert_eq!(
+        partials.remove(&target, |name| name.ends_with(b"abcdefghijklmnop")),
+        Some(true)
+    );
+    let another = FsOps::with_descriptor_session(owner.descriptor_session.clone());
+    assert_eq!(
+        another.candidate_partials(&target),
+        [b".foo.syq-tmp.ponmlkjihgfedcba".to_vec()]
+    );
+    assert_eq!(partials.remove(&target, |_| true), Some(false));
+    assert_eq!(partials.contains(&target), Some(false));
+    // A different session still sees the two names left in this fixture.
+    assert_eq!(FsOps::new().candidate_partials(&target).len(), 2);
 }
 
 #[test]

@@ -15,6 +15,7 @@
 //! planned key beneath it is then absent, whatever order the store lists in,
 //! where the policy may rely on that ([`trusts_empty_prefix`]).
 use super::super::authorization::Unsigned;
+pub(super) use super::super::client::shows_empty;
 use super::super::listing::{
     self,
     engine::{Page, Store},
@@ -91,19 +92,6 @@ pub(super) fn trusts_empty_prefix(args: &Args) -> bool {
 /// that already sends the request ([`lists_destination`]) uses it at any
 /// size.
 pub(super) const EMPTY_PROBE_KEYS: usize = KEYS_PER_PAGE;
-
-/// Whether one listing request of a prefix, made without a start or
-/// continuation, shows it holds no object at all. Every key beneath it is
-/// then absent, whatever order the store lists in. An empty page that is
-/// truncated, which a directory bucket may return, shows nothing.
-pub(super) fn shows_empty(
-    page: &aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
-) -> bool {
-    page.contents().is_empty()
-        && page.common_prefixes().is_empty()
-        && page.is_truncated() == Some(false)
-        && page.next_continuation_token().is_none()
-}
 
 /// Whether a copy to `bucket` lists its destination to learn which planned
 /// keys are absent. A directory bucket's keys come in no order, so its listing
@@ -477,7 +465,12 @@ impl Walk {
             self.decisions.withdrawn.store(true, Relaxed);
             return Ok(false);
         }
-        let complete = page.next.is_none();
+        // An optional lookup without a definite end or a continuation
+        // cannot establish absence. Leave its remaining keys to HEAD.
+        if page.ensure_decided().is_err() {
+            return Ok(self.next_segment());
+        }
+        let complete = page.complete;
         let last = page.entries.last().map(|entry| entry.key.as_str());
         let mut listed = page.entries.iter().peekable();
         let mut saved_heads = 0;
@@ -572,7 +565,10 @@ impl Walk {
                         }
                     }
                 }
-                if page.next.is_none() || found == range.len() {
+                if found == range.len() {
+                    break;
+                }
+                if page.complete {
                     for index in range.clone() {
                         let size = &self.decisions.sizes[index];
                         if size.load(Relaxed) == UNKNOWN
@@ -581,6 +577,9 @@ impl Walk {
                             size.store(ABSENT, Relaxed);
                         }
                     }
+                    break;
+                }
+                if page.next.is_none() {
                     break;
                 }
                 ensure!(
@@ -776,7 +775,7 @@ impl Discovery {
             );
         }
         // A service that returns more than asked for settles nothing.
-        let complete = walk.segments.len() == 1 && first.next.is_none() && first.entries.len() <= 1;
+        let complete = walk.segments.len() == 1 && first.complete && first.entries.len() <= 1;
         if complete {
             walk.settle(
                 first

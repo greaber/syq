@@ -606,8 +606,19 @@ impl Worker {
                             self.opts.tuning.batch_bytes().saturating_sub(first_bytes),
                         ));
                     }
-                    let (mut fast, slow): (Vec<usize>, Vec<usize>) =
+                    let (mut fast, mut slow): (Vec<usize>, Vec<usize>) =
                         batch.into_iter().partition(|&i| self.fast_eligible(i));
+                    // A fresh file can lead a batch of existing neighbours.
+                    // Give comparable files back while the leader still holds
+                    // its probe so they can be compared together.
+                    slow.retain(|&i| {
+                        if self.compare_candidate(i) {
+                            self.sched.return_unstarted(Item::File(i));
+                            false
+                        } else {
+                            true
+                        }
+                    });
                     self.sched.mark_fast(fast.len() - 1);
                     let fast_result = self.fast_batch(&mut fast);
                     // A dead transport's files go back in the queue before

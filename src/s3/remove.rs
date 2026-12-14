@@ -123,6 +123,11 @@ async fn versions(client: &Client, bucket: &str, prefix: &str, exact: bool) -> R
             });
         }
         if output.is_truncated() != Some(true) {
+            anyhow::ensure!(
+                output.next_key_marker().is_none_or(str::is_empty)
+                    && output.next_version_id_marker().is_none_or(str::is_empty),
+                "S3 version listing returned continuation markers without IsTruncated=true"
+            );
             break;
         }
         key_marker = Some(

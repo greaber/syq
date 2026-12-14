@@ -77,8 +77,9 @@ pub(in crate::s3) struct Page {
 impl Page {
     /// Fail unless the response said whether the listing goes on: it gave
     /// the token of the next page, or said that this page is the last. A
-    /// service that leaves out whether a page was truncated, or gives a
-    /// token with a page it calls the last, may hold keys after it. A
+    /// service that leaves out whether a page was truncated or sends an
+    /// empty token may hold keys after it. A nonempty token contradicting
+    /// its flag is rejected before reaching here. A
     /// listing that takes those keys to be absent, to prune them from a
     /// destination or to write without asking, calls this first.
     pub fn ensure_decided(&self) -> Result<()> {
@@ -209,9 +210,9 @@ enum Job {
     },
 }
 
-struct Batch {
+struct Batch<J = Job> {
     entries: Vec<Entry>,
-    jobs: Vec<Job>,
+    jobs: Vec<J>,
     pruned: Vec<String>,
 }
 
@@ -563,6 +564,21 @@ async fn lookahead(
     query: &str,
     flat: &Page,
 ) -> Result<Option<Batch>> {
+    probe_pruned(store, prune, query, flat, |prefix| Job::Recursive {
+        prefix,
+    })
+    .await
+}
+
+// Both listing engines can replace the flat sample only when the optional
+// delimiter page accounts for the complete level.
+async fn probe_pruned<J>(
+    store: &impl Store,
+    prune: &Prune<'_>,
+    query: &str,
+    flat: &Page,
+    recursive_job: impl Fn(String) -> J,
+) -> Result<Option<Batch<J>>> {
     let budget = prune.probes.load(Ordering::Relaxed);
     let mut reachable = false;
     if budget == 0
@@ -589,7 +605,10 @@ async fn lookahead(
     let mut probe = query.to_owned();
     let mut parents = Vec::new();
     while prune.take_probe() {
-        let page = read(store, &probe, true, None).await?;
+        let page = match read(store, &probe, true, None).await {
+            Err(error) if error.is::<super::InvalidPagination>() => break,
+            result => result?,
+        };
         let (pruned, included): (Vec<_>, Vec<_>) = page
             .prefixes
             .into_iter()
@@ -603,10 +622,7 @@ async fn lookahead(
             // children together replace the flat sample.
             return Ok(Some(Batch {
                 entries: parents,
-                jobs: included
-                    .into_iter()
-                    .map(|prefix| Job::Recursive { prefix })
-                    .collect(),
+                jobs: included.into_iter().map(recursive_job).collect(),
                 pruned,
             }));
         }

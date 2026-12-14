@@ -248,17 +248,23 @@ fn dirent_file_type(d_type: u8) -> Option<u32> {
 /// descriptor opened for this listing rather than a shared one.
 pub fn directory_names(directory: File) -> io::Result<Vec<Vec<u8>>> {
     let mut names = Vec::new();
-    #[cfg(target_os = "linux")]
-    read_directory_in_steps(&directory, DIRECTORY_READ_BUFFER, |name, _| {
-        names.push(name.to_vec());
-        true
-    })?;
-    #[cfg(not(target_os = "linux"))]
-    read_directory_entries_until(directory, |name, _| {
-        names.push(name.to_vec());
-        true
-    })?;
+    visit_directory_names(directory, |name| names.push(name.to_vec()))?;
     Ok(names)
+}
+
+/// Visit each entry without first allocating a copy of every name.
+pub(crate) fn visit_directory_names(
+    directory: File,
+    mut visit: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    let each = |name: &[u8], _| {
+        visit(name);
+        true
+    };
+    #[cfg(target_os = "linux")]
+    return read_directory_in_steps(&directory, DIRECTORY_READ_BUFFER, each);
+    #[cfg(not(target_os = "linux"))]
+    read_directory_entries_until(directory, each)
 }
 
 /// Entry names and optional `d_type` file types of a directory, without `.`

@@ -1122,13 +1122,6 @@ async fn only_a_response_that_says_it_is_not_truncated_completes_a_listing() {
         // IsTruncated left out.
         (Some(""), None, false),
         (
-            Some(
-                "<IsTruncated>false</IsTruncated><NextContinuationToken>1</NextContinuationToken>",
-            ),
-            None,
-            false,
-        ),
-        (
             Some("<IsTruncated>true</IsTruncated><NextContinuationToken>1</NextContinuationToken>"),
             Some("1"),
             false,
@@ -1145,6 +1138,255 @@ async fn only_a_response_that_says_it_is_not_truncated_completes_a_listing() {
             assert_eq!(page.next.as_deref(), next, "{ending:?}");
             assert_eq!(page.complete, complete, "{ending:?}");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_token_without_truncation_cannot_end_a_listing_or_decide_a_destination() {
+    for ending in [
+        "<NextContinuationToken>1</NextContinuationToken>",
+        "<IsTruncated>false</IsTruncated><NextContinuationToken>1</NextContinuationToken>",
+    ] {
+        let served = Served::new(["p/a".to_owned(), "p/b".to_owned()], Some(ending));
+        let store = S3 {
+            client: served.client(),
+            bucket: "bucket".into(),
+            divides: false,
+        };
+        for result in [
+            store.first_key("p/").await,
+            store.page("p/", false, None, None).await,
+            engine::read(&store, "p/", true, None).await,
+        ] {
+            let error = result.err().expect("contradictory listing was accepted");
+            assert!(
+                format!("{error:#}").contains("incomplete S3 listing"),
+                "{ending:?}: {error:#}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn incomplete_delimiter_lookahead_keeps_the_flat_continuation() {
+    struct Probe {
+        flat: Memory,
+        directory: S3,
+        probes: Cell<usize>,
+    }
+    impl Store for Probe {
+        fn divides(&self) -> bool {
+            self.directory.divides
+        }
+        async fn page(
+            &self,
+            prefix: &str,
+            delimiter: bool,
+            token: Option<&str>,
+            start_after: Option<&str>,
+        ) -> Result<Page> {
+            if delimiter {
+                self.probes.set(self.probes.get() + 1);
+                self.directory.page(prefix, true, token, start_after).await
+            } else {
+                self.flat.page(prefix, false, token, start_after).await
+            }
+        }
+    }
+    for (divides, concurrency) in [(true, 2), (false, 2), (false, 1)] {
+        for ending in [
+            "",
+            "<NextContinuationToken>1</NextContinuationToken>",
+            "<IsTruncated>false</IsTruncated><NextContinuationToken>1</NextContinuationToken>",
+            "<IsTruncated>true</IsTruncated>",
+            "<IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken>",
+        ] {
+            let served = Served::new(["p/archive/old".to_owned()], Some(ending));
+            let store = Probe {
+                flat: Memory::new(
+                    (0..1000)
+                        .map(|i| format!("p/archive/k{i:04}"))
+                        .chain(["p/keep".to_owned()]),
+                ),
+                directory: S3 {
+                    client: served.client(),
+                    bucket: "bucket".into(),
+                    divides,
+                },
+                probes: Cell::new(0),
+            };
+            let prune = engine::Prune {
+                subtree: &|key, _| key.starts_with("p/archive/").then_some("p/archive".len()),
+                probes: 1.into(),
+            };
+            let mut keys = Vec::new();
+            engine::enumerate_prefix(&store, "p/", concurrency, Some(&prune), |entry| {
+                if !entry.key.starts_with("p/archive/") {
+                    keys.push(entry.key);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(store.probes.get() > 0);
+            assert_eq!(
+                keys,
+                ["p/keep"],
+                "divides={divides}, concurrency={concurrency}, {ending:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn undecided_children_cannot_hide_keys_after_an_excluded_subtree() {
+    struct Children {
+        flat: Memory,
+        probes: Cell<usize>,
+    }
+    impl Store for Children {
+        fn divides(&self) -> bool {
+            true
+        }
+        async fn page(
+            &self,
+            prefix: &str,
+            delimiter: bool,
+            token: Option<&str>,
+            start_after: Option<&str>,
+        ) -> Result<Page> {
+            let mut page = self
+                .flat
+                .page(prefix, delimiter, token, start_after)
+                .await?;
+            if delimiter && prefix == "p/" {
+                self.probes.set(self.probes.get() + 1);
+                assert!(page.next.is_none());
+                page.entries.clear();
+                page.complete = false;
+            }
+            Ok(page)
+        }
+    }
+    let store = Children {
+        flat: Memory::new(
+            (0..4000)
+                .map(|i| format!("p/a/k{i:04}"))
+                .chain(["p/b/ignore".to_owned(), "p/keep".to_owned()]),
+        ),
+        probes: Cell::new(0),
+    };
+    let prune = engine::Prune {
+        subtree: &|key, _| key.starts_with("p/b/").then_some("p/b".len()),
+        probes: 1.into(),
+    };
+    let mut keys = Vec::new();
+    engine::enumerate_prefix(&store, "p/", 4, Some(&prune), |entry| {
+        if !entry.key.starts_with("p/b/") {
+            keys.push(entry.key);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(store.probes.get() > 0);
+    keys.sort_unstable();
+    assert_eq!(keys.last().unwrap(), "p/keep");
+    assert_eq!(keys.len(), 4001);
+}
+
+#[tokio::test]
+async fn existence_cannot_use_an_undecided_empty_page_as_absence() {
+    for ending in [
+        "",
+        "<NextContinuationToken></NextContinuationToken>",
+        "<IsTruncated>false</IsTruncated><NextContinuationToken></NextContinuationToken>",
+        "<NextContinuationToken>1</NextContinuationToken>",
+        "<IsTruncated>false</IsTruncated><NextContinuationToken>1</NextContinuationToken>",
+        "<IsTruncated>true</IsTruncated><NextContinuationToken>1</NextContinuationToken>",
+    ] {
+        let empty = Served::new([], Some(ending));
+        assert!(
+            super::super::client::prefix_exists(&empty.client(), "bucket", "p/")
+                .await
+                .is_err(),
+            "{ending:?}"
+        );
+    }
+    let empty = Served::new([], None);
+    assert!(
+        !super::super::client::prefix_exists(&empty.client(), "bucket", "p/")
+            .await
+            .unwrap()
+    );
+    let keys = Served::new(["p/a".into(), "p/b".into()], None);
+    assert!(
+        super::super::client::prefix_exists(&keys.client(), "bucket", "p/")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_empty_token_is_not_proof_of_completion_or_a_way_to_continue() {
+    for truncated in [false, true] {
+        let ending = if truncated {
+            "<IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken>"
+        } else {
+            "<IsTruncated>false</IsTruncated><NextContinuationToken></NextContinuationToken>"
+        };
+        let served = Served::new(["p/a".into()], Some(ending));
+        let store = S3 {
+            client: served.client(),
+            bucket: "bucket".into(),
+            divides: false,
+        };
+        let result = store.page("p/", false, None, None).await;
+        if truncated {
+            assert!(result.err().is_some_and(|e| e.is::<InvalidPagination>()));
+        } else {
+            let page = result.unwrap();
+            assert!(page.next.is_none());
+            assert!(page.ensure_decided().is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_full_first_page_cannot_hide_the_next_key() {
+    for count in [999, 1000, 1001, 2001] {
+        let keys = (0..count).map(|i| format!("p/k{i:04}")).collect::<Vec<_>>();
+        let served = Served::new(keys.iter().cloned(), None);
+        let store = S3 {
+            client: served.client(),
+            bucket: "bucket".into(),
+            divides: false,
+        };
+        let mut listed = Vec::new();
+        engine::enumerate_prefix(&store, "p/", 1, None, |entry| {
+            listed.push(entry.key);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(listed, keys);
+        if count <= 1000 {
+            continue;
+        }
+        let served = Served::new(
+            keys,
+            Some("<IsTruncated>false</IsTruncated><NextContinuationToken>1000</NextContinuationToken>"),
+        );
+        let broken = S3 {
+            client: served.client(),
+            ..store
+        };
+        let error = engine::enumerate_prefix(&broken, "p/", 1, None, |_| {
+            panic!("consumed the contradictory first page")
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("incomplete S3 listing"));
     }
 }
 
