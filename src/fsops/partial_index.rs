@@ -1,0 +1,161 @@
+//! Previous copies' sidecars, shared by workers of one endpoint session.
+//! A lookup is only a hint. Reading or removing a candidate still goes
+//! through the caller's root, writer checks and file validation.
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+type Directory = (RootIdentity, RelativePath);
+type Listing = Arc<OnceLock<Option<Vec<Name>>>>;
+
+struct Name {
+    bytes: Box<[u8]>,
+    removed: AtomicBool,
+}
+
+impl Name {
+    fn stem(&self) -> &[u8] {
+        &self.bytes[1..self.bytes.len() - PARTIAL_MARKER.len() - 16]
+    }
+}
+
+fn scan(root: &Root, directory: &RelativePath) -> Result<Vec<Name>> {
+    let mut names = Vec::new();
+    root.visit_directory_names(directory, |name| {
+        // Skip a partial whose name had no room for any of the basename.
+        if name.len() > 1 + PARTIAL_MARKER.len() + 16 && is_partial_name(OsStr::from_bytes(name)) {
+            names.push(Name {
+                bytes: name.into(),
+                removed: false.into(),
+            });
+        }
+    })?;
+    names.sort_unstable_by(|a, b| a.stem().cmp(b.stem()));
+    Ok(names)
+}
+
+#[derive(Default)]
+struct Cache {
+    directories: HashMap<Directory, Listing>,
+    order: VecDeque<Directory>,
+}
+
+impl Cache {
+    fn listing(&mut self, key: &Directory) -> Listing {
+        if let Some(listing) = self.directories.get(key) {
+            return listing.clone();
+        }
+        if self.order.len() == PARTIAL_DIRECTORY_CACHE_MAX {
+            let oldest = self.order.pop_front().unwrap();
+            self.directories.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.directories.entry(key.clone()).or_default().clone()
+    }
+
+    fn finished(&mut self, key: &Directory, listing: &Listing) {
+        // A slow scan can outlive eviction or a fresh scan of the same path.
+        if !self
+            .directories
+            .get(key)
+            .is_some_and(|v| Arc::ptr_eq(v, listing))
+        {
+            return;
+        }
+        if listing.get().unwrap().is_none() {
+            self.directories.remove(key);
+            self.order.retain(|d| d != key);
+            return;
+        }
+        // Keep one large directory intact. Re-reading it on every miss
+        // would make recovery quadratic. Do not retain earlier listings
+        // as well when this directory alone fills the name budget.
+        while self.order.len() > 1 && self.names() > PARTIAL_CACHE_NAMES {
+            let oldest = self.order.pop_front().unwrap();
+            self.directories.remove(&oldest);
+        }
+    }
+
+    fn names(&self) -> usize {
+        self.directories
+            .values()
+            .filter_map(|entry| entry.get()?.as_ref())
+            .map(Vec::len)
+            .sum()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PartialDirectories(Mutex<Cache>);
+
+impl PartialDirectories {
+    /// Return unknown on a failed scan and discard it so another request
+    /// can retry. Only readers of the same directory wait on its I/O.
+    fn with_matches<T>(
+        &self,
+        target: &RootedTarget,
+        visit: impl FnOnce(&[u8], &[Name]) -> T,
+    ) -> Option<T> {
+        let path = Path::new(OsStr::from_bytes(target.relative.as_bytes()));
+        let parent = path.parent()?.as_os_str().as_bytes();
+        let basename = path.file_name()?.as_bytes();
+        let key = (target.root.identity(), RelativePath::new(parent).ok()?);
+        let listing = self.0.lock().unwrap().listing(&key);
+        let mut loaded = false;
+        let names = listing.get_or_init(|| {
+            loaded = true;
+            scan(&target.root, &key.1).ok()
+        });
+        if loaded {
+            self.0.lock().unwrap().finished(&key, &listing);
+        }
+        let names = names.as_ref()?;
+        let start = names.partition_point(|n| n.stem() < basename);
+        let len = names[start..].partition_point(|n| n.stem() == basename);
+        Some(visit(parent, &names[start..start + len]))
+    }
+
+    pub(super) fn contains(&self, target: &RootedTarget) -> Option<bool> {
+        self.with_matches(target, |_, names| {
+            names.iter().any(|n| !n.removed.load(Relaxed))
+        })
+    }
+
+    pub(super) fn names(&self, target: &RootedTarget) -> Option<Vec<PathBytes>> {
+        self.with_matches(target, |parent, names| {
+            names
+                .iter()
+                .filter(|n| !n.removed.load(Relaxed))
+                .map(|n| join(parent, &n.bytes))
+                .collect()
+        })
+    }
+
+    /// Mark only candidates whose removal succeeded. A concurrent lookup
+    /// can observe a stale name, just as when another process removes it.
+    pub(super) fn remove(
+        &self,
+        target: &RootedTarget,
+        mut remove: impl FnMut(&[u8]) -> bool,
+    ) -> Option<bool> {
+        self.with_matches(target, |parent, names| {
+            let mut remain = false;
+            for name in names {
+                if !name.removed.load(Relaxed) {
+                    if remove(&join(parent, &name.bytes)) {
+                        name.removed.store(true, Relaxed);
+                    } else {
+                        remain = true;
+                    }
+                }
+            }
+            remain
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn size(&self) -> (usize, usize) {
+        let cache = self.0.lock().unwrap();
+        assert_eq!(cache.order.len(), cache.directories.len());
+        (cache.order.len(), cache.names())
+    }
+}

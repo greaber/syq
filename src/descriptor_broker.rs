@@ -499,6 +499,8 @@ type SendBudget = (Arc<crate::bwlimit::transport::Budget>, DescriptorTicket);
 pub(crate) struct DescriptorSessionSlot {
     session: Arc<Mutex<Option<DescriptorSession>>>,
     bandwidth: Arc<Mutex<Option<SendBudget>>>,
+    /// Directory snapshots belong to this copy, shared by its local workers.
+    pub(crate) partials: Arc<crate::fsops::PartialDirectories>,
     closed: Arc<AtomicBool>,
     /// Serves connections other processes hand to this one; without it the
     /// broker refuses them.
@@ -512,6 +514,7 @@ impl Default for DescriptorSessionSlot {
         Self {
             session: Arc::new(Mutex::new(None)),
             bandwidth: Arc::new(Mutex::new(None)),
+            partials: Arc::default(),
             closed: Arc::new(AtomicBool::new(false)),
             connections: HandlerCell::default(),
             max_roots: DEFAULT_MAX_ROOTS,

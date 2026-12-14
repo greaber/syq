@@ -930,7 +930,7 @@ impl FsOps {
         )?;
         let blocks = block_count(read.len, block)?;
         let target = self.destination_mutation_target(&read.path)?;
-        let partials = !self.candidate_partials(&target).is_empty();
+        let partials = self.may_have_partials(&target);
         let Some(file) = target
             .root
             .open_regular_read(&target.relative)

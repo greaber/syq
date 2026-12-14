@@ -5525,7 +5525,7 @@ fn a_new_stage_shows_the_mode_its_probe_left() {
 #[test]
 fn partial_discovery_is_exact_and_directory_cache_is_bounded() {
     let temporary = crate::test_support::tempdir().unwrap();
-    let mut ops = destination_ops(temporary.path());
+    let ops = destination_ops(temporary.path());
     for index in 0..PARTIAL_DIRECTORY_CACHE_MAX + 2 {
         let directory = temporary.path().join(index.to_string());
         fs::create_dir(&directory).unwrap();
@@ -5539,9 +5539,112 @@ fn partial_discovery_is_exact_and_directory_cache_is_bounded() {
         let (file, other) = (target("file"), target("file-other"));
         assert_eq!(ops.candidate_partials(&file), vec![candidate]);
         assert!(ops.candidate_partials(&other).is_empty());
-        assert!(ops.partial_candidates.len() <= PARTIAL_DIRECTORY_CACHE_MAX);
-        assert!(ops.partial_directory_order.len() <= PARTIAL_DIRECTORY_CACHE_MAX);
+        let (directories, names) = ops.descriptor_session.partials.size();
+        assert_eq!(directories, (index + 1).min(PARTIAL_DIRECTORY_CACHE_MAX));
+        assert_eq!(names, directories);
     }
+}
+
+#[test]
+fn partial_cache_evicts_directories_without_truncating_discovery() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let ops = destination_ops(dir.path());
+    for n in [
+        255,
+        256,
+        257,
+        PARTIAL_CACHE_NAMES - 1,
+        PARTIAL_CACHE_NAMES,
+        PARTIAL_CACHE_NAMES + 1,
+        PARTIAL_CACHE_NAMES * 2,
+        64,
+    ] {
+        let folder = dir.path().join(n.to_string());
+        fs::create_dir(&folder).unwrap();
+        for i in 0..n {
+            fs::write(folder.join(format!(".f{i}.syq-tmp.abcdefghijklmnop")), []).unwrap();
+        }
+        // Query a miss first. Every match must come from the index
+        // regardless of the order the directory returned its entries.
+        let absent = ops
+            .destination_mutation_target(format!("{n}/absent").as_bytes())
+            .unwrap();
+        assert!(!ops.may_have_partials(&absent));
+        for i in 0..n {
+            let target = ops
+                .destination_mutation_target(format!("{n}/f{i}").as_bytes())
+                .unwrap();
+            assert_eq!(
+                ops.candidate_partials(&target),
+                [format!("{n}/.f{i}.syq-tmp.abcdefghijklmnop").into_bytes()]
+            );
+        }
+        let (directories, cached) = ops.descriptor_session.partials.size();
+        assert!(cached <= PARTIAL_CACHE_NAMES.max(n));
+        if n > PARTIAL_CACHE_NAMES {
+            assert_eq!(directories, 1);
+        }
+    }
+}
+
+#[test]
+fn failed_directory_discovery_is_unknown_and_retried() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let ops = destination_ops(dir.path());
+    fs::create_dir(dir.path().join("later")).unwrap();
+    let target = ops.destination_mutation_target(b"later/name").unwrap();
+    fs::remove_dir(dir.path().join("later")).unwrap();
+    assert!(ops.may_have_partials(&target));
+    assert_eq!(ops.descriptor_session.partials.size(), (0, 0));
+    fs::create_dir(dir.path().join("later")).unwrap();
+    fs::write(
+        dir.path().join("later/.name.syq-tmp.abcdefghijklmnop"),
+        b"donor",
+    )
+    .unwrap();
+    assert_eq!(
+        ops.candidate_partials(&target),
+        [b"later/.name.syq-tmp.abcdefghijklmnop".to_vec()]
+    );
+}
+
+#[test]
+fn workers_share_complete_partial_lists_and_forget_only_removed_names() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let owner = destination_ops(dir.path());
+    let partials = &owner.descriptor_session.partials;
+    let target = owner.destination_mutation_target(b"foo").unwrap();
+    for suffix in ["abcdefghijklmnop", "ponmlkjihgfedcba"] {
+        fs::write(dir.path().join(format!(".foo.syq-tmp.{suffix}")), b"donor").unwrap();
+    }
+    fs::write(
+        dir.path().join(".foobar.syq-tmp.abcdefghijklmnop"),
+        b"other",
+    )
+    .unwrap();
+    fs::write(dir.path().join(".syq-tmp.abcdefghijklmnop"), b"ambiguous").unwrap();
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let worker = FsOps::with_descriptor_session(owner.descriptor_session.clone());
+            let target = &target;
+            s.spawn(move || assert_eq!(worker.candidate_partials(target).len(), 2));
+        }
+    });
+    assert_eq!(partials.size(), (1, 3));
+    // Stand in for a live writer that prevents removing the second name.
+    assert_eq!(
+        partials.remove(&target, |name| name.ends_with(b"abcdefghijklmnop")),
+        Some(true)
+    );
+    let another = FsOps::with_descriptor_session(owner.descriptor_session.clone());
+    assert_eq!(
+        another.candidate_partials(&target),
+        [b".foo.syq-tmp.ponmlkjihgfedcba".to_vec()]
+    );
+    assert_eq!(partials.remove(&target, |_| true), Some(false));
+    assert!(!owner.may_have_partials(&target));
+    // A different session still sees the two names left in this fixture.
+    assert_eq!(FsOps::new().candidate_partials(&target).len(), 2);
 }
 
 #[test]
