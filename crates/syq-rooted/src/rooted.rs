@@ -1759,6 +1759,20 @@ impl Root {
             .with_context(|| format!("read confined directory {}", path.label()))
     }
 
+    /// Visit raw names under an opened descendant directory, excluding
+    /// `.` and `..`. A read error can follow any number of visits.
+    pub fn visit_directory_names(
+        &self,
+        path: &RelativePath,
+        visit: impl FnMut(&[u8]),
+    ) -> Result<()> {
+        let directory = self.open_directory(path)?;
+        let readable = open_readable_directory_at(&directory, b".")
+            .context("open readable confined directory")?;
+        crate::sys::visit_directory_names(readable, visit)
+            .with_context(|| format!("read confined directory {}", path.label()))
+    }
+
     /// List raw names from a directory already retained by the caller. The
     /// stream gets its own open-file description, so retries and concurrent
     /// scans never share a directory offset.

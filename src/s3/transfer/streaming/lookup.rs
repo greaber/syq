@@ -178,7 +178,7 @@ impl Lookup {
         let first = store.first_key(prefix).await?;
         beneath(&first)?;
         // A service that returns more than asked for settles nothing.
-        if first.next.is_none() && first.entries.len() <= 1 {
+        if first.complete && first.entries.len() <= 1 {
             return Ok(State::Complete(
                 first
                     .entries
@@ -216,8 +216,11 @@ impl Lookup {
                     .into_iter()
                     .map(|entry| (entry.key, entry.size)),
             );
-            if page.next.is_none() {
+            if page.complete {
                 return Ok(State::Complete(found));
+            }
+            if page.next.is_none() {
+                return Ok(State::Unknown);
             }
             token = page.next;
         }

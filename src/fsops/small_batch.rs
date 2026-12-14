@@ -930,7 +930,7 @@ impl FsOps {
         )?;
         let blocks = block_count(read.len, block)?;
         let target = self.destination_mutation_target(&read.path)?;
-        let partials = !self.candidate_partials(&target).is_empty();
+        let partials = self.descriptor_session.partials.contains(&target);
         let Some(file) = target
             .root
             .open_regular_read(&target.relative)
@@ -940,9 +940,14 @@ impl FsOps {
             return Ok(ExistingHashes {
                 fingerprint: None,
                 hashes: Vec::new(),
-                partials,
+                // With neither a file nor a listing, this lookup cannot
+                // tell its caller there are no previous partials.
+                partials: partials.context("could not check for earlier partial files")?,
             });
         };
+        // Failure to list the parent does not prevent comparing a file we
+        // could open by name. Only a known donor calls for individual reuse.
+        let partials = partials == Some(true);
         let metadata = file.metadata()?;
         let fingerprint = fingerprint(&metadata);
         if !partials {

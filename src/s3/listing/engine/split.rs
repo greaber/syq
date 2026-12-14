@@ -185,7 +185,9 @@ async fn probe(store: &impl Store, prefix: &str) -> Result<Option<Page>> {
     let page = match store.page(prefix, true, None, None).await {
         Ok(page) => page,
         // A policy may allow listing the prefix only without a delimiter.
-        Err(error) if refused(&error) => return Ok(None),
+        Err(error) if refused(&error) || error.is::<super::super::InvalidPagination>() => {
+            return Ok(None)
+        }
         Err(error) => return Err(error),
     };
     let object = |key: &str| {

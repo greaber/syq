@@ -2205,3 +2205,53 @@ fn explicit_blocks_above_half_the_receivers_hold_still_compare() {
         assert_eq!(copied.read(&mut b).unwrap(), 0, "{block}");
     }
 }
+
+#[test]
+fn fresh_leader_does_not_force_individual_comparisons_of_neighbours() {
+    // At one worker a fresh, slightly larger leader can claim all its
+    // neighbours. Each existing file should still reach grouped comparison.
+    for fresh_first in [true, false] {
+        let t = Tmp::new();
+        let same = vec![b'a'; 257];
+        let changed = vec![b'b'; 257];
+        let mut inodes = Vec::new();
+        for n in 0..513 {
+            let name = format!("file{n:04}");
+            write(
+                &t.path(&format!("src/{name}")),
+                if n % 17 == 0 { &changed } else { &same },
+            );
+            let path = t.path(&format!("dst/{name}"));
+            write(&path, &same);
+            set_mtime(&path, 1);
+            inodes.push(fs::metadata(path).unwrap().ino());
+        }
+        let fresh = vec![b'z'; if fresh_first { 258 } else { 256 }];
+        write(&t.path("src/new"), &fresh);
+        let out = compat_command()
+            .args([
+                "-a",
+                "--no-progress",
+                "--performance-tuning=workers=1",
+                "--no-whole-file",
+                &t.s("src/"),
+                &t.s("dst/"),
+            ])
+            .env("SYQ_DEBUG", "1")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(tuning_observed(&out)["compared_files"], 513);
+        assert_eq!(tuning_observed(&out)["range_requests"], 0);
+        assert_eq!(read(&t.path("dst/new")), fresh);
+        for (n, ino) in inodes.iter().enumerate() {
+            let name = format!("file{n:04}");
+            let path = t.path(&format!("dst/{name}"));
+            assert_eq!(read(&path), read(&t.path(&format!("src/{name}"))));
+            if n % 17 != 0 {
+                assert_eq!(fs::metadata(path).unwrap().ino(), *ino);
+            }
+        }
+        assert!(partial_files(&t.path("dst")).is_empty());
+    }
+}

@@ -33,6 +33,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 mod apply;
 mod basis_copy;
+mod partial_index;
+pub(crate) use partial_index::PartialDirectories;
 pub(crate) mod snapshots;
 #[cfg(test)]
 pub(crate) use fs_caps::distrust_owners_for_test;
@@ -204,7 +206,9 @@ pub(crate) fn ensure_source_count(count: usize) -> Result<()> {
 
 pub const PARTIAL_MARKER: &str = ".syq-tmp.";
 const PARTIAL_DIRECTORY_CACHE_MAX: usize = 64;
-const PARTIAL_CANDIDATES_MAX: usize = 256;
+/// Above this aggregate size, discard inactive directories. Active
+/// listings stay complete, including over the threshold.
+const PARTIAL_CACHE_NAMES: usize = 256 * PARTIAL_DIRECTORY_CACHE_MAX;
 /// A destination mutation names a path only relative to an authority: a
 /// registered or installed destination root.
 const UNROOTED_MUTATION: &str = "destination mutation before a destination root was registered";
@@ -682,8 +686,6 @@ pub struct FsOps {
     read_buffer: Option<Vec<u8>>,
     /// A local source can lend its range buffer to the outgoing compressor.
     pub(crate) compress_ranges: bool,
-    partial_candidates: HashMap<FileLocation, HashMap<PathBytes, Vec<PathBytes>>>,
-    partial_directory_order: VecDeque<FileLocation>,
     /// Devices this connection has probed for whether a new file can be
     /// narrowed below the mode it came out with (`note_created_mode`).
     fixed_wide_mode_devices: HashMap<u64, bool>,
@@ -1067,8 +1069,6 @@ impl FsOps {
             comparison_window: None,
             read_buffer: None,
             compress_ranges: false,
-            partial_candidates: HashMap::new(),
-            partial_directory_order: VecDeque::new(),
             fixed_wide_mode_devices: HashMap::new(),
             receiver_directories: Default::default(),
             inplace_parents: Default::default(),

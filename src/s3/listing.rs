@@ -162,6 +162,17 @@ pub(super) fn first_page_request(
     }
 }
 
+/// Only an optional delimiter probe can ignore this response and keep
+/// listing from a page it already holds.
+#[derive(Debug)]
+struct InvalidPagination(&'static str);
+impl std::fmt::Display for InvalidPagination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for InvalidPagination {}
+
 impl Store for S3 {
     fn ordered(&self) -> bool {
         lists_in_key_order(&self.bucket)
@@ -251,18 +262,28 @@ impl S3 {
             .iter()
             .map(|p| decode(p.prefix().context("S3 listing omitted common prefix")?))
             .collect::<Result<_>>()?;
+        // Check before returning a page. Destination lookups as well as
+        // enumerations rely on a missing next page when deciding absence.
+        let continuation = response.next_continuation_token().filter(|s| !s.is_empty());
         let next = if response.is_truncated() == Some(true) {
             Some(
-                response
-                    .next_continuation_token()
-                    .context("truncated S3 listing omitted continuation token")?
+                continuation
+                    .ok_or(InvalidPagination(
+                        "truncated S3 listing omitted continuation token",
+                    ))?
                     .to_owned(),
             )
         } else {
+            if continuation.is_some() {
+                return Err(InvalidPagination(
+                    "incomplete S3 listing: continuation token without IsTruncated=true",
+                )
+                .into());
+            }
             None
         };
-        // A response that leaves out IsTruncated, or that gives a
-        // continuation token anyway, may have more to list.
+        // Preserve the stricter proof of completion for decisions based
+        // on absence. Even an empty token field precludes that proof.
         let complete =
             response.is_truncated() == Some(false) && response.next_continuation_token().is_none();
         Ok(Page {

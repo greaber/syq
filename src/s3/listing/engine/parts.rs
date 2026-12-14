@@ -10,10 +10,7 @@ use super::{
 use crate::s3::listing::pattern::Pattern;
 use anyhow::{ensure, Result};
 use futures_util::{stream::FuturesUnordered, StreamExt};
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::atomic::Ordering,
-};
+use std::collections::{HashMap, VecDeque};
 
 /// Keys in a full ListObjectsV2 page.
 const PAGE: usize = 1000;
@@ -75,11 +72,7 @@ enum Job {
     },
 }
 
-struct Batch {
-    entries: Vec<Entry>,
-    jobs: Vec<Job>,
-    pruned: Vec<String>,
-}
+type Batch = super::Batch<Job>;
 
 enum Done {
     Batch(Batch),
@@ -158,7 +151,10 @@ async fn execute(
                     (page, gap)
                 }),
             }
-            .ok();
+            .ok()
+            // An undecided last page can leave keys beyond the last
+            // child. Keep listing the original part in that case.
+            .filter(|(page, _)| page.ensure_decided().is_ok());
             return Ok(Done::Children {
                 walk,
                 part,
@@ -245,78 +241,14 @@ fn directories<'a>(prefix: &str, page: &'a Page, counts: &mut HashMap<&'a str, u
     }
 }
 
-/// When every object on a truncated first page, apart from directory markers,
-/// lies in a pruned directory, list directories instead, so that the pruned
-/// ones need not be enumerated.
-/// Follow a single unpruned child at most as deep as the probe budget allows.
-/// Returns `None` when probing was not tried or did not pay off.
-async fn lookahead(
-    store: &impl Store,
-    prune: &Prune<'_>,
-    query: &str,
-    flat: &Page,
-) -> Result<Option<Batch>> {
-    let budget = prune.probes.load(Ordering::Relaxed);
-    let mut reachable = false;
-    if budget == 0
-        || flat.next.is_none()
-        || flat.entries.is_empty()
-        || !flat.entries.iter().all(|entry| {
-            let directory = entry.size == 0 && entry.key.ends_with('/');
-            match (prune.subtree)(&entry.key, directory) {
-                Some(boundary) => {
-                    reachable |= entry.key[..boundary]
-                        .strip_prefix(query)
-                        .is_some_and(|relative| relative.matches('/').count() < budget);
-                    true
-                }
-                // A kept directory's marker sorts before the pruned objects
-                // under it; the directory listing returns it again.
-                None => directory,
-            }
-        })
-        || !reachable
-    {
-        return Ok(None);
-    }
-    let mut probe = query.to_owned();
-    let mut parents = Vec::new();
-    while prune.take_probe() {
-        let page = read(store, &probe, true, None).await?;
-        let (pruned, included): (Vec<_>, Vec<_>) = page
-            .prefixes
-            .into_iter()
-            .partition(|child| (prune.subtree)(child, true).is_some());
-        if page.next.is_some() || included.len() > 1 {
-            break;
-        }
-        parents.extend(page.entries);
-        if !pruned.is_empty() {
-            // Objects at the visited levels and the pruned and remaining
-            // children together replace the flat sample.
-            return Ok(Some(Batch {
-                entries: parents,
-                jobs: included
-                    .into_iter()
-                    .map(|prefix| Job::Recursive { prefix })
-                    .collect(),
-                pruned,
-            }));
-        }
-        let Some(child) = included.into_iter().next() else {
-            break;
-        };
-        // The sampled objects all lie in pruned directories under this one
-        // child. Follow it rather than refetching the flat sample per level.
-        probe = child;
-    }
-    Ok(None)
-}
-
 async fn recursive(store: &impl Store, prune: Option<&Prune<'_>>, prefix: String) -> Result<Done> {
     let page = read(store, &prefix, false, None).await?;
     if let Some(prune) = prune {
-        if let Some(batch) = lookahead(store, prune, &prefix, &page).await? {
+        if let Some(batch) = super::probe_pruned(store, prune, &prefix, &page, |prefix| {
+            Job::Recursive { prefix }
+        })
+        .await?
+        {
             return Ok(Done::Batch(batch));
         }
     }

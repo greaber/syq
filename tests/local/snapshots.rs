@@ -66,6 +66,27 @@ fn link_dest_publishes_first_matching_inode_for_new_and_changed_files() {
 }
 
 #[test]
+fn link_dest_does_not_report_leftovers_from_an_unlistable_destination() {
+    let tree = Tmp::new();
+    for dir in ["src", "old"] {
+        fixture(&tree, &format!("{dir}/item"), b"version");
+    }
+    let dst = tree.path("dst");
+    fs::create_dir(&dst).unwrap();
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o300)).unwrap();
+    let output = syq_cp_in(
+        &tree.0,
+        &["--link-dest=old", "src/item", "--into", "dst"],
+        None,
+    );
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o700)).unwrap();
+    let stderr = stderr_of(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(inode(&tree, "old/item"), inode(&tree, "dst/item"));
+    assert!(!stderr.contains("clean-partials"), "{stderr}");
+}
+
+#[test]
 fn link_dest_metadata_mismatch_keeps_snapshot_private() {
     let tree = Tmp::new();
     for dir in ["src", "old"] {

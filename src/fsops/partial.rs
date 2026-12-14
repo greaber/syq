@@ -766,54 +766,11 @@ impl FsOps {
         Ok(())
     }
 
-    /// Bounded, best-effort discovery using equality on the readable prefix.
-    /// A truncated prefix is currently indistinguishable from a full basename.
-    pub(super) fn candidate_partials(&mut self, target: &RootedTarget) -> Vec<PathBytes> {
-        let label = target.relative.to_path_buf();
-        let parent = label.parent().unwrap_or_else(|| Path::new(""));
-        let basename = label.file_name().unwrap_or_default().as_bytes();
-        let Ok(relative) = RelativePath::new(parent.as_os_str().as_bytes()) else {
-            return Vec::new();
-        };
-        let key = FileLocation::Rooted {
-            root: target.root.identity(),
-            relative,
-        };
-        if !self.partial_candidates.contains_key(&key) {
-            if self.partial_candidates.len() >= PARTIAL_DIRECTORY_CACHE_MAX {
-                if let Some(oldest) = self.partial_directory_order.pop_front() {
-                    self.partial_candidates.remove(&oldest);
-                }
-            }
-            self.partial_directory_order.push_back(key.clone());
-        }
-        let candidates = self.partial_candidates.entry(key).or_insert_with(|| {
-            let names = RelativePath::new(parent.as_os_str().as_bytes())
-                .ok()
-                .and_then(|relative| target.root.read_directory(&relative).ok())
-                .unwrap_or_default();
-            let mut by_basename: HashMap<PathBytes, Vec<PathBytes>> = HashMap::new();
-            for name in names
-                .into_iter()
-                .filter(|name| is_partial_name(OsStr::from_bytes(name)))
-                .take(PARTIAL_CANDIDATES_MAX)
-            {
-                let at = name.len() - PARTIAL_MARKER.len() - 16;
-                if at > 1 {
-                    by_basename
-                        .entry(name[1..at].to_vec())
-                        .or_default()
-                        .push(name);
-                }
-            }
-            by_basename
-        });
-        candidates
-            .get(basename)
-            .into_iter()
-            .flatten()
-            .map(|name| path_bytes(&parent.join(OsStr::from_bytes(name))))
-            .collect()
+    pub(super) fn candidate_partials(&self, target: &RootedTarget) -> Vec<PathBytes> {
+        self.descriptor_session
+            .partials
+            .names(target)
+            .unwrap_or_default()
     }
 
     /// Once this copy has published `target`, remove the partials earlier
@@ -830,49 +787,14 @@ impl FsOps {
     ///
     /// A partial whose name may hold only the start of the name it was for
     /// (`paths::partial_path_with_name_max`) stays too: it can be another,
-    /// longer-named file's.
-    pub(super) fn remove_earlier_partials(&mut self, target: &RootedTarget) -> bool {
-        let candidates = self.candidate_partials(target);
-        if candidates.is_empty() {
-            return false;
-        }
+    /// longer-named file's. A failed scan leaves the answer unknown.
+    pub(super) fn remove_earlier_partials(&mut self, target: &RootedTarget) -> Option<bool> {
         let shortened = may_be_shortened_partial(target);
-        let mut removed = Vec::new();
-        for candidate in &candidates {
-            let Ok(relative) = RelativePath::new(candidate) else {
-                continue;
-            };
-            if shortened(candidate) {
-                continue;
-            }
-            // A name that no longer holds a file counts as removed.
-            if remove_unwritten_partial(&target.root, &relative) {
-                removed.push(candidate);
-            }
-        }
-        let remain = candidates.len() > removed.len();
-        if !removed.is_empty() {
-            self.forget_partial_candidates(target, &removed);
-        }
-        remain
-    }
-
-    /// Drop `names` from the cached candidates of `target`'s directory.
-    fn forget_partial_candidates(&mut self, target: &RootedTarget, names: &[&PathBytes]) {
-        let Some((key, parent, basename)) = partial_directory(target) else {
-            return;
-        };
-        let Some(listed) = self
-            .partial_candidates
-            .get_mut(&key)
-            .and_then(|by_basename| by_basename.get_mut(&basename))
-        else {
-            return;
-        };
-        listed.retain(|name| {
-            let path = path_bytes(&parent.join(OsStr::from_bytes(name)));
-            !names.contains(&&path)
-        });
+        self.descriptor_session.partials.remove(target, |name| {
+            !shortened(name)
+                && RelativePath::new(name)
+                    .is_ok_and(|relative| remove_unwritten_partial(&target.root, &relative))
+        })
     }
 
     fn set_copy_length(&self, file: &File, size: u64) -> io::Result<()> {
@@ -916,7 +838,11 @@ impl FsOps {
         // Existing finals get their equality check first. For new files,
         // defer allocation until seeding so a fresh preallocation cannot be
         // mistaken for bytes already written by this invocation on a retry.
-        if !inplace && create_if_missing && size > 0 && !self.candidate_partials(&target).is_empty()
+        // An unknown scan cannot defer ordinary preparation and validation.
+        if !inplace
+            && create_if_missing
+            && size > 0
+            && self.descriptor_session.partials.contains(&target) == Some(true)
         {
             if attempt > 0 {
                 // Seeding resumes from a sidecar an earlier attempt left,
@@ -1044,7 +970,9 @@ impl FsOps {
         let Some((relative, file, basis_size, created)) = opened else {
             return Ok(Preparation {
                 partial_size: None,
-                has_candidates: !self.candidate_partials(&target).is_empty(),
+                // This is an observation used for cleanup notices. An
+                // unavailable hint is never evidence of a past copy.
+                has_candidates: self.descriptor_session.partials.contains(&target) == Some(true),
             });
         };
         if let Some(old_size) = basis_size {
@@ -1880,7 +1808,8 @@ impl FsOps {
                 destination_fs.file_system_type,
                 size,
             )
-            && (inplace || replace_partial || self.candidate_partials(&target).is_empty());
+            // An unlistable parent cannot rule out a resumable partial.
+            && (inplace || replace_partial || self.descriptor_session.partials.contains(&target)==Some(false));
         let use_userspace_fallback = cross_fs
             || self.sparse
             || use_sequential_nfs_fallback
@@ -4330,7 +4259,10 @@ impl FsOps {
                         && !*inplace
                         && self
                             .destination_mutation_target(path)
-                            .is_ok_and(|target| self.remove_earlier_partials(&target))
+                            // Preparation already observed a partial here.
+                            .is_ok_and(|target| {
+                                self.remove_earlier_partials(&target).unwrap_or(true)
+                            })
                     {
                         Response::PublishedBesideEarlierPartials(identity)
                     } else {
@@ -4791,23 +4723,6 @@ fn test_forced_mode() -> Option<u32> {
     u32::from_str_radix(value.to_str()?, 8)
         .ok()
         .map(|mode| mode & 0o777)
-}
-
-/// The directory whose partials `FsOps::candidate_partials` caches for
-/// `target`, that directory's path, and the name candidates are listed by.
-fn partial_directory(target: &RootedTarget) -> Option<(FileLocation, PathBuf, PathBytes)> {
-    let label = target.relative.to_path_buf();
-    let parent = label
-        .parent()
-        .unwrap_or_else(|| Path::new(""))
-        .to_path_buf();
-    let basename = label.file_name().unwrap_or_default().as_bytes().to_vec();
-    let relative = RelativePath::new(parent.as_os_str().as_bytes()).ok()?;
-    let key = FileLocation::Rooted {
-        root: target.root.identity(),
-        relative,
-    };
-    Some((key, parent, basename))
 }
 
 /// Whether a partial named `candidate`, found for `target`, may have had its
