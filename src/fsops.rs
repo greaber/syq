@@ -206,8 +206,8 @@ pub(crate) fn ensure_source_count(count: usize) -> Result<()> {
 
 pub const PARTIAL_MARKER: &str = ".syq-tmp.";
 const PARTIAL_DIRECTORY_CACHE_MAX: usize = 64;
-/// The old aggregate allowance of 256 names per cached directory. Never
-/// stop a directory scan at this limit. Only evict earlier directories.
+/// Above this aggregate size, discard inactive directories. Active
+/// listings stay complete, including over the threshold.
 const PARTIAL_CACHE_NAMES: usize = 256 * PARTIAL_DIRECTORY_CACHE_MAX;
 /// A destination mutation names a path only relative to an authority: a
 /// registered or installed destination root.

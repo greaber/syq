@@ -33,52 +33,89 @@ fn scan(root: &Root, directory: &RelativePath) -> Result<Vec<Name>> {
     Ok(names)
 }
 
+struct Cached {
+    listing: Listing,
+    last_used: u64,
+}
+
 #[derive(Default)]
 struct Cache {
-    directories: HashMap<Directory, Listing>,
-    order: VecDeque<Directory>,
+    directories: HashMap<Directory, Cached>,
+    lookups: u64,
+    #[cfg(test)]
+    scans: usize,
 }
 
 impl Cache {
     fn listing(&mut self, key: &Directory) -> Listing {
-        if let Some(listing) = self.directories.get(key) {
-            return listing.clone();
+        self.lookups += 1;
+        if self
+            .lookups
+            .is_multiple_of(PARTIAL_DIRECTORY_CACHE_MAX as u64)
+        {
+            self.trim();
         }
-        if self.order.len() == PARTIAL_DIRECTORY_CACHE_MAX {
-            let oldest = self.order.pop_front().unwrap();
+        if let Some(entry) = self.directories.get_mut(key) {
+            entry.last_used = self.lookups;
+            return entry.listing.clone();
+        }
+        if self.directories.len() == PARTIAL_DIRECTORY_CACHE_MAX {
+            let oldest = self
+                .directories
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .unwrap()
+                .0
+                .clone();
             self.directories.remove(&oldest);
         }
-        self.order.push_back(key.clone());
-        self.directories.entry(key.clone()).or_default().clone()
+        let listing = Listing::default();
+        self.directories.insert(
+            key.clone(),
+            Cached {
+                listing: listing.clone(),
+                last_used: self.lookups,
+            },
+        );
+        #[cfg(test)]
+        {
+            self.scans += 1;
+        }
+        listing
     }
 
     fn finished(&mut self, key: &Directory, listing: &Listing) {
         // A slow scan can outlive eviction or a fresh scan of the same path.
-        if !self
-            .directories
-            .get(key)
-            .is_some_and(|v| Arc::ptr_eq(v, listing))
-        {
-            return;
-        }
         if listing.get().unwrap().is_none() {
-            self.directories.remove(key);
-            self.order.retain(|d| d != key);
-            return;
+            if self
+                .directories
+                .get(key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.listing, listing))
+            {
+                self.directories.remove(key);
+            }
+        } else {
+            self.trim();
         }
-        // Keep one large directory intact. Re-reading it on every miss
-        // would make recovery quadratic. Do not retain earlier listings
-        // as well when this directory alone fills the name budget.
-        while self.order.len() > 1 && self.names() > PARTIAL_CACHE_NAMES {
-            let oldest = self.order.pop_front().unwrap();
-            self.directories.remove(&oldest);
+    }
+
+    fn trim(&mut self) {
+        // Equal-sized jobs from different directories deliberately alternate.
+        // Give a complete scan a turn through the cache before reclaiming it.
+        // Evicting a busy directory on a neighbouring scan would turn every
+        // lookup into a full directory read and sort.
+        if self.names() > PARTIAL_CACHE_NAMES {
+            self.directories.retain(|_, entry| {
+                self.lookups - entry.last_used <= PARTIAL_DIRECTORY_CACHE_MAX as u64
+                    || entry.listing.get().is_none()
+            });
         }
     }
 
     fn names(&self) -> usize {
         self.directories
             .values()
-            .filter_map(|entry| entry.get()?.as_ref())
+            .filter_map(|entry| entry.listing.get()?.as_ref())
             .map(Vec::len)
             .sum()
     }
@@ -153,9 +190,13 @@ impl PartialDirectories {
     }
 
     #[cfg(test)]
+    pub(super) fn scans(&self) -> usize {
+        self.0.lock().unwrap().scans
+    }
+
+    #[cfg(test)]
     pub(super) fn size(&self) -> (usize, usize) {
         let cache = self.0.lock().unwrap();
-        assert_eq!(cache.order.len(), cache.directories.len());
-        (cache.order.len(), cache.names())
+        (cache.directories.len(), cache.names())
     }
 }

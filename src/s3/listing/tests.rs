@@ -1268,6 +1268,31 @@ async fn existence_cannot_use_an_empty_page_with_a_continuation_as_absence() {
 }
 
 #[tokio::test]
+async fn an_empty_token_is_not_proof_of_completion_or_a_way_to_continue() {
+    for truncated in [false, true] {
+        let ending = if truncated {
+            "<IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken>"
+        } else {
+            "<IsTruncated>false</IsTruncated><NextContinuationToken></NextContinuationToken>"
+        };
+        let served = Served::new(["p/a".into()], Some(ending));
+        let store = S3 {
+            client: served.client(),
+            bucket: "bucket".into(),
+            divides: false,
+        };
+        let result = store.page("p/", false, None, None).await;
+        if truncated {
+            assert!(result.err().is_some_and(|e| e.is::<InvalidPagination>()));
+        } else {
+            let page = result.unwrap();
+            assert!(page.next.is_none());
+            assert!(page.ensure_decided().is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_full_first_page_cannot_hide_the_next_key() {
     for count in [999, 1000, 1001, 2001] {
         let keys = (0..count).map(|i| format!("p/k{i:04}")).collect::<Vec<_>>();

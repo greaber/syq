@@ -2072,6 +2072,7 @@ fn fresh_leader_does_not_force_individual_comparisons_of_neighbours() {
             .unwrap();
         assert_output_ok(&out);
         assert_eq!(tuning_observed(&out)["compared_files"], 513);
+        assert_eq!(tuning_observed(&out)["range_requests"], 0);
         assert_eq!(read(&t.path("dst/new")), fresh);
         for (n, ino) in inodes.iter().enumerate() {
             let name = format!("file{n:04}");

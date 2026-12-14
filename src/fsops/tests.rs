@@ -5579,12 +5579,100 @@ fn partial_cache_evicts_directories_without_truncating_discovery() {
                 [format!("{n}/.f{i}.syq-tmp.abcdefghijklmnop").into_bytes()]
             );
         }
+        // Idle large listings should have been reclaimed after moving on.
+        for _ in 0..=PARTIAL_DIRECTORY_CACHE_MAX * 2 {
+            assert!(!ops.may_have_partials(&absent));
+        }
         let (directories, cached) = ops.descriptor_session.partials.size();
         assert!(cached <= PARTIAL_CACHE_NAMES.max(n));
         if n > PARTIAL_CACHE_NAMES {
             assert_eq!(directories, 1);
         }
     }
+}
+
+#[test]
+fn interleaving_large_directories_scans_each_only_once() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let ops = destination_ops(dir.path());
+    let partials = &ops.descriptor_session.partials;
+    // Each directory individually reaches the old aggregate cache size.
+    let sizes = [
+        PARTIAL_CACHE_NAMES - 1,
+        PARTIAL_CACHE_NAMES,
+        PARTIAL_CACHE_NAMES + 1,
+    ];
+    for n in sizes {
+        let folder = dir.path().join(n.to_string());
+        fs::create_dir(&folder).unwrap();
+        for i in 0..n {
+            fs::write(folder.join(format!(".f{i}.syq-tmp.abcdefghijklmnop")), []).unwrap();
+        }
+    }
+    for i in 0..=PARTIAL_CACHE_NAMES {
+        for n in sizes {
+            let target = ops
+                .destination_mutation_target(format!("{n}/f{i}").as_bytes())
+                .unwrap();
+            assert_eq!(partials.contains(&target), Some(i < n));
+            if i < n {
+                assert_eq!(partials.remove(&target, |_| true), Some(false));
+            }
+        }
+        assert_eq!(partials.scans(), sizes.len());
+    }
+}
+
+#[test]
+fn unavailable_directory_is_not_an_observed_partial_or_an_empty_query() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let mut ops = destination_ops(dir.path());
+    let observe = |ops: &mut FsOps| {
+        ops.prepare(
+            PartialTarget {
+                path: b"later/file",
+                id: &[9; 16],
+            },
+            PrepareOptions {
+                size: 1,
+                inplace: false,
+                mode: 0o600,
+                attempt: 0,
+                create_if_missing: false,
+                group: None,
+                update: None,
+            },
+        )
+        .unwrap()
+    };
+    let ask = |ops: &mut FsOps| {
+        let request = |path: &[u8], len| ExistingRead {
+            path: path.to_vec(),
+            len,
+            condition: TargetCondition::Any,
+        };
+        ops.hash_existing_batch(
+            64 << 10,
+            &[request(b"later/absent", 0), request(b"later/file", 1)],
+            0,
+        )
+    };
+    // Without a directory the absence-only query has no usable answer.
+    assert!(ask(&mut ops)[0].is_err());
+    let parent = dir.path().join("later");
+    fs::create_dir(&parent).unwrap();
+    fs::write(parent.join("file"), b"a").unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+    let seen = observe(&mut ops);
+    let answers = ask(&mut ops);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    // A worker able to read a known file can still compare it even
+    // when it cannot list the directory. Neither operation saw a donor.
+    assert!(!seen.has_candidates);
+    let hash = answers[1].as_ref().unwrap();
+    assert!(!hash.partials);
+    assert_eq!(hash.hashes.len(), 1);
+    assert!(ask(&mut ops)[0].as_ref().is_ok_and(|h| !h.partials));
 }
 
 #[test]

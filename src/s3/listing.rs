@@ -282,8 +282,8 @@ impl S3 {
             }
             None
         };
-        // A response that leaves out IsTruncated, or that gives a
-        // continuation token anyway, may have more to list.
+        // Preserve the stricter proof of completion for decisions based
+        // on absence. Even an empty token field precludes that proof.
         let complete =
             response.is_truncated() == Some(false) && response.next_continuation_token().is_none();
         Ok(Page {

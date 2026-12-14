@@ -981,7 +981,9 @@ impl FsOps {
         let Some((relative, file, basis_size, created)) = opened else {
             return Ok(Preparation {
                 partial_size: None,
-                has_candidates: self.may_have_partials(&target),
+                // This is an observation used for cleanup notices. An
+                // unavailable hint is never evidence of a past copy.
+                has_candidates: self.descriptor_session.partials.contains(&target) == Some(true),
             });
         };
         if let Some(old_size) = basis_size {
