@@ -194,7 +194,8 @@ impl FsOps {
             true,
         );
         let Err(error) = linked else {
-            let partials_remain = remove_partials && self.remove_earlier_partials(&target);
+            let partials_remain =
+                remove_partials && self.remove_earlier_partials(&target) == Some(true);
             return Ok(Response::Snapshot(SnapshotReply::Linked {
                 dev: identity.0,
                 ino: identity.1,

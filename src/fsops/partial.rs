@@ -787,17 +787,14 @@ impl FsOps {
     ///
     /// A partial whose name may hold only the start of the name it was for
     /// (`paths::partial_path_with_name_max`) stays too: it can be another,
-    /// longer-named file's.
-    pub(super) fn remove_earlier_partials(&mut self, target: &RootedTarget) -> bool {
+    /// longer-named file's. A failed scan leaves the answer unknown.
+    pub(super) fn remove_earlier_partials(&mut self, target: &RootedTarget) -> Option<bool> {
         let shortened = may_be_shortened_partial(target);
-        self.descriptor_session
-            .partials
-            .remove(target, |name| {
-                !shortened(name)
-                    && RelativePath::new(name)
-                        .is_ok_and(|relative| remove_unwritten_partial(&target.root, &relative))
-            })
-            .unwrap_or(true)
+        self.descriptor_session.partials.remove(target, |name| {
+            !shortened(name)
+                && RelativePath::new(name)
+                    .is_ok_and(|relative| remove_unwritten_partial(&target.root, &relative))
+        })
     }
 
     fn set_copy_length(&self, file: &File, size: u64) -> io::Result<()> {
@@ -4262,7 +4259,10 @@ impl FsOps {
                         && !*inplace
                         && self
                             .destination_mutation_target(path)
-                            .is_ok_and(|target| self.remove_earlier_partials(&target))
+                            // Preparation already observed a partial here.
+                            .is_ok_and(|target| {
+                                self.remove_earlier_partials(&target).unwrap_or(true)
+                            })
                     {
                         Response::PublishedBesideEarlierPartials(identity)
                     } else {
