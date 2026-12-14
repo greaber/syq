@@ -535,7 +535,16 @@ impl Worker {
         } else {
             window.min(crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH)
         };
-        let source_queue = self.src.reply_queue().unwrap_or(1);
+        let mut source_queue = self.src.reply_queue().unwrap_or(1);
+        if self.opts.restricted_source && !self.opts.reuses_blocks() {
+            // Every changed file can arrive with its comparison, even
+            // under --whole-file. Allow two full replies while other
+            // groups can still hash or publish their destinations.
+            let largest = jobs.iter().fold(group_bytes, |size, job| {
+                size.max(job.entry.size.min(STREAM_BUFFER_BYTES))
+            });
+            source_queue = source_queue.min((2 * STREAM_BUFFER_BYTES / largest) as usize);
+        }
         let compare_batch = NEXT_COMPARE_BATCH.fetch_add(1, Relaxed);
         let mut groups: Vec<Group> = Vec::new();
         // Patches to stream once the groups are done.
