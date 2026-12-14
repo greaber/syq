@@ -8,6 +8,17 @@ pub(super) enum SmallPutResult {
 
 type SmallPutOutcome = Result<SmallPutResult>;
 
+/// A failed tail probe whose recheck found a larger regular source.
+/// The observed size must replace the scanned one before staging.
+#[derive(Debug)]
+struct SourceGrew(Entry);
+
+impl std::fmt::Display for SourceGrew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("source changed during transfer")
+    }
+}
+
 pub(super) struct RangeFlight {
     pub(super) handle: RangeHandle,
     pub(super) start: u64,
@@ -1357,6 +1368,23 @@ impl Worker {
         Ok(())
     }
 
+    /// Update the next attempt while the caller still owns the file.
+    /// No bytes from this attempt were credited or published.
+    fn refresh_unpublished(&self, idx: usize, j: &WorkerJob, e: Entry) {
+        if !self.opts.quiet {
+            self.progress.eprintln(&format!(
+                "syq: {}: changed during transfer, retrying",
+                j.rel()
+            ));
+        }
+        let mut all = self.sched.jobs.lock().unwrap();
+        let job = &mut all[idx];
+        self.progress.bytes_total.fetch_sub(j.entry.size, Relaxed);
+        self.progress.bytes_total.fetch_add(e.size, Relaxed);
+        job.entry = e.into();
+        job.attempt += 1;
+    }
+
     /// A small file whose source changed after it was planned: retry it with
     /// the source's new metadata, or report it when it vanished, is no
     /// longer a regular file, or has no attempts left.
@@ -1366,19 +1394,7 @@ impl Worker {
         let now = now.filter(|now| now.kind == Kind::File);
         // Nothing was published, so the retry is held to the same condition.
         if let (Some(e), true) = (now, j.attempt + 1 < MAX_ATTEMPTS) {
-            if !self.opts.quiet {
-                self.progress.eprintln(&format!(
-                    "syq: {}: changed during transfer, retrying",
-                    j.rel()
-                ));
-            }
-            let mut all = self.sched.jobs.lock().unwrap();
-            let job = &mut all[idx];
-            self.progress.bytes_total.fetch_sub(j.entry.size, Relaxed);
-            self.progress.bytes_total.fetch_add(e.size, Relaxed);
-            job.entry = e.into();
-            job.attempt += 1;
-            drop(all);
+            self.refresh_unpublished(idx, j, e);
             self.sched.requeue(idx);
         } else {
             self.progress.error(&format!(
@@ -1989,12 +2005,18 @@ impl Worker {
         true
     }
 
-    /// End the probe of file `idx` after `error`: queued again to be
-    /// replaced instead of written in place, or to be retried on another
-    /// connection when this one's transport died, or else let go. Queueing
-    /// it again ends the probe in the same step. True when it will be
-    /// replaced, which is not a failure.
+    /// End a probe by releasing its claim or requeueing atomically.
+    /// A source retry or a switch to replacement absorbs the error.
+    /// A lost transport still has to be reported to the worker.
     fn end_failed_probe(&self, idx: usize, error: &anyhow::Error) -> bool {
+        if let Some(SourceGrew(now)) = error.downcast_ref() {
+            let job = self.job(idx);
+            if job.attempt + 1 < MAX_ATTEMPTS {
+                self.refresh_unpublished(idx, &job, now.clone());
+                self.sched.requeue_probed(idx);
+                return true;
+            }
+        }
         let replacing = self.replacing(idx, error);
         if replacing || self.transport_dead() {
             self.sched.requeue_probed(idx);
@@ -2048,18 +2070,70 @@ impl Worker {
 
     /// Read-only equality probe. On a difference, discard the comparison and
     /// restart the normal staged pipeline; no prefix bytes are trusted or reused.
-    fn matches_final_windows(&mut self, job: &WorkerJob) -> Result<bool> {
+    pub(super) fn matches_final_windows(&mut self, job: &WorkerJob) -> Result<bool> {
         let block = self.opts.block;
-        // Start with one block so pervasive differences are cheap to detect,
-        // then amortize RPC overhead with bounded windows for matching files.
+        let size = job.entry.size;
+        if size == 0 {
+            return Ok(true);
+        }
+        #[cfg(debug_assertions)]
+        crate::fsops::test_race_barrier(
+            "SYQ_TEST_EQUALITY_READY_FILE",
+            "SYQ_TEST_EQUALITY_CONTINUE_FILE",
+            "equality check",
+        )?;
         let window = (64 << 20) / block * block;
-        let mut off = 0;
-        while off < job.entry.size {
-            let len = (if off == 0 { block } else { window }).min(job.entry.size - off);
+        let overlap = self.opts.adaptive_ranges()
+            && self.dst.supports_request_pipelining()
+            && size > 64 << 20
+            && size > 2 * block;
+
+        // A change near EOF otherwise costs a read of the entire file before
+        // staged comparison starts again at zero. Probe both ends in one
+        // round trip. Keep a final short block with its neighbour.
+        let first = block.min(size);
+        let end = if overlap {
+            (size - block) / block * block
+        } else {
+            size
+        };
+        let ends = std::iter::once((0, first)).chain(overlap.then_some((end, size - end)));
+        if !self.equal_windows(job, ends, overlap)? {
+            return Ok(false);
+        }
+        // Start the pipeline with two halves of one window. An edit
+        // just past the first block then costs at most the same interior
+        // reads as a sequential probe. Once moving, use full windows to
+        // keep the number of round trips down for a long match.
+        let half = (window / 2 / block).max(1) * block;
+        let middle = (first..end).step_by(window as usize).flat_map(|off| {
+            let len = window.min(end - off);
+            let n = if overlap && off == first {
+                len.min(half)
+            } else {
+                len
+            };
+            std::iter::once((off, n)).chain((n < len).then_some((off + n, len - n)))
+        });
+        self.equal_windows(job, middle, overlap)
+    }
+
+    /// Keep at most one more bounded hash window in progress while checking a
+    /// reply. After a difference or an error, drain any pair already issued.
+    fn equal_windows(
+        &mut self,
+        job: &WorkerJob,
+        windows: impl Iterator<Item = (u64, u64)>,
+        overlap: bool,
+    ) -> Result<bool> {
+        let block = self.opts.block;
+        let mut matched = Ok(true);
+        let mut pending = None;
+        for (off, len) in windows {
             // Send the destination request first: a local source hashes in
             // place during `send`, and the destination is always a separate
             // process, so this order lets both hashes run concurrently.
-            self.dst.send(Request::HashAndHold {
+            if let Err(error) = self.dst.send(Request::HashAndHold {
                 off,
                 path: job.dst(),
                 copy_id: self.copy_id(),
@@ -2071,8 +2145,11 @@ impl Worker {
                 } else {
                     None
                 },
-            })?;
-            self.src.send(Request::HashBlocks {
+            }) {
+                matched = Err(error);
+                break;
+            }
+            let source = self.src.send_pending(Request::HashBlocks {
                 off,
                 path: job.src(),
                 source: self.source_reference(job),
@@ -2081,23 +2158,65 @@ impl Worker {
                 block,
                 len,
                 attempt: job.attempt,
-            })?;
-            // Drain both endpoints even when one reports an ordinary file error.
-            let source = self.src.recv();
-            let destination = self.dst.recv();
-            let source = Self::hashes(ok(source?, "hash equality window")?)?;
-            let (destination, held_len) =
-                Self::destination_hashes(ok(destination?, "hash retained equality window")?)
-                    .map(|(hashes, len, _)| (hashes, len))?;
-            if held_len != Some(job.entry.size)
-                || source.len() as u64 != len.div_ceil(block)
-                || source != destination
-            {
-                return Ok(false);
+            });
+            // The destination still owes a reply if the source send failed.
+            let failed = source.is_err();
+            let pair = (len, source);
+            let ready = if overlap {
+                pending.replace(pair)
+            } else {
+                Some(pair)
+            };
+            if let Some((bytes, reply)) = ready {
+                matched = self.equal_window_reply(job, bytes, reply, false);
             }
-            off += len;
+            if failed || !matches!(matched, Ok(true)) {
+                break;
+            }
         }
-        Ok(true)
+        if let Some((bytes, reply)) = pending {
+            let last = self.equal_window_reply(job, bytes, reply, true);
+            matched = matched.and_then(|prior| last.map(|same| prior && same));
+        }
+        matched
+    }
+
+    fn equal_window_reply(
+        &mut self,
+        job: &WorkerJob,
+        len: u64,
+        source: Result<crate::conn::PendingReply>,
+        speculative: bool,
+    ) -> Result<bool> {
+        // Drain both endpoints even when one reports an ordinary file error.
+        let source = source.and_then(|pending| self.src.take_reply(pending));
+        let destination = self.dst.recv();
+        let source = source?;
+        let (destination, held_len, _) =
+            Self::destination_hashes(ok(destination?, "hash retained equality window")?)?;
+        // A short hash is valid only at the source's current EOF. Growth
+        // since scanning can invalidate the early tail request, even for
+        // a file whose first block already differs. Retry immediately on
+        // confirmed growth. The original source might be back by the
+        // publication check, hiding the use of a stale length.
+        if speculative
+            && !len.is_multiple_of(self.opts.block)
+            && matches!(source, Response::Err(_) | Response::EndpointError(_))
+        {
+            let now = super::publication::source_recheck_reply(
+                self.src
+                    .call(super::publication::source_recheck_request(job))?,
+            )?;
+            if let Some(now) =
+                now.filter(|entry| entry.kind == Kind::File && entry.size > job.entry.size)
+            {
+                return Err(anyhow::Error::msg(SourceGrew(now)));
+            }
+        }
+        let source = Self::hashes(ok(source, "hash equality window")?)?;
+        Ok(held_len == Some(job.entry.size)
+            && source.len() as u64 == len.div_ceil(self.opts.block)
+            && source == destination)
     }
 
     fn bandwidth_limited_remote_source(&self) -> bool {

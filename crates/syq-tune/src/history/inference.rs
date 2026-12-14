@@ -401,14 +401,15 @@ pub(super) fn starting_count(
     Ok(None)
 }
 
-/// Run facts used to exclude fixed-count, mixed-context and unmeasured runs
-/// before the lookup limit. No rates, durations or inferred choices are saved.
+/// Run facts for diagnostics, plus the same bounded tail that startup
+/// replays. A short probe should not displace a usable run before lookup.
 #[derive(Default)]
 pub(super) struct Eligibility {
     consistent: bool,
     incompatible: bool,
     counts: BTreeSet<usize>,
     positive: bool,
+    tail: std::collections::VecDeque<Observation>,
 }
 
 impl Eligibility {
@@ -426,11 +427,25 @@ impl Eligibility {
                 self.counts.insert(observation.workers);
                 self.positive |= observation.rate > 0.0;
             }
+            // Unusable intervals interrupt a measurement. Include them
+            // across periodic saves just as the measurements table does.
+            if self.tail.len() == OBSERVATION_LIMIT {
+                self.tail.pop_front();
+            }
+            self.tail.push_back(observation);
         }
     }
 
     pub(super) fn reusable(&self) -> bool {
-        self.consistent && !self.incompatible && self.has_comparison()
+        if !self.consistent || self.incompatible || !self.has_comparison() {
+            return false;
+        }
+        let mut evidence = RunEvidence::default();
+        for observation in &self.tail {
+            evidence.push(*observation);
+        }
+        evidence.finish_segment();
+        !evidence.edges().is_empty()
     }
 
     pub(super) fn has_comparison(&self) -> bool {
@@ -438,6 +453,7 @@ impl Eligibility {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Observation {
     pub segment: i64,
     pub workers: usize,
@@ -1041,6 +1057,115 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn short_probes_survive_in_diagnostics_without_hiding_an_older_comparison() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite");
+        let key = super::super::tests::key("a");
+        record(&path, &key, None, true, &[(8, 100.0), (16, 200.0)]);
+        let other = super::super::tests::key("b");
+        for count in 2..=129 {
+            let writer = super::super::tests::recorder(&path);
+            writer.context(&key);
+            writer.event("learning_context", context()["data"].clone());
+            for n in [8, 8, 8, 8, 8, 16] {
+                writer.event(
+                    "observation",
+                    json!({"active":n,"seconds":0.5,"rate":100.0,"usable":true}),
+                );
+            }
+            writer.complete(true, json!({}));
+            if [63, 64, 65, 129].contains(&count) {
+                for (context, allow_route) in [(&key, false), (&other, true)] {
+                    let hint = writer.starting_count(
+                        context,
+                        allow_route,
+                        8,
+                        crate::TransportProfile::Ssh,
+                    );
+                    assert_eq!(
+                        hint.map(|h| h.workers),
+                        Some(16),
+                        "{count} runs, route={allow_route}"
+                    );
+                }
+            }
+        }
+        let db = Connection::open(&path).unwrap();
+        let (eligible, observations): (i64, i64) = db
+            .query_row(
+                "SELECT count(*),(SELECT count(*) FROM measurements) FROM runs WHERE eligible=?1",
+                [MEASUREMENTS],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((eligible, observations), (1, 4 + 128 * 6));
+    }
+
+    #[test]
+    fn recorder_eligibility_replays_the_same_tail_as_startup_across_saves() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite");
+        let db = super::super::open(&path).unwrap();
+        for (i, (rows, late, severe, interrupt, expected)) in [
+            (239, false, false, false, true),
+            (240, false, false, false, true),
+            (241, false, false, false, false),
+            (481, false, false, false, false),
+            (481, true, false, false, true),
+            (240, true, true, false, true),
+            (240, true, false, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = super::super::tests::key(&format!("destination-{i}"));
+            let writer = super::super::tests::recorder(&path);
+            writer.context(&key);
+            writer.event("learning_context", context()["data"].clone());
+            let useful = if severe { 7 } else { 10 };
+            let start = if late { rows - useful } else { 0 };
+            let mut id = 0;
+            for row in 0..rows {
+                let usable = (start..start + useful).contains(&row);
+                let first = row < start + 5;
+                if row == start + 5 || (interrupt && row == start + 2) {
+                    writer.event("transition", json!({}));
+                }
+                writer.event(
+                    "observation",
+                    json!({
+                        "active":if first {8}else{16},"seconds":0.5,
+                        "rate": if first {100.0}else if severe {10.0}else{200.0},"usable":usable,
+                    }),
+                );
+                if row == start + 1 {
+                    id = super::super::tests::saved(&writer);
+                }
+            }
+            writer.complete(true, json!({}));
+            let marker: i64 = db
+                .query_row("SELECT eligible FROM runs WHERE id=?1", [id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(marker == MEASUREMENTS, expected, "scenario {i}");
+            assert_eq!(
+                writer
+                    .starting_count(&key, false, 1, crate::TransportProfile::Ssh)
+                    .is_some(),
+                expected,
+                "scenario {i}"
+            );
+            let measured: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM measurements WHERE run=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(measured, rows);
         }
     }
 
