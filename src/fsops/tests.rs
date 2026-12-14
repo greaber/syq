@@ -170,6 +170,68 @@ use std::os::unix::fs::{symlink, FileTypeExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
+fn compact_reads_stream_only_above_the_differing_byte_limit() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let mut ops = FsOps::new();
+    let block = MIN_HASH_BLOCK_BYTES;
+    let prefix = vec![2; block as usize];
+    let hash = ops.hash_policy.algorithm.hash(&prefix);
+    for changed in [
+        COMPACT_PATCH_BYTES - 1,
+        COMPACT_PATCH_BYTES,
+        COMPACT_PATCH_BYTES + 1,
+    ] {
+        let path = dir.path().join(changed.to_string());
+        let size = block + changed;
+        let mut bytes = prefix.clone();
+        bytes.resize(size as usize, 7);
+        fs::write(&path, &bytes).unwrap();
+        let reads = || {
+            vec![DifferingRead {
+                path: path.as_os_str().as_bytes().to_vec(),
+                source: None,
+                attempt: 0,
+                len: size as u32,
+                expected: vec![hash],
+                compare_only: false,
+            }]
+        };
+        for compact in [true, false] {
+            let req = if compact {
+                Request::ReadCompactDifferingBatch {
+                    block,
+                    reads: reads(),
+                }
+            } else {
+                Request::ReadDifferingBatch {
+                    block,
+                    reads: reads(),
+                }
+            };
+            let Response::DifferingBlocks(mut out) = ops.handle(&req) else {
+                panic!("unexpected response");
+            };
+            let result = out.pop().unwrap().unwrap();
+            assert_eq!(result.source.unwrap().size, size);
+            assert_eq!(result.matching.len() as u64, size.div_ceil(block));
+            assert!(result.matching[0] && result.matching[1..].iter().all(|same| !same));
+            if compact && changed > COMPACT_PATCH_BYTES {
+                assert!(result.data.is_empty());
+            } else {
+                assert!(result.data == bytes[block as usize..]);
+            }
+        }
+        let invalid = Request::ReadCompactDifferingBatch {
+            block: block - 1,
+            reads: reads(),
+        };
+        assert!(
+            matches!(ops.handle(&invalid), Response::EndpointError(e) if e.message.contains("invalid comparison block size"))
+        );
+    }
+}
+
+#[test]
 fn differing_reads_keep_only_differing_blocks() {
     let directory = crate::test_support::tempdir().unwrap();
     let block = MIN_HASH_BLOCK_BYTES as usize;

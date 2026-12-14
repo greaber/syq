@@ -3429,7 +3429,7 @@ impl RestrictedAuthority {
             Request::CreateSendBudget { .. } => {
                 bail!("signed copies retain their authorized bandwidth policy");
             }
-            Request::ConfigureHashing(policy) => {
+            Request::ConfigureHashing(policy) | Request::ConfigureTransferHashing(policy) => {
                 if *policy != self.hash_policy() {
                     bail!("hash policy differs from the authorized copy");
                 }
@@ -4034,7 +4034,8 @@ impl RestrictedAuthority {
             | Request::ShrinkReadStream { .. }
             | Request::StopReadStream
             | Request::ReadSmallBatch(_)
-            | Request::ReadDifferingBatch { .. } => {
+            | Request::ReadDifferingBatch { .. }
+            | Request::ReadCompactDifferingBatch { .. } => {
                 bail!("request is not valid on a restricted destination")
             }
             Request::PrepareSmallFiles(request) => self.authorize_small_copy(request, outcomes)?,

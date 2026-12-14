@@ -230,6 +230,8 @@ pub struct Opts {
     pub block: u64,
     pub block_explicit: bool,
     pub tuning: crate::transfer_tuning::TransferTuning,
+    /// Available once the controls have replied, before workers start.
+    capacity: std::sync::OnceLock<crate::resources::Capacity>,
     pub transfer_strategy: crate::cli::TransferStrategy,
     benchmark: Option<Mutex<crate::transfer_tuning::BenchmarkStats>>,
     /// Settled before sharing these options; clone claims must fit preflight.
@@ -293,6 +295,7 @@ pub struct Opts {
     pub allow_sequential_nfs_fallback: bool,
     pub src_remote: bool,
     pub dst_remote: bool,
+    pub restricted_source: bool,
     pub restricted_receiver: bool,
     /// The copy keeps existing files and copies hard links: a new name goes
     /// only to a file the copy created (`Request::ConfigurePreservation`).
@@ -783,10 +786,26 @@ fn open_control_connection(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> 
 }
 
 pub fn connect_ctl(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> {
+    configured_control(ep, args, Request::ConfigureHashing(args.hashing))
+}
+
+fn transfer_hashing(ep: &Endpoint, args: &Args) -> Request {
+    if args.transfer.connections_default && ep.is_remote() && crate::identity::supports_capacity() {
+        Request::ConfigureTransferHashing(args.hashing)
+    } else {
+        Request::ConfigureHashing(args.hashing)
+    }
+}
+
+fn copy_control(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> {
+    configured_control(ep, args, transfer_hashing(ep, args))
+}
+
+fn configured_control(ep: &Endpoint, args: &Args, hashing: Request) -> Result<Box<dyn Conn>> {
     let mut connection = open_control_connection(ep, args)?;
-    // The reply carries nothing but success: check it with the next one
-    // rather than spending a round trip on it.
-    connection.send_expecting_ok(Request::ConfigureHashing(args.hashing), "configure hashing")?;
+    // Consume this acknowledgment (and any resource estimate) with the
+    // next reply to save a round trip.
+    connection.send_expecting_ok(hashing, "configure hashing")?;
     configure_preservation(
         &mut *connection,
         crate::inode_metadata::Selection {
@@ -1011,7 +1030,7 @@ fn connect_source(
     remote_source_handoff_workers: usize,
 ) -> Result<SourceControl> {
     let setup = progress.map(|p| p.clock.setup.begin());
-    let connection = connect_ctl(endpoint, args);
+    let connection = copy_control(endpoint, args);
     if let Some(setup) = setup {
         setup.exclude(real_remote_spec(endpoint).and_then(|s| s.diagnostics().helper_installation));
     }
@@ -2953,6 +2972,7 @@ fn run_transfer(
         block,
         block_explicit: args.transfer.block_size_explicit,
         tuning: args.transfer.tuning_options.unwrap_or_default(),
+        capacity: Default::default(),
         transfer_strategy: args.transfer.strategy.unwrap_or_default(),
         benchmark: ((args.transfer.tuning_options.is_some() || debug())
             && !args.quiet
@@ -2997,6 +3017,7 @@ fn run_transfer(
             || args.transfer.connections == 1,
         src_remote: src_ep.is_remote(),
         dst_remote: dst_ep.is_remote(),
+        restricted_source: matches!(&src_ep, Endpoint::Remote(spec) if spec.restricted_grant.is_some()),
         restricted_receiver: args.receiver.restricted_grant.is_some(),
         own_links: args.hardlinks
             && args.ignore_existing
@@ -3094,30 +3115,39 @@ fn run_transfer(
         start_tuning_history(&progress, history_details);
     }
     drop(setup);
-    let (mut src_ctl, early_sources, mut dst_ctl) = {
+    let (mut src_ctl, early_sources, mut dst_ctl, local_capacity) = {
         let (a, b) = (src_ep.clone(), args.clone());
+        // The local receiver inherits our limits. On a local copy sample
+        // once on the source thread while the receiver process starts.
+        // On remote copies wait until after connecting and any installs.
+        let sample_here = autotune && opts.same_host;
         let candidates = small_copy_candidate.then(|| srcs.to_vec());
         let source_progress = progress.clone();
         // Local metadata is usually ready before the SSH handshake completes.
         let t = std::thread::Builder::new()
             .spawn(move || -> Result<_> {
-                if let Some(source) = prepared_source {
-                    return source
+                let control = if let Some(source) = prepared_source {
+                    source
                         .control
                         .lock()
                         .unwrap()
                         .take()
-                        .context("prepared source already consumed")?;
-                }
-                connect_source(
-                    &a,
-                    &b,
-                    Some(&source_progress),
-                    candidates.as_deref(),
-                    source_shared_workers,
-                    copy_local_claim_workers,
-                    remote_source_handoff_workers,
-                )
+                        .context("prepared source already consumed")?
+                } else {
+                    connect_source(
+                        &a,
+                        &b,
+                        Some(&source_progress),
+                        candidates.as_deref(),
+                        source_shared_workers,
+                        copy_local_claim_workers,
+                        remote_source_handoff_workers,
+                    )
+                }?;
+                Ok((
+                    control,
+                    sample_here.then(crate::resources::Capacity::current),
+                ))
             })
             .map_err(crate::resources::allocation_error)
             .context("start source connection setup thread")?;
@@ -3127,7 +3157,7 @@ fn run_transfer(
         let dst_ctl = if small_copy_candidate {
             open_control_connection(&dst_ep, &args)
         } else {
-            connect_ctl(&dst_ep, &args)
+            copy_control(&dst_ep, &args)
         };
         destination_setup.exclude(
             real_remote_spec(&dst_ep).and_then(|spec| spec.diagnostics().helper_installation),
@@ -3141,7 +3171,7 @@ fn run_transfer(
             progress.clock.helper_install.record(installation);
         }
         match (src_ctl, dst_ctl) {
-            (Ok((a, sources)), Ok(b)) => (a, sources, b),
+            (Ok(((a, sources), capacity)), Ok(b)) => (a, sources, b, capacity),
             (Err(e), _) | (_, Err(e)) => {
                 progress.stop();
                 return Err(e);
@@ -3502,6 +3532,7 @@ fn run_transfer(
                     };
                     let mut worker = Worker {
                         id,
+                        compact_windows: false,
                         src,
                         dst,
                         sched: sched.clone(),
@@ -3788,15 +3819,12 @@ fn run_transfer(
             }
             SmallCopy::Reconnect if args.receiver.restricted_grant.is_none() => {
                 let _setup = progress.clock.setup.begin();
-                dst_ctl = connect_ctl(&dst_ep, &args)?;
+                dst_ctl = copy_control(&dst_ep, &args)?;
             }
             // A restricted receiver's session is as it was before the
             // shortcut, so its copy goes on over its one control connection.
             SmallCopy::Declined | SmallCopy::Reconnect => {
-                dst_ctl.send_expecting_ok(
-                    Request::ConfigureHashing(opts.hash_policy),
-                    "configure hashing",
-                )?;
+                dst_ctl.send_expecting_ok(transfer_hashing(&dst_ep, &args), "configure hashing")?;
             }
         }
     }
@@ -3904,6 +3932,9 @@ fn run_transfer(
             t0.elapsed().as_secs_f64()
         );
     }
+    // Source registration and destination inspection have now consumed both
+    // setup replies, including a replacement control after a declined offer.
+    let endpoints = src_ctl.capacity().combine(dst_ctl.capacity());
     let mut pending_tcp_setups = Vec::new();
     if !requested_tcp_listeners.is_empty() {
         let _setup = progress.clock.setup.begin();
@@ -4829,7 +4860,17 @@ fn run_transfer(
                     }
                 }
             }
-            if capacity < maximum_workers {
+            let resources = endpoints
+                .combine(local_capacity.unwrap_or_else(crate::resources::Capacity::current));
+            if !opts.block_explicit && opts.tuning == Default::default() {
+                let _ = opts.capacity.set(resources);
+            }
+            // The start can be selected before the scan has found even
+            // one file. Keep the existing descriptor notice, but do not
+            // report an estimated memory ceiling as actual demand.
+            if resources.workers() < capacity.min(maximum_workers) {
+                gate.limit_resources(resources.workers());
+            } else if capacity < maximum_workers {
                 let progress = progress.clone();
                 let quiet = opts.quiet;
                 gate.limit_descriptors(capacity, move || {

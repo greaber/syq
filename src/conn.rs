@@ -42,6 +42,10 @@ pub(crate) use tcp_socket::*;
 pub(crate) struct OutgoingPacing(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 pub trait Conn: Send {
+    /// Set when this control connection's hashing setup is acknowledged.
+    fn capacity(&self) -> crate::resources::Capacity {
+        crate::resources::Capacity::default()
+    }
     /// True when this data connection has a sender-side transport budget.
     fn transport_paced(&self) -> bool {
         false
@@ -497,6 +501,7 @@ enum Deferred {
     Ok {
         what: &'static str,
         timed: Option<std::time::Instant>,
+        configure: bool,
     },
     /// Its reply is kept until the caller takes it.
     Reply {
@@ -508,6 +513,7 @@ enum Deferred {
 /// Requests sent without waiting for their replies.
 #[derive(Default)]
 struct DeferredReplies {
+    capacity: crate::resources::Capacity,
     /// Oldest first. Their replies precede any other.
     pending: std::collections::VecDeque<Deferred>,
     /// Replies read ahead of a later one, with when each began to arrive,
@@ -1288,7 +1294,11 @@ impl RemoteConn {
                 break;
             };
             match deferred {
-                Deferred::Ok { what, timed } => self.check_deferred_ok(what, timed, first),
+                Deferred::Ok {
+                    what,
+                    timed,
+                    configure,
+                } => self.check_deferred_ok(what, timed, configure, first),
                 Deferred::Reply { id, expected } => {
                     let arrival = first.started_at;
                     let reply = assemble_reply(expected, first.into_inner(), || {
@@ -1313,12 +1323,20 @@ impl RemoteConn {
         &mut self,
         what: &'static str,
         timed: Option<std::time::Instant>,
+        configure: bool,
         reply: ReceivedResponse,
     ) {
         if let Some(sent) = timed {
             self.deferred.round_trip = Some(reply.started_at.saturating_duration_since(sent));
         }
-        if let Err(error) = ok(reply.into_inner(), what) {
+        let response = reply.into_inner();
+        if configure {
+            self.deferred.capacity = match response {
+                Response::Configured(capacity) => capacity,
+                _ => crate::resources::Capacity::default(),
+            };
+        }
+        if let Err(error) = ok(response, what) {
             self.deferred.pending.clear();
             self.deferred.failed = Some(format!("{error:#}"));
         }
@@ -1511,11 +1529,17 @@ impl Conn for RemoteConn {
         let _sending = self.rx.as_ref().and_then(Replies::sending);
         self.w.write_request(req).map_err(|e| self.io_err(e.into()))
     }
+    fn capacity(&self) -> crate::resources::Capacity {
+        self.deferred.capacity
+    }
     fn send_expecting_ok(&mut self, req: Request, what: &'static str) -> Result<()> {
+        let configure = matches!(req, Request::ConfigureTransferHashing(_));
         self.send(req)?;
-        self.deferred
-            .pending
-            .push_back(Deferred::Ok { what, timed: None });
+        self.deferred.pending.push_back(Deferred::Ok {
+            what,
+            timed: None,
+            configure,
+        });
         Ok(())
     }
     fn send_timing_ok(
@@ -1528,6 +1552,7 @@ impl Conn for RemoteConn {
         self.deferred.pending.push_back(Deferred::Ok {
             what,
             timed: Some(sent),
+            configure: false,
         });
         Ok(None)
     }
@@ -1542,11 +1567,15 @@ impl Conn for RemoteConn {
         {
             match self.try_receive_next_response() {
                 Ok(Some(reply)) => {
-                    let Some(Deferred::Ok { what, timed }) = self.deferred.pending.pop_front()
+                    let Some(Deferred::Ok {
+                        what,
+                        timed,
+                        configure,
+                    }) = self.deferred.pending.pop_front()
                     else {
                         unreachable!("a reply that must be Ok is next");
                     };
-                    self.check_deferred_ok(what, timed, reply);
+                    self.check_deferred_ok(what, timed, configure, reply);
                 }
                 Ok(None) => break,
                 Err(error) => {

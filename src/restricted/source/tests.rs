@@ -87,6 +87,31 @@ impl Fixture {
     }
 }
 
+/// A real approved source with exactly one file's worth of payload.
+/// Return its registered selection for the worker's planned source.
+pub(crate) fn approved_file(
+    path: &Path,
+    bytes: u64,
+    block: u64,
+) -> (RegisteredPath, impl FnMut(Request) -> Response + Send) {
+    let mut approval = policy(path);
+    approval.hashing.transfer_integrity = true;
+    approval.limits.max_file_bytes = bytes;
+    approval.limits.max_total_bytes = bytes;
+    approval.limits.hash_block_bytes = block;
+    let mut fixture = Fixture::new(approval);
+    let worker = fixture.worker();
+    (fixture.source(), move |request| {
+        let _keep_open = &fixture.control;
+        worker
+            .authorize(&request)
+            .expect("a single copy must fit its byte allowance");
+        let response = fixture.ops.handle(&request);
+        fixture.authority.check_response(&response).unwrap();
+        response
+    })
+}
+
 fn read(source: Option<RegisteredPath>, len: u32) -> Request {
     Request::ReadRange {
         path: b"/untrusted/display/path".to_vec(),
@@ -620,6 +645,17 @@ fn a_dry_runs_approval_lists_and_compares_but_reads_no_contents() {
             len: 8,
         }]),
         Request::ReadDifferingBatch {
+            block: crate::proto::MIN_HASH_BLOCK_BYTES,
+            reads: vec![crate::proto::DifferingRead {
+                path: Vec::new(),
+                source: source.clone(),
+                attempt: 0,
+                len: 8,
+                expected: Vec::new(),
+                compare_only: true,
+            }],
+        },
+        Request::ReadCompactDifferingBatch {
             block: crate::proto::MIN_HASH_BLOCK_BYTES,
             reads: vec![crate::proto::DifferingRead {
                 path: Vec::new(),

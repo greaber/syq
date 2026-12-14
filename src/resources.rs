@@ -1,4 +1,6 @@
 //! Estimates for automatic admission and fallible optional parallelism.
+mod capacity;
+pub(crate) use capacity::Capacity;
 use serde::{Deserialize, Serialize};
 
 /// A control connection's process snapshot. This travels only over the

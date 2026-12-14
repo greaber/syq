@@ -2539,7 +2539,8 @@ impl FsOps {
                     map(&mut read.path)?;
                 }
             }
-            Request::ReadDifferingBatch { reads, .. } => {
+            Request::ReadDifferingBatch { reads, .. }
+            | Request::ReadCompactDifferingBatch { reads, .. } => {
                 for read in reads {
                     map(&mut read.path)?;
                 }
@@ -2562,6 +2563,7 @@ impl FsOps {
             }
             Request::ConfigureComparison
             | Request::ConfigureHashing(_)
+            | Request::ConfigureTransferHashing(_)
             | Request::Hello { .. }
             | Request::TcpListen { .. }
             | Request::ListDir { .. }

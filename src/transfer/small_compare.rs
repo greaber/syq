@@ -50,8 +50,10 @@
 //! groups in flight, as the per-file path publishes nothing after an abort.
 //!
 //! Under `--in-place=update`, an existing file the copy updates in place
-//! goes through the same groups, up to `IN_PLACE_MAX_FILE`, so that its
-//! patch is never streamed. Its patch asks the receiver to write the new
+//! goes through the same groups, up to `IN_PLACE_MAX_FILE`. An edit
+//! larger than a compact reply travels in pieces, with the receiver
+//! collecting a single complete patch before it writes anything.
+//! The patch asks the receiver to write the new
 //! blocks into the file where it can vouch for it, judged as it writes
 //! (`SmallPatch::update_in_place`). The receiver otherwise publishes the
 //! patch through a stage, as for any replaced file, and says why; the file
@@ -63,7 +65,7 @@
 //! and its whole contents are sent in its group and written over it.
 
 use super::*;
-use crate::proto::PATCH_PIECE_BYTES;
+use crate::proto::{COMPACT_PATCH_BYTES, PATCH_PIECE_BYTES};
 use crate::sched::SharedPatch;
 use crate::transfer_tuning::COMPARE_WINDOW;
 
@@ -75,6 +77,8 @@ static NEXT_COMPARE_BATCH: AtomicU64 = AtomicU64::new(1);
 /// Most piece data a worker reads ahead of sending it while streaming a
 /// patch: as much as a group's patches hold.
 const STREAM_BUFFER_BYTES: u64 = crate::proto::MAX_DIFFERING_FILE_BYTES;
+/// Limit each side of the pipeline, including the bytes queued by TCP.
+const COMPACT_STREAM_BYTES: u64 = 12 * COMPACT_PATCH_BYTES;
 /// Most piece data a worker reads ahead from a remote source once sixteen
 /// reads await replies (and never more than `STREAM_BUFFER_BYTES`): enough
 /// for scattered single-block pieces to fill a long link, while what waits
@@ -122,9 +126,8 @@ const _: () = assert!(COMPARE_GROUP_BYTES <= crate::proto::MAX_READ_BYTES);
 /// edit then costs this much, not a whole default comparison block.
 const PATCH_BLOCK: u64 = crate::proto::MIN_HASH_BLOCK_BYTES;
 /// Files up to this size that `--in-place=update` updates in place are
-/// compared and patched in groups: no more of one differs than a patch of
-/// a batch carries, so it is never streamed. A larger one takes the
-/// per-file path.
+/// compared in groups. The receiver can collect the differing blocks
+/// of one such file before writing, even when they arrive in pieces.
 const IN_PLACE_MAX_FILE: u64 = crate::proto::MAX_DIFFERING_FILE_BYTES;
 
 /// What comparing one file decided.
@@ -145,8 +148,8 @@ pub(super) enum Compared {
     },
     /// The source changed after it was planned, to this or nothing.
     SourceChanged(Option<Entry>),
-    /// Earlier runs left partial copies: resume from them per file.
-    ResumePartial,
+    /// Compare individually, retaining block reuse and partial recovery.
+    ComparePerFile,
     /// The file could not be compared or patched: replace it whole.
     Differs,
     /// The destination no longer met the patch's target condition, as when
@@ -160,7 +163,7 @@ pub(super) enum Compared {
     /// file error, as when an in-place file's write fails on the per-file
     /// path.
     UpdateFailed(WireError),
-    /// Kept or published, and completed when the reply that did so arrived.
+    /// Completed or failed when the receiver's final reply arrived.
     Completed,
     /// Its patch was left for any worker to stream, and the worker that
     /// takes it settles the file.
@@ -286,6 +289,10 @@ impl Worker {
     pub(super) fn patch_block(&self) -> u64 {
         if self.opts.block_explicit || self.opts.tuning.comparison_block_size.is_some() {
             self.opts.block
+        } else if self.opts.restricted_source && !self.opts.reuses_blocks() {
+            // One comparison block covers any whole file that fits in
+            // the reply, so a change sends the entire file exactly once.
+            crate::proto::MAX_DIFFERING_FILE_BYTES
         } else {
             self.opts.block.min(PATCH_BLOCK)
         }
@@ -304,16 +311,60 @@ impl Worker {
                 && existing.is_some_and(|existing| existing.size() == job.entry.size))
     }
 
+    /// An approved source charges the entire comparison. An approved
+    /// receiver accepts in-place updates only in the original group.
+    /// Keep a full patch in one reply for either, and for older helpers.
+    /// A large reply of this kind runs by itself (see `compare_small_files`).
+    fn compact_reads(&self) -> bool {
+        self.compact_windows
+            && crate::identity::supports_capacity()
+            && !self.opts.restricted_source
+            && !(self.opts.restricted_receiver && self.opts.inplace)
+    }
+
+    /// With whole-file copies a changed file must be sent in full. An
+    /// approved source can compare and send it in one charged request
+    /// when the whole file is one block. Larger files use hashes first.
+    fn compare_only(&self, job: &WorkerJob) -> bool {
+        !self.opts.reuses_blocks()
+            && self.hashes_destination(job)
+            && !(self.opts.restricted_source && job.entry.size <= self.patch_block())
+    }
+
+    /// An approved source charges the entire grouped comparison, even
+    /// when a changed file needs another request for its data. Use the
+    /// authorized per-file hashes before spending that allowance instead.
+    fn needs_separate_source_read(&self, job: &WorkerJob) -> bool {
+        let inline = if self.compact_reads() {
+            COMPACT_PATCH_BYTES
+        } else {
+            crate::proto::MAX_DIFFERING_FILE_BYTES
+        };
+        (self.opts.restricted_source && (job.entry.size > inline || self.compare_only(job)))
+            || (job.inplace && job.entry.size > inline && !self.hashes_destination(job))
+    }
+
     /// The largest file `--in-place=update` writes in place to compare in
     /// groups.
     pub(super) fn in_place_group_limit(&self) -> u64 {
-        self.compare_group_limits().0.min(IN_PLACE_MAX_FILE)
+        // An edit can fit in a compact reply even when the file does
+        // not. Without a comparison we already know its full size.
+        if self.compact_windows && !self.opts.reuses_blocks() && !self.opts.checksum {
+            COMPACT_PATCH_BYTES
+        } else {
+            self.compare_group_limits().0.min(IN_PLACE_MAX_FILE)
+        }
     }
 
     /// The largest file, and the most source bytes of one group, to compare
     /// in groups.
     pub(super) fn compare_group_limits(&self) -> (u64, u64) {
-        (PATCH_MAX_FILE, COMPARE_GROUP_BYTES)
+        let group = if self.compact_windows {
+            COMPACT_PATCH_BYTES
+        } else {
+            COMPARE_GROUP_BYTES
+        };
+        (PATCH_MAX_FILE, group)
     }
 
     /// Claim files near `idx` whose destinations can be compared, and
@@ -377,8 +428,8 @@ impl Worker {
                     drop(jobs);
                     self.sched.requeue(i);
                 }
-                Some(Compared::ResumePartial) => {
-                    self.sched.jobs.lock().unwrap()[i].resume_partial = true;
+                Some(Compared::ComparePerFile) => {
+                    self.sched.jobs.lock().unwrap()[i].compare_per_file = true;
                     self.sched.requeue(i);
                 }
                 Some(Compared::SourceChanged(now)) => {
@@ -473,7 +524,27 @@ impl Worker {
             .dst
             .reply_queue()
             .map_or(COMPARE_WINDOW, |queue| queue.min(COMPARE_WINDOW));
-        let source_queue = self.src.reply_queue().unwrap_or(1);
+        let window = if !self.compact_windows {
+            window
+        } else if !self.compact_reads()
+            && jobs.iter().any(|job| job.entry.size > COMPACT_PATCH_BYTES)
+        {
+            // The original reply can contain up to 16 MiB. Keep a single
+            // group outstanding, including its publication acknowledgment.
+            1
+        } else {
+            window.min(crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH)
+        };
+        let mut source_queue = self.src.reply_queue().unwrap_or(1);
+        if self.opts.restricted_source && !self.opts.reuses_blocks() {
+            // Every changed file can arrive with its comparison, even
+            // under --whole-file. Allow two full replies while other
+            // groups can still hash or publish their destinations.
+            let largest = jobs.iter().fold(group_bytes, |size, job| {
+                size.max(job.entry.size.min(STREAM_BUFFER_BYTES))
+            });
+            source_queue = source_queue.min((2 * STREAM_BUFFER_BYTES / largest) as usize);
+        }
         let compare_batch = NEXT_COMPARE_BATCH.fetch_add(1, Relaxed);
         let mut groups: Vec<Group> = Vec::new();
         // Patches to stream once the groups are done.
@@ -509,7 +580,9 @@ impl Worker {
                                 path: job.dst(),
                                 // A file updated in place without comparing
                                 // its blocks is only looked at.
-                                len: if self.hashes_destination(job) {
+                                len: if self.hashes_destination(job)
+                                    && !self.needs_separate_source_read(job)
+                                {
                                     job.entry.size
                                 } else {
                                     0
@@ -643,6 +716,11 @@ impl Worker {
         mut streams: Vec<Streamed>,
         outcomes: &mut [Option<Compared>],
     ) -> Result<()> {
+        // An update in place must go back to the connection whose
+        // comparison guarded it. Its data is bounded by IN_PLACE_MAX_FILE.
+        if streams.iter().any(|stream| jobs[stream.file].inplace) {
+            return self.stream_patches(batch, jobs, streams, outcomes, None);
+        }
         let shared = streams
             .split_off(1)
             .into_iter()
@@ -663,9 +741,9 @@ impl Worker {
         self.stream_patches(batch, jobs, streams, outcomes, Some(compared_in))
     }
 
-    /// Complete each of `files` that a reply has kept or published, as soon
-    /// as the reply arrives, so that progress counts it while the rest of
-    /// its batch is still compared.
+    /// Record every final decision when the reply arrives. Neither a
+    /// successful publication nor a failed update can be replayed if a
+    /// later request in the same batch loses its connection.
     fn complete_settled(
         &mut self,
         batch: &[usize],
@@ -673,7 +751,13 @@ impl Worker {
         outcomes: &mut [Option<Compared>],
     ) -> Result<()> {
         for i in files {
-            if let Some(Compared::Kept(_) | Compared::Published { .. }) = outcomes[i] {
+            if let Some(
+                Compared::Kept(_)
+                | Compared::Published { .. }
+                | Compared::UpdateFailed(_)
+                | Compared::KeepFailed(_),
+            ) = outcomes[i]
+            {
                 let outcome = outcomes[i].replace(Compared::Completed);
                 self.complete_compared(batch[i], outcome.expect("a settled outcome"))?;
             }
@@ -684,7 +768,12 @@ impl Worker {
     /// Bytes of new data each piece of a streamed patch carries: whole
     /// blocks.
     fn patch_piece(&self, block: u64) -> u64 {
-        (PATCH_PIECE_BYTES / block).max(1) * block
+        let limit = if self.compact_windows {
+            COMPACT_PATCH_BYTES
+        } else {
+            PATCH_PIECE_BYTES
+        };
+        (limit / block).max(1) * block
     }
 
     /// Stream each of `streams`' patches, one after another, and record
@@ -793,6 +882,11 @@ impl Worker {
         // within its reply queue (`stream_window`) and the read-ahead
         // buffer. Sent pieces await their acknowledgments within the
         // destination's reply queue and `UNACKNOWLEDGED_PIECE_BYTES`.
+        let (buffer_limit, write_limit) = if self.compact_windows {
+            (COMPACT_STREAM_BYTES, COMPACT_STREAM_BYTES)
+        } else {
+            (STREAM_BUFFER_BYTES, UNACKNOWLEDGED_PIECE_BYTES)
+        };
         let reads = self.src.reply_queue().map_or(1, stream_window);
         let acknowledgments = self.dst.reply_queue().map_or(COMPARE_WINDOW, stream_window);
         let mut source: VecDeque<(StreamStep, std::time::Instant)> = VecDeque::new();
@@ -823,7 +917,7 @@ impl Worker {
                 if let Some(&(off, len)) = state.ranges.get(state.next) {
                     let after = buffered + u64::from(len);
                     if buffered > 0
-                        && (after > STREAM_BUFFER_BYTES
+                        && (after > buffer_limit
                             || (after > STREAM_READ_AHEAD_BYTES && source.len() >= COMPARE_WINDOW))
                     {
                         break;
@@ -903,7 +997,7 @@ impl Worker {
                     && stream.is_some_and(|index| !states[index].opened && !states[index].failed)
             };
             while destination.len() >= acknowledgments
-                || unacknowledged(&destination) + piece > UNACKNOWLEDGED_PIECE_BYTES
+                || unacknowledged(&destination) + piece > write_limit.max(piece)
                 || (unopened(states) && destination.len() >= COMPARE_WINDOW)
             {
                 let (step, _) = destination.pop_front().expect("pending reply");
@@ -1120,6 +1214,16 @@ impl Worker {
                         streamed: true,
                         replaced,
                     },
+                    // A receiver that started writing the file may
+                    // already have changed it. Never replay that update.
+                    (
+                        None,
+                        Some(Err(SmallPatchError {
+                            written: true,
+                            error,
+                            ..
+                        })),
+                    ) => Compared::UpdateFailed(error),
                     (
                         None,
                         Some(Err(SmallPatchError {
@@ -1133,11 +1237,11 @@ impl Worker {
                     // Every piece was acknowledged, and its bytes counted.
                     let counted = std::mem::take(&mut states[index].counted);
                     debug_assert_eq!(counted, sent);
-                    outcomes[file] = Some(Compared::Completed);
-                    return self.complete_compared(batch[file], outcome);
+                } else {
+                    self.uncount_pieces(&mut states[index]);
                 }
-                self.uncount_pieces(&mut states[index]);
                 outcomes[file] = Some(outcome);
+                self.complete_settled(batch, [file], outcomes)?;
             }
             StreamStep::Piece(..) | StreamStep::Recheck(_) => unreachable!("source steps"),
         }
@@ -1178,7 +1282,7 @@ impl Worker {
                     let job = &jobs[i];
                     let (expected, basis) = match existing {
                         Ok(ExistingHashes { partials: true, .. }) => {
-                            outcomes[i] = Some(Compared::ResumePartial);
+                            outcomes[i] = Some(Compared::ComparePerFile);
                             continue;
                         }
                         Ok(ExistingHashes {
@@ -1190,10 +1294,26 @@ impl Worker {
                         }
                         _ => continue,
                     };
-                    // Without block reuse (--compare hash alone), a comparison only
-                    // decides whether the file is unchanged. A file updated
-                    // in place without comparing it is sent whole.
-                    let compare_only = !self.opts.reuses_blocks() && self.hashes_destination(job);
+                    // A comparison that sends no payload only decides
+                    // whether the file is unchanged. An approved one-block
+                    // file can instead return the entire change at once.
+                    let compare_only = self.compare_only(job);
+                    if self.needs_separate_source_read(job) {
+                        if basis.is_some() && self.hashes_destination(job) {
+                            outcomes[i] = Some(Compared::ComparePerFile);
+                        }
+                        continue;
+                    }
+                    // If the destination cannot be read, repeating the
+                    // comparison individually would fail. Allow the usual
+                    // whole replacement for a write-only file.
+                    if job.inplace
+                        && self.compact_windows
+                        && basis.is_none()
+                        && job.entry.size > COMPACT_PATCH_BYTES
+                    {
+                        continue;
+                    }
                     reads.push(DifferingRead {
                         path: job.src(),
                         source: self.source_reference(job),
@@ -1209,8 +1329,14 @@ impl Worker {
                         compare_only,
                     });
                 }
-                Ok((!reads.is_empty())
-                    .then(|| (Stage::Read, Request::ReadDifferingBatch { block, reads })))
+                Ok((!reads.is_empty()).then(|| {
+                    let request = if self.compact_reads() {
+                        Request::ReadCompactDifferingBatch { block, reads }
+                    } else {
+                        Request::ReadDifferingBatch { block, reads }
+                    };
+                    (Stage::Read, request)
+                }))
             }
             Stage::Read => {
                 let differing = match ok(response, "read differing batch") {
@@ -1248,13 +1374,21 @@ impl Worker {
                         continue;
                     }
                     // The source sends none of a file of which more differs
-                    // than one patch carries: its patch is streamed. A file
-                    // updated in place is never that large.
+                    // than one reply carries. A compact in-place update
+                    // sends its pieces on this connection after the group.
                     let streamed = !compare_only && data.is_empty() && matching.contains(&false);
                     if matching.len() as u64 != job.entry.size.div_ceil(block)
                         || (compare_only && matching.iter().any(|same| !same))
-                        || (streamed && job.inplace)
                     {
+                        continue;
+                    }
+                    if streamed
+                        && job.inplace
+                        && (self.opts.restricted_receiver
+                            || !self.compact_windows
+                            || !crate::identity::supports_capacity())
+                    {
+                        outcomes[i] = Some(Compared::ComparePerFile);
                         continue;
                     }
                     let Some(reuse) = matching
@@ -1417,17 +1551,21 @@ impl Worker {
                 self.progress.bytes_total.fetch_sub(reused, Relaxed);
                 self.complete_file(job, false)
             }
-            // The receiver failed keeping it, and lists that itself.
-            Compared::KeepFailed(error) => self.file_error(
-                idx,
-                ChangeFailed::replying("finish content-identical destination", error),
-            ),
-            // So too updating it in place.
+            // The receiver reports its own confirmed failures. They are
+            // final even when this reply was recovered while draining.
+            Compared::KeepFailed(error) => {
+                self.record_file_failure(
+                    idx,
+                    &ChangeFailed::replying("finish content-identical destination", error),
+                );
+                Ok(())
+            }
             Compared::UpdateFailed(error) => {
-                self.file_error(idx, ChangeFailed::replying("update in place", error))
+                self.record_file_failure(idx, &ChangeFailed::replying("update in place", error));
+                Ok(())
             }
             Compared::SourceChanged(_)
-            | Compared::ResumePartial
+            | Compared::ComparePerFile
             | Compared::Differs
             | Compared::StaleCondition => unreachable!("these files are requeued"),
             Compared::Completed => unreachable!("this file is complete"),

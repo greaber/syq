@@ -4796,7 +4796,7 @@ impl Planner<'_> {
                 compare_ranges: false,
                 compare_final: false,
                 compared: copy_whole,
-                resume_partial: false,
+                compare_per_file: false,
                 replace,
                 recompared: 0,
                 paths,

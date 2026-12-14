@@ -274,9 +274,9 @@ pub struct FileJobData {
     /// after its size and time were found to match. The copy writes it
     /// whole instead of comparing it again.
     pub compared: bool,
-    /// Earlier runs left partial copies of this file: it takes the per-file
-    /// path, which resumes from them.
-    pub resume_partial: bool,
+    /// Compare this file individually to resume an earlier partial or to
+    /// write an in-place edit too large for the grouped reply.
+    pub compare_per_file: bool,
     /// The existing destination must be replaced even if its contents
     /// match: the receiver will not change its metadata in place
     /// (`fsops::vouch`). It is copied as a changed file is, with the old

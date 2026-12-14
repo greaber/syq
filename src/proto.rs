@@ -118,6 +118,8 @@ const DIRECT_PATCH_BYTES: usize = 1 << 20;
 /// neither the source nor the patch it feeds holds more of one file. A file
 /// that differs by more streams its patch instead (`PatchBegin`).
 pub const MAX_DIFFERING_FILE_BYTES: u64 = 16 << 20;
+/// Compact comparison replies leave larger differences to the piece stream.
+pub(crate) const COMPACT_PATCH_BYTES: u64 = 1 << 20;
 
 /// Most new data one `PatchData` piece carries.
 pub const PATCH_PIECE_BYTES: u64 = 4 << 20;
@@ -542,8 +544,8 @@ pub struct SmallPatch {
     /// `path`, and finish it with `meta` under `flags`, when the receiver
     /// can vouch for that (`fsops::vouch::update_refusal`). Otherwise the
     /// patch is published through a stage, and the outcome says why
-    /// (`SmallPatched::replaced`). A batch patch only: a streamed one is
-    /// always staged.
+    /// (`SmallPatched::replaced`). A compact update may arrive in pieces,
+    /// but must fit a single batch patch and is checked in full at commit.
     pub update_in_place: bool,
 }
 
@@ -1748,6 +1750,15 @@ pub enum WireRequest<Data> {
     SnapshotNotices,
     /// Order registered source scans by relative path, for diff and verify.
     ConfigureComparison,
+    /// As `ReadDifferingBatch`, with the same source checks and byte charges,
+    /// but stream a patch above `COMPACT_PATCH_BYTES` of differing data.
+    ReadCompactDifferingBatch {
+        block: u64,
+        reads: Vec<DifferingRead>,
+    },
+    /// Control setup for an automatic transfer. As `ConfigureHashing`,
+    /// but a successful peer may include its estimated worker budget.
+    ConfigureTransferHashing(crate::hashing::HashPolicy),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1991,6 +2002,7 @@ impl Request {
                 | Request::ShrinkReadStream { .. }
                 | Request::ReadSmallBatch(_)
                 | Request::ReadDifferingBatch { .. }
+                | Request::ReadCompactDifferingBatch { .. }
                 | Request::FileHash { .. }
                 | Request::TransportStats
                 | Request::Shutdown
@@ -2003,7 +2015,8 @@ impl Request {
     pub(crate) fn control_only(&self) -> bool {
         matches!(
             self,
-            Request::TcpListen { .. }
+            Request::ConfigureTransferHashing(_)
+                | Request::TcpListen { .. }
                 | Request::CreateSendBudget { .. }
                 | Request::DescriptorCopy(_)
                 | Request::ListDir { .. }
@@ -2206,6 +2219,9 @@ pub enum WireResponse<Data> {
     },
     Snapshot(SnapshotReply),
     SnapshotNotices(u8),
+    /// A successful ConfigureTransferHashing response with optional
+    /// worker limits. Obey the released preamble identity (see server).
+    Configured(crate::resources::Capacity),
 }
 
 /// Who a file the receiver creates in the destination belongs to.
@@ -2499,7 +2515,8 @@ impl SizeHint for Request {
             Request::HashExistingBatch { files, .. } => {
                 files.iter().map(|file| file.path.len() + 96).sum::<usize>() + 16
             }
-            Request::ReadDifferingBatch { reads, .. } => {
+            Request::ReadDifferingBatch { reads, .. }
+            | Request::ReadCompactDifferingBatch { reads, .. } => {
                 reads
                     .iter()
                     .map(|read| read.path.len() + read.expected.len() * 33 + 64)

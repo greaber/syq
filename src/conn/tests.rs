@@ -3097,6 +3097,50 @@ fn fragmented_metadata_replies_preserve_counts_and_errors() {
 }
 
 #[test]
+fn setup_capacity_belongs_only_to_the_configuration_reply() {
+    use crate::resources::Capacity;
+    let configure = || Request::ConfigureTransferHashing(crate::hashing::HashPolicy::default());
+    assert!(configure().control_only());
+    let limited = Capacity::estimate(384 << 20, u64::MAX);
+    let mut conn = connection_replaying(&[
+        Response::Configured(limited),
+        Response::Ok,
+        Response::Stats(vec![]),
+        Response::Ok,
+        Response::Ok,
+    ]);
+    conn.send_expecting_ok(configure(), "configure").unwrap();
+    conn.send_timing_ok(Request::Shutdown, "timed").unwrap();
+    assert_eq!(conn.capacity(), Capacity::default());
+    assert!(matches!(
+        conn.call(Request::Shutdown).unwrap(),
+        Response::Stats(_)
+    ));
+    assert!(conn.take_timed_round_trip().is_some());
+    assert_eq!(conn.capacity(), limited);
+    conn.send_expecting_ok(configure(), "again").unwrap();
+    assert!(matches!(
+        conn.call(Request::Shutdown).unwrap(),
+        Response::Ok
+    ));
+    assert_eq!(conn.capacity(), Capacity::default());
+
+    let mut conn = connection_replaying(&[
+        Response::Configured(limited),
+        Response::Err("cannot configure".into()),
+        Response::Ok,
+    ]);
+    conn.send_expecting_ok(Request::Shutdown, "ordinary")
+        .unwrap();
+    conn.send_expecting_ok(configure(), "hashing").unwrap();
+    for _ in 0..2 {
+        let err = conn.call(Request::Shutdown).unwrap_err();
+        assert_eq!(format!("{err:#}"), "hashing: cannot configure");
+        assert_eq!(conn.capacity(), Capacity::default());
+    }
+}
+
+#[test]
 fn deferred_replies_are_checked_before_the_next_and_a_failure_sticks() {
     let configure = || Request::ConfigureHashing(crate::hashing::HashPolicy::default());
     let mut conn = connection_replaying(&[Response::Ok, Response::Ok, Response::Stats(vec![])]);

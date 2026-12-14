@@ -9,6 +9,12 @@ pub const fn build() -> &'static str {
     env!("SYQ_BUILD_IDENTITY")
 }
 
+/// A build explicitly claiming the v0.12.0 wire identity must still speak
+/// its protocol. It has neither capacity replies nor compact batch reads.
+pub(crate) fn supports_capacity() -> bool {
+    build() != "v0.12.0"
+}
+
 /// The version `--version` and the results stream report: a release's
 /// package version, and otherwise the build identity without its `v`, so
 /// that a development build, say `0.7.1+dev.0123456789ab`, is not mistaken

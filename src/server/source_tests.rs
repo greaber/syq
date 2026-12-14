@@ -100,6 +100,72 @@ fn registration(policy: &SourcePolicy) -> Request {
     }
 }
 
+#[test]
+fn restricted_controls_report_only_requested_capacity_after_authorization() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let policy = source_policy(dir.path());
+    let source_hashing = policy.hashing;
+    let source = SourceAuthority::new(policy, Instant::now() + Duration::from_secs(30)).unwrap();
+    let destination = Arc::new(crate::restricted::tests::time_preserving_test_authority(
+        dir.path(),
+    ));
+    let limit = crate::resources::Capacity::estimate(192 << 20, 64);
+    for (checker, policy) in [
+        (Checker::source(source), source_hashing),
+        (
+            Checker::Destination(destination.clone()),
+            destination.hash_policy(),
+        ),
+    ] {
+        let compress = checker.destination().is_some();
+        let (client, server) = UnixStream::pair().unwrap();
+        let thread = std::thread::spawn(move || {
+            let session = checker.connection_session();
+            let result = serve(
+                server.try_clone().unwrap(),
+                server,
+                ServeSession {
+                    over_ssh: true,
+                    checker: Some(checker.clone()),
+                    capacity: Some(limit),
+                    ..ServeSession::new(session.clone())
+                },
+            );
+            checker.end_connection(&session, true);
+            result
+        });
+        let mut channel = Channel::new(client, thread);
+        let hello = channel.request(Request::Hello {
+            compress,
+            debug: false,
+            token: Vec::new(),
+            role: ConnectionRole::Control,
+        });
+        assert!(matches!(hello, Response::HelloOk { .. }));
+        assert!(matches!(
+            channel.request(Request::ConfigureHashing(policy)),
+            Response::Ok
+        ));
+        let capacity = channel.request(Request::ConfigureTransferHashing(policy));
+        if crate::identity::supports_capacity() {
+            assert!(
+                matches!(capacity, Response::Configured(value) if value == limit),
+                "{capacity:?}"
+            );
+        } else {
+            assert!(matches!(capacity, Response::Ok));
+        }
+        let mut unauthorized = policy;
+        unauthorized.transfer_integrity = !policy.transfer_integrity;
+        let error = channel.request(Request::ConfigureTransferHashing(unauthorized));
+        assert!(
+            matches!(error, Response::Err(_) | Response::EndpointError(_)),
+            "{error:?}"
+        );
+        channel.shutdown();
+    }
+}
+
 struct SourceServer {
     authority: Arc<SourceAuthority>,
     session: DescriptorSessionSlot,
@@ -306,6 +372,53 @@ fn approved_source_compares_small_files_in_batches_within_its_limits() {
     assert!(
         matches!(worker.request(batch(&source)), Response::Err(error) if error.contains("total-byte limit"))
     );
+    worker.shutdown();
+    server.control.shutdown();
+}
+
+#[test]
+fn compact_and_regular_comparisons_share_one_source_allowance() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let path = tmp.path().join("approved");
+    fs::write(&path, b"approved").unwrap();
+    let mut policy = source_policy(&path);
+    policy.limits.max_total_bytes = 12;
+    let register = registration(&policy);
+    let mut server = SourceServer::new(policy);
+    let roots = server.register(register);
+    let source = roots[0].selection.clone();
+    let reads = |selected| {
+        vec![DifferingRead {
+            path: b"/ignored".to_vec(),
+            source: Some(selected),
+            attempt: 0,
+            len: 8,
+            expected: Vec::new(),
+            compare_only: false,
+        }]
+    };
+    let block = MIN_HASH_BLOCK_BYTES;
+    let compact = |selected| Request::ReadCompactDifferingBatch {
+        block,
+        reads: reads(selected),
+    };
+    assert!(matches!(
+        server.control.request(compact(source.clone())),
+        Response::Err(_)
+    ));
+    let (mut worker, _) = server.worker(ConnectionRole::SourceWorker {
+        roots,
+        send_budget: None,
+    });
+    let sibling = RegisteredPath::new(source.root(), b"other".to_vec()).unwrap();
+    assert!(matches!(worker.request(compact(sibling)), Response::Err(_)));
+    assert!(matches!(worker.request(compact(source.clone())),
+        Response::DifferingBlocks(blocks) if blocks.len() == 1 && blocks[0].as_ref().unwrap().data == b"approved"));
+    let same = Request::ReadDifferingBatch {
+        block,
+        reads: reads(source),
+    };
+    assert!(matches!(worker.request(same), Response::Err(e) if e.contains("total-byte limit")));
     worker.shutdown();
     server.control.shutdown();
 }

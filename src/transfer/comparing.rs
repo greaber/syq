@@ -279,11 +279,21 @@ impl Worker {
         let configured = self.opts.block.min(self.transfer_block());
         let src_pipelines = self.src.supports_request_pipelining();
         let dst_pipelines = self.dst.supports_request_pipelining();
-        if !self.opts.adaptive_ranges() {
+        let compact = self.compact_windows;
+        if compact || !self.opts.adaptive_ranges() {
             // Fixed sizes, as configured: windows of `pipeline-depth` blocks,
             // one hashed ahead while the last is read, if the receiver can
             // hold both: a window over half its limit is hashed alone.
-            let depth = self.opts.tuning.pipeline_depth();
+            let (configured, depth) = if compact {
+                // Both windows together retain at most 8 MiB at the
+                // receiver. Bound the request count independently, as a
+                // bandwidth cap may shrink each block to just 512 bytes.
+                const DEPTH: usize = (START_AHEAD / 2 / START_BLOCK) as usize;
+                const _: () = assert!(DEPTH < crate::transfer_tuning::COMPARE_REQUESTS);
+                (configured.min(START_BLOCK), DEPTH)
+            } else {
+                (configured, self.opts.tuning.pipeline_depth())
+            };
             let window = configured
                 .saturating_mul(depth as u64)
                 .min(crate::proto::MAX_READ_BYTES / 2)

@@ -2265,7 +2265,12 @@ impl FsOps {
     /// from what the destination holds. Each source is compared a chunk of
     /// whole blocks at a time, so no more of it is held than one chunk and
     /// its differing blocks.
-    fn read_differing_batch(&mut self, block: u64, reads: &[DifferingRead]) -> Result<Response> {
+    fn read_differing_batch(
+        &mut self,
+        block: u64,
+        reads: &[DifferingRead],
+        inline: u64,
+    ) -> Result<Response> {
         if !(MIN_HASH_BLOCK_BYTES..=MAX_HASH_BLOCK_BYTES).contains(&block) {
             bail!("invalid comparison block size {block}");
         }
@@ -2277,7 +2282,7 @@ impl FsOps {
         let mut differing: Vec<_> = reads
             .iter()
             .map(|read| {
-                self.read_differing(read, block, chunk)
+                self.read_differing(read, block, chunk, inline)
                     .map_err(|error| errstr(&error))
             })
             .collect();
@@ -2288,7 +2293,7 @@ impl FsOps {
     /// Compare one source with the destination's block hashes, `chunk` bytes
     /// at a time. A comparison that only decides whether the file is
     /// unchanged stops at its first differing block. A file whose differing
-    /// blocks pass `MAX_DIFFERING_FILE_BYTES` is compared to its end but
+    /// blocks pass `inline` is compared to its end but
     /// returns no data: the sender reads its differing blocks itself and
     /// streams its patch. A file read in one chunk sends its differing
     /// blocks as read; a longer one reads them again once compared, into a
@@ -2299,6 +2304,7 @@ impl FsOps {
         read: &DifferingRead,
         block: u64,
         chunk: u64,
+        inline: u64,
     ) -> Result<DifferingBlocks> {
         let len = u64::from(read.len);
         let algorithm = self.hash_policy.algorithm;
@@ -2313,6 +2319,13 @@ impl FsOps {
         if chunks {
             self.begin_source_range(0..len);
         }
+        // An in-place update carried in compact pieces still needs the
+        // source digest of the ordinary patch for the commit-time check.
+        let mut aggregate = (self.hash_policy.transfer_integrity
+            && !read.compare_only
+            && inline < len
+            && len <= MAX_DIFFERING_FILE_BYTES)
+            .then(|| self.hash_policy.payload_algorithm().hasher());
         // The bytes of the blocks that differ.
         let mut differing = 0;
         let compared = (|| -> Result<()> {
@@ -2334,6 +2347,9 @@ impl FsOps {
                     let same = read.expected.get(matching.len()) == Some(&algorithm.hash(piece));
                     matching.push(same);
                     if !same {
+                        if let Some(hasher) = &mut aggregate {
+                            hasher.update(piece);
+                        }
                         differing += piece.len() as u64;
                         if read.compare_only {
                             return Ok(());
@@ -2348,7 +2364,7 @@ impl FsOps {
             self.end_source_range();
         }
         compared?;
-        let streamed = !read.compare_only && differing > MAX_DIFFERING_FILE_BYTES;
+        let streamed = !read.compare_only && differing > inline;
         let data = if read.compare_only || differing == 0 || streamed {
             Vec::new()
         } else if !chunks && differing == len {
@@ -2386,9 +2402,11 @@ impl FsOps {
             data
         };
         // Only the differing blocks are sent, so only they take a payload
-        // hash, and only when transfers are checked. A streamed patch's
-        // pieces carry their own.
-        let hash = if self.hash_policy.transfer_integrity && !streamed {
+        // hash, and only when transfers are checked. Each streamed piece
+        // also carries its own hash from the actual read.
+        let hash = if streamed {
+            aggregate.map_or([0; 32], |hash| hash.finalize())
+        } else if self.hash_policy.transfer_integrity {
             self.observed_payload_hash(&data)
         } else {
             [0; 32]
@@ -3652,7 +3670,7 @@ impl FsOps {
                 self.comparison = true;
                 Ok(Response::Ok)
             }
-            Request::ConfigureHashing(policy) => {
+            Request::ConfigureHashing(policy) | Request::ConfigureTransferHashing(policy) => {
                 self.hash_policy = *policy;
                 Ok(Response::Ok)
             }
@@ -4193,7 +4211,10 @@ impl FsOps {
             } => self.read_range(path, source.as_ref(), *attempt, *off, *len),
             Request::ReadSmallBatch(reads) => self.read_small_batch(reads),
             Request::ReadDifferingBatch { block, reads } => {
-                self.read_differing_batch(*block, reads)
+                self.read_differing_batch(*block, reads, MAX_DIFFERING_FILE_BYTES)
+            }
+            Request::ReadCompactDifferingBatch { block, reads } => {
+                self.read_differing_batch(*block, reads, COMPACT_PATCH_BYTES)
             }
             Request::WriteRange {
                 path,
