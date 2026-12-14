@@ -289,6 +289,10 @@ impl Worker {
     pub(super) fn patch_block(&self) -> u64 {
         if self.opts.block_explicit || self.opts.tuning.comparison_block_size.is_some() {
             self.opts.block
+        } else if self.opts.restricted_source && !self.opts.reuses_blocks() {
+            // One comparison block covers any whole file that fits in
+            // the reply, so a change sends the entire file exactly once.
+            crate::proto::MAX_DIFFERING_FILE_BYTES
         } else {
             self.opts.block.min(PATCH_BLOCK)
         }
@@ -318,6 +322,15 @@ impl Worker {
             && !(self.opts.restricted_receiver && self.opts.inplace)
     }
 
+    /// With whole-file copies a changed file must be sent in full. An
+    /// approved source can compare and send it in one charged request
+    /// when the whole file is one block. Larger files use hashes first.
+    fn compare_only(&self, job: &WorkerJob) -> bool {
+        !self.opts.reuses_blocks()
+            && self.hashes_destination(job)
+            && !(self.opts.restricted_source && job.entry.size <= self.patch_block())
+    }
+
     /// An approved source charges the entire grouped comparison, even
     /// when a changed file needs another request for its data. Use the
     /// authorized per-file hashes before spending that allowance instead.
@@ -327,9 +340,7 @@ impl Worker {
         } else {
             crate::proto::MAX_DIFFERING_FILE_BYTES
         };
-        (self.opts.restricted_source
-            && (job.entry.size > inline
-                || (!self.opts.reuses_blocks() && self.hashes_destination(job))))
+        (self.opts.restricted_source && (job.entry.size > inline || self.compare_only(job)))
             || (job.inplace && job.entry.size > inline && !self.hashes_destination(job))
     }
 
@@ -1274,10 +1285,10 @@ impl Worker {
                         }
                         _ => continue,
                     };
-                    // Without block reuse (--compare hash alone), a comparison only
-                    // decides whether the file is unchanged. A file updated
-                    // in place without comparing it is sent whole.
-                    let compare_only = !self.opts.reuses_blocks() && self.hashes_destination(job);
+                    // A comparison that sends no payload only decides
+                    // whether the file is unchanged. An approved one-block
+                    // file can instead return the entire change at once.
+                    let compare_only = self.compare_only(job);
                     if self.needs_separate_source_read(job) {
                         if basis.is_some() && self.hashes_destination(job) {
                             outcomes[i] = Some(Compared::ComparePerFile);

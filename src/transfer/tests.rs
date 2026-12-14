@@ -6216,6 +6216,67 @@ fn edited_jobs(
 }
 
 #[test]
+fn an_approved_whole_file_hash_comparison_groups_files_within_one_charge() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path();
+    // A changed file is sent in full. An unchanged file keeps its inode.
+    // Include a file just beyond the ordinary 64 KiB patch block.
+    let files = [
+        ("same", 128 << 10, 0..0),
+        ("edit", (64 << 10) + 1, (64 << 10)..(64 << 10) + 1),
+        ("other", 128 << 10, 1..2),
+    ];
+    let sched = differing_jobs(root, &files);
+    let unchanged = root.join("target/same");
+    let inode = std::fs::metadata(&unchanged).unwrap().ino();
+    let block = 4 << 20;
+    let size = files.iter().map(|(_, size, _)| *size as u64).sum();
+    let (reference, mut answer) =
+        crate::restricted::source::approved_file(&root.join("source"), size, block);
+    for (i, (name, _, _)) in files.iter().enumerate() {
+        let path = reference.join(name.as_bytes()).unwrap();
+        sched.jobs.lock().unwrap()[i].edit_paths(|paths| paths.source = path);
+    }
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    worker.fast_batch_files = files.len();
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    opts.restricted_source = true;
+    opts.checksum = true;
+    opts.block = block;
+    opts.transfer_strategy = crate::cli::TransferStrategy::WholeFile;
+    opts.hash_policy.transfer_integrity = true;
+    let requests = Arc::new(AtomicU64::new(0));
+    let calls = requests.clone();
+    worker.src = Box::new(AnsweringConn {
+        answer: move |request| {
+            calls.fetch_add(1, Relaxed);
+            answer(request)
+        },
+        replies: Default::default(),
+    });
+    let mut receiver = crate::fsops::FsOps::test_destination(&root.join("target"));
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request: Request| receiver.handle(&request),
+        replies: Default::default(),
+    });
+    let progress = worker.progress.clone();
+    run_workers(&sched, vec![worker]);
+    for (name, _, _) in files {
+        assert!(
+            std::fs::read(root.join("target").join(name)).unwrap()
+                == std::fs::read(root.join("source").join(name)).unwrap()
+        );
+    }
+    assert_eq!(std::fs::metadata(unchanged).unwrap().ino(), inode);
+    assert_eq!(progress.bytes_done.load(Relaxed), (192 << 10) + 1);
+    assert_eq!(requests.load(Relaxed), 1);
+}
+
+#[test]
 fn an_approved_pull_needs_only_one_payload_allowance() {
     use std::os::unix::fs::MetadataExt;
     let block = 4 << 20;
@@ -6224,6 +6285,8 @@ fn an_approved_pull_needs_only_one_payload_allowance() {
         (8 << 20, true, true, false, false),
         (8 << 20, true, true, true, false),
         (8 << 20, false, false, false, true),
+        (16 << 20, true, false, false, true),
+        ((16 << 20) + 1, true, false, false, true),
         (20 << 20, false, false, false, false),
     ] {
         let temp = crate::test_support::tempdir().unwrap();
