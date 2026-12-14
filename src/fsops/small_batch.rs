@@ -4722,6 +4722,87 @@ mod tests {
     }
 
     #[test]
+    fn only_a_disconnected_new_file_leaves_a_resumable_prefix() {
+        let minimum = RESUMABLE_PARTIAL_MIN as usize;
+        let block = MIN_HASH_BLOCK_BYTES;
+        for (case, received, batch, keep) in [
+            ("below", minimum - block as usize, NEW_FILE_STREAM, false),
+            ("at", minimum, NEW_FILE_STREAM, true),
+            ("above", minimum + block as usize, NEW_FILE_STREAM, true),
+            ("compared", minimum, 1, false),
+            ("cancel", minimum, NEW_FILE_STREAM, false),
+            ("corrupt", minimum, NEW_FILE_STREAM, false),
+            ("early end", minimum, NEW_FILE_STREAM, false),
+        ] {
+            let temporary = crate::test_support::tempdir().unwrap();
+            let directory = temporary.path();
+            let scope = StageScope::new();
+            let mut ops = receiver(directory);
+            ops.set_stage_scope(scope.get());
+            ops.hash_policy.transfer_integrity = true;
+            let data = vec![47; received + block as usize];
+            let mut patch = requested(patch_from(
+                "file",
+                &data,
+                block,
+                &ExistingHashes {
+                    partials: false,
+                    fingerprint: None,
+                    hashes: Vec::new(),
+                },
+                ops.hash_policy.algorithm,
+            ));
+            patch.data.clear();
+            assert!(
+                matches!(
+                    ops.handle(&Request::PatchBegin {
+                        patch: Box::new(patch),
+                        data_len: data.len() as u64,
+                        compared_in: batch,
+                    }),
+                    Response::Ok
+                ),
+                "{case}"
+            );
+            let payload = ops.hash_policy.payload_algorithm();
+            let prefix = &data[..received];
+            assert!(
+                matches!(
+                    ops.handle(&Request::PatchData {
+                        data: prefix.to_vec().into(),
+                        hash: payload.hash(prefix),
+                    }),
+                    Response::Ok
+                ),
+                "{case}"
+            );
+            let paths = sidecars(directory);
+            assert_eq!(paths.len(), 1);
+            if batch == NEW_FILE_STREAM {
+                assert_eq!(fs::read(&paths[0]).unwrap(), prefix);
+            }
+            match case {
+                "cancel" => ops.abandon_patch_stream(),
+                "corrupt" => assert!(matches!(ops.handle(&Request::PatchData {
+                    data: data[received..].to_vec().into(),
+                    hash: payload.hash(b"wrong"),
+                }), Response::PatchedBatch(outcome) if outcome[0].is_err())),
+                "early end" => assert!(matches!(ops.handle(&Request::PatchEnd { commit: true }),
+                    Response::PatchedBatch(outcome) if outcome[0].is_err())),
+                _ => {}
+            }
+            drop(ops);
+            drop(scope);
+            assert!(!directory.join("file").exists(), "{case}");
+            assert_eq!(sidecars(directory).len(), usize::from(keep), "{case}");
+            if keep {
+                assert_eq!(fs::read(&paths[0]).unwrap(), prefix);
+                assert_eq!(fs::metadata(&paths[0]).unwrap().mode() & 0o077, 0);
+            }
+        }
+    }
+
+    #[test]
     fn a_streamed_patch_that_fails_or_is_abandoned_leaves_nothing_behind() {
         let block = MIN_HASH_BLOCK_BYTES;
         let old: Vec<u8> = (0..32 * block).map(|i| (i % 241) as u8 | 1).collect();

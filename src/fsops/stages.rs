@@ -236,6 +236,34 @@ pub(super) fn hold(
     held.ok_or_else(|| io::Error::other("the copy has ended"))
 }
 
+/// A stream that lost its connection can leave a private stage for
+/// Prepare to inspect on reconnect. Never displace a newer attempt. If
+/// the descriptor cannot be held, a later copy may still read the partial
+/// as a donor, but the receiver will never resume writing it by name.
+pub(super) fn hold_interrupted(
+    target: For<'_>,
+    relative: &RelativePath,
+    file: &File,
+    opened: fs::Metadata,
+    declared: u64,
+) {
+    let key = target.key();
+    let _ = hold_if(
+        key.clone(),
+        relative,
+        file,
+        Some(opened),
+        true,
+        declared,
+        |r| {
+            r.running(key.scope)
+                && !r.held.contains_key(&key)
+                && !r.finalizing.contains_key(&key)
+                && !r.published.contains_key(&key)
+        },
+    );
+}
+
 /// `hold`, if `allowed` says so with the registry locked.
 fn hold_if(
     key: Key,

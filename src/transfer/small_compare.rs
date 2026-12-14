@@ -32,6 +32,11 @@
 //! changes make pieces of a single block, so a stream needs many of them in
 //! flight to fill a long link.
 //!
+//! New remote files use the same pipeline. Their first request checks for
+//! an earlier partial without reading any blocks. A confirmed fresh file
+//! streams directly from the source, with no comparison read. A partial
+//! or an inconclusive lookup goes to the ordinary resume path instead.
+//!
 //! A worker streams the first of its batch's patches itself and leaves the
 //! others in the queue (`Sched::share_patches`), for workers that have
 //! nothing else to do. It takes back each one no other worker has taken as
@@ -255,6 +260,8 @@ fn unacknowledged(
 /// What streaming one patch has learned.
 #[derive(Default)]
 struct StreamState {
+    /// A new file has no comparison basis and can leave a resumable prefix.
+    new_file: bool,
     /// Its ranges read from the source, and the next to read.
     ranges: Vec<(u64, u32)>,
     next: usize,
@@ -304,11 +311,12 @@ impl Worker {
     /// `--compare hash` at the same size. Another such file is sent whole, in its
     /// group, and written over.
     fn hashes_destination(&self, job: &WorkerJob) -> bool {
-        let existing = job.dst_entry.as_deref();
+        let Some(existing) = job.dst_entry.as_deref() else {
+            return false;
+        };
         !job.inplace
             || self.opts.reuses_blocks()
-            || (self.opts.checksum
-                && existing.is_some_and(|existing| existing.size() == job.entry.size))
+            || (self.opts.checksum && existing.size() == job.entry.size)
     }
 
     /// An approved source charges the entire comparison. An approved
@@ -372,20 +380,27 @@ impl Worker {
     /// their replies arrive; the others return to the queue, those that
     /// failed marked to be replaced whole.
     pub(super) fn compare_small_batch(&mut self, idx: usize) -> Result<()> {
-        let first_bytes = self.job(idx).entry.size;
+        let first = self.job(idx);
         let target = self
             .sched
             .begin_fast_batch(self.gate.active(), self.fast_batch_files);
         let (max_file, group_bytes) = self.compare_group_limits();
         // Only differing blocks cross the network, so a batch holds enough
         // groups to keep the pipeline full: two windows of them.
-        let batch_bytes = group_bytes * 2 * COMPARE_WINDOW as u64;
+        // New files queue just a layout. Their bytes are bounded by the
+        // stream's credits, independently of the size of comparison replies.
+        let batch_bytes = if first.dst_entry.is_none() {
+            COMPARE_GROUP_BYTES
+        } else {
+            group_bytes
+        } * 2
+            * COMPARE_WINDOW as u64;
         let mut batch = vec![idx];
         batch.extend(self.sched.take_small_near(
             idx,
             max_file,
             target - 1,
-            batch_bytes.saturating_sub(first_bytes),
+            batch_bytes.saturating_sub(first.entry.size),
         ));
         let (batch, others): (Vec<usize>, Vec<usize>) = batch
             .into_iter()
@@ -496,9 +511,16 @@ impl Worker {
         let mut replies = crate::proto::SmallFileReplies::default();
         let reply_hint = |job: &WorkerJob| crate::proto::failed_small_file_hint(&job.dst());
         for (i, job) in jobs.iter().enumerate() {
+            // The new-file probe carries no hashes or file data. Still
+            // split by the file count and the encoded reply budget.
+            let compared = if job.dst_entry.is_some() {
+                job.entry.size
+            } else {
+                0
+            };
             if i > start
                 && (i - start >= COMPARE_GROUP_FILES
-                    || bytes.saturating_add(job.entry.size) > group_bytes
+                    || bytes.saturating_add(compared) > group_bytes
                     || !replies.fits(
                         job.paths.dst_len(),
                         || jobs[start..i].iter().map(reply_hint).sum(),
@@ -509,7 +531,7 @@ impl Worker {
                 (start, bytes) = (i, 0);
                 replies.start();
             }
-            bytes += job.entry.size;
+            bytes += compared;
             replies.add(job.paths.dst_len(), || reply_hint(job));
         }
         if start < jobs.len() {
@@ -578,8 +600,8 @@ impl Worker {
                             let job = &jobs[i];
                             ExistingRead {
                                 path: job.dst(),
-                                // A file updated in place without comparing
-                                // its blocks is only looked at.
+                                // A new file or a file updated without
+                                // comparing its blocks is only looked at.
                                 len: if self.hashes_destination(job)
                                     && !self.needs_separate_source_read(job)
                                 {
@@ -792,22 +814,33 @@ impl Worker {
     ) -> Result<()> {
         let mut states: Vec<StreamState> = streams
             .iter()
-            .map(|stream| self.stream_state(stream))
+            .map(|stream| self.stream_state(stream, &jobs[stream.file]))
             .collect();
         let result = self.stream_each(batch, jobs, &mut streams, &mut states, outcomes, take_back);
         // A patch that did not reach its end, as when its connection failed,
         // is compared again: its pieces no longer count.
-        for state in &mut states {
+        for (stream, state) in streams.iter().zip(&mut states) {
             self.uncount_pieces(state);
+            // The initial directory listing predates this stream. On a
+            // reconnect, ask Prepare for the receiver's own partial.
+            if state.new_file && state.begun && outcomes[stream.file].is_none() {
+                outcomes[stream.file] = Some(Compared::ComparePerFile);
+            }
         }
         result
     }
 
     /// What streaming `stream`'s patch starts from: the ranges of its
     /// differing blocks, to read from the source.
-    fn stream_state(&self, stream: &Streamed) -> StreamState {
-        let piece = self.patch_piece(self.patch_block());
+    fn stream_state(&self, stream: &Streamed, job: &WorkerJob) -> StreamState {
+        let new_file = job.dst_entry.is_none();
+        let piece = if new_file {
+            COMPACT_PATCH_BYTES
+        } else {
+            self.patch_piece(self.patch_block())
+        };
         StreamState {
+            new_file,
             ranges: stream
                 .patch
                 .as_ref()
@@ -842,6 +875,7 @@ impl Worker {
             sent,
             reused,
             compared_in,
+            job,
             ..
         } = *shared;
         // Compared again unless it is streamed to its end.
@@ -853,7 +887,7 @@ impl Worker {
             reused,
             compared_in,
         };
-        states.push(self.stream_state(&stream));
+        states.push(self.stream_state(&stream, &job));
         streams.push(stream);
         true
     }
@@ -882,7 +916,9 @@ impl Worker {
         // within its reply queue (`stream_window`) and the read-ahead
         // buffer. Sent pieces await their acknowledgments within the
         // destination's reply queue and `UNACKNOWLEDGED_PIECE_BYTES`.
-        let (buffer_limit, write_limit) = if self.compact_windows {
+        let (buffer_limit, write_limit) = if jobs.iter().all(|job| job.dst_entry.is_none()) {
+            (COMPACT_STREAM_BYTES, STREAM_BUFFER_BYTES)
+        } else if self.compact_windows {
             (COMPACT_STREAM_BYTES, COMPACT_STREAM_BYTES)
         } else {
             (STREAM_BUFFER_BYTES, UNACKNOWLEDGED_PIECE_BYTES)
@@ -1151,7 +1187,11 @@ impl Worker {
         self.dst.send(Request::PatchBegin {
             patch: Box::new(patch),
             data_len: stream.sent,
-            compared_in: stream.compared_in,
+            compared_in: if states[index].new_file {
+                NEW_FILE_STREAM
+            } else {
+                stream.compared_in
+            },
         })?;
         destination.push_back((StreamStep::Begin(index), std::time::Instant::now()));
         states[index].begun = true;
@@ -1275,7 +1315,11 @@ impl Worker {
                     Err(_) => Vec::new(),
                 };
                 for &i in &group.files {
-                    outcomes[i] = Some(Compared::Differs);
+                    outcomes[i] = Some(if jobs[i].dst_entry.is_none() {
+                        Compared::ComparePerFile
+                    } else {
+                        Compared::Differs
+                    });
                 }
                 let mut reads = Vec::new();
                 for (&i, existing) in group.files.iter().zip(existing) {
@@ -1294,6 +1338,25 @@ impl Worker {
                         }
                         _ => continue,
                     };
+                    if job.dst_entry.is_none() {
+                        if basis.is_none() && expected.is_empty() {
+                            let reuse = vec![None; job.entry.size.div_ceil(block) as usize];
+                            streams.push(Streamed {
+                                file: i,
+                                patch: Some(self.small_patch(
+                                    job,
+                                    reuse,
+                                    Vec::new(),
+                                    [0; 32],
+                                    None,
+                                )),
+                                sent: job.entry.size,
+                                reused: 0,
+                                compared_in: compare_batch,
+                            });
+                        }
+                        continue;
+                    }
                     // A comparison that sends no payload only decides
                     // whether the file is unchanged. An approved one-block
                     // file can instead return the entire change at once.
@@ -1415,25 +1478,7 @@ impl Worker {
                     if !streamed && data.len() as u64 != sent {
                         continue;
                     }
-                    let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
-                    meta.mode = self.create_mode(job);
-                    let patch = SmallPatch {
-                        path: job.dst(),
-                        copy_id: self.copy_id(),
-                        len: job.entry.size,
-                        block,
-                        reuse,
-                        data,
-                        hash,
-                        basis,
-                        meta,
-                        flags: self.publication_flags(job),
-                        unchanged_flags: self.unchanged_flags(job),
-                        condition: job.target_condition,
-                        // An existing file the planner found it could
-                        // update in place (`Planner::enqueue_with`).
-                        update_in_place: job.inplace,
-                    };
+                    let patch = self.small_patch(job, reuse, data, hash, basis);
                     if streamed {
                         streams.push(Streamed {
                             file: i,
@@ -1457,6 +1502,36 @@ impl Worker {
                 Self::record_stage_outcomes(group, stage, response, outcomes);
                 Ok(None)
             }
+        }
+    }
+
+    fn small_patch(
+        &self,
+        job: &WorkerJob,
+        reuse: Vec<Option<ContentDigest>>,
+        data: Vec<u8>,
+        hash: ContentDigest,
+        basis: Option<FileFingerprint>,
+    ) -> SmallPatch {
+        let block = self.patch_block();
+        let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
+        meta.mode = self.create_mode(job);
+        SmallPatch {
+            path: job.dst(),
+            copy_id: self.copy_id(),
+            len: job.entry.size,
+            block,
+            reuse,
+            data,
+            hash,
+            basis,
+            meta,
+            flags: self.publication_flags(job),
+            unchanged_flags: self.unchanged_flags(job),
+            condition: job.target_condition,
+            // An existing file the planner found it could
+            // update in place (`Planner::enqueue_with`).
+            update_in_place: job.inplace,
         }
     }
 

@@ -5,9 +5,9 @@
 //! patch's (`seed_patch_stage`), or takes that file's reused blocks as the
 //! pieces around them arrive. Either way it holds that file's bytes for as long as the
 //! stream lasts, so it is always a new file, created exclusively, and stays
-//! private until publication. A stage that will not be published, whether
-//! the patch failed, was abandoned or its connection closed, is removed at
-//! once.
+//! private until publication. Failed and abandoned stages are removed at
+//! once. A disconnect can leave a resumable prefix only for a new file
+//! containing exclusively bytes from its source.
 //!
 //! A compact in-place update instead collects at most one ordinary
 //! patch's worth of new data. No file is opened for writing until commit,
@@ -27,6 +27,8 @@ pub(in crate::fsops) struct PatchStream {
     /// The new bytes the patch's pieces carry in all, and those received.
     data_len: u64,
     received: u64,
+    /// For a new file only, the copy that may resume a dropped connection.
+    resume_scope: Option<u64>,
     stage: Option<SmallStage>,
     /// The file whose blocks are reused.
     old: Option<File>,
@@ -44,9 +46,23 @@ pub(in crate::fsops) struct PatchStream {
 
 impl Drop for PatchStream {
     fn drop(&mut self) {
-        // A stream dropped with its stage, as when its connection closes,
-        // was never published.
-        if let Some(stage) = self.stage.take() {
+        // Failure, abandonment and publication all take the stage. Only
+        // a disconnect can leave it here with verified source bytes.
+        let Some(stage) = self.stage.take() else {
+            return;
+        };
+        if let Some(scope) = self
+            .resume_scope
+            .filter(|_| self.received >= RESUMABLE_PARTIAL_MIN)
+        {
+            stages::hold_interrupted(
+                stages::of(scope, &stage.target, &self.put.copy_id, false),
+                &stage.partial,
+                &stage.file,
+                stage.created,
+                self.data_len,
+            );
+        } else {
             discard_stage(&stage);
         }
     }
@@ -167,6 +183,7 @@ impl FsOps {
             put,
             data_len,
             received: 0,
+            resume_scope: None,
             stage: None,
             old: None,
             seeded: false,
@@ -242,14 +259,26 @@ impl FsOps {
             }
             _ => None,
         };
-        let stage = self.create_stream_stage(&stream.put, source.as_ref(), target)?;
+        // A sender cannot make a replacement's reused bytes resumable
+        // by labelling it new. The checked layout must be all new data.
+        let resumable = compared_in == NEW_FILE_STREAM
+            && stream.data_len == patch.len
+            && patch.len >= RESUMABLE_PARTIAL_MIN
+            && patch.basis.is_none()
+            && patch.condition == TargetCondition::Any
+            && !self.restricted_destination()
+            && crate::identity::supports_capacity();
+        stream.resume_scope = resumable.then_some(self.stage_scope);
+        let stage = self.create_stream_stage(&stream.put, source.as_ref(), target, resumable)?;
         let stage = &*stream.stage.insert(stage);
         // As a batch patch's stage is seeded, and trusted or checked.
         let seeded = match &source {
             Some(source) => self.seed_patch_stage(source, stage)?,
             None => false,
         };
-        if !seeded {
+        // Keep a resumable file's length at its received prefix. A new
+        // exclusive stage already starts empty.
+        if !seeded && !resumable {
             stage.file.set_len(0)?;
             self.preallocate_stage(stage, patch.len)?;
         }
@@ -272,8 +301,16 @@ impl FsOps {
         put: &SmallPut,
         source: Option<&PatchSource<'_>>,
         target: RootedTarget,
+        resumable: bool,
     ) -> Result<SmallStage> {
         let (root, relative) = (target.root.clone(), target.relative.clone());
+        let create = |ops: &mut Self, target| {
+            if resumable {
+                ops.open_small_stage(target, &put.copy_id, StagePolicy::new(Sidecar::Partial))
+            } else {
+                ops.create_stage(put, source, target, PRIVATE_PARTIAL_MODE, true, false)
+            }
+        };
         let created = {
             let _turn = root.mutation_turn(&relative).ok();
             #[cfg(debug_assertions)]
@@ -283,7 +320,7 @@ impl FsOps {
             if refused {
                 Err(std::io::Error::from_raw_os_error(libc::EMFILE).into())
             } else {
-                self.create_stage(put, source, target, PRIVATE_PARTIAL_MODE, true, false)
+                create(self, target)
             }
         };
         match created {
@@ -301,7 +338,7 @@ impl FsOps {
                 drop(STAGING_ADMISSION.enter());
                 let target = self.destination_mutation_target(&put.path)?;
                 let _turn = root.mutation_turn(&relative).ok();
-                self.create_stage(put, source, target, PRIVATE_PARTIAL_MODE, true, false)
+                create(self, target)
             }
             created => created,
         }

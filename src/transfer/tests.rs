@@ -3005,6 +3005,52 @@ fn empty_file_groups_only_request_metadata() {
 }
 
 #[test]
+fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    let idx = sched.push_file(pipeline_job(b"file", 4 << 20));
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.block = 4 << 20;
+    opts.tuning = Default::default();
+    let enabled = crate::identity::supports_capacity();
+    for (size, grouped, fast) in [
+        ((1 << 20) - 1, false, true),
+        (1 << 20, enabled, !enabled),
+        (4 << 20, enabled, !enabled),
+        ((4 << 20) + 1, enabled, false),
+        (MAX_PATCH_FILE_BYTES - 1, enabled, false),
+        (MAX_PATCH_FILE_BYTES, enabled, false),
+        (MAX_PATCH_FILE_BYTES + 1, false, false),
+    ] {
+        sched.jobs.lock().unwrap()[idx].entry.size = size;
+        assert_eq!(worker.compare_candidate(idx), grouped, "{size}");
+        assert_eq!(worker.fast_eligible(idx), fast, "{size}");
+    }
+    sched.jobs.lock().unwrap()[idx].entry.size = 4 << 20;
+    let exclusions: &[fn(&mut Opts)] = &[
+        |o| o.restricted_receiver = true,
+        |o| o.restricted_source = true,
+        |o| o.same_host = true,
+        |o| o.inplace = true,
+        |o| o.sparse = true,
+        |o| o.block_explicit = true,
+        |o| o.tuning.workers = Some(2),
+        |o| o.tuning.request_size = Some(4 << 20),
+    ];
+    for exclude in exclusions {
+        let mut excluded = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut excluded.opts).unwrap();
+        opts.block = 4 << 20;
+        opts.tuning = Default::default();
+        exclude(opts);
+        assert!(!excluded.compare_candidate(idx));
+    }
+    sched.jobs.lock().unwrap()[idx].compare_per_file = true;
+    assert!(!worker.fast_eligible(idx));
+    assert!(!worker.compare_candidate(idx));
+}
+
+#[test]
 fn new_file_batch_limit_is_independent_of_comparison_blocks() {
     let sched = Arc::new(Sched::new(64 << 10, 32 << 20));
     let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), false);
@@ -5790,6 +5836,46 @@ fn adaptive_ordinary_ranges_drain_on_abort_and_retirement() {
             assert!(sched.range_done(&tail));
         }
     }
+}
+
+#[test]
+fn compact_remote_ranges_keep_one_acknowledged_window_on_each_connection() {
+    let block = 4 << 20;
+    let size = crate::proto::MAX_PATCH_FILE_BYTES + 1;
+    let sched = Arc::new(Sched::new(block, 2 * size));
+    let idx = sched.push_file(pipeline_job(b"file", size));
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(_)));
+    let range = sched.ranges_ready(idx, vec![(0, size)]).unwrap();
+    let endpoint = || {
+        Arc::new(Mutex::new(PipelineState {
+            auto_ranges: true,
+            ..Default::default()
+        }))
+    };
+    let (src, dst) = (endpoint(), endpoint());
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.block = block;
+    opts.tuning = Default::default();
+    worker.compact_windows = true;
+    let mut credited = 0;
+    worker.transfer_range(&range, &mut credited).unwrap();
+    for state in [&src, &dst] {
+        let state = state.lock().unwrap();
+        assert_eq!(state.sent_at_receive[0], 16);
+        assert!(state
+            .sent_at_receive
+            .iter()
+            .enumerate()
+            .all(|(i, &sent)| sent - i <= 16));
+        assert!(state.replies.is_empty());
+    }
+    let source = src.lock().unwrap();
+    assert!(source.requests.iter().all(|request| matches!(request,
+        Request::ReadRange { len, .. } if u64::from(*len) <= crate::proto::COMPACT_PATCH_BYTES)));
+    assert_eq!(credited, size);
+    assert!(sched.range_done(&range));
 }
 
 #[test]

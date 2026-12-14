@@ -23,7 +23,7 @@ syq cp large-file --to server --as /scratch/benchmark-copy -v \
 | `workers` | Automatic | 1 through 65536 filesystem workers, fewer when there is less work |
 | `comparison-block-size` | 4 MiB; 64 KiB for replaced files up to 64 MiB; automatic for larger files between machines (see [Scattered edits](#scattered-edits-in-existing-files)) | 64 KiB through 64 MiB; filesystem copies only. Comparison can use up to 64 MiB of memory per worker |
 | `request-size` | Automatic, normally up to 4 MiB; at most 2 MiB for streaming | 512 bytes through 64 MiB |
-| `pipeline-depth` | 4; automatic when comparing replaced files over 64 MiB | 1 through 64 outstanding range requests per endpoint per worker |
+| `pipeline-depth` | Normally 4. Automatic for large comparisons and when memory is limited | 1 through 64 outstanding range requests per endpoint per worker |
 | `copy-path` | `auto` | `auto`, `ranges`, `streaming`, `auto-streaming`; see below |
 | `batch-files` | Up to 2048 | 1 through 4096 files per worker batch |
 | `batch-bytes` | 16 MiB | 512 bytes through 64 MiB per worker batch |
@@ -190,6 +190,14 @@ syq cp --srcs-in small-files --to server --into /scratch/benchmark-small \
   --performance-tuning workers=1,batch-files=256,batch-bytes=8M -v
 ```
 
-Larger batches hold more data in memory, and an interrupted batch restarts its
-files from the beginning. Lower `split-min-size` values let idle workers share
-large files more finely; higher values mean fewer handoffs.
+Larger batches hold more data in memory. An interrupted whole-file batch
+restarts its unfinished files from the beginning.
+
+With automatic settings, syq can send new remote files from 1 MiB through
+64 MiB in pieces. It checks for earlier partial files in groups, then starts
+sending the next file while the receiver acknowledges the previous one.
+If the connection drops, syq can [resume](copy-files.md#resume-an-interrupted-copy)
+a file once the receiver has written at least 1 MiB.
+
+Lower `split-min-size` values let idle workers share large files more finely.
+Higher values mean fewer handoffs.

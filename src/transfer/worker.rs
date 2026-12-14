@@ -735,9 +735,34 @@ impl Worker {
             && !self.opts.has_expected_for(j)
             && !self.opts.tuning.force_ranges()
             && j.entry.size <= fast_file_size_limit(&self.opts, self.bwlimit.as_deref())
-            && jobs
-                .destination(idx)
-                .is_none_or(|existing| self.replaces_in_batch(j, existing))
+            && !j.compare_per_file
+            && jobs.destination(idx).map_or_else(
+                || !self.streams_new_file(j),
+                |existing| self.replaces_in_batch(j, existing),
+            )
+    }
+
+    /// A remote upload or download of a new file can use the streamed
+    /// patch pipeline after checking for resumable data. Keep tiny files
+    /// together in whole-file batches. Both paths must agree here, even
+    /// when a tiny file leads a batch of larger neighbours.
+    fn streams_new_file(&self, job: &FileJobData) -> bool {
+        job.entry.size >= crate::fsops::RESUMABLE_PARTIAL_MIN
+            && !job.compared
+            && !job.inplace
+            && matches!(job.target_condition, TargetCondition::Any)
+            && !self.inspects_destination(job)
+            && !self.opts.same_host
+            && (self.opts.src_remote || self.opts.dst_remote)
+            && !self.opts.restricted_source
+            && !self.opts.restricted_receiver
+            && !self.opts.inplace
+            && !self.opts.sparse
+            && !self.opts.block_explicit
+            && self.bwlimit.is_none()
+            && self.opts.tuning == Default::default()
+            && self.opts.reuses_blocks()
+            && crate::identity::supports_capacity()
     }
 
     /// An existing file can take the same batch as a new file when this copy
@@ -832,7 +857,7 @@ impl Worker {
                 TargetCondition::Any | TargetCondition::Matches { .. }
             )
             && !self.inspects_destination(j)
-            && jobs.destination(idx).is_some_and(|existing| {
+            && jobs.destination(idx).map_or_else(|| self.streams_new_file(j), |existing| {
                 // An in-place file is written whether or not it is worth
                 // comparing first. On the same host without block reuse,
                 // the per-file path copies it in the kernel.
@@ -2834,14 +2859,30 @@ impl Worker {
         }
 
         let block = self.transfer_block();
-        let block = if compact { block.min(2 << 20) } else { block };
+        // Keep enough acknowledged requests in flight to cover the
+        // round trip when a file outgrows the streamed patch pipeline.
+        let (block, depth) = if compact
+            && !self.opts.same_host
+            && !self.opts.restricted_source
+            && !self.opts.restricted_receiver
+        {
+            (
+                block.min(COMPACT_PATCH_BYTES),
+                crate::transfer_tuning::COMPARE_WINDOW,
+            )
+        } else {
+            (
+                if compact { block.min(2 << 20) } else { block },
+                self.opts.tuning.pipeline_depth(),
+            )
+        };
         let read_window = if self.src.supports_request_pipelining() {
-            self.opts.tuning.pipeline_depth()
+            depth
         } else {
             1
         };
         let write_window = if self.dst.supports_request_pipelining() {
-            self.opts.tuning.pipeline_depth()
+            depth
         } else {
             1
         };

@@ -2333,6 +2333,48 @@ fn automatic_new_files_use_one_pipeline_across_the_request_boundary() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn automatic_new_files_resume_earlier_partials_on_ssh_and_tcp() {
+    for (pull, tcp, len) in [
+        (false, false, 4 << 20),
+        (false, true, (4 << 20) + 1),
+        (true, false, (4 << 20) + 1),
+        (true, true, (4 << 20) - 1),
+    ] {
+        let t = Tmp::new();
+        let data = prng(len, 6752);
+        write(&t.path("src/file"), &data);
+        let partial = interrupted_partial(
+            &[
+                "-a",
+                "--block-size=1M",
+                "--resource-limits=bandwidth=1G",
+                &t.s("src/"),
+                &t.s("dst/"),
+            ],
+            &t.path("dst"),
+        );
+        // The barrier created the real donor name before writing a byte.
+        // Leave the contents of a complete transfer awaiting publication.
+        fs::write(&partial, &data).unwrap();
+        let out = automatic_new_files(&t, pull, tcp).run().unwrap();
+        assert_output_ok(&out);
+        assert_eq!(
+            stats_bytes(&out, "bytes unchanged or reused"),
+            len as u64,
+            "{}",
+            stderr_of(&out)
+        );
+        assert_eq!(stats_bytes(&out, "bytes transferred"), 0);
+        assert_eq!(read(&t.path("dst/file")), data);
+        assert_earlier_partial_removed_where_possible(&partial);
+        assert!(partial_files(&t.path("dst"))
+            .iter()
+            .all(|path| path == &partial));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn a_new_file_disconnect_reuses_the_received_prefix() {
     let t = Tmp::new();
     let data = prng((8 << 20) + 17, 6753);

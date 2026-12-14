@@ -10,7 +10,8 @@ pub const fn build() -> &'static str {
 }
 
 /// A build explicitly claiming the v0.12.0 wire identity must still speak
-/// its protocol. It has neither capacity replies nor compact batch reads.
+/// its protocol, without capacity replies, compact batch reads or
+/// resumable streams for new files.
 pub(crate) fn supports_capacity() -> bool {
     build() != "v0.12.0"
 }

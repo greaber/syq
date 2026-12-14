@@ -121,6 +121,10 @@ pub const MAX_DIFFERING_FILE_BYTES: u64 = 16 << 20;
 /// Compact comparison replies leave larger differences to the piece stream.
 pub(crate) const COMPACT_PATCH_BYTES: u64 = 1 << 20;
 
+/// Comparison batches begin at one. Zero identifies a new file without
+/// any comparison basis in `Request::PatchBegin`.
+pub(crate) const NEW_FILE_STREAM: u64 = 0;
+
 /// Most new data one `PatchData` piece carries.
 pub const PATCH_PIECE_BYTES: u64 = 4 << 20;
 
@@ -1645,7 +1649,9 @@ pub enum WireRequest<Data> {
         data_len: u64,
         /// The batch whose `HashExistingBatch` compared the patch's file, on
         /// whichever connection of the copy sent it. What that comparison
-        /// left there vouches for the blocks the patch reuses.
+        /// left there vouches for the blocks the patch reuses. A new
+        /// file with no blocks to reuse uses `NEW_FILE_STREAM` so its
+        /// prefix can be resumed after a disconnect.
         compared_in: u64,
     },
     /// The next new blocks of the open patch, whole and in file order, with
