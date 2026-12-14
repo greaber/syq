@@ -609,6 +609,7 @@ impl SourceConnection {
                         | Request::ReadComparedRange { .. }
                         | Request::ReadSmallBatch(_)
                         | Request::ReadDifferingBatch { .. }
+                        | Request::ReadCompactDifferingBatch { .. }
                         | Request::ReadStream(_)
                 ),
             "source payload requires a direct data worker"
@@ -621,6 +622,7 @@ impl SourceConnection {
                         | Request::ReadComparedRange { .. }
                         | Request::ReadSmallBatch(_)
                         | Request::ReadDifferingBatch { .. }
+                        | Request::ReadCompactDifferingBatch { .. }
                         | Request::ReadStream(_)
                         | Request::HashBlocks { .. }
                 ),
@@ -745,7 +747,8 @@ impl SourceConnection {
             }
             // Grouped comparison of small files reads each whole file and
             // returns at most its differing blocks; charge the whole length.
-            Request::ReadDifferingBatch { reads, .. } => {
+            Request::ReadDifferingBatch { reads, .. }
+            | Request::ReadCompactDifferingBatch { reads, .. } => {
                 for read in reads {
                     range(0, u64::from(read.len))?;
                     bytes = bytes

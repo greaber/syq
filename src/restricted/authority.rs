@@ -4034,7 +4034,8 @@ impl RestrictedAuthority {
             | Request::ShrinkReadStream { .. }
             | Request::StopReadStream
             | Request::ReadSmallBatch(_)
-            | Request::ReadDifferingBatch { .. } => {
+            | Request::ReadDifferingBatch { .. }
+            | Request::ReadCompactDifferingBatch { .. } => {
                 bail!("request is not valid on a restricted destination")
             }
             Request::PrepareSmallFiles(request) => self.authorize_small_copy(request, outcomes)?,

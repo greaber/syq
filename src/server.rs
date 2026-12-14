@@ -1443,7 +1443,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 blocks += reads.len() as u64;
                 bytes += reads.iter().map(|read| u64::from(read.len)).sum::<u64>();
             }
-            Request::ReadDifferingBatch { reads, .. } => {
+            Request::ReadDifferingBatch { reads, .. }
+            | Request::ReadCompactDifferingBatch { reads, .. } => {
                 blocks += reads.len() as u64;
                 bytes += reads.iter().map(|read| u64::from(read.len)).sum::<u64>();
             }
@@ -1934,6 +1935,26 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 if let (Some(gate), Some(settlement)) = (&mut stream_gate, settlement) {
                     gate.settle(settlement, &resp, ops.patch_stream_open());
                 }
+                // Hello may have been sent long ago for a spare SSH session.
+                // Sample once for this control, after a successful setup,
+                // never for each data worker. A source build explicitly
+                // claiming v0.12.0 still owes that release the old reply.
+                // A local receiver shares the coordinator's limits.
+                let resp = if is_control
+                    && !loopback_only
+                    && matches!(other, Request::ConfigureHashing(_))
+                    && matches!(resp, Response::Ok)
+                    && crate::identity::supports_capacity()
+                {
+                    let capacity = crate::resources::Capacity::current();
+                    if capacity == crate::resources::Capacity::default() {
+                        resp
+                    } else {
+                        Response::Configured(capacity)
+                    }
+                } else {
+                    resp
+                };
                 if drop_after_handling_for_test(&other) {
                     return Ok(());
                 }

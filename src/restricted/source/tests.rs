@@ -630,6 +630,17 @@ fn a_dry_runs_approval_lists_and_compares_but_reads_no_contents() {
                 compare_only: true,
             }],
         },
+        Request::ReadCompactDifferingBatch {
+            block: crate::proto::MIN_HASH_BLOCK_BYTES,
+            reads: vec![crate::proto::DifferingRead {
+                path: Vec::new(),
+                source: source.clone(),
+                attempt: 0,
+                len: 8,
+                expected: Vec::new(),
+                compare_only: true,
+            }],
+        },
         Request::ReadStream(ReadStreamRequest {
             path: Vec::new(),
             source: source.clone(),

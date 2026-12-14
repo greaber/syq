@@ -549,6 +549,7 @@ fn pipeline_worker(
 ) -> Worker {
     let opts = Arc::new(Opts {
         local_copy_fd_budget: true,
+        capacity: Default::default(),
         hash_policy: Default::default(),
         mapping_metadata: Default::default(),
         mapping_expected_hashes: Default::default(),
@@ -645,6 +646,37 @@ fn pipeline_worker(
         leaving_shared_login: false,
         allowance_share: None,
     }
+}
+
+#[test]
+fn compact_group_limits_follow_active_workers_and_fit_in_place() {
+    use crate::proto::{COMPACT_PATCH_BYTES, MAX_DIFFERING_FILE_BYTES};
+    let sched = Arc::new(Sched::new(512, 8192));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    let normal = worker.compare_group_limits();
+    worker
+        .opts
+        .capacity
+        .set(crate::resources::Capacity::estimate(384 << 20, u64::MAX))
+        .unwrap();
+    assert!(!worker.compact_windows());
+    assert_eq!(worker.in_place_group_limit(), MAX_DIFFERING_FILE_BYTES);
+    worker.gate = Gate::new(2);
+    assert!(worker.compact_windows());
+    assert_eq!(worker.in_place_group_limit(), COMPACT_PATCH_BYTES);
+    let compact = worker.compare_group_limits();
+    assert_eq!(compact.1, COMPACT_PATCH_BYTES);
+    assert_eq!(
+        compact.0,
+        if crate::identity::supports_capacity() {
+            normal.0
+        } else {
+            COMPACT_PATCH_BYTES
+        }
+    );
+    worker.gate = Gate::new(1);
+    assert_eq!(worker.compare_group_limits(), normal);
 }
 
 #[test]
@@ -9026,6 +9058,49 @@ fn adaptive_comparison(
     opts.src_remote = remote_source;
     worker.comparison = sizing;
     (worker, handle, job, src, dst)
+}
+
+#[test]
+fn compact_comparison_bounds_requests_even_at_the_lowest_bandwidth() {
+    // At 512 bytes per request a fixed 4 MiB window would ask for
+    // 8192 hashes and could overrun both endpoints' reply queues.
+    let size = 1025 * 512;
+    let (mut worker, handle, job, src, dst) = adaptive_comparison(
+        size,
+        true,
+        true,
+        std::time::Duration::ZERO,
+        |_| true,
+        Default::default(),
+    );
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.block = 4 << 20;
+    opts.tuning = Default::default();
+    opts.capacity
+        .set(crate::resources::Capacity::estimate(80 << 20, u64::MAX))
+        .unwrap();
+    worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1024)));
+    let mut credited = 0;
+    worker.transfer_range(&handle, &mut credited).unwrap();
+    assert_eq!(job.done().load(Relaxed), size);
+    assert_eq!(credited, 0);
+    let dst = dst.lock().unwrap();
+    let src = src.lock().unwrap();
+    assert_eq!(src.received, src.requests.len());
+    assert_eq!(dst.received, dst.requests.len());
+    let mut total = 0;
+    for request in &dst.requests {
+        if let Request::HashWindow {
+            off, len, block, ..
+        } = request
+        {
+            assert_eq!((*off, *block), (total, 512));
+            assert!(crate::proto::hash_window_fits(*off, *len, *block));
+            assert!(u64::from(*len).div_ceil(*block) <= 16);
+            total += u64::from(*len);
+        }
+    }
+    assert_eq!(total, size);
 }
 
 #[test]

@@ -925,7 +925,11 @@ impl Worker {
         // Small files are read whole, never into a kept range buffer.
         self.src.release_read_buffer();
         let early = self.dst.track_small_batches(self.progress.clone())?;
-        let window = crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH;
+        let window = if self.compact_windows() {
+            2
+        } else {
+            crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH
+        };
         let mut read_window = if self.src.supports_request_pipelining() {
             window
         } else {
@@ -1150,6 +1154,15 @@ impl Worker {
             Ok(())
         })();
         result.and(source_end).and(destination_end)
+    }
+
+    /// Only automatic sizing uses the compact windows. Re-evaluate the
+    /// active count between batches and ranges, never while draining one.
+    pub(super) fn compact_windows(&self) -> bool {
+        self.opts
+            .capacity
+            .get()
+            .is_some_and(|capacity| capacity.compact(self.gate.active()))
     }
 
     pub(super) fn adaptive_batches(&self) -> bool {
@@ -2778,10 +2791,15 @@ impl Worker {
         if job.compare_ranges {
             return self.transfer_comparing_range(&job, h, credited);
         }
-        if self
-            .opts
-            .tuning
-            .stream_range(self.opts.same_host, bytes, self.transfer_block())
+        // An open stream can fill the kernel's socket queues even with
+        // just one worker. Bound the outstanding bytes by requiring the
+        // ordinary write acknowledgments under memory pressure.
+        let compact = self.compact_windows();
+        if !compact
+            && self
+                .opts
+                .tuning
+                .stream_range(self.opts.same_host, bytes, self.transfer_block())
         {
             return self.transfer_streaming_range(h, credited);
         }
@@ -2795,6 +2813,7 @@ impl Worker {
         }
 
         let block = self.transfer_block();
+        let block = if compact { block.min(2 << 20) } else { block };
         let read_window = if self.src.supports_request_pipelining() {
             self.opts.tuning.pipeline_depth()
         } else {
@@ -2983,7 +3002,13 @@ impl Worker {
             let starting_bytes = inherited_split
                 .filter(|_| adaptive)
                 .map(|split| split.block);
-            WorkBudget::ranges(block, self.batch_budget.latency_target(), starting_bytes)
+            // The temporary cap for a busy copy can go away when peers
+            // retire. Learn up to the configured size and limit each read.
+            WorkBudget::ranges(
+                self.transfer_block(),
+                self.batch_budget.latency_target(),
+                starting_bytes,
+            )
         });
         let mut slow = budget.below_range_start();
         let mut released = false;
@@ -3048,7 +3073,9 @@ impl Worker {
                     let slot = current.expect("readable range");
                     let flight = flights[slot].as_mut().expect("readable range");
                     let request = if adaptive {
-                        budget.request_bytes()
+                        // This worker may have learned its budget with fewer
+                        // active peers, before compact windows were needed.
+                        budget.request_bytes().min(block)
                     } else {
                         block
                     };

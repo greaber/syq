@@ -63,7 +63,7 @@
 //! and its whole contents are sent in its group and written over it.
 
 use super::*;
-use crate::proto::PATCH_PIECE_BYTES;
+use crate::proto::{COMPACT_PATCH_BYTES, PATCH_PIECE_BYTES};
 use crate::sched::SharedPatch;
 use crate::transfer_tuning::COMPARE_WINDOW;
 
@@ -75,6 +75,8 @@ static NEXT_COMPARE_BATCH: AtomicU64 = AtomicU64::new(1);
 /// Most piece data a worker reads ahead of sending it while streaming a
 /// patch: as much as a group's patches hold.
 const STREAM_BUFFER_BYTES: u64 = crate::proto::MAX_DIFFERING_FILE_BYTES;
+/// Limit each side of the pipeline, including the bytes queued by TCP.
+const COMPACT_STREAM_BYTES: u64 = 12 * COMPACT_PATCH_BYTES;
 /// Most piece data a worker reads ahead from a remote source once sixteen
 /// reads await replies (and never more than `STREAM_BUFFER_BYTES`): enough
 /// for scattered single-block pieces to fill a long link, while what waits
@@ -307,13 +309,28 @@ impl Worker {
     /// The largest file `--in-place=update` writes in place to compare in
     /// groups.
     pub(super) fn in_place_group_limit(&self) -> u64 {
-        self.compare_group_limits().0.min(IN_PLACE_MAX_FILE)
+        // In-place patches must fit a single response.
+        if self.compact_windows() {
+            COMPACT_PATCH_BYTES
+        } else {
+            self.compare_group_limits().0.min(IN_PLACE_MAX_FILE)
+        }
     }
 
     /// The largest file, and the most source bytes of one group, to compare
     /// in groups.
     pub(super) fn compare_group_limits(&self) -> (u64, u64) {
-        (PATCH_MAX_FILE, COMPARE_GROUP_BYTES)
+        if self.compact_windows() {
+            let file = if crate::identity::supports_capacity() {
+                PATCH_MAX_FILE
+            } else {
+                // Older helpers have no request for a smaller inline limit.
+                COMPACT_PATCH_BYTES
+            };
+            (file, COMPACT_PATCH_BYTES)
+        } else {
+            (PATCH_MAX_FILE, COMPARE_GROUP_BYTES)
+        }
     }
 
     /// Claim files near `idx` whose destinations can be compared, and
@@ -473,6 +490,11 @@ impl Worker {
             .dst
             .reply_queue()
             .map_or(COMPARE_WINDOW, |queue| queue.min(COMPARE_WINDOW));
+        let window = if self.compact_windows() {
+            window.min(crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH)
+        } else {
+            window
+        };
         let source_queue = self.src.reply_queue().unwrap_or(1);
         let compare_batch = NEXT_COMPARE_BATCH.fetch_add(1, Relaxed);
         let mut groups: Vec<Group> = Vec::new();
@@ -684,7 +706,12 @@ impl Worker {
     /// Bytes of new data each piece of a streamed patch carries: whole
     /// blocks.
     fn patch_piece(&self, block: u64) -> u64 {
-        (PATCH_PIECE_BYTES / block).max(1) * block
+        let limit = if self.compact_windows() {
+            COMPACT_PATCH_BYTES
+        } else {
+            PATCH_PIECE_BYTES
+        };
+        (limit / block).max(1) * block
     }
 
     /// Stream each of `streams`' patches, one after another, and record
@@ -793,6 +820,11 @@ impl Worker {
         // within its reply queue (`stream_window`) and the read-ahead
         // buffer. Sent pieces await their acknowledgments within the
         // destination's reply queue and `UNACKNOWLEDGED_PIECE_BYTES`.
+        let (buffer_limit, write_limit) = if self.compact_windows() {
+            (COMPACT_STREAM_BYTES, COMPACT_STREAM_BYTES)
+        } else {
+            (STREAM_BUFFER_BYTES, UNACKNOWLEDGED_PIECE_BYTES)
+        };
         let reads = self.src.reply_queue().map_or(1, stream_window);
         let acknowledgments = self.dst.reply_queue().map_or(COMPARE_WINDOW, stream_window);
         let mut source: VecDeque<(StreamStep, std::time::Instant)> = VecDeque::new();
@@ -823,7 +855,7 @@ impl Worker {
                 if let Some(&(off, len)) = state.ranges.get(state.next) {
                     let after = buffered + u64::from(len);
                     if buffered > 0
-                        && (after > STREAM_BUFFER_BYTES
+                        && (after > buffer_limit
                             || (after > STREAM_READ_AHEAD_BYTES && source.len() >= COMPARE_WINDOW))
                     {
                         break;
@@ -903,7 +935,7 @@ impl Worker {
                     && stream.is_some_and(|index| !states[index].opened && !states[index].failed)
             };
             while destination.len() >= acknowledgments
-                || unacknowledged(&destination) + piece > UNACKNOWLEDGED_PIECE_BYTES
+                || unacknowledged(&destination) + piece > write_limit.max(piece)
                 || (unopened(states) && destination.len() >= COMPARE_WINDOW)
             {
                 let (step, _) = destination.pop_front().expect("pending reply");
@@ -1209,8 +1241,15 @@ impl Worker {
                         compare_only,
                     });
                 }
-                Ok((!reads.is_empty())
-                    .then(|| (Stage::Read, Request::ReadDifferingBatch { block, reads })))
+                Ok((!reads.is_empty()).then(|| {
+                    let request = if self.compact_windows() && crate::identity::supports_capacity()
+                    {
+                        Request::ReadCompactDifferingBatch { block, reads }
+                    } else {
+                        Request::ReadDifferingBatch { block, reads }
+                    };
+                    (Stage::Read, request)
+                }))
             }
             Stage::Read => {
                 let differing = match ok(response, "read differing batch") {

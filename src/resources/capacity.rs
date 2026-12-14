@@ -1,0 +1,316 @@
+//! Automatic transfer limits, estimated once before opening data connections.
+//! A control helper sends only worker counts. The coordinator can use the
+//! smallest estimate without knowing whether endpoints share a machine.
+
+use serde::{Deserialize, Serialize};
+
+const UNLIMITED: u16 = crate::server::MAX_WORKER_CONNECTIONS as u16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Capacity {
+    memory: u16,
+    tasks: u16,
+    /// How many workers can keep the usual read and write windows.
+    full_windows: u16,
+}
+
+impl Default for Capacity {
+    fn default() -> Self {
+        Self {
+            memory: UNLIMITED,
+            tasks: UNLIMITED,
+            full_windows: UNLIMITED,
+        }
+    }
+}
+
+impl Capacity {
+    pub fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            linux::current()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::default()
+        }
+    }
+
+    pub fn combine(self, other: Self) -> Self {
+        Self {
+            memory: self.memory.min(other.memory).max(1),
+            tasks: self.tasks.min(other.tasks).max(1),
+            full_windows: self.full_windows.min(other.full_windows),
+        }
+    }
+
+    pub fn workers(self) -> usize {
+        usize::from(self.memory.min(self.tasks).max(1))
+    }
+
+    pub fn task_limited(self) -> bool {
+        self.tasks < self.memory
+    }
+
+    pub fn compact(self, active: usize) -> bool {
+        active > usize::from(self.full_windows)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn estimate(bytes: u64, tasks: u64) -> Self {
+        const MIB: u64 = 1 << 20;
+        // A coordinator and local receiver can share a limit. Two independent
+        // copies can also sample the same headroom before either starts. Leave
+        // half unused and allow for the control connections and scanner.
+        // Include both directions of data, codec buffers and socket queues.
+        // These are estimates for automatic settings, not reservations.
+        let available = (bytes / 2).saturating_sub(16 * MIB);
+        let workers = |n: u64| n.min(u64::from(UNLIMITED)) as u16;
+        Self {
+            memory: workers(available / (56 * MIB)).max(1),
+            // Leave room for setup, then count worker and reader threads.
+            tasks: workers((tasks / 2).saturating_sub(8) / 4).max(1),
+            full_windows: workers(available / (128 * MIB)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::path::{Component, Path, PathBuf};
+
+    fn field(text: &str, name: &str) -> Option<u64> {
+        text.lines().find_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next()? == name {
+                fields.next()?.parse().ok()
+            } else {
+                None
+            }
+        })
+    }
+
+    // Only the inactive, clean portion of the file cache is a candidate
+    // for reclaim. Leave a margin for concurrent use and accounting lag.
+    fn reclaimable(stat: &str) -> u64 {
+        let count = |key| field(stat, key).unwrap_or(0);
+        count("inactive_file")
+            .saturating_sub(count("shmem"))
+            .saturating_sub(count("file_dirty"))
+            .saturating_sub(count("file_writeback"))
+            / 2
+    }
+
+    fn absolute(path: &Path) -> bool {
+        path.is_absolute()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    }
+
+    fn mount_path(field: &str) -> PathBuf {
+        field
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+            .into()
+    }
+
+    // Mounts of a subtree have a non-root fourth field. Prefer the view
+    // with the most visible ancestors. A cgroup namespace can also report
+    // a path containing ".." for a process outside its root. Ignore that.
+    fn cgroup(membership: &str, mounts: impl BufRead) -> Option<(PathBuf, PathBuf)> {
+        let member = Path::new(
+            membership
+                .lines()
+                .find_map(|line| line.strip_prefix("0::"))?,
+        );
+        if !absolute(member) {
+            return None;
+        }
+        mounts
+            .split(b'\n')
+            .map_while(Result::ok)
+            .filter_map(|line| {
+                let (before, after) = std::str::from_utf8(&line).ok()?.split_once(" - ")?;
+                if !after.starts_with("cgroup2 ") {
+                    return None;
+                }
+                let mut fields = before.split_ascii_whitespace().skip(3);
+                let root = mount_path(fields.next()?);
+                let mount = mount_path(fields.next()?);
+                if !absolute(&mount) || !absolute(&root) {
+                    return None;
+                }
+                let suffix = member.strip_prefix(root).ok()?;
+                Some((suffix.components().count(), mount.join(suffix), mount))
+            })
+            .max_by_key(|(depth, _, _)| *depth)
+            .map(|(_, leaf, mount)| (leaf, mount))
+    }
+
+    fn headroom(host_bytes: Option<u64>, hierarchy: Option<(PathBuf, PathBuf)>) -> Capacity {
+        let mut bytes = host_bytes.unwrap_or(u64::MAX);
+        let mut tasks = u64::MAX;
+        if let Some((leaf, mount)) = hierarchy {
+            for dir in leaf.ancestors() {
+                // Missing files, inaccessible controllers and "max" give
+                // no estimate. A tighter known ancestor still counts.
+                let value = |name| {
+                    fs::read_to_string(dir.join(name))
+                        .ok()?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                };
+                let cap = [value("memory.high"), value("memory.max")]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                if let Some(limit) = cap {
+                    if let Some(current) = value("memory.current") {
+                        let stat = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+                        let used = current.saturating_sub(reclaimable(&stat));
+                        bytes = bytes.min(limit.saturating_sub(used));
+                    }
+                }
+                if let Some(limit) = value("pids.max") {
+                    if let Some(current) = value("pids.current") {
+                        tasks = tasks.min(limit.saturating_sub(current));
+                    }
+                }
+                if dir == mount {
+                    break;
+                }
+            }
+        }
+        Capacity::estimate(bytes, tasks)
+    }
+
+    #[test]
+    fn membership_uses_the_most_visible_unified_hierarchy() {
+        let mounts = b"1 0 0:27 / /old rw - cgroup memory rw\n\
+                       2 0 0:28 / /all\\040groups rw - cgroup2 cgroup rw\n\
+                       3 0 0:28 /user /private rw - cgroup2 cgroup rw\n";
+        let membership = "2:memory:/ignored\n0::/user/child\n";
+        assert_eq!(
+            cgroup(membership, &mounts[..]),
+            Some(("/all groups/user/child".into(), "/all groups".into()))
+        );
+        let subtree = b"3 0 0:28 /user /private rw - cgroup2 cgroup rw\n";
+        assert_eq!(
+            cgroup(membership, &subtree[..]),
+            Some(("/private/child".into(), "/private".into()))
+        );
+        for missing in [
+            "0::/users",
+            "0::/user/../../other",
+            "0::relative",
+            "1:cpu:/user",
+        ] {
+            assert_eq!(cgroup(missing, &subtree[..]), None);
+        }
+    }
+
+    #[test]
+    fn headroom_crosses_unlimited_and_missing_controllers_but_stops_at_mount() {
+        let tmp = crate::test_support::tempdir().unwrap();
+        let mount = tmp.path().join("unified");
+        let parent = mount.join("slice");
+        let leaf = parent.join("unit");
+        fs::create_dir_all(&leaf).unwrap();
+        let sample = |host| headroom(host, Some((leaf.clone(), mount.clone())));
+        let mib = 1u64 << 20;
+        fs::write(tmp.path().join("memory.max"), "0").unwrap();
+        fs::write(tmp.path().join("memory.current"), "100").unwrap();
+        fs::write(mount.join("memory.high"), "max\n").unwrap();
+        fs::write(leaf.join("memory.max"), "unreadable").unwrap();
+        assert_eq!(sample(None), Capacity::default());
+        fs::write(parent.join("memory.max"), (1024 * mib).to_string()).unwrap();
+        fs::write(parent.join("memory.high"), (768 * mib).to_string()).unwrap();
+        fs::write(parent.join("memory.current"), (512 * mib).to_string()).unwrap();
+        let stat = format!(
+            "inactive_file {}\nshmem {}\nfile_dirty {}\nfile_writeback {}\n",
+            400 * mib,
+            80 * mib,
+            48 * mib,
+            16 * mib
+        );
+        fs::write(parent.join("memory.stat"), stat).unwrap();
+        fs::write(leaf.join("pids.max"), "104\n").unwrap();
+        fs::write(leaf.join("pids.current"), "8\n").unwrap();
+        assert_eq!(sample(None), Capacity::estimate(384 * mib, 96));
+        assert_eq!(sample(Some(200 * mib)), Capacity::estimate(200 * mib, 96));
+        fs::write(leaf.join("memory.max"), (128 * mib).to_string()).unwrap();
+        fs::write(leaf.join("memory.current"), (160 * mib).to_string()).unwrap();
+        fs::write(leaf.join("memory.stat"), "inactive_file 90\nshmem 100").unwrap();
+        fs::write(mount.join("pids.max"), "4").unwrap();
+        fs::write(mount.join("pids.current"), "7").unwrap();
+        assert_eq!(sample(None), Capacity::estimate(0, 0));
+        assert_eq!(headroom(None, None), Capacity::default());
+    }
+
+    pub(super) fn current() -> Capacity {
+        let bytes = fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|text| field(&text, "MemAvailable:"))
+            .and_then(|kib| kib.checked_mul(1024));
+        let hierarchy = fs::read_to_string("/proc/self/cgroup").ok().and_then(|s| {
+            cgroup(
+                &s,
+                BufReader::new(fs::File::open("/proc/self/mountinfo").ok()?),
+            )
+        });
+        headroom(bytes, hierarchy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn automatic_limits_saturate_and_never_admit_zero() {
+        let max = u64::from(UNLIMITED);
+        for n in 1..=max + 1 {
+            for delta in 0..=2 {
+                let whole = n - u64::from(delta == 0);
+                let count = whole.clamp(1, max) as usize;
+                let memory = Capacity::estimate((16 + 56 * n) * 2 * MIB - 1 + delta, u64::MAX);
+                assert_eq!(memory.workers(), count);
+                let slots = Capacity::estimate(u64::MAX, (8 + 4 * n) * 2 - 1 + delta);
+                assert_eq!(slots.workers(), count);
+                let windows = Capacity::estimate((16 + 128 * n) * 2 * MIB - 1 + delta, u64::MAX);
+                assert_eq!(windows.compact(n as usize), whole < n || n > max);
+            }
+        }
+        assert_eq!(Capacity::estimate(u64::MAX, u64::MAX), Capacity::default());
+        assert_eq!(Capacity::estimate(0, 0).workers(), 1);
+    }
+
+    #[test]
+    fn different_endpoints_can_constrain_workers_and_bytes() {
+        let client = Capacity::estimate(1024 * MIB, u64::MAX);
+        let source = Capacity::estimate(384 * MIB, u64::MAX);
+        let receiver = Capacity::estimate(u64::MAX, 32);
+        let limits = client.combine(source).combine(receiver);
+        assert!(limits.task_limited());
+        assert_eq!(limits.workers(), 2);
+        assert!(!limits.compact(1));
+        assert!(limits.compact(2));
+        assert_eq!(limits, receiver.combine(source.combine(client)));
+        assert_eq!(limits, limits.combine(Capacity::default()));
+        let invalid = Capacity {
+            memory: 0,
+            tasks: u16::MAX,
+            full_windows: u16::MAX,
+        };
+        assert_eq!(limits.combine(invalid).workers(), 1);
+        assert!(limits.combine(invalid).compact(2));
+    }
+}

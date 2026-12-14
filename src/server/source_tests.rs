@@ -311,6 +311,53 @@ fn approved_source_compares_small_files_in_batches_within_its_limits() {
 }
 
 #[test]
+fn compact_and_regular_comparisons_share_one_source_allowance() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let path = tmp.path().join("approved");
+    fs::write(&path, b"approved").unwrap();
+    let mut policy = source_policy(&path);
+    policy.limits.max_total_bytes = 12;
+    let register = registration(&policy);
+    let mut server = SourceServer::new(policy);
+    let roots = server.register(register);
+    let source = roots[0].selection.clone();
+    let reads = |selected| {
+        vec![DifferingRead {
+            path: b"/ignored".to_vec(),
+            source: Some(selected),
+            attempt: 0,
+            len: 8,
+            expected: Vec::new(),
+            compare_only: false,
+        }]
+    };
+    let block = MIN_HASH_BLOCK_BYTES;
+    let compact = |selected| Request::ReadCompactDifferingBatch {
+        block,
+        reads: reads(selected),
+    };
+    assert!(matches!(
+        server.control.request(compact(source.clone())),
+        Response::Err(_)
+    ));
+    let (mut worker, _) = server.worker(ConnectionRole::SourceWorker {
+        roots,
+        send_budget: None,
+    });
+    let sibling = RegisteredPath::new(source.root(), b"other".to_vec()).unwrap();
+    assert!(matches!(worker.request(compact(sibling)), Response::Err(_)));
+    assert!(matches!(worker.request(compact(source.clone())),
+        Response::DifferingBlocks(blocks) if blocks.len() == 1 && blocks[0].as_ref().unwrap().data == b"approved"));
+    let same = Request::ReadDifferingBatch {
+        block,
+        reads: reads(source),
+    };
+    assert!(matches!(worker.request(same), Response::Err(e) if e.contains("total-byte limit")));
+    worker.shutdown();
+    server.control.shutdown();
+}
+
+#[test]
 fn approved_source_worker_rejects_wrong_roles_and_loses_access_with_control() {
     let temporary = crate::test_support::tempdir().unwrap();
     fs::write(temporary.path().join("file"), b"approved").unwrap();

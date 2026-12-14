@@ -60,9 +60,19 @@ syq cp data --to server --into backup --resource-limits workers=4,bandwidth=10M
 Here syq adjusts the number of filesystem copy workers up to four, whereas
 `--performance-tuning workers=4` fixes it at four. Workers don't include
 directory scanning or control connections, and the ceiling doesn't cap total
-threads, sockets, CPU, or memory. Syq uses fewer workers, and says so, when an
-endpoint's open-file limit or other resources run short; raising that limit
-can allow more.
+threads, sockets, CPU, or memory.
+
+Syq can reduce the automatic worker count to fit an endpoint's open-file
+limit. On Linux it also checks available memory and any visible cgroup v2
+limits on memory, processes and threads. A limit at either end of a copy
+can reduce the worker count. Syq tells you when it reaches such a limit
+unless you pass `--quiet`.
+
+When memory is tight, syq can also keep less data in flight per worker.
+Fixing the worker count or setting transfer sizes with
+[`--performance-tuning`](tuning.md) disables this buffer adjustment.
+Syq estimates available resources at startup. Other jobs can use the same
+memory, and even a single worker can run out.
 
 Use `workers` for filesystem copies and the S3 keys for S3 copies. S3 ceilings
 are nested: object and per-object part counts also share the request ceiling.
