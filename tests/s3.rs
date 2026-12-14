@@ -1374,6 +1374,10 @@ fn serve(
                 "<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>outside/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if fault == "remove-no-id" {
                 "<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>tree/key</Key></Version></ListVersionsResult>"
+            } else if fault == "remove-unexpected-key-marker" {
+                "<ListVersionsResult><IsTruncated>false</IsTruncated><NextKeyMarker>tree/key</NextKeyMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
+            } else if fault == "remove-unexpected-version-marker" {
+                "<ListVersionsResult><NextVersionIdMarker>v</NextVersionIdMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if fault == "remove-no-cursor" {
                 "<ListVersionsResult><IsTruncated>true</IsTruncated><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if first.contains("version-id-marker=v1") {
@@ -4879,6 +4883,8 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
         ("remove-outside", 1, 1),
         ("remove-no-id", 1, 1),
         ("remove-no-cursor", 1, 1),
+        ("remove-unexpected-key-marker", 1, 1),
+        ("remove-unexpected-version-marker", 1, 1),
         ("remove-denied", 23, 3),
         ("remove-ok", 0, 4),
         ("remove-null", 0, 4),

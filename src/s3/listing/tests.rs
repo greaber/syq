@@ -1122,13 +1122,6 @@ async fn only_a_response_that_says_it_is_not_truncated_completes_a_listing() {
         // IsTruncated left out.
         (Some(""), None, false),
         (
-            Some(
-                "<IsTruncated>false</IsTruncated><NextContinuationToken>1</NextContinuationToken>",
-            ),
-            None,
-            false,
-        ),
-        (
             Some("<IsTruncated>true</IsTruncated><NextContinuationToken>1</NextContinuationToken>"),
             Some("1"),
             false,
@@ -1145,6 +1138,70 @@ async fn only_a_response_that_says_it_is_not_truncated_completes_a_listing() {
             assert_eq!(page.next.as_deref(), next, "{ending:?}");
             assert_eq!(page.complete, complete, "{ending:?}");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_token_without_truncation_cannot_end_a_listing_or_decide_a_destination() {
+    for ending in [
+        "<NextContinuationToken>1</NextContinuationToken>",
+        "<IsTruncated>false</IsTruncated><NextContinuationToken>1</NextContinuationToken>",
+    ] {
+        let served = Served::new(["p/a".to_owned(), "p/b".to_owned()], Some(ending));
+        let store = S3 {
+            client: served.client(),
+            bucket: "bucket".into(),
+            divides: false,
+        };
+        for result in [
+            store.first_key("p/").await,
+            store.page("p/", false, None, None).await,
+            engine::read(&store, "p/", true, None).await,
+        ] {
+            let error = result.err().expect("contradictory listing was accepted");
+            assert!(
+                format!("{error:#}").contains("incomplete S3 listing"),
+                "{ending:?}: {error:#}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_full_first_page_cannot_hide_the_next_key() {
+    for count in [999, 1000, 1001, 2001] {
+        let keys = (0..count).map(|i| format!("p/k{i:04}")).collect::<Vec<_>>();
+        let served = Served::new(keys.iter().cloned(), None);
+        let store = S3 {
+            client: served.client(),
+            bucket: "bucket".into(),
+            divides: false,
+        };
+        let mut listed = Vec::new();
+        engine::enumerate_prefix(&store, "p/", 1, None, |entry| {
+            listed.push(entry.key);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(listed, keys);
+        if count <= 1000 {
+            continue;
+        }
+        let served = Served::new(
+            keys,
+            Some("<IsTruncated>false</IsTruncated><NextContinuationToken>1000</NextContinuationToken>"),
+        );
+        let broken = S3 {
+            client: served.client(),
+            ..store
+        };
+        let error = engine::enumerate_prefix(&broken, "p/", 1, None, |_| {
+            panic!("consumed the contradictory first page")
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("incomplete S3 listing"));
     }
 }
 

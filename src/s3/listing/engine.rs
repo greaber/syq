@@ -589,7 +589,10 @@ async fn lookahead(
     let mut probe = query.to_owned();
     let mut parents = Vec::new();
     while prune.take_probe() {
-        let page = read(store, &probe, true, None).await?;
+        let page = match read(store, &probe, true, None).await {
+            Err(error) if error.is::<super::ConflictingToken>() => break,
+            result => result?,
+        };
         let (pruned, included): (Vec<_>, Vec<_>) = page
             .prefixes
             .into_iter()
