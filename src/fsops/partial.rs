@@ -766,14 +766,6 @@ impl FsOps {
         Ok(())
     }
 
-    /// An unreadable directory cannot prove that a new file has no donor.
-    pub(super) fn may_have_partials(&self, target: &RootedTarget) -> bool {
-        self.descriptor_session
-            .partials
-            .contains(target)
-            .unwrap_or(true)
-    }
-
     pub(super) fn candidate_partials(&self, target: &RootedTarget) -> Vec<PathBytes> {
         self.descriptor_session
             .partials
@@ -1819,7 +1811,8 @@ impl FsOps {
                 destination_fs.file_system_type,
                 size,
             )
-            && (inplace || replace_partial || !self.may_have_partials(&target));
+            // An unlistable parent cannot rule out a resumable partial.
+            && (inplace || replace_partial || self.descriptor_session.partials.contains(&target)==Some(false));
         let use_userspace_fallback = cross_fs
             || self.sparse
             || use_sequential_nfs_fallback

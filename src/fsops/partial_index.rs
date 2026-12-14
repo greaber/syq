@@ -46,6 +46,10 @@ struct Cache {
     scans: usize,
 }
 
+// Discovery, preparation, comparison and cleanup can all consult a
+// listing before the next directory gets a turn.
+const ACTIVE_LOOKUPS: u64 = 4 * PARTIAL_DIRECTORY_CACHE_MAX as u64;
+
 impl Cache {
     fn listing(&mut self, key: &Directory) -> Listing {
         self.lookups += 1;
@@ -60,14 +64,22 @@ impl Cache {
             return entry.listing.clone();
         }
         if self.directories.len() == PARTIAL_DIRECTORY_CACHE_MAX {
-            let oldest = self
+            // Evict idle listings first. When all are active, the most
+            // recent directory has just had a turn. In a cycle of 65
+            // directories, evicting the oldest would miss on every file.
+            let (victim, _) = self
                 .directories
                 .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .unwrap()
-                .0
-                .clone();
-            self.directories.remove(&oldest);
+                .min_by_key(|(_, entry)| {
+                    let age = self.lookups - entry.last_used;
+                    (
+                        entry.listing.get().is_none(),
+                        (age <= ACTIVE_LOOKUPS).then_some(age),
+                    )
+                })
+                .unwrap();
+            let victim = victim.clone();
+            self.directories.remove(&victim);
         }
         let listing = Listing::default();
         self.directories.insert(
@@ -106,8 +118,7 @@ impl Cache {
         // lookup into a full directory read and sort.
         if self.names() > PARTIAL_CACHE_NAMES {
             self.directories.retain(|_, entry| {
-                self.lookups - entry.last_used <= PARTIAL_DIRECTORY_CACHE_MAX as u64
-                    || entry.listing.get().is_none()
+                self.lookups - entry.last_used <= ACTIVE_LOOKUPS || entry.listing.get().is_none()
             });
         }
     }

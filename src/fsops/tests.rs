@@ -5569,7 +5569,10 @@ fn partial_cache_evicts_directories_without_truncating_discovery() {
         let absent = ops
             .destination_mutation_target(format!("{n}/absent").as_bytes())
             .unwrap();
-        assert!(!ops.may_have_partials(&absent));
+        assert_eq!(
+            ops.descriptor_session.partials.contains(&absent),
+            Some(false)
+        );
         for i in 0..n {
             let target = ops
                 .destination_mutation_target(format!("{n}/f{i}").as_bytes())
@@ -5580,13 +5583,52 @@ fn partial_cache_evicts_directories_without_truncating_discovery() {
             );
         }
         // Idle large listings should have been reclaimed after moving on.
-        for _ in 0..=PARTIAL_DIRECTORY_CACHE_MAX * 2 {
-            assert!(!ops.may_have_partials(&absent));
+        for _ in 0..=PARTIAL_DIRECTORY_CACHE_MAX * 8 {
+            assert_eq!(
+                ops.descriptor_session.partials.contains(&absent),
+                Some(false)
+            );
         }
         let (directories, cached) = ops.descriptor_session.partials.size();
         assert!(cached <= PARTIAL_CACHE_NAMES.max(n));
         if n > PARTIAL_CACHE_NAMES {
             assert_eq!(directories, 1);
+        }
+    }
+}
+
+#[test]
+fn cycling_past_the_directory_bound_preserves_hits() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let capacity = PARTIAL_DIRECTORY_CACHE_MAX;
+    for i in 0..=2 * capacity {
+        let path = dir.path().join(i.to_string());
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join(".file.syq-tmp.abcdefghijklmnop"), []).unwrap();
+    }
+    for count in [capacity - 1, capacity, capacity + 1, 2 * capacity + 1] {
+        let ops = destination_ops(dir.path());
+        let partials = &ops.descriptor_session.partials;
+        let targets = (0..count)
+            .map(|i| {
+                ops.destination_mutation_target(format!("{i}/file").as_bytes())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        for pass in 0..8 {
+            for target in &targets {
+                // Discovery, preparation and publication for each file.
+                assert_eq!(partials.contains(target), Some(true));
+                assert_eq!(partials.names(target).unwrap().len(), 1);
+                assert_eq!(partials.remove(target, |_| false), Some(true));
+            }
+            assert_eq!(partials.size().0, count.min(capacity));
+            let misses = count.saturating_sub(capacity);
+            assert!(
+                partials.scans() <= count + pass * (2 * misses),
+                "{count} directories, pass {pass}: {} scans",
+                partials.scans()
+            );
         }
     }
 }
@@ -5682,7 +5724,7 @@ fn failed_directory_discovery_is_unknown_and_retried() {
     fs::create_dir(dir.path().join("later")).unwrap();
     let target = ops.destination_mutation_target(b"later/name").unwrap();
     fs::remove_dir(dir.path().join("later")).unwrap();
-    assert!(ops.may_have_partials(&target));
+    assert_eq!(ops.descriptor_session.partials.contains(&target), None);
     assert_eq!(ops.descriptor_session.partials.size(), (0, 0));
     fs::create_dir(dir.path().join("later")).unwrap();
     fs::write(
@@ -5730,7 +5772,7 @@ fn workers_share_complete_partial_lists_and_forget_only_removed_names() {
         [b".foo.syq-tmp.ponmlkjihgfedcba".to_vec()]
     );
     assert_eq!(partials.remove(&target, |_| true), Some(false));
-    assert!(!owner.may_have_partials(&target));
+    assert_eq!(partials.contains(&target), Some(false));
     // A different session still sees the two names left in this fixture.
     assert_eq!(FsOps::new().candidate_partials(&target).len(), 2);
 }
