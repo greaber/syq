@@ -78,6 +78,7 @@ struct PipelineState {
     peer: Option<Arc<Mutex<PipelineState>>>,
     peer_sent_at_receive: Vec<usize>,
     synchronous: bool,
+    fail_send: Option<usize>,
     fail_receive: Option<usize>,
     gate_changes: Vec<(usize, Arc<Gate>, usize)>,
     steal_on_receive: Option<Arc<Sched>>,
@@ -349,6 +350,10 @@ impl Conn for PipelineConn {
     }
     fn send(&mut self, request: Request) -> Result<()> {
         let mut state = self.0.lock().unwrap();
+        anyhow::ensure!(
+            state.fail_send != Some(state.requests.len()),
+            "injected send failure"
+        );
         if let Some(size) = state.auto_small_size {
             let response = match &request {
                 Request::ConfigureHashing(_) => {
@@ -3936,17 +3941,31 @@ fn equality_windows_cover_the_file_once_and_respect_explicit_settings() {
     for (size, parallel, lengths) in [
         (64 * M - 1, false, vec![4 * M, 60 * M - 1]),
         (64 * M, false, vec![4 * M, 60 * M]),
-        (64 * M + 1, true, vec![4 * M, 4 * M + 1, 56 * M]),
-        (200 * M, true, vec![4 * M, 4 * M, 64 * M, 64 * M, 64 * M]),
+        (64 * M + 1, true, vec![4 * M, 4 * M + 1, 32 * M, 24 * M]),
+        (72 * M - 1, true, vec![4 * M, 8 * M - 1, 32 * M, 28 * M]),
+        (72 * M, true, vec![4 * M, 4 * M, 32 * M, 32 * M]),
+        (72 * M + 1, true, vec![4 * M, 4 * M + 1, 32 * M, 32 * M]),
+        (76 * M - 1, true, vec![4 * M, 8 * M - 1, 32 * M, 32 * M]),
+        (76 * M, true, vec![4 * M, 4 * M, 32 * M, 32 * M, 4 * M]),
+        (
+            76 * M + 1,
+            true,
+            vec![4 * M, 4 * M + 1, 32 * M, 32 * M, 4 * M],
+        ),
+        (
+            200 * M,
+            true,
+            vec![4 * M, 4 * M, 32 * M, 32 * M, 64 * M, 64 * M],
+        ),
         (
             204 * M - 1,
             true,
-            vec![4 * M, 8 * M - 1, 64 * M, 64 * M, 64 * M],
+            vec![4 * M, 8 * M - 1, 32 * M, 32 * M, 64 * M, 64 * M],
         ),
         (
             204 * M,
             true,
-            vec![4 * M, 4 * M, 64 * M, 64 * M, 64 * M, 4 * M],
+            vec![4 * M, 4 * M, 32 * M, 32 * M, 64 * M, 64 * M, 4 * M],
         ),
     ] {
         for mode in [
@@ -4066,7 +4085,7 @@ fn equality_windows_drain_both_endpoints_on_mismatch_or_error() {
             4
         };
         for i in 0..issued {
-            let hashes = vec![[0; 32]; if i < 2 { 1 } else { 16 }];
+            let hashes = vec![[0; 32]; if i < 2 { 1 } else { 8 }];
             let mut other = hashes.clone();
             if matches!(
                 (i, failure),
@@ -4114,6 +4133,60 @@ fn equality_windows_drain_both_endpoints_on_mismatch_or_error() {
             assert!(
                 state.replies.is_empty() && state.deferred.is_empty() && state.arrived.is_empty()
             );
+        }
+    }
+}
+
+#[test]
+fn equality_windows_drain_prior_requests_on_either_send_failure() {
+    // Every send for these windows can fail, including a failure to issue
+    // the source request after the destination has accepted its half.
+    let size = 200 << 20;
+    for defers in [false, true] {
+        for source in [false, true] {
+            for fail in 0..6 {
+                let (sched, _, job) = pipeline_ranges(&[(0, size)]);
+                let src = Arc::new(Mutex::new(PipelineState {
+                    synchronous: !defers,
+                    defers,
+                    fail_send: source.then_some(fail),
+                    ..Default::default()
+                }));
+                let dst = Arc::new(Mutex::new(PipelineState {
+                    fail_send: (!source).then_some(fail),
+                    ..Default::default()
+                }));
+                let mut worker = pipeline_worker(&sched, &src, &dst, true);
+                Arc::get_mut(&mut worker.opts).unwrap().block = 4 << 20;
+                for (i, n) in [1, 1, 8, 8, 16, 16].into_iter().enumerate() {
+                    let hashes = vec![[1; 32]; n];
+                    if i < fail {
+                        src.lock()
+                            .unwrap()
+                            .replies
+                            .push_back(Response::Hashes(hashes.clone()));
+                    }
+                    if i < fail + usize::from(source) {
+                        dst.lock().unwrap().replies.push_back(Response::HeldHashes {
+                            hashes,
+                            len: size,
+                            refused: None,
+                        });
+                    }
+                }
+                let err = worker.matches_final_windows(&job).unwrap_err();
+                assert!(err.to_string().contains("injected send failure"), "{err:#}");
+                for (state, n) in [(&src, fail), (&dst, fail + usize::from(source))] {
+                    let state = state.lock().unwrap();
+                    assert_eq!(state.received, n);
+                    assert_eq!(state.requests.len(), n);
+                    assert!(
+                        state.replies.is_empty()
+                            && state.deferred.is_empty()
+                            && state.arrived.is_empty()
+                    );
+                }
+            }
         }
     }
 }

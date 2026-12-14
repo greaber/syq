@@ -2068,9 +2068,20 @@ impl Worker {
         if !self.equal_windows(job, ends, overlap)? {
             return Ok(false);
         }
-        let middle = (first..end)
-            .step_by(window as usize)
-            .map(|off| (off, window.min(end - off)));
+        // Start the pipeline with two halves of one window. An edit
+        // just past the first block then costs at most the same interior
+        // reads as a sequential probe. Once moving, use full windows to
+        // keep the number of round trips down for a long match.
+        let half = (window / 2 / block).max(1) * block;
+        let middle = (first..end).step_by(window as usize).flat_map(|off| {
+            let len = window.min(end - off);
+            let n = if overlap && off == first {
+                len.min(half)
+            } else {
+                len
+            };
+            std::iter::once((off, n)).chain((n < len).then_some((off + n, len - n)))
+        });
         self.equal_windows(job, middle, overlap)
     }
 
