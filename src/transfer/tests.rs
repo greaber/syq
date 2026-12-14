@@ -593,6 +593,7 @@ fn pipeline_worker(
         allow_sequential_nfs_fallback: false,
         src_remote: false,
         dst_remote: true,
+        restricted_source: false,
         restricted_receiver: false,
         own_links: false,
         skips_unmet_conditions: false,
@@ -6003,6 +6004,11 @@ impl Conn for QueuingSource {
     fn send(&mut self, mut request: Request) -> Result<()> {
         // Its files are read by path, as no source roots are registered.
         match &mut request {
+            Request::ReadSmallBatch(reads) => {
+                for read in reads {
+                    read.source = None;
+                }
+            }
             Request::ReadDifferingBatch { reads, .. }
             | Request::ReadCompactDifferingBatch { reads, .. } => {
                 for read in reads {
@@ -6212,6 +6218,117 @@ fn edited_jobs(
     }
     sched.scan_done();
     sched
+}
+
+#[test]
+fn an_approved_pull_needs_only_one_payload_allowance() {
+    use std::os::unix::fs::MetadataExt;
+    let block = 4 << 20;
+    for (size, compact, inplace, longer, checksum) in [
+        (8 << 20, true, false, false, false),
+        (8 << 20, true, true, false, false),
+        (8 << 20, true, true, true, false),
+        (8 << 20, false, false, false, true),
+        (20 << 20, false, false, false, false),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("source/file");
+        let target = root.join("target/file");
+        let change = if size > 16 << 20 { 0 } else { size - (2 << 20) };
+        let sched = differing_jobs(root, &[("file", size, change..size)]);
+        let (reference, answer) =
+            crate::restricted::source::approved_file(&source, size as u64, block);
+        let inode = std::fs::metadata(&target).unwrap().ino();
+        {
+            let mut jobs = sched.jobs.lock().unwrap();
+            jobs[0].edit_paths(|paths| paths.source = reference);
+            jobs[0].inplace = inplace;
+            if longer {
+                let mut existing = jobs[0].entry.to_entry();
+                existing.size += 1;
+                existing.ino = inode;
+                existing.dev = std::fs::metadata(&target).unwrap().dev();
+                existing.nlink = 1;
+                std::fs::File::options()
+                    .write(true)
+                    .open(&target)
+                    .unwrap()
+                    .set_len(existing.size)
+                    .unwrap();
+                jobs.set_destination(0, existing);
+            }
+        }
+        let unused = Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.block = block;
+        opts.src_remote = true;
+        opts.dst_remote = false;
+        opts.restricted_source = true;
+        opts.hash_policy.transfer_integrity = true;
+        opts.inplace = inplace;
+        opts.inplace_update = inplace;
+        if checksum {
+            opts.checksum = true;
+            opts.transfer_strategy = crate::cli::TransferStrategy::WholeFile;
+        }
+        if compact {
+            opts.capacity
+                .set(crate::resources::Capacity::estimate(128 << 20, u64::MAX))
+                .unwrap();
+        }
+        worker.src = Box::new(AnsweringConn {
+            answer,
+            replies: Default::default(),
+        });
+        let mut ops = crate::fsops::FsOps::test_destination(&root.join("target"));
+        worker.dst = Box::new(AnsweringConn {
+            answer: move |request: Request| ops.handle(&request),
+            replies: Default::default(),
+        });
+        run_workers(&sched, vec![worker]);
+        if inplace {
+            assert_eq!(std::fs::metadata(&target).unwrap().ino(), inode);
+        }
+        assert!(std::fs::read(&target).unwrap() == std::fs::read(&source).unwrap());
+    }
+}
+
+#[test]
+fn an_unreadable_basis_still_allows_compact_in_place_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("source/file");
+    let target = root.join("target/file");
+    let size = (1 << 20) + 1;
+    let sched = differing_jobs(root, &[("file", size, 0..size)]);
+    sched.jobs.lock().unwrap()[0].inplace = true;
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o200)).unwrap();
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.block = 4 << 20;
+    opts.inplace = true;
+    opts.inplace_update = true;
+    opts.capacity
+        .set(crate::resources::Capacity::estimate(128 << 20, u64::MAX))
+        .unwrap();
+    worker.src = Box::new(QueuingSource {
+        ops: crate::fsops::FsOps::new(),
+        replies: Default::default(),
+        in_process: false,
+        most: Default::default(),
+    });
+    let mut ops = crate::fsops::FsOps::test_destination(&root.join("target"));
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request: Request| ops.handle(&request),
+        replies: Default::default(),
+    });
+    run_workers(&sched, vec![worker]);
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(std::fs::read(target).unwrap() == std::fs::read(source).unwrap());
 }
 
 #[test]

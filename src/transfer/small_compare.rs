@@ -306,6 +306,21 @@ impl Worker {
                 && existing.is_some_and(|existing| existing.size() == job.entry.size))
     }
 
+    /// An approved source charges the entire grouped comparison, even
+    /// when a changed file needs another request for its data. Use the
+    /// authorized per-file hashes before spending that allowance instead.
+    fn needs_separate_source_read(&self, job: &WorkerJob) -> bool {
+        let inline = if self.compact_windows {
+            COMPACT_PATCH_BYTES
+        } else {
+            crate::proto::MAX_DIFFERING_FILE_BYTES
+        };
+        (self.opts.restricted_source
+            && (job.entry.size > inline
+                || (!self.opts.reuses_blocks() && self.hashes_destination(job))))
+            || (job.inplace && job.entry.size > inline && !self.hashes_destination(job))
+    }
+
     /// The largest file `--in-place=update` writes in place to compare in
     /// groups.
     pub(super) fn in_place_group_limit(&self) -> u64 {
@@ -532,7 +547,9 @@ impl Worker {
                                 path: job.dst(),
                                 // A file updated in place without comparing
                                 // its blocks is only looked at.
-                                len: if self.hashes_destination(job) {
+                                len: if self.hashes_destination(job)
+                                    && !self.needs_separate_source_read(job)
+                                {
                                     job.entry.size
                                 } else {
                                     0
@@ -1227,6 +1244,22 @@ impl Worker {
                     // decides whether the file is unchanged. A file updated
                     // in place without comparing it is sent whole.
                     let compare_only = !self.opts.reuses_blocks() && self.hashes_destination(job);
+                    if self.needs_separate_source_read(job) {
+                        if basis.is_some() && self.hashes_destination(job) {
+                            outcomes[i] = Some(Compared::ComparePerFile);
+                        }
+                        continue;
+                    }
+                    // If the destination cannot be read, repeating the
+                    // comparison individually would fail. Allow the usual
+                    // whole replacement for a write-only file.
+                    if job.inplace
+                        && self.compact_windows
+                        && basis.is_none()
+                        && job.entry.size > COMPACT_PATCH_BYTES
+                    {
+                        continue;
+                    }
                     reads.push(DifferingRead {
                         path: job.src(),
                         source: self.source_reference(job),

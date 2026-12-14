@@ -295,6 +295,7 @@ pub struct Opts {
     pub allow_sequential_nfs_fallback: bool,
     pub src_remote: bool,
     pub dst_remote: bool,
+    pub restricted_source: bool,
     pub restricted_receiver: bool,
     /// The copy keeps existing files and copies hard links: a new name goes
     /// only to a file the copy created (`Request::ConfigurePreservation`).
@@ -3016,6 +3017,7 @@ fn run_transfer(
             || args.transfer.connections == 1,
         src_remote: src_ep.is_remote(),
         dst_remote: dst_ep.is_remote(),
+        restricted_source: matches!(&src_ep, Endpoint::Remote(spec) if spec.restricted_grant.is_some()),
         restricted_receiver: args.receiver.restricted_grant.is_some(),
         own_links: args.hardlinks
             && args.ignore_existing

@@ -87,6 +87,31 @@ impl Fixture {
     }
 }
 
+/// A real approved source with exactly one file's worth of payload.
+/// Return its registered selection for the worker's planned source.
+pub(crate) fn approved_file(
+    path: &Path,
+    bytes: u64,
+    block: u64,
+) -> (RegisteredPath, impl FnMut(Request) -> Response + Send) {
+    let mut approval = policy(path);
+    approval.hashing.transfer_integrity = true;
+    approval.limits.max_file_bytes = bytes;
+    approval.limits.max_total_bytes = bytes;
+    approval.limits.hash_block_bytes = block;
+    let mut fixture = Fixture::new(approval);
+    let worker = fixture.worker();
+    (fixture.source(), move |request| {
+        let _keep_open = &fixture.control;
+        worker
+            .authorize(&request)
+            .expect("a single copy must fit its byte allowance");
+        let response = fixture.ops.handle(&request);
+        fixture.authority.check_response(&response).unwrap();
+        response
+    })
+}
+
 fn read(source: Option<RegisteredPath>, len: u32) -> Request {
     Request::ReadRange {
         path: b"/untrusted/display/path".to_vec(),

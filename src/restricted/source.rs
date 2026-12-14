@@ -895,3 +895,5 @@ impl Drop for SourceConnection {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::approved_file;
