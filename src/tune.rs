@@ -319,7 +319,9 @@ mod integration_tests {
                 key.network = Some("earlier network".into());
             }
             writer.context(&key);
-            for workers in [4, 8] {
+            // Give each count a qualifying measurement so the change
+            // of transport or network alone excludes this comparison.
+            for workers in [4, 4, 8, 8] {
                 writer.event(
                     "observation",
                     json!({"active":workers,"seconds":2.5,"rate":100,"usable":true}),
