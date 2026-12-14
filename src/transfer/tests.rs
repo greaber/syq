@@ -664,8 +664,13 @@ fn compact_group_limits_follow_active_workers_and_fit_in_place() {
     assert_eq!(worker.in_place_group_limit(), MAX_DIFFERING_FILE_BYTES);
     worker.gate = Gate::new(2);
     assert!(worker.compact_windows());
-    assert_eq!(worker.in_place_group_limit(), COMPACT_PATCH_BYTES);
     let compact = worker.compare_group_limits();
+    assert_eq!(
+        worker.in_place_group_limit(),
+        compact.0.min(MAX_DIFFERING_FILE_BYTES)
+    );
+    Arc::get_mut(&mut worker.opts).unwrap().same_host = true;
+    assert_eq!(worker.in_place_group_limit(), COMPACT_PATCH_BYTES);
     assert_eq!(compact.1, COMPACT_PATCH_BYTES);
     assert_eq!(
         compact.0,
@@ -5992,7 +5997,8 @@ impl Conn for QueuingSource {
     fn send(&mut self, mut request: Request) -> Result<()> {
         // Its files are read by path, as no source roots are registered.
         match &mut request {
-            Request::ReadDifferingBatch { reads, .. } => {
+            Request::ReadDifferingBatch { reads, .. }
+            | Request::ReadCompactDifferingBatch { reads, .. } => {
                 for read in reads {
                     read.source = None;
                 }
@@ -6200,6 +6206,72 @@ fn edited_jobs(
     }
     sched.scan_done();
     sched
+}
+
+#[test]
+fn compact_in_place_edits_compare_by_changed_size_and_never_stream() {
+    use std::os::unix::fs::MetadataExt;
+    let mib = crate::proto::COMPACT_PATCH_BYTES as usize;
+    for changed in [mib - 1, mib, mib + 1] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let root = temp.path();
+        let path = root.join("target/file");
+        let size = mib + changed;
+        let sched = differing_jobs(root, &[("file", size, mib..size)]);
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        sched.jobs.lock().unwrap()[0].inplace = true;
+        let unused = Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.inplace = true;
+        opts.inplace_update = true;
+        opts.block = mib as u64;
+        opts.capacity
+            .set(crate::resources::Capacity::estimate(128 << 20, u64::MAX))
+            .unwrap();
+        let mut ops = crate::fsops::FsOps::test_destination(&root.join("target"));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        worker.dst = Box::new(AnsweringConn {
+            answer: move |request: Request| {
+                let response = ops.handle(&request);
+                log.lock().unwrap().push(request);
+                response
+            },
+            replies: Default::default(),
+        });
+        worker.src = Box::new(QueuingSource {
+            ops: crate::fsops::FsOps::new(),
+            replies: Default::default(),
+            in_process: false,
+            most: Default::default(),
+        });
+        run_workers(&sched, vec![worker]);
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        assert!(std::fs::read(path).unwrap() == std::fs::read(root.join("source/file")).unwrap());
+        let requests = requests.lock().unwrap();
+        let grouped = crate::identity::supports_capacity() && changed <= mib;
+        assert_eq!(
+            requests
+                .iter()
+                .any(|r| matches!(r, Request::PatchSmallBatch(_))),
+            grouped,
+            "changed={changed}"
+        );
+        assert!(!requests
+            .iter()
+            .any(|r| matches!(r, Request::PatchBegin { .. })));
+        if !grouped {
+            let writes = requests.iter().filter_map(|r| match r {
+                Request::WriteRange { off, data, .. } => {
+                    assert!(*off >= mib as u64, "unchanged prefix was rewritten");
+                    Some(data.len())
+                }
+                _ => None,
+            });
+            assert_eq!(writes.sum::<usize>(), changed);
+        }
+    }
 }
 
 #[test]

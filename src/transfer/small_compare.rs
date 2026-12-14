@@ -50,8 +50,9 @@
 //! groups in flight, as the per-file path publishes nothing after an abort.
 //!
 //! Under `--in-place=update`, an existing file the copy updates in place
-//! goes through the same groups, up to `IN_PLACE_MAX_FILE`, so that its
-//! patch is never streamed. Its patch asks the receiver to write the new
+//! goes through the same groups, up to `IN_PLACE_MAX_FILE`. If its edit
+//! exceeds the inline budget it returns to individual comparison. It is
+//! never streamed. Its patch asks the receiver to write the new
 //! blocks into the file where it can vouch for it, judged as it writes
 //! (`SmallPatch::update_in_place`). The receiver otherwise publishes the
 //! patch through a stage, as for any replaced file, and says why; the file
@@ -124,9 +125,8 @@ const _: () = assert!(COMPARE_GROUP_BYTES <= crate::proto::MAX_READ_BYTES);
 /// edit then costs this much, not a whole default comparison block.
 const PATCH_BLOCK: u64 = crate::proto::MIN_HASH_BLOCK_BYTES;
 /// Files up to this size that `--in-place=update` updates in place are
-/// compared and patched in groups: no more of one differs than a patch of
-/// a batch carries, so it is never streamed. A larger one takes the
-/// per-file path.
+/// compared in groups. An in-place edit must fit the current inline
+/// budget to be written in a group. Larger edits take the per-file path.
 const IN_PLACE_MAX_FILE: u64 = crate::proto::MAX_DIFFERING_FILE_BYTES;
 
 /// What comparing one file decided.
@@ -147,8 +147,8 @@ pub(super) enum Compared {
     },
     /// The source changed after it was planned, to this or nothing.
     SourceChanged(Option<Entry>),
-    /// Earlier runs left partial copies: resume from them per file.
-    ResumePartial,
+    /// Compare individually, retaining block reuse and partial recovery.
+    ComparePerFile,
     /// The file could not be compared or patched: replace it whole.
     Differs,
     /// The destination no longer met the patch's target condition, as when
@@ -309,8 +309,9 @@ impl Worker {
     /// The largest file `--in-place=update` writes in place to compare in
     /// groups.
     pub(super) fn in_place_group_limit(&self) -> u64 {
-        // In-place patches must fit a single response.
-        if self.compact_windows() {
+        // An edit can fit in a compact reply even when the file does
+        // not. Without a comparison we already know its full size.
+        if self.compact_windows() && !self.opts.reuses_blocks() && !self.opts.checksum {
             COMPACT_PATCH_BYTES
         } else {
             self.compare_group_limits().0.min(IN_PLACE_MAX_FILE)
@@ -394,8 +395,8 @@ impl Worker {
                     drop(jobs);
                     self.sched.requeue(i);
                 }
-                Some(Compared::ResumePartial) => {
-                    self.sched.jobs.lock().unwrap()[i].resume_partial = true;
+                Some(Compared::ComparePerFile) => {
+                    self.sched.jobs.lock().unwrap()[i].compare_per_file = true;
                     self.sched.requeue(i);
                 }
                 Some(Compared::SourceChanged(now)) => {
@@ -1210,7 +1211,7 @@ impl Worker {
                     let job = &jobs[i];
                     let (expected, basis) = match existing {
                         Ok(ExistingHashes { partials: true, .. }) => {
-                            outcomes[i] = Some(Compared::ResumePartial);
+                            outcomes[i] = Some(Compared::ComparePerFile);
                             continue;
                         }
                         Ok(ExistingHashes {
@@ -1287,13 +1288,17 @@ impl Worker {
                         continue;
                     }
                     // The source sends none of a file of which more differs
-                    // than one patch carries: its patch is streamed. A file
-                    // updated in place is never that large.
+                    // than one patch carries. A staged patch can stream,
+                    // but an in-place update must keep its comparison
+                    // and write only the blocks that changed.
                     let streamed = !compare_only && data.is_empty() && matching.contains(&false);
                     if matching.len() as u64 != job.entry.size.div_ceil(block)
                         || (compare_only && matching.iter().any(|same| !same))
-                        || (streamed && job.inplace)
                     {
+                        continue;
+                    }
+                    if streamed && job.inplace {
+                        outcomes[i] = Some(Compared::ComparePerFile);
                         continue;
                     }
                     let Some(reuse) = matching
@@ -1466,7 +1471,7 @@ impl Worker {
                 self.file_error(idx, ChangeFailed::replying("update in place", error))
             }
             Compared::SourceChanged(_)
-            | Compared::ResumePartial
+            | Compared::ComparePerFile
             | Compared::Differs
             | Compared::StaleCondition => unreachable!("these files are requeued"),
             Compared::Completed => unreachable!("this file is complete"),

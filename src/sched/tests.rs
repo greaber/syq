@@ -6,7 +6,7 @@ pub(crate) fn test_job(name: &[u8], size: u64) -> FileJob {
             compare_ranges: false,
             compare_final: false,
             compared: false,
-            resume_partial: false,
+            compare_per_file: false,
             replace: false,
             recompared: 0,
             paths: JobPaths::new(
@@ -244,7 +244,7 @@ fn jobs_preserve_indexes_snapshots_retries_and_release_capacity() {
                 compare_ranges: false,
                 compare_final: false,
                 compared: false,
-                resume_partial: false,
+                compare_per_file: false,
                 replace: false,
                 recompared: 0,
                 paths: JobPaths::new(

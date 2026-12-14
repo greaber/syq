@@ -756,7 +756,7 @@ impl Worker {
     }
 
     fn inspects_destination(&self, job: &FileJobData) -> bool {
-        job.resume_partial
+        job.compare_per_file
             || self.opts.protects_existing_contents()
             || (self.opts.hardlinks && job.entry.nlink > 1)
     }
@@ -1628,7 +1628,7 @@ impl Worker {
             }
 
             if opts.snapshots.enabled()
-                && !job.resume_partial
+                && !job.compare_per_file
                 && !self.sched.is_aborted()
                 && opts.expected_hashes_for(&job).is_none()
                 && !matches!(
