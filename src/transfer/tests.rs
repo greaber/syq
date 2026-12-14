@@ -4119,6 +4119,42 @@ fn equality_windows_drain_both_endpoints_on_mismatch_or_error() {
 }
 
 #[test]
+fn equality_windows_do_not_discard_a_tail_error_on_an_unchanged_source() {
+    let size = (68 << 20) + 1;
+    let (sched, _, job) = pipeline_ranges(&[(0, size)]);
+    let src = Arc::new(Mutex::new(PipelineState {
+        defers: true,
+        replies: [
+            Response::Hashes(vec![[1; 32]]),
+            Response::Err("tail read failed".into()),
+            Response::Stats(vec![Some(job.entry.to_entry())]),
+        ]
+        .into(),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        replies: [1, 2]
+            .into_iter()
+            .map(|n| Response::HeldHashes {
+                hashes: vec![[2; 32]; n],
+                len: size,
+                refused: None,
+            })
+            .collect(),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    Arc::get_mut(&mut worker.opts).unwrap().block = 4 << 20;
+    let error = worker.matches_final_windows(&job).unwrap_err();
+    assert!(error.to_string().contains("tail read failed"));
+    assert!(matches!(
+        src.lock().unwrap().requests.last(),
+        Some(Request::StatMany { .. })
+    ));
+    assert_eq!(dst.lock().unwrap().received, 2);
+}
+
+#[test]
 fn comparing_pull_pipelines_remote_reads_with_a_synchronous_destination() {
     for final_basis in [false, true] {
         for depth in [1, 4] {

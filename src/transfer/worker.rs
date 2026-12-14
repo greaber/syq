@@ -2043,6 +2043,12 @@ impl Worker {
         if size == 0 {
             return Ok(true);
         }
+        #[cfg(debug_assertions)]
+        crate::fsops::test_race_barrier(
+            "SYQ_TEST_EQUALITY_READY_FILE",
+            "SYQ_TEST_EQUALITY_CONTINUE_FILE",
+            "equality check",
+        )?;
         let window = (64 << 20) / block * block;
         let overlap = self.opts.adaptive_ranges()
             && self.dst.supports_request_pipelining()
@@ -2118,14 +2124,14 @@ impl Worker {
                 Some(pair)
             };
             if let Some((bytes, reply)) = ready {
-                matched = self.equal_window_reply(job, bytes, reply);
+                matched = self.equal_window_reply(job, bytes, reply, false);
             }
             if failed || !matches!(matched, Ok(true)) {
                 break;
             }
         }
         if let Some((bytes, reply)) = pending {
-            let last = self.equal_window_reply(job, bytes, reply);
+            let last = self.equal_window_reply(job, bytes, reply, true);
             matched = matched.and_then(|prior| last.map(|same| prior && same));
         }
         matched
@@ -2136,13 +2142,31 @@ impl Worker {
         job: &WorkerJob,
         len: u64,
         source: Result<crate::conn::PendingReply>,
+        speculative: bool,
     ) -> Result<bool> {
         // Drain both endpoints even when one reports an ordinary file error.
         let source = source.and_then(|pending| self.src.take_reply(pending));
         let destination = self.dst.recv();
-        let source = Self::hashes(ok(source?, "hash equality window")?)?;
+        let source = source?;
         let (destination, held_len, _) =
             Self::destination_hashes(ok(destination?, "hash retained equality window")?)?;
+        // A short hash is valid only at the source's current EOF. Growth
+        // since scanning can invalidate our early tail request, even for
+        // a file whose first block already differs. Confirm growth before
+        // leaving the copy to staged comparison and its normal bounded retry.
+        if speculative
+            && !len.is_multiple_of(self.opts.block)
+            && matches!(source, Response::Err(_) | Response::EndpointError(_))
+        {
+            let now = super::publication::source_recheck_reply(
+                self.src
+                    .call(super::publication::source_recheck_request(job))?,
+            )?;
+            if now.is_some_and(|entry| entry.kind == Kind::File && entry.size > job.entry.size) {
+                return Ok(false);
+            }
+        }
+        let source = Self::hashes(ok(source, "hash equality window")?)?;
         Ok(held_len == Some(job.entry.size)
             && source.len() as u64 == len.div_ceil(self.opts.block)
             && source == destination)

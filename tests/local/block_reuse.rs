@@ -1729,6 +1729,56 @@ fn pipeline_equality_probe_spans_windows_and_handles_late_difference() {
     }
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn remote_equality_retries_when_the_source_grows_before_the_tail_check() {
+    const M: usize = 1 << 20;
+    for pull in [false, true] {
+        let t = Tmp::new();
+        let mut source = vec![b'a'; 68 * M + 1];
+        write(&t.path("dst"), &source);
+        source[0] = b'b';
+        write(&t.path("src"), &source);
+        set_mtime(&t.path("dst"), 1);
+        let mut src = t.s("src");
+        let mut dst = t.s("dst");
+        if pull {
+            src.insert_str(0, "fake:");
+        } else {
+            dst.insert_str(0, "fake:");
+        }
+        let (ready, continuation) = (t.path("ready"), t.path("continue"));
+        let mut child = remote_syq_command(
+            &t,
+            &fake_rsh(&t),
+            &[
+                "-a",
+                "--rsync-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--syq-no-bootstrap",
+                &src,
+                &dst,
+            ],
+        )
+        .env("SYQ_TEST_EQUALITY_READY_FILE", &ready)
+        .env("SYQ_TEST_EQUALITY_CONTINUE_FILE", &continuation)
+        .start()
+        .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "the start of equality comparison");
+        OpenOptions::new()
+            .append(true)
+            .open(t.path("src"))
+            .unwrap()
+            .write_all(b"more")
+            .unwrap();
+        source.extend_from_slice(b"more");
+        release_confinement_barrier(&continuation);
+        assert!(child.wait().unwrap().success(), "pull={pull}");
+        assert!(read(&t.path("dst")) == source);
+        assert!(partial_files(&t.0).is_empty());
+    }
+}
+
 #[test]
 fn remote_equality_checks_the_tail_before_reading_the_middle() {
     use std::os::unix::fs::FileExt as _;
@@ -1771,15 +1821,18 @@ fn remote_equality_checks_the_tail_before_reading_the_middle() {
         .unwrap();
         assert_output_ok(&out);
         assert!(read(&t.path("dst")) == source);
-        let hashes = fs::read_to_string(t.path("hashes")).unwrap();
-        assert_eq!(
-            hashes.lines().collect::<Vec<_>>(),
-            [
-                format!("hash 0 {}", 4 * M),
-                format!("hash {} {}", 64 * M, 4 * M + 1)
-            ],
-            "pull={pull}"
-        );
+        #[cfg(debug_assertions)]
+        {
+            let hashes = fs::read_to_string(t.path("hashes")).unwrap();
+            assert_eq!(
+                hashes.lines().collect::<Vec<_>>(),
+                [
+                    format!("hash 0 {}", 4 * M),
+                    format!("hash {} {}", 64 * M, 4 * M + 1)
+                ],
+                "pull={pull}"
+            );
+        }
         assert_eq!(tuning_observed(&out)["range_requests"], 1);
         assert!(partial_files(&t.0).is_empty());
     }
