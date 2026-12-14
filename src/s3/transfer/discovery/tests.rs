@@ -770,6 +770,28 @@ async fn listing_never_starts_at_a_key_too_long_for_s3() {
 }
 
 #[tokio::test]
+async fn a_page_without_a_confirmed_end_keeps_individual_checks() {
+    struct Incomplete(bool);
+    impl Store for Incomplete {
+        fn ordered(&self) -> bool {
+            self.0
+        }
+        fn divides(&self) -> bool {
+            self.0
+        }
+        async fn page(&self, _: &str, _: bool, _: Option<&str>, _: Option<&str>) -> Result<Page> {
+            Ok(Page::default())
+        }
+    }
+    for ordered in [false, true] {
+        let keys = Keys::new(["p/a".into(), "p/b".into()].into_iter());
+        let segments = vec![Segment::whole("p/".to_owned(), &keys)];
+        let decisions = discover_segments(&Incomplete(ordered), segments, keys).await;
+        assert_eq!(decisions, [Listed::Unknown; 2], "ordered={ordered}");
+    }
+}
+
+#[tokio::test]
 async fn directory_bucket_needs_the_whole_listing() {
     let existing: Vec<_> = (0..1500).map(|f| format!("data/f{f:04}")).collect();
     let mut bucket = Bucket::new(existing.clone());

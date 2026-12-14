@@ -151,7 +151,10 @@ async fn execute(
                     (page, gap)
                 }),
             }
-            .ok();
+            .ok()
+            // An undecided last page can leave keys beyond the last
+            // child. Keep listing the original part in that case.
+            .filter(|(page, _)| page.ensure_decided().is_ok());
             return Ok(Done::Children {
                 walk,
                 part,

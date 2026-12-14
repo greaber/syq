@@ -1594,9 +1594,12 @@ fn serve(
             } else {
                 ""
             };
-            let listing = format!(
-                "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
-            );
+            let ending = if fault.ends_with("-undecided") {
+                ""
+            } else {
+                "<IsTruncated>false</IsTruncated>"
+            };
+            let listing = format!("<ListBucketResult>{ending}{contents}</ListBucketResult>");
             reply(&mut socket, 200, &[], listing.as_bytes(), false);
             return;
         }
@@ -6027,6 +6030,22 @@ fn upload_to_empty_destination(
     let puts = if writes { files } else { 0 };
     let heads = server.requests.load(Ordering::Relaxed) - lists - puts;
     (lists, heads)
+}
+
+#[test]
+fn s3_upload_keeps_head_checks_when_the_last_page_is_undecided() {
+    // Exercise both the single-key probe and a plan large enough to list
+    // the whole destination before relying on its absence.
+    for files in [64, 1000] {
+        let (lists, heads) = upload_to_empty_destination(
+            "empty-destination-undecided",
+            "bucket",
+            files,
+            &["--if-exists=error", "--dry-run"],
+        );
+        assert!(lists > 0);
+        assert_eq!(heads, files);
+    }
 }
 
 #[test]

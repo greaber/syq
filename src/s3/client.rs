@@ -1235,14 +1235,25 @@ pub(super) async fn list_one(
         .map_err(listing_failure)
 }
 
+/// Whether one listing request of a prefix, made without a start or
+/// continuation, shows it holds no object at all. Every key beneath it is
+/// then absent, whatever order the store lists in. An empty page that is
+/// truncated, which a directory bucket may return, shows nothing.
+pub(super) fn shows_empty(
+    page: &aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
+) -> bool {
+    page.contents().is_empty()
+        && page.common_prefixes().is_empty()
+        && page.is_truncated() == Some(false)
+        && page.next_continuation_token().is_none()
+}
+
 /// Existence needs only one object, regardless of the size of the prefix.
 pub(super) async fn prefix_exists(client: &Client, bucket: &str, prefix: &str) -> Result<bool> {
     let output = list_one(client, bucket, prefix).await?;
     anyhow::ensure!(
-        !output.contents().is_empty()
-            || (output.is_truncated() != Some(true)
-                && output.next_continuation_token().is_none_or(str::is_empty)),
-        "S3 existence listing was truncated without an object"
+        !output.contents().is_empty() || shows_empty(&output),
+        "incomplete S3 existence listing without an object"
     );
     Ok(!output.contents().is_empty())
 }

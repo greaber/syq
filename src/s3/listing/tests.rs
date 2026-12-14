@@ -1239,8 +1239,68 @@ async fn incomplete_delimiter_lookahead_keeps_the_flat_continuation() {
 }
 
 #[tokio::test]
-async fn existence_cannot_use_an_empty_page_with_a_continuation_as_absence() {
+async fn undecided_children_cannot_hide_keys_after_an_excluded_subtree() {
+    struct Children {
+        flat: Memory,
+        probes: Cell<usize>,
+    }
+    impl Store for Children {
+        fn divides(&self) -> bool {
+            true
+        }
+        async fn page(
+            &self,
+            prefix: &str,
+            delimiter: bool,
+            token: Option<&str>,
+            start_after: Option<&str>,
+        ) -> Result<Page> {
+            let mut page = self
+                .flat
+                .page(prefix, delimiter, token, start_after)
+                .await?;
+            if delimiter && prefix == "p/" {
+                self.probes.set(self.probes.get() + 1);
+                assert!(page.next.is_none());
+                page.entries.clear();
+                page.complete = false;
+            }
+            Ok(page)
+        }
+    }
+    let store = Children {
+        flat: Memory::new(
+            (0..4000)
+                .map(|i| format!("p/a/k{i:04}"))
+                .chain(["p/b/ignore".to_owned(), "p/keep".to_owned()]),
+        ),
+        probes: Cell::new(0),
+    };
+    let prune = engine::Prune {
+        subtree: &|key, _| key.starts_with("p/b/").then_some("p/b".len()),
+        probes: 1.into(),
+    };
+    let mut keys = Vec::new();
+    engine::enumerate_prefix(&store, "p/", 4, Some(&prune), |entry| {
+        if !entry.key.starts_with("p/b/") {
+            keys.push(entry.key);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(store.probes.get() > 0);
+    keys.sort_unstable();
+    assert_eq!(keys.last().unwrap(), "p/keep");
+    assert_eq!(keys.len(), 4001);
+}
+
+#[tokio::test]
+async fn existence_cannot_use_an_undecided_empty_page_as_absence() {
     for ending in [
+        "",
+        "<NextContinuationToken></NextContinuationToken>",
+        "<IsTruncated>false</IsTruncated><NextContinuationToken></NextContinuationToken>",
         "<NextContinuationToken>1</NextContinuationToken>",
         "<IsTruncated>false</IsTruncated><NextContinuationToken>1</NextContinuationToken>",
         "<IsTruncated>true</IsTruncated><NextContinuationToken>1</NextContinuationToken>",
