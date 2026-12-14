@@ -1730,6 +1730,62 @@ fn pipeline_equality_probe_spans_windows_and_handles_late_difference() {
 }
 
 #[test]
+fn remote_equality_checks_the_tail_before_reading_the_middle() {
+    use std::os::unix::fs::FileExt as _;
+    const M: usize = 1 << 20;
+    let source = vec![b'a'; 68 * M + 1];
+    for pull in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("src"), &source);
+        write(&t.path("dst"), &source);
+        OpenOptions::new()
+            .write(true)
+            .open(t.path("dst"))
+            .unwrap()
+            .write_all_at(b"x", (68 * M) as u64)
+            .unwrap();
+        set_mtime(&t.path("dst"), 1);
+        let mut src = t.s("src");
+        let mut dst = t.s("dst");
+        if pull {
+            src.insert_str(0, "fake:");
+        } else {
+            dst.insert_str(0, "fake:");
+        }
+        let out = remote_syq_command(
+            &t,
+            &fake_rsh(&t),
+            &[
+                "-a",
+                "--rsync-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--syq-no-bootstrap",
+                &src,
+                &dst,
+            ],
+        )
+        .env("SYQ_DEBUG", "1")
+        .env("SYQ_TEST_BASIS_HASH_EVENTS", t.path("hashes"))
+        .env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1")
+        .run()
+        .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst")) == source);
+        let hashes = fs::read_to_string(t.path("hashes")).unwrap();
+        assert_eq!(
+            hashes.lines().collect::<Vec<_>>(),
+            [
+                format!("hash 0 {}", 4 * M),
+                format!("hash {} {}", 64 * M, 4 * M + 1)
+            ],
+            "pull={pull}"
+        );
+        assert_eq!(tuning_observed(&out)["range_requests"], 1);
+        assert!(partial_files(&t.0).is_empty());
+    }
+}
+
+#[test]
 fn stale_partial_does_not_replace_an_identical_final_with_different_metadata() {
     for capped_pull in [false, true] {
         for donor_len in [5, 8 << 20] {

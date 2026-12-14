@@ -2037,18 +2037,53 @@ impl Worker {
 
     /// Read-only equality probe. On a difference, discard the comparison and
     /// restart the normal staged pipeline; no prefix bytes are trusted or reused.
-    fn matches_final_windows(&mut self, job: &WorkerJob) -> Result<bool> {
+    pub(super) fn matches_final_windows(&mut self, job: &WorkerJob) -> Result<bool> {
         let block = self.opts.block;
-        // Start with one block so pervasive differences are cheap to detect,
-        // then amortize RPC overhead with bounded windows for matching files.
+        let size = job.entry.size;
+        if size == 0 {
+            return Ok(true);
+        }
         let window = (64 << 20) / block * block;
-        let mut off = 0;
-        while off < job.entry.size {
-            let len = (if off == 0 { block } else { window }).min(job.entry.size - off);
+        let overlap = self.opts.adaptive_ranges()
+            && self.dst.supports_request_pipelining()
+            && size > 64 << 20
+            && size > 2 * block;
+
+        // A change near EOF otherwise costs a read of the entire file before
+        // staged comparison starts again at zero. Probe both ends in one
+        // round trip. Keep a final short block with its neighbour.
+        let first = block.min(size);
+        let end = if overlap {
+            (size - block) / block * block
+        } else {
+            size
+        };
+        let ends = std::iter::once((0, first)).chain(overlap.then_some((end, size - end)));
+        if !self.equal_windows(job, ends, overlap)? {
+            return Ok(false);
+        }
+        let middle = (first..end)
+            .step_by(window as usize)
+            .map(|off| (off, window.min(end - off)));
+        self.equal_windows(job, middle, overlap)
+    }
+
+    /// Keep at most one more bounded hash window in progress while checking a
+    /// reply. After a difference or an error, drain any pair already issued.
+    fn equal_windows(
+        &mut self,
+        job: &WorkerJob,
+        windows: impl Iterator<Item = (u64, u64)>,
+        overlap: bool,
+    ) -> Result<bool> {
+        let block = self.opts.block;
+        let mut matched = Ok(true);
+        let mut pending = None;
+        for (off, len) in windows {
             // Send the destination request first: a local source hashes in
             // place during `send`, and the destination is always a separate
             // process, so this order lets both hashes run concurrently.
-            self.dst.send(Request::HashAndHold {
+            if let Err(error) = self.dst.send(Request::HashAndHold {
                 off,
                 path: job.dst(),
                 copy_id: self.copy_id(),
@@ -2060,8 +2095,11 @@ impl Worker {
                 } else {
                     None
                 },
-            })?;
-            self.src.send(Request::HashBlocks {
+            }) {
+                matched = Err(error);
+                break;
+            }
+            let source = self.src.send_pending(Request::HashBlocks {
                 off,
                 path: job.src(),
                 source: self.source_reference(job),
@@ -2070,23 +2108,44 @@ impl Worker {
                 block,
                 len,
                 attempt: job.attempt,
-            })?;
-            // Drain both endpoints even when one reports an ordinary file error.
-            let source = self.src.recv();
-            let destination = self.dst.recv();
-            let source = Self::hashes(ok(source?, "hash equality window")?)?;
-            let (destination, held_len) =
-                Self::destination_hashes(ok(destination?, "hash retained equality window")?)
-                    .map(|(hashes, len, _)| (hashes, len))?;
-            if held_len != Some(job.entry.size)
-                || source.len() as u64 != len.div_ceil(block)
-                || source != destination
-            {
-                return Ok(false);
+            });
+            // The destination still owes a reply if the source send failed.
+            let failed = source.is_err();
+            let pair = (len, source);
+            let ready = if overlap {
+                pending.replace(pair)
+            } else {
+                Some(pair)
+            };
+            if let Some((bytes, reply)) = ready {
+                matched = self.equal_window_reply(job, bytes, reply);
             }
-            off += len;
+            if failed || !matches!(matched, Ok(true)) {
+                break;
+            }
         }
-        Ok(true)
+        if let Some((bytes, reply)) = pending {
+            let last = self.equal_window_reply(job, bytes, reply);
+            matched = matched.and_then(|prior| last.map(|same| prior && same));
+        }
+        matched
+    }
+
+    fn equal_window_reply(
+        &mut self,
+        job: &WorkerJob,
+        len: u64,
+        source: Result<crate::conn::PendingReply>,
+    ) -> Result<bool> {
+        // Drain both endpoints even when one reports an ordinary file error.
+        let source = source.and_then(|pending| self.src.take_reply(pending));
+        let destination = self.dst.recv();
+        let source = Self::hashes(ok(source?, "hash equality window")?)?;
+        let (destination, held_len, _) =
+            Self::destination_hashes(ok(destination?, "hash retained equality window")?)?;
+        Ok(held_len == Some(job.entry.size)
+            && source.len() as u64 == len.div_ceil(self.opts.block)
+            && source == destination)
     }
 
     fn bandwidth_limited_remote_source(&self) -> bool {
