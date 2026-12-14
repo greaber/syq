@@ -5582,17 +5582,28 @@ fn partial_cache_evicts_directories_without_truncating_discovery() {
                 [format!("{n}/.f{i}.syq-tmp.abcdefghijklmnop").into_bytes()]
             );
         }
-        // Idle large listings should have been reclaimed after moving on.
-        for _ in 0..=PARTIAL_DIRECTORY_CACHE_MAX * 8 {
+        // Move on to other directories. Repeated lookups in the same
+        // directory do not tell us that a neighbouring listing is idle.
+        for other in 0..PARTIAL_DIRECTORY_CACHE_MAX * 2 {
+            let path = format!("empty-{n}-{other}");
+            fs::create_dir(dir.path().join(&path)).unwrap();
+            let missing = ops
+                .destination_mutation_target(format!("{path}/absent").as_bytes())
+                .unwrap();
+            assert_eq!(
+                ops.descriptor_session.partials.contains(&missing),
+                Some(false)
+            );
             assert_eq!(
                 ops.descriptor_session.partials.contains(&absent),
                 Some(false)
             );
         }
         let (directories, cached) = ops.descriptor_session.partials.size();
+        assert!(directories <= PARTIAL_DIRECTORY_CACHE_MAX);
         assert!(cached <= PARTIAL_CACHE_NAMES.max(n));
         if n > PARTIAL_CACHE_NAMES {
-            assert_eq!(directories, 1);
+            assert_eq!(cached, n);
         }
     }
 }
@@ -5601,12 +5612,21 @@ fn partial_cache_evicts_directories_without_truncating_discovery() {
 fn cycling_past_the_directory_bound_preserves_hits() {
     let dir = crate::test_support::tempdir().unwrap();
     let capacity = PARTIAL_DIRECTORY_CACHE_MAX;
-    for i in 0..=2 * capacity {
+    for i in 0..=4 * capacity {
         let path = dir.path().join(i.to_string());
         fs::create_dir(&path).unwrap();
         fs::write(path.join(".file.syq-tmp.abcdefghijklmnop"), []).unwrap();
     }
-    for count in [capacity - 1, capacity, capacity + 1, 2 * capacity + 1] {
+    for count in [
+        capacity - 1,
+        capacity,
+        capacity + 1,
+        88,
+        2 * capacity - 1,
+        2 * capacity,
+        2 * capacity + 1,
+        4 * capacity + 1,
+    ] {
         let ops = destination_ops(dir.path());
         let partials = &ops.descriptor_session.partials;
         let targets = (0..count)
@@ -5624,8 +5644,10 @@ fn cycling_past_the_directory_bound_preserves_hits() {
             }
             assert_eq!(partials.size().0, count.min(capacity));
             let misses = count.saturating_sub(capacity);
+            // Even well past twice the capacity, demand real hits.
+            let budget = (2 * misses).min(count - capacity / 4);
             assert!(
-                partials.scans() <= count + pass * (2 * misses),
+                partials.scans() <= count + pass * budget,
                 "{count} directories, pass {pass}: {} scans",
                 partials.scans()
             );
@@ -5657,6 +5679,13 @@ fn interleaving_large_directories_scans_each_only_once() {
                 .destination_mutation_target(format!("{n}/f{i}").as_bytes())
                 .unwrap();
             assert_eq!(partials.contains(&target), Some(i < n));
+            if i == 0 {
+                // A worker comparing several groups of neighbours in
+                // this directory must not age out another worker's scan.
+                for _ in 0..1025 {
+                    assert_eq!(partials.contains(&target), Some(true));
+                }
+            }
             if i < n {
                 assert_eq!(partials.remove(&target, |_| true), Some(false));
             }

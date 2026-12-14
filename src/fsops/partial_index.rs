@@ -2,6 +2,7 @@
 //! A lookup is only a hint. Reading or removing a candidate still goes
 //! through the caller's root, writer checks and file validation.
 use super::*;
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 type Directory = (RootIdentity, RelativePath);
@@ -36,48 +37,84 @@ fn scan(root: &Root, directory: &RelativePath) -> Result<Vec<Name>> {
 struct Cached {
     listing: Listing,
     last_used: u64,
+    last_scan: usize,
 }
 
 #[derive(Default)]
 struct Cache {
     directories: HashMap<Directory, Cached>,
-    lookups: u64,
-    #[cfg(test)]
+    clock: u64,
     scans: usize,
 }
 
-// Discovery, preparation, comparison and cleanup can all consult a
-// listing before the next directory gets a turn.
-const ACTIVE_LOOKUPS: u64 = 4 * PARTIAL_DIRECTORY_CACHE_MAX as u64;
+// Rotate an idle entry after a cache's worth of new scans. When the
+// listings are large, reclaim them sooner, one per eight new scans.
+// A batch of lookups in a single directory never forces reclamation.
+const LARGE_LISTING_TURN: usize = 8;
 
 impl Cache {
     fn listing(&mut self, key: &Directory) -> Listing {
-        self.lookups += 1;
-        if self
-            .lookups
-            .is_multiple_of(PARTIAL_DIRECTORY_CACHE_MAX as u64)
-        {
-            self.trim();
-        }
+        self.clock += 1;
         if let Some(entry) = self.directories.get_mut(key) {
-            entry.last_used = self.lookups;
+            entry.last_used = self.clock;
+            entry.last_scan = self.scans;
             return entry.listing.clone();
         }
-        if self.directories.len() == PARTIAL_DIRECTORY_CACHE_MAX {
-            // Evict idle listings first. When all are active, the most
-            // recent directory has just had a turn. In a cycle of 65
-            // directories, evicting the oldest would miss on every file.
-            let (victim, _) = self
-                .directories
+        self.scans += 1;
+        let full = self.directories.len() == PARTIAL_DIRECTORY_CACHE_MAX;
+        let large =
+            self.scans.is_multiple_of(LARGE_LISTING_TURN) && self.names() > PARTIAL_CACHE_NAMES;
+        let turn = if large {
+            LARGE_LISTING_TURN
+        } else {
+            PARTIAL_DIRECTORY_CACHE_MAX
+        };
+        // Periodically rotate an idle listing so that old directories
+        // cannot stay pinned through a long run of misses. Above the name
+        // budget reclaim memory from the largest idle listing first.
+        let idle = if self.scans.is_multiple_of(turn) {
+            self.directories
                 .iter()
-                .min_by_key(|(_, entry)| {
-                    let age = self.lookups - entry.last_used;
+                .filter(|(_, entry)| self.scans - entry.last_scan > turn)
+                .filter_map(|(key, entry)| {
+                    let names = entry.listing.get()?.as_ref()?.len();
+                    Some((key, entry, if large { names } else { 0 }))
+                })
+                // Break equal-cost ties independently of scan order. Even
+                // periodic oldest-first eviction can synchronize with a
+                // long cycle and always remove the next directory needed.
+                .max_by_key(|(_, entry, names)| {
                     (
-                        entry.listing.get().is_none(),
-                        (age <= ACTIVE_LOOKUPS).then_some(age),
+                        *names,
+                        self.directories
+                            .hasher()
+                            .hash_one((self.scans, entry.last_used)),
                     )
                 })
-                .unwrap();
+                .map(|(key, _, _)| key)
+        } else {
+            None
+        };
+        // Jobs from different directories deliberately alternate. Always
+        // dropping the oldest would remove the next directory in the cycle.
+        // Reuse a recently served slot, giving workers still on the latest
+        // scan an intervening turn. Prefer any completed scan to a pending one.
+        let victim = idle.or_else(|| {
+            if !full {
+                return None;
+            }
+            self.directories
+                .iter()
+                .max_by_key(|(_, entry)| {
+                    (
+                        entry.listing.get().is_some(),
+                        self.scans - entry.last_scan > 1,
+                        entry.last_used,
+                    )
+                })
+                .map(|(key, _)| key)
+        });
+        if let Some(victim) = victim {
             let victim = victim.clone();
             self.directories.remove(&victim);
         }
@@ -86,40 +123,27 @@ impl Cache {
             key.clone(),
             Cached {
                 listing: listing.clone(),
-                last_used: self.lookups,
+                last_used: self.clock,
+                last_scan: self.scans,
             },
         );
-        #[cfg(test)]
-        {
-            self.scans += 1;
-        }
         listing
     }
 
     fn finished(&mut self, key: &Directory, listing: &Listing) {
         // A slow scan can outlive eviction or a fresh scan of the same path.
-        if listing.get().unwrap().is_none() {
-            if self
-                .directories
-                .get(key)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.listing, listing))
-            {
-                self.directories.remove(key);
-            }
-        } else {
-            self.trim();
+        let Some(entry) = self.directories.get_mut(key) else {
+            return;
+        };
+        if !Arc::ptr_eq(&entry.listing, listing) {
+            return;
         }
-    }
-
-    fn trim(&mut self) {
-        // Equal-sized jobs from different directories deliberately alternate.
-        // Give a complete scan a turn through the cache before reclaiming it.
-        // Evicting a busy directory on a neighbouring scan would turn every
-        // lookup into a full directory read and sort.
-        if self.names() > PARTIAL_CACHE_NAMES {
-            self.directories.retain(|_, entry| {
-                self.lookups - entry.last_used <= ACTIVE_LOOKUPS || entry.listing.get().is_none()
-            });
+        if listing.get().unwrap().is_none() {
+            self.directories.remove(key);
+        } else {
+            self.clock += 1;
+            entry.last_used = self.clock;
+            entry.last_scan = self.scans;
         }
     }
 
@@ -209,5 +233,68 @@ impl PartialDirectories {
     pub(super) fn size(&self) -> (usize, usize) {
         let cache = self.0.lock().unwrap();
         (cache.directories.len(), cache.names())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn directory(n: usize) -> Directory {
+        (
+            RootIdentity { dev: 1, ino: 2 },
+            RelativePath::new(n.to_string().as_bytes()).unwrap(),
+        )
+    }
+
+    fn complete(cache: &mut Cache, key: &Directory, count: usize) {
+        let listing = cache.listing(key);
+        if listing.get().is_none() {
+            let names = (0..count)
+                .map(|_| Name {
+                    bytes: Box::default(),
+                    removed: false.into(),
+                })
+                .collect();
+            assert!(listing.set(Some(names)).is_ok());
+            cache.finished(key, &listing);
+        }
+    }
+
+    #[test]
+    fn an_in_flight_partial_scan_gets_a_turn_after_completion() {
+        let mut cache = Cache::default();
+        let slow = directory(0);
+        let listing = cache.listing(&slow);
+        for n in 1..=PARTIAL_DIRECTORY_CACHE_MAX * 2 {
+            complete(&mut cache, &directory(n), 257);
+        }
+        assert!(listing.set(Some(Vec::new())).is_ok());
+        cache.finished(&slow, &listing);
+        assert_eq!(cache.directories[&slow].last_scan, cache.scans);
+        complete(&mut cache, &directory(1000), 257);
+        assert!(Arc::ptr_eq(&listing, &cache.listing(&slow)));
+    }
+
+    #[test]
+    fn missed_scans_leave_hits_on_both_sides_of_the_name_budget() {
+        // With equal-size directories the periodic eviction used to cycle
+        // through every slot before seeing any of the directories again.
+        let cycle = PARTIAL_DIRECTORY_CACHE_MAX * LARGE_LISTING_TURN;
+        for names in [255, 256, 257] {
+            for count in [88, 129, cycle - 1, cycle, cycle + 1] {
+                let mut cache = Cache::default();
+                for _ in 0..4 {
+                    for i in 0..count {
+                        complete(&mut cache, &directory(i), names);
+                    }
+                }
+                let hits = 4 * count - cache.scans;
+                assert!(
+                    hits >= PARTIAL_DIRECTORY_CACHE_MAX / 2,
+                    "{names} names, {count} directories, {hits} hits"
+                );
+            }
+        }
     }
 }
