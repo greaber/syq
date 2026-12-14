@@ -4996,6 +4996,19 @@ pub(super) fn preallocate_new_file_on(file: &File, dev: u64, size: u64) -> Resul
 
 #[cfg(target_os = "linux")]
 pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits) -> Result<()> {
+    preallocate(f, size, traits, false)
+}
+
+/// Reserve space before streaming a new file, but leave its logical length
+/// at the verified prefix that a reconnect can inspect.
+#[cfg(target_os = "linux")]
+pub(super) fn reserve_stream_space(file: &File, dev: u64, size: u64) -> Result<()> {
+    let traits = file_system_traits(file, file_system_key(file, dev));
+    preallocate(file, size, traits, true)
+}
+
+#[cfg(target_os = "linux")]
+fn preallocate(f: &File, size: u64, traits: FileSystemTraits, keep_size: bool) -> Result<()> {
     if size == 0 {
         return Ok(());
     }
@@ -5008,18 +5021,29 @@ pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits
     // Btrfs fallocate disables compression, even when explicitly requested.
     // Keep the logical sizing without reserving uncompressed physical extents.
     if traits.uses_btrfs_compression(f) {
+        if keep_size {
+            return Ok(());
+        }
         return f
             .set_len(size)
             .context("set compressed destination file length");
     }
     let length = libc::off_t::try_from(size).context("file is too large to preallocate")?;
-    match fallocate_at(f, 0, 0, length) {
-        Ok(()) => return Ok(()),
-        Err(error) if crate::sparse::extent_unsupported(&error) => {}
-        Err(error) => return Err(error).context("preallocate destination file"),
+    let mode = if keep_size {
+        libc::FALLOC_FL_KEEP_SIZE
+    } else {
+        0
+    };
+    match fallocate_at(f, mode, 0, length) {
+        Ok(()) => Ok(()),
+        Err(error) if crate::sparse::extent_unsupported(&error) => {
+            if !keep_size {
+                f.set_len(size)?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(error).context("preallocate destination file"),
     }
-    f.set_len(size)?;
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]

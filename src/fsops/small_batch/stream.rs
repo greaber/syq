@@ -278,7 +278,10 @@ impl FsOps {
         };
         // Keep a resumable file's length at its received prefix. A new
         // exclusive stage already starts empty.
-        if !seeded && !resumable {
+        if resumable {
+            #[cfg(target_os = "linux")]
+            reserve_stream_space(&stage.file, stage.created.dev(), patch.len)?;
+        } else if !seeded {
             stage.file.set_len(0)?;
             self.preallocate_stage(stage, patch.len)?;
         }

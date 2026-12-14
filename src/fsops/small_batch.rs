@@ -4721,6 +4721,51 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_stream_reserves_space_without_extending_its_prefix() {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let directory = temporary.path();
+        let mut ops = receiver(directory);
+        let len = RESUMABLE_PARTIAL_MIN;
+        let mut patch = requested(patch_from(
+            "file",
+            &vec![1; len as usize],
+            MIN_HASH_BLOCK_BYTES,
+            &ExistingHashes {
+                partials: false,
+                fingerprint: None,
+                hashes: Vec::new(),
+            },
+            ops.hash_policy.algorithm,
+        ));
+        patch.data.clear();
+        let begin = Request::PatchBegin {
+            patch: Box::new(patch),
+            data_len: len,
+            compared_in: NEW_FILE_STREAM,
+        };
+        let reply = without_space(|| ops.handle(&begin));
+        assert!(
+            matches!(&reply, Response::PatchedBatch(outcomes)
+            if outcomes[0].as_ref().is_err_and(|e| e.error.raw_os_error == Some(libc::ENOSPC))),
+            "{reply:?}"
+        );
+        ops.abandon_patch_stream();
+        assert!(sidecars(directory).is_empty());
+        for errno in [Some(libc::EOPNOTSUPP), None] {
+            super::super::partial::FALLOCATE_ERRNO.set(errno);
+            let reply = ops.handle(&begin);
+            super::super::partial::FALLOCATE_ERRNO.set(None);
+            assert!(matches!(reply, Response::Ok), "{reply:?}");
+            let paths = sidecars(directory);
+            assert_eq!(paths.len(), 1);
+            assert_eq!(fs::metadata(&paths[0]).unwrap().len(), 0);
+            ops.abandon_patch_stream();
+            assert!(sidecars(directory).is_empty());
+        }
+    }
+
     #[test]
     fn only_a_disconnected_new_file_leaves_a_resumable_prefix() {
         let minimum = RESUMABLE_PARTIAL_MIN as usize;
