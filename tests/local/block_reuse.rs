@@ -1729,6 +1729,176 @@ fn pipeline_equality_probe_spans_windows_and_handles_late_difference() {
     }
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn remote_equality_never_stages_the_scanned_length_after_confirmed_growth() {
+    // Replace a directory entry between scan and comparison. Restore it
+    // before publication, including its original mtime and inode.
+    const M: usize = 1 << 20;
+    for pull in [false, true] {
+        let t = Tmp::new();
+        fs::create_dir(t.path("src")).unwrap();
+        fs::create_dir(t.path("dst")).unwrap();
+        let mut bytes = vec![b'a'; 65 * M];
+        bytes[4 * M..].fill(b'x');
+        write(&t.path("src/file"), &bytes);
+        bytes[4 * M..].fill(b'y');
+        write(&t.path("dst/file"), &bytes);
+        set_mtime(&t.path("dst/file"), 1);
+        bytes.resize(66 * M, b'z');
+        bytes[4 * M..].fill(b'z');
+        write(&t.path("larger"), &bytes);
+        drop(bytes);
+        let mut src = t.s("src/");
+        let mut dst = t.s("dst/");
+        if pull {
+            src.insert_str(0, "fake:");
+        } else {
+            dst.insert_str(0, "fake:");
+        }
+        let mut child = remote_syq_command(
+            &t,
+            &fake_rsh(&t),
+            &[
+                "-a",
+                "--rsync-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--syq-no-bootstrap",
+                &src,
+                &dst,
+            ],
+        )
+        .env("SYQ_TEST_EQUALITY_READY_FILE", t.path("probe"))
+        .env("SYQ_TEST_EQUALITY_CONTINUE_FILE", t.path("compare"))
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", t.path("written"))
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", t.path("publish"))
+        .start()
+        .unwrap();
+        wait_for_confinement_marker(&mut child, &t.path("probe"), "the equality check");
+        fs::rename(t.path("src/file"), t.path("saved")).unwrap();
+        fs::rename(t.path("larger"), t.path("src/file")).unwrap();
+        release_confinement_barrier(&t.path("compare"));
+        wait_for_confinement_marker(&mut child, &t.path("written"), "the source recheck");
+        fs::rename(t.path("saved"), t.path("src/file")).unwrap();
+        release_confinement_barrier(&t.path("publish"));
+        assert!(child.wait().unwrap().success(), "pull={pull}");
+        assert!(
+            read(&t.path("dst/file")) == read(&t.path("src/file")),
+            "pull={pull}"
+        );
+        assert!(partial_files(&t.path("dst")).is_empty());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn remote_equality_retries_when_the_source_grows_before_the_tail_check() {
+    const M: usize = 1 << 20;
+    for pull in [false, true] {
+        let t = Tmp::new();
+        let mut source = vec![b'a'; 68 * M + 1];
+        write(&t.path("dst"), &source);
+        source[0] = b'b';
+        write(&t.path("src"), &source);
+        set_mtime(&t.path("dst"), 1);
+        let mut src = t.s("src");
+        let mut dst = t.s("dst");
+        if pull {
+            src.insert_str(0, "fake:");
+        } else {
+            dst.insert_str(0, "fake:");
+        }
+        let (ready, continuation) = (t.path("ready"), t.path("continue"));
+        let mut child = remote_syq_command(
+            &t,
+            &fake_rsh(&t),
+            &[
+                "-a",
+                "--rsync-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--syq-no-bootstrap",
+                &src,
+                &dst,
+            ],
+        )
+        .env("SYQ_TEST_EQUALITY_READY_FILE", &ready)
+        .env("SYQ_TEST_EQUALITY_CONTINUE_FILE", &continuation)
+        .start()
+        .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "the start of equality comparison");
+        OpenOptions::new()
+            .append(true)
+            .open(t.path("src"))
+            .unwrap()
+            .write_all(b"more")
+            .unwrap();
+        source.extend_from_slice(b"more");
+        release_confinement_barrier(&continuation);
+        assert!(child.wait().unwrap().success(), "pull={pull}");
+        assert!(read(&t.path("dst")) == source);
+        assert!(partial_files(&t.0).is_empty());
+    }
+}
+
+#[test]
+fn remote_equality_checks_the_tail_before_reading_the_middle() {
+    use std::os::unix::fs::FileExt as _;
+    const M: usize = 1 << 20;
+    let source = vec![b'a'; 68 * M + 1];
+    for pull in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("src"), &source);
+        write(&t.path("dst"), &source);
+        OpenOptions::new()
+            .write(true)
+            .open(t.path("dst"))
+            .unwrap()
+            .write_all_at(b"x", (68 * M) as u64)
+            .unwrap();
+        set_mtime(&t.path("dst"), 1);
+        let mut src = t.s("src");
+        let mut dst = t.s("dst");
+        if pull {
+            src.insert_str(0, "fake:");
+        } else {
+            dst.insert_str(0, "fake:");
+        }
+        let out = remote_syq_command(
+            &t,
+            &fake_rsh(&t),
+            &[
+                "-a",
+                "--rsync-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--syq-no-bootstrap",
+                &src,
+                &dst,
+            ],
+        )
+        .env("SYQ_DEBUG", "1")
+        .env("SYQ_TEST_BASIS_HASH_EVENTS", t.path("hashes"))
+        .env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1")
+        .run()
+        .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst")) == source);
+        #[cfg(debug_assertions)]
+        {
+            let hashes = fs::read_to_string(t.path("hashes")).unwrap();
+            assert_eq!(
+                hashes.lines().collect::<Vec<_>>(),
+                [
+                    format!("hash 0 {}", 4 * M),
+                    format!("hash {} {}", 64 * M, 4 * M + 1)
+                ],
+                "pull={pull}"
+            );
+        }
+        assert_eq!(tuning_observed(&out)["range_requests"], 1);
+        assert!(partial_files(&t.0).is_empty());
+    }
+}
+
 #[test]
 fn stale_partial_does_not_replace_an_identical_final_with_different_metadata() {
     for capped_pull in [false, true] {
