@@ -44,6 +44,7 @@ struct Cached {
 struct Cache {
     directories: HashMap<Directory, Cached>,
     clock: u64,
+    last_revisit: u64,
     scans: usize,
 }
 
@@ -56,6 +57,12 @@ impl Cache {
     fn listing(&mut self, key: &Directory) -> Listing {
         self.clock += 1;
         if let Some(entry) = self.directories.get_mut(key) {
+            // Several lookups in a row can all be for one file. Only
+            // returning after other activity shows a directory is in use
+            // across a walk, rather than part of a run of new scans.
+            if entry.last_used + 1 != self.clock {
+                self.last_revisit = self.clock;
+            }
             entry.last_used = self.clock;
             entry.last_scan = self.scans;
             return entry.listing.clone();
@@ -109,6 +116,9 @@ impl Cache {
                     (
                         entry.listing.get().is_some(),
                         self.scans - entry.last_scan > 1,
+                        // Let a group of new directories displace finished
+                        // ones before it starts evicting its own members.
+                        entry.last_used < self.last_revisit,
                         entry.last_used,
                     )
                 })
@@ -274,6 +284,35 @@ mod tests {
         assert_eq!(cache.directories[&slow].last_scan, cache.scans);
         complete(&mut cache, &directory(1000), 257);
         assert!(Arc::ptr_eq(&listing, &cache.listing(&slow)));
+    }
+
+    #[test]
+    fn workers_walking_on_to_new_directories_keep_active_listings() {
+        // Each group replaces the previous one. There is nothing to gain
+        // by keeping all the finished directories at the workers' expense.
+        for names in [1, 257] {
+            for width in [1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65] {
+                let mut cache = Cache::default();
+                let groups = (4 * PARTIAL_DIRECTORY_CACHE_MAX).div_ceil(width);
+                let mut worst = 0;
+                for group in 0..groups {
+                    let before = cache.scans;
+                    for turn in 0..20 {
+                        for i in 0..width {
+                            let index = group * width + (i + turn) % width;
+                            complete(&mut cache, &directory(index), names);
+                        }
+                    }
+                    worst = worst.max(cache.scans - before);
+                }
+                let directories = groups * width;
+                assert!(
+                    cache.scans <= 3 * directories && worst <= 5 * width,
+                    "{width} active, {names} names, {} scans for {directories}, worst {worst}",
+                    cache.scans
+                );
+            }
+        }
     }
 
     #[test]
