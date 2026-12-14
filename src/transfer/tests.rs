@@ -676,14 +676,9 @@ fn compact_group_limits_follow_active_workers_and_fit_in_place() {
     Arc::get_mut(&mut worker.opts).unwrap().same_host = true;
     assert_eq!(worker.in_place_group_limit(), COMPACT_PATCH_BYTES);
     assert_eq!(compact.1, COMPACT_PATCH_BYTES);
-    assert_eq!(
-        compact.0,
-        if crate::identity::supports_capacity() {
-            normal.0
-        } else {
-            COMPACT_PATCH_BYTES
-        }
-    );
+    // An older helper uses a single ordinary reply, still comparing
+    // every file needed for the write-only replacement fallback.
+    assert_eq!(compact.0, normal.0);
     worker.gate = Gate::new(1);
     // Retiring peers cannot widen the pending read of this group.
     assert_eq!(worker.compare_group_limits(), compact);
@@ -6296,6 +6291,80 @@ fn an_approved_pull_needs_only_one_payload_allowance() {
 }
 
 #[test]
+fn approved_in_place_updates_send_only_the_changed_blocks_under_pressure() {
+    use std::os::unix::fs::MetadataExt;
+    let size = 16 << 20;
+    let block = 64 << 10;
+    for pull in [true, false] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("source/file");
+        let target = root.join("target/file");
+        // Seventeen edits cover all four ordinary range blocks.
+        let ranges = (0..17)
+            .map(|i| (15 * i * block)..(15 * i + 1) * block)
+            .collect();
+        let sched = edited_jobs(root, &[("file", size, ranges)]);
+        let inode = std::fs::metadata(&target).unwrap().ino();
+        sched.jobs.lock().unwrap()[0].inplace = true;
+        let unused = Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.block = 4 << 20;
+        opts.src_remote = pull;
+        opts.dst_remote = !pull;
+        opts.restricted_source = pull;
+        opts.restricted_receiver = !pull;
+        opts.hash_policy.transfer_integrity = true;
+        opts.inplace = true;
+        opts.inplace_update = true;
+        opts.capacity
+            .set(crate::resources::Capacity::estimate(128 << 20, u64::MAX))
+            .unwrap();
+        if pull {
+            let (reference, answer) =
+                crate::restricted::source::approved_file(&source, size as u64, opts.block);
+            sched.jobs.lock().unwrap()[0].edit_paths(|paths| paths.source = reference);
+            worker.src = Box::new(AnsweringConn {
+                answer,
+                replies: Default::default(),
+            });
+        } else {
+            worker.src = Box::new(QueuingSource {
+                ops: crate::fsops::FsOps::new(),
+                replies: Default::default(),
+                in_process: true,
+                most: Default::default(),
+            });
+        }
+        let mut ops = crate::fsops::FsOps::test_destination(&root.join("target"));
+        let sent = Arc::new(AtomicU64::new(0));
+        let counted = sent.clone();
+        worker.dst = Box::new(AnsweringConn {
+            answer: move |request: Request| {
+                if let Request::PatchSmallBatch(patches) = &request {
+                    for patch in patches {
+                        counted.fetch_add(patch.data.len() as u64, Relaxed);
+                    }
+                }
+                ops.handle(&request)
+            },
+            replies: Default::default(),
+        });
+        let progress = worker.progress.clone();
+        run_workers(&sched, vec![worker]);
+        assert_eq!(std::fs::metadata(&target).unwrap().ino(), inode);
+        assert!(std::fs::read(&target).unwrap() == std::fs::read(&source).unwrap());
+        assert_eq!(
+            progress.bytes_done.load(Relaxed),
+            (17 * block) as u64,
+            "pull={pull}"
+        );
+        assert_eq!(sent.load(Relaxed), (17 * block) as u64);
+    }
+}
+
+#[test]
 fn an_unreadable_basis_still_allows_compact_in_place_replacement() {
     use std::os::unix::fs::PermissionsExt;
     let temp = crate::test_support::tempdir().unwrap();
@@ -6329,6 +6398,86 @@ fn an_unreadable_basis_still_allows_compact_in_place_replacement() {
     run_workers(&sched, vec![worker]);
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(std::fs::read(target).unwrap() == std::fs::read(source).unwrap());
+}
+
+#[test]
+fn a_confirmed_in_place_failure_survives_the_next_stream_disconnect() {
+    if !crate::identity::supports_capacity() {
+        return; // The released protocol sends these in a single inline reply.
+    }
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path();
+    let files = [
+        ("first", 4 << 20, 0..2 << 20),
+        ("second", 4 << 20, 0..2 << 20),
+    ];
+    let sched = differing_jobs(root, &files);
+    for i in 0..files.len() {
+        sched.jobs.lock().unwrap()[i].inplace = true;
+    }
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    worker.fast_batch_files = files.len();
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.inplace = true;
+    opts.inplace_update = true;
+    opts.block = 4 << 20;
+    opts.capacity
+        .set(crate::resources::Capacity::estimate(128 << 20, u64::MAX))
+        .unwrap();
+    let connect_source = || {
+        Box::new(QueuingSource {
+            ops: crate::fsops::FsOps::new(),
+            replies: Default::default(),
+            in_process: false,
+            most: Default::default(),
+        })
+    };
+    let mut receiver = crate::fsops::FsOps::test_destination(&root.join("target"));
+    let first = root.join("target/first");
+    let mut destination = FailingConn::new(Box::new(AnsweringConn {
+        answer: move |request: Request| {
+            if matches!(request, Request::PatchEnd { commit: true }) {
+                receiver.abandon_patch_stream();
+                std::fs::write(&first, b"partial write").unwrap();
+                return Response::PatchedBatch(vec![Err(crate::proto::SmallPatchError {
+                    error: "failed after writing".into(),
+                    matched: false,
+                    stale_condition: false,
+                    written: true,
+                })]);
+            }
+            receiver.handle(&request)
+        },
+        replies: Default::default(),
+    }));
+    // Two pieces of the first file were acknowledged. Lose the connection
+    // sending the first piece of the next, after the failed commit reply.
+    destination.fail_piece = Some(3);
+    worker.src = connect_source();
+    worker.dst = Box::new(destination);
+    let error = worker.process_item(sched.next()).unwrap_err();
+    assert!(
+        error.to_string().contains("injected connection failure"),
+        "{error:#}"
+    );
+    assert!(worker.transport_dead());
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 0);
+    assert_eq!(read(root, "target/first"), b"partial write");
+
+    let mut receiver = crate::fsops::FsOps::test_destination(&root.join("target"));
+    worker.src = connect_source();
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request: Request| receiver.handle(&request),
+        replies: Default::default(),
+    });
+    worker.process_item(sched.next()).unwrap();
+    assert!(sched.finished());
+    assert_eq!(read(root, "target/first"), b"partial write");
+    assert!(read(root, "target/second") == read(root, "source/second"));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 1);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 2 << 20);
+    assert_eq!(worker.progress.errors.load(Relaxed), 1);
 }
 
 #[test]
@@ -6415,7 +6564,7 @@ fn compact_in_place_edits_keep_their_comparison_across_the_inline_limit() {
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
         assert!(std::fs::read(path).unwrap() == std::fs::read(root.join("source/file")).unwrap());
         let requests = requests.lock().unwrap();
-        let grouped = crate::identity::supports_capacity() && changed <= mib;
+        let grouped = !crate::identity::supports_capacity() || changed <= mib;
         assert_eq!(
             requests
                 .iter()
@@ -6446,15 +6595,18 @@ fn compact_in_place_edits_keep_their_comparison_across_the_inline_limit() {
                 .iter()
                 .any(|r| matches!(r, Request::WriteRange { .. })));
         }
-        if !grouped && !pieces {
+        if grouped {
             let writes = requests.iter().filter_map(|r| match r {
-                Request::WriteRange { off, data, .. } => {
-                    assert!(*off >= (4 * mib) as u64, "unchanged prefix was rewritten");
-                    Some(data.len())
-                }
+                Request::PatchSmallBatch(patches) => Some(patches),
                 _ => None,
             });
-            assert_eq!(writes.sum::<usize>(), changed);
+            assert_eq!(
+                writes.flatten().map(|p| p.data.len()).sum::<usize>(),
+                changed
+            );
+            assert!(!requests
+                .iter()
+                .any(|r| matches!(r, Request::WriteRange { .. })));
         }
     }
 }

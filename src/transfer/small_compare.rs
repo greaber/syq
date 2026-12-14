@@ -163,7 +163,7 @@ pub(super) enum Compared {
     /// file error, as when an in-place file's write fails on the per-file
     /// path.
     UpdateFailed(WireError),
-    /// Kept or published, and completed when the reply that did so arrived.
+    /// Completed or failed when the receiver's final reply arrived.
     Completed,
     /// Its patch was left for any worker to stream, and the worker that
     /// takes it settles the file.
@@ -307,11 +307,22 @@ impl Worker {
                 && existing.is_some_and(|existing| existing.size() == job.entry.size))
     }
 
+    /// An approved source charges the entire comparison. An approved
+    /// receiver accepts in-place updates only in the original group.
+    /// Keep a full patch in one reply for either, and for older helpers.
+    /// A large reply of this kind runs by itself (see `compare_small_files`).
+    fn compact_reads(&self) -> bool {
+        self.compact_windows
+            && crate::identity::supports_capacity()
+            && !self.opts.restricted_source
+            && !(self.opts.restricted_receiver && self.opts.inplace)
+    }
+
     /// An approved source charges the entire grouped comparison, even
     /// when a changed file needs another request for its data. Use the
     /// authorized per-file hashes before spending that allowance instead.
     fn needs_separate_source_read(&self, job: &WorkerJob) -> bool {
-        let inline = if self.compact_windows {
+        let inline = if self.compact_reads() {
             COMPACT_PATCH_BYTES
         } else {
             crate::proto::MAX_DIFFERING_FILE_BYTES
@@ -337,17 +348,12 @@ impl Worker {
     /// The largest file, and the most source bytes of one group, to compare
     /// in groups.
     pub(super) fn compare_group_limits(&self) -> (u64, u64) {
-        if self.compact_windows {
-            let file = if crate::identity::supports_capacity() {
-                PATCH_MAX_FILE
-            } else {
-                // Older helpers have no request for a smaller inline limit.
-                COMPACT_PATCH_BYTES
-            };
-            (file, COMPACT_PATCH_BYTES)
+        let group = if self.compact_windows {
+            COMPACT_PATCH_BYTES
         } else {
-            (PATCH_MAX_FILE, COMPARE_GROUP_BYTES)
-        }
+            COMPARE_GROUP_BYTES
+        };
+        (PATCH_MAX_FILE, group)
     }
 
     /// Claim files near `idx` whose destinations can be compared, and
@@ -507,10 +513,16 @@ impl Worker {
             .dst
             .reply_queue()
             .map_or(COMPARE_WINDOW, |queue| queue.min(COMPARE_WINDOW));
-        let window = if self.compact_windows {
-            window.min(crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH)
-        } else {
+        let window = if !self.compact_windows {
             window
+        } else if !self.compact_reads()
+            && jobs.iter().any(|job| job.entry.size > COMPACT_PATCH_BYTES)
+        {
+            // The original reply can contain up to 16 MiB. Keep a single
+            // group outstanding, including its publication acknowledgment.
+            1
+        } else {
+            window.min(crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH)
         };
         let source_queue = self.src.reply_queue().unwrap_or(1);
         let compare_batch = NEXT_COMPARE_BATCH.fetch_add(1, Relaxed);
@@ -709,9 +721,9 @@ impl Worker {
         self.stream_patches(batch, jobs, streams, outcomes, Some(compared_in))
     }
 
-    /// Complete each of `files` that a reply has kept or published, as soon
-    /// as the reply arrives, so that progress counts it while the rest of
-    /// its batch is still compared.
+    /// Record every final decision when the reply arrives. Neither a
+    /// successful publication nor a failed update can be replayed if a
+    /// later request in the same batch loses its connection.
     fn complete_settled(
         &mut self,
         batch: &[usize],
@@ -719,7 +731,13 @@ impl Worker {
         outcomes: &mut [Option<Compared>],
     ) -> Result<()> {
         for i in files {
-            if let Some(Compared::Kept(_) | Compared::Published { .. }) = outcomes[i] {
+            if let Some(
+                Compared::Kept(_)
+                | Compared::Published { .. }
+                | Compared::UpdateFailed(_)
+                | Compared::KeepFailed(_),
+            ) = outcomes[i]
+            {
                 let outcome = outcomes[i].replace(Compared::Completed);
                 self.complete_compared(batch[i], outcome.expect("a settled outcome"))?;
             }
@@ -1199,11 +1217,11 @@ impl Worker {
                     // Every piece was acknowledged, and its bytes counted.
                     let counted = std::mem::take(&mut states[index].counted);
                     debug_assert_eq!(counted, sent);
-                    outcomes[file] = Some(Compared::Completed);
-                    return self.complete_compared(batch[file], outcome);
+                } else {
+                    self.uncount_pieces(&mut states[index]);
                 }
-                self.uncount_pieces(&mut states[index]);
                 outcomes[file] = Some(outcome);
+                self.complete_settled(batch, [file], outcomes)?;
             }
             StreamStep::Piece(..) | StreamStep::Recheck(_) => unreachable!("source steps"),
         }
@@ -1292,7 +1310,7 @@ impl Worker {
                     });
                 }
                 Ok((!reads.is_empty()).then(|| {
-                    let request = if self.compact_windows && crate::identity::supports_capacity() {
+                    let request = if self.compact_reads() {
                         Request::ReadCompactDifferingBatch { block, reads }
                     } else {
                         Request::ReadDifferingBatch { block, reads }
@@ -1513,14 +1531,18 @@ impl Worker {
                 self.progress.bytes_total.fetch_sub(reused, Relaxed);
                 self.complete_file(job, false)
             }
-            // The receiver failed keeping it, and lists that itself.
-            Compared::KeepFailed(error) => self.file_error(
-                idx,
-                ChangeFailed::replying("finish content-identical destination", error),
-            ),
-            // So too updating it in place.
+            // The receiver reports its own confirmed failures. They are
+            // final even when this reply was recovered while draining.
+            Compared::KeepFailed(error) => {
+                self.record_file_failure(
+                    idx,
+                    &ChangeFailed::replying("finish content-identical destination", error),
+                );
+                Ok(())
+            }
             Compared::UpdateFailed(error) => {
-                self.file_error(idx, ChangeFailed::replying("update in place", error))
+                self.record_file_failure(idx, &ChangeFailed::replying("update in place", error));
+                Ok(())
             }
             Compared::SourceChanged(_)
             | Compared::ComparePerFile
