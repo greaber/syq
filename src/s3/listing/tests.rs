@@ -1168,6 +1168,106 @@ async fn a_token_without_truncation_cannot_end_a_listing_or_decide_a_destination
 }
 
 #[tokio::test]
+async fn incomplete_delimiter_lookahead_keeps_the_flat_continuation() {
+    struct Probe {
+        flat: Memory,
+        directory: S3,
+        probes: Cell<usize>,
+    }
+    impl Store for Probe {
+        fn divides(&self) -> bool {
+            self.directory.divides
+        }
+        async fn page(
+            &self,
+            prefix: &str,
+            delimiter: bool,
+            token: Option<&str>,
+            start_after: Option<&str>,
+        ) -> Result<Page> {
+            if delimiter {
+                self.probes.set(self.probes.get() + 1);
+                self.directory.page(prefix, true, token, start_after).await
+            } else {
+                self.flat.page(prefix, false, token, start_after).await
+            }
+        }
+    }
+    for (divides, concurrency) in [(true, 2), (false, 2), (false, 1)] {
+        for ending in [
+            "",
+            "<NextContinuationToken>1</NextContinuationToken>",
+            "<IsTruncated>false</IsTruncated><NextContinuationToken>1</NextContinuationToken>",
+            "<IsTruncated>true</IsTruncated>",
+            "<IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken>",
+        ] {
+            let served = Served::new(["p/archive/old".to_owned()], Some(ending));
+            let store = Probe {
+                flat: Memory::new(
+                    (0..1000)
+                        .map(|i| format!("p/archive/k{i:04}"))
+                        .chain(["p/keep".to_owned()]),
+                ),
+                directory: S3 {
+                    client: served.client(),
+                    bucket: "bucket".into(),
+                    divides,
+                },
+                probes: Cell::new(0),
+            };
+            let prune = engine::Prune {
+                subtree: &|key, _| key.starts_with("p/archive/").then_some("p/archive".len()),
+                probes: 1.into(),
+            };
+            let mut keys = Vec::new();
+            engine::enumerate_prefix(&store, "p/", concurrency, Some(&prune), |entry| {
+                if !entry.key.starts_with("p/archive/") {
+                    keys.push(entry.key);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(store.probes.get() > 0);
+            assert_eq!(
+                keys,
+                ["p/keep"],
+                "divides={divides}, concurrency={concurrency}, {ending:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn existence_cannot_use_an_empty_page_with_a_continuation_as_absence() {
+    for ending in [
+        "<NextContinuationToken>1</NextContinuationToken>",
+        "<IsTruncated>false</IsTruncated><NextContinuationToken>1</NextContinuationToken>",
+        "<IsTruncated>true</IsTruncated><NextContinuationToken>1</NextContinuationToken>",
+    ] {
+        let empty = Served::new([], Some(ending));
+        assert!(
+            super::super::client::prefix_exists(&empty.client(), "bucket", "p/")
+                .await
+                .is_err(),
+            "{ending:?}"
+        );
+    }
+    let empty = Served::new([], None);
+    assert!(
+        !super::super::client::prefix_exists(&empty.client(), "bucket", "p/")
+            .await
+            .unwrap()
+    );
+    let keys = Served::new(["p/a".into(), "p/b".into()], None);
+    assert!(
+        super::super::client::prefix_exists(&keys.client(), "bucket", "p/")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn a_full_first_page_cannot_hide_the_next_key() {
     for count in [999, 1000, 1001, 2001] {
         let keys = (0..count).map(|i| format!("p/k{i:04}")).collect::<Vec<_>>();

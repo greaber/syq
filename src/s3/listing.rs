@@ -165,13 +165,13 @@ pub(super) fn first_page_request(
 /// Only an optional delimiter probe can ignore this response and keep
 /// listing from a page it already holds.
 #[derive(Debug)]
-struct ConflictingToken;
-impl std::fmt::Display for ConflictingToken {
+struct InvalidPagination(&'static str);
+impl std::fmt::Display for InvalidPagination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("incomplete S3 listing: continuation token without IsTruncated=true")
+        f.write_str(self.0)
     }
 }
-impl std::error::Error for ConflictingToken {}
+impl std::error::Error for InvalidPagination {}
 
 impl Store for S3 {
     fn ordered(&self) -> bool {
@@ -268,12 +268,17 @@ impl S3 {
         let next = if response.is_truncated() == Some(true) {
             Some(
                 continuation
-                    .context("truncated S3 listing omitted continuation token")?
+                    .ok_or(InvalidPagination(
+                        "truncated S3 listing omitted continuation token",
+                    ))?
                     .to_owned(),
             )
         } else {
             if continuation.is_some() {
-                return Err(ConflictingToken.into());
+                return Err(InvalidPagination(
+                    "incomplete S3 listing: continuation token without IsTruncated=true",
+                )
+                .into());
             }
             None
         };

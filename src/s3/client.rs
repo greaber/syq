@@ -1239,7 +1239,9 @@ pub(super) async fn list_one(
 pub(super) async fn prefix_exists(client: &Client, bucket: &str, prefix: &str) -> Result<bool> {
     let output = list_one(client, bucket, prefix).await?;
     anyhow::ensure!(
-        !output.contents().is_empty() || output.is_truncated() != Some(true),
+        !output.contents().is_empty()
+            || (output.is_truncated() != Some(true)
+                && output.next_continuation_token().is_none_or(str::is_empty)),
         "S3 existence listing was truncated without an object"
     );
     Ok(!output.contents().is_empty())
