@@ -2255,3 +2255,130 @@ fn fresh_leader_does_not_force_individual_comparisons_of_neighbours() {
         assert!(partial_files(&t.path("dst")).is_empty());
     }
 }
+
+/// A remote copy with automatic request and worker settings. Limit the
+/// number of workers so the same connection can take several files.
+fn automatic_new_files(t: &Tmp, pull: bool, tcp: bool) -> Command {
+    let source = t.s("src/");
+    let destination = t.s("dst/");
+    let mut command = compat_command();
+    command
+        .arg("-e")
+        .arg(fake_rsh(t))
+        .args([
+            "-a",
+            "--stats",
+            "--no-progress",
+            "--syq-no-bootstrap",
+            "--rsync-path",
+            env!("CARGO_BIN_EXE_syq"),
+            "--resource-limits=workers=1",
+        ])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_DEBUG", "1");
+    if tcp {
+        command
+            .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+            .env("SYQ_TEST_REQUIRE_TCP", "1");
+    } else {
+        command.arg("--syq-no-tcp");
+    }
+    if pull {
+        command.arg(format!("localhost:{source}")).arg(destination);
+    } else {
+        command.arg(source).arg(format!("localhost:{destination}"));
+    }
+    command
+}
+
+#[test]
+fn automatic_new_files_use_one_pipeline_across_the_request_boundary() {
+    for (pull, tcp) in [(false, true), (true, true), (false, false), (true, false)] {
+        let t = Tmp::new();
+        let data = prng((4 << 20) + 1, 6751);
+        let mut bytes = 0;
+        for len in [
+            (1 << 20) - 1,
+            1 << 20,
+            (1 << 20) + 1,
+            (4 << 20) - 1,
+            4 << 20,
+            (4 << 20) + 1,
+        ] {
+            write(&t.path(&format!("src/{len}")), &data[..len]);
+            bytes += len as u64;
+        }
+        let out = automatic_new_files(&t, pull, tcp).run().unwrap();
+        assert_output_ok(&out);
+        let observed = tuning_observed(&out);
+        assert_eq!(
+            observed["streamed_patches"], 5,
+            "pull={pull} tcp={tcp} {observed}"
+        );
+        assert_eq!(observed["range_requests"], 0, "{observed}");
+        assert_eq!(stats_bytes(&out, "bytes transferred"), bytes);
+        for name in listing(&t.path("src")) {
+            assert_eq!(
+                read(&t.path(&format!("dst/{name}"))),
+                read(&t.path(&format!("src/{name}")))
+            );
+        }
+        assert!(partial_files(&t.path("dst")).is_empty());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_file_disconnect_reuses_the_received_prefix() {
+    let t = Tmp::new();
+    let data = prng((8 << 20) + 17, 6753);
+    write(&t.path("src/file"), &data);
+    let marker = t.path("dropped");
+    // Make the first default block available before the connection fails.
+    let out = automatic_new_files(&t, false, true)
+        .env("SYQ_TEST_DROP_AFTER_REQUEST", "patch-data")
+        .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "4")
+        .env("SYQ_TEST_DROP_MARKER", &marker)
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(marker.exists(), "{}", stderr_of(&out));
+    assert_eq!(read(&t.path("dst/file")), data);
+    assert!(
+        stats_bytes(&out, "bytes unchanged or reused") >= 4 << 20,
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(partial_files(&t.path("dst")).is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_file_abandons_a_changed_source_before_publication() {
+    let t = Tmp::new();
+    let original = prng((4 << 20) + 1, 6754);
+    write(&t.path("src/file"), &original);
+    let ready = t.path("checked");
+    let continuation = t.path("continue");
+    let mut child = automatic_new_files(&t, false, true)
+        .env("SYQ_TEST_PATCH_STREAM_RECHECK_READY_FILE", &ready)
+        .env("SYQ_TEST_PATCH_STREAM_RECHECK_CONTINUE_FILE", &continuation)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "new file source recheck");
+    assert!(!t.path("dst/file").exists());
+    let changed = prng((2 << 20) + 5, 6755);
+    write(&t.path("src/file"), &changed);
+    release_confinement_barrier(&continuation);
+    let out = child.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    assert!(stderr_of(&out).contains("changed during transfer, retrying"));
+    assert_eq!(read(&t.path("dst/file")), changed);
+    assert!(partial_files(&t.path("dst")).is_empty());
+}
