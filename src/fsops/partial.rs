@@ -2390,6 +2390,13 @@ impl FsOps {
         if chunks {
             self.begin_source_range(0..len);
         }
+        // An in-place update carried in compact pieces still needs the
+        // source digest of the ordinary patch for the commit-time check.
+        let mut aggregate = (self.hash_policy.transfer_integrity
+            && !read.compare_only
+            && inline < len
+            && len <= MAX_DIFFERING_FILE_BYTES)
+            .then(|| self.hash_policy.payload_algorithm().hasher());
         // The bytes of the blocks that differ.
         let mut differing = 0;
         let compared = (|| -> Result<()> {
@@ -2411,6 +2418,9 @@ impl FsOps {
                     let same = read.expected.get(matching.len()) == Some(&algorithm.hash(piece));
                     matching.push(same);
                     if !same {
+                        if let Some(hasher) = &mut aggregate {
+                            hasher.update(piece);
+                        }
                         differing += piece.len() as u64;
                         if read.compare_only {
                             return Ok(());
@@ -2463,9 +2473,11 @@ impl FsOps {
             data
         };
         // Only the differing blocks are sent, so only they take a payload
-        // hash, and only when transfers are checked. A streamed patch's
-        // pieces carry their own.
-        let hash = if self.hash_policy.transfer_integrity && !streamed {
+        // hash, and only when transfers are checked. Each streamed piece
+        // also carries its own hash from the actual read.
+        let hash = if streamed {
+            aggregate.map_or([0; 32], |hash| hash.finalize())
+        } else if self.hash_policy.transfer_integrity {
             self.observed_payload_hash(&data)
         } else {
             [0; 32]

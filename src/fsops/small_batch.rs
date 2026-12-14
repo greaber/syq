@@ -4536,6 +4536,111 @@ mod tests {
     }
 
     #[test]
+    fn in_place_pieces_require_a_complete_verified_commit_before_writing() {
+        let block = 64 << 10;
+        let old = vec![37u8; 20 * block + 1];
+        let mut new = old.clone();
+        new[block..].fill(42);
+        for case in [
+            "commit", "cancel", "short", "digest", "piece", "drop", "stale", "oversize",
+        ] {
+            let temporary = crate::test_support::tempdir().unwrap();
+            let directory = temporary.path();
+            let mut ops = receiver(directory);
+            ops.hash_policy.transfer_integrity = true;
+            let file = directory.join("file");
+            fs::write(&file, &old).unwrap();
+            let inode = fs::metadata(&file).unwrap().ino();
+            let hashed = ops.hash_existing_batch(
+                block as u64,
+                &[ExistingRead {
+                    path: b"file".to_vec(),
+                    len: new.len() as u64,
+                    condition: TargetCondition::Any,
+                }],
+                0,
+            );
+            let mut patch = patch_from(
+                "file",
+                &new,
+                block as u64,
+                hashed[0].as_ref().unwrap(),
+                ops.hash_policy.algorithm,
+            );
+            patch.update_in_place = true;
+            let mut parts = pieces(&patch, 8);
+            let data_len = std::mem::take(&mut patch.data).len() as u64;
+            if case == "digest" {
+                patch.hash[0] ^= 1;
+            }
+            if case == "oversize" {
+                patch.len = MAX_DIFFERING_FILE_BYTES + 1;
+                patch
+                    .reuse
+                    .resize(patch.len.div_ceil(patch.block) as usize, Some([0; 32]));
+            }
+            let begin = ops.handle(&Request::PatchBegin {
+                patch: Box::new(requested(patch)),
+                data_len,
+                compared_in: 0,
+            });
+            assert_eq!(
+                matches!(begin, Response::Ok),
+                case != "oversize",
+                "{case}: {begin:?}"
+            );
+            if case == "short" {
+                parts.pop();
+            }
+            let mut expected = old.clone();
+            for (index, piece) in parts.into_iter().enumerate() {
+                let mut hash = ops.hash_policy.payload_algorithm().hash(&piece);
+                if index == 1 && case == "piece" {
+                    hash[0] ^= 1;
+                }
+                let reply = ops.handle(&Request::PatchData {
+                    data: piece.into(),
+                    hash,
+                });
+                assert_eq!(
+                    matches!(reply, Response::Ok),
+                    case != "oversize" && (case != "piece" || index == 0)
+                );
+                assert!(fs::read(&file).unwrap() == old);
+                assert!(sidecars(directory).is_empty());
+                if case == "drop" {
+                    break;
+                }
+            }
+            if case == "stale" {
+                expected[0] ^= 1;
+                expected.push(1);
+                fs::write(&file, &expected).unwrap();
+            }
+            if case == "drop" {
+                drop(ops);
+            } else {
+                let response = ops.handle(&Request::PatchEnd {
+                    commit: case != "cancel",
+                });
+                let Response::PatchedBatch(outcomes) = response else {
+                    panic!("{case}: {response:?}")
+                };
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(
+                    outcomes[0].is_ok(),
+                    case == "commit",
+                    "{case}: {outcomes:?}"
+                );
+            }
+            assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+            let contents = if case == "commit" { &new } else { &expected };
+            assert!(fs::read(&file).unwrap() == *contents, "{case}");
+            assert!(sidecars(directory).is_empty());
+        }
+    }
+
+    #[test]
     fn a_streamed_patch_is_written_as_its_pieces_arrive_and_published_at_its_end() {
         let block = MIN_HASH_BLOCK_BYTES;
         let old: Vec<u8> = (0..32 * block).map(|i| (i % 247) as u8 | 1).collect();

@@ -544,8 +544,8 @@ pub struct SmallPatch {
     /// `path`, and finish it with `meta` under `flags`, when the receiver
     /// can vouch for that (`fsops::vouch::update_refusal`). Otherwise the
     /// patch is published through a stage, and the outcome says why
-    /// (`SmallPatched::replaced`). A batch patch only: a streamed one is
-    /// always staged.
+    /// (`SmallPatched::replaced`). A compact update may arrive in pieces,
+    /// but must fit a single batch patch and is checked in full at commit.
     pub update_in_place: bool,
 }
 

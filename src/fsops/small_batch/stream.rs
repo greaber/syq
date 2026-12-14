@@ -8,6 +8,10 @@
 //! private until publication. A stage that will not be published, whether
 //! the patch failed, was abandoned or its connection closed, is removed at
 //! once.
+//!
+//! A compact in-place update instead collects at most one ordinary
+//! patch's worth of new data. No file is opened for writing until commit,
+//! when the normal batch path verifies and applies the complete update.
 use super::*;
 
 /// Bytes of reused blocks read, checked and written at once when a stage is
@@ -16,7 +20,7 @@ const REUSED_RUN_BYTES: u64 = 1 << 20;
 
 /// The streamed patch open on a connection.
 pub(in crate::fsops) struct PatchStream {
-    /// The patch, without data.
+    /// An in-place patch collects its new data here. A staged one carries none.
     patch: SmallPatch,
     /// How the stage is published.
     put: SmallPut,
@@ -77,8 +81,8 @@ fn check_stream_layout(patch: &SmallPatch, data_len: u64) -> Result<()> {
     if !patch.data.is_empty() {
         bail!("a streamed patch carries its data in pieces");
     }
-    if patch.update_in_place {
-        bail!("a streamed patch is staged, not written in place");
+    if patch.update_in_place && patch.len > MAX_DIFFERING_FILE_BYTES {
+        bail!("an in-place update exceeds the single-patch limit");
     }
     if patch.len > MAX_PATCH_FILE_BYTES {
         bail!("invalid patch of {} bytes", patch.len);
@@ -190,6 +194,15 @@ impl FsOps {
         }
         let patch = &stream.patch;
         check_stream_layout(patch, stream.data_len)?;
+        if patch.update_in_place {
+            // Reserve only after validating both the file and its layout.
+            // These updates stay on the connection that took the guard.
+            stream
+                .patch
+                .data
+                .try_reserve_exact(stream.data_len as usize)?;
+            return Ok(());
+        }
         // Another worker's connection may have compared the file
         // (`transfer::small_compare`): the guard its comparison took
         // serves here too.
@@ -326,6 +339,15 @@ impl FsOps {
             .checked_add(data.len() as u64)
             .filter(|received| *received <= stream.data_len)
             .context("streamed patch data runs past its declared length")?;
+        if stream.patch.update_in_place {
+            // Only the last block of the file can be short.
+            if received != stream.data_len && !received.is_multiple_of(stream.patch.block) {
+                bail!("streamed patch piece ends inside a block");
+            }
+            stream.patch.data.extend_from_slice(data);
+            stream.received = received;
+            return Ok(());
+        }
         let writing = self
             .operation
             .span(crate::transfer_observations::Stage::DestinationWrite);
@@ -426,6 +448,18 @@ impl FsOps {
             .patch_stream
             .take()
             .context("no streamed patch is open")?;
+        if stream.patch.update_in_place
+            && commit
+            && stream.received == stream.data_len
+            && stream.failure.is_none()
+        {
+            // Each piece has passed its transport check. The ordinary patch
+            // also checks the source's aggregate digest and revalidates the
+            // destination before touching it.
+            return self
+                .patch_small_batch(std::slice::from_ref(&stream.patch))
+                .map(Response::PatchedBatch);
+        }
         let result = match stream.failure.clone() {
             Some(failure) => Err(failure),
             None => match self.publish_patch_stream(&mut stream, commit) {

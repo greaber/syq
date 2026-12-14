@@ -6332,15 +6332,40 @@ fn an_unreadable_basis_still_allows_compact_in_place_replacement() {
 }
 
 #[test]
-fn compact_in_place_edits_compare_by_changed_size_and_never_stream() {
+fn compact_in_place_edits_keep_their_comparison_across_the_inline_limit() {
     use std::os::unix::fs::MetadataExt;
     let mib = crate::proto::COMPACT_PATCH_BYTES as usize;
-    for changed in [mib - 1, mib, mib + 1] {
+    let block = 64 << 10;
+    let mut cases: Vec<_> = [mib - 1, mib, mib + 1]
+        .into_iter()
+        .map(|changed| {
+            let size = 4 * mib + changed;
+            (
+                size,
+                std::iter::once(4 * mib..size).collect::<Vec<_>>(),
+                false,
+            )
+        })
+        .collect();
+    if crate::identity::supports_capacity() {
+        // Scattered edits fall into four different default range blocks.
+        // Another comparison at 4 MiB would rewrite all 16 MiB.
+        for fail in [false, true] {
+            cases.push((
+                16 * mib,
+                (0..17)
+                    .map(|i| (15 * i * block)..(15 * i + 1) * block)
+                    .collect(),
+                fail,
+            ));
+        }
+    }
+    for (size, ranges, fail) in cases {
         let temp = crate::test_support::tempdir().unwrap();
         let root = temp.path();
         let path = root.join("target/file");
-        let size = mib + changed;
-        let sched = differing_jobs(root, &[("file", size, mib..size)]);
+        let changed = ranges.iter().map(|r| r.len()).sum::<usize>();
+        let sched = edited_jobs(root, &[("file", size, ranges)]);
         let inode = std::fs::metadata(&path).unwrap().ino();
         sched.jobs.lock().unwrap()[0].inplace = true;
         let unused = Arc::new(Mutex::new(PipelineState::default()));
@@ -6348,7 +6373,7 @@ fn compact_in_place_edits_compare_by_changed_size_and_never_stream() {
         let opts = Arc::get_mut(&mut worker.opts).unwrap();
         opts.inplace = true;
         opts.inplace_update = true;
-        opts.block = mib as u64;
+        opts.block = (4 * mib) as u64;
         opts.capacity
             .set(crate::resources::Capacity::estimate(128 << 20, u64::MAX))
             .unwrap();
@@ -6358,6 +6383,15 @@ fn compact_in_place_edits_compare_by_changed_size_and_never_stream() {
         let log = requests.clone();
         worker.dst = Box::new(AnsweringConn {
             answer: move |request: Request| {
+                if fail && matches!(request, Request::PatchEnd { commit: true }) {
+                    ops.abandon_patch_stream();
+                    return Response::PatchedBatch(vec![Err(crate::proto::SmallPatchError {
+                        error: "write failed after changing the file".into(),
+                        matched: false,
+                        stale_condition: false,
+                        written: true,
+                    })]);
+                }
                 let response = ops.handle(&request);
                 log.lock().unwrap().push(request);
                 response
@@ -6370,6 +6404,13 @@ fn compact_in_place_edits_compare_by_changed_size_and_never_stream() {
             in_process: false,
             most: Default::default(),
         });
+        if fail {
+            worker.process_item(sched.next()).unwrap();
+            assert!(sched.finished(), "a partially written update was requeued");
+            assert_eq!(worker.progress.errors.load(Relaxed), 1);
+            assert_eq!(worker.progress.bytes_done.load(Relaxed), 0);
+            continue;
+        }
         run_workers(&sched, vec![worker]);
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
         assert!(std::fs::read(path).unwrap() == std::fs::read(root.join("source/file")).unwrap());
@@ -6382,13 +6423,33 @@ fn compact_in_place_edits_compare_by_changed_size_and_never_stream() {
             grouped,
             "changed={changed}"
         );
-        assert!(!requests
-            .iter()
-            .any(|r| matches!(r, Request::PatchBegin { .. })));
-        if !grouped {
+        let pieces = crate::identity::supports_capacity() && changed > mib;
+        assert_eq!(
+            requests
+                .iter()
+                .any(|r| matches!(r, Request::PatchBegin { patch, .. } if patch.update_in_place)),
+            pieces
+        );
+        if pieces {
+            let bytes = requests
+                .iter()
+                .filter_map(|r| match r {
+                    Request::PatchData { data, .. } => {
+                        assert!(data.len() <= mib);
+                        Some(data.len())
+                    }
+                    _ => None,
+                })
+                .sum::<usize>();
+            assert_eq!(bytes, changed);
+            assert!(!requests
+                .iter()
+                .any(|r| matches!(r, Request::WriteRange { .. })));
+        }
+        if !grouped && !pieces {
             let writes = requests.iter().filter_map(|r| match r {
                 Request::WriteRange { off, data, .. } => {
-                    assert!(*off >= mib as u64, "unchanged prefix was rewritten");
+                    assert!(*off >= (4 * mib) as u64, "unchanged prefix was rewritten");
                     Some(data.len())
                 }
                 _ => None,

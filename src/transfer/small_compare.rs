@@ -50,9 +50,10 @@
 //! groups in flight, as the per-file path publishes nothing after an abort.
 //!
 //! Under `--in-place=update`, an existing file the copy updates in place
-//! goes through the same groups, up to `IN_PLACE_MAX_FILE`. If its edit
-//! exceeds the inline budget it returns to individual comparison. It is
-//! never streamed. Its patch asks the receiver to write the new
+//! goes through the same groups, up to `IN_PLACE_MAX_FILE`. An edit
+//! larger than a compact reply travels in pieces, with the receiver
+//! collecting a single complete patch before it writes anything.
+//! The patch asks the receiver to write the new
 //! blocks into the file where it can vouch for it, judged as it writes
 //! (`SmallPatch::update_in_place`). The receiver otherwise publishes the
 //! patch through a stage, as for any replaced file, and says why; the file
@@ -683,6 +684,11 @@ impl Worker {
         mut streams: Vec<Streamed>,
         outcomes: &mut [Option<Compared>],
     ) -> Result<()> {
+        // An update in place must go back to the connection whose
+        // comparison guarded it. Its data is bounded by IN_PLACE_MAX_FILE.
+        if streams.iter().any(|stream| jobs[stream.file].inplace) {
+            return self.stream_patches(batch, jobs, streams, outcomes, None);
+        }
         let shared = streams
             .split_off(1)
             .into_iter()
@@ -1170,6 +1176,16 @@ impl Worker {
                         streamed: true,
                         replaced,
                     },
+                    // A receiver that started writing the file may
+                    // already have changed it. Never replay that update.
+                    (
+                        None,
+                        Some(Err(SmallPatchError {
+                            written: true,
+                            error,
+                            ..
+                        })),
+                    ) => Compared::UpdateFailed(error),
                     (
                         None,
                         Some(Err(SmallPatchError {
@@ -1320,16 +1336,20 @@ impl Worker {
                         continue;
                     }
                     // The source sends none of a file of which more differs
-                    // than one patch carries. A staged patch can stream,
-                    // but an in-place update must keep its comparison
-                    // and write only the blocks that changed.
+                    // than one reply carries. A compact in-place update
+                    // sends its pieces on this connection after the group.
                     let streamed = !compare_only && data.is_empty() && matching.contains(&false);
                     if matching.len() as u64 != job.entry.size.div_ceil(block)
                         || (compare_only && matching.iter().any(|same| !same))
                     {
                         continue;
                     }
-                    if streamed && job.inplace {
+                    if streamed
+                        && job.inplace
+                        && (self.opts.restricted_receiver
+                            || !self.compact_windows
+                            || !crate::identity::supports_capacity())
+                    {
                         outcomes[i] = Some(Compared::ComparePerFile);
                         continue;
                     }
