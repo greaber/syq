@@ -8,6 +8,17 @@ pub(super) enum SmallPutResult {
 
 type SmallPutOutcome = Result<SmallPutResult>;
 
+/// A failed tail probe whose recheck found a larger regular source.
+/// The observed size must replace the scanned one before staging.
+#[derive(Debug)]
+struct SourceGrew(Entry);
+
+impl std::fmt::Display for SourceGrew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("source changed during transfer")
+    }
+}
+
 pub(super) struct RangeFlight {
     pub(super) handle: RangeHandle,
     pub(super) start: u64,
@@ -1346,6 +1357,23 @@ impl Worker {
         Ok(())
     }
 
+    /// Update the next attempt while the caller still owns the file.
+    /// No bytes from this attempt were credited or published.
+    fn refresh_unpublished(&self, idx: usize, j: &WorkerJob, e: Entry) {
+        if !self.opts.quiet {
+            self.progress.eprintln(&format!(
+                "syq: {}: changed during transfer, retrying",
+                j.rel()
+            ));
+        }
+        let mut all = self.sched.jobs.lock().unwrap();
+        let job = &mut all[idx];
+        self.progress.bytes_total.fetch_sub(j.entry.size, Relaxed);
+        self.progress.bytes_total.fetch_add(e.size, Relaxed);
+        job.entry = e.into();
+        job.attempt += 1;
+    }
+
     /// A small file whose source changed after it was planned: retry it with
     /// the source's new metadata, or report it when it vanished, is no
     /// longer a regular file, or has no attempts left.
@@ -1355,19 +1383,7 @@ impl Worker {
         let now = now.filter(|now| now.kind == Kind::File);
         // Nothing was published, so the retry is held to the same condition.
         if let (Some(e), true) = (now, j.attempt + 1 < MAX_ATTEMPTS) {
-            if !self.opts.quiet {
-                self.progress.eprintln(&format!(
-                    "syq: {}: changed during transfer, retrying",
-                    j.rel()
-                ));
-            }
-            let mut all = self.sched.jobs.lock().unwrap();
-            let job = &mut all[idx];
-            self.progress.bytes_total.fetch_sub(j.entry.size, Relaxed);
-            self.progress.bytes_total.fetch_add(e.size, Relaxed);
-            job.entry = e.into();
-            job.attempt += 1;
-            drop(all);
+            self.refresh_unpublished(idx, j, e);
             self.sched.requeue(idx);
         } else {
             self.progress.error(&format!(
@@ -1978,12 +1994,18 @@ impl Worker {
         true
     }
 
-    /// End the probe of file `idx` after `error`: queued again to be
-    /// replaced instead of written in place, or to be retried on another
-    /// connection when this one's transport died, or else let go. Queueing
-    /// it again ends the probe in the same step. True when it will be
-    /// replaced, which is not a failure.
+    /// End a probe by releasing its claim or requeueing atomically.
+    /// A source retry or a switch to replacement absorbs the error.
+    /// A lost transport still has to be reported to the worker.
     fn end_failed_probe(&self, idx: usize, error: &anyhow::Error) -> bool {
+        if let Some(SourceGrew(now)) = error.downcast_ref() {
+            let job = self.job(idx);
+            if job.attempt + 1 < MAX_ATTEMPTS {
+                self.refresh_unpublished(idx, &job, now.clone());
+                self.sched.requeue_probed(idx);
+                return true;
+            }
+        }
         let replacing = self.replacing(idx, error);
         if replacing || self.transport_dead() {
             self.sched.requeue_probed(idx);
@@ -2162,9 +2184,10 @@ impl Worker {
         let (destination, held_len, _) =
             Self::destination_hashes(ok(destination?, "hash retained equality window")?)?;
         // A short hash is valid only at the source's current EOF. Growth
-        // since scanning can invalidate our early tail request, even for
-        // a file whose first block already differs. Confirm growth before
-        // leaving the copy to staged comparison and its normal bounded retry.
+        // since scanning can invalidate the early tail request, even for
+        // a file whose first block already differs. Retry immediately on
+        // confirmed growth. The original source might be back by the
+        // publication check, hiding the use of a stale length.
         if speculative
             && !len.is_multiple_of(self.opts.block)
             && matches!(source, Response::Err(_) | Response::EndpointError(_))
@@ -2173,8 +2196,10 @@ impl Worker {
                 self.src
                     .call(super::publication::source_recheck_request(job))?,
             )?;
-            if now.is_some_and(|entry| entry.kind == Kind::File && entry.size > job.entry.size) {
-                return Ok(false);
+            if let Some(now) =
+                now.filter(|entry| entry.kind == Kind::File && entry.size > job.entry.size)
+            {
+                return Err(anyhow::Error::msg(SourceGrew(now)));
             }
         }
         let source = Self::hashes(ok(source, "hash equality window")?)?;

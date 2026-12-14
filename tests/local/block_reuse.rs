@@ -1731,6 +1731,67 @@ fn pipeline_equality_probe_spans_windows_and_handles_late_difference() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn remote_equality_never_stages_the_scanned_length_after_confirmed_growth() {
+    // Replace a directory entry between scan and comparison. Restore it
+    // before publication, including its original mtime and inode.
+    const M: usize = 1 << 20;
+    for pull in [false, true] {
+        let t = Tmp::new();
+        fs::create_dir(t.path("src")).unwrap();
+        fs::create_dir(t.path("dst")).unwrap();
+        let mut bytes = vec![b'a'; 65 * M];
+        bytes[4 * M..].fill(b'x');
+        write(&t.path("src/file"), &bytes);
+        bytes[4 * M..].fill(b'y');
+        write(&t.path("dst/file"), &bytes);
+        set_mtime(&t.path("dst/file"), 1);
+        bytes.resize(66 * M, b'z');
+        bytes[4 * M..].fill(b'z');
+        write(&t.path("larger"), &bytes);
+        drop(bytes);
+        let mut src = t.s("src/");
+        let mut dst = t.s("dst/");
+        if pull {
+            src.insert_str(0, "fake:");
+        } else {
+            dst.insert_str(0, "fake:");
+        }
+        let mut child = remote_syq_command(
+            &t,
+            &fake_rsh(&t),
+            &[
+                "-a",
+                "--rsync-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--syq-no-bootstrap",
+                &src,
+                &dst,
+            ],
+        )
+        .env("SYQ_TEST_EQUALITY_READY_FILE", t.path("probe"))
+        .env("SYQ_TEST_EQUALITY_CONTINUE_FILE", t.path("compare"))
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", t.path("written"))
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", t.path("publish"))
+        .start()
+        .unwrap();
+        wait_for_confinement_marker(&mut child, &t.path("probe"), "the equality check");
+        fs::rename(t.path("src/file"), t.path("saved")).unwrap();
+        fs::rename(t.path("larger"), t.path("src/file")).unwrap();
+        release_confinement_barrier(&t.path("compare"));
+        wait_for_confinement_marker(&mut child, &t.path("written"), "the source recheck");
+        fs::rename(t.path("saved"), t.path("src/file")).unwrap();
+        release_confinement_barrier(&t.path("publish"));
+        assert!(child.wait().unwrap().success(), "pull={pull}");
+        assert!(
+            read(&t.path("dst/file")) == read(&t.path("src/file")),
+            "pull={pull}"
+        );
+        assert!(partial_files(&t.path("dst")).is_empty());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn remote_equality_retries_when_the_source_grows_before_the_tail_check() {
     const M: usize = 1 << 20;
     for pull in [false, true] {
