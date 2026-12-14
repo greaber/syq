@@ -3729,7 +3729,7 @@ impl FsOps {
                 self.comparison = true;
                 Ok(Response::Ok)
             }
-            Request::ConfigureHashing(policy) => {
+            Request::ConfigureHashing(policy) | Request::ConfigureTransferHashing(policy) => {
                 self.hash_policy = *policy;
                 Ok(Response::Ok)
             }

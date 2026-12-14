@@ -785,10 +785,26 @@ fn open_control_connection(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> 
 }
 
 pub fn connect_ctl(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> {
+    configured_control(ep, args, Request::ConfigureHashing(args.hashing))
+}
+
+fn transfer_hashing(ep: &Endpoint, args: &Args) -> Request {
+    if args.transfer.connections_default && ep.is_remote() && crate::identity::supports_capacity() {
+        Request::ConfigureTransferHashing(args.hashing)
+    } else {
+        Request::ConfigureHashing(args.hashing)
+    }
+}
+
+fn copy_control(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> {
+    configured_control(ep, args, transfer_hashing(ep, args))
+}
+
+fn configured_control(ep: &Endpoint, args: &Args, hashing: Request) -> Result<Box<dyn Conn>> {
     let mut connection = open_control_connection(ep, args)?;
     // Consume this acknowledgment (and any resource estimate) with the
     // next reply to save a round trip.
-    connection.send_expecting_ok(Request::ConfigureHashing(args.hashing), "configure hashing")?;
+    connection.send_expecting_ok(hashing, "configure hashing")?;
     configure_preservation(
         &mut *connection,
         crate::inode_metadata::Selection {
@@ -1013,7 +1029,7 @@ fn connect_source(
     remote_source_handoff_workers: usize,
 ) -> Result<SourceControl> {
     let setup = progress.map(|p| p.clock.setup.begin());
-    let connection = connect_ctl(endpoint, args);
+    let connection = copy_control(endpoint, args);
     if let Some(setup) = setup {
         setup.exclude(real_remote_spec(endpoint).and_then(|s| s.diagnostics().helper_installation));
     }
@@ -3139,7 +3155,7 @@ fn run_transfer(
         let dst_ctl = if small_copy_candidate {
             open_control_connection(&dst_ep, &args)
         } else {
-            connect_ctl(&dst_ep, &args)
+            copy_control(&dst_ep, &args)
         };
         destination_setup.exclude(
             real_remote_spec(&dst_ep).and_then(|spec| spec.diagnostics().helper_installation),
@@ -3514,6 +3530,7 @@ fn run_transfer(
                     };
                     let mut worker = Worker {
                         id,
+                        compact_windows: false,
                         src,
                         dst,
                         sched: sched.clone(),
@@ -3800,15 +3817,12 @@ fn run_transfer(
             }
             SmallCopy::Reconnect if args.receiver.restricted_grant.is_none() => {
                 let _setup = progress.clock.setup.begin();
-                dst_ctl = connect_ctl(&dst_ep, &args)?;
+                dst_ctl = copy_control(&dst_ep, &args)?;
             }
             // A restricted receiver's session is as it was before the
             // shortcut, so its copy goes on over its one control connection.
             SmallCopy::Declined | SmallCopy::Reconnect => {
-                dst_ctl.send_expecting_ok(
-                    Request::ConfigureHashing(opts.hash_policy),
-                    "configure hashing",
-                )?;
+                dst_ctl.send_expecting_ok(transfer_hashing(&dst_ep, &args), "configure hashing")?;
             }
         }
     }
@@ -4849,29 +4863,18 @@ fn run_transfer(
             if !opts.block_explicit && opts.tuning == Default::default() {
                 let _ = opts.capacity.set(resources);
             }
-            // Install just the tightest limit and its one-shot notice. The
-            // gate applies this to history starts, early connects and growth.
-            let limit = capacity.min(resources.workers());
-            if limit < maximum_workers {
+            // The start can be selected before the scan has found even
+            // one file. Keep the existing descriptor notice, but do not
+            // report an estimated memory ceiling as actual demand.
+            if resources.workers() < capacity.min(maximum_workers) {
+                gate.limit_resources(resources.workers());
+            } else if capacity < maximum_workers {
                 let progress = progress.clone();
                 let quiet = opts.quiet;
-                gate.limit_descriptors(limit, move || {
-                    if quiet {
-                        return;
-                    }
-                    if limit == capacity {
+                gate.limit_descriptors(capacity, move || {
+                    if !quiet {
                         progress.eprintln(&format!(
                             "syq: open-file limits restrict this copy to {capacity} workers; increasing the endpoint limits may improve performance"
-                        ));
-                    } else {
-                        let reason = if resources.task_limited() {
-                            "process and thread limits restrict"
-                        } else {
-                            "available memory restricts"
-                        };
-                        let unit = if limit == 1 { "worker" } else { "workers" };
-                        progress.eprintln(&format!(
-                            "syq: {reason} this copy to {limit} {unit}"
                         ));
                     }
                 });

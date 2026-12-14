@@ -277,6 +277,7 @@ struct ServeSession<'a> {
     /// Defense-in-depth sandbox outcome to report once when the peer enables
     /// debug diagnostics in `Hello` without `SYQ_DEBUG` set on the receiver.
     sandbox_status: Option<crate::sandbox::SandboxStatus>,
+    capacity: Option<crate::resources::Capacity>,
 }
 
 impl ServeSession<'_> {
@@ -297,6 +298,7 @@ impl ServeSession<'_> {
             connection_id: None,
             tcp_socket: None,
             sandbox_status: None,
+            capacity: None,
         }
     }
 }
@@ -883,6 +885,10 @@ fn run_restricted(checker: Checker, watch: crate::restricted::RevocationWatch) -
     // cleanup, metadata pools): Linux Landlock confines only the thread that
     // installs it and the threads started after it.
     let bound_workers = crate::restricted::bind_ssh_workers();
+    // This process belongs to the verified copy. The sandbox deliberately
+    // excludes procfs and cgroup files, so retain just the numeric limits
+    // before applying it. No descriptor or extra permission is needed.
+    let capacity = crate::identity::supports_capacity().then(crate::resources::Capacity::current);
     let sandbox_status = crate::sandbox::apply_restricted_receiver(
         &checker,
         bound_workers
@@ -931,6 +937,7 @@ fn run_restricted(checker: Checker, watch: crate::restricted::RevocationWatch) -
             over_ssh: true,
             checker: Some(checker.clone()),
             sandbox_status: Some(sandbox_status),
+            capacity,
             ..ServeSession::new(descriptor_session.clone())
         },
     );
@@ -1045,6 +1052,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         connection_id,
         tcp_socket,
         sandbox_status,
+        mut capacity,
     } = session;
     let authority = checker.as_ref().and_then(Checker::destination).cloned();
     let source_authority = checker
@@ -1942,11 +1950,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 // A local receiver shares the coordinator's limits.
                 let resp = if is_control
                     && !loopback_only
-                    && matches!(other, Request::ConfigureHashing(_))
+                    && matches!(other, Request::ConfigureTransferHashing(_))
                     && matches!(resp, Response::Ok)
                     && crate::identity::supports_capacity()
                 {
-                    let capacity = crate::resources::Capacity::current();
+                    let capacity =
+                        *capacity.get_or_insert_with(crate::resources::Capacity::current);
                     if capacity == crate::resources::Capacity::default() {
                         resp
                     } else {

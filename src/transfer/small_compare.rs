@@ -311,7 +311,7 @@ impl Worker {
     pub(super) fn in_place_group_limit(&self) -> u64 {
         // An edit can fit in a compact reply even when the file does
         // not. Without a comparison we already know its full size.
-        if self.compact_windows() && !self.opts.reuses_blocks() && !self.opts.checksum {
+        if self.compact_windows && !self.opts.reuses_blocks() && !self.opts.checksum {
             COMPACT_PATCH_BYTES
         } else {
             self.compare_group_limits().0.min(IN_PLACE_MAX_FILE)
@@ -321,7 +321,7 @@ impl Worker {
     /// The largest file, and the most source bytes of one group, to compare
     /// in groups.
     pub(super) fn compare_group_limits(&self) -> (u64, u64) {
-        if self.compact_windows() {
+        if self.compact_windows {
             let file = if crate::identity::supports_capacity() {
                 PATCH_MAX_FILE
             } else {
@@ -491,7 +491,7 @@ impl Worker {
             .dst
             .reply_queue()
             .map_or(COMPARE_WINDOW, |queue| queue.min(COMPARE_WINDOW));
-        let window = if self.compact_windows() {
+        let window = if self.compact_windows {
             window.min(crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH)
         } else {
             window
@@ -707,7 +707,7 @@ impl Worker {
     /// Bytes of new data each piece of a streamed patch carries: whole
     /// blocks.
     fn patch_piece(&self, block: u64) -> u64 {
-        let limit = if self.compact_windows() {
+        let limit = if self.compact_windows {
             COMPACT_PATCH_BYTES
         } else {
             PATCH_PIECE_BYTES
@@ -821,7 +821,7 @@ impl Worker {
         // within its reply queue (`stream_window`) and the read-ahead
         // buffer. Sent pieces await their acknowledgments within the
         // destination's reply queue and `UNACKNOWLEDGED_PIECE_BYTES`.
-        let (buffer_limit, write_limit) = if self.compact_windows() {
+        let (buffer_limit, write_limit) = if self.compact_windows {
             (COMPACT_STREAM_BYTES, COMPACT_STREAM_BYTES)
         } else {
             (STREAM_BUFFER_BYTES, UNACKNOWLEDGED_PIECE_BYTES)
@@ -1243,8 +1243,7 @@ impl Worker {
                     });
                 }
                 Ok((!reads.is_empty()).then(|| {
-                    let request = if self.compact_windows() && crate::identity::supports_capacity()
-                    {
+                    let request = if self.compact_windows && crate::identity::supports_capacity() {
                         Request::ReadCompactDifferingBatch { block, reads }
                     } else {
                         Request::ReadDifferingBatch { block, reads }

@@ -1533,7 +1533,7 @@ impl Conn for RemoteConn {
         self.deferred.capacity
     }
     fn send_expecting_ok(&mut self, req: Request, what: &'static str) -> Result<()> {
-        let configure = matches!(req, Request::ConfigureHashing(_));
+        let configure = matches!(req, Request::ConfigureTransferHashing(_));
         self.send(req)?;
         self.deferred.pending.push_back(Deferred::Ok {
             what,

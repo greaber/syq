@@ -3099,7 +3099,8 @@ fn fragmented_metadata_replies_preserve_counts_and_errors() {
 #[test]
 fn setup_capacity_belongs_only_to_the_configuration_reply() {
     use crate::resources::Capacity;
-    let configure = || Request::ConfigureHashing(crate::hashing::HashPolicy::default());
+    let configure = || Request::ConfigureTransferHashing(crate::hashing::HashPolicy::default());
+    assert!(configure().control_only());
     let limited = Capacity::estimate(384 << 20, u64::MAX);
     let mut conn = connection_replaying(&[
         Response::Configured(limited),

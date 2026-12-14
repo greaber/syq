@@ -624,6 +624,7 @@ fn pipeline_worker(
     });
     Worker {
         id: 0,
+        compact_windows: false,
         src: Box::new(PipelineConn(src.clone())),
         dst: Box::new(PipelineConn(dst.clone())),
         sched: sched.clone(),
@@ -660,10 +661,12 @@ fn compact_group_limits_follow_active_workers_and_fit_in_place() {
         .capacity
         .set(crate::resources::Capacity::estimate(384 << 20, u64::MAX))
         .unwrap();
-    assert!(!worker.compact_windows());
+    worker.select_windows();
+    assert!(!worker.compact_windows);
     assert_eq!(worker.in_place_group_limit(), MAX_DIFFERING_FILE_BYTES);
     worker.gate = Gate::new(2);
-    assert!(worker.compact_windows());
+    worker.select_windows();
+    assert!(worker.compact_windows);
     let compact = worker.compare_group_limits();
     assert_eq!(
         worker.in_place_group_limit(),
@@ -681,6 +684,9 @@ fn compact_group_limits_follow_active_workers_and_fit_in_place() {
         }
     );
     worker.gate = Gate::new(1);
+    // Retiring peers cannot widen the pending read of this group.
+    assert_eq!(worker.compare_group_limits(), compact);
+    worker.select_windows();
     assert_eq!(worker.compare_group_limits(), normal);
 }
 
@@ -6229,6 +6235,7 @@ fn compact_in_place_edits_compare_by_changed_size_and_never_stream() {
         opts.capacity
             .set(crate::resources::Capacity::estimate(128 << 20, u64::MAX))
             .unwrap();
+        worker.select_windows();
         let mut ops = crate::fsops::FsOps::test_destination(&root.join("target"));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = requests.clone();
@@ -9151,6 +9158,7 @@ fn compact_comparison_bounds_requests_even_at_the_lowest_bandwidth() {
     opts.capacity
         .set(crate::resources::Capacity::estimate(80 << 20, u64::MAX))
         .unwrap();
+    worker.select_windows();
     worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1024)));
     let mut credited = 0;
     worker.transfer_range(&handle, &mut credited).unwrap();

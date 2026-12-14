@@ -63,10 +63,10 @@ directory scanning or control connections, and the ceiling doesn't cap total
 threads, sockets, CPU, or memory.
 
 Syq can reduce the automatic worker count to fit an endpoint's open-file
-limit. On Linux it also checks available memory and any visible cgroup v2
-limits on memory, processes and threads. A limit at either end of a copy
-can reduce the worker count. Syq tells you when it reaches such a limit
-unless you pass `--quiet`.
+limit. Syq tells you when it reaches this limit unless you pass `--quiet`.
+On Linux it also checks available memory and any visible cgroup v2 limits
+on memory, processes and threads. A limit at either end of a copy can
+reduce the worker count.
 
 When memory is tight, syq can also keep less data in flight per worker.
 Fixing the worker count or setting transfer sizes with

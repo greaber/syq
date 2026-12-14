@@ -52,6 +52,8 @@ pub(super) struct Worker {
     pub(super) opts: Arc<Opts>,
     pub(super) bwlimit: Option<Arc<BandwidthLimit>>,
     pub(super) gate: Arc<Gate>,
+    /// Fixed until the current operation has drained all of its replies.
+    pub(super) compact_windows: bool,
     pub(super) observation: Option<Arc<crate::transfer_observations::Actor>>,
     pub(super) benchmark: crate::transfer_tuning::BenchmarkStats,
     /// True once a multi-file `CopyLocal` succeeded on a receiver that may hold
@@ -567,6 +569,7 @@ impl Worker {
             self.sched.return_unstarted(item);
             return Ok(());
         }
+        self.select_windows();
         if self.needs_own_login(&item) {
             // Keep working on the shared login until the new one is ready.
             self.open_own_login();
@@ -925,7 +928,7 @@ impl Worker {
         // Small files are read whole, never into a kept range buffer.
         self.src.release_read_buffer();
         let early = self.dst.track_small_batches(self.progress.clone())?;
-        let window = if self.compact_windows() {
+        let window = if self.compact_windows {
             2
         } else {
             crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH
@@ -1158,11 +1161,12 @@ impl Worker {
 
     /// Only automatic sizing uses the compact windows. Re-evaluate the
     /// active count between batches and ranges, never while draining one.
-    pub(super) fn compact_windows(&self) -> bool {
-        self.opts
+    pub(super) fn select_windows(&mut self) {
+        self.compact_windows = self
+            .opts
             .capacity
             .get()
-            .is_some_and(|capacity| capacity.compact(self.gate.active()))
+            .is_some_and(|capacity| capacity.compact(self.gate.active(), self.id));
     }
 
     pub(super) fn adaptive_batches(&self) -> bool {
@@ -2794,7 +2798,7 @@ impl Worker {
         // An open stream can fill the kernel's socket queues even with
         // just one worker. Bound the outstanding bytes by requiring the
         // ordinary write acknowledgments under memory pressure.
-        let compact = self.compact_windows();
+        let compact = self.compact_windows;
         if !compact
             && self
                 .opts

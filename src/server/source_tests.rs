@@ -100,6 +100,72 @@ fn registration(policy: &SourcePolicy) -> Request {
     }
 }
 
+#[test]
+fn restricted_controls_report_only_requested_capacity_after_authorization() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let policy = source_policy(dir.path());
+    let source_hashing = policy.hashing;
+    let source = SourceAuthority::new(policy, Instant::now() + Duration::from_secs(30)).unwrap();
+    let destination = Arc::new(crate::restricted::tests::time_preserving_test_authority(
+        dir.path(),
+    ));
+    let limit = crate::resources::Capacity::estimate(192 << 20, 64);
+    for (checker, policy) in [
+        (Checker::source(source), source_hashing),
+        (
+            Checker::Destination(destination.clone()),
+            destination.hash_policy(),
+        ),
+    ] {
+        let compress = checker.destination().is_some();
+        let (client, server) = UnixStream::pair().unwrap();
+        let thread = std::thread::spawn(move || {
+            let session = checker.connection_session();
+            let result = serve(
+                server.try_clone().unwrap(),
+                server,
+                ServeSession {
+                    over_ssh: true,
+                    checker: Some(checker.clone()),
+                    capacity: Some(limit),
+                    ..ServeSession::new(session.clone())
+                },
+            );
+            checker.end_connection(&session, true);
+            result
+        });
+        let mut channel = Channel::new(client, thread);
+        let hello = channel.request(Request::Hello {
+            compress,
+            debug: false,
+            token: Vec::new(),
+            role: ConnectionRole::Control,
+        });
+        assert!(matches!(hello, Response::HelloOk { .. }));
+        assert!(matches!(
+            channel.request(Request::ConfigureHashing(policy)),
+            Response::Ok
+        ));
+        let capacity = channel.request(Request::ConfigureTransferHashing(policy));
+        if crate::identity::supports_capacity() {
+            assert!(
+                matches!(capacity, Response::Configured(value) if value == limit),
+                "{capacity:?}"
+            );
+        } else {
+            assert!(matches!(capacity, Response::Ok));
+        }
+        let mut unauthorized = policy;
+        unauthorized.transfer_integrity = !policy.transfer_integrity;
+        let error = channel.request(Request::ConfigureTransferHashing(unauthorized));
+        assert!(
+            matches!(error, Response::Err(_) | Response::EndpointError(_)),
+            "{error:?}"
+        );
+        channel.shutdown();
+    }
+}
+
 struct SourceServer {
     authority: Arc<SourceAuthority>,
     session: DescriptorSessionSlot,

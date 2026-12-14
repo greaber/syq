@@ -1756,6 +1756,9 @@ pub enum WireRequest<Data> {
         block: u64,
         reads: Vec<DifferingRead>,
     },
+    /// Control setup for an automatic transfer. As `ConfigureHashing`,
+    /// but a successful peer may include its estimated worker budget.
+    ConfigureTransferHashing(crate::hashing::HashPolicy),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2012,7 +2015,8 @@ impl Request {
     pub(crate) fn control_only(&self) -> bool {
         matches!(
             self,
-            Request::TcpListen { .. }
+            Request::ConfigureTransferHashing(_)
+                | Request::TcpListen { .. }
                 | Request::CreateSendBudget { .. }
                 | Request::DescriptorCopy(_)
                 | Request::ListDir { .. }
@@ -2215,7 +2219,7 @@ pub enum WireResponse<Data> {
     },
     Snapshot(SnapshotReply),
     SnapshotNotices(u8),
-    /// A successful control ConfigureHashing response with optional
+    /// A successful ConfigureTransferHashing response with optional
     /// worker limits. Obey the released preamble identity (see server).
     Configured(crate::resources::Capacity),
 }

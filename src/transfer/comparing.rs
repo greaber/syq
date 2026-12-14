@@ -279,7 +279,7 @@ impl Worker {
         let configured = self.opts.block.min(self.transfer_block());
         let src_pipelines = self.src.supports_request_pipelining();
         let dst_pipelines = self.dst.supports_request_pipelining();
-        let compact = self.compact_windows();
+        let compact = self.compact_windows;
         if compact || !self.opts.adaptive_ranges() {
             // Fixed sizes, as configured: windows of `pipeline-depth` blocks,
             // one hashed ahead while the last is read, if the receiver can

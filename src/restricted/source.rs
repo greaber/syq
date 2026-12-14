@@ -675,7 +675,7 @@ impl SourceConnection {
                     "source sender budget differs from approval"
                 );
             }
-            Request::ConfigureHashing(hashing) => {
+            Request::ConfigureHashing(hashing) | Request::ConfigureTransferHashing(hashing) => {
                 ensure!(
                     *hashing == policy.hashing,
                     "source hashing differs from approval"

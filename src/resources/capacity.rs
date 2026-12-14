@@ -5,6 +5,8 @@
 use serde::{Deserialize, Serialize};
 
 const UNLIMITED: u16 = crate::server::MAX_WORKER_CONNECTIONS as u16;
+const COMPACT_MIB: usize = 56;
+const FULL_MIB: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Capacity {
@@ -48,12 +50,17 @@ impl Capacity {
         usize::from(self.memory.min(self.tasks).max(1))
     }
 
-    pub fn task_limited(self) -> bool {
-        self.tasks < self.memory
-    }
-
-    pub fn compact(self, active: usize) -> bool {
-        active > usize::from(self.full_windows)
+    /// Budget compact windows for everyone first. Give lower numbered
+    /// workers the remaining room, so crossing a full-window threshold
+    /// does not switch the entire transfer to smaller buffers at once.
+    pub fn compact(self, active: usize, id: usize) -> bool {
+        let full = usize::from(self.full_windows);
+        if active <= full {
+            return false;
+        }
+        let budget = (usize::from(self.memory) * COMPACT_MIB).max(full * FULL_MIB);
+        let spare = budget.saturating_sub(active.saturating_mul(COMPACT_MIB));
+        id >= spare / (FULL_MIB - COMPACT_MIB)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -67,10 +74,10 @@ impl Capacity {
         let available = (bytes / 2).saturating_sub(16 * MIB);
         let workers = |n: u64| n.min(u64::from(UNLIMITED)) as u16;
         Self {
-            memory: workers(available / (56 * MIB)).max(1),
+            memory: workers(available / (COMPACT_MIB as u64 * MIB)).max(1),
             // Leave room for setup, then count worker and reader threads.
             tasks: workers((tasks / 2).saturating_sub(8) / 4).max(1),
-            full_windows: workers(available / (128 * MIB)),
+            full_windows: workers(available / (FULL_MIB as u64 * MIB)),
         }
     }
 }
@@ -93,15 +100,14 @@ mod linux {
         })
     }
 
-    // Only the inactive, clean portion of the file cache is a candidate
-    // for reclaim. Leave a margin for concurrent use and accounting lag.
+    // Only count inactive, clean file cache. Shared memory is already
+    // excluded from inactive_file. The worker estimate halves the
+    // resulting headroom, including the reclaimable portion, once.
     fn reclaimable(stat: &str) -> u64 {
         let count = |key| field(stat, key).unwrap_or(0);
         count("inactive_file")
-            .saturating_sub(count("shmem"))
             .saturating_sub(count("file_dirty"))
             .saturating_sub(count("file_writeback"))
-            / 2
     }
 
     fn absolute(path: &Path) -> bool {
@@ -243,7 +249,7 @@ mod linux {
         fs::write(parent.join("memory.stat"), stat).unwrap();
         fs::write(leaf.join("pids.max"), "104\n").unwrap();
         fs::write(leaf.join("pids.current"), "8\n").unwrap();
-        assert_eq!(sample(None), Capacity::estimate(384 * mib, 96));
+        assert_eq!(sample(None), Capacity::estimate(592 * mib, 96));
         assert_eq!(sample(Some(200 * mib)), Capacity::estimate(200 * mib, 96));
         fs::write(leaf.join("memory.max"), (128 * mib).to_string()).unwrap();
         fs::write(leaf.join("memory.current"), (160 * mib).to_string()).unwrap();
@@ -286,11 +292,32 @@ mod tests {
                 let slots = Capacity::estimate(u64::MAX, (8 + 4 * n) * 2 - 1 + delta);
                 assert_eq!(slots.workers(), count);
                 let windows = Capacity::estimate((16 + 128 * n) * 2 * MIB - 1 + delta, u64::MAX);
-                assert_eq!(windows.compact(n as usize), whole < n || n > max);
+                assert_eq!(
+                    windows.compact(n as usize, n as usize - 1),
+                    whole < n || n > max
+                );
             }
         }
         assert_eq!(Capacity::estimate(u64::MAX, u64::MAX), Capacity::default());
         assert_eq!(Capacity::estimate(0, 0).workers(), 1);
+    }
+
+    #[test]
+    fn memory_growth_adds_full_windows_gradually() {
+        for active in [8, 16, 32, 64, 128, 256] {
+            let full = |bytes| {
+                let budget = Capacity::estimate(bytes, u64::MAX);
+                (0..active)
+                    .filter(|&id| !budget.compact(active, id))
+                    .count()
+            };
+            let edge = (16 + active as u64 * 128) * 2 * MIB;
+            assert_eq!(full(edge), active);
+            // The compact worker count saturates at the protocol cap.
+            // Above that, the coarser full-window count may cost two slots.
+            assert!((active - 2..active).contains(&full(edge - 1)));
+            assert_eq!(full((16 + active as u64 * 56) * 2 * MIB), 0);
+        }
     }
 
     #[test]
@@ -299,10 +326,10 @@ mod tests {
         let source = Capacity::estimate(384 * MIB, u64::MAX);
         let receiver = Capacity::estimate(u64::MAX, 32);
         let limits = client.combine(source).combine(receiver);
-        assert!(limits.task_limited());
+        assert_eq!(limits.tasks, 2);
         assert_eq!(limits.workers(), 2);
-        assert!(!limits.compact(1));
-        assert!(limits.compact(2));
+        assert!(!limits.compact(1, 0));
+        assert!(limits.compact(2, 0));
         assert_eq!(limits, receiver.combine(source.combine(client)));
         assert_eq!(limits, limits.combine(Capacity::default()));
         let invalid = Capacity {
@@ -311,6 +338,6 @@ mod tests {
             full_windows: u16::MAX,
         };
         assert_eq!(limits.combine(invalid).workers(), 1);
-        assert!(limits.combine(invalid).compact(2));
+        assert!(limits.combine(invalid).compact(2, 0));
     }
 }

@@ -2563,6 +2563,7 @@ impl FsOps {
             }
             Request::ConfigureComparison
             | Request::ConfigureHashing(_)
+            | Request::ConfigureTransferHashing(_)
             | Request::Hello { .. }
             | Request::TcpListen { .. }
             | Request::ListDir { .. }
