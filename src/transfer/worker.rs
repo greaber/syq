@@ -1450,10 +1450,17 @@ impl Worker {
             self.skip_kept(idx, &job);
             return Ok(());
         }
+        self.record_file_failure(idx, &e);
+        Ok(())
+    }
+
+    /// The receiver's reply can establish a file failure even if another
+    /// request has since lost its connection. Record it before reconnecting.
+    pub(super) fn record_file_failure(&self, idx: usize, error: &anyhow::Error) {
         if self.sched.fail_file(idx) {
             let job = self.job(idx);
-            let failure = FileFailure::of(&e, self.opts.failure_hint_at(&job.dst()));
-            let listing = self.receiver_listing(idx, &e);
+            let failure = FileFailure::of(error, self.opts.failure_hint_at(&job.dst()));
+            let listing = self.receiver_listing(idx, error);
             self.progress.entry_error_classified(
                 &format!("syq: {}: {}", job.rel(), failure.message),
                 Some(failure.class),
@@ -1465,7 +1472,6 @@ impl Worker {
                 self.sched.abort();
             }
         }
-        Ok(())
     }
 
     /// Whether `job`'s failure only shows a destination its existing-file
