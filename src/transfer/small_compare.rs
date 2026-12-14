@@ -126,8 +126,8 @@ const _: () = assert!(COMPARE_GROUP_BYTES <= crate::proto::MAX_READ_BYTES);
 /// edit then costs this much, not a whole default comparison block.
 const PATCH_BLOCK: u64 = crate::proto::MIN_HASH_BLOCK_BYTES;
 /// Files up to this size that `--in-place=update` updates in place are
-/// compared in groups. An in-place edit must fit the current inline
-/// budget to be written in a group. Larger edits take the per-file path.
+/// compared in groups. The receiver can collect the differing blocks
+/// of one such file before writing, even when they arrive in pieces.
 const IN_PLACE_MAX_FILE: u64 = crate::proto::MAX_DIFFERING_FILE_BYTES;
 
 /// What comparing one file decided.
