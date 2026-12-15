@@ -75,18 +75,28 @@ def main():
     # Cargo treats the temporary registry at <build>/package/tmp-registry
     # as immutable for a given name and version. Two commits can instead
     # produce different sibling archives at the same workspace version.
-    # Give the registry its own path for each verification. Keep the
-    # normal debug output so unrelated dependencies can still be reused.
+    # Give the registry a new path for each verification. Keep Cargo's
+    # debug tree together so paths to generated files stay relative to
+    # this build root. A symlink to debug would leave absolute references
+    # to the temporary path in the next run's dependency fingerprints.
     command = ["cargo", "package", "--locked"]
     if verify:
         packaged = subprocess.run([*command, "--no-verify"])
     else:
         build = metadata["build_directory"]
-        debug = os.path.join(build, "debug")
-        os.makedirs(debug, exist_ok=True)
+        os.makedirs(build, exist_ok=True)
+        # Move only the cache owned by this script. Other Cargo commands
+        # can keep using the normal debug directory throughout.
+        cached = os.path.join(build, "syq-package-debug")
         with tempfile.TemporaryDirectory(dir=build, prefix="package-check-") as scratch:
-            os.symlink(debug, os.path.join(scratch, "debug"), target_is_directory=True)
-            packaged = subprocess.run(command, env={**os.environ, "CARGO_BUILD_BUILD_DIR": scratch})
+            debug = os.path.join(scratch, "debug")
+            if os.path.isdir(cached):
+                os.rename(cached, debug)
+            try:
+                packaged = subprocess.run(command, env={**os.environ, "CARGO_BUILD_BUILD_DIR": scratch})
+            finally:
+                if os.path.isdir(debug):
+                    os.rename(debug, cached)
     if packaged.returncode:
         return packaged.returncode
     if verify:
