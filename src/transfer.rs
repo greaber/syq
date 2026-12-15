@@ -179,13 +179,65 @@ fn reuse_startup_ssh(id: usize, autotune: bool) -> bool {
 
 /// How many of the first SSH workers can share the control login?
 /// On delayed links the login cost outweighed the benefit of separate
-/// TCP streams up to about six steps of data. Add one login there and
-/// another per step, keeping the first two channels for a quick start.
+/// TCP streams up to about six steps of data. With large TCP buffers
+/// a few logins can already fill a fast link, so space later logins
+/// farther apart. Keep the first two channels for a quick start.
 fn planned_ssh_channels(workers: usize, bytes: u64, step: u64) -> usize {
-    let allowance = 5 * step;
-    let independent = bytes.saturating_sub(allowance) / step;
+    // Steps range from 4 to 128 MiB. Keep the measured spacing for
+    // small buffers and gradually widen it to 512 MiB at the upper end.
+    let spacing = step.max(step * step / (32 << 20));
+    let independent = bytes
+        .checked_sub(6 * step)
+        .map_or(0, |rest| 1 + rest / spacing);
     let limit = workers.min(tune::START_SSH);
     limit - independent.min(limit.saturating_sub(2) as u64) as usize
+}
+
+/// An automatic SSH plan can anticipate data in directories that the
+/// receiver is still creating. Workers can also take newly queued files
+/// before the planner has finished a batch and updated that estimate.
+#[derive(Default)]
+struct SshChannels {
+    step: std::sync::OnceLock<u64>,
+    initial: std::sync::atomic::AtomicUsize,
+    bytes: AtomicU64,
+}
+
+impl SshChannels {
+    fn plan(&self, workers: usize, bytes: u64, step: impl FnOnce() -> u64) {
+        self.initial.store(workers, Relaxed);
+        self.bytes.store(bytes, Relaxed);
+        self.step.get_or_init(step);
+    }
+
+    /// If one TCP window can hold two whole batches, let workers start on
+    /// the first login while their separate logins open. Otherwise an
+    /// entire batch could sit on the shared connection while the other
+    /// logins wait for their next file. Each step represents two windows.
+    fn share_at_start(&self, id: usize, progress: &Progress) -> bool {
+        if self
+            .step
+            .get()
+            .is_some_and(|&step| step >= 4 * crate::transfer_tuning::DEFAULT_BATCH_BYTES)
+        {
+            id < self.initial.load(Relaxed).min(tune::START_SSH)
+        } else {
+            id < self.shared(progress)
+        }
+    }
+
+    fn shared(&self, progress: &Progress) -> usize {
+        let Some(&step) = self.step.get() else {
+            return 0;
+        };
+        // Whichever count is larger is a better lower bound. The planner
+        // includes each file in bytes_total before queuing it.
+        let bytes = self
+            .bytes
+            .load(Relaxed)
+            .max(progress.bytes_total.load(Relaxed));
+        planned_ssh_channels(self.initial.load(Relaxed), bytes, step).max(1)
+    }
 }
 
 fn initial_fast_workers(
@@ -242,9 +294,8 @@ pub struct Opts {
     pub tuning: crate::transfer_tuning::TransferTuning,
     /// Available once the controls have replied, before workers start.
     capacity: std::sync::OnceLock<crate::resources::Capacity>,
-    /// Number of initial workers sharing the control login on a fresh SSH
-    /// copy. Zero retains per-file selection on other copies.
-    ssh_channels: std::sync::atomic::AtomicUsize,
+    /// Without a fresh SSH plan, retain per-file login selection.
+    ssh_channels: SshChannels,
     pub transfer_strategy: crate::cli::TransferStrategy,
     benchmark: Option<Mutex<crate::transfer_tuning::BenchmarkStats>>,
     /// Settled before sharing these options; clone claims must fit preflight.
@@ -3362,7 +3413,6 @@ fn run_transfer(
                 return;
             }
             let startup = reuse_startup_ssh(id, autotune);
-            let reuse_control = startup || id < opts.ssh_channels.load(Relaxed);
             let admission = gate.clone();
             let failed_schedule = sched.clone();
             let failed_progress = progress.clone();
@@ -3422,6 +3472,7 @@ fn run_transfer(
                 let mut setup = Some(progress.clock.setup.begin());
                 gate.mark_warming(id);
                 let mut failures = 0u32;
+                let mut allow_planned_sharing = true;
                 loop {
                     // Once every file is finished or the copy has failed, a
                     // connection, or a retry, would have nothing to do.
@@ -3430,6 +3481,10 @@ fn run_transfer(
                         return Ok(());
                     }
                     let t0 = std::time::Instant::now();
+                    // On reconnect the copy may already need separate logins.
+                    let reuse_control = startup
+                        || (allow_planned_sharing
+                            && opts.ssh_channels.share_at_start(id, &progress));
                     let conns = connector
                         .source(reuse_control)
                         .and_then(|src| Ok((src, connector.destination(reuse_control)?)));
@@ -3529,8 +3584,8 @@ fn run_transfer(
                             opts.tuning.streaming_request_size(opts.block, None),
                         );
                     }
-                    // A worker on the shared login logs in on its own, for
-                    // the sides that share it, when it takes a larger file.
+                    // A worker sharing the login can move to its own
+                    // login when the copy grows large enough.
                     let shared = (src.shares_ssh_login(), dst.shares_ssh_login());
                     let on_shared_login = !startup && (shared.0 || shared.1);
                     let own_login = if on_shared_login {
@@ -3595,8 +3650,9 @@ fn run_transfer(
                     let dropped = result.is_err() && !invalid_range && worker.transport_dead();
                     match result {
                         Ok(()) if worker.leaving_shared_login => {
-                            // Its own login failed: end the shared sessions
-                            // and log in again here, as later connections do.
+                            // Use the ordinary login retry limit even if the
+                            // plan later suggests sharing this worker again.
+                            allow_planned_sharing = false;
                             for spec in [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec)
                             {
                                 spec.set_ssh_multiplexing(false);
@@ -5086,12 +5142,10 @@ fn run_transfer(
         && !opts.block_explicit
         && opts.tuning == Default::default()
         && opts.src_remote != opts.dst_remote;
-    let ssh_step = std::cell::OnceCell::new();
     let plan_channels = |initial, files, bytes, all_tcp: bool| {
         if plan_ssh_logins && files > 1 && !all_tcp {
-            let step = *ssh_step.get_or_init(|| endpoints.ssh_login_step());
-            let n = planned_ssh_channels(initial, bytes, step);
-            opts.ssh_channels.store(n.max(1), Relaxed);
+            opts.ssh_channels
+                .plan(initial, bytes, || endpoints.ssh_login_step());
             true
         } else {
             false

@@ -114,7 +114,9 @@ automatic copy of several files to a new or empty directory, syq uses the
 total size found so far and, when available, the TCP buffer limits at both
 ends to decide how many workers share the first login. Sharing saves login
 time on short copies. Separate logins can carry more data in parallel on a
-longer copy. This choice applies only within the current copy.
+longer copy. With large buffers, workers can start on the first login
+while their separate logins open. Sharing applies only within the current
+copy.
 
 ## Inspect tuning history
 

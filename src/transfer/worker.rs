@@ -133,7 +133,7 @@ pub(super) enum OwnLogin {
     /// to one or is leaving the shared login.
     #[default]
     None,
-    /// Opens the login when the worker first takes a larger file.
+    /// Opens the login when this worker needs its own stream.
     Unopened(Box<dyn FnOnce() -> Result<OwnConnections> + Send>),
     Opening(PendingLogin),
     /// The login could not even start.
@@ -592,7 +592,7 @@ impl Worker {
             // Publishing moves no file data.
             Item::Exit | Item::Finish { .. } => return false,
         };
-        let shared = self.opts.ssh_channels.load(Relaxed);
+        let shared = self.opts.ssh_channels.shared(&self.progress);
         if shared != 0 {
             return self.id >= shared;
         }

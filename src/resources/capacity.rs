@@ -109,8 +109,8 @@ fn ssh_step_bytes(local: Option<u8>, remote: Option<u8>) -> u64 {
 #[cfg(any(target_os = "linux", test))]
 fn ssh_step_hint(send: u64, receive: u64) -> u8 {
     // One encrypted stream shares a TCP window across all its channels.
-    // Delayed SSH trials with 4 to 64 MiB buffers favoured another login
-    // per 8 to 128 MiB. These ceilings are hints, not measured throughput.
+    // Use two windows for the initial step. The scheduler spaces out
+    // additional logins when both endpoints have large buffers.
     (send.min(receive) / (512 << 10)).clamp(MIN_SSH_STEP.into(), MAX_SSH_STEP.into()) as u8
 }
 

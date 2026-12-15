@@ -3694,9 +3694,13 @@ fn ssh_startup_workers_are_bounded_by_files_and_splittable_ranges() {
 fn independent_ssh_logins_increase_gradually_with_the_size_of_the_plan() {
     // At every additional login, check both neighbouring byte counts.
     // The usual first two automatic workers still share even for bulk work.
-    for step in (4u64..=128).map(|mib| mib << 20) {
+    assert_eq!(planned_ssh_channels(8, 2 << 30, 128 << 20), 5);
+    assert_eq!(planned_ssh_channels(8, 88 << 20, 8 << 20), 2);
+    for mib in 4u64..=128 {
+        let step = mib << 20;
+        let spacing = mib * mib.max(32) * (1 << 15);
         for added in 1..=6 {
-            let bytes = step * (5 + added as u64);
+            let bytes = step * 6 + spacing * (added as u64 - 1);
             assert_eq!(planned_ssh_channels(8, bytes - 1, step), 9 - added);
             assert_eq!(planned_ssh_channels(8, bytes, step), 8 - added);
             assert_eq!(planned_ssh_channels(8, bytes + 1, step), 8 - added);
@@ -3720,18 +3724,31 @@ fn shared_ssh_workers_follow_the_running_size_of_the_copy() {
     let mut worker = pipeline_worker(&sched, &state, &state, true);
     worker.on_shared_login = true;
     worker.id = 5;
-    let step = 16 << 20;
-    worker
-        .opts
-        .ssh_channels
-        .store(planned_ssh_channels(8, 48 << 20, step), Relaxed);
+    let channels = &worker.opts.ssh_channels;
+    channels.plan(8, 48 << 20, || 8 << 20);
     assert!(!worker.needs_own_login(&Item::File(1)));
-    // A longer plan can use independent streams even for small items.
+    // A final batch of eight large files is already visible to workers,
+    // but the planner has not yet finished the batch or revised its plan.
     worker
-        .opts
-        .ssh_channels
-        .store(planned_ssh_channels(8, 144 << 20, step), Relaxed);
+        .progress
+        .bytes_total
+        .store((8 << 20) + 8 * ((64 << 20) + 1), Relaxed);
+    assert_eq!(channels.shared(&worker.progress), 2);
     assert!(worker.needs_own_login(&Item::File(0)));
+    // New estimates include upcoming files that have no queue entry yet.
+    worker.progress.bytes_total.store(48 << 20, Relaxed);
+    channels.plan(8, 72 << 20, || unreachable!());
+    assert_eq!(channels.shared(&worker.progress), 4);
+    assert!(channels.share_at_start(3, &worker.progress));
+    assert!(!channels.share_at_start(4, &worker.progress));
+    assert!(worker.needs_own_login(&Item::File(0)));
+    for (mib, early) in [(63, false), (64, true), (65, true)] {
+        let channels = SshChannels::default();
+        channels.plan(8, 2048 << 20, || mib << 20);
+        assert_eq!(channels.shared(&worker.progress), 2);
+        assert_eq!(channels.share_at_start(7, &worker.progress), early);
+        assert!(!channels.share_at_start(8, &worker.progress));
+    }
     assert!(!worker.needs_own_login(&Item::Exit));
     worker.on_shared_login = false;
     assert!(!worker.needs_own_login(&Item::File(0)));
