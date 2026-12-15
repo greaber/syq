@@ -110,7 +110,7 @@ const _: () = assert!(super::publication::DEFERRED_PUBLICATIONS < OWED_REPLIES);
 /// reader queues `queue` replies: the queue less the room for replies still
 /// owed, so that the reader never stops reading replies while the worker
 /// sends, and never fewer than sixteen, or the whole queue if it is smaller.
-fn stream_window(queue: usize) -> usize {
+pub(super) fn stream_window(queue: usize) -> usize {
     queue
         .saturating_sub(OWED_REPLIES)
         .max(queue.min(COMPARE_WINDOW))

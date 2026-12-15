@@ -4760,7 +4760,12 @@ mod tests {
             assert!(matches!(reply, Response::Ok), "{reply:?}");
             let paths = sidecars(directory);
             assert_eq!(paths.len(), 1);
-            assert_eq!(fs::metadata(&paths[0]).unwrap().len(), 0);
+            let reserved_len = if crate::identity::supports_capacity() {
+                0
+            } else {
+                len
+            };
+            assert_eq!(fs::metadata(&paths[0]).unwrap().len(), reserved_len);
             ops.abandon_patch_stream();
             assert!(sidecars(directory).is_empty());
         }
@@ -4823,8 +4828,14 @@ mod tests {
             );
             let paths = sidecars(directory);
             assert_eq!(paths.len(), 1);
-            if batch == NEW_FILE_STREAM {
-                assert_eq!(fs::read(&paths[0]).unwrap(), prefix);
+            // The released protocol treats zero as a plain batch number.
+            // That stage can be pre-sized, but never retained on disconnect.
+            let resumable = batch == NEW_FILE_STREAM && crate::identity::supports_capacity();
+            let keep = keep && resumable;
+            let stored = fs::read(&paths[0]).unwrap();
+            assert!(stored.starts_with(prefix), "{case}");
+            if resumable {
+                assert_eq!(stored.len(), received, "{case}");
             }
             match case {
                 "cancel" => ops.abandon_patch_stream(),

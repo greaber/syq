@@ -3005,6 +3005,75 @@ fn empty_file_groups_only_request_metadata() {
 }
 
 #[test]
+fn remote_batches_keep_partly_filled_groups_in_flight_within_one_batch() {
+    // At 512 KiB plus one byte, adjacent files no longer fit in
+    // the same 1 MiB group. Let a worker cover the same bytes with
+    // more groups, including when memory limits us to one worker.
+    for (size, count, automatic) in [
+        ((1 << 18) + 1, 40, 21),
+        ((1 << 19) + 1, 31, 31),
+        ((1 << 20) - 1, 16, 16),
+    ] {
+        for (compact, fixed, sync, abort, queue) in [
+            (true, false, false, false, Some(256)),
+            (false, false, true, false, None),
+            (true, false, false, true, Some(256)),
+            (false, true, false, false, None),
+            (true, false, false, false, Some(7)),
+        ] {
+            let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+            let src = Arc::new(Mutex::new(PipelineState {
+                synchronous: sync,
+                reply_queue: queue,
+                auto_small_size: Some(size),
+                abort_on_receive: abort.then(|| sched.clone()),
+                ..Default::default()
+            }));
+            let dst = Arc::new(Mutex::new(PipelineState {
+                auto_small_size: Some(size),
+                reply_queue: queue,
+                ..Default::default()
+            }));
+            let mut worker = pipeline_worker(&sched, &src, &dst, true);
+            if fixed {
+                Arc::get_mut(&mut worker.opts).unwrap().tuning.workers = Some(1);
+            }
+            worker.compact_windows = compact;
+            let jobs: Vec<_> = (0..count)
+                .map(|i| pipeline_snapshot(pipeline_job(format!("file{i}").as_bytes(), size)))
+                .collect();
+            let mut groups = (0..count).map(|i| i..i + 1);
+            let mut results = (0..count).map(|_| None).collect::<Vec<_>>();
+            worker
+                .transfer_small_batches(&jobs, |_| groups.next(), &mut results)
+                .unwrap();
+            let rd = src.lock().unwrap();
+            let wr = dst.lock().unwrap();
+            let depth = if fixed {
+                4
+            } else {
+                automatic.min(queue.unwrap_or(automatic))
+            };
+            assert_eq!(rd.sent_at_receive[0], if sync { 1 } else { depth });
+            assert!(rd.replies.is_empty() && wr.replies.is_empty());
+            if abort {
+                assert!(sched.is_aborted());
+                assert_eq!(rd.requests.len(), depth);
+                assert!(wr.requests.is_empty());
+                assert!(results.iter().all(Option::is_none));
+            } else {
+                assert_eq!(wr.sent_at_receive[0], depth);
+                assert!(results.iter().all(|r| matches!(r, Some(Ok(_)))));
+                assert_eq!(
+                    worker.progress.bytes_done.load(Relaxed),
+                    count as u64 * size
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
     let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
     let idx = sched.push_file(pipeline_job(b"file", 4 << 20));

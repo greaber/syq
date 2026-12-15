@@ -752,7 +752,12 @@ impl Worker {
             && !job.inplace
             && matches!(job.target_condition, TargetCondition::Any)
             && !self.inspects_destination(job)
-            && !self.opts.same_host
+            && self.automatic_remote_batches()
+            && crate::identity::supports_capacity()
+    }
+
+    fn automatic_remote_batches(&self) -> bool {
+        !self.opts.same_host
             && (self.opts.src_remote || self.opts.dst_remote)
             && !self.opts.restricted_source
             && !self.opts.restricted_receiver
@@ -762,7 +767,6 @@ impl Worker {
             && self.bwlimit.is_none()
             && self.opts.tuning == Default::default()
             && self.opts.reuses_blocks()
-            && crate::identity::supports_capacity()
     }
 
     /// An existing file can take the same batch as a new file when this copy
@@ -969,16 +973,29 @@ impl Worker {
         } else {
             crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH
         };
-        let mut read_window = if self.src.supports_request_pipelining() {
-            window
+        // Whole files can leave a group just over half full. Size the
+        // window in half groups so the extra request at that boundary
+        // need not wait for another round trip. Keep the usual short
+        // window for light batches so other workers can take their files.
+        // Read and write groups share one batch (at most 16 MiB).
+        let window = if self.automatic_remote_batches() {
+            let bytes = jobs.iter().map(|job| job.entry.size).sum::<u64>();
+            let budget = bytes.min(crate::transfer_tuning::DEFAULT_BATCH_BYTES);
+            window.max(budget.div_ceil(FAST_GROUP_BYTES / 2) as usize)
         } else {
-            1
-        };
-        let write_window = if self.dst.supports_request_pipelining() {
             window
-        } else {
-            1
         };
+        let depth = |conn: &dyn Conn| {
+            if !conn.supports_request_pipelining() {
+                1
+            } else if let Some(queue) = conn.reply_queue() {
+                window.min(small_compare::stream_window(queue)).max(1)
+            } else {
+                window
+            }
+        };
+        let mut read_window = depth(&*self.src);
+        let write_window = depth(&*self.dst);
         // Connection setup supplies a conservative latency allowance even
         // for SSH, which has no kernel RTT observation. Do not mistake an
         // ordinary WAN response for a stalled source read. Keep the conservative
@@ -1233,8 +1250,6 @@ impl Worker {
         // read and write windows rather than moving its whole payload before
         // the first write, and idle workers take the later groups. Return
         // the first group before collecting a full read window.
-        let group_bytes =
-            FAST_BATCH_READ_BYTES / crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH as u64;
         // A same-machine copy's receiver runs on this machine, so its
         // requests cost no network round trip and its groups stay small
         // enough in files to share out when every file is queued at once.
@@ -1273,7 +1288,7 @@ impl Worker {
             };
             if i > start
                 && (bytes.saturating_add(file_bytes)
-                    > group_bytes
+                    > FAST_GROUP_BYTES
                         .min(crate::proto::MAX_READ_BYTES)
                         .min(first_limit.bytes)
                     || path_bytes.saturating_add(source_bytes) > SOURCE_BATCH_PATH_BYTES
