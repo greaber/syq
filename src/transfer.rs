@@ -103,6 +103,36 @@ const FAST_BATCH_READ_BYTES: u64 = 4 << 20;
 /// filesystems could not tell the sizes apart.
 const LOCAL_GROUP_FILES: usize = 64;
 
+// SSH measurements from sending new files can overstate the concurrency
+// needed to compare updates. Back off at most one doubling: same-size files
+// can still differ throughout. A new, resized or large file lets the planner
+// request the full hint again.
+const SSH_UPDATE_FLOOR: usize = 32;
+
+fn ssh_update_start(
+    workers: usize,
+    checked: &std::cell::Cell<Option<usize>>,
+    sched: &Sched,
+) -> usize {
+    let Some(first) = checked.get() else {
+        return workers;
+    };
+    let jobs = sched.jobs.lock().unwrap();
+    if (first..jobs.len()).all(|idx| {
+        let size = jobs[idx].entry.size;
+        size <= sched.min_split
+            && jobs
+                .destination(idx)
+                .is_some_and(|dst| dst.kind() == Kind::File && dst.size() == size)
+    }) {
+        checked.set(Some(jobs.len()));
+        workers.min(SSH_UPDATE_FLOOR.max(workers.div_ceil(2)))
+    } else {
+        checked.set(None);
+        workers
+    }
+}
+
 /// Upper bound: each file needs one worker, and each simultaneous range must
 /// contain at least min_split bytes. Balanced/aligned splitting can use fewer.
 fn initial_range_workers(
@@ -4742,6 +4772,7 @@ fn run_transfer(
         progress.println(&itemize::new_directory(b""));
     }
 
+    let ssh_updates_checked = std::cell::Cell::new(None);
     let remote_root_initially_missing = dst.is_remote() && dst_initially_missing;
     // Buffered planning performs no destination mutations and starts no
     // workers. Let route probes overlap that scan, while preserving the early
@@ -4931,6 +4962,14 @@ fn run_transfer(
                 .flatten();
             if let Some(hint) = &hint {
                 args.transfer.connections = hint.workers.min(maximum_workers);
+                if args.transfer.connections > SSH_UPDATE_FLOOR
+                    && !hint.refine
+                    && profile == tune::TransportProfile::Ssh
+                    && !src_ep.is_remote()
+                    && opts.reuses_blocks()
+                {
+                    ssh_updates_checked.set(Some(0));
+                }
             }
             gate.set_active(args.transfer.connections);
             args.transfer.connections = gate.active();
@@ -4954,8 +4993,13 @@ fn run_transfer(
         print_transport_diagnostics(args, &src_ep, &dst_ep);
         if args.verbose >= 2 {
             if let Some(hint) = &selected_history {
+                let action = if ssh_updates_checked.get().is_some() {
+                    "considering"
+                } else {
+                    "starting with"
+                };
                 crate::output::diagnostic!(
-                    "syq: auto-tuning: starting with {} connections from transfer {} ({} match)",
+                    "syq: auto-tuning: {action} {} connections from transfer {} ({} match)",
                     args.transfer.connections,
                     hint.run,
                     hint.matched
@@ -5124,6 +5168,7 @@ fn run_transfer(
         } else {
             streaming_connections
         };
+        let initial = ssh_update_start(initial, &ssh_updates_checked, &sched);
         if streaming_all_shareable.get() {
             let jobs = sched.jobs.lock().unwrap();
             let shareable = (streaming_checked_sharing.get()..jobs.len())
@@ -5544,6 +5589,7 @@ fn run_transfer(
                     } else {
                         args.transfer.connections
                     };
+                    initial = ssh_update_start(initial, &ssh_updates_checked, &sched);
                     if autotune
                         && fresh_destination
                         && !multiplex_small_files
