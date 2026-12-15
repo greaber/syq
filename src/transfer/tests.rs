@@ -3690,6 +3690,22 @@ fn ssh_startup_workers_are_bounded_by_files_and_splittable_ranges() {
 }
 
 #[test]
+fn independent_ssh_logins_increase_gradually_with_the_size_of_the_plan() {
+    // At every additional login, check both neighbouring byte counts.
+    // The usual first two automatic workers still share even for bulk work.
+    for (n, mib) in [544, 704, 864, 1024, 1184, 1344].into_iter().enumerate() {
+        let bytes = (mib as u64) << 20;
+        assert_eq!(planned_ssh_channels(8, bytes - 1), 8 - n);
+        assert_eq!(planned_ssh_channels(8, bytes), 7 - n);
+        assert_eq!(planned_ssh_channels(8, bytes + 1), 7 - n);
+    }
+    for workers in [0, 1, 2, 3, 5, 7, 8, 9, 64, 256] {
+        assert_eq!(planned_ssh_channels(workers, 0), workers.min(8));
+        assert_eq!(planned_ssh_channels(workers, u64::MAX), workers.min(2));
+    }
+}
+
+#[test]
 fn initial_fast_workers_preserve_startup_file_and_byte_budgets() {
     assert_eq!(
         initial_fast_workers(

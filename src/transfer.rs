@@ -171,8 +171,24 @@ impl StartRule {
     }
 }
 
+/// The first fixed worker or first two automatic workers can use the
+/// copy's SSH connection even before we know the size of the job.
 fn reuse_startup_ssh(id: usize, autotune: bool) -> bool {
     id == 0 || (autotune && id == 1)
+}
+
+/// A fresh, fully planned SSH copy can often finish on the control
+/// login before more independent logins would pay for themselves.
+/// On longer transfers each independent SSH process provides another
+/// cipher and TCP stream. Bring them in one at a time by *total* work.
+/// The measured short-copy range ends around half a GiB, and all
+/// ordinary bulk logins are useful again by about 1.3 GiB.
+fn planned_ssh_channels(workers: usize, bytes: u64) -> usize {
+    const SHARED_BYTES: u64 = 384 << 20;
+    const BYTES_PER_LOGIN: u64 = 160 << 20;
+    let independent = bytes.saturating_sub(SHARED_BYTES) / BYTES_PER_LOGIN;
+    let limit = workers.min(tune::START_SSH);
+    limit - independent.min(limit.saturating_sub(2) as u64) as usize
 }
 
 fn initial_fast_workers(
@@ -209,8 +225,8 @@ fn fast_file_size_limit(opts: &Opts, bwlimit: Option<&BandwidthLimit>) -> u64 {
 /// Whether a queued file lets the copy start data workers on its shared SSH
 /// login: a new file small enough for a small-file batch. Sessions on one
 /// login share its TCP stream and its ssh and sshd processes, which suits
-/// small files; larger files keep their own logins so they get separate
-/// streams and cipher processes (`Worker::needs_own_login`).
+/// small files. Beyond the startup channels, larger files keep their
+/// own logins for separate streams and cipher processes.
 fn shares_ssh_login(opts: &Opts, jobs: &crate::sched::Jobs, idx: usize) -> bool {
     let job = &jobs[idx];
     job.entry.size <= fast_file_size_limit(opts, None)
@@ -3287,7 +3303,11 @@ fn run_transfer(
         Arc::new(Mutex::new(Vec::new()));
     let connect_after_file_plan = Arc::new(AtomicBool::new(false));
     let transport_stats: Arc<Mutex<Vec<TcpPairStats>>> = Arc::new(Mutex::new(Vec::new()));
+    // Set only before starting the rest of the workers with a complete
+    // file list. Workers started during a scan keep the ordinary policy.
+    let planned_channels = Arc::new(std::sync::OnceLock::<usize>::new());
     let spawn_worker: Arc<dyn Fn(usize) + Send + Sync> = {
+        let planned_channels = planned_channels.clone();
         let (
             src_ep,
             dst_ep,
@@ -3347,6 +3367,8 @@ fn run_transfer(
                 gate.mark_absent(id);
                 return;
             }
+            let reuse_control =
+                reuse_startup_ssh(id, autotune) || planned_channels.get().is_some_and(|&n| id < n);
             let admission = gate.clone();
             let failed_schedule = sched.clone();
             let failed_progress = progress.clone();
@@ -3414,11 +3436,6 @@ fn run_transfer(
                         return Ok(());
                     }
                     let t0 = std::time::Instant::now();
-                    // Automatic copies start two channels on the authenticated
-                    // SSH transport so file ranges can run in parallel before
-                    // the remaining independent connections finish logging in.
-                    // TCP and custom remote shells keep their existing policy.
-                    let reuse_control = reuse_startup_ssh(id, autotune);
                     let conns = connector
                         .source(reuse_control)
                         .and_then(|src| Ok((src, connector.destination(reuse_control)?)));
@@ -5564,6 +5581,21 @@ fn run_transfer(
                             jobs.iter().map(|job| job.entry.size),
                             sched.min_split,
                         );
+                        if ssh_sharing_possible
+                            && file_jobs > 1
+                            && !opts.same_host
+                            && !opts.restricted_source
+                            && !opts.restricted_receiver
+                            && !opts.inplace
+                            && !opts.sparse
+                            && !opts.block_explicit
+                            && opts.tuning == Default::default()
+                            && opts.src_remote != opts.dst_remote
+                        {
+                            planned_channels
+                                .set(planned_ssh_channels(initial, file_bytes))
+                                .expect("one SSH startup plan");
+                        }
                         if initial < args.transfer.connections {
                             sched.arm_direct_fallback(args.transfer.connections);
                         }
