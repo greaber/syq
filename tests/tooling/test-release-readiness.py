@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exercise reusable evidence and package handoff using disposable repositories."""
-from support import SCRIPTS
+from support import ROOT, SCRIPTS
 
 import importlib.util
 import json
@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -132,6 +133,61 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid real-SSH"):
             readiness.ssh_evidence()
 
+    def test_source_package_uses_the_sibling_from_this_revision(self):
+        # The source-crate job reuses build output across commits with the
+        # same lockfile. No published crate or network access is needed here.
+        Path("Cargo.toml").write_text("""
+[workspace]
+members = [".", "proto"]
+default-members = [".", "proto"]
+resolver = "3"
+[package]
+name = "syq"
+version = "9.9.9"
+edition = "2024"
+[dependencies]
+syq-proto = { version = "=9.9.9", path = "proto" }
+""")
+        Path("proto/src").mkdir(parents=True)
+        Path("proto/Cargo.toml").write_text("""
+[package]
+name = "syq-proto"
+version = "9.9.9"
+edition = "2024"
+""")
+        Path("src").mkdir()
+        consumer = Path("src/lib.rs")
+        sibling = Path("proto/src/lib.rs")
+        consumer.write_text("pub fn run() { syq_proto::first() }\n")
+        sibling.write_text("pub fn first() {}\n")
+        env = {
+            **os.environ,
+            "RUSTUP_TOOLCHAIN": tomllib.loads(
+                (ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"],
+            "CARGO_HOME": str(self.root / "cargo"),
+            "CARGO_NET_OFFLINE": "true",
+            "CARGO_TARGET_DIR": str(self.root / "target"),
+            "CARGO_BUILD_BUILD_DIR": str(self.root / "build"),
+            "RUSTC_WRAPPER": "",
+        }
+        subprocess.run(["cargo", "generate-lockfile", "--offline"], env=env, check=True)
+        self.commit()
+        command = [str(SCRIPTS / "prepare-release-crate.py"), "v9.9.9", str(self.root / "prepared")]
+
+        def prepare(success):
+            run = subprocess.run(command, env=env, text=True, capture_output=True, timeout=90)
+            self.assertEqual(run.returncode == 0, success, run.stdout + run.stderr)
+            return run.stderr
+
+        prepare(True)
+        sibling.write_text("pub fn second() {}\n")
+        self.commit()
+        # The old dependency would still compile this broken consumer.
+        self.assertIn("first", prepare(False))
+        consumer.write_text("pub fn run() { syq_proto::second() }\n")
+        self.commit()
+        prepare(True)
+
     def test_source_package_handoff_rejects_different_bytes(self):
         fakebin = self.root / "bin"
         fakebin.mkdir()
@@ -144,7 +200,7 @@ root = pathlib.Path(os.environ['FIXTURE_TARGET'])
 with (root / 'calls').open('a') as output:
     output.write(' '.join(sys.argv[1:]) + '\\n')
 if sys.argv[1] == 'metadata':
-    print(json.dumps({'packages':[{'name':'syq','version':'9.9.9'}], 'target_directory':str(root)}))
+    print(json.dumps({'packages':[{'name':'syq','version':'9.9.9'}], 'target_directory':str(root), 'build_directory':str(root)}))
 elif sys.argv[1] == 'package':
     (root / 'package').mkdir(exist_ok=True)
     (root / 'package' / 'syq-9.9.9.crate').write_text(os.environ.get('FIXTURE_BYTES','validated'))
