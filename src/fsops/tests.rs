@@ -232,6 +232,55 @@ fn compact_reads_stream_only_above_the_differing_byte_limit() {
 }
 
 #[test]
+fn compact_replies_share_one_payload_limit_across_files() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let mut ops = FsOps::new();
+    let block = MIN_HASH_BLOCK_BYTES;
+    let half = COMPACT_PATCH_BYTES / 2;
+    let hash = ops.hash_policy.algorithm.hash(&vec![7; block as usize]);
+    for changed in [half - 1, half, half + 1] {
+        let mut reads = Vec::new();
+        // The middle file matches completely. When the third file does
+        // not fit, the fourth can still use the remaining credit.
+        for (i, diff) in [half, 0, changed, 1].into_iter().enumerate() {
+            let path = dir.path().join(i.to_string());
+            let len = block + diff;
+            fs::write(&path, vec![7; len as usize]).unwrap();
+            reads.push(DifferingRead {
+                path: path.as_os_str().as_bytes().to_vec(),
+                source: None,
+                attempt: 0,
+                len: len as u32,
+                expected: vec![hash],
+                compare_only: false,
+            });
+        }
+        let Response::DifferingBlocks(reply) =
+            ops.handle(&Request::ReadCompactDifferingBatch { block, reads })
+        else {
+            panic!("expected differing blocks");
+        };
+        let returned: Vec<_> = reply
+            .into_iter()
+            .map(|r| {
+                let r = r.unwrap();
+                assert!(r.matching[0] && r.matching[1..].iter().all(|same| !same));
+                r.data.len() as u64
+            })
+            .collect();
+        assert_eq!(
+            returned,
+            [
+                half,
+                0,
+                if changed > half { 0 } else { changed },
+                u64::from(changed != half)
+            ]
+        );
+    }
+}
+
+#[test]
 fn differing_reads_keep_only_differing_blocks() {
     let directory = crate::test_support::tempdir().unwrap();
     let block = MIN_HASH_BLOCK_BYTES as usize;

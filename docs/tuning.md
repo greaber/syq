@@ -22,18 +22,20 @@ syq cp large-file --to server --as /scratch/benchmark-copy -v \
 |---|---|---|
 | `workers` | Automatic | 1 through 65536 filesystem workers, fewer when there is less work |
 | `comparison-block-size` | 4 MiB; 64 KiB for replaced files up to 64 MiB; automatic for larger files between machines (see [Scattered edits](#scattered-edits-in-existing-files)) | 64 KiB through 64 MiB; filesystem copies only. Comparison can use up to 64 MiB of memory per worker |
-| `request-size` | Automatic, normally up to 4 MiB; at most 2 MiB for streaming | 512 bytes through 64 MiB |
-| `pipeline-depth` | Normally 4. Automatic for large comparisons and when memory is limited | 1 through 64 outstanding range requests per endpoint per worker |
+| `request-size` | Automatic, normally up to 4 MiB. Up to 1 MiB for ordinary upload ranges and 2 MiB for streaming | 512 bytes through 64 MiB |
+| `pipeline-depth` | Normally 4. Automatic for uploads, large comparisons and copies with limited memory | 1 through 64 outstanding range requests per endpoint per worker |
 | `copy-path` | `auto` | `auto`, `ranges`, `streaming`, `auto-streaming`; see below |
 | `batch-files` | Up to 2048 | 1 through 4096 files per worker batch |
-| `batch-bytes` | 16 MiB | 512 bytes through 64 MiB per worker batch |
+| `batch-bytes` | Up to 16 MiB | 512 bytes through 64 MiB per worker batch |
 | `split-min-size` | 32 MiB | 1 byte through 1 GiB: the smallest part of a file an idle worker can take over from another |
 
 <a id="streaming-and-request-windows"></a>
 
-`copy-path=auto` takes shortcuts where they apply, such as local clones and
-small-file batches, and streams long remote ranges. `ranges` copies every file
-in range requests without those shortcuts. The experimental `streaming`
+`copy-path=auto` uses local clones and small-file batches where possible.
+It can stream long remote ranges. For ordinary uploads with block reuse,
+syq waits for acknowledgments as it goes to limit how much data can queue
+at the receiver. `ranges` copies every file in range requests without those
+shortcuts. The experimental `streaming`
 streams every range without shortcuts, and `auto-streaming` keeps the
 shortcuts and streams all other ranges.
 
@@ -200,6 +202,21 @@ If the connection drops, syq can [resume](copy-files.md#resume-an-interrupted-co
 from matching data once the receiver has written at least 1 MiB. If the
 source disappears after the last piece arrives, syq keeps those bytes in
 a private partial file and reports the failure.
+
+For ordinary uploads from this machine with automatic settings and block
+reuse, syq aims to keep at most 128 MiB of file data waiting for the
+receiver to acknowledge it. This includes changed blocks of existing
+files. Reading hashes or matching blocks uses no share of that allowance.
+
+Each sender gets 1 to 16 MiB, depending on how many are busy. The total
+can exceed the target when more than 128 workers send at once, when a
+block crosses a worker's share, or when new senders join before earlier
+writes finish. Other buffers and the operating system also use memory.
+
+Limiting this backlog helps if the receiver slows down. It can cost
+throughput on fast links with high latency. Setting `--performance-tuning`
+turns off this shared target. A `--resource-limits workers=N` ceiling
+keeps it in effect.
 
 Lower `split-min-size` values let idle workers share large files more finely.
 Higher values mean fewer handoffs.

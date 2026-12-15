@@ -1,5 +1,37 @@
 use super::*;
 
+#[test]
+fn upload_windows_follow_live_senders_in_each_copy() {
+    let sched = Arc::new(Sched::new(1 << 20, 32 << 20));
+    let other = Arc::new(Sched::new(1 << 20, 32 << 20));
+    let first = sched.start_upload();
+    let mib = 1 << 20;
+    assert_eq!(first.window(), 16 * mib);
+    let mut peers = Vec::new();
+    for workers in 2..=crate::server::MAX_WORKER_CONNECTIONS {
+        let next = sched.start_upload();
+        let size = first.window();
+        assert_eq!(next.window(), size);
+        match workers {
+            2..=8 => assert_eq!(size, 16 * mib),
+            9..=128 => {
+                let total = size * workers as u64;
+                assert!(total <= 128 * mib);
+                assert!(128 * mib - total < workers as u64);
+            }
+            _ => assert_eq!(size, mib),
+        }
+        peers.push(next);
+    }
+    assert_eq!(other.start_upload().window(), 16 * mib);
+    peers.truncate(15);
+    assert_eq!(first.window(), 8 * mib);
+    drop(peers);
+    assert_eq!(first.window(), 16 * mib);
+    drop(first);
+    assert_eq!(sched.uploading.load(Relaxed), 0);
+}
+
 pub(crate) fn test_job(name: &[u8], size: u64) -> FileJob {
     FileJob {
         data: FileJobData {

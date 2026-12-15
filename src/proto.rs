@@ -1759,7 +1759,8 @@ pub enum WireRequest<Data> {
     /// Order registered source scans by relative path, for diff and verify.
     ConfigureComparison,
     /// As `ReadDifferingBatch`, with the same source checks and byte charges,
-    /// but stream a patch above `COMPACT_PATCH_BYTES` of differing data.
+    /// but stream a patch if its differing data would take the reply
+    /// above `COMPACT_PATCH_BYTES` across all the files in the group.
     ReadCompactDifferingBatch {
         block: u64,
         reads: Vec<DifferingRead>,
