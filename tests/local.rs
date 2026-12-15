@@ -500,7 +500,6 @@ fn earlier_partials_removable(dir: &Path) -> bool {
 
 /// Check what a rerun that published the file left of the partial an earlier
 /// copy left for it, which nothing had open for writing.
-#[cfg(debug_assertions)]
 fn assert_earlier_partial_removed_where_possible(partial: &Path) {
     let removable = earlier_partials_removable(partial.parent().unwrap());
     assert_eq!(
