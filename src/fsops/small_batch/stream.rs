@@ -5,9 +5,10 @@
 //! patch's (`seed_patch_stage`), or takes that file's reused blocks as the
 //! pieces around them arrive. Either way it holds that file's bytes for as long as the
 //! stream lasts, so it is always a new file, created exclusively, and stays
-//! private until publication. Failed and abandoned stages are removed at
-//! once. A disconnect can leave a resumable prefix only for a new file
-//! containing exclusively bytes from its source.
+//! private until publication. A new file containing only source bytes
+//! can leave a resumable prefix on disconnect, or a complete partial
+//! when the final source check prevents publication. Failed writes and
+//! abandoned incomplete streams are discarded.
 //!
 //! A compact in-place update instead collects at most one ordinary
 //! patch's worth of new data. No file is opened for writing until commit,
@@ -46,15 +47,24 @@ pub(in crate::fsops) struct PatchStream {
 
 impl Drop for PatchStream {
     fn drop(&mut self) {
-        // Failure, abandonment and publication all take the stage. Only
-        // a disconnect can leave it here with verified source bytes.
-        let Some(stage) = self.stage.take() else {
-            return;
-        };
-        if let Some(scope) = self
+        // An open stream can outlive a disconnected worker. A failed
+        // piece or a discarded stream has already lost its stage.
+        self.retain_partial();
+        if let Some(stage) = self.stage.take() {
+            discard_stage(&stage);
+        }
+    }
+}
+
+impl PatchStream {
+    fn retain_partial(&mut self) {
+        let Some(scope) = self
             .resume_scope
             .filter(|_| self.received >= RESUMABLE_PARTIAL_MIN)
-        {
+        else {
+            return;
+        };
+        if let Some(stage) = self.stage.take() {
             stages::hold_interrupted(
                 stages::of(scope, &stage.target, &self.put.copy_id, false),
                 &stage.partial,
@@ -62,8 +72,6 @@ impl Drop for PatchStream {
                 stage.created,
                 self.data_len,
             );
-        } else {
-            discard_stage(&stage);
         }
     }
 }
@@ -499,6 +507,12 @@ impl FsOps {
             return self
                 .patch_small_batch(std::slice::from_ref(&stream.patch))
                 .map(Response::PatchedBatch);
+        }
+        if !commit && stream.received == stream.data_len && stream.failure.is_none() {
+            // The final source check can fail after every piece arrived.
+            // Keep the new file private for the usual checked resume. The
+            // sender still gets the same failed publication result.
+            stream.retain_partial();
         }
         let result = match stream.failure.clone() {
             Some(failure) => Err(failure),

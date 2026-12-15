@@ -197,7 +197,9 @@ With automatic settings, syq can send new remote files from 1 MiB through
 64 MiB in pieces. It checks for earlier partial files in groups, then starts
 sending the next file while the receiver acknowledges the previous one.
 If the connection drops, syq can [resume](copy-files.md#resume-an-interrupted-copy)
-a file once the receiver has written at least 1 MiB.
+from matching data once the receiver has written at least 1 MiB. If the
+source disappears after the last piece arrives, syq keeps those bytes in
+a private partial file and reports the failure.
 
 Lower `split-min-size` values let idle workers share large files more finely.
 Higher values mean fewer handoffs.

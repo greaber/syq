@@ -4772,7 +4772,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_disconnected_new_file_leaves_a_resumable_prefix() {
+    fn only_a_disconnected_or_complete_new_file_leaves_a_resumable_partial() {
         let minimum = RESUMABLE_PARTIAL_MIN as usize;
         let block = MIN_HASH_BLOCK_BYTES;
         for (case, received, batch, keep) in [
@@ -4781,6 +4781,9 @@ mod tests {
             ("above", minimum + block as usize, NEW_FILE_STREAM, true),
             ("compared", minimum, 1, false),
             ("cancel", minimum, NEW_FILE_STREAM, false),
+            ("withdrawn", minimum, NEW_FILE_STREAM, false),
+            ("complete", minimum, NEW_FILE_STREAM, true),
+            ("ordinary", minimum, 1, false),
             ("corrupt", minimum, NEW_FILE_STREAM, false),
             ("early end", minimum, NEW_FILE_STREAM, false),
         ] {
@@ -4790,7 +4793,12 @@ mod tests {
             let mut ops = receiver(directory);
             ops.set_stage_scope(scope.get());
             ops.hash_policy.transfer_integrity = true;
-            let data = vec![47; received + block as usize];
+            let remaining = if matches!(case, "complete" | "ordinary") {
+                0
+            } else {
+                block as usize
+            };
+            let data = vec![47; received + remaining];
             let mut patch = requested(patch_from(
                 "file",
                 &data,
@@ -4839,6 +4847,10 @@ mod tests {
             }
             match case {
                 "cancel" => ops.abandon_patch_stream(),
+                "withdrawn" | "complete" | "ordinary" => assert!(matches!(
+                    ops.handle(&Request::PatchEnd { commit: false }),
+                    Response::PatchedBatch(outcome) if outcome[0].is_err()
+                )),
                 "corrupt" => assert!(matches!(ops.handle(&Request::PatchData {
                     data: data[received..].to_vec().into(),
                     hash: payload.hash(b"wrong"),

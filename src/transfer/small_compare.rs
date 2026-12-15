@@ -976,6 +976,21 @@ impl Worker {
                 // Whether the source changed while it was read.
                 #[cfg(debug_assertions)]
                 if !state.failed {
+                    // The source-recheck race removes a file after its reads
+                    // have finished. On a pull the reads may still be queued
+                    // at the remote helper, even when all were sent.
+                    if state.new_file
+                        && std::env::var_os("SYQ_TEST_SOURCE_RECHECK_READY_FILE").is_some()
+                    {
+                        if !source.is_empty() {
+                            break;
+                        }
+                        crate::fsops::test_race_barrier(
+                            "SYQ_TEST_SOURCE_RECHECK_READY_FILE",
+                            "SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE",
+                            "source recheck before publication",
+                        )?;
+                    }
                     crate::fsops::test_race_barrier(
                         "SYQ_TEST_PATCH_STREAM_RECHECK_READY_FILE",
                         "SYQ_TEST_PATCH_STREAM_RECHECK_CONTINUE_FILE",

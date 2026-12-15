@@ -1661,7 +1661,9 @@ pub enum WireRequest<Data> {
         data: Data,
         hash: ContentDigest,
     },
-    /// Publish the open patch, or abandon it and remove what was staged.
+    /// Publish the open patch, or abandon it. An abandoned patch is
+    /// removed unless all bytes of a `NEW_FILE_STREAM` arrived, in which
+    /// case they remain as a private partial for a later checked resume.
     /// Replies `PatchedBatch` with its one outcome.
     PatchEnd {
         commit: bool,
