@@ -847,6 +847,8 @@ impl FsOps {
             if attempt > 0 {
                 // Seeding resumes from a sidecar an earlier attempt left,
                 // without this attempt's mode to check it against.
+                let _changing =
+                    stages::changing(stages::of(self.stage_scope, &target, copy_id, false));
                 self.discard_wider_partial(&target, copy_id, mode | 0o600)?;
             }
             return Ok(Preparation {
@@ -1298,6 +1300,10 @@ impl FsOps {
         #[cfg(not(target_os = "macos"))]
         let _ = clone_final;
         let scope = self.stage_scope;
+        // When Prepare found donors, seeding creates and registers the
+        // output instead. Coordinate that whole operation with the other
+        // users of this file's temporary name too.
+        let _changing = stages::changing(stages::of(scope, &target, copy_id, false));
         // Prepare has replaced an earlier attempt's sidecar that is wider
         // than this attempt's staged mode, which is not sent here. One that
         // is not is resumed as it is.

@@ -244,7 +244,10 @@ enum StreamStep {
     Ack(usize, u32),
     /// The source's metadata read after the patch's last piece.
     Recheck(usize),
-    End(usize),
+    End {
+        index: usize,
+        commit: bool,
+    },
 }
 
 /// The piece data sent to the destination and not yet acknowledged.
@@ -1139,7 +1142,10 @@ impl Worker {
                         let commit =
                             !state.failed && state.changed.is_none() && !self.sched.is_aborted();
                         self.dst.send(Request::PatchEnd { commit })?;
-                        destination.push_back((StreamStep::End(index), std::time::Instant::now()));
+                        destination.push_back((
+                            StreamStep::End { index, commit },
+                            std::time::Instant::now(),
+                        ));
                     }
                     if index + 1 < streams.len() {
                         while destination.len() >= acknowledgments {
@@ -1150,7 +1156,7 @@ impl Worker {
                         self.begin_stream(streams, states, index + 1, &mut destination)?;
                     }
                 }
-                StreamStep::Begin(_) | StreamStep::Ack(..) | StreamStep::End(_) => {
+                StreamStep::Begin(_) | StreamStep::Ack(..) | StreamStep::End { .. } => {
                     unreachable!("destination steps")
                 }
             }
@@ -1249,7 +1255,7 @@ impl Worker {
                     _ => state.failed = true,
                 }
             }
-            StreamStep::End(index) => {
+            StreamStep::End { index, commit } => {
                 let Streamed {
                     file, sent, reused, ..
                 } = streams[index];
@@ -1266,7 +1272,7 @@ impl Worker {
                             identity,
                             replaced,
                         })),
-                    ) if !states[index].failed => Compared::Published {
+                    ) if commit && !states[index].failed => Compared::Published {
                         identity,
                         sent,
                         reused,
@@ -1291,7 +1297,7 @@ impl Worker {
                         })),
                     ) => Compared::StaleCondition,
                     (None, Some(Err(SmallPatchError { error, .. })))
-                        if states[index].new_file && !states[index].failed =>
+                        if commit && states[index].new_file && !states[index].failed =>
                     {
                         Compared::PublishFailed(error)
                     }
