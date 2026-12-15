@@ -1529,6 +1529,52 @@ fn inplace_copy_to_missing_remote_destination_waits_for_planned_work() {
 }
 
 #[test]
+fn short_planned_ssh_copies_share_the_login_only_with_automatic_workers() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    // Each file exceeds the small-file limit. Sharing these workers needs
+    // the completed plan. Five such files stay below the earliest
+    // independent login even with the smallest TCP buffer estimate.
+    let contents = prng((4 << 20) + 1, 9581);
+    for i in 0..5 {
+        write(&t.path(&format!("src/file-{i}")), &contents);
+    }
+    for (name, setting, shared) in [
+        ("automatic", "--resource-limits=workers=4", true),
+        ("fixed", "--performance-tuning=workers=4", false),
+    ] {
+        let log = t.path(&format!("{name}.log"));
+        let out = compat_command()
+            .arg("-e")
+            .arg(&ssh)
+            .arg("--rsync-path")
+            .arg(env!("CARGO_BIN_EXE_syq"))
+            .args(["--syq-no-tcp", "--no-progress", "-rt", setting])
+            .arg(format!("{}/", t.s("src")))
+            .arg(format!("fake:{}/", t.s(name)))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_RSH_LOG", &log)
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        for i in 0..5 {
+            assert_eq!(read(&t.path(&format!("{name}/file-{i}"))), contents);
+        }
+        let log = fs::read_to_string(log).unwrap();
+        assert_eq!(log.contains("ControlPath=none"), !shared, "{log}");
+        if shared {
+            let channels = log
+                .lines()
+                .filter(|line| line.contains("ControlMaster=no -S"))
+                .count();
+            assert!(channels > 2, "{log}");
+        }
+    }
+}
+
+#[test]
 fn automatic_ssh_starts_only_workers_that_can_help_the_file() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);

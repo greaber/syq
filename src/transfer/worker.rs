@@ -564,7 +564,7 @@ impl Worker {
                 self.own_login = OwnLogin::Opening(PendingLogin(Some(login)));
                 if debug() {
                     crate::output::diagnostic!(
-                        "syq: worker {}: logging in on its own for a larger file",
+                        "syq: worker {}: logging in on its own for data transfer",
                         self.id
                     );
                 }
@@ -578,10 +578,9 @@ impl Worker {
         }
     }
 
-    /// Whether `item` makes this worker on the shared SSH login log in on
-    /// its own: the item belongs to a file larger than a small-file batch,
-    /// which needs a stream and cipher processes of its own. Small files go
-    /// on the shared login whether or not they already exist.
+    /// When planning a fresh SSH tree, a worker can outgrow the shared
+    /// login even with small files. Otherwise it moves when it gets
+    /// a file too large for a small-file batch.
     pub(super) fn needs_own_login(&self, item: &Item) -> bool {
         if !self.on_shared_login {
             return false;
@@ -593,6 +592,10 @@ impl Worker {
             // Publishing moves no file data.
             Item::Exit | Item::Finish { .. } => return false,
         };
+        let shared = self.opts.ssh_channels.load(Relaxed);
+        if shared != 0 {
+            return self.id >= shared;
+        }
         let size = self.sched.jobs.lock().unwrap()[idx].entry.size;
         size > fast_file_size_limit(&self.opts, None)
     }

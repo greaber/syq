@@ -1954,8 +1954,14 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     && matches!(resp, Response::Ok)
                     && crate::identity::supports_capacity()
                 {
-                    let capacity =
-                        *capacity.get_or_insert_with(crate::resources::Capacity::current);
+                    let capacity = *capacity.get_or_insert_with(|| {
+                        let limits = crate::resources::Capacity::current();
+                        if over_ssh && checker.is_none() {
+                            limits.recommend_ssh_step()
+                        } else {
+                            limits
+                        }
+                    });
                     if capacity == crate::resources::Capacity::default() {
                         resp
                     } else {

@@ -550,6 +550,7 @@ fn pipeline_worker(
     let opts = Arc::new(Opts {
         local_copy_fd_budget: true,
         capacity: Default::default(),
+        ssh_channels: Default::default(),
         hash_policy: Default::default(),
         mapping_metadata: Default::default(),
         mapping_expected_hashes: Default::default(),
@@ -3693,16 +3694,47 @@ fn ssh_startup_workers_are_bounded_by_files_and_splittable_ranges() {
 fn independent_ssh_logins_increase_gradually_with_the_size_of_the_plan() {
     // At every additional login, check both neighbouring byte counts.
     // The usual first two automatic workers still share even for bulk work.
-    for (n, mib) in [544, 704, 864, 1024, 1184, 1344].into_iter().enumerate() {
-        let bytes = (mib as u64) << 20;
-        assert_eq!(planned_ssh_channels(8, bytes - 1), 8 - n);
-        assert_eq!(planned_ssh_channels(8, bytes), 7 - n);
-        assert_eq!(planned_ssh_channels(8, bytes + 1), 7 - n);
+    for step in (4u64..=128).map(|mib| mib << 20) {
+        for added in 1..=6 {
+            let bytes = step * (5 + added as u64);
+            assert_eq!(planned_ssh_channels(8, bytes - 1, step), 9 - added);
+            assert_eq!(planned_ssh_channels(8, bytes, step), 8 - added);
+            assert_eq!(planned_ssh_channels(8, bytes + 1, step), 8 - added);
+        }
+        for workers in [0, 1, 2, 3, 5, 7, 8, 9, 64, 256] {
+            assert_eq!(planned_ssh_channels(workers, 0, step), workers.min(8));
+            assert_eq!(
+                planned_ssh_channels(workers, u64::MAX, step),
+                workers.min(2)
+            );
+        }
     }
-    for workers in [0, 1, 2, 3, 5, 7, 8, 9, 64, 256] {
-        assert_eq!(planned_ssh_channels(workers, 0), workers.min(8));
-        assert_eq!(planned_ssh_channels(workers, u64::MAX), workers.min(2));
-    }
+}
+
+#[test]
+fn shared_ssh_workers_follow_the_running_size_of_the_copy() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.push_file(pipeline_job(b"small", 100));
+    sched.push_file(pipeline_job(b"large", 4096));
+    let state = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &state, &state, true);
+    worker.on_shared_login = true;
+    worker.id = 5;
+    let step = 16 << 20;
+    worker
+        .opts
+        .ssh_channels
+        .store(planned_ssh_channels(8, 48 << 20, step), Relaxed);
+    assert!(!worker.needs_own_login(&Item::File(1)));
+    // A longer plan can use independent streams even for small items.
+    worker
+        .opts
+        .ssh_channels
+        .store(planned_ssh_channels(8, 144 << 20, step), Relaxed);
+    assert!(worker.needs_own_login(&Item::File(0)));
+    assert!(!worker.needs_own_login(&Item::Exit));
+    worker.on_shared_login = false;
+    assert!(!worker.needs_own_login(&Item::File(0)));
 }
 
 #[test]

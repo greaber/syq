@@ -102,12 +102,19 @@ Filesystem listings have no tuning keys.
 
 ## Remembered connection counts
 
-Syq starts each filesystem copy from the number of workers, and so of
-connections, that worked for earlier copies of the same kind, then keeps
+Syq starts each filesystem copy from the number of workers that worked
+for earlier copies of the same kind, then keeps
 adjusting. `--performance-tuning workers=N`
 bypasses the remembered count, and `--resource-limits workers=N` caps it. The
 counts come from the tuning history below. To turn it off, so that each copy
 starts from the default count, set `SYQ_TUNING_CACHE` to an empty value.
+
+When file data goes over SSH, several workers can share a login. On an
+automatic copy of several files to a new or empty directory, syq uses the
+total size found so far and, when available, the TCP buffer limits at both
+ends to decide how many workers share the first login. Sharing saves login
+time on short copies. Separate logins can carry more data in parallel on a
+longer copy. This choice applies only within the current copy.
 
 ## Inspect tuning history
 
