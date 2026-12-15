@@ -43,6 +43,36 @@ impl RangeFlight {
     }
 }
 
+/// Only writes of changed data compete for upload bandwidth. The hash
+/// look-ahead and matching blocks keep their independent request limits.
+#[derive(Default)]
+pub(super) struct ChangedWrites {
+    pending: u64,
+    sender: Option<crate::sched::Upload>,
+}
+
+impl ChangedWrites {
+    pub(super) fn has_room(&self) -> bool {
+        self.sender
+            .as_ref()
+            .is_none_or(|sender| self.pending < sender.window())
+    }
+
+    pub(super) fn sent(&mut self, worker: &Worker, bytes: u64) {
+        if self.pending == 0 && bytes != 0 {
+            self.sender = worker.upload_window();
+        }
+        self.pending += bytes;
+    }
+
+    pub(super) fn acknowledged(&mut self, bytes: u64) {
+        self.pending -= bytes;
+        if self.pending == 0 {
+            self.sender = None;
+        }
+    }
+}
+
 pub(super) struct Worker {
     pub(super) id: usize,
     pub(super) src: Box<dyn Conn>,
@@ -265,8 +295,17 @@ impl Worker {
     /// batches, and for a range allowance kept from before it was known.
     fn apply_setup_latency(&mut self, round_trip: std::time::Duration) {
         self.batch_budget.set_latency(round_trip);
+        let target = self.range_latency_target();
         if let Some(budget) = &mut self.range_budget {
-            budget.set_latency(round_trip);
+            budget.set_latency_target(target);
+        }
+    }
+
+    fn range_latency_target(&self) -> std::time::Duration {
+        if self.automatic_upload() {
+            self.batch_budget.upload_latency_target()
+        } else {
+            self.batch_budget.latency_target()
         }
     }
 
@@ -628,6 +667,8 @@ impl Worker {
                     });
                     self.sched.mark_fast(fast.len() - 1);
                     let fast_result = self.fast_batch(&mut fast);
+                    // A slower neighbour can start its own upload below.
+                    drop(upload);
                     // A dead transport's files go back in the queue before
                     // their probes end, so the copy never looks finished
                     // while they wait for another connection.
@@ -3040,8 +3081,8 @@ impl Worker {
             let (response, arrived) = received.unwrap_or_else(|| self.dst.recv_with_arrival())?;
             change_ok(response, "write")?;
             // A range that started before both setup replies were read.
-            if let Some(round_trip) = self.settle_setup_latency() {
-                budget.set_latency(round_trip);
+            if self.settle_setup_latency().is_some() {
+                budget.set_latency_target(self.range_latency_target());
             }
             let elapsed = arrived.saturating_duration_since(started);
             let slow = elapsed > budget.latency_target();
@@ -3104,7 +3145,7 @@ impl Worker {
             // retire. Learn up to the configured size and limit each read.
             WorkBudget::ranges(
                 self.transfer_block(),
-                self.batch_budget.latency_target(),
+                self.range_latency_target(),
                 starting_bytes,
             )
         });

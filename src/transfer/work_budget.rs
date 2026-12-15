@@ -23,6 +23,7 @@ pub(super) struct WorkBudget {
     min_bytes: u64,
     max_bytes: u64,
     target: Duration,
+    round_trip: Duration,
     late_floor_samples: Option<(usize, Duration)>,
 }
 impl Default for WorkBudget {
@@ -35,6 +36,7 @@ impl Default for WorkBudget {
             min_bytes: 1,
             max_bytes: 1 << 20,
             target: Duration::from_millis(250),
+            round_trip: Duration::ZERO,
             late_floor_samples: None,
         }
     }
@@ -52,6 +54,7 @@ impl WorkBudget {
             min_bytes,
             max_bytes,
             target,
+            round_trip: Duration::ZERO,
             late_floor_samples: None,
         }
     }
@@ -74,16 +77,34 @@ impl WorkBudget {
     /// Configuration RPCs supply a latency allowance on SSH too. Include both
     /// endpoints, but not connection startup, authentication or helper setup.
     pub fn set_latency(&mut self, round_trip: Duration) {
+        self.round_trip = round_trip;
         // Replies can include service for the preceding groups in the
         // pipeline. Allow a full window of round trips before restricting
         // admission; a single-RPC allowance stalls fast delayed connections.
-        self.target = Duration::from_millis(250)
-            .max(round_trip.saturating_mul(crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH as u32));
+        self.set_latency_target(
+            Duration::from_millis(250).max(
+                round_trip.saturating_mul(crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH as u32),
+            ),
+        );
+    }
+
+    pub fn set_latency_target(&mut self, target: Duration) {
+        self.target = target;
         self.late_floor_samples = None;
     }
 
     pub fn latency_target(&self) -> Duration {
         self.target
+    }
+
+    /// Automatic uploads can queue sixteen small writes in place of
+    /// four large requests. Allow two ordinary windows of network delay
+    /// before shrinking the reads, keeping the same floor on fast links.
+    pub fn upload_latency_target(&self) -> Duration {
+        self.target.max(
+            self.round_trip
+                .saturating_mul(2 * crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH as u32),
+        )
     }
 
     pub fn limit(&self) -> WorkSize {

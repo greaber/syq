@@ -22,7 +22,7 @@ syq cp large-file --to server --as /scratch/benchmark-copy -v \
 |---|---|---|
 | `workers` | Automatic | 1 through 65536 filesystem workers, fewer when there is less work |
 | `comparison-block-size` | 4 MiB; 64 KiB for replaced files up to 64 MiB; automatic for larger files between machines (see [Scattered edits](#scattered-edits-in-existing-files)) | 64 KiB through 64 MiB; filesystem copies only. Comparison can use up to 64 MiB of memory per worker |
-| `request-size` | Automatic, normally up to 4 MiB; at most 2 MiB for streaming | 512 bytes through 64 MiB |
+| `request-size` | Automatic, normally up to 4 MiB. Up to 1 MiB for ordinary upload ranges and 2 MiB for streaming | 512 bytes through 64 MiB |
 | `pipeline-depth` | Normally 4. Automatic for uploads, large comparisons and copies with limited memory | 1 through 64 outstanding range requests per endpoint per worker |
 | `copy-path` | `auto` | `auto`, `ranges`, `streaming`, `auto-streaming`; see below |
 | `batch-files` | Up to 2048 | 1 through 4096 files per worker batch |
@@ -203,13 +203,20 @@ from matching data once the receiver has written at least 1 MiB. If the
 source disappears after the last piece arrives, syq keeps those bytes in
 a private partial file and reports the failure.
 
-With automatic settings, workers uploading from this machine to a remote
-destination with block reuse share a target of 128 MiB of unacknowledged
-data. Each sender can queue 1 to 16 MiB, depending on how many are busy.
-Workers can finish earlier requests as the number of senders changes.
-This limits the backlog if the receiver slows down. It can cost throughput
-on fast, high-latency links. The target covers queued writes only. Other
-buffers and the operating system also use memory.
+For ordinary uploads from this machine with automatic settings and block
+reuse, syq aims to keep at most 128 MiB of file data waiting for the
+receiver to acknowledge it. This includes changed blocks of existing
+files. Reading hashes or matching blocks uses no share of that allowance.
+
+Each sender gets 1 to 16 MiB, depending on how many are busy. The total
+can exceed the target when more than 128 workers send at once, when a
+block crosses a worker's share, or when new senders join before earlier
+writes finish. Other buffers and the operating system also use memory.
+
+Limiting this backlog helps if the receiver slows down. It can cost
+throughput on fast links with high latency. Setting `--performance-tuning`
+turns off this shared target. A `--resource-limits workers=N` ceiling
+keeps it in effect.
 
 Lower `split-min-size` values let idle workers share large files more finely.
 Higher values mean fewer handoffs.
