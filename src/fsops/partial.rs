@@ -1287,6 +1287,11 @@ impl FsOps {
             .held_basis
             .take()
             .filter(|held| held.location == expected && held.copy_id == *copy_id);
+        let scope = self.stage_scope;
+        // When Prepare found donors, seeding creates and registers the
+        // output instead. Coordinate that whole operation with the other
+        // users of this file's temporary name too.
+        let _changing = stages::changing(stages::of(scope, &target, copy_id, false));
         // On macOS a clone is a new file, made before the sidecar: then the
         // whole sidecar is hashed, as a resumed one is.
         #[cfg(target_os = "macos")]
@@ -1299,11 +1304,6 @@ impl FsOps {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = clone_final;
-        let scope = self.stage_scope;
-        // When Prepare found donors, seeding creates and registers the
-        // output instead. Coordinate that whole operation with the other
-        // users of this file's temporary name too.
-        let _changing = stages::changing(stages::of(scope, &target, copy_id, false));
         // Prepare has replaced an earlier attempt's sidecar that is wider
         // than this attempt's staged mode, which is not sent here. One that
         // is not is resumed as it is.
