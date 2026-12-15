@@ -5,9 +5,10 @@
 //! patch's (`seed_patch_stage`), or takes that file's reused blocks as the
 //! pieces around them arrive. Either way it holds that file's bytes for as long as the
 //! stream lasts, so it is always a new file, created exclusively, and stays
-//! private until publication. A stage that will not be published, whether
-//! the patch failed, was abandoned or its connection closed, is removed at
-//! once.
+//! private until publication. A new file containing only source bytes
+//! can leave a resumable prefix on disconnect, or a complete partial
+//! when the final source check prevents publication. Failed writes and
+//! abandoned incomplete streams are discarded.
 //!
 //! A compact in-place update instead collects at most one ordinary
 //! patch's worth of new data. No file is opened for writing until commit,
@@ -27,6 +28,8 @@ pub(in crate::fsops) struct PatchStream {
     /// The new bytes the patch's pieces carry in all, and those received.
     data_len: u64,
     received: u64,
+    /// For a new file only, the copy that may resume a dropped connection.
+    streaming: Option<stages::Streaming>,
     stage: Option<SmallStage>,
     /// The file whose blocks are reused.
     old: Option<File>,
@@ -44,9 +47,39 @@ pub(in crate::fsops) struct PatchStream {
 
 impl Drop for PatchStream {
     fn drop(&mut self) {
-        // A stream dropped with its stage, as when its connection closes,
-        // was never published.
-        if let Some(stage) = self.stage.take() {
+        // An open stream can outlive a disconnected worker. A failed
+        // piece or a discarded stream has already lost its stage.
+        let Some(stage) = self.stage.take() else {
+            return;
+        };
+        let _changing = self.streaming.as_ref().map(stages::Streaming::changing);
+        if let Some(stream) = self
+            .streaming
+            .as_ref()
+            .filter(|_| self.received >= RESUMABLE_PARTIAL_MIN)
+        {
+            // A retry can already have replaced this sidecar and even
+            // published it. Do not retain an unlinked file in that case.
+            let Ok(Some(named)) = stage.target.root.metadata_optional(&stage.partial) else {
+                return;
+            };
+            if (named.dev, named.ino) != (stage.created.dev(), stage.created.ino()) {
+                return;
+            }
+            // Release any space reserved past the received prefix. A
+            // retry may finish with a shorter version of the source.
+            #[cfg(target_os = "linux")]
+            if named.len == self.received && self.received < self.data_len {
+                let _ = stage.file.set_len(self.received);
+            }
+            stages::hold_interrupted(
+                stream,
+                &stage.partial,
+                &stage.file,
+                stage.created,
+                self.data_len,
+            );
+        } else {
             discard_stage(&stage);
         }
     }
@@ -137,6 +170,7 @@ impl FsOps {
         }
         stream.old = None;
         if let Some(stage) = stream.stage.take() {
+            let _changing = stream.streaming.as_ref().map(stages::Streaming::changing);
             self.uncache_rooted(&stage.target.root, &stage.partial);
             discard_stage(&stage);
         }
@@ -167,6 +201,7 @@ impl FsOps {
             put,
             data_len,
             received: 0,
+            streaming: None,
             stage: None,
             old: None,
             seeded: false,
@@ -242,14 +277,41 @@ impl FsOps {
             }
             _ => None,
         };
-        let stage = self.create_stream_stage(&stream.put, source.as_ref(), target)?;
+        // A sender cannot make a replacement's reused bytes resumable
+        // by labelling it new. The checked layout must be all new data.
+        let resumable = compared_in == NEW_FILE_STREAM
+            && stream.data_len == patch.len
+            && patch.len >= RESUMABLE_PARTIAL_MIN
+            && patch.basis.is_none()
+            && patch.condition == TargetCondition::Any
+            && !self.restricted_destination()
+            && crate::identity::supports_capacity();
+        let changing = resumable.then(|| {
+            stages::changing(stages::of(
+                self.stage_scope,
+                &target,
+                &stream.put.copy_id,
+                false,
+            ))
+        });
+        stream.streaming = changing
+            .as_ref()
+            .map(stages::Changing::start_stream)
+            .transpose()?;
+        let stage = self.create_stream_stage(&stream.put, source.as_ref(), target, resumable)?;
+        drop(changing);
         let stage = &*stream.stage.insert(stage);
         // As a batch patch's stage is seeded, and trusted or checked.
         let seeded = match &source {
             Some(source) => self.seed_patch_stage(source, stage)?,
             None => false,
         };
-        if !seeded {
+        // Keep a resumable file's length at its received prefix. A new
+        // exclusive stage already starts empty.
+        if resumable {
+            #[cfg(target_os = "linux")]
+            reserve_stream_space(&stage.file, stage.created.dev(), patch.len)?;
+        } else if !seeded {
             stage.file.set_len(0)?;
             self.preallocate_stage(stage, patch.len)?;
         }
@@ -272,8 +334,16 @@ impl FsOps {
         put: &SmallPut,
         source: Option<&PatchSource<'_>>,
         target: RootedTarget,
+        resumable: bool,
     ) -> Result<SmallStage> {
         let (root, relative) = (target.root.clone(), target.relative.clone());
+        let create = |ops: &mut Self, target| {
+            if resumable {
+                ops.open_small_stage(target, &put.copy_id, StagePolicy::new(Sidecar::Partial))
+            } else {
+                ops.create_stage(put, source, target, PRIVATE_PARTIAL_MODE, true, false)
+            }
+        };
         let created = {
             let _turn = root.mutation_turn(&relative).ok();
             #[cfg(debug_assertions)]
@@ -283,7 +353,7 @@ impl FsOps {
             if refused {
                 Err(std::io::Error::from_raw_os_error(libc::EMFILE).into())
             } else {
-                self.create_stage(put, source, target, PRIVATE_PARTIAL_MODE, true, false)
+                create(self, target)
             }
         };
         match created {
@@ -301,7 +371,7 @@ impl FsOps {
                 drop(STAGING_ADMISSION.enter());
                 let target = self.destination_mutation_target(&put.path)?;
                 let _turn = root.mutation_turn(&relative).ok();
-                self.create_stage(put, source, target, PRIVATE_PARTIAL_MODE, true, false)
+                create(self, target)
             }
             created => created,
         }
@@ -460,6 +530,17 @@ impl FsOps {
                 .patch_small_batch(std::slice::from_ref(&stream.patch))
                 .map(Response::PatchedBatch);
         }
+        if !commit
+            && stream.streaming.is_some()
+            && stream.received == stream.data_len
+            && stream.failure.is_none()
+        {
+            // A failed source recheck leaves a complete private partial.
+            // There is no disconnected worker to resume this attempt.
+            // Close it now so a batch of changed sources holds no files
+            // while waiting for the new attempts to start.
+            drop(stream.stage.take());
+        }
         let result = match stream.failure.clone() {
             Some(failure) => Err(failure),
             None => match self.publish_patch_stream(&mut stream, commit) {
@@ -506,6 +587,7 @@ impl FsOps {
             "SYQ_TEST_PATCH_STREAM_END_CONTINUE_FILE",
             "streamed patch before publication",
         )?;
+        let _changing = stream.streaming.as_ref().map(stages::Streaming::changing);
         let stage = stream
             .stage
             .as_mut()
@@ -520,6 +602,9 @@ impl FsOps {
         // The file a seeded patch reuses is open, so its mode is known.
         let scanned = match &stream.old {
             Some(old) => ScannedDestination::File(old.metadata()?.mode() & 0o7777),
+            // The planner saw no destination for a new file. A file that
+            // appeared since cannot widen the source's creation mode.
+            None if stream.streaming.is_some() => ScannedDestination::Absent,
             None => ScannedDestination::Unknown,
         };
         stage.replaced = self.resolve_publication(

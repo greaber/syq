@@ -3005,6 +3005,176 @@ fn empty_file_groups_only_request_metadata() {
 }
 
 #[test]
+fn remote_batches_keep_partly_filled_groups_in_flight_within_one_batch() {
+    // At 512 KiB plus one byte, adjacent files no longer fit in
+    // the same 1 MiB group. Let a worker cover the same bytes with
+    // more groups, including when memory limits us to one worker.
+    for (size, count, automatic) in [
+        ((1 << 18) + 1, 40, 21),
+        ((1 << 19) + 1, 31, 31),
+        ((1 << 20) - 1, 16, 16),
+    ] {
+        for (compact, fixed, sync, abort, queue) in [
+            (true, false, false, false, Some(256)),
+            (false, false, true, false, None),
+            (true, false, false, true, Some(256)),
+            (false, true, false, false, None),
+            (true, false, false, false, Some(7)),
+        ] {
+            let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+            let src = Arc::new(Mutex::new(PipelineState {
+                synchronous: sync,
+                reply_queue: queue,
+                auto_small_size: Some(size),
+                abort_on_receive: abort.then(|| sched.clone()),
+                ..Default::default()
+            }));
+            let dst = Arc::new(Mutex::new(PipelineState {
+                auto_small_size: Some(size),
+                reply_queue: queue,
+                ..Default::default()
+            }));
+            let mut worker = pipeline_worker(&sched, &src, &dst, true);
+            if fixed {
+                Arc::get_mut(&mut worker.opts).unwrap().tuning.workers = Some(1);
+            }
+            worker.compact_windows = compact;
+            let jobs: Vec<_> = (0..count)
+                .map(|i| pipeline_snapshot(pipeline_job(format!("file{i}").as_bytes(), size)))
+                .collect();
+            let mut groups = (0..count).map(|i| i..i + 1);
+            let mut results = (0..count).map(|_| None).collect::<Vec<_>>();
+            worker
+                .transfer_small_batches(&jobs, |_| groups.next(), &mut results)
+                .unwrap();
+            let rd = src.lock().unwrap();
+            let wr = dst.lock().unwrap();
+            let depth = if fixed {
+                4
+            } else {
+                automatic.min(queue.unwrap_or(automatic))
+            };
+            assert_eq!(rd.sent_at_receive[0], if sync { 1 } else { depth });
+            assert!(rd.replies.is_empty() && wr.replies.is_empty());
+            if abort {
+                assert!(sched.is_aborted());
+                assert_eq!(rd.requests.len(), depth);
+                assert!(wr.requests.is_empty());
+                assert!(results.iter().all(Option::is_none));
+            } else {
+                assert_eq!(wr.sent_at_receive[0], depth);
+                assert!(results.iter().all(|r| matches!(r, Some(Ok(_)))));
+                assert_eq!(
+                    worker.progress.bytes_done.load(Relaxed),
+                    count as u64 * size
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_file_reports_a_failed_publication_without_retrying_it() {
+    use std::os::unix::fs::MetadataExt;
+    if !crate::identity::supports_capacity() {
+        return; // A released peer never gets a new-file patch.
+    }
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("source");
+    let target = root.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(&source, vec![17; 2 << 20]).unwrap();
+    let planned = std::fs::metadata(&source).unwrap();
+    let mut job = pipeline_job(b"file", planned.len());
+    job.edit_paths(|paths| {
+        paths.src = source.as_os_str().as_bytes().to_vec();
+        paths.dst = target.join("file").as_os_str().as_bytes().to_vec();
+    });
+    job.entry.mtime = planned.mtime();
+    job.entry.mtime_nsec = planned.mtime_nsec() as u32;
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    sched.push_file(job);
+    sched.scan_done();
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    Arc::get_mut(&mut worker.opts).unwrap().block = 4 << 20;
+    worker.src = Box::new(QueuingSource {
+        ops: crate::fsops::FsOps::new(),
+        replies: Default::default(),
+        in_process: false,
+        most: Default::default(),
+    });
+    let mut receiver = crate::fsops::FsOps::test_destination(&target);
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request: Request| {
+            if matches!(request, Request::PatchEnd { commit: true }) {
+                receiver.abandon_patch_stream();
+                return Response::PatchedBatch(vec![Err(crate::proto::SmallPatchError {
+                    error: "publication failed".into(),
+                    matched: false,
+                    stale_condition: false,
+                    written: false,
+                })]);
+            }
+            receiver.handle(&request)
+        },
+        replies: Default::default(),
+    });
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(worker.progress.errors.load(Relaxed), 1);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 0);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 0);
+    assert!(sched.finished());
+    assert!(!target.join("file").exists());
+}
+
+#[test]
+fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    let idx = sched.push_file(pipeline_job(b"file", 4 << 20));
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.block = 4 << 20;
+    opts.tuning = Default::default();
+    let enabled = crate::identity::supports_capacity();
+    for (size, grouped, fast) in [
+        ((1 << 20) - 1, false, true),
+        (1 << 20, enabled, !enabled),
+        (4 << 20, enabled, !enabled),
+        ((4 << 20) + 1, enabled, false),
+        (MAX_PATCH_FILE_BYTES - 1, enabled, false),
+        (MAX_PATCH_FILE_BYTES, enabled, false),
+        (MAX_PATCH_FILE_BYTES + 1, false, false),
+    ] {
+        sched.jobs.lock().unwrap()[idx].entry.size = size;
+        assert_eq!(worker.compare_candidate(idx), grouped, "{size}");
+        assert_eq!(worker.fast_eligible(idx), fast, "{size}");
+    }
+    sched.jobs.lock().unwrap()[idx].entry.size = 4 << 20;
+    let exclusions: &[fn(&mut Opts)] = &[
+        |o| o.restricted_receiver = true,
+        |o| o.restricted_source = true,
+        |o| o.same_host = true,
+        |o| o.inplace = true,
+        |o| o.sparse = true,
+        |o| o.block_explicit = true,
+        |o| o.tuning.workers = Some(2),
+        |o| o.tuning.request_size = Some(4 << 20),
+    ];
+    for exclude in exclusions {
+        let mut excluded = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut excluded.opts).unwrap();
+        opts.block = 4 << 20;
+        opts.tuning = Default::default();
+        exclude(opts);
+        assert!(!excluded.compare_candidate(idx));
+    }
+    sched.jobs.lock().unwrap()[idx].compare_per_file = true;
+    assert!(!worker.fast_eligible(idx));
+    assert!(!worker.compare_candidate(idx));
+}
+
+#[test]
 fn new_file_batch_limit_is_independent_of_comparison_blocks() {
     let sched = Arc::new(Sched::new(64 << 10, 32 << 20));
     let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), false);
@@ -5793,6 +5963,147 @@ fn adaptive_ordinary_ranges_drain_on_abort_and_retirement() {
 }
 
 #[test]
+fn automatic_uploads_limit_ranges_before_the_first_reply() {
+    let block = 4 << 20;
+    let size = crate::proto::MAX_PATCH_FILE_BYTES + 1;
+    let sched = Arc::new(Sched::new(block, 2 * size));
+    let idx = sched.push_file(pipeline_job(b"file", size));
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(_)));
+    let range = sched.ranges_ready(idx, vec![(0, size)]).unwrap();
+    let src = Arc::new(Mutex::new(PipelineState {
+        synchronous: true,
+        auto_ranges: true,
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        auto_ranges: true,
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    Arc::get_mut(&mut worker.opts).unwrap().block = block;
+    assert_eq!(
+        worker.automatic_upload(),
+        crate::identity::supports_capacity()
+    );
+    if !worker.automatic_upload() {
+        return;
+    }
+    let peers: Vec<_> = (0..15).map(|_| sched.start_upload()).collect();
+    let mut credited = 0;
+    worker.transfer_range(&range, &mut credited).unwrap();
+    let destination = dst.lock().unwrap();
+    assert_eq!(destination.sent_at_receive[0], 8);
+    assert!(destination.replies.is_empty());
+    assert_eq!(credited, size);
+    assert!(sched.range_done(&range));
+    assert_eq!(peers[0].window(), (128 << 20) / 15);
+}
+
+#[test]
+fn only_automatic_upload_ranges_get_more_time_for_queued_writes() {
+    use std::time::Duration;
+    let block = 4 << 20;
+    let ms = Duration::from_millis;
+    for (rtt, ordinary, upload) in [
+        (4, 250, 250),
+        (31, 250, 250),
+        (32, 250, 256),
+        (62, 250, 496),
+        (63, 252, 504),
+        (80, 320, 640),
+    ] {
+        for automatic in [false, true] {
+            let sched = Arc::new(Sched::new(block, 2 * block));
+            let src = Arc::new(Mutex::new(PipelineState {
+                synchronous: true,
+                timed_round_trip: Some(Duration::ZERO),
+                ..Default::default()
+            }));
+            let dst = Arc::new(Mutex::new(PipelineState {
+                timed_round_trip: Some(ms(rtt)),
+                ..Default::default()
+            }));
+            let mut worker = pipeline_worker(&sched, &src, &dst, automatic);
+            assert_eq!(worker.batch_budget.upload_latency_target(), ms(250));
+            worker.setup_latency = Some(Default::default());
+            worker.range_budget = Some(WorkBudget::ranges(block, ms(250), None));
+            assert_eq!(worker.settle_setup_latency(), Some(ms(rtt)));
+            let expected = if automatic && crate::identity::supports_capacity() {
+                upload
+            } else {
+                ordinary
+            };
+            assert_eq!(worker.batch_budget.latency_target(), ms(ordinary));
+            assert_eq!(worker.range_budget.unwrap().latency_target(), ms(expected));
+        }
+    }
+}
+
+#[test]
+fn upload_windows_leave_other_transports_and_explicit_sizes_alone() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    let src = Arc::new(Mutex::new(PipelineState {
+        synchronous: true,
+        ..Default::default()
+    }));
+    for exclude in [
+        |o: &mut Opts| o.dst_remote = false,
+        |o: &mut Opts| o.restricted_receiver = true,
+        |o: &mut Opts| o.inplace = true,
+        |o: &mut Opts| o.block_explicit = true,
+        |o: &mut Opts| o.tuning.request_size = Some(4 << 20),
+        |o: &mut Opts| o.tuning.workers = Some(16),
+    ] {
+        let mut worker = pipeline_worker(&sched, &src, &Default::default(), true);
+        exclude(Arc::get_mut(&mut worker.opts).unwrap());
+        assert!(worker.upload_window().is_none());
+    }
+    let relay = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    assert!(relay.upload_window().is_none());
+}
+
+#[test]
+fn compact_remote_ranges_keep_one_acknowledged_window_on_each_connection() {
+    let block = 4 << 20;
+    let size = crate::proto::MAX_PATCH_FILE_BYTES + 1;
+    let sched = Arc::new(Sched::new(block, 2 * size));
+    let idx = sched.push_file(pipeline_job(b"file", size));
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(_)));
+    let range = sched.ranges_ready(idx, vec![(0, size)]).unwrap();
+    let endpoint = || {
+        Arc::new(Mutex::new(PipelineState {
+            auto_ranges: true,
+            ..Default::default()
+        }))
+    };
+    let (src, dst) = (endpoint(), endpoint());
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.block = block;
+    opts.tuning = Default::default();
+    worker.compact_windows = true;
+    let mut credited = 0;
+    worker.transfer_range(&range, &mut credited).unwrap();
+    for state in [&src, &dst] {
+        let state = state.lock().unwrap();
+        assert_eq!(state.sent_at_receive[0], 16);
+        assert!(state
+            .sent_at_receive
+            .iter()
+            .enumerate()
+            .all(|(i, &sent)| sent - i <= 16));
+        assert!(state.replies.is_empty());
+    }
+    let source = src.lock().unwrap();
+    assert!(source.requests.iter().all(|request| matches!(request,
+        Request::ReadRange { len, .. } if u64::from(*len) <= crate::proto::COMPACT_PATCH_BYTES)));
+    assert_eq!(credited, size);
+    assert!(sched.range_done(&range));
+}
+
+#[test]
 fn cold_ordinary_range_starts_with_small_reads_and_grows_after_replies() {
     let starting_bytes = 1 << 20;
     let block = 4 << 20;
@@ -6213,6 +6524,147 @@ fn edited_jobs(
     }
     sched.scan_done();
     sched
+}
+
+#[test]
+fn automatic_upload_bounds_grouped_edits_with_a_synchronous_reader() {
+    if !crate::identity::supports_capacity() {
+        return;
+    }
+    #[derive(Default)]
+    struct Traffic {
+        inline: usize,
+        streamed: usize,
+        peak_inline: usize,
+    }
+    struct Endpoint {
+        conn: QueuingSource,
+        traffic: Arc<Mutex<Traffic>>,
+        queued: std::collections::VecDeque<usize>,
+    }
+
+    impl Conn for Endpoint {
+        fn send(&mut self, request: Request) -> Result<()> {
+            let mut traffic = self.traffic.lock().unwrap();
+            let bytes = match &request {
+                Request::PatchSmallBatch(patches) => {
+                    let bytes: usize = patches.iter().map(|patch| patch.data.len()).sum();
+                    assert!(bytes <= 1 << 20);
+                    traffic.inline += bytes;
+                    bytes
+                }
+                Request::PatchData { data, .. } => {
+                    traffic.streamed += data.len();
+                    0
+                }
+                _ => 0,
+            };
+            self.queued.push_back(bytes);
+            traffic.peak_inline = traffic.peak_inline.max(self.queued.iter().sum());
+            self.conn.send(request)
+        }
+        fn recv(&mut self) -> Result<Response> {
+            self.queued.pop_front().unwrap();
+            self.conn.recv()
+        }
+        fn supports_request_pipelining(&self) -> bool {
+            !self.conn.in_process
+        }
+        fn reply_ready(&self) -> bool {
+            self.conn.reply_ready()
+        }
+        fn scan(
+            &mut self,
+            _: &[u8],
+            _: Option<&RegisteredPath>,
+            _: bool,
+            _: &[String],
+            _: bool,
+            _: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
+            _: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
+            _: &mut dyn FnMut(crate::proto::ScanWarning),
+        ) -> Result<u64> {
+            unreachable!()
+        }
+        fn native_remove(
+            &mut self,
+            _: Option<&[u8]>,
+            _: Option<&[u8]>,
+            _: &[NativeRemoveSelection],
+            _: bool,
+            _: bool,
+            _: usize,
+            _: &mut dyn FnMut(Vec<String>) -> Result<()>,
+            _: &mut dyn FnMut(Vec<NativeRemoveOutcome>) -> Result<()>,
+        ) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    let size = 256 << 10;
+    // A group holds 16 files. Full rewrites stream each full group's
+    // changes. Only one file in the final group of five overflows, so
+    // two stream and three stay inline. With a one-block change per
+    // file all five 1 MiB groups fit individually, but only two can be
+    // awaiting replies together when 64 senders share the upload.
+    for (count, changed, inline, streamed, peak) in [
+        (85, size, 3 * size, 82 * size, 3 * size),
+        (80, 64 << 10, 5 << 20, 0, 2 << 20),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let root = temp.path();
+        let names: Vec<_> = (0..count).map(|i| format!("file-{i}")).collect();
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), size, 0..changed))
+            .collect();
+        let sched = differing_jobs(root, &files);
+        let unused = Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+        Arc::get_mut(&mut worker.opts).unwrap().block = 4 << 20;
+        worker.fast_batch_files = files.len();
+        let most = Arc::new(Mutex::new((0, 0)));
+        let traffic = Arc::new(Mutex::new(Traffic::default()));
+        let endpoint = |ops, in_process, most| {
+            Box::new(Endpoint {
+                conn: QueuingSource {
+                    ops,
+                    replies: Default::default(),
+                    in_process,
+                    most,
+                },
+                traffic: traffic.clone(),
+                queued: Default::default(),
+            })
+        };
+        worker.src = endpoint(crate::fsops::FsOps::new(), true, most.clone());
+        assert!(worker.automatic_upload());
+        let peers: Vec<_> = (0..63).map(|_| sched.start_upload()).collect();
+        // Destination replies become available only on a blocking read.
+        worker.dst = endpoint(
+            crate::fsops::FsOps::test_destination(&root.join("target")),
+            false,
+            Default::default(),
+        );
+        let progress = worker.progress.clone();
+        run_workers(&sched, vec![worker]);
+        assert_eq!(*most.lock().unwrap(), (1, 1 << 20));
+        let traffic = traffic.lock().unwrap();
+        assert_eq!((traffic.inline, traffic.streamed), (inline, streamed));
+        assert_eq!(traffic.peak_inline, peak);
+        assert_eq!(progress.bytes_done.load(Relaxed), (count * changed) as u64);
+        assert_eq!(
+            progress.bytes_unchanged.load(Relaxed),
+            (count * (size - changed)) as u64
+        );
+        assert_eq!(peers[0].window(), (128 << 20) / 63);
+        for name in names {
+            assert!(
+                std::fs::read(root.join("source").join(&name)).unwrap()
+                    == std::fs::read(root.join("target").join(&name)).unwrap()
+            );
+        }
+    }
 }
 
 #[test]
@@ -9622,6 +10074,52 @@ fn compact_comparison_bounds_requests_even_at_the_lowest_bandwidth() {
         }
     }
     assert_eq!(total, size);
+}
+
+#[test]
+fn automatic_upload_counts_changed_range_writes_separately_from_hashes() {
+    if !crate::identity::supports_capacity() {
+        return;
+    }
+    let size = 10 << 20;
+    let block = 256 << 10;
+    for final_basis in [false, true] {
+        let (mut worker, handle, job, _, dst) = adaptive_comparison(
+            size,
+            final_basis,
+            false,
+            std::time::Duration::from_millis(40),
+            |off| (off / block) % 4 == 0,
+            super::comparing::ComparisonSizing::starting(block, 8 << 20),
+        );
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.block = block;
+        opts.tuning = Default::default();
+        assert!(worker.automatic_upload());
+        let peers: Vec<_> = (0..63).map(|_| worker.sched.start_upload()).collect();
+        let mut credited = 0;
+        worker.transfer_range(&handle, &mut credited).unwrap();
+        assert_eq!(job.done().load(Relaxed), size);
+        assert!(credited > 0 && credited < size);
+        let dst = dst.lock().unwrap();
+        assert!(dst.replies.is_empty());
+        // Before each reply, only the writes since the preceding
+        // acknowledgments draw on this sender's 2 MiB share.
+        let mut peak = 0;
+        for (answered, &sent) in dst.sent_at_receive.iter().enumerate() {
+            let bytes = dst.requests[answered..sent]
+                .iter()
+                .map(|request| match request {
+                    Request::WriteRange { data, .. } => data.len() as u64,
+                    _ => 0,
+                })
+                .sum::<u64>();
+            peak = peak.max(bytes);
+        }
+        assert_eq!(peak, 2 << 20);
+        assert_eq!(peers[0].window(), (128 << 20) / 63);
+        assert!(worker.sched.range_done(&handle));
+    }
 }
 
 #[test]

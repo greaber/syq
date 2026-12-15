@@ -382,8 +382,9 @@ pub(crate) struct BenchmarkStats {
     pub small_batches: u64,
     pub max_batch_files: u64,
     pub max_batch_bytes: u64,
-    /// Files compared in groups before sending, and of those, the files
-    /// kept and the files published from reused and new blocks.
+    /// Files checked in groups before sending, including checks for
+    /// earlier partials. Of those, count the files kept and the files
+    /// published from reused or new blocks.
     pub compared_files: u64,
     pub kept_files: u64,
     pub patched_files: u64,

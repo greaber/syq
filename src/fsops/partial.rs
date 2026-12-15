@@ -847,6 +847,8 @@ impl FsOps {
             if attempt > 0 {
                 // Seeding resumes from a sidecar an earlier attempt left,
                 // without this attempt's mode to check it against.
+                let _changing =
+                    stages::changing(stages::of(self.stage_scope, &target, copy_id, false));
                 self.discard_wider_partial(&target, copy_id, mode | 0o600)?;
             }
             return Ok(Preparation {
@@ -933,16 +935,19 @@ impl FsOps {
         // interrupted receiver removes it when it is too short to be worth
         // resuming.
         let staged = mode | 0o600;
+        let changing = stages::changing(stages::of(self.stage_scope, &target, copy_id, false));
         let opened = if create_if_missing {
-            let stage = self.open_stage(
-                &target,
-                copy_id,
-                StagePolicy::new(Sidecar::Partial)
-                    .mode(staged)
-                    .keeps_owner_access()
-                    .new_contents_only()
-                    .resume(Some(staged)),
-            )?;
+            let mut policy = StagePolicy::new(Sidecar::Partial)
+                .mode(staged)
+                .keeps_owner_access()
+                .resume(Some(staged));
+            // Another worker's stream can still be open, even empty,
+            // when its retry arrives. Never adopt that descriptor by
+            // name: the old worker can still write it or discard it.
+            if !changing.streaming() {
+                policy = policy.new_contents_only();
+            }
+            let stage = self.open_stage(&target, copy_id, policy)?;
             let created = match &stage.opened {
                 OpenedPartial::Created(created) => Some(created.clone()),
                 OpenedPartial::Reused(_) => None,
@@ -1282,6 +1287,11 @@ impl FsOps {
             .held_basis
             .take()
             .filter(|held| held.location == expected && held.copy_id == *copy_id);
+        let scope = self.stage_scope;
+        // When Prepare found donors, seeding creates and registers the
+        // output instead. Coordinate that whole operation with the other
+        // users of this file's temporary name too.
+        let _changing = stages::changing(stages::of(scope, &target, copy_id, false));
         // On macOS a clone is a new file, made before the sidecar: then the
         // whole sidecar is hashed, as a resumed one is.
         #[cfg(target_os = "macos")]
@@ -1294,7 +1304,6 @@ impl FsOps {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = clone_final;
-        let scope = self.stage_scope;
         // Prepare has replaced an earlier attempt's sidecar that is wider
         // than this attempt's staged mode, which is not sent here. One that
         // is not is resumed as it is.
@@ -2279,11 +2288,23 @@ impl FsOps {
             bail!("small-file batch requests {total} bytes, exceeding the {MAX_READ_BYTES}-byte protocol limit");
         }
         let chunk = DIFFERING_READ_CHUNK.max(block) / block * block;
+        // A compact reply has one budget for the group. Keeping the
+        // ordinary comparison groups is important for lightly edited
+        // trees. Many fully changed neighbours can otherwise fill a
+        // large reply even when each one fits by itself.
+        let mut remaining = if inline == COMPACT_PATCH_BYTES {
+            inline
+        } else {
+            MAX_READ_BYTES
+        };
         let mut differing: Vec<_> = reads
             .iter()
             .map(|read| {
-                self.read_differing(read, block, chunk, inline)
-                    .map_err(|error| errstr(&error))
+                let result = self
+                    .read_differing(read, block, chunk, inline.min(remaining))
+                    .map_err(|error| errstr(&error))?;
+                remaining -= result.data.len() as u64;
+                Ok(result)
             })
             .collect();
         self.recheck_small_sources(reads, &mut differing)?;
@@ -4996,6 +5017,19 @@ pub(super) fn preallocate_new_file_on(file: &File, dev: u64, size: u64) -> Resul
 
 #[cfg(target_os = "linux")]
 pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits) -> Result<()> {
+    preallocate(f, size, traits, false)
+}
+
+/// Reserve space before streaming a new file, but leave its logical length
+/// at the verified prefix that a reconnect can inspect.
+#[cfg(target_os = "linux")]
+pub(super) fn reserve_stream_space(file: &File, dev: u64, size: u64) -> Result<()> {
+    let traits = file_system_traits(file, file_system_key(file, dev));
+    preallocate(file, size, traits, true)
+}
+
+#[cfg(target_os = "linux")]
+fn preallocate(f: &File, size: u64, traits: FileSystemTraits, keep_size: bool) -> Result<()> {
     if size == 0 {
         return Ok(());
     }
@@ -5008,18 +5042,29 @@ pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits
     // Btrfs fallocate disables compression, even when explicitly requested.
     // Keep the logical sizing without reserving uncompressed physical extents.
     if traits.uses_btrfs_compression(f) {
+        if keep_size {
+            return Ok(());
+        }
         return f
             .set_len(size)
             .context("set compressed destination file length");
     }
     let length = libc::off_t::try_from(size).context("file is too large to preallocate")?;
-    match fallocate_at(f, 0, 0, length) {
-        Ok(()) => return Ok(()),
-        Err(error) if crate::sparse::extent_unsupported(&error) => {}
-        Err(error) => return Err(error).context("preallocate destination file"),
+    let mode = if keep_size {
+        libc::FALLOC_FL_KEEP_SIZE
+    } else {
+        0
+    };
+    match fallocate_at(f, mode, 0, length) {
+        Ok(()) => Ok(()),
+        Err(error) if crate::sparse::extent_unsupported(&error) => {
+            if !keep_size {
+                f.set_len(size)?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(error).context("preallocate destination file"),
     }
-    f.set_len(size)?;
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]

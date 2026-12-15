@@ -125,6 +125,7 @@ pub(crate) use receiver_mode::{with_kept_set_id, Replaced};
 use sidecars::Sidecar;
 pub(crate) use sidecars::{
     forget as forget_sidecar, sweep as sweep_sidecars, track as track_sidecars, Swept,
+    RESUMABLE_PARTIAL_MIN,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use small_batch::with_coarse_change_times;

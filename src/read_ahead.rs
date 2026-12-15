@@ -370,14 +370,28 @@ impl ReadAhead {
         let mut sampled = false;
         while !data.is_empty() {
             let block = data.len().min(BLOCK as usize);
+            // The first request of a file can be exactly one block.
+            // Sample halfway through it so the remaining bytes still
+            // belong to this range when preparation starts. Keep short
+            // reads and subsequent full-block requests in one syscall.
+            let sample_len = if copied == 0
+                && (BLOCK..2 * BLOCK).contains(&range.range.end)
+                && block == BLOCK as usize
+            {
+                block / 2
+            } else {
+                block
+            };
             let probe = !sampled
                 && range.needs_observation()
                 && range.preparation.bytes_until_probe == 0
-                && copied + (block as u64) < range.range.end;
+                && copied + (sample_len as u64) < range.range.end;
             // A short first read can start prefetch before the rest of the
             // request. Once cached, issue full reads between samples. Active
             // readers advance by blocks so the helper can replenish ahead.
-            let len = if probe || range.active {
+            let len = if probe {
+                sample_len
+            } else if range.active {
                 block
             } else {
                 data.len()
@@ -599,6 +613,28 @@ mod tests {
             )
             .unwrap();
         (samples, reads)
+    }
+
+    #[test]
+    fn one_block_at_the_start_still_has_bytes_to_prepare() {
+        let source = tempfile::tempfile().unwrap();
+        let mut data = vec![0; (2 * BLOCK) as usize];
+        for size in [BLOCK - 1, BLOCK, BLOCK + 1, 2 * BLOCK - 1, 2 * BLOCK] {
+            let mut reader = ReadAhead::default();
+            let first = &mut data[..size as usize];
+            let (samples, reads) = record_reads(&mut reader, &source, first, 0, false);
+            if size < BLOCK {
+                assert_eq!((samples, reads), (0, vec![size]));
+            } else {
+                let probe = if size < 2 * BLOCK { BLOCK / 2 } else { BLOCK };
+                assert_eq!((samples, reads), (2, vec![probe, size - probe]));
+            }
+            // A cached sequential read gets the whole next request.
+            assert_eq!(
+                record_reads(&mut reader, &source, first, size, false),
+                (0, vec![size])
+            );
+        }
     }
 
     #[test]

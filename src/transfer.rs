@@ -93,8 +93,8 @@ fn source_request_len(path: usize, source: usize) -> usize {
 }
 const CONNECTION_RECOVERY_ATTEMPTS: u32 = 3;
 
-// Bound a window of small-file groups independently of the logical batch.
-const FAST_BATCH_READ_BYTES: u64 = 4 << 20;
+// Group whole files up to this payload. A larger file travels alone.
+const FAST_GROUP_BYTES: u64 = 1 << 20;
 /// Files per group of a same-machine small-file batch. A worker that took a
 /// large batch while others were still connecting hands its later groups to
 /// them; with one group per batch it kept them all. Measured against 16, 256
@@ -3601,6 +3601,11 @@ fn run_transfer(
                             return Ok(());
                         }
                         Err(error) if dropped => {
+                            // A lost source can leave an open destination
+                            // stream. Release it before the reconnect delay
+                            // so a retry can resume its received prefix.
+                            drop(worker.dst);
+                            drop(worker.src);
                             failures += 1;
                             if failures >= CONNECTION_RECOVERY_ATTEMPTS {
                                 gate.mark_failed(id);

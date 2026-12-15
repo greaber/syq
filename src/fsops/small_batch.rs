@@ -4721,6 +4721,245 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_stream_reserves_space_without_extending_its_prefix() {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let directory = temporary.path();
+        let mut ops = receiver(directory);
+        let len = RESUMABLE_PARTIAL_MIN;
+        let mut patch = requested(patch_from(
+            "file",
+            &vec![1; len as usize],
+            MIN_HASH_BLOCK_BYTES,
+            &ExistingHashes {
+                partials: false,
+                fingerprint: None,
+                hashes: Vec::new(),
+            },
+            ops.hash_policy.algorithm,
+        ));
+        patch.data.clear();
+        let begin = Request::PatchBegin {
+            patch: Box::new(patch),
+            data_len: len,
+            compared_in: NEW_FILE_STREAM,
+        };
+        let reply = without_space(|| ops.handle(&begin));
+        assert!(
+            matches!(&reply, Response::PatchedBatch(outcomes)
+            if outcomes[0].as_ref().is_err_and(|e| e.error.raw_os_error == Some(libc::ENOSPC))),
+            "{reply:?}"
+        );
+        ops.abandon_patch_stream();
+        assert!(sidecars(directory).is_empty());
+        for errno in [Some(libc::EOPNOTSUPP), None] {
+            super::super::partial::FALLOCATE_ERRNO.set(errno);
+            let reply = ops.handle(&begin);
+            super::super::partial::FALLOCATE_ERRNO.set(None);
+            assert!(matches!(reply, Response::Ok), "{reply:?}");
+            let paths = sidecars(directory);
+            assert_eq!(paths.len(), 1);
+            let reserved_len = if crate::identity::supports_capacity() {
+                0
+            } else {
+                len
+            };
+            assert_eq!(fs::metadata(&paths[0]).unwrap().len(), reserved_len);
+            ops.abandon_patch_stream();
+            assert!(sidecars(directory).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_new_file_retry_can_outlive_its_original_connection() {
+        if !crate::identity::supports_capacity() {
+            return;
+        }
+        let minimum = RESUMABLE_PARTIAL_MIN as usize;
+        let data = vec![47; minimum * 2];
+        for received in [0, minimum] {
+            let temporary = crate::test_support::tempdir().unwrap();
+            let directory = temporary.path();
+            let scope = StageScope::new();
+            let files = directory.join("more");
+            fs::create_dir(&files).unwrap();
+            let mut first = receiver(directory);
+            let mut retry = receiver(directory);
+            first.set_stage_scope(scope.get());
+            retry.set_stage_scope(scope.get());
+            // The comparison has already listed the directory before the
+            // first connection creates its stage. Prepare sees no donors.
+            let mut patch = requested(patch_from(
+                "more/file",
+                &data,
+                MIN_HASH_BLOCK_BYTES,
+                &ExistingHashes {
+                    partials: false,
+                    fingerprint: None,
+                    hashes: Vec::new(),
+                },
+                first.hash_policy.algorithm,
+            ));
+            let path = b"more/file";
+            let target = retry.destination_mutation_target(path).unwrap();
+            assert_eq!(
+                retry.descriptor_session.partials.contains(&target),
+                Some(false)
+            );
+            patch.data.clear();
+            let copy_id = patch.copy_id;
+            assert!(matches!(
+                first.handle(&Request::PatchBegin {
+                    patch: Box::new(patch),
+                    data_len: data.len() as u64,
+                    compared_in: NEW_FILE_STREAM,
+                }),
+                Response::Ok
+            ));
+            if received > 0 {
+                let prefix = &data[..received];
+                let hash = first.hash_policy.payload_algorithm().hash(prefix);
+                assert!(matches!(
+                    first.handle(&Request::PatchData {
+                        data: prefix.to_vec().into(),
+                        hash,
+                    }),
+                    Response::Ok
+                ));
+            }
+            let partial = sidecars(&files).pop().unwrap();
+            let old = fs::metadata(&partial).unwrap();
+            let prepared = retry
+                .prepare(
+                    PartialTarget { path, id: &copy_id },
+                    PrepareOptions {
+                        size: data.len() as u64,
+                        mode: 0o600,
+                        inplace: false,
+                        attempt: 0,
+                        create_if_missing: true,
+                        group: None,
+                        update: None,
+                    },
+                )
+                .unwrap();
+            assert!(!prepared.has_candidates);
+            assert_eq!(prepared.partial_size, None);
+            let current = fs::metadata(&partial).unwrap();
+            drop(first);
+            assert!(partial.exists(), "disconnect removed the retry's file");
+            assert_ne!(current.ino(), old.ino());
+            let held = stages::get(stages::of(scope.get(), &target, &copy_id, false))
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.file.metadata().unwrap().ino(), current.ino());
+            assert_eq!(fs::metadata(&partial).unwrap().ino(), current.ino());
+        }
+    }
+
+    #[test]
+    fn only_a_disconnected_or_complete_new_file_leaves_a_resumable_partial() {
+        let minimum = RESUMABLE_PARTIAL_MIN as usize;
+        let block = MIN_HASH_BLOCK_BYTES;
+        for (case, received, batch, keep) in [
+            ("below", minimum - block as usize, NEW_FILE_STREAM, false),
+            ("at", minimum, NEW_FILE_STREAM, true),
+            ("above", minimum + block as usize, NEW_FILE_STREAM, true),
+            ("compared", minimum, 1, false),
+            ("cancel", minimum, NEW_FILE_STREAM, false),
+            ("withdrawn", minimum, NEW_FILE_STREAM, false),
+            ("complete", minimum, NEW_FILE_STREAM, true),
+            ("ordinary", minimum, 1, false),
+            ("corrupt", minimum, NEW_FILE_STREAM, false),
+            ("early end", minimum, NEW_FILE_STREAM, false),
+        ] {
+            let temporary = crate::test_support::tempdir().unwrap();
+            let directory = temporary.path();
+            let scope = StageScope::new();
+            let mut ops = receiver(directory);
+            ops.set_stage_scope(scope.get());
+            ops.hash_policy.transfer_integrity = true;
+            let remaining = if matches!(case, "complete" | "ordinary") {
+                0
+            } else {
+                block as usize
+            };
+            let data = vec![47; received + remaining];
+            let mut patch = requested(patch_from(
+                "file",
+                &data,
+                block,
+                &ExistingHashes {
+                    partials: false,
+                    fingerprint: None,
+                    hashes: Vec::new(),
+                },
+                ops.hash_policy.algorithm,
+            ));
+            patch.data.clear();
+            assert!(
+                matches!(
+                    ops.handle(&Request::PatchBegin {
+                        patch: Box::new(patch),
+                        data_len: data.len() as u64,
+                        compared_in: batch,
+                    }),
+                    Response::Ok
+                ),
+                "{case}"
+            );
+            let payload = ops.hash_policy.payload_algorithm();
+            let prefix = &data[..received];
+            assert!(
+                matches!(
+                    ops.handle(&Request::PatchData {
+                        data: prefix.to_vec().into(),
+                        hash: payload.hash(prefix),
+                    }),
+                    Response::Ok
+                ),
+                "{case}"
+            );
+            let paths = sidecars(directory);
+            assert_eq!(paths.len(), 1);
+            // The released protocol treats zero as a plain batch number.
+            // That stage can be pre-sized, but never retained on disconnect.
+            let resumable = batch == NEW_FILE_STREAM && crate::identity::supports_capacity();
+            let keep = keep && resumable;
+            let stored = fs::read(&paths[0]).unwrap();
+            assert!(stored.starts_with(prefix), "{case}");
+            if resumable {
+                assert_eq!(stored.len(), received, "{case}");
+            }
+            match case {
+                "cancel" => ops.abandon_patch_stream(),
+                "withdrawn" | "complete" | "ordinary" => assert!(matches!(
+                    ops.handle(&Request::PatchEnd { commit: false }),
+                    Response::PatchedBatch(outcome) if outcome[0].is_err()
+                )),
+                "corrupt" => assert!(matches!(ops.handle(&Request::PatchData {
+                    data: data[received..].to_vec().into(),
+                    hash: payload.hash(b"wrong"),
+                }), Response::PatchedBatch(outcome) if outcome[0].is_err())),
+                "early end" => assert!(matches!(ops.handle(&Request::PatchEnd { commit: true }),
+                    Response::PatchedBatch(outcome) if outcome[0].is_err())),
+                _ => {}
+            }
+            drop(ops);
+            if case == "complete" {
+                assert_eq!(stages::count(scope.get()), 0);
+            }
+            drop(scope);
+            assert!(!directory.join("file").exists(), "{case}");
+            assert_eq!(sidecars(directory).len(), usize::from(keep), "{case}");
+            if keep {
+                assert_eq!(fs::read(&paths[0]).unwrap(), prefix);
+                assert_eq!(fs::metadata(&paths[0]).unwrap().mode() & 0o077, 0);
+            }
+        }
+    }
+
     #[test]
     fn a_streamed_patch_that_fails_or_is_abandoned_leaves_nothing_behind() {
         let block = MIN_HASH_BLOCK_BYTES;

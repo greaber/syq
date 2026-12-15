@@ -156,6 +156,11 @@ pub(super) struct Got {
 #[derive(Default)]
 struct Registry {
     held: HashMap<Key, Held>,
+    /// Names being created, published or retired. Wait only for local
+    /// filesystem operations, never for a stream to receive its data.
+    changing: HashSet<Key>,
+    /// A stream owns its private descriptor until it ends or disconnects.
+    streaming: HashSet<Key>,
     /// Files whose Finalize is running, and whether their copy has ended
     /// since; a second Finalize waits for it.
     finalizing: HashMap<Key, bool>,
@@ -190,6 +195,7 @@ impl Registry {
 struct Shared {
     registry: Mutex<Registry>,
     finalized: Condvar,
+    changed: Condvar,
 }
 
 fn shared() -> &'static Shared {
@@ -197,6 +203,7 @@ fn shared() -> &'static Shared {
     SHARED.get_or_init(|| Shared {
         registry: Mutex::new(Registry::default()),
         finalized: Condvar::new(),
+        changed: Condvar::new(),
     })
 }
 
@@ -205,6 +212,64 @@ fn registry() -> MutexGuard<'static, Registry> {
         .registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Serialize a new-file stream's changes to its sidecar name with
+/// Prepare on a retry. The registry mutex is never held across I/O.
+pub(super) struct Changing(Key);
+
+pub(super) fn changing(target: For<'_>) -> Changing {
+    Changing::acquire(target.key())
+}
+
+impl Changing {
+    fn acquire(key: Key) -> Self {
+        let mut r = registry();
+        while r.changing.contains(&key) {
+            r = shared().changed.wait(r).unwrap_or_else(|e| e.into_inner());
+        }
+        r.changing.insert(key.clone());
+        Self(key)
+    }
+
+    pub(super) fn streaming(&self) -> bool {
+        registry().streaming.contains(&self.0)
+    }
+
+    /// A late PatchBegin must not displace a retry's stage.
+    pub(super) fn start_stream(&self) -> Result<Streaming> {
+        let mut r = registry();
+        if !r.running(self.0.scope)
+            || r.held.contains_key(&self.0)
+            || r.finalizing.contains_key(&self.0)
+            || r.published.contains_key(&self.0)
+            || !r.streaming.insert(self.0.clone())
+        {
+            bail!("another attempt already took this file");
+        }
+        Ok(Streaming(self.0.clone()))
+    }
+}
+
+impl Drop for Changing {
+    fn drop(&mut self) {
+        registry().changing.remove(&self.0);
+        shared().changed.notify_all();
+    }
+}
+
+pub(super) struct Streaming(Key);
+
+impl Streaming {
+    pub(super) fn changing(&self) -> Changing {
+        Changing::acquire(self.0.clone())
+    }
+}
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        registry().streaming.remove(&self.0);
+    }
 }
 
 /// Hold `file`, which this receiver just created (`created`) or opened at
@@ -234,6 +299,34 @@ pub(super) fn hold(
         |registry| registry.running(scope),
     )?;
     held.ok_or_else(|| io::Error::other("the copy has ended"))
+}
+
+/// A stream that lost its connection can leave a private stage for
+/// Prepare to inspect on reconnect. Never displace a newer attempt. If
+/// the descriptor cannot be held, a later copy may still read the partial
+/// as a donor, but the receiver will never resume writing it by name.
+pub(super) fn hold_interrupted(
+    streaming: &Streaming,
+    relative: &RelativePath,
+    file: &File,
+    opened: fs::Metadata,
+    declared: u64,
+) {
+    let key = &streaming.0;
+    let _ = hold_if(
+        key.clone(),
+        relative,
+        file,
+        Some(opened),
+        true,
+        declared,
+        |r| {
+            r.running(key.scope)
+                && !r.held.contains_key(key)
+                && !r.finalizing.contains_key(key)
+                && !r.published.contains_key(key)
+        },
+    );
 }
 
 /// `hold`, if `allowed` says so with the registry locked.

@@ -227,6 +227,7 @@ struct Read {
 /// What a comparing range has outstanding and has learned.
 #[derive(Default)]
 struct Flow {
+    writes: ChangedWrites,
     windows: VecDeque<Window>,
     awaited: VecDeque<Awaited>,
     reads: VecDeque<Read>,
@@ -423,6 +424,7 @@ impl Worker {
                 // whose request went out first.
                 (Some(read), Some(awaited)) => {
                     flow.awaited.len() < sizes.destination_requests
+                        && flow.writes.has_room()
                         && (sizes.source_answers_at_once
                             || self.src.reply_ready()
                             || read.sent <= awaited.sent())
@@ -654,6 +656,9 @@ impl Worker {
                 )
             }
         };
+        if differs {
+            flow.writes.sent(self, read.len);
+        }
         // Either request ends the receiver's hold on the block's bytes.
         flow.retained = flow.retained.saturating_sub(read.len);
         if sizes.adaptive {
@@ -704,6 +709,9 @@ impl Worker {
                         return Err(anyhow::Error::new(RangeReplyMismatch)
                             .context("invalid comparison write acknowledgment"))
                     }
+                }
+                if !reused {
+                    flow.writes.acknowledged(len);
                 }
                 if data && sizes.adaptive {
                     // The block crossed the link in its request.
