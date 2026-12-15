@@ -6531,20 +6531,47 @@ fn automatic_upload_bounds_grouped_edits_with_a_synchronous_reader() {
     if !crate::identity::supports_capacity() {
         return;
     }
-    struct LocalReader(QueuingSource);
+    #[derive(Default)]
+    struct Traffic {
+        inline: usize,
+        streamed: usize,
+        peak_inline: usize,
+    }
+    struct Endpoint {
+        conn: QueuingSource,
+        traffic: Arc<Mutex<Traffic>>,
+        queued: std::collections::VecDeque<usize>,
+    }
 
-    impl Conn for LocalReader {
+    impl Conn for Endpoint {
         fn send(&mut self, request: Request) -> Result<()> {
-            self.0.send(request)
+            let mut traffic = self.traffic.lock().unwrap();
+            let bytes = match &request {
+                Request::PatchSmallBatch(patches) => {
+                    let bytes: usize = patches.iter().map(|patch| patch.data.len()).sum();
+                    assert!(bytes <= 1 << 20);
+                    traffic.inline += bytes;
+                    bytes
+                }
+                Request::PatchData { data, .. } => {
+                    traffic.streamed += data.len();
+                    0
+                }
+                _ => 0,
+            };
+            self.queued.push_back(bytes);
+            traffic.peak_inline = traffic.peak_inline.max(self.queued.iter().sum());
+            self.conn.send(request)
         }
         fn recv(&mut self) -> Result<Response> {
-            self.0.recv()
+            self.queued.pop_front().unwrap();
+            self.conn.recv()
         }
         fn supports_request_pipelining(&self) -> bool {
-            false
+            !self.conn.in_process
         }
         fn reply_ready(&self) -> bool {
-            self.0.reply_ready()
+            self.conn.reply_ready()
         }
         fn scan(
             &mut self,
@@ -6574,62 +6601,69 @@ fn automatic_upload_bounds_grouped_edits_with_a_synchronous_reader() {
         }
     }
 
-    let temp = crate::test_support::tempdir().unwrap();
-    let root = temp.path();
     let size = 256 << 10;
-    let names: Vec<_> = (0..85).map(|i| format!("file-{i}")).collect();
-    let files: Vec<_> = names
-        .iter()
-        .map(|name| (name.as_str(), size, 0..size))
-        .collect();
-    let sched = differing_jobs(root, &files);
-    let unused = Arc::new(Mutex::new(PipelineState::default()));
-    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
-    Arc::get_mut(&mut worker.opts).unwrap().block = 4 << 20;
-    worker.fast_batch_files = files.len();
-    let most = Arc::new(Mutex::new((0, 0)));
-    worker.src = Box::new(LocalReader(QueuingSource {
-        ops: crate::fsops::FsOps::new(),
-        replies: Default::default(),
-        in_process: true,
-        most: most.clone(),
-    }));
-    assert!(worker.automatic_upload());
-    // With 64 senders the worker has 2 MiB for outstanding writes.
-    // Five groups each have 4 MiB of changes. In the last group of
-    // five files, only one overflows the 1 MiB inline reply.
-    let peers: Vec<_> = (0..63).map(|_| sched.start_upload()).collect();
-    let mut destination = crate::fsops::FsOps::test_destination(&root.join("target"));
-    let counts = Arc::new(Mutex::new((0, 0)));
-    let sent = counts.clone();
-    worker.dst = Box::new(AnsweringConn {
-        answer: move |request: Request| {
-            match &request {
-                Request::PatchSmallBatch(patches) => {
-                    let bytes: usize = patches.iter().map(|patch| patch.data.len()).sum();
-                    assert!(bytes <= 1 << 20);
-                    sent.lock().unwrap().0 += bytes;
-                }
-                Request::PatchData { data, .. } => sent.lock().unwrap().1 += data.len(),
-                _ => {}
-            }
-            destination.handle(&request)
-        },
-        replies: Default::default(),
-    });
-    let progress = worker.progress.clone();
-    run_workers(&sched, vec![worker]);
-    assert_eq!(*most.lock().unwrap(), (1, 1 << 20));
-    // Each full group streams all 16 files. The final group streams
-    // two and sends the other three inline.
-    assert_eq!(*counts.lock().unwrap(), (3 * size, 82 * size));
-    assert_eq!(progress.bytes_done.load(Relaxed), 85 * size as u64);
-    assert_eq!(peers[0].window(), (128 << 20) / 63);
-    for name in names {
-        assert!(
-            std::fs::read(root.join("source").join(&name)).unwrap()
-                == std::fs::read(root.join("target").join(&name)).unwrap()
+    // A group holds 16 files. Full rewrites stream each full group's
+    // changes. Only one file in the final group of five overflows, so
+    // two stream and three stay inline. With a one-block change per
+    // file all five 1 MiB groups fit individually, but only two can be
+    // awaiting replies together when 64 senders share the upload.
+    for (count, changed, inline, streamed, peak) in [
+        (85, size, 3 * size, 82 * size, 3 * size),
+        (80, 64 << 10, 5 << 20, 0, 2 << 20),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let root = temp.path();
+        let names: Vec<_> = (0..count).map(|i| format!("file-{i}")).collect();
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), size, 0..changed))
+            .collect();
+        let sched = differing_jobs(root, &files);
+        let unused = Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+        Arc::get_mut(&mut worker.opts).unwrap().block = 4 << 20;
+        worker.fast_batch_files = files.len();
+        let most = Arc::new(Mutex::new((0, 0)));
+        let traffic = Arc::new(Mutex::new(Traffic::default()));
+        let endpoint = |ops, in_process, most| {
+            Box::new(Endpoint {
+                conn: QueuingSource {
+                    ops,
+                    replies: Default::default(),
+                    in_process,
+                    most,
+                },
+                traffic: traffic.clone(),
+                queued: Default::default(),
+            })
+        };
+        worker.src = endpoint(crate::fsops::FsOps::new(), true, most.clone());
+        assert!(worker.automatic_upload());
+        let peers: Vec<_> = (0..63).map(|_| sched.start_upload()).collect();
+        // Destination replies become available only on a blocking read.
+        worker.dst = endpoint(
+            crate::fsops::FsOps::test_destination(&root.join("target")),
+            false,
+            Default::default(),
         );
+        let progress = worker.progress.clone();
+        run_workers(&sched, vec![worker]);
+        assert_eq!(*most.lock().unwrap(), (1, 1 << 20));
+        let traffic = traffic.lock().unwrap();
+        assert_eq!((traffic.inline, traffic.streamed), (inline, streamed));
+        assert_eq!(traffic.peak_inline, peak);
+        assert_eq!(progress.bytes_done.load(Relaxed), (count * changed) as u64);
+        assert_eq!(
+            progress.bytes_unchanged.load(Relaxed),
+            (count * (size - changed)) as u64
+        );
+        assert_eq!(peers[0].window(), (128 << 20) / 63);
+        for name in names {
+            assert!(
+                std::fs::read(root.join("source").join(&name)).unwrap()
+                    == std::fs::read(root.join("target").join(&name)).unwrap()
+            );
+        }
     }
 }
 
@@ -10082,7 +10116,7 @@ fn automatic_upload_counts_changed_range_writes_separately_from_hashes() {
                 .sum::<u64>();
             peak = peak.max(bytes);
         }
-        assert!(peak > 0 && peak < (2 << 20) + block, "peak={peak}");
+        assert_eq!(peak, 2 << 20);
         assert_eq!(peers[0].window(), (128 << 20) / 63);
         assert!(worker.sched.range_done(&handle));
     }
