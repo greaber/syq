@@ -640,6 +640,7 @@ fn hard_links_meet_the_existing_file_policy_of_their_names() {
 /// one another program creates at its name while the copy runs is kept, and
 /// the copy skips it, as it skips one it found, on every receiver. A debug
 /// build with the check switched off replaces it, as copies did before it.
+#[cfg(debug_assertions)]
 #[test]
 fn a_file_that_appears_under_keep_is_kept_and_skipped() {
     let source = prng(3 << 20, 508);
@@ -688,6 +689,7 @@ fn a_file_that_appears_under_keep_is_kept_and_skipped() {
 /// its name holds, with no look first: one another program removes in the
 /// moment before is created again, the accepted race, and nothing of the
 /// copy is left behind.
+#[cfg(debug_assertions)]
 #[test]
 fn a_file_removed_under_only_existing_just_before_publication_is_created_again() {
     let t = Tmp::new();
@@ -720,6 +722,7 @@ fn a_file_removed_under_only_existing_just_before_publication_is_created_again()
 /// `--into-new` makes only the directory new: with `--if-exists=keep`, a
 /// file another program creates inside it while the copy runs is kept and
 /// skipped, as in any directory.
+#[cfg(debug_assertions)]
 #[test]
 fn keep_inside_an_into_new_directory_skips_a_file_that_appears() {
     let t = Tmp::new();
@@ -749,6 +752,7 @@ fn keep_inside_an_into_new_directory_skips_a_file_that_appears() {
 /// Under `rsync --ignore-existing` a symlink, FIFO or hard link is created
 /// without replacing anything: an entry another program puts at its name
 /// first is kept and skipped with a note, as a file is.
+#[cfg(debug_assertions)]
 #[test]
 fn a_link_or_special_whose_name_is_taken_under_keep_is_skipped() {
     for name in ["link", "fifo", "second"] {
