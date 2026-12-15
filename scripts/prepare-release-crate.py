@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def output(*args):
@@ -71,7 +72,21 @@ def main():
     # Root Cargo.toml sets default-members to every workspace package, so
     # `cargo package --locked` packs and verifies all publishable members in
     # dependency order using locally assembled sibling archives.
-    packaged = subprocess.run(["cargo", "package", "--locked", *(["--no-verify"] if verify else [])])
+    # Cargo treats the temporary registry at <build>/package/tmp-registry
+    # as immutable for a given name and version. Two commits can instead
+    # produce different sibling archives at the same workspace version.
+    # Give the registry its own path for each verification. Keep the
+    # normal debug output so unrelated dependencies can still be reused.
+    command = ["cargo", "package", "--locked"]
+    if verify:
+        packaged = subprocess.run([*command, "--no-verify"])
+    else:
+        build = metadata["build_directory"]
+        debug = os.path.join(build, "debug")
+        os.makedirs(debug, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=build, prefix="package-check-") as scratch:
+            os.symlink(debug, os.path.join(scratch, "debug"), target_is_directory=True)
+            packaged = subprocess.run(command, env={**os.environ, "CARGO_BUILD_BUILD_DIR": scratch})
     if packaged.returncode:
         return packaged.returncode
     if verify:
