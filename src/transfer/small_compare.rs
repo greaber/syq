@@ -168,6 +168,9 @@ pub(super) enum Compared {
     /// file error, as when an in-place file's write fails on the per-file
     /// path.
     UpdateFailed(WireError),
+    /// A new file has no comparison basis to refresh. A failed
+    /// publication must be reported, even if a later stream disconnects.
+    PublishFailed(WireError),
     /// Completed or failed when the receiver's final reply arrived.
     Completed,
     /// Its patch was left for any worker to stream, and the worker that
@@ -777,6 +780,7 @@ impl Worker {
                 Compared::Kept(_)
                 | Compared::Published { .. }
                 | Compared::UpdateFailed(_)
+                | Compared::PublishFailed(_)
                 | Compared::KeepFailed(_),
             ) = outcomes[i]
             {
@@ -1286,6 +1290,11 @@ impl Worker {
                             ..
                         })),
                     ) => Compared::StaleCondition,
+                    (None, Some(Err(SmallPatchError { error, .. })))
+                        if states[index].new_file && !states[index].failed =>
+                    {
+                        Compared::PublishFailed(error)
+                    }
                     _ => Compared::Differs,
                 };
                 if let Compared::Published { .. } = outcome {
@@ -1648,6 +1657,10 @@ impl Worker {
                     idx,
                     &ChangeFailed::replying("finish content-identical destination", error),
                 );
+                Ok(())
+            }
+            Compared::PublishFailed(error) => {
+                self.record_file_failure(idx, &ChangeFailed::replying("publish new file", error));
                 Ok(())
             }
             Compared::UpdateFailed(error) => {

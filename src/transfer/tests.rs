@@ -3074,6 +3074,61 @@ fn remote_batches_keep_partly_filled_groups_in_flight_within_one_batch() {
 }
 
 #[test]
+fn a_new_file_reports_a_failed_publication_without_retrying_it() {
+    use std::os::unix::fs::MetadataExt;
+    if !crate::identity::supports_capacity() {
+        return; // A released peer never gets a new-file patch.
+    }
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("source");
+    let target = root.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(&source, vec![17; 2 << 20]).unwrap();
+    let planned = std::fs::metadata(&source).unwrap();
+    let mut job = pipeline_job(b"file", planned.len());
+    job.edit_paths(|paths| {
+        paths.src = source.as_os_str().as_bytes().to_vec();
+        paths.dst = target.join("file").as_os_str().as_bytes().to_vec();
+    });
+    job.entry.mtime = planned.mtime();
+    job.entry.mtime_nsec = planned.mtime_nsec() as u32;
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    sched.push_file(job);
+    sched.scan_done();
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    Arc::get_mut(&mut worker.opts).unwrap().block = 4 << 20;
+    worker.src = Box::new(QueuingSource {
+        ops: crate::fsops::FsOps::new(),
+        replies: Default::default(),
+        in_process: false,
+        most: Default::default(),
+    });
+    let mut receiver = crate::fsops::FsOps::test_destination(&target);
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request: Request| {
+            if matches!(request, Request::PatchEnd { commit: true }) {
+                receiver.abandon_patch_stream();
+                return Response::PatchedBatch(vec![Err(crate::proto::SmallPatchError {
+                    error: "publication failed".into(),
+                    matched: false,
+                    stale_condition: false,
+                    written: false,
+                })]);
+            }
+            receiver.handle(&request)
+        },
+        replies: Default::default(),
+    });
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(worker.progress.errors.load(Relaxed), 1);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 0);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 0);
+    assert!(sched.finished());
+    assert!(!target.join("file").exists());
+}
+
+#[test]
 fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
     let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
     let idx = sched.push_file(pipeline_job(b"file", 4 << 20));

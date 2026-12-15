@@ -933,16 +933,19 @@ impl FsOps {
         // interrupted receiver removes it when it is too short to be worth
         // resuming.
         let staged = mode | 0o600;
+        let changing = stages::changing(stages::of(self.stage_scope, &target, copy_id, false));
         let opened = if create_if_missing {
-            let stage = self.open_stage(
-                &target,
-                copy_id,
-                StagePolicy::new(Sidecar::Partial)
-                    .mode(staged)
-                    .keeps_owner_access()
-                    .new_contents_only()
-                    .resume(Some(staged)),
-            )?;
+            let mut policy = StagePolicy::new(Sidecar::Partial)
+                .mode(staged)
+                .keeps_owner_access()
+                .resume(Some(staged));
+            // Another worker's stream can still be open, even empty,
+            // when its retry arrives. Never adopt that descriptor by
+            // name: the old worker can still write it or discard it.
+            if !changing.streaming() {
+                policy = policy.new_contents_only();
+            }
+            let stage = self.open_stage(&target, copy_id, policy)?;
             let created = match &stage.opened {
                 OpenedPartial::Created(created) => Some(created.clone()),
                 OpenedPartial::Reused(_) => None,

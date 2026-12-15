@@ -71,6 +71,32 @@ fn paths(t: &Tmp, pull: bool, directory: bool) -> Vec<String> {
     args
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn the_transport_charges_new_file_streams_in_both_directions() {
+    for mode in [0, 1] {
+        for pull in [false, true] {
+            let t = Tmp::new();
+            let data = prng((4 << 20) + 1, 6757);
+            write(&t.path("src/file"), &data);
+            let out = automatic_command(&t, mode, pull, "32M")
+                .arg("--no-compress")
+                .env("SYQ_TEST_PACED_BYTES", t.path("paced"))
+                .args(paths(&t, pull, true))
+                .run()
+                .unwrap();
+            assert_output_ok(&out);
+            assert_eq!(read(&t.path("dst/file")), data);
+            assert!(paced_bytes(&t) >= data.len(), "mode={mode} pull={pull}");
+            assert_eq!(
+                tuning_observed(&out)["streamed_patches"],
+                u64::from(env!("SYQ_BUILD_IDENTITY") != "v0.12.0"),
+                "mode={mode} pull={pull}: {out:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn network_cap_is_aggregate_and_keeps_small_file_batches() {
     for (mode, pull) in (0..3).flat_map(|mode| [false, true].map(|pull| (mode, pull))) {

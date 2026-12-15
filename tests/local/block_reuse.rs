@@ -2265,6 +2265,10 @@ fn new_file_streams_supported() -> bool {
 /// A remote copy with automatic request and worker settings. Limit the
 /// number of workers so the same connection can take several files.
 fn automatic_new_files(t: &Tmp, pull: bool, tcp: bool) -> Command {
+    remote_new_files(t, pull, tcp, "-a")
+}
+
+fn remote_new_files(t: &Tmp, pull: bool, tcp: bool, attributes: &str) -> Command {
     let source = t.s("src/");
     let destination = t.s("dst/");
     let mut command = compat_command();
@@ -2272,7 +2276,7 @@ fn automatic_new_files(t: &Tmp, pull: bool, tcp: bool) -> Command {
         .arg("-e")
         .arg(fake_rsh(t))
         .args([
-            "-a",
+            attributes,
             "--stats",
             "--no-progress",
             "--syq-no-bootstrap",
@@ -2431,6 +2435,34 @@ fn a_new_file_disconnect_reuses_the_received_prefix() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn a_new_file_download_recovers_when_its_source_connection_drops() {
+    for tcp in [false, true] {
+        let t = Tmp::new();
+        let data = prng((12 << 20) + 17, 6724);
+        write(&t.path("src/file"), &data);
+        let marker = t.path("dropped");
+        let out = automatic_new_files(&t, true, tcp)
+            .env("SYQ_TEST_DROP_AFTER_REQUEST", "read")
+            .env(
+                "SYQ_TEST_DROP_AFTER_N_REQUESTS",
+                if new_file_streams_supported() {
+                    "6"
+                } else {
+                    "1"
+                },
+            )
+            .env("SYQ_TEST_DROP_MARKER", &marker)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(marker.exists(), "{}", stderr_of(&out));
+        assert_eq!(read(&t.path("dst/file")), data);
+        assert!(partial_files(&t.path("dst")).is_empty());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn a_new_file_abandons_a_changed_source_before_publication() {
     let t = Tmp::new();
     let original = prng((4 << 20) + 1, 6754);
@@ -2459,4 +2491,38 @@ fn a_new_file_abandons_a_changed_source_before_publication() {
     assert!(stderr_of(&out).contains("changed during transfer, retrying"));
     assert_eq!(read(&t.path("dst/file")), changed);
     assert!(partial_files(&t.path("dst")).is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_file_keeps_its_creation_mode_when_a_destination_appears() {
+    let t = Tmp::new();
+    let source = t.path("src/file");
+    let destination = t.path("dst/file");
+    let data = prng((4 << 20) + 1, 6756);
+    write(&source, &data);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    let ready = t.path("ready");
+    let continuation = t.path("continue");
+    let barrier = if new_file_streams_supported() {
+        "SYQ_TEST_PATCH_STREAM_END"
+    } else {
+        "SYQ_TEST_SOURCE_RECHECK"
+    };
+    // Without -p, the planner's scan decides between creation and replacement.
+    let mut child = remote_new_files(&t, false, true, "-r")
+        .env(format!("{barrier}_READY_FILE"), &ready)
+        .env(format!("{barrier}_CONTINUE_FILE"), &continuation)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "new file before publication");
+    write(&destination, b"other");
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o644)).unwrap();
+    release_confinement_barrier(&continuation);
+    let out = child.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    assert_eq!(fs::metadata(&destination).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(read(&destination), data);
 }

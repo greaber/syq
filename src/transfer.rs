@@ -3601,6 +3601,11 @@ fn run_transfer(
                             return Ok(());
                         }
                         Err(error) if dropped => {
+                            // A lost source can leave an open destination
+                            // stream. Release it before the reconnect delay
+                            // so a retry can resume its received prefix.
+                            drop(worker.dst);
+                            drop(worker.src);
                             failures += 1;
                             if failures >= CONNECTION_RECOVERY_ATTEMPTS {
                                 gate.mark_failed(id);
