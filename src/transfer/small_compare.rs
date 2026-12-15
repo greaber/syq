@@ -17,8 +17,9 @@
 //! at a time; a remote source's replies are bounded by its connection's
 //! reply queue.
 //!
-//! The source returns no data for a file of which more differs than one
-//! patch carries (`MAX_DIFFERING_FILE_BYTES`). Once a batch's groups are
+//! The source returns no data for a file whose differences exceed one
+//! patch (`MAX_DIFFERING_FILE_BYTES`) or the remaining space in a compact
+//! reply (`COMPACT_PATCH_BYTES` for the group). Once a batch's groups are
 //! done, each such file's patch is streamed instead: `PatchBegin` sends the
 //! patch without data, its differing blocks follow as they are read from the
 //! source in `PatchData` pieces, and `PatchEnd` publishes it, or abandons it
@@ -295,6 +296,8 @@ struct Group {
     reads: Vec<PendingRead>,
     /// Files sent to be published, and the bytes sent and reused.
     published: Vec<(usize, u64, u64)>,
+    /// Changed bytes carried by this group's publication request.
+    inline_bytes: u64,
 }
 
 impl Worker {
@@ -330,7 +333,7 @@ impl Worker {
     /// Keep a full patch in one reply for either, and for older helpers.
     /// A large reply of this kind runs by itself (see `compare_small_files`).
     fn compact_reads(&self) -> bool {
-        self.compact_windows
+        (self.compact_windows || self.automatic_upload())
             && crate::identity::supports_capacity()
             && !self.opts.restricted_source
             && !(self.opts.restricted_receiver && self.opts.inplace)
@@ -578,6 +581,10 @@ impl Worker {
         // Patches to stream once the groups are done.
         let mut streams = Vec::new();
         let mut in_flight = 0;
+        // Bound inline payloads without reducing the number of outstanding
+        // hash requests. Unchanged files use no payload credit.
+        let upload = self.upload_window();
+        let mut unacknowledged_bytes = 0u64;
         // Reads waiting for the source to owe fewer replies.
         let mut waiting: std::collections::VecDeque<(usize, Request)> = Default::default();
         let mut source = std::collections::VecDeque::new();
@@ -589,7 +596,11 @@ impl Worker {
                 if self.sched.is_aborted() {
                     return Ok(());
                 }
-                while source.len() < source_queue {
+                while source.len() < source_queue
+                    && upload
+                        .as_ref()
+                        .is_none_or(|upload| unacknowledged_bytes < upload.window())
+                {
                     let Some((group, request)) = waiting.pop_front() else {
                         break;
                     };
@@ -680,6 +691,7 @@ impl Worker {
                     compare_batch,
                 )?;
                 if let Stage::Patch = stage {
+                    unacknowledged_bytes -= groups[group].inline_bytes;
                     let files = groups[group].files.iter().copied();
                     self.complete_settled(batch, files, &mut outcomes)?;
                 }
@@ -690,6 +702,7 @@ impl Worker {
                     Some(_) if self.sched.is_aborted() => in_flight -= 1,
                     Some((stage, request)) => {
                         self.dst.send(request)?;
+                        unacknowledged_bytes += groups[group].inline_bytes;
                         destination.push_back((group, stage, std::time::Instant::now()));
                     }
                     None => in_flight -= 1,
@@ -725,6 +738,8 @@ impl Worker {
         for stream in &streams {
             outcomes[stream.file] = None;
         }
+        // The same worker can go on to stream the larger differences.
+        drop(upload);
         let result = match result {
             Ok(()) if !streams.is_empty() && !self.sched.is_aborted() => {
                 self.share_and_stream(batch, &jobs, streams, &mut outcomes)
@@ -797,7 +812,7 @@ impl Worker {
     /// Bytes of new data each piece of a streamed patch carries: whole
     /// blocks.
     fn patch_piece(&self, block: u64) -> u64 {
-        let limit = if self.compact_windows {
+        let limit = if self.compact_windows || self.automatic_upload() {
             COMPACT_PATCH_BYTES
         } else {
             PATCH_PIECE_BYTES
@@ -923,6 +938,7 @@ impl Worker {
         // within its reply queue (`stream_window`) and the read-ahead
         // buffer. Sent pieces await their acknowledgments within the
         // destination's reply queue and `UNACKNOWLEDGED_PIECE_BYTES`.
+        let upload = self.upload_window();
         let (buffer_limit, write_limit) = if jobs.iter().all(|job| job.dst_entry.is_none()) {
             (COMPACT_STREAM_BYTES, STREAM_BUFFER_BYTES)
         } else if self.compact_windows {
@@ -1054,8 +1070,11 @@ impl Worker {
                 restricted
                     && stream.is_some_and(|index| !states[index].opened && !states[index].failed)
             };
+            let limit = upload
+                .as_ref()
+                .map_or(write_limit, |upload| write_limit.min(upload.window()));
             while destination.len() >= acknowledgments
-                || unacknowledged(&destination) + piece > write_limit.max(piece)
+                || unacknowledged(&destination) + piece > limit.max(piece)
                 || (unopened(states) && destination.len() >= COMPARE_WINDOW)
             {
                 let (step, _) = destination.pop_front().expect("pending reply");
@@ -1521,6 +1540,7 @@ impl Worker {
                     }
                     self.limit(sent);
                     patches.push(patch);
+                    group.inline_bytes += sent;
                     group.published.push((i, sent, reused));
                 }
                 Ok(

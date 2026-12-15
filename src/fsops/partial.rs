@@ -2288,11 +2288,23 @@ impl FsOps {
             bail!("small-file batch requests {total} bytes, exceeding the {MAX_READ_BYTES}-byte protocol limit");
         }
         let chunk = DIFFERING_READ_CHUNK.max(block) / block * block;
+        // A compact reply has one budget for the group. Keeping the
+        // ordinary comparison groups is important for lightly edited
+        // trees. Many fully changed neighbours can otherwise fill a
+        // large reply even when each one fits by itself.
+        let mut remaining = if inline == COMPACT_PATCH_BYTES {
+            inline
+        } else {
+            MAX_READ_BYTES
+        };
         let mut differing: Vec<_> = reads
             .iter()
             .map(|read| {
-                self.read_differing(read, block, chunk, inline)
-                    .map_err(|error| errstr(&error))
+                let result = self
+                    .read_differing(read, block, chunk, inline.min(remaining))
+                    .map_err(|error| errstr(&error))?;
+                remaining -= result.data.len() as u64;
+                Ok(result)
             })
             .collect();
         self.recheck_small_sources(reads, &mut differing)?;

@@ -5963,6 +5963,67 @@ fn adaptive_ordinary_ranges_drain_on_abort_and_retirement() {
 }
 
 #[test]
+fn automatic_uploads_limit_ranges_before_the_first_reply() {
+    let block = 4 << 20;
+    let size = crate::proto::MAX_PATCH_FILE_BYTES + 1;
+    let sched = Arc::new(Sched::new(block, 2 * size));
+    let idx = sched.push_file(pipeline_job(b"file", size));
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(_)));
+    let range = sched.ranges_ready(idx, vec![(0, size)]).unwrap();
+    let src = Arc::new(Mutex::new(PipelineState {
+        synchronous: true,
+        auto_ranges: true,
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        auto_ranges: true,
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    Arc::get_mut(&mut worker.opts).unwrap().block = block;
+    assert_eq!(
+        worker.automatic_upload(),
+        crate::identity::supports_capacity()
+    );
+    if !worker.automatic_upload() {
+        return;
+    }
+    let peers: Vec<_> = (0..15).map(|_| sched.start_upload()).collect();
+    let mut credited = 0;
+    worker.transfer_range(&range, &mut credited).unwrap();
+    let destination = dst.lock().unwrap();
+    assert_eq!(destination.sent_at_receive[0], 8);
+    assert!(destination.replies.is_empty());
+    assert_eq!(credited, size);
+    assert!(sched.range_done(&range));
+    assert_eq!(peers[0].window(), (128 << 20) / 15);
+}
+
+#[test]
+fn upload_windows_leave_other_transports_and_explicit_sizes_alone() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    let src = Arc::new(Mutex::new(PipelineState {
+        synchronous: true,
+        ..Default::default()
+    }));
+    for exclude in [
+        |o: &mut Opts| o.dst_remote = false,
+        |o: &mut Opts| o.restricted_receiver = true,
+        |o: &mut Opts| o.inplace = true,
+        |o: &mut Opts| o.block_explicit = true,
+        |o: &mut Opts| o.tuning.request_size = Some(4 << 20),
+        |o: &mut Opts| o.tuning.workers = Some(16),
+    ] {
+        let mut worker = pipeline_worker(&sched, &src, &Default::default(), true);
+        exclude(Arc::get_mut(&mut worker.opts).unwrap());
+        assert!(worker.upload_window().is_none());
+    }
+    let relay = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    assert!(relay.upload_window().is_none());
+}
+
+#[test]
 fn compact_remote_ranges_keep_one_acknowledged_window_on_each_connection() {
     let block = 4 << 20;
     let size = crate::proto::MAX_PATCH_FILE_BYTES + 1;

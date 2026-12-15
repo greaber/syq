@@ -1035,6 +1035,7 @@ pub struct Sched {
     /// `cv` wakes for every queued file.
     paced_abort: (Mutex<bool>, Condvar),
     direct_fallback_workers: AtomicUsize,
+    uploading: AtomicUsize,
     initial_range_workers: AtomicUsize,
     tune_request: AtomicUsize,
     pub jobs: Mutex<Jobs>,
@@ -1044,6 +1045,28 @@ pub struct Sched {
     /// published: it lists each as failed if the copy ends without it.
     receiver_holds: Mutex<HashSet<usize>>,
     worker_setups: Arc<crate::conn::WorkerSetups>,
+}
+
+/// A worker currently sending file data to this copy's receiver.
+pub(crate) struct Upload(Arc<Sched>);
+
+impl Upload {
+    /// Share a 128 MiB target among senders. Independent full windows can
+    /// leave hundreds of MiB queued if the receiver slows down. Idle
+    /// connections should not reduce the share of the last few senders.
+    ///
+    /// This is a soft target. Existing writes can drain as more workers
+    /// join, and even a very busy copy can send one piece per worker.
+    pub(crate) fn window(&self) -> u64 {
+        let senders = self.0.uploading.load(Relaxed);
+        ((128 << 20) / senders as u64).clamp(crate::proto::COMPACT_PATCH_BYTES, 16 << 20)
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.0.uploading.fetch_sub(1, Relaxed);
+    }
 }
 
 /// Planned files being queued back to back (`Sched::file_burst`).
@@ -1068,6 +1091,11 @@ impl Drop for FileBurst<'_> {
 }
 
 impl Sched {
+    pub(crate) fn start_upload(self: &Arc<Self>) -> Upload {
+        self.uploading.fetch_add(1, Relaxed);
+        Upload(self.clone())
+    }
+
     pub fn new(block: u64, min_split: u64) -> Self {
         Sched {
             inner: Mutex::new(Inner {
@@ -1101,6 +1129,7 @@ impl Sched {
             tune_cv: Condvar::new(),
             paced_abort: Default::default(),
             direct_fallback_workers: AtomicUsize::new(0),
+            uploading: AtomicUsize::new(0),
             initial_range_workers: AtomicUsize::new(0),
             tune_request: AtomicUsize::new(0),
             jobs: Mutex::new(Jobs::default()),

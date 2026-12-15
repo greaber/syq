@@ -592,6 +592,13 @@ impl Worker {
                     self.compare_small_batch(idx)?;
                 } else if self.fast_eligible(idx) {
                     let first_bytes = self.job(idx).entry.size;
+                    // The whole-file batch may be in flight at once. Size
+                    // it when claiming work, before reading any payload.
+                    let upload = self.upload_window();
+                    let mut batch_bytes = self.opts.tuning.batch_bytes();
+                    if let Some(upload) = &upload {
+                        batch_bytes = batch_bytes.min(upload.window());
+                    }
                     let target = self
                         .sched
                         .begin_fast_batch(self.gate.active(), self.fast_batch_files);
@@ -603,7 +610,7 @@ impl Worker {
                             idx,
                             fast_file_size_limit(&self.opts, self.bwlimit.as_deref()),
                             target - batch.len(),
-                            self.opts.tuning.batch_bytes().saturating_sub(first_bytes),
+                            batch_bytes.saturating_sub(first_bytes),
                         ));
                     }
                     let (mut fast, mut slow): (Vec<usize>, Vec<usize>) =
@@ -754,6 +761,19 @@ impl Worker {
             && !self.inspects_destination(job)
             && self.automatic_remote_batches()
             && crate::identity::supports_capacity()
+    }
+
+    /// These uploads have a synchronous local reader, so waiting for
+    /// write acknowledgments also limits the data at the source.
+    pub(super) fn automatic_upload(&self) -> bool {
+        self.opts.dst_remote
+            && !self.src.supports_request_pipelining()
+            && self.automatic_remote_batches()
+            && crate::identity::supports_capacity()
+    }
+
+    pub(super) fn upload_window(&self) -> Option<crate::sched::Upload> {
+        self.automatic_upload().then(|| self.sched.start_upload())
     }
 
     fn automatic_remote_batches(&self) -> bool {
@@ -2853,9 +2873,9 @@ impl Worker {
             return self.transfer_comparing_range(&job, h, credited);
         }
         // An open stream can fill the kernel's socket queues even with
-        // just one worker. Bound the outstanding bytes by requiring the
-        // ordinary write acknowledgments under memory pressure.
-        let compact = self.compact_windows;
+        // just one worker. Ordinary uploads need write acknowledgments
+        // even when the receiver had plenty of memory at startup.
+        let compact = self.compact_windows || self.automatic_upload();
         if !compact
             && self
                 .opts
@@ -3064,6 +3084,7 @@ impl Worker {
             let range = primary.lock().unwrap();
             (range.idx, (range.pos < range.end).then_some(0), range.split)
         };
+        let upload = self.upload_window();
         let mut flights = vec![Some(RangeFlight::new(primary.clone()))];
         let mut pending_reads = std::collections::VecDeque::new();
         let mut pending_writes = std::collections::VecDeque::new();
@@ -3246,7 +3267,11 @@ impl Worker {
                     other => bail!("unexpected response {other:?}"),
                 };
                 pending_writes.push_back((slot, n, started));
-                if pending_writes.len() >= write_window {
+                while pending_writes.len() >= write_window
+                    || upload.as_ref().is_some_and(|upload| {
+                        pending_writes.iter().map(|(_, n, _)| *n).sum::<u64>() >= upload.window()
+                    })
+                {
                     let write = pending_writes.pop_front().expect("pending write");
                     slow |= self.receive_range_write(
                         job,
