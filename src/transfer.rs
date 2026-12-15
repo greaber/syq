@@ -171,8 +171,73 @@ impl StartRule {
     }
 }
 
+/// The first fixed worker or first two automatic workers can use the
+/// copy's SSH connection even before we know the size of the job.
 fn reuse_startup_ssh(id: usize, autotune: bool) -> bool {
     id == 0 || (autotune && id == 1)
+}
+
+/// How many of the first SSH workers can share the control login?
+/// On delayed links the login cost outweighed the benefit of separate
+/// TCP streams up to about six steps of data. With large TCP buffers
+/// a few logins can already fill a fast link, so space later logins
+/// farther apart. Keep the first two channels for a quick start.
+fn planned_ssh_channels(workers: usize, bytes: u64, step: u64) -> usize {
+    // Steps range from 4 to 128 MiB. Keep the measured spacing for
+    // small buffers and gradually widen it to 512 MiB at the upper end.
+    let spacing = step.max(step * step / (32 << 20));
+    let independent = bytes
+        .checked_sub(6 * step)
+        .map_or(0, |rest| 1 + rest / spacing);
+    let limit = workers.min(tune::START_SSH);
+    limit - independent.min(limit.saturating_sub(2) as u64) as usize
+}
+
+/// An automatic SSH plan can anticipate data in directories that the
+/// receiver is still creating. Workers can also take newly queued files
+/// before the planner has finished a batch and updated that estimate.
+#[derive(Default)]
+struct SshChannels {
+    step: std::sync::OnceLock<u64>,
+    initial: std::sync::atomic::AtomicUsize,
+    bytes: AtomicU64,
+}
+
+impl SshChannels {
+    fn plan(&self, workers: usize, bytes: u64, step: impl FnOnce() -> u64) {
+        self.initial.store(workers, Relaxed);
+        self.bytes.store(bytes, Relaxed);
+        self.step.get_or_init(step);
+    }
+
+    /// If one TCP window can hold two whole batches, let workers start on
+    /// the first login while their separate logins open. Otherwise an
+    /// entire batch could sit on the shared connection while the other
+    /// logins wait for their next file. Each step represents two windows.
+    fn share_at_start(&self, id: usize, progress: &Progress) -> bool {
+        if self
+            .step
+            .get()
+            .is_some_and(|&step| step >= 4 * crate::transfer_tuning::DEFAULT_BATCH_BYTES)
+        {
+            id < self.initial.load(Relaxed).min(tune::START_SSH)
+        } else {
+            id < self.shared(progress)
+        }
+    }
+
+    fn shared(&self, progress: &Progress) -> usize {
+        let Some(&step) = self.step.get() else {
+            return 0;
+        };
+        // Whichever count is larger is a better lower bound. The planner
+        // includes each file in bytes_total before queuing it.
+        let bytes = self
+            .bytes
+            .load(Relaxed)
+            .max(progress.bytes_total.load(Relaxed));
+        planned_ssh_channels(self.initial.load(Relaxed), bytes, step).max(1)
+    }
 }
 
 fn initial_fast_workers(
@@ -206,11 +271,8 @@ fn fast_file_size_limit(opts: &Opts, bwlimit: Option<&BandwidthLimit>) -> u64 {
     }
 }
 
-/// Whether a queued file lets the copy start data workers on its shared SSH
-/// login: a new file small enough for a small-file batch. Sessions on one
-/// login share its TCP stream and its ssh and sshd processes, which suits
-/// small files; larger files keep their own logins so they get separate
-/// streams and cipher processes (`Worker::needs_own_login`).
+/// Outside the automatic plan for fresh trees, share the SSH login
+/// while every file seen so far fits in a small-file batch.
 fn shares_ssh_login(opts: &Opts, jobs: &crate::sched::Jobs, idx: usize) -> bool {
     let job = &jobs[idx];
     job.entry.size <= fast_file_size_limit(opts, None)
@@ -232,6 +294,8 @@ pub struct Opts {
     pub tuning: crate::transfer_tuning::TransferTuning,
     /// Available once the controls have replied, before workers start.
     capacity: std::sync::OnceLock<crate::resources::Capacity>,
+    /// Without a fresh SSH plan, retain per-file login selection.
+    ssh_channels: SshChannels,
     pub transfer_strategy: crate::cli::TransferStrategy,
     benchmark: Option<Mutex<crate::transfer_tuning::BenchmarkStats>>,
     /// Settled before sharing these options; clone claims must fit preflight.
@@ -2973,6 +3037,7 @@ fn run_transfer(
         block_explicit: args.transfer.block_size_explicit,
         tuning: args.transfer.tuning_options.unwrap_or_default(),
         capacity: Default::default(),
+        ssh_channels: Default::default(),
         transfer_strategy: args.transfer.strategy.unwrap_or_default(),
         benchmark: ((args.transfer.tuning_options.is_some() || debug())
             && !args.quiet
@@ -3347,6 +3412,7 @@ fn run_transfer(
                 gate.mark_absent(id);
                 return;
             }
+            let startup = reuse_startup_ssh(id, autotune);
             let admission = gate.clone();
             let failed_schedule = sched.clone();
             let failed_progress = progress.clone();
@@ -3406,6 +3472,7 @@ fn run_transfer(
                 let mut setup = Some(progress.clock.setup.begin());
                 gate.mark_warming(id);
                 let mut failures = 0u32;
+                let mut allow_planned_sharing = true;
                 loop {
                     // Once every file is finished or the copy has failed, a
                     // connection, or a retry, would have nothing to do.
@@ -3414,11 +3481,10 @@ fn run_transfer(
                         return Ok(());
                     }
                     let t0 = std::time::Instant::now();
-                    // Automatic copies start two channels on the authenticated
-                    // SSH transport so file ranges can run in parallel before
-                    // the remaining independent connections finish logging in.
-                    // TCP and custom remote shells keep their existing policy.
-                    let reuse_control = reuse_startup_ssh(id, autotune);
+                    // On reconnect the copy may already need separate logins.
+                    let reuse_control = startup
+                        || (allow_planned_sharing
+                            && opts.ssh_channels.share_at_start(id, &progress));
                     let conns = connector
                         .source(reuse_control)
                         .and_then(|src| Ok((src, connector.destination(reuse_control)?)));
@@ -3518,10 +3584,10 @@ fn run_transfer(
                             opts.tuning.streaming_request_size(opts.block, None),
                         );
                     }
-                    // A worker on the shared login logs in on its own, for
-                    // the sides that share it, when it takes a larger file.
+                    // A worker sharing the login can move to its own
+                    // login when the copy grows large enough.
                     let shared = (src.shares_ssh_login(), dst.shares_ssh_login());
-                    let on_shared_login = !reuse_control && (shared.0 || shared.1);
+                    let on_shared_login = !startup && (shared.0 || shared.1);
                     let own_login = if on_shared_login {
                         let connector = connector.clone();
                         OwnLogin::Unopened(Box::new(move || {
@@ -3584,8 +3650,9 @@ fn run_transfer(
                     let dropped = result.is_err() && !invalid_range && worker.transport_dead();
                     match result {
                         Ok(()) if worker.leaving_shared_login => {
-                            // Its own login failed: end the shared sessions
-                            // and log in again here, as later connections do.
+                            // Use the ordinary login retry limit even if the
+                            // plan later suggests sharing this worker again.
+                            allow_planned_sharing = false;
                             for spec in [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec)
                             {
                                 spec.set_ssh_multiplexing(false);
@@ -5047,13 +5114,9 @@ fn run_transfer(
     let streaming_batch_limit = fast_file_size_limit(&opts, bwlimit.as_deref());
     let streaming_checked_jobs = std::cell::Cell::new(0);
     let streaming_all_batched = std::cell::Cell::new(true);
-    // Data workers share the copy's SSH login while every file planned so far
-    // can (`shares_ssh_login`), so workers started before planning ends need
-    // no logins of their own for a tree of small files. Once planning finds
-    // a file that can't, later connections log in on their own, and a worker
-    // on the shared login that takes a file too large for a small-file batch
-    // logs in on its own while it keeps working, then moves over
-    // (`Worker::needs_own_login`, `OwnLogin`).
+    // For ordinary fresh SSH trees the total size matters more than
+    // whether one file exceeds the small-file batch threshold. Keep
+    // per-file sharing for other copies.
     let ssh_sharing_possible = !opts.dry_run
         && !opts.tuning.force_ranges()
         && (bwlimit.is_none() || transport_budget.is_some());
@@ -5064,6 +5127,28 @@ fn run_transfer(
             .filter(|spec| spec.data_transport() == DataTransport::Ssh)
         {
             spec.set_ssh_multiplexing(share);
+        }
+    };
+    // While scanning, the queued bytes are a lower bound. Workers already
+    // using the shared login can move to an independent one between items.
+    let plan_ssh_logins = autotune
+        && fresh_destination
+        && ssh_sharing_possible
+        && !opts.same_host
+        && !opts.restricted_source
+        && !opts.restricted_receiver
+        && !opts.inplace
+        && !opts.sparse
+        && !opts.block_explicit
+        && opts.tuning == Default::default()
+        && opts.src_remote != opts.dst_remote;
+    let plan_channels = |initial, files, bytes, all_tcp: bool| {
+        if plan_ssh_logins && files > 1 && !all_tcp {
+            opts.ssh_channels
+                .plan(initial, bytes, || endpoints.ssh_login_step());
+            true
+        } else {
+            false
         }
     };
     let streaming_checked_sharing = std::cell::Cell::new(0);
@@ -5129,7 +5214,16 @@ fn run_transfer(
         } else {
             streaming_connections
         };
-        if streaming_all_shareable.get() {
+        if plan_channels(
+            initial,
+            files,
+            bytes,
+            matches!(streaming_profile, tune::TransportProfile::Tcp),
+        ) {
+            if streaming_all_shareable.replace(false) {
+                share_ssh_logins(false);
+            }
+        } else if streaming_all_shareable.get() {
             let jobs = sched.jobs.lock().unwrap();
             let shareable = (streaming_checked_sharing.get()..jobs.len())
                 .all(|idx| shares_ssh_login(&opts, &jobs, idx));
@@ -5530,8 +5624,15 @@ fn run_transfer(
                             .fold(0u64, |total, job| total.saturating_add(job.entry.size)),
                     )
                 };
-                share_ssh_logins(multiplex_small_files);
-                if !workers_started.get() {
+                if workers_started.get() {
+                    let planned = plan_channels(
+                        streaming_worker_hint.get(),
+                        file_jobs,
+                        file_bytes,
+                        all_remote_endpoints_use_tcp,
+                    );
+                    share_ssh_logins(multiplex_small_files && !planned);
+                } else {
                     // A same-machine file normally completes wholly inside one
                     // small-file or receiver-side copy request (copy_file_range,
                     // or an eligible sequential userspace fallback). Starting
@@ -5576,6 +5677,9 @@ fn run_transfer(
                             );
                         }
                     }
+                    let planned =
+                        plan_channels(initial, file_jobs, file_bytes, all_remote_endpoints_use_tcp);
+                    share_ssh_logins(multiplex_small_files && !planned);
                     if single_direct_candidate {
                         sched.arm_direct_fallback(args.transfer.connections);
                         initial = 1;

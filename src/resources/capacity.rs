@@ -1,6 +1,6 @@
 //! Automatic transfer limits, estimated once before opening data connections.
-//! A control helper sends only worker counts. The coordinator can use the
-//! smallest estimate without knowing whether endpoints share a machine.
+//! A control helper sends worker counts and can suggest how many bytes to
+//! assign per SSH login. Only the smaller endpoint estimates apply.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +14,8 @@ pub(crate) struct Capacity {
     tasks: u16,
     /// How many workers can keep the usual read and write windows.
     full_windows: u16,
+    /// Suggested MiB per additional login on an ordinary SSH control session.
+    ssh_step: Option<u8>,
 }
 
 impl Default for Capacity {
@@ -22,6 +24,7 @@ impl Default for Capacity {
             memory: UNLIMITED,
             tasks: UNLIMITED,
             full_windows: UNLIMITED,
+            ssh_step: None,
         }
     }
 }
@@ -43,7 +46,17 @@ impl Capacity {
             memory: self.memory.min(other.memory).max(1),
             tasks: self.tasks.min(other.tasks).max(1),
             full_windows: self.full_windows.min(other.full_windows),
+            ssh_step: self.ssh_step.into_iter().chain(other.ssh_step).min(),
         }
+    }
+
+    pub fn recommend_ssh_step(mut self) -> Self {
+        self.ssh_step = local_ssh_step();
+        self
+    }
+
+    pub fn ssh_login_step(self) -> u64 {
+        ssh_step_bytes(local_ssh_step(), self.ssh_step)
     }
 
     pub fn workers(self) -> usize {
@@ -78,8 +91,47 @@ impl Capacity {
             // Leave room for setup, then count worker and reader threads.
             tasks: workers((tasks / 2).saturating_sub(8) / 4).max(1),
             full_windows: workers(available / (FULL_MIB as u64 * MIB)),
+            ssh_step: None,
         }
     }
+}
+
+const MIN_SSH_STEP: u8 = 4;
+const MAX_SSH_STEP: u8 = 128;
+
+fn ssh_step_bytes(local: Option<u8>, remote: Option<u8>) -> u64 {
+    // When either endpoint cannot estimate, plan for a modest TCP buffer.
+    // A peer's hint never increases the local estimate.
+    let step = local.unwrap_or(8).min(remote.unwrap_or(8));
+    u64::from(step.clamp(MIN_SSH_STEP, MAX_SSH_STEP)) << 20
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn ssh_step_hint(send: u64, receive: u64) -> u8 {
+    // One encrypted stream shares a TCP window across all its channels.
+    // Use two windows for the initial step. The scheduler spaces out
+    // additional logins when both endpoints have large buffers.
+    (send.min(receive) / (512 << 10)).clamp(MIN_SSH_STEP.into(), MAX_SSH_STEP.into()) as u8
+}
+
+#[cfg(target_os = "linux")]
+fn local_ssh_step() -> Option<u8> {
+    let ceiling = |name| {
+        std::fs::read_to_string(name)
+            .ok()?
+            .split_whitespace()
+            .nth(2)?
+            .parse::<u64>()
+            .ok()
+    };
+    let send = ceiling("/proc/sys/net/ipv4/tcp_wmem")?;
+    let receive = ceiling("/proc/sys/net/ipv4/tcp_rmem")?;
+    Some(ssh_step_hint(send, receive))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn local_ssh_step() -> Option<u8> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -321,6 +373,33 @@ mod tests {
     }
 
     #[test]
+    fn ssh_login_steps_use_the_smaller_buffer_at_either_end() {
+        let step = 512 << 10;
+        for n in 5u8..=128 {
+            let at = u64::from(n) * step;
+            assert_eq!(ssh_step_hint(at - 1, u64::MAX), n - 1);
+            assert_eq!(ssh_step_hint(at, u64::MAX), n);
+            assert_eq!(ssh_step_hint(u64::MAX, at + 1), n);
+        }
+        assert_eq!(ssh_step_hint(0, 0), 4);
+        assert_eq!(ssh_step_hint(u64::MAX, u64::MAX), 128);
+        assert_eq!(ssh_step_hint(4 * MIB, 6 * MIB), 8);
+        assert_eq!(ssh_step_bytes(None, None), 8 * MIB);
+        assert_eq!(ssh_step_bytes(Some(u8::MAX), Some(u8::MAX)), 128 * MIB);
+        assert_eq!(ssh_step_bytes(None, Some(8)), 8 * MIB);
+        assert_eq!(ssh_step_bytes(Some(160), None), 8 * MIB);
+        assert_eq!(ssh_step_bytes(Some(20), Some(160)), 20 * MIB);
+        assert_eq!(ssh_step_bytes(Some(160), Some(20)), 20 * MIB);
+        assert_eq!(ssh_step_bytes(Some(160), Some(0)), 4 * MIB);
+        let remote = Capacity {
+            ssh_step: Some(33),
+            ..Capacity::default()
+        };
+        assert_eq!(remote.combine(Capacity::default()), remote);
+        assert_eq!(Capacity::default().combine(remote), remote);
+    }
+
+    #[test]
     fn different_endpoints_can_constrain_workers_and_bytes() {
         let client = Capacity::estimate(1024 * MIB, u64::MAX);
         let source = Capacity::estimate(384 * MIB, u64::MAX);
@@ -336,6 +415,7 @@ mod tests {
             memory: 0,
             tasks: u16::MAX,
             full_windows: u16::MAX,
+            ssh_step: None,
         };
         assert_eq!(limits.combine(invalid).workers(), 1);
         assert!(limits.combine(invalid).compact(2, 0));
