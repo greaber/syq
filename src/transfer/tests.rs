@@ -6880,6 +6880,85 @@ fn automatic_upload_bounds_grouped_edits_with_a_synchronous_reader() {
 }
 
 #[test]
+fn compact_downloads_release_large_file_credit_after_the_write_reply() {
+    // All files differ, so every read brings back a whole file. Queue
+    // both sides so a patch holds its credit until we take its reply.
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path();
+    let mib = 1 << 20;
+    let names: Vec<_> = (0..14).map(|i| format!("file-{i}")).collect();
+    let files: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), if i < 2 { 16 * mib } else { mib }, 1..2))
+        .collect();
+    let sched = differing_jobs(root, &files);
+    let mut source = crate::fsops::FsOps::new();
+    let src = Arc::new(Mutex::new(PipelineState {
+        answer: Some(Box::new(move |mut request| {
+            let Request::ReadDifferingBatch { reads, .. } = &mut request else {
+                panic!("unexpected comparison request");
+            };
+            assert_eq!(reads.len(), 1);
+            reads[0].source = None;
+            source.handle(&request)
+        })),
+        reply_queue: Some(4),
+        ..Default::default()
+    }));
+    let mut receiver = crate::fsops::FsOps::test_destination(&root.join("target"));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        answer: Some(Box::new(move |request| receiver.handle(&request))),
+        peer: Some(src.clone()),
+        reply_queue: Some(4),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    worker.fast_batch_files = files.len();
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    opts.restricted_source = true;
+    opts.checksum = true;
+    opts.block = 4 << 20;
+    opts.transfer_strategy = crate::cli::TransferStrategy::WholeFile;
+    opts.capacity
+        .set(crate::resources::Capacity::estimate(192 << 20, u64::MAX))
+        .unwrap();
+    run_workers(&sched, vec![worker]);
+
+    let src = src.lock().unwrap();
+    let dst = dst.lock().unwrap();
+    assert_eq!(src.requests.len(), files.len());
+    assert_eq!(dst.requests.len(), dst.received);
+    let mut written = 0;
+    let mut most_small = 0;
+    for (request, &sent) in dst.requests.iter().zip(&dst.peer_sent_at_receive) {
+        if let Request::PatchSmallBatch(patches) = request {
+            assert_eq!(patches.len(), 1);
+            let pending = sent - written;
+            if patches[0].data.len() == 16 * mib {
+                assert_eq!(pending, 1, "read ahead of a large patch acknowledgment");
+            } else {
+                most_small = most_small.max(pending);
+            }
+            written += 1;
+        }
+    }
+    assert_eq!(written, files.len());
+    assert_eq!(
+        most_small, 4,
+        "a completed large file constrained smaller siblings"
+    );
+    for (name, _, _) in files {
+        assert!(
+            std::fs::read(root.join("target").join(name)).unwrap()
+                == std::fs::read(root.join("source").join(name)).unwrap()
+        );
+    }
+}
+
+#[test]
 fn compact_approved_downloads_pipeline_both_sides_of_one_mib() {
     // Every file differs, so each queued reply really holds its entire
     // payload. Delay the reads until the worker has filled its window.
@@ -6892,12 +6971,15 @@ fn compact_approved_downloads_pipeline_both_sides_of_one_mib() {
         (192, 8 * mib, 2),
         (192, 8 * mib + 1, 2),
         (192, 16 * mib, 1),
-        (64, 4 * mib - 1, 3),
-        (64, 4 * mib, 3),
-        (64, 4 * mib + 1, 3),
-        (64, 6 * mib - 1, 2),
-        (64, 6 * mib, 2),
-        (64, 6 * mib + 1, 2),
+        (64, 4 * mib - 1, 2),
+        (64, 4 * mib, 2),
+        (64, 4 * mib + 1, 2),
+        (64, 6 * mib - 1, 1),
+        (64, 6 * mib, 1),
+        (64, 6 * mib + 1, 1),
+        (64, 8 * mib - 1, 1),
+        (64, 8 * mib, 1),
+        (64, 8 * mib + 1, 1),
         (64, 12 * mib - 1, 1),
         (64, 12 * mib, 1),
         (64, 12 * mib + 1, 0),

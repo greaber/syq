@@ -124,13 +124,14 @@ pub(super) fn stream_window(queue: usize) -> usize {
 }
 
 /// Number of whole-file replies a compact worker can have in flight,
-/// including changed data still awaiting publication. Keep the same
-/// byte target as a single large reply. Round up on some groups and
+/// including changed data still awaiting publication. A single reply
+/// may use up to 1.5 times the target. Round up on some groups and
 /// down on others, so one byte above half the target doesn't halve
 /// the window. Reserving room for one more group keeps the rounded
 /// peak within 1.5 times the target, with room for at least one reply.
 fn compact_reply_slots(largest: u64, group: usize, limit: u64) -> usize {
-    let target = (limit + limit / 2 - largest).clamp(largest, limit);
+    debug_assert!((1..=limit + limit / 2).contains(&largest));
+    let target = (limit + limit / 2 - largest).min(limit).max(largest);
     // Difference between successive rounded totals. Group numbers are
     // positions within a single batch.
     let total = |n: u64| (n * target + largest / 2) / largest;
@@ -157,8 +158,11 @@ fn compact_reply_width_is_bounded_and_gradual_at_whole_group_sizes() {
     for size in [12 * mib - 1, 12 * mib, 12 * mib + 1, 16 * mib] {
         assert_eq!(slots(size), 100);
     }
-    for limit in [COMPACT_STREAM_BYTES, STREAM_BUFFER_BYTES] {
-        for size in (mib..=limit).step_by(64 << 10) {
+    for (limit, largest) in [
+        (MINIMUM_DOWNLOAD_BYTES, COMPACT_STREAM_BYTES),
+        (STREAM_BUFFER_BYTES, STREAM_BUFFER_BYTES),
+    ] {
+        for size in (mib..=largest).step_by(64 << 10) {
             for group in 0..100 {
                 let count = compact_reply_slots(size, group, limit) as u64;
                 assert!(count >= 1);
@@ -348,6 +352,8 @@ struct Group {
     files: Vec<usize>,
     /// Files sent to be read.
     reads: Vec<PendingRead>,
+    /// Most file data the outstanding read can return.
+    read_bytes: u64,
     /// Files sent to be published, and the bytes sent and reused.
     published: Vec<(usize, u64, u64)>,
     /// Changed bytes carried by this group's publication request.
@@ -657,8 +663,12 @@ impl Worker {
             window.min(crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH)
         };
         let mut source_queue = self.src.reply_queue().unwrap_or(1);
-        let mut compact_reply = None;
-        if self.opts.restricted_source && !self.opts.reuses_blocks() {
+        let reply_target = if self.minimum_download_buffers() {
+            MINIMUM_DOWNLOAD_BYTES
+        } else {
+            STREAM_BUFFER_BYTES
+        };
+        if !compact_download && self.opts.restricted_source && !self.opts.reuses_blocks() {
             // Every changed file can arrive with its comparison, even
             // under --whole-file. Allow two full replies while other
             // groups can still hash or publish their destinations.
@@ -667,7 +677,6 @@ impl Worker {
                 .iter()
                 .fold(group_bytes, |size, job| size.max(job.entry.size.min(limit)));
             source_queue = source_queue.min((2 * limit / largest) as usize);
-            compact_reply = compact_download.then_some((largest, limit));
         }
         let compare_batch = NEXT_COMPARE_BATCH.fetch_add(1, Relaxed);
         let mut groups: Vec<Group> = Vec::new();
@@ -693,18 +702,24 @@ impl Worker {
                     let Some(&(next, _)) = waiting.front() else {
                         break;
                     };
-                    if let Some((largest, limit)) = compact_reply {
-                        // Only the compact window (at most four groups)
-                        // needs this count. Hashes and unchanged files
-                        // never hold file data awaiting a write.
-                        let publishing = destination
-                            .iter()
-                            .filter(|(index, stage, _)| {
-                                matches!(stage, Stage::Patch) && groups[*index].inline_bytes > 0
-                            })
-                            .count();
+                    if compact_download {
+                        // Only the current window matters. Once a large
+                        // file is acknowledged, small siblings can use
+                        // all four slots again. Hashes hold no payload.
+                        let mut largest = groups[next].read_bytes.max(group_bytes);
+                        let mut pending = source.len();
+                        for &(index, ..) in &source {
+                            largest = largest.max(groups[index].read_bytes);
+                        }
+                        for &(index, stage, _) in &destination {
+                            let bytes = groups[index].inline_bytes;
+                            if matches!(stage, Stage::Patch) && bytes > 0 {
+                                pending += 1;
+                                largest = largest.max(bytes);
+                            }
+                        }
                         let first = source.front().map_or(next, |&(index, ..)| index);
-                        if source.len() + publishing >= compact_reply_slots(largest, first, limit) {
+                        if pending >= compact_reply_slots(largest, first, reply_target) {
                             break;
                         }
                     }
@@ -1541,6 +1556,7 @@ impl Worker {
                         expected: expected.clone(),
                         compare_only,
                     });
+                    group.read_bytes += job.entry.size;
                     group.reads.push(PendingRead {
                         file: i,
                         expected,

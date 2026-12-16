@@ -104,22 +104,43 @@ mod version_is;
 mod wire_budget;
 mod write_gate;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn copy_process(argv: &[std::ffi::OsString]) -> bool {
+    match argv.get(1).and_then(|arg| arg.to_str()) {
+        Some(cmd @ ("cp" | "rsync" | "mv")) => match argv.get(2).and_then(|arg| arg.to_str()) {
+            Some("--help" | "--help-all") => false,
+            Some("-h") => cmd == "rsync",
+            _ => true,
+        },
+        Some(
+            "--server" | "--restricted-receiver" | "--receive-service" | "--receive-successor",
+        ) => true,
+        _ => false,
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[test]
+fn rsync_human_readable_still_gets_the_copy_heap_settings() {
+    let copying = |cmd: &str, flag: &str| {
+        copy_process(&[
+            "syq".into(),
+            std::ffi::OsString::from(cmd),
+            std::ffi::OsString::from(flag),
+        ])
+    };
+    assert!(copying("rsync", "-h"));
+    assert!(!copying("rsync", "--help"));
+    assert!(!copying("cp", "-h"));
+}
+
 /// Tune glibc once, before starting threads. Changing the heap padding
 /// later cannot reliably give back space acquired during startup.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn tune_allocator(argv: &[std::ffi::OsString]) {
     // Only copy commands and helpers need an early memory sample.
     // Worker admission takes a fresh reading when the transfer starts.
-    let copying = match argv.get(1).and_then(|arg| arg.to_str()) {
-        Some("cp" | "rsync" | "mv") => !matches!(
-            argv.get(2).and_then(|arg| arg.to_str()),
-            Some("--help" | "--help-all" | "-h")
-        ),
-        Some(
-            "--server" | "--restricted-receiver" | "--receive-service" | "--receive-successor",
-        ) => true,
-        _ => false,
-    };
+    let copying = copy_process(argv);
     let heap = resources::Capacity::heap_settings(copying);
     unsafe {
         // glibc caps the mapping threshold at 32 MiB.
