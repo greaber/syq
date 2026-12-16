@@ -103,9 +103,6 @@ pub(super) struct Worker {
     pub(super) publications: std::collections::VecDeque<super::publication::Publication>,
     /// The worker can move off the shared SSH login as the copy grows.
     pub(super) on_shared_login: bool,
-    /// Position among workers that joined the shared login, in connection
-    /// order. A worker waiting for its own login occupies no position.
-    pub(super) shared_slot: Option<usize>,
     /// The login of its own that a worker on the shared login opens.
     pub(super) own_login: OwnLogin,
     /// That login failed: the worker ends its shared sessions and logs in
@@ -594,7 +591,7 @@ impl Worker {
         };
         let shared = self.opts.ssh_channels.shared(&self.progress);
         if shared != 0 {
-            return self.shared_slot.unwrap_or(self.id) >= shared;
+            return self.opts.ssh_channels.position(self.id) >= shared;
         }
         let size = self.sched.jobs.lock().unwrap()[idx].entry.size;
         size > fast_file_size_limit(&self.opts, None)

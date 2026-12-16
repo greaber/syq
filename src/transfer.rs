@@ -201,7 +201,10 @@ struct SshChannels {
     setup: std::sync::OnceLock<std::time::Duration>,
     step: std::sync::OnceLock<u64>,
     initial: std::sync::atomic::AtomicUsize,
-    connected: std::sync::atomic::AtomicUsize,
+    next_slot: std::sync::atomic::AtomicUsize,
+    // The tuner can retire a worker and start its ID again. Only the
+    // initial SSH workers can be assigned a shared position.
+    slots: [std::sync::OnceLock<usize>; tune::START_SSH],
     bytes: AtomicU64,
 }
 
@@ -238,12 +241,7 @@ impl SshChannels {
     /// Record a worker that requested a shared channel. Return whether
     /// it may later need a separate login. Workers finish connecting in
     /// any order, and a retry keeps its place.
-    fn register_channel(
-        &self,
-        slot: &mut Option<usize>,
-        startup: bool,
-        elapsed: std::time::Duration,
-    ) -> bool {
+    fn register_channel(&self, id: usize, startup: bool, elapsed: std::time::Duration) -> bool {
         let planned = self.step.get().is_some();
         // OpenSSH can start a separate login itself when the server is
         // out of sessions. A successful command looks the same either
@@ -261,13 +259,23 @@ impl SshChannels {
         {
             return false;
         }
-        let position = *slot.get_or_insert_with(|| self.connected.fetch_add(1, Relaxed));
+        let position = self.slots.get(id).map_or(id, |slot| {
+            *slot.get_or_init(|| self.next_slot.fetch_add(1, Relaxed))
+        });
         if planned {
             // The first two shared workers can stay for the entire copy.
             position >= 2
         } else {
             !startup
         }
+    }
+
+    fn position(&self, id: usize) -> usize {
+        self.slots
+            .get(id)
+            .and_then(|slot| slot.get())
+            .copied()
+            .unwrap_or(id)
     }
 
     fn shared(&self, progress: &Progress) -> usize {
@@ -3517,7 +3525,6 @@ fn run_transfer(
                 gate.mark_warming(id);
                 let mut failures = 0u32;
                 let mut allow_planned_sharing = true;
-                let mut shared_slot = None;
                 loop {
                     // Once every file is finished or the copy has failed, a
                     // connection, or a retry, would have nothing to do.
@@ -3632,11 +3639,9 @@ fn run_transfer(
                     // login when the copy grows large enough.
                     let shared = (src.shares_ssh_login(), dst.shares_ssh_login());
                     let on_shared_login = (shared.0 || shared.1)
-                        && opts.ssh_channels.register_channel(
-                            &mut shared_slot,
-                            startup,
-                            t0.elapsed(),
-                        );
+                        && opts
+                            .ssh_channels
+                            .register_channel(id, startup, t0.elapsed());
                     let own_login = if on_shared_login {
                         let connector = connector.clone();
                         OwnLogin::Unopened(Box::new(move || {
@@ -3670,7 +3675,6 @@ fn run_transfer(
                         setup_elapsed: t0.elapsed(),
                         publications: Default::default(),
                         on_shared_login,
-                        shared_slot,
                         own_login,
                         leaving_shared_login: false,
                         allowance_share: None,
