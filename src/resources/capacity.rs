@@ -7,9 +7,15 @@ use serde::{Deserialize, Serialize};
 const UNLIMITED: u16 = crate::server::MAX_WORKER_CONNECTIONS as u16;
 const COMPACT_MIB: usize = 56;
 const FULL_MIB: usize = 128;
+#[cfg(any(target_os = "linux", test))]
+const CONTROL_MIB: u64 = 16;
+#[cfg(any(target_os = "linux", test))]
+const ONE_COMPACT_WORKER: u64 = (COMPACT_MIB as u64 + CONTROL_MIB) << 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Capacity {
+    /// Zero means there isn't room even for one compact worker. We
+    /// still try with one worker, using smaller download buffers.
     memory: u16,
     tasks: u16,
     /// How many workers can keep the usual read and write windows.
@@ -29,7 +35,71 @@ impl Default for Capacity {
     }
 }
 
+/// Process-local glibc settings. Only the worker estimates above travel
+/// to the other end of the copy.
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HeapSettings {
+    pub map: i32,
+    pub trim: i32,
+    pub pad: i32,
+    pub arenas: Option<i32>,
+}
+
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), test))]
+impl HeapSettings {
+    // At high throughput, allocating each block through mmap costs page
+    // faults and TLB shootdowns across all the worker threads.
+    const NORMAL: Self = Self {
+        map: 32 << 20,
+        trim: 1 << 30,
+        pad: 64 << 20,
+        arenas: None,
+    };
+
+    fn for_memory(bytes: u64) -> Self {
+        let full = Capacity::budget(bytes) / ((FULL_MIB as u64) << 20);
+        if bytes < ONE_COMPACT_WORKER {
+            // Even giving this process the whole limit would not cover
+            // one compact worker. Return ordinary 4 MiB blocks as well.
+            Self {
+                map: 4 << 20,
+                trim: 1 << 20,
+                pad: 128 << 10,
+                arenas: None,
+            }
+        } else if full < 2 {
+            // There's too little room for both a coordinator and a local
+            // helper to retain full-size buffers. Keep 4 MiB blocks.
+            Self {
+                map: 8 << 20,
+                trim: 16 << 20,
+                pad: 2 << 20,
+                arenas: None,
+            }
+        } else if full < u64::from(UNLIMITED) {
+            // Separate heaps for every thread can retain a copy of each
+            // large buffer. Share the space between the two processes.
+            Self {
+                arenas: Some((full / 2) as i32),
+                ..Self::NORMAL
+            }
+        } else {
+            Self::NORMAL
+        }
+    }
+}
+
 impl Capacity {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn heap_settings(copy: bool) -> HeapSettings {
+        if copy {
+            HeapSettings::for_memory(linux::memory())
+        } else {
+            HeapSettings::NORMAL
+        }
+    }
+
     pub fn current() -> Self {
         #[cfg(target_os = "linux")]
         {
@@ -43,7 +113,7 @@ impl Capacity {
 
     pub fn combine(self, other: Self) -> Self {
         Self {
-            memory: self.memory.min(other.memory).max(1),
+            memory: self.memory.min(other.memory),
             tasks: self.tasks.min(other.tasks).max(1),
             full_windows: self.full_windows.min(other.full_windows),
             ssh_step: self.ssh_step.into_iter().chain(other.ssh_step).min(),
@@ -57,6 +127,18 @@ impl Capacity {
 
     pub fn ssh_login_step(self) -> u64 {
         ssh_step_bytes(local_ssh_step(), self.ssh_step)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn budget(bytes: u64) -> u64 {
+        // A coordinator and local receiver can share a limit. Two independent
+        // copies can also sample the same headroom before either starts. Leave
+        // half unused and allow for the control connections and scanner.
+        (bytes / 2).saturating_sub(CONTROL_MIB << 20)
+    }
+
+    pub fn minimum_buffers(self) -> bool {
+        self.memory == 0
     }
 
     pub fn workers(self) -> usize {
@@ -79,15 +161,15 @@ impl Capacity {
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn estimate(bytes: u64, tasks: u64) -> Self {
         const MIB: u64 = 1 << 20;
-        // A coordinator and local receiver can share a limit. Two independent
-        // copies can also sample the same headroom before either starts. Leave
-        // half unused and allow for the control connections and scanner.
         // Include both directions of data, codec buffers and socket queues.
         // These are estimates for automatic settings, not reservations.
-        let available = (bytes / 2).saturating_sub(16 * MIB);
+        let available = Self::budget(bytes);
         let workers = |n: u64| n.min(u64::from(UNLIMITED)) as u16;
         Self {
-            memory: workers(available / (COMPACT_MIB as u64 * MIB)).max(1),
+            // Even if the usual shared budget is too small, one compact
+            // worker may fit when it has the headroom to itself.
+            memory: workers(available / (COMPACT_MIB as u64 * MIB))
+                .max(u16::from(bytes >= ONE_COMPACT_WORKER)),
             // Leave room for setup, then count worker and reader threads.
             tasks: workers((tasks / 2).saturating_sub(8) / 4).max(1),
             full_windows: workers(available / (FULL_MIB as u64 * MIB)),
@@ -190,7 +272,7 @@ mod linux {
         if !absolute(member) {
             return None;
         }
-        mounts
+        let candidates = mounts
             .split(b'\n')
             .map_while(Result::ok)
             .filter_map(|line| {
@@ -204,15 +286,39 @@ mod linux {
                 if !absolute(&mount) || !absolute(&root) {
                     return None;
                 }
-                let suffix = member.strip_prefix(root).ok()?;
-                Some((suffix.components().count(), mount.join(suffix), mount))
-            })
-            .max_by_key(|(depth, _, _)| *depth)
-            .map(|(_, leaf, mount)| (leaf, mount))
+                let suffix = member.strip_prefix(&root).ok()?;
+                Some((root, mount.join(suffix), mount))
+            });
+        let mut best = None;
+        let mut depth = usize::MAX;
+        for (root, leaf, mount) in candidates {
+            // No later view can expose more ancestors than the root.
+            if root == Path::new("/") {
+                return Some((leaf, mount));
+            }
+            let n = root.components().count();
+            if n <= depth {
+                depth = n;
+                best = Some((leaf, mount));
+            }
+        }
+        best
     }
 
     fn headroom(host_bytes: Option<u64>, hierarchy: Option<(PathBuf, PathBuf)>) -> Capacity {
-        let mut bytes = host_bytes.unwrap_or(u64::MAX);
+        let (bytes, tasks) = limits(host_bytes, hierarchy, true);
+        Capacity::estimate(bytes, tasks)
+    }
+
+    fn limits(
+        host_bytes: Option<u64>,
+        hierarchy: Option<(PathBuf, PathBuf)>,
+        count_tasks: bool,
+    ) -> (u64, u64) {
+        // Beyond the full-window ceiling extra memory no longer
+        // changes any of our estimates.
+        let maximum = 2 * ((u64::from(UNLIMITED) * FULL_MIB as u64 + CONTROL_MIB) << 20);
+        let mut bytes = host_bytes.unwrap_or(u64::MAX).min(maximum);
         let mut tasks = u64::MAX;
         if let Some((leaf, mount)) = hierarchy {
             for dir in leaf.ancestors() {
@@ -231,14 +337,19 @@ mod linux {
                     .min();
                 if let Some(limit) = cap {
                     if let Some(current) = value("memory.current") {
-                        let stat = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
-                        let used = current.saturating_sub(reclaimable(&stat));
-                        bytes = bytes.min(limit.saturating_sub(used));
+                        if limit.saturating_sub(current) < bytes {
+                            let stat =
+                                fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+                            let used = current.saturating_sub(reclaimable(&stat));
+                            bytes = bytes.min(limit.saturating_sub(used));
+                        }
                     }
                 }
-                if let Some(limit) = value("pids.max") {
-                    if let Some(current) = value("pids.current") {
-                        tasks = tasks.min(limit.saturating_sub(current));
+                if count_tasks {
+                    if let Some(limit) = value("pids.max") {
+                        if let Some(current) = value("pids.current") {
+                            tasks = tasks.min(limit.saturating_sub(current));
+                        }
                     }
                 }
                 if dir == mount {
@@ -246,7 +357,7 @@ mod linux {
                 }
             }
         }
-        Capacity::estimate(bytes, tasks)
+        (bytes, tasks)
     }
 
     #[test]
@@ -313,6 +424,17 @@ mod linux {
     }
 
     pub(super) fn current() -> Capacity {
+        let (bytes, hierarchy) = resources();
+        headroom(bytes, hierarchy)
+    }
+
+    #[cfg(target_env = "gnu")]
+    pub(super) fn memory() -> u64 {
+        let (bytes, hierarchy) = resources();
+        limits(bytes, hierarchy, false).0
+    }
+
+    fn resources() -> (Option<u64>, Option<(PathBuf, PathBuf)>) {
         let bytes = fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|text| field(&text, "MemAvailable:"))
@@ -320,10 +442,10 @@ mod linux {
         let hierarchy = fs::read_to_string("/proc/self/cgroup").ok().and_then(|s| {
             cgroup(
                 &s,
-                BufReader::new(fs::File::open("/proc/self/mountinfo").ok()?),
+                BufReader::with_capacity(2048, fs::File::open("/proc/self/mountinfo").ok()?),
             )
         });
-        headroom(bytes, hierarchy)
+        (bytes, hierarchy)
     }
 }
 
@@ -331,6 +453,68 @@ mod linux {
 mod tests {
     use super::*;
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn one_worker_can_use_smaller_buffers_on_either_end() {
+        let room = Capacity::estimate(512 * MIB, u64::MAX);
+        for (bytes, minimal) in [
+            (0, true),
+            (72 * MIB - 1, true),
+            (72 * MIB, false),
+            (72 * MIB + 1, false),
+        ] {
+            let small = Capacity::estimate(bytes, u64::MAX);
+            for cap in [small, room.combine(small), small.combine(room)] {
+                assert_eq!(cap.workers(), 1);
+                assert!(cap.compact(1, 0));
+                assert_eq!(cap.minimum_buffers(), minimal);
+            }
+        }
+        let few_tasks = Capacity::estimate(512 * MIB, 0);
+        assert_eq!(few_tasks.workers(), 1);
+        assert!(!few_tasks.minimum_buffers());
+    }
+
+    #[test]
+    fn heap_retention_tracks_the_memory_for_compact_and_full_workers() {
+        let first = (56 + 16) * MIB;
+        let two = (2 * 128 + 16) * 2 * MIB;
+        let all = (u64::from(UNLIMITED) * 128 + 16) * 2 * MIB;
+        let tiny = HeapSettings {
+            map: 4 << 20,
+            trim: 1 << 20,
+            pad: 128 << 10,
+            arenas: None,
+        };
+        let compact = HeapSettings {
+            map: 8 << 20,
+            trim: 16 << 20,
+            pad: 2 << 20,
+            arenas: None,
+        };
+        let shared = |n| HeapSettings {
+            arenas: Some(n),
+            ..HeapSettings::NORMAL
+        };
+        for (limit, expected) in [
+            (0, tiny),
+            (first - 1, tiny),
+            (first, compact),
+            (first + 1, compact),
+            (two - 1, compact),
+            (two, shared(1)),
+            (two + 1, shared(1)),
+            (1056 * MIB - 1, shared(1)),
+            (1056 * MIB, shared(2)),
+            (1056 * MIB + 1, shared(2)),
+            (all - 1, shared(127)),
+            (all, HeapSettings::NORMAL),
+            (all + 1, HeapSettings::NORMAL),
+            (u64::MAX, HeapSettings::NORMAL),
+        ] {
+            assert_eq!(HeapSettings::for_memory(limit), expected);
+        }
+    }
 
     #[test]
     fn automatic_limits_saturate_and_never_admit_zero() {

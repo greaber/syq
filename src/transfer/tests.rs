@@ -6880,6 +6880,87 @@ fn automatic_upload_bounds_grouped_edits_with_a_synchronous_reader() {
 }
 
 #[test]
+fn compact_approved_downloads_pipeline_both_sides_of_one_mib() {
+    // Every file differs, so each queued reply really holds its entire
+    // payload. Delay the reads until the worker has filled its window.
+    let mib = 1 << 20;
+    for (available, size, width) in [
+        (192, mib - 1, 4),
+        (192, mib, 4),
+        (192, mib + 1, 4),
+        (192, 8 * mib - 1, 2),
+        (192, 8 * mib, 2),
+        (192, 8 * mib + 1, 2),
+        (192, 16 * mib, 1),
+        (64, 4 * mib - 1, 3),
+        (64, 4 * mib, 3),
+        (64, 4 * mib + 1, 3),
+        (64, 6 * mib - 1, 2),
+        (64, 6 * mib, 2),
+        (64, 6 * mib + 1, 2),
+        (64, 12 * mib - 1, 1),
+        (64, 12 * mib, 1),
+        (64, 12 * mib + 1, 0),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let root = temp.path();
+        let files = ["a", "b", "c", "d"].map(|name| (name, size, 1..2));
+        let sched = differing_jobs(root, &files);
+        let unused = Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+        worker.fast_batch_files = files.len();
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.src_remote = true;
+        opts.dst_remote = false;
+        opts.restricted_source = true;
+        opts.checksum = true;
+        opts.block = 4 << 20;
+        opts.transfer_strategy = crate::cli::TransferStrategy::WholeFile;
+        opts.capacity
+            .set(crate::resources::Capacity::estimate(
+                available << 20,
+                u64::MAX,
+            ))
+            .unwrap();
+        let most = Arc::new(Mutex::new((0, 0)));
+        worker.src = Box::new(QueuingSource {
+            ops: crate::fsops::FsOps::new(),
+            replies: Default::default(),
+            in_process: false,
+            most: most.clone(),
+        });
+        let mut receiver = crate::fsops::FsOps::test_destination(&root.join("target"));
+        worker.dst = Box::new(AnsweringConn {
+            answer: move |request: Request| receiver.handle(&request),
+            replies: Default::default(),
+        });
+        let progress = worker.progress.clone();
+        run_workers(&sched, vec![worker]);
+        let peak = *most.lock().unwrap();
+        if width == 0 {
+            // The whole-file comparison switches to separate reads.
+            assert!(peak.1 > 0 && peak.1 < size, "payload {peak:?}");
+        } else {
+            assert_eq!(
+                peak,
+                (width, width * size),
+                "size {size} at {available} MiB"
+            );
+        }
+        assert_eq!(
+            progress.bytes_done.load(Relaxed),
+            (size * files.len()) as u64
+        );
+        for (name, _, _) in files {
+            assert!(
+                std::fs::read(root.join("target").join(name)).unwrap()
+                    == std::fs::read(root.join("source").join(name)).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn approved_whole_file_replies_together_fit_two_patches() {
     let temp = crate::test_support::tempdir().unwrap();
     let root = temp.path();

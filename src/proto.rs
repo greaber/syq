@@ -2616,7 +2616,21 @@ impl SizeHint for Response {
     }
 
     fn direct_payload(&self) -> bool {
-        matches!(self, Response::Block { .. })
+        match self {
+            Response::Block { .. } => true,
+            // The same threshold as PatchSmallBatch avoids a second
+            // payload buffer on the source of a large comparison.
+            Response::DifferingBlocks(files) => {
+                !files.is_empty()
+                    && files
+                        .iter()
+                        .flatten()
+                        .map(|file| file.data.len())
+                        .sum::<usize>()
+                        >= files.len() * DIRECT_PATCH_BYTES
+            }
+            _ => false,
+        }
     }
     fn frame_limit(&self) -> usize {
         match self {

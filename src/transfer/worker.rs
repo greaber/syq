@@ -1275,6 +1275,15 @@ impl Worker {
         result.and(source_end).and(destination_end)
     }
 
+    pub(super) fn minimum_download_buffers(&self) -> bool {
+        self.opts.src_remote
+            && self
+                .opts
+                .capacity
+                .get()
+                .is_some_and(|c| c.minimum_buffers())
+    }
+
     /// Only automatic sizing uses the compact windows. Re-evaluate the
     /// active count between batches and ranges, never while draining one.
     pub(super) fn select_windows(&mut self) {
@@ -1711,7 +1720,7 @@ impl Worker {
         let per_file = job.compare_per_file
             || (job.entry.size > self.compare_group_limits().0 && !self.inspects_destination(job));
         per_file
-            && job.entry.size > crate::proto::MAX_DIFFERING_FILE_BYTES
+            && job.entry.size > self.whole_reply_limit()
             && self.whole_file_hashes(job.entry.size)
             && matches!(
                 job.target_condition,
@@ -3104,7 +3113,11 @@ impl Worker {
         {
             (
                 block.min(COMPACT_PATCH_BYTES),
-                crate::transfer_tuning::COMPARE_WINDOW,
+                if self.minimum_download_buffers() {
+                    crate::transfer_tuning::COMPARE_WINDOW / 2
+                } else {
+                    crate::transfer_tuning::COMPARE_WINDOW
+                },
             )
         } else {
             (
