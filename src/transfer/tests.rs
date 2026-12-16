@@ -6880,6 +6880,85 @@ fn automatic_upload_bounds_grouped_edits_with_a_synchronous_reader() {
 }
 
 #[test]
+fn minimum_download_windows_bound_ranges_at_both_ends() {
+    let block = 4 << 20;
+    let size = crate::proto::MAX_PATCH_FILE_BYTES + 1;
+    let sched = Arc::new(Sched::new(block, 2 * size));
+    let idx = sched.push_file(pipeline_job(b"file", size));
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(_)));
+    let range = sched.ranges_ready(idx, vec![(0, size)]).unwrap();
+    let endpoint = || {
+        Arc::new(Mutex::new(PipelineState {
+            auto_ranges: true,
+            ..Default::default()
+        }))
+    };
+    let (src, dst) = (endpoint(), endpoint());
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    opts.block = block;
+    opts.capacity
+        .set(crate::resources::Capacity::estimate(64 << 20, u64::MAX))
+        .unwrap();
+    worker.select_windows();
+    let mut credited = 0;
+    worker.transfer_range(&range, &mut credited).unwrap();
+    for state in [&src, &dst] {
+        let state = state.lock().unwrap();
+        assert_eq!(state.max_pending, 8);
+        assert!(state.replies.is_empty());
+    }
+    assert_eq!(credited, size);
+}
+
+#[test]
+fn minimum_download_windows_bound_both_sides_of_a_stream() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path();
+    let size = 24 << 20;
+    let sched = differing_jobs(root, &[("file", size, 0..size)]);
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    let reads = Arc::new(Mutex::new((0, 0)));
+    worker.src = Box::new(WideSource(QueuingSource {
+        ops: crate::fsops::FsOps::new(),
+        replies: Default::default(),
+        in_process: false,
+        most: reads.clone(),
+    }));
+    let writes = Arc::new(Mutex::new((0, 0)));
+    worker.dst = Box::new(HoldingDestination {
+        ops: crate::fsops::FsOps::test_destination(&root.join("target")),
+        queue: crate::transfer_tuning::COMPARE_REQUESTS,
+        replies: Default::default(),
+        most: writes.clone(),
+        pieces: 0,
+        sent: |_| {},
+        refuse_begin: false,
+        owed_at_begin: 0,
+        owed: 0,
+    });
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    opts.block = 1 << 20;
+    opts.capacity
+        .set(crate::resources::Capacity::estimate(64 << 20, u64::MAX))
+        .unwrap();
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(worker.progress.files_done.load(Relaxed), 1);
+    assert_eq!(reads.lock().unwrap().1, 8 << 20);
+    assert_eq!(writes.lock().unwrap().1, 8 << 20);
+    assert!(
+        std::fs::read(root.join("target/file")).unwrap()
+            == std::fs::read(root.join("source/file")).unwrap()
+    );
+}
+
+#[test]
 fn compact_downloads_release_large_file_credit_after_the_write_reply() {
     // All files differ, so every read brings back a whole file. Queue
     // both sides so a patch holds its credit until we take its reply.

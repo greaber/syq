@@ -72,9 +72,11 @@ When memory is tight, syq can also keep less data in flight per worker.
 Fixing the worker count or setting transfer sizes with
 [`--performance-tuning`](tuning.md) disables this buffer adjustment.
 
-On Linux with glibc, syq can also return large buffers to the system sooner
-when memory is tight. This applies even with fixed worker counts or transfer
-sizes. Allocating those buffers again can cost extra CPU time.
+On Linux with glibc, syq can also share allocation arenas between threads
+and return large buffers to the system sooner. This can save memory even
+with fixed worker counts or transfer sizes. Sharing arenas or allocating
+buffers again can cost time. Each process keeps the settings it chose at
+startup, including a long-running receiver.
 
 Syq estimates available resources at startup. Other jobs can use the same
 memory, and even a single worker can run out.

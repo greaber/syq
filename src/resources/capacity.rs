@@ -386,6 +386,23 @@ mod linux {
     }
 
     #[test]
+    fn a_later_mount_can_reveal_more_ancestors() {
+        let mounts = b"1 0 0:28 /user/a /leaf rw - cgroup2 cgroup rw\n\
+                       2 0 0:28 /user /slice rw - cgroup2 cgroup rw\n";
+        let membership = "0::/user/a/copy\n";
+        assert_eq!(
+            cgroup(membership, &mounts[..]),
+            Some(("/slice/a/copy".into(), "/slice".into()))
+        );
+        let mut all = mounts.to_vec();
+        all.extend_from_slice(b"3 0 0:28 / /all rw - cgroup2 cgroup rw\n");
+        assert_eq!(
+            cgroup(membership, &all[..]),
+            Some(("/all/user/a/copy".into(), "/all".into()))
+        );
+    }
+
+    #[test]
     fn headroom_crosses_unlimited_and_missing_controllers_but_stops_at_mount() {
         let tmp = crate::test_support::tempdir().unwrap();
         let mount = tmp.path().join("unified");
