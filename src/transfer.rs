@@ -201,6 +201,7 @@ struct SshChannels {
     setup: std::sync::OnceLock<std::time::Duration>,
     step: std::sync::OnceLock<u64>,
     initial: std::sync::atomic::AtomicUsize,
+    connected: std::sync::atomic::AtomicUsize,
     bytes: AtomicU64,
 }
 
@@ -232,6 +233,41 @@ impl SshChannels {
         let extra = slots.saturating_sub(2);
         let initial = self.initial.load(Relaxed).min(tune::START_SSH);
         id < initial.min(self.shared(progress) + extra)
+    }
+
+    /// Record a worker that requested a shared channel. Return whether
+    /// it may later need a separate login. Workers finish connecting in
+    /// any order, and a retry keeps its place.
+    fn register_channel(
+        &self,
+        slot: &mut Option<usize>,
+        startup: bool,
+        elapsed: std::time::Duration,
+    ) -> bool {
+        let planned = self.step.get().is_some();
+        // OpenSSH can start a separate login itself when the server is
+        // out of sessions. A successful command looks the same either
+        // way. In the SSH lab a channel took about three round trips,
+        // a new login at least seventeen. If setup already cost much
+        // more than a channel, avoid paying for another login. Allow
+        // local setup time even on a very short link.
+        if planned
+            && self.setup.get().is_some_and(|round_trip| {
+                elapsed
+                    > round_trip
+                        .saturating_mul(8)
+                        .max(std::time::Duration::from_millis(80))
+            })
+        {
+            return false;
+        }
+        let position = *slot.get_or_insert_with(|| self.connected.fetch_add(1, Relaxed));
+        if planned {
+            // The first two shared workers can stay for the entire copy.
+            position >= 2
+        } else {
+            !startup
+        }
     }
 
     fn shared(&self, progress: &Progress) -> usize {
@@ -3481,6 +3517,7 @@ fn run_transfer(
                 gate.mark_warming(id);
                 let mut failures = 0u32;
                 let mut allow_planned_sharing = true;
+                let mut shared_slot = None;
                 loop {
                     // Once every file is finished or the copy has failed, a
                     // connection, or a retry, would have nothing to do.
@@ -3490,9 +3527,8 @@ fn run_transfer(
                     }
                     let t0 = std::time::Instant::now();
                     // On reconnect the copy may already need separate logins.
-                    let reuse_control = startup
-                        || (allow_planned_sharing
-                            && opts.ssh_channels.share_at_start(id, &progress));
+                    let reuse_control = allow_planned_sharing
+                        && (startup || opts.ssh_channels.share_at_start(id, &progress));
                     let conns = connector
                         .source(reuse_control)
                         .and_then(|src| Ok((src, connector.destination(reuse_control)?)));
@@ -3595,7 +3631,12 @@ fn run_transfer(
                     // A worker sharing the login can move to its own
                     // login when the copy grows large enough.
                     let shared = (src.shares_ssh_login(), dst.shares_ssh_login());
-                    let on_shared_login = !startup && (shared.0 || shared.1);
+                    let on_shared_login = (shared.0 || shared.1)
+                        && opts.ssh_channels.register_channel(
+                            &mut shared_slot,
+                            startup,
+                            t0.elapsed(),
+                        );
                     let own_login = if on_shared_login {
                         let connector = connector.clone();
                         OwnLogin::Unopened(Box::new(move || {
@@ -3629,6 +3670,7 @@ fn run_transfer(
                         setup_elapsed: t0.elapsed(),
                         publications: Default::default(),
                         on_shared_login,
+                        shared_slot,
                         own_login,
                         leaving_shared_login: false,
                         allowance_share: None,

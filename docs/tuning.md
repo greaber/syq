@@ -117,7 +117,10 @@ time on short copies. Separate logins can carry more data in parallel on a
 longer copy. With more TCP buffer space, more workers can start on the
 first login while their separate logins open. On links with short round
 trips, more workers wait for their own logins before taking files.
-Sharing applies only within the current copy.
+If the server limits sessions on a login, SSH may open a separate login
+itself. When setup takes long enough to suggest that happened, the worker
+keeps its connection for the rest of the copy. Sharing applies only within
+the current copy.
 
 ## Inspect tuning history
 
