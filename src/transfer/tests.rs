@@ -6847,6 +6847,71 @@ fn an_approved_whole_file_hash_comparison_groups_files_within_one_charge() {
 }
 
 #[test]
+fn matching_hashes_do_not_wait_for_rechecks_behind_the_window() {
+    // Model a full window without allocating the file contents.
+    let window = crate::transfer_tuning::COMPARE_WINDOW;
+    let size = 64 << 20;
+    let block = 4 << 20;
+    let sched = Arc::new(Sched::new(block, 32 << 20));
+    for n in 0..window {
+        let mut job = pipeline_job(format!("file{n}").as_bytes(), size);
+        job.compare_per_file = true;
+        job.dst_entry = Some(job.entry.to_entry());
+        sched.push_file(job);
+    }
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState {
+        defers: true,
+        answer: Some(Box::new(move |request| match request {
+            Request::HashBlocks { .. } => Response::Hashes(vec![[1; 32]; (size / block) as usize]),
+            Request::StatMany { paths, .. } => {
+                Response::Stats(vec![Some(pipeline_job(&paths[0], size).entry.to_entry())])
+            }
+            _ => panic!("a match should only need hashes and a recheck"),
+        })),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    opts.restricted_source = true;
+    opts.checksum = true;
+    opts.block = block;
+    opts.transfer_strategy = crate::cli::TransferStrategy::WholeFile;
+    worker
+        .batch_budget
+        .set_latency(std::time::Duration::from_millis(80));
+    let sent = src.clone();
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request| match request {
+            Request::Prepare { .. } => prepared_reply(),
+            Request::HashAndHold { .. } => {
+                // Waiting for any recheck would first drain the remaining
+                // source hashes while the destination is idle.
+                assert!(sent.lock().unwrap().received < window);
+                Response::HeldHashes {
+                    len: size,
+                    hashes: vec![[1; 32]; (size / block) as usize],
+                    refused: None,
+                }
+            }
+            Request::FinishBasis { .. } => Response::Ok,
+            _ => panic!("unexpected destination request"),
+        },
+        replies: Default::default(),
+    });
+    worker.process_item(sched.next()).unwrap();
+    worker.settle_publications(true).unwrap();
+    let state = src.lock().unwrap();
+    assert_eq!(state.received, 2 * window);
+    assert_eq!(state.max_pending, window);
+    assert!(state.deferred.is_empty() && state.arrived.is_empty());
+    assert!(sched.finished());
+}
+
+#[test]
 fn approved_whole_file_hashes_overlap_above_the_inline_limit() {
     check_approved_hash_window(false);
 }

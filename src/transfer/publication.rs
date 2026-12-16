@@ -31,9 +31,10 @@ use crate::conn::PendingReply;
 /// destination (`fsops::stages`).
 pub(super) const DEFERRED_PUBLICATIONS: usize = 2;
 
-/// A content match retains no stage. Share one comparison window between
-/// source hashes and the final metadata checks for matched files.
-pub(super) const DEFERRED_MATCHES: usize = crate::transfer_tuning::COMPARE_WINDOW / 2;
+/// A match retains no stage. Each consumed hash reply can give its slot
+/// to the final metadata check. Leave one slot for the current hash so
+/// the last comparison starts before waiting for any of those checks.
+pub(super) const DEFERRED_MATCHES: usize = crate::transfer_tuning::COMPARE_WINDOW - 1;
 
 /// A file whose publication is in flight.
 pub(super) struct Publication {
