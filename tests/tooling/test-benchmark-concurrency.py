@@ -177,6 +177,43 @@ os._exit(0)
             self.assertFalse(result["cpu_accounting_complete"])
         return result
 
+    def test_prompt_helper_exit_does_not_wait_a_full_sample_interval(self):
+        for lifetime in (0, .0003, .0011, .092):
+            with self.subTest(lifetime=lifetime), mock.patch.object(bench, "time") as clock:
+                now = 0
+                samples = []
+
+                def sleep(duration):
+                    nonlocal now
+                    self.assertGreater(duration, 0)
+                    self.assertLessEqual(duration, .020)
+                    now += duration
+
+                clock.monotonic.side_effect = lambda: now
+                clock.sleep.side_effect = sleep
+                deadline = mock.Mock()
+                bench.wait_for_helpers(lambda: now >= lifetime, lambda: samples.append(now), deadline)
+                self.assertGreaterEqual(now, lifetime)
+                self.assertEqual(deadline.check.call_count, clock.sleep.call_count)
+                if lifetime == 0:
+                    clock.sleep.assert_not_called()
+                elif lifetime < .002:
+                    self.assertLess(now, .002)
+                    self.assertEqual(samples, [0])
+                else:
+                    self.assertEqual(len(samples), 6)
+                    for i, t in enumerate(samples):
+                        self.assertAlmostEqual(t, i * .020)
+                    self.assertLessEqual(clock.sleep.call_count, 11)
+
+    def test_helper_wait_keeps_the_original_deadline(self):
+        deadline = mock.Mock()
+        deadline.check.side_effect = TimeoutError("deadline reached")
+        with mock.patch.object(bench.time, "sleep") as sleep:
+            with self.assertRaisesRegex(TimeoutError, "deadline reached"):
+                bench.wait_for_helpers(lambda: False, lambda: None, deadline)
+            sleep.assert_not_called()
+
     def test_unwaited_helper_finishes_and_its_cpu_is_counted(self):
         result = self.measure_family(False)
         self.assertGreater(result["drain_seconds"], .1)
