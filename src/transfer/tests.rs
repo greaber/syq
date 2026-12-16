@@ -3721,6 +3721,148 @@ fn independent_ssh_logins_increase_gradually_with_the_size_of_the_plan() {
 }
 
 #[test]
+fn more_tcp_space_allows_one_more_shared_start_at_a_time() {
+    let progress = Progress::new(false, false, None);
+    assert!(!SshChannels::default().share_at_start(0, &progress));
+
+    for workers in [1, 2, 4, 8, 24] {
+        for step in 4..=128u64 {
+            let step_bytes = step << 20;
+            for size in [1, 6 * step_bytes, u64::MAX] {
+                let channels = SshChannels::default();
+                channels.plan(workers, size, || step_bytes);
+                let shared = channels.shared(&progress);
+                let mut expected = shared;
+                for threshold in [24, 32, 40, 48, 56, 64] {
+                    if step >= threshold && expected < workers.min(tune::START_SSH) {
+                        expected += 1;
+                    }
+                }
+                for id in 0..=8 {
+                    assert_eq!(
+                        channels.share_at_start(id, &progress),
+                        id < expected,
+                        "{workers} workers, {step} MiB step, {shared} planned shared, worker {id}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn faster_ssh_startup_keeps_the_planned_login_count() {
+    let progress = Progress::new(false, false, None);
+    for step in [8, 24, 40, 48, 64, 128] {
+        for millis in 4..=8u64 {
+            for micros in [millis * 1000 - 1, millis * 1000, millis * 1000 + 1] {
+                let plan = SshChannels::default();
+                plan.plan(8, 2 << 30, || step << 20);
+                plan.setup
+                    .set(std::time::Duration::from_micros(micros))
+                    .unwrap();
+                let shared = planned_ssh_channels(8, 2 << 30, step << 20);
+                assert_eq!(plan.shared(&progress), shared);
+                let extra = (step / 8).min((micros / 1000).max(4)).saturating_sub(2);
+                for id in 0..=8 {
+                    assert_eq!(
+                        plan.share_at_start(id, &progress),
+                        id < (shared + extra as usize).min(8),
+                        "{micros} us, {step} MiB step, worker {id}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn planned_ssh_slots_follow_connection_order_and_survive_retries() {
+    use std::time::Duration;
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.push_file(pipeline_job(b"small", 100));
+    let state = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &state, &state, true);
+    let channels = &worker.opts.ssh_channels;
+    let quick = Duration::from_millis(50);
+    // A worker can arrive while the scanner is still planning.
+    assert!(!channels.register_channel(0, true, quick));
+    channels.plan(8, 48 << 20, || 8 << 20);
+    channels.setup.set(Duration::from_millis(16)).unwrap();
+    assert!(!channels.register_channel(1, true, Duration::from_millis(300)));
+    assert!(channels.slots[1].get().is_none());
+    assert!(!channels.register_channel(5, false, quick));
+    assert!(!channels.register_channel(5, false, quick));
+    assert_eq!(channels.position(5), 1);
+
+    // The highest numbered worker was the third one ready. It stays
+    // through the four-worker plan and moves when only two can stay.
+    worker.id = 7;
+    worker.on_shared_login = channels.register_channel(worker.id, false, quick);
+    assert!(worker.on_shared_login);
+    assert_eq!(channels.position(worker.id), 2);
+    channels.plan(8, 72 << 20, || unreachable!());
+    assert!(!worker.needs_own_login(&Item::File(0)));
+    channels.plan(8, 88 << 20, || unreachable!());
+    assert!(worker.needs_own_login(&Item::File(0)));
+
+    // A startup worker that connected later can also need its own login.
+    assert!(channels.register_channel(1, true, quick));
+    assert_eq!(channels.position(1), 3);
+}
+
+#[test]
+fn restarted_ssh_workers_keep_their_positions_in_the_copy() {
+    use std::time::Duration;
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.push_file(pipeline_job(b"small", 100));
+    let state = Arc::new(Mutex::new(PipelineState::default()));
+    let initial = pipeline_worker(&sched, &state, &state, true);
+    let channels = &initial.opts.ssh_channels;
+    channels.plan(8, 1 << 20, || 8 << 20);
+    for id in [0, 1, 6, 5, 3, 4, 2, 7] {
+        channels.register_channel(id, id < 2, Duration::ZERO);
+    }
+    // A new worker with the same ID after an 8 -> 6 -> 7 adjustment has
+    // no connection state from the previous worker.
+    let mut replacement = pipeline_worker(&sched, &state, &state, true);
+    replacement.opts = initial.opts.clone();
+    replacement.id = 6;
+    replacement.on_shared_login = channels.register_channel(6, false, Duration::ZERO);
+    assert!(replacement.on_shared_login);
+    assert_eq!(channels.position(6), 2);
+    assert!(!replacement.needs_own_login(&Item::File(0)));
+    channels.plan(8, 88 << 20, || unreachable!());
+    assert!(replacement.needs_own_login(&Item::File(0)));
+    assert_eq!(channels.position(8), 8);
+}
+
+#[test]
+fn slow_ssh_channel_setup_does_not_trigger_a_second_login() {
+    use std::time::Duration;
+    for (sample, bound) in [(2, 80), (10, 80), (11, 88), (48, 384)] {
+        let channels = SshChannels::default();
+        channels.setup.set(Duration::from_millis(sample)).unwrap();
+        channels.plan(8, 1 << 30, || 64 << 20);
+        for id in 0..2 {
+            assert!(!channels.register_channel(id, true, Duration::ZERO));
+        }
+        let limit = Duration::from_millis(bound);
+        let tick = Duration::from_nanos(1);
+        for (id, elapsed) in (2..).zip([limit - tick, limit, limit + tick]) {
+            let can_move = channels.register_channel(id, false, elapsed);
+            assert_eq!(can_move, elapsed <= limit);
+            assert_eq!(channels.slots[id].get().is_some(), can_move);
+        }
+    }
+    let channels = SshChannels::default();
+    // Without an automatic plan, a long setup does not change policy.
+    channels.setup.set(Duration::from_millis(1)).unwrap();
+    assert!(channels.register_channel(2, false, Duration::from_secs(2)));
+    assert!(!channels.register_channel(0, true, Duration::from_secs(2)));
+}
+
+#[test]
 fn shared_ssh_workers_follow_the_running_size_of_the_copy() {
     let sched = Arc::new(Sched::new(512, 8192));
     sched.push_file(pipeline_job(b"small", 100));

@@ -3097,6 +3097,24 @@ fn fragmented_metadata_replies_preserve_counts_and_errors() {
 }
 
 #[test]
+fn transfer_setup_returns_the_control_round_trip_once() {
+    for reply in [Response::Configured(Default::default()), Response::Ok] {
+        let mut conn = connection_replaying(&[reply, Response::Ok]);
+        conn.send_expecting_ok(
+            Request::ConfigureTransferHashing(crate::hashing::HashPolicy::default()),
+            "configure",
+        )
+        .unwrap();
+        assert!(matches!(
+            conn.call(Request::Shutdown).unwrap(),
+            Response::Ok
+        ));
+        assert!(conn.take_timed_round_trip().is_some());
+        assert_eq!(conn.take_timed_round_trip(), None);
+    }
+}
+
+#[test]
 fn setup_capacity_belongs_only_to_the_configuration_reply() {
     use crate::resources::Capacity;
     let configure = || Request::ConfigureTransferHashing(crate::hashing::HashPolicy::default());

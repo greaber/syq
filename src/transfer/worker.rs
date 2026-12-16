@@ -101,10 +101,7 @@ pub(super) struct Worker {
     /// Files whose publication is in flight, oldest first
     /// (`transfer::publication`).
     pub(super) publications: std::collections::VecDeque<super::publication::Publication>,
-    /// The worker is a session on the copy's shared SSH login and moves to a
-    /// login of its own once it takes a file larger than a small-file
-    /// batch. The startup workers, which may carry any file there, are not
-    /// counted.
+    /// The worker can move off the shared SSH login as the copy grows.
     pub(super) on_shared_login: bool,
     /// The login of its own that a worker on the shared login opens.
     pub(super) own_login: OwnLogin,
@@ -594,7 +591,7 @@ impl Worker {
         };
         let shared = self.opts.ssh_channels.shared(&self.progress);
         if shared != 0 {
-            return self.id >= shared;
+            return self.opts.ssh_channels.position(self.id) >= shared;
         }
         let size = self.sched.jobs.lock().unwrap()[idx].entry.size;
         size > fast_file_size_limit(&self.opts, None)
