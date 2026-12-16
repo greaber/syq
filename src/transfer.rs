@@ -198,6 +198,7 @@ fn planned_ssh_channels(workers: usize, bytes: u64, step: u64) -> usize {
 /// before the planner has finished a batch and updated that estimate.
 #[derive(Default)]
 struct SshChannels {
+    setup: std::sync::OnceLock<std::time::Duration>,
     step: std::sync::OnceLock<u64>,
     initial: std::sync::atomic::AtomicUsize,
     bytes: AtomicU64,
@@ -210,20 +211,27 @@ impl SshChannels {
         self.step.get_or_init(step);
     }
 
-    /// If one TCP window can hold two whole batches, let workers start on
-    /// the first login while their separate logins open. Otherwise an
-    /// entire batch could sit on the shared connection while the other
-    /// logins wait for their next file. Each step represents two windows.
+    /// Workers that will need a separate login can start on the first
+    /// one while it opens. Sharing too many large batches on a small
+    /// window delays the move to independent connections. Allow one
+    /// extra starter per 4 MiB of estimated window beyond the first two.
     fn share_at_start(&self, id: usize, progress: &Progress) -> bool {
-        if self
-            .step
-            .get()
-            .is_some_and(|&step| step >= 4 * crate::transfer_tuning::DEFAULT_BATCH_BYTES)
-        {
-            id < self.initial.load(Relaxed).min(tune::START_SSH)
+        let Some(&step) = self.step.get() else {
+            return false;
+        };
+        // One step represents two TCP windows.
+        let slots = (step / (8 << 20)) as usize;
+        // On a nearby link a new login is ready sooner. Four slots
+        // suffice at very short delays. Allow one more per millisecond,
+        // up to eight, without moving the planned login thresholds.
+        let slots = if let Some(time) = self.setup.get() {
+            slots.min(time.as_millis().clamp(4, 8) as usize)
         } else {
-            id < self.shared(progress)
-        }
+            slots
+        };
+        let extra = slots.saturating_sub(2);
+        let initial = self.initial.load(Relaxed).min(tune::START_SSH);
+        id < initial.min(self.shared(progress) + extra)
     }
 
     fn shared(&self, progress: &Progress) -> usize {
@@ -4007,6 +4015,19 @@ fn run_transfer(
     // Source registration and destination inspection have now consumed both
     // setup replies, including a replacement control after a declined offer.
     let endpoints = src_ctl.capacity().combine(dst_ctl.capacity());
+    if opts.src_remote != opts.dst_remote {
+        let control = if opts.src_remote {
+            &mut src_ctl
+        } else {
+            &mut dst_ctl
+        };
+        if let Some(time) = control.take_timed_round_trip() {
+            opts.ssh_channels
+                .setup
+                .set(time)
+                .expect("one control setup");
+        }
+    }
     let mut pending_tcp_setups = Vec::new();
     if !requested_tcp_listeners.is_empty() {
         let _setup = progress.clock.setup.begin();

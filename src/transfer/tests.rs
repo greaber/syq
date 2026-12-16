@@ -3721,6 +3721,62 @@ fn independent_ssh_logins_increase_gradually_with_the_size_of_the_plan() {
 }
 
 #[test]
+fn more_tcp_space_allows_one_more_shared_start_at_a_time() {
+    let progress = Progress::new(false, false, None);
+    assert!(!SshChannels::default().share_at_start(0, &progress));
+
+    for workers in [1, 2, 4, 8, 24] {
+        for step in 4..=128u64 {
+            let step_bytes = step << 20;
+            for size in [1, 6 * step_bytes, u64::MAX] {
+                let channels = SshChannels::default();
+                channels.plan(workers, size, || step_bytes);
+                let shared = channels.shared(&progress);
+                let mut expected = shared;
+                for threshold in [24, 32, 40, 48, 56, 64] {
+                    if step >= threshold && expected < workers.min(tune::START_SSH) {
+                        expected += 1;
+                    }
+                }
+                for id in 0..=8 {
+                    assert_eq!(
+                        channels.share_at_start(id, &progress),
+                        id < expected,
+                        "{workers} workers, {step} MiB step, {shared} planned shared, worker {id}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn faster_ssh_startup_keeps_the_planned_login_count() {
+    let progress = Progress::new(false, false, None);
+    for step in [8, 24, 40, 48, 64, 128] {
+        for millis in 4..=8u64 {
+            for micros in [millis * 1000 - 1, millis * 1000, millis * 1000 + 1] {
+                let plan = SshChannels::default();
+                plan.plan(8, 2 << 30, || step << 20);
+                plan.setup
+                    .set(std::time::Duration::from_micros(micros))
+                    .unwrap();
+                let shared = planned_ssh_channels(8, 2 << 30, step << 20);
+                assert_eq!(plan.shared(&progress), shared);
+                let extra = (step / 8).min((micros / 1000).max(4)).saturating_sub(2);
+                for id in 0..=8 {
+                    assert_eq!(
+                        plan.share_at_start(id, &progress),
+                        id < (shared + extra as usize).min(8),
+                        "{micros} us, {step} MiB step, worker {id}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn shared_ssh_workers_follow_the_running_size_of_the_copy() {
     let sched = Arc::new(Sched::new(512, 8192));
     sched.push_file(pipeline_job(b"small", 100));

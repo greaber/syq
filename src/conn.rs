@@ -171,8 +171,8 @@ pub trait Conn: Send {
         ok(self.call(req)?, what)?;
         Ok(Some(sent.elapsed()))
     }
-    /// The round trip of a request sent with `send_timing_ok` whose reply
-    /// was read since, from sending it to when the reply began to arrive.
+    /// The round trip of the last timed request (including automatic
+    /// transfer setup), from sending it to when the reply began to arrive.
     fn take_timed_round_trip(&mut self) -> Option<std::time::Duration> {
         None
     }
@@ -1534,10 +1534,11 @@ impl Conn for RemoteConn {
     }
     fn send_expecting_ok(&mut self, req: Request, what: &'static str) -> Result<()> {
         let configure = matches!(req, Request::ConfigureTransferHashing(_));
+        let timed = configure.then(std::time::Instant::now);
         self.send(req)?;
         self.deferred.pending.push_back(Deferred::Ok {
             what,
-            timed: None,
+            timed,
             configure,
         });
         Ok(())
