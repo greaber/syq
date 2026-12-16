@@ -125,6 +125,17 @@ fn collect_data_extents(
     max_extents: usize,
     known_data: &mut std::ops::Range<u64>,
 ) -> io::Result<ExtentScan> {
+    collect_data_extents_with(file, off, end, max_extents, known_data, seek_extent)
+}
+
+fn collect_data_extents_with(
+    file: &File,
+    off: u64,
+    end: u64,
+    max_extents: usize,
+    known_data: &mut std::ops::Range<u64>,
+    mut seek: impl FnMut(&File, u64, i32) -> io::Result<u64>,
+) -> io::Result<ExtentScan> {
     if end.saturating_sub(off) < MIN_SPARSE_PROBE_BYTES {
         return Ok(ExtentScan::Dense);
     }
@@ -134,7 +145,7 @@ fn collect_data_extents(
         let start = if known_data.contains(&pos) {
             pos
         } else {
-            let data = match seek_extent(file, pos, libc::SEEK_DATA) {
+            let data = match seek(file, pos, libc::SEEK_DATA) {
                 Ok(data) if data < pos => return Ok(ExtentScan::Dense),
                 Ok(data) if data >= end => break,
                 Ok(data) => data,
@@ -147,7 +158,7 @@ fn collect_data_extents(
                 Err(e) if extent_unsupported(&e) => return Ok(ExtentScan::Unsupported),
                 Err(e) => return Err(e),
             };
-            let hole = match seek_extent(file, data, libc::SEEK_HOLE) {
+            let hole = match seek(file, data, libc::SEEK_HOLE) {
                 Ok(hole) if hole > data => hole,
                 Ok(_) => return Ok(ExtentScan::Dense),
                 Err(e) if e.raw_os_error() == Some(libc::ENXIO) => return Ok(ExtentScan::Dense),
@@ -551,27 +562,61 @@ mod tests {
             .write(true)
             .open(directory.path().join("fragmented"))
             .unwrap();
-        // Leave room between writes even on filesystems with 128 KiB records.
-        let stride = 512 * 1024;
+        let leading = 128 * 1024;
+        let stride = 16 * 1024;
         let offset = 123;
-        let count = MAX_SPARSE_EXTENTS + 2;
-        let end = (count as u64 + 1) * stride;
+        let count = 4 * MAX_SPARSE_EXTENTS;
+        let end = leading + (count as u64 + 1) * stride;
         set_len(&file, end).unwrap();
         for n in 1..=count {
-            let at = n as u64 * stride;
+            let at = leading + n as u64 * stride;
             file.write_all_at(&[0x5a], at).unwrap();
         }
-        file.sync_all().unwrap();
+        // Report a fixed 4 KiB data span around each write. Filesystems
+        // differ in allocation units and when they expose holes. Read the
+        // actual file below so a plan that missed a write fails on bytes.
+        let scan = |stop, limit| {
+            let mut probes = 0;
+            let result = collect_data_extents_with(
+                &file,
+                offset,
+                stop,
+                limit,
+                &mut (0..0),
+                |_, pos, kind| {
+                    let pos = pos.max(leading + stride);
+                    let block = pos - pos % stride;
+                    match kind {
+                        libc::SEEK_DATA => {
+                            probes += 1;
+                            Ok(if pos < block + 4096 {
+                                pos
+                            } else {
+                                block + stride
+                            })
+                        }
+                        libc::SEEK_HOLE => Ok(block + 4096),
+                        _ => unreachable!(),
+                    }
+                },
+            )
+            .unwrap();
+            assert!(
+                probes <= 2 * limit + 1,
+                "{probes} data probes with a budget of {limit}"
+            );
+            result
+        };
         let mut previous = 0;
         for n in [
             MAX_SPARSE_EXTENTS - 1,
             MAX_SPARSE_EXTENTS,
             MAX_SPARSE_EXTENTS + 1,
+            MAX_SPARSE_EXTENTS + 2,
             count,
         ] {
-            let stop = n as u64 * stride + stride / 2;
-            let scan =
-                collect_data_extents(&file, offset, stop, MAX_SPARSE_EXTENTS, &mut (0..0)).unwrap();
+            let stop = leading + n as u64 * stride + stride / 2;
+            let scan = scan(stop, MAX_SPARSE_EXTENTS);
             let ExtentScan::Sparse(spans) = scan else {
                 panic!("lost the known holes for {n} data blocks");
             };
@@ -581,10 +626,16 @@ mod tests {
                 .iter()
                 .all(|&(a, b)| offset <= a && a < b && b <= stop));
             for i in 1..=n {
-                let at = i as u64 * stride;
+                let at = leading + i as u64 * stride;
                 assert!(spans.iter().any(|&(a, b)| (a..b).contains(&at)));
             }
             let bytes = spans.iter().map(|(a, b)| b - a).sum::<u64>();
+            if n == count {
+                // Even at four times the limit, the original gaps in
+                // the exactly mapped prefix can all be preserved.
+                assert!(stop - offset - bytes >= (MAX_SPARSE_EXTENTS - 1) as u64 * (stride - 4096));
+                continue;
+            }
             assert!(bytes < stop / 2);
             if n <= MAX_SPARSE_EXTENTS {
                 assert_eq!(spans.len(), n);
@@ -596,13 +647,11 @@ mod tests {
         }
         // Tight budgets force some probes to skip over several blocks.
         // Reading the returned spans must still reproduce every byte.
-        let stop = 18 * stride + 1;
+        let stop = leading + 18 * stride + 1;
         let mut expected = vec![0; (stop - offset) as usize];
         file.read_exact_at(&mut expected, offset).unwrap();
         for limit in [1, 2, 3, 5, 7] {
-            let ExtentScan::Sparse(spans) =
-                collect_data_extents(&file, offset, stop, limit, &mut (0..0)).unwrap()
-            else {
+            let ExtentScan::Sparse(spans) = scan(stop, limit) else {
                 panic!("lost the leading hole with a budget of {limit}");
             };
             assert!(spans.len() <= limit);
@@ -620,6 +669,10 @@ mod tests {
 
     #[test]
     fn joining_data_spans_keeps_the_largest_gaps_and_all_data() {
+        let mut touching = vec![(0, 4), (4, 6), (10, 12)];
+        join_short_gaps(&mut touching, 2);
+        assert_eq!(touching, [(0, 6), (10, 12)]);
+
         let original = [(3, 6), (7, 8), (108, 113), (115, 118), (128, 137)];
         for (limit, want) in [
             (1, vec![(3, 137)]),
