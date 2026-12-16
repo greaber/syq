@@ -87,6 +87,9 @@ static NEXT_COMPARE_BATCH: AtomicU64 = AtomicU64::new(1);
 const STREAM_BUFFER_BYTES: u64 = crate::proto::MAX_DIFFERING_FILE_BYTES;
 /// Limit each side of the pipeline, including the bytes queued by TCP.
 const COMPACT_STREAM_BYTES: u64 = 12 * COMPACT_PATCH_BYTES;
+/// If even one compact worker exceeds the estimate, halve the usual
+/// allowance for a download. Large whole files can use separate reads.
+const MINIMUM_DOWNLOAD_BYTES: u64 = STREAM_BUFFER_BYTES / 2;
 /// Most piece data a worker reads ahead from a remote source once sixteen
 /// reads await replies (and never more than `STREAM_BUFFER_BYTES`): enough
 /// for scattered single-block pieces to fill a long link, while what waits
@@ -118,6 +121,58 @@ pub(super) fn stream_window(queue: usize) -> usize {
     queue
         .saturating_sub(OWED_REPLIES)
         .max(queue.min(COMPARE_WINDOW))
+}
+
+/// Number of whole-file replies a compact worker can have in flight,
+/// including changed data still awaiting publication. A single reply
+/// may use up to 1.5 times the target. Round up on some groups and
+/// down on others, so one byte above half the target doesn't halve
+/// the window. Reserving room for one more group keeps the rounded
+/// peak within 1.5 times the target, with room for at least one reply.
+fn compact_reply_slots(largest: u64, group: usize, limit: u64) -> usize {
+    debug_assert!((1..=limit + limit / 2).contains(&largest));
+    let target = (limit + limit / 2 - largest).min(limit).max(largest);
+    // Difference between successive rounded totals. Group numbers are
+    // positions within a single batch.
+    let total = |n: u64| (n * target + largest / 2) / largest;
+    (total(group as u64 + 1) - total(group as u64)) as usize
+}
+
+#[test]
+fn compact_reply_width_is_bounded_and_gradual_at_whole_group_sizes() {
+    // At 8 MiB + 1 the worker should usually still send two. At
+    // 10 MiB it can overlap a second reply on some groups.
+    let mib = 1 << 20;
+    let slots = |size| {
+        (0..100)
+            .map(|i| compact_reply_slots(size, i, STREAM_BUFFER_BYTES))
+            .sum::<usize>()
+    };
+    for n in [2, 3, 4] {
+        let size = STREAM_BUFFER_BYTES / n;
+        for near in [size - 1, size, size + 1] {
+            assert_eq!(slots(near), n as usize * 100);
+        }
+    }
+    assert_eq!(slots(10 * mib), 140);
+    for size in [12 * mib - 1, 12 * mib, 12 * mib + 1, 16 * mib] {
+        assert_eq!(slots(size), 100);
+    }
+    for (limit, largest) in [
+        (MINIMUM_DOWNLOAD_BYTES, COMPACT_STREAM_BYTES),
+        (STREAM_BUFFER_BYTES, STREAM_BUFFER_BYTES),
+    ] {
+        for size in (mib..=largest).step_by(64 << 10) {
+            for group in 0..100 {
+                let count = compact_reply_slots(size, group, limit) as u64;
+                assert!(count >= 1);
+                assert!(count * size <= limit + limit / 2);
+            }
+        }
+        for size in [limit / 2 - 1, limit / 2, limit / 2 + 1] {
+            assert_eq!(compact_reply_slots(size, 0, limit), 2);
+        }
+    }
 }
 
 /// Files and source bytes per group.
@@ -297,6 +352,8 @@ struct Group {
     files: Vec<usize>,
     /// Files sent to be read.
     reads: Vec<PendingRead>,
+    /// Most file data the outstanding read can return.
+    read_bytes: u64,
     /// Files sent to be published, and the bytes sent and reused.
     published: Vec<(usize, u64, u64)>,
     /// Changed bytes carried by this group's publication request.
@@ -304,6 +361,20 @@ struct Group {
 }
 
 impl Worker {
+    /// Only automatic whole-file comparisons on approved downloads can
+    /// ask for hashes ahead of separate payload reads. All other paths
+    /// keep the previous single-charge and in-place comparison rules.
+    pub(super) fn whole_reply_limit(&self) -> u64 {
+        if self.minimum_download_buffers() && self.overlaps_source_hashes() {
+            // A whole-file reply replaces both reads and read-ahead.
+            // Keep up to one compact stream inline before switching to
+            // separate reads with a smaller window on each side.
+            COMPACT_STREAM_BYTES
+        } else {
+            STREAM_BUFFER_BYTES
+        }
+    }
+
     /// An explicit comparison block size applies here too.
     pub(super) fn patch_block(&self) -> u64 {
         if self.opts.block_explicit || self.opts.tuning.comparison_block_size.is_some() {
@@ -334,7 +405,8 @@ impl Worker {
     /// An approved source charges the entire comparison. An approved
     /// receiver accepts in-place updates only in the original group.
     /// Keep a full patch in one reply for either, and for older helpers.
-    /// A large reply of this kind runs by itself (see `compare_small_files`).
+    /// Compact whole-file downloads bound these replies separately from
+    /// the hash requests (see `compare_small_files`).
     fn compact_reads(&self) -> bool {
         (self.compact_windows || self.automatic_upload())
             && crate::identity::supports_capacity()
@@ -358,7 +430,7 @@ impl Worker {
         let inline = if self.compact_reads() {
             COMPACT_PATCH_BYTES
         } else {
-            crate::proto::MAX_DIFFERING_FILE_BYTES
+            self.whole_reply_limit()
         };
         (self.opts.restricted_source && (job.entry.size > inline || self.compare_only(job)))
             || (job.inplace && job.entry.size > inline && !self.hashes_destination(job))
@@ -401,9 +473,9 @@ impl Worker {
         // groups to keep the pipeline full: two windows of them.
         // New files queue just a layout. Their bytes are bounded by the
         // stream's credits, independently of the size of comparison replies.
-        let hash_only = self.overlaps_source_hashes()
-            && !first.inplace
-            && first.entry.size > crate::proto::MAX_DIFFERING_FILE_BYTES;
+        let inline = self.whole_reply_limit();
+        let hash_only =
+            self.overlaps_source_hashes() && !first.inplace && first.entry.size > inline;
         let target = if hash_only {
             target.min(COMPARE_WINDOW)
         } else {
@@ -415,6 +487,12 @@ impl Worker {
             max_file * COMPARE_WINDOW as u64
         } else if first.dst_entry.is_none() {
             COMPARE_GROUP_BYTES * 2 * COMPARE_WINDOW as u64
+        } else if self.compact_windows && self.overlaps_source_hashes() {
+            // A file larger than the compact group forms a group on its
+            // own. Keep two windows of these jobs available too. Only
+            // the requests admitted below can bring back file contents.
+            let groups = 2 * crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH as u64;
+            (group_bytes * 2 * COMPARE_WINDOW as u64).max(first.entry.size.min(inline) * groups)
         } else {
             group_bytes * 2 * COMPARE_WINDOW as u64
         };
@@ -428,9 +506,7 @@ impl Worker {
         let (batch, others): (Vec<usize>, Vec<usize>) = batch.into_iter().partition(|&i| {
             i == idx
                 || (self.compare_candidate(i)
-                    && (!hash_only
-                        || self.sched.jobs.lock().unwrap()[i].entry.size
-                            > crate::proto::MAX_DIFFERING_FILE_BYTES))
+                    && (!hash_only || self.sched.jobs.lock().unwrap()[i].entry.size > inline))
         });
         for i in others {
             self.sched.return_unstarted(Item::File(i));
@@ -573,9 +649,11 @@ impl Worker {
             .dst
             .reply_queue()
             .map_or(COMPARE_WINDOW, |queue| queue.min(COMPARE_WINDOW));
+        let compact_download = self.compact_windows && self.overlaps_source_hashes();
         let window = if !self.compact_windows {
             window
-        } else if !self.compact_reads()
+        } else if !compact_download
+            && !self.compact_reads()
             && jobs.iter().any(|job| job.entry.size > COMPACT_PATCH_BYTES)
         {
             // The original reply can contain up to 16 MiB. Keep a single
@@ -585,14 +663,20 @@ impl Worker {
             window.min(crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH)
         };
         let mut source_queue = self.src.reply_queue().unwrap_or(1);
-        if self.opts.restricted_source && !self.opts.reuses_blocks() {
+        let reply_target = if self.minimum_download_buffers() {
+            MINIMUM_DOWNLOAD_BYTES
+        } else {
+            STREAM_BUFFER_BYTES
+        };
+        if !compact_download && self.opts.restricted_source && !self.opts.reuses_blocks() {
             // Every changed file can arrive with its comparison, even
             // under --whole-file. Allow two full replies while other
             // groups can still hash or publish their destinations.
-            let largest = jobs.iter().fold(group_bytes, |size, job| {
-                size.max(job.entry.size.min(STREAM_BUFFER_BYTES))
-            });
-            source_queue = source_queue.min((2 * STREAM_BUFFER_BYTES / largest) as usize);
+            let limit = self.whole_reply_limit();
+            let largest = jobs
+                .iter()
+                .fold(group_bytes, |size, job| size.max(job.entry.size.min(limit)));
+            source_queue = source_queue.min((2 * limit / largest) as usize);
         }
         let compare_batch = NEXT_COMPARE_BATCH.fetch_add(1, Relaxed);
         let mut groups: Vec<Group> = Vec::new();
@@ -604,8 +688,9 @@ impl Worker {
         let mut writes = ChangedWrites::default();
         // Reads waiting for the source to owe fewer replies.
         let mut waiting: std::collections::VecDeque<(usize, Request)> = Default::default();
-        let mut source = std::collections::VecDeque::new();
-        let mut destination = std::collections::VecDeque::new();
+        type Pending = std::collections::VecDeque<(usize, Stage, std::time::Instant)>;
+        let mut source = Pending::new();
+        let mut destination = Pending::new();
         let result = (|| -> Result<()> {
             loop {
                 // Once the copy is aborted, the groups in flight send nothing
@@ -614,9 +699,31 @@ impl Worker {
                     return Ok(());
                 }
                 while source.len() < source_queue && writes.has_room() {
-                    let Some((group, request)) = waiting.pop_front() else {
+                    let Some(&(next, _)) = waiting.front() else {
                         break;
                     };
+                    if compact_download {
+                        // Only the current window matters. Once a large
+                        // file is acknowledged, small siblings can use
+                        // all four slots again. Hashes hold no payload.
+                        let mut largest = groups[next].read_bytes.max(group_bytes);
+                        let mut pending = source.len();
+                        for &(index, ..) in &source {
+                            largest = largest.max(groups[index].read_bytes);
+                        }
+                        for &(index, stage, _) in &destination {
+                            let bytes = groups[index].inline_bytes;
+                            if matches!(stage, Stage::Patch) && bytes > 0 {
+                                pending += 1;
+                                largest = largest.max(bytes);
+                            }
+                        }
+                        let first = source.front().map_or(next, |&(index, ..)| index);
+                        if pending >= compact_reply_slots(largest, first, reply_target) {
+                            break;
+                        }
+                    }
+                    let (group, request) = waiting.pop_front().unwrap();
                     self.src.send(request)?;
                     source.push_back((group, Stage::Read, std::time::Instant::now()));
                 }
@@ -732,7 +839,7 @@ impl Worker {
         // outstanding in wire order, keeping what they decided; a transport
         // error ends the drain.
         let drain = |connection: &mut Box<dyn Conn>,
-                     pending: std::collections::VecDeque<(usize, Stage, std::time::Instant)>,
+                     pending: Pending,
                      groups: &mut Vec<Group>,
                      outcomes: &mut Vec<Option<Compared>>|
          -> Result<()> {
@@ -952,7 +1059,9 @@ impl Worker {
         // buffer. Sent pieces await their acknowledgments within the
         // destination's reply queue and `UNACKNOWLEDGED_PIECE_BYTES`.
         let upload = self.upload_window();
-        let (buffer_limit, write_limit) = if jobs.iter().all(|job| job.dst_entry.is_none()) {
+        let (buffer_limit, write_limit) = if self.minimum_download_buffers() {
+            (MINIMUM_DOWNLOAD_BYTES, MINIMUM_DOWNLOAD_BYTES)
+        } else if jobs.iter().all(|job| job.dst_entry.is_none()) {
             (COMPACT_STREAM_BYTES, STREAM_BUFFER_BYTES)
         } else if self.compact_windows {
             (COMPACT_STREAM_BYTES, COMPACT_STREAM_BYTES)
@@ -1447,6 +1556,7 @@ impl Worker {
                         expected: expected.clone(),
                         compare_only,
                     });
+                    group.read_bytes += job.entry.size;
                     group.reads.push(PendingRead {
                         file: i,
                         expected,

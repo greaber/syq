@@ -315,6 +315,36 @@ fn direct_frame_passes_large_payload_to_transport_without_copying() {
 }
 
 #[test]
+fn differing_replies_keep_their_encoding_at_the_direct_write_boundary() {
+    let reply = |len| {
+        Ok(DifferingBlocks {
+            source: None,
+            matching: vec![false],
+            data: vec![7; len],
+            hash: [3; 32],
+        })
+    };
+    let mib = 1 << 20;
+    for (files, direct) in [
+        (vec![], false),
+        (vec![reply(mib - 1)], false),
+        (vec![reply(mib)], true),
+        (vec![reply(mib + 1)], true),
+        (vec![reply(mib), Err("file changed".into())], false),
+        (vec![reply(2 * mib), reply(0)], true),
+    ] {
+        let response = Response::DifferingBlocks(files);
+        assert_eq!(response.direct_payload(), direct);
+        let expected = raw_frame(&postcard::to_stdvec(&response).unwrap(), 0);
+        let mut frame = Vec::new();
+        FrameWriter::new(&mut frame, false)
+            .write_owned(response)
+            .unwrap();
+        assert!(frame == expected);
+    }
+}
+
+#[test]
 fn large_patches_are_written_directly_with_their_buffered_encoding() {
     // A patch batch with at least 1 MiB of data per patch passes its data to
     // the transport as it is; a smaller one is encoded into a buffer first.

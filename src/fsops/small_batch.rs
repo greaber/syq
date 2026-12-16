@@ -972,23 +972,36 @@ impl FsOps {
         let chunk = chunk_blocks(block) as u64 * block;
         let mut hashes = Vec::with_capacity(blocks);
         let mut off = 0;
-        while off < end {
-            let len = chunk.min(end - off) as usize;
-            if buffer.len() < len {
-                buffer.resize(len, 0);
+        'blocks: while off < end {
+            // Small blocks share a read. A block larger than the read
+            // buffer gets one incremental digest across all its reads.
+            let next = off + chunk.min(end - off);
+            let mut digest = (next - off > HASH_CHUNK_BYTES).then(|| algorithm.hasher());
+            while off < next {
+                let len = HASH_CHUNK_BYTES.min(next - off) as usize;
+                if buffer.len() < len {
+                    buffer.resize(len, 0);
+                }
+                if !self.observed_basis_read(&file, off, &mut buffer[..len])? {
+                    break 'blocks;
+                }
+                let _hash = self
+                    .operation
+                    .span(crate::transfer_observations::Stage::Hashing);
+                if let Some(h) = &mut digest {
+                    h.update(&buffer[..len]);
+                } else {
+                    hashes.extend(
+                        buffer[..len]
+                            .chunks(block as usize)
+                            .map(|bytes| algorithm.hash(bytes)),
+                    );
+                }
+                off += len as u64;
             }
-            if !self.observed_basis_read(&file, off, &mut buffer[..len])? {
-                break;
+            if let Some(h) = digest {
+                hashes.push(h.finalize());
             }
-            let _hash = self
-                .operation
-                .span(crate::transfer_observations::Stage::Hashing);
-            hashes.extend(
-                buffer[..len]
-                    .chunks(block as usize)
-                    .map(|bytes| algorithm.hash(bytes)),
-            );
-            off += len as u64;
         }
         Ok(ExistingHashes {
             fingerprint: Some(fingerprint),
@@ -2553,6 +2566,40 @@ mod tests {
             "macOS CI requires a TMPDIR that clones files"
         );
         cloned
+    }
+
+    #[test]
+    fn large_comparison_blocks_keep_one_chunk_of_scratch_space() {
+        use crate::hashing::HashAlgorithm;
+        let temporary = crate::test_support::tempdir().unwrap();
+        let directory = temporary.path();
+        let block = 2 * HASH_CHUNK_BYTES;
+        let bytes: Vec<_> = (0..block + HASH_CHUNK_BYTES + 1)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(directory.join("file"), &bytes).unwrap();
+        for algorithm in [
+            HashAlgorithm::Blake3,
+            HashAlgorithm::Sha256,
+            HashAlgorithm::Md5,
+            HashAlgorithm::Xxh3,
+        ] {
+            let mut ops = receiver(directory);
+            ops.hash_policy.algorithm = algorithm;
+            let read = ExistingRead {
+                path: b"file".to_vec(),
+                len: bytes.len() as u64,
+                condition: TargetCondition::Any,
+            };
+            let mut scratch = Vec::new();
+            let existing = ops.hash_existing(block, &read, &mut scratch).unwrap();
+            let expected: Vec<_> = bytes
+                .chunks(block as usize)
+                .map(|b| algorithm.hash(b))
+                .collect();
+            assert_eq!(existing.hashes, expected);
+            assert!(scratch.len() <= HASH_CHUNK_BYTES as usize);
+        }
     }
 
     #[test]

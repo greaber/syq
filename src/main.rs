@@ -104,21 +104,72 @@ mod version_is;
 mod wire_budget;
 mod write_gate;
 
-/// Keep multi-megabyte block buffers in the heap instead of mmap/munmap-ing
-/// each one: page faults and TLB shootdowns across many threads otherwise
-/// dominate at high throughput.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn tune_allocator() {
+fn copy_process(argv: &[std::ffi::OsString]) -> bool {
+    match argv.get(1).and_then(|arg| arg.to_str()) {
+        Some(cmd @ ("cp" | "rsync" | "mv")) => match argv.get(2).and_then(|arg| arg.to_str()) {
+            Some("--help" | "--help-all") => false,
+            Some("-h") => cmd == "rsync",
+            _ => true,
+        },
+        Some(
+            "--server" | "--restricted-receiver" | "--receive-service" | "--receive-successor",
+        ) => true,
+        _ => false,
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[test]
+fn rsync_human_readable_still_gets_the_copy_heap_settings() {
+    let copying = |cmd: &str, flag: &str| {
+        copy_process(&[
+            "syq".into(),
+            std::ffi::OsString::from(cmd),
+            std::ffi::OsString::from(flag),
+        ])
+    };
+    assert!(copying("rsync", "-h"));
+    assert!(!copying("rsync", "--help"));
+    assert!(!copying("cp", "-h"));
+}
+
+/// Tune glibc once, before starting threads. Changing the heap padding
+/// later cannot reliably give back space acquired during startup.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_allocator(argv: &[std::ffi::OsString]) {
+    // Only copy commands and helpers need an early memory sample.
+    // Worker admission takes a fresh reading when the transfer starts.
+    let copying = copy_process(argv);
+    let heap = resources::Capacity::heap_settings(copying);
     unsafe {
-        // glibc caps this at 32 MiB; larger values are rejected.
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 32 << 20);
-        libc::mallopt(libc::M_TRIM_THRESHOLD, 1 << 30);
-        libc::mallopt(libc::M_TOP_PAD, 64 << 20);
+        // glibc caps the mapping threshold at 32 MiB.
+        libc::mallopt(libc::M_MMAP_THRESHOLD, heap.map);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, heap.trim);
+        libc::mallopt(libc::M_TOP_PAD, heap.pad);
+    }
+    if let Some(arenas) = heap.arenas {
+        // Keep explicit choices. Never use memory headroom to give a
+        // small machine more arenas than its processors call for.
+        if std::env::var_os("MALLOC_ARENA_MAX").is_some()
+            || std::env::var_os("GLIBC_TUNABLES").is_some_and(|s| {
+                s.as_encoded_bytes()
+                    .split(|b| *b == b':')
+                    .any(|k| k.starts_with(b"glibc.malloc.arena_max="))
+            })
+        {
+            return;
+        }
+        unsafe {
+            let cpus = libc::sysconf(libc::_SC_NPROCESSORS_ONLN).max(1);
+            let limit = libc::c_long::from(arenas).min(cpus.saturating_mul(2));
+            libc::mallopt(libc::M_ARENA_MAX, limit as i32);
+        }
     }
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn tune_allocator() {}
+fn tune_allocator(_: &[std::ffi::OsString]) {}
 
 /// Many workers each keep a few files open; the default soft limit (1024 on
 /// Linux, 256 on macOS) is too small for -j32, so use whatever the hard limit
@@ -221,7 +272,6 @@ fn run() {
         }
     };
     let environment_options = cli::EnvironmentOptions::take_from_environment();
-    tune_allocator();
     raise_nofile();
     fsops::capture_process_umask();
     let mut argv = match destination::handoff::enter(argv) {
@@ -230,6 +280,7 @@ fn run() {
             crate::output::exit_on_error(&error, 1, "syq");
         }
     };
+    tune_allocator(&argv);
     if argv.get(1).and_then(|arg| arg.to_str()) == Some("help") {
         if let Err(error) = help::show_topic(&argv[2..]) {
             crate::output::exit_on_error(&error, 2, "syq");
