@@ -110,9 +110,9 @@ pub fn hash_response_window(block: u64) -> u64 {
 /// batch (`patch_batch_fits`).
 pub const MAX_PATCH_FILE_BYTES: u64 = MAX_READ_BYTES;
 
-/// Data per patch from which an uncompressed `PatchSmallBatch` is written
-/// without first encoding it into a buffer.
-const DIRECT_PATCH_BYTES: usize = 1 << 20;
+/// Minimum data per patch, or in one sparse extent, to skip the
+/// intermediate frame buffer when compression is off.
+const DIRECT_PAYLOAD_BYTES: usize = 1 << 20;
 
 /// Most differing data `ReadDifferingBatch` returns for one file, so that
 /// neither the source nor the patch it feeds holds more of one file. A file
@@ -2464,6 +2464,12 @@ pub trait SizeHint {
     }
 }
 
+// Even a very fragmented range can contain one large span of data.
+// Write it directly, but keep buffering ranges made of small pieces.
+fn direct_sparse_payload(extents: &[SparseExtent]) -> bool {
+    extents.iter().any(|e| e.data.len() >= DIRECT_PAYLOAD_BYTES)
+}
+
 impl SizeHint for Request {
     fn recycle_frames() -> bool {
         true
@@ -2476,12 +2482,13 @@ impl SizeHint for Request {
     fn direct_payload(&self) -> bool {
         match self {
             Request::WriteRange { .. } | Request::PatchData { .. } => true,
+            Request::WriteSparseRange { extents, .. } => direct_sparse_payload(extents),
             // Patches whose data dwarfs their metadata: a second pass over
             // the metadata costs less than copying the data into a buffer.
             Request::PatchSmallBatch(patches) => {
                 !patches.is_empty()
                     && patches.iter().map(|patch| patch.data.len()).sum::<usize>()
-                        >= patches.len() * DIRECT_PATCH_BYTES
+                        >= patches.len() * DIRECT_PAYLOAD_BYTES
             }
             _ => false,
         }
@@ -2618,6 +2625,7 @@ impl SizeHint for Response {
     fn direct_payload(&self) -> bool {
         match self {
             Response::Block { .. } => true,
+            Response::SparseBlock { extents, .. } => direct_sparse_payload(extents),
             // The same threshold as PatchSmallBatch avoids a second
             // payload buffer on the source of a large comparison.
             Response::DifferingBlocks(files) => {
@@ -2627,7 +2635,7 @@ impl SizeHint for Response {
                         .flatten()
                         .map(|file| file.data.len())
                         .sum::<usize>()
-                        >= files.len() * DIRECT_PATCH_BYTES
+                        >= files.len() * DIRECT_PAYLOAD_BYTES
             }
             _ => false,
         }

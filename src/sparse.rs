@@ -215,21 +215,61 @@ fn write_zeros_at(file: &File, mut offset: u64, mut remaining: u64) -> io::Resul
 pub(crate) enum HoleWrite {
     Punch,
     #[cfg(target_os = "linux")]
-    AllocateZeros,
+    AllocateZeros {
+        xfs: bool,
+    },
     WriteZeros,
+}
+
+// XFS zero-range calls between short writes can cost more than writing
+// the zeros. For gaps of one to four chunks, increase the share of
+// zero-range calls gradually. Carry the remainder across a request so a
+// small size change in a repeated gap does not switch every operation.
+#[cfg(target_os = "linux")]
+const XFS_TRANSITION: u64 = 3 * ZERO_CHUNK_BYTES as u64;
+
+#[cfg(target_os = "linux")]
+fn xfs_write_zeros(len: u64, remainder: &mut u64) -> bool {
+    const CHUNK: u64 = ZERO_CHUNK_BYTES as u64;
+    if len >= CHUNK + XFS_TRANSITION {
+        return false;
+    }
+    *remainder += len.saturating_sub(CHUNK);
+    if *remainder < XFS_TRANSITION {
+        true
+    } else {
+        *remainder -= XFS_TRANSITION;
+        false
+    }
 }
 
 impl HoleWrite {
     pub(crate) fn dense(_file: &File) -> Self {
         #[cfg(target_os = "linux")]
-        if crate::fsops::can_allocate_zero_range(_file) {
-            return Self::AllocateZeros;
+        if let Some(kind) = crate::fsops::zero_range_file_system(_file) {
+            return Self::AllocateZeros {
+                xfs: kind == syq_rooted::fs_caps::XFS_SUPER_MAGIC,
+            };
         }
         Self::WriteZeros
     }
+
+    pub(crate) fn writer(self, file: &File) -> impl FnMut(u64, u64) -> io::Result<()> + '_ {
+        #[cfg(target_os = "linux")]
+        let mut remainder = XFS_TRANSITION / 2;
+        move |offset, len| {
+            #[cfg(target_os = "linux")]
+            if matches!(self, Self::AllocateZeros { xfs: true })
+                && xfs_write_zeros(len, &mut remainder)
+            {
+                return write_hole_at(file, offset, len, Self::WriteZeros);
+            }
+            write_hole_at(file, offset, len, self)
+        }
+    }
 }
 
-pub(crate) fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Result<()> {
+fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Result<()> {
     let end = offset
         .checked_add(len)
         .filter(|end| *end <= i64::MAX as u64)
@@ -240,7 +280,7 @@ pub(crate) fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite)
     match mode {
         HoleWrite::WriteZeros => return write_zeros_at(file, offset, len),
         #[cfg(target_os = "linux")]
-        HoleWrite::AllocateZeros => {
+        HoleWrite::AllocateZeros { .. } => {
             // ZERO_RANGE allocates holes, clears old in-place bytes, and grows
             // EOF if needed. Ordinary preallocation alone cannot clear data.
             return match crate::fsops::fallocate_at(
@@ -812,6 +852,62 @@ mod tests {
             collect_data_extents(&dense, 0, 256 * 1024, MAX_SPARSE_EXTENTS, &mut (0..0)).unwrap(),
             ExtentScan::Dense
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repeated_xfs_gaps_change_one_operation_at_a_time() {
+        let c = ZERO_CHUNK_BYTES as u64;
+        let allocations = |len| {
+            let mut remainder = XFS_TRANSITION / 2;
+            (0..256)
+                .filter(|_| !xfs_write_zeros(len, &mut remainder))
+                .count()
+        };
+        for size in [0, c - 1, c, c + 1] {
+            assert_eq!(allocations(size), 0);
+        }
+        for size in [4 * c - 1, 4 * c, 4 * c + 1, u64::MAX] {
+            assert_eq!(allocations(size), 256);
+        }
+        for n in 0..=256 {
+            let size = c + n * XFS_TRANSITION / 256;
+            assert_eq!(allocations(size), n as usize);
+        }
+    }
+
+    #[test]
+    fn dense_gap_writes_preserve_neighbors_at_zero_write_boundaries() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(directory.path().join("gaps"))
+            .unwrap();
+        let mut write_gap = HoleWrite::dense(&file).writer(&file);
+        for size in [
+            ZEROS.len() - 1,
+            ZEROS.len(),
+            ZEROS.len() + 1,
+            4 * ZEROS.len() - 1,
+            4 * ZEROS.len(),
+            4 * ZEROS.len() + 1,
+        ] {
+            for start in [0, 7, 4096] {
+                let mut expected = vec![0x5a; start + size + 8];
+                set_len(&file, 0).unwrap();
+                file.write_all_at(&expected, 0).unwrap();
+                write_gap(start as u64, size as u64).unwrap();
+                expected[start..start + size].fill(0);
+                assert!(std::fs::read(directory.path().join("gaps")).unwrap() == expected);
+
+                set_len(&file, start as u64).unwrap();
+                write_gap(start as u64, size as u64).unwrap();
+                expected.truncate(start + size);
+                assert!(std::fs::read(directory.path().join("gaps")).unwrap() == expected);
+            }
+        }
     }
 
     #[test]

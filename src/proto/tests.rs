@@ -315,6 +315,53 @@ fn direct_frame_passes_large_payload_to_transport_without_copying() {
 }
 
 #[test]
+fn sparse_payloads_keep_their_encoding_at_the_direct_write_boundary() {
+    fn check(message: impl Serialize + SizeHint, direct: bool) {
+        assert_eq!(message.direct_payload(), direct);
+        let expected = raw_frame(&postcard::to_stdvec(&message).unwrap(), 0);
+        let mut frame = Vec::new();
+        FrameWriter::new(&mut frame, false)
+            .write_owned(message)
+            .unwrap();
+        assert!(frame == expected);
+    }
+    let mib = 1 << 20;
+    for count in [1, 2, 256] {
+        for large in [mib - 1, mib, mib + 1, 2 * mib] {
+            let extents = (0..count)
+                .map(|idx| SparseExtent {
+                    off: (idx * 8192) as u32,
+                    data: vec![idx as u8; if idx + 1 == count { large } else { 4096 }],
+                })
+                .collect::<Vec<_>>();
+            let len = ((count - 1) * 8192 + large + 4096) as u32;
+            check(
+                Response::SparseBlock {
+                    off: 8192,
+                    len,
+                    hash: [19; 32],
+                    extents: extents.clone(),
+                },
+                large >= mib,
+            );
+            check(
+                Request::WriteSparseRange {
+                    path: b"out".to_vec(),
+                    inplace: false,
+                    copy_id: [4; 16],
+                    attempt: 1,
+                    off: 8192,
+                    len,
+                    hash: [19; 32],
+                    extents,
+                },
+                large >= mib,
+            );
+        }
+    }
+}
+
+#[test]
 fn differing_replies_keep_their_encoding_at_the_direct_write_boundary() {
     let reply = |len| {
         Ok(DifferingBlocks {
