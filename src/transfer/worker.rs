@@ -1774,10 +1774,13 @@ impl Worker {
         }
         while let Some((i, reply)) = pending.pop_front() {
             let mut hash = Some(reply);
-            let handled = if self.sched.is_aborted() {
+            let handled = if self.sched.is_aborted() || self.hands_back_ranges() {
                 self.sched.return_unstarted(Item::File(i));
                 Ok(())
             } else {
+                // A worker can retire or another can join while earlier
+                // files are being handled. Each file has its own data window.
+                self.select_windows();
                 self.handle_with_hash(i, &mut hash)
                     .or_else(|e| self.file_error(i, e))
             };
@@ -1805,6 +1808,8 @@ impl Worker {
     ) -> Result<()> {
         /// How the file is completed once planned.
         enum Plan {
+            /// A peer can take this known difference before staging starts.
+            RequeueDifference,
             /// These ranges are sent, and then the staged or in-place file
             /// still needs `Finalize`.
             Send(Vec<(u64, u64)>),
@@ -2075,10 +2080,19 @@ impl Worker {
                     // Same-host files were probed before the copy decision;
                     // remote copies and empty files compare here.
                     if !known_different {
+                        let prefetched = hash.is_some();
                         let diff = self.diff_final_with_hash(&job, hash)?;
                         if diff.ranges.is_empty() && diff.held_len == Some(size) {
                             self.finish_matched_basis(idx, &job)?;
                             return Ok(Plan::Matched);
+                        }
+                        // A data read here would queue behind the remaining
+                        // source hashes while the destination is idle. Let
+                        // any worker take the replacement, including this
+                        // one after the window drains. A whole-file copy
+                        // needs no blocks from the held basis.
+                        if prefetched {
+                            return Ok(Plan::RequeueDifference);
                         }
                     }
                     let prepared = self.prepare_file(idx, &job, true)?;
@@ -2121,6 +2135,11 @@ impl Worker {
             }
         };
         let (ranges, matched) = match plan {
+            Plan::RequeueDifference => {
+                self.sched.jobs.lock().unwrap()[idx].compared = true;
+                self.sched.requeue_probed(idx);
+                return Ok(());
+            }
             Plan::Send(ranges) => (ranges, false),
             Plan::Matched => (Vec::new(), true),
             Plan::Linked => {

@@ -207,9 +207,7 @@ syq cp --srcs-in source --to server --into destination \
 ```
 
 With `--compare hash`, syq still checks whether the contents match before
-copying a file. On a download from an approved source, syq can request
-hashes for several files together to save round trips. It requests the
-contents of a changed file separately when the file exceeds 16 MiB.
+copying a file.
 
 In `syq rsync`, `-W` (`--whole-file`) selects `whole-file` and `--no-W`
 selects `aligned-block`. S3 and descriptor copies don't accept the option. See
