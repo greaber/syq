@@ -832,7 +832,7 @@ mod tests {
         assert!(extents
             .iter()
             .any(|&(s, e)| s <= 1024 * 1024 && e >= 1024 * 1024 + 65_536));
-        // Exceeding max_extents falls back cleanly to dense read.
+        // A zero span budget still requires a dense read.
         assert_eq!(
             collect_data_extents(&file, 0, len, 0, &mut (0..0)).unwrap(),
             ExtentScan::Dense
@@ -878,7 +878,7 @@ mod tests {
 
     #[test]
     fn dense_gap_writes_preserve_neighbors_at_zero_write_boundaries() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_support::tempdir().unwrap();
         let file = File::options()
             .create_new(true)
             .read(true)
