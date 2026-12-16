@@ -15,6 +15,30 @@
 //! when the normal batch path verifies and applies the complete update.
 use super::*;
 
+/// A receiver with little memory can stall on the next file while the
+/// kernel writes a backlog of dirty pages. Start that work on completed
+/// files without requesting a flush to durable storage.
+#[cfg(target_os = "linux")]
+fn start_writeback(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the borrowed descriptor stays open for this call. Zero
+    // offset and length select all data through the current end of file.
+    let result =
+        unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+    if result != 0 {
+        // This is an optional hint. Surface actual storage failures, but
+        // allow a kernel or filesystem without support for this operation.
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::EIO | libc::ENOSPC | libc::EDQUOT)
+        ) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 /// Bytes of reused blocks read, checked and written at once when a stage is
 /// not seeded from the file it replaces.
 const REUSED_RUN_BYTES: u64 = 1 << 20;
@@ -30,6 +54,8 @@ pub(in crate::fsops) struct PatchStream {
     received: u64,
     /// For a new file only, the copy that may resume a dropped connection.
     streaming: Option<stages::Streaming>,
+    #[cfg(target_os = "linux")]
+    prompt_writeback: bool,
     stage: Option<SmallStage>,
     /// The file whose blocks are reused.
     old: Option<File>,
@@ -202,6 +228,8 @@ impl FsOps {
             data_len,
             received: 0,
             streaming: None,
+            #[cfg(target_os = "linux")]
+            prompt_writeback: false,
             stage: None,
             old: None,
             seeded: false,
@@ -310,7 +338,13 @@ impl FsOps {
         // exclusive stage already starts empty.
         if resumable {
             #[cfg(target_os = "linux")]
-            reserve_stream_space(&stage.file, stage.created.dev(), patch.len)?;
+            {
+                let key = file_system_key(&stage.file, stage.created.dev());
+                let traits = file_system_traits(&stage.file, key);
+                reserve_stream_space(&stage.file, traits, patch.len)?;
+                stream.prompt_writeback = traits.file_system_type == fs_caps::XFS_SUPER_MAGIC
+                    && crate::resources::Capacity::prompt_writeback();
+            }
         } else if !seeded {
             stage.file.set_len(0)?;
             self.preallocate_stage(stage, patch.len)?;
@@ -593,6 +627,10 @@ impl FsOps {
             .as_mut()
             .context("streamed patch has no stage")?;
         ensure_copy_length(&stage.file, stream.patch.len)?;
+        #[cfg(target_os = "linux")]
+        if stream.prompt_writeback {
+            start_writeback(&stage.file)?;
+        }
         check_written_file(
             &stage.target.root,
             Some(stage.created.dev()),

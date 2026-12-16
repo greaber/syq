@@ -5023,8 +5023,7 @@ pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits
 /// Reserve space before streaming a new file, but leave its logical length
 /// at the verified prefix that a reconnect can inspect.
 #[cfg(target_os = "linux")]
-pub(super) fn reserve_stream_space(file: &File, dev: u64, size: u64) -> Result<()> {
-    let traits = file_system_traits(file, file_system_key(file, dev));
+pub(super) fn reserve_stream_space(file: &File, traits: FileSystemTraits, size: u64) -> Result<()> {
     preallocate(file, size, traits, true)
 }
 

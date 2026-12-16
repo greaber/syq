@@ -94,10 +94,30 @@ impl Capacity {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub(crate) fn heap_settings(copy: bool) -> HeapSettings {
         if copy {
-            HeapSettings::for_memory(linux::memory())
+            HeapSettings::for_memory(Self::initial_memory())
         } else {
             HeapSettings::NORMAL
         }
+    }
+
+    // Share the process startup sample with the allocator on glibc.
+    // The per-copy admission estimate below must stay independent.
+    #[cfg(target_os = "linux")]
+    fn initial_memory() -> u64 {
+        static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *BYTES.get_or_init(linux::memory)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prompt_writeback() -> bool {
+        Self::needs_writeback(Self::initial_memory())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn needs_writeback(bytes: u64) -> bool {
+        // Use the same threshold as the compact heap setting. Both the
+        // coordinator and its local helper need space for buffers.
+        Self::estimate(bytes, u64::MAX).full_windows < 2
     }
 
     pub fn current() -> Self {
@@ -445,7 +465,6 @@ mod linux {
         headroom(bytes, hierarchy)
     }
 
-    #[cfg(target_env = "gnu")]
     pub(super) fn memory() -> u64 {
         let (bytes, hierarchy) = resources();
         limits(bytes, hierarchy, false).0
@@ -470,6 +489,25 @@ mod linux {
 mod tests {
     use super::*;
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn early_writeback_until_two_full_windows_fit() {
+        let two_full = (CONTROL_MIB + 2 * FULL_MIB as u64) * 2 * MIB;
+        for bytes in [
+            0,
+            ONE_COMPACT_WORKER - 1,
+            ONE_COMPACT_WORKER,
+            288 * MIB - 1,
+            288 * MIB,
+            288 * MIB + 1,
+            two_full - 1,
+        ] {
+            assert!(Capacity::needs_writeback(bytes));
+        }
+        for bytes in [two_full, two_full + 1, 4096 * MIB, u64::MAX] {
+            assert!(!Capacity::needs_writeback(bytes));
+        }
+    }
 
     #[test]
     fn one_worker_can_use_smaller_buffers_on_either_end() {
