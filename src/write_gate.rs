@@ -210,16 +210,12 @@ impl CachedFile {
                 .dense_holes
                 .get_or_init(|| crate::sparse::HoleWrite::dense(&self.file))
         };
+        let mut write_gap = hole_mode.writer(&self.file);
         let mut cursor = 0u64;
         for (index, extent) in extents.iter().enumerate() {
             let start = u64::from(extent.off);
             if start > cursor {
-                crate::sparse::write_hole_at(
-                    &self.file,
-                    offset + cursor,
-                    start - cursor,
-                    hole_mode,
-                )?;
+                write_gap(offset + cursor, start - cursor)?;
             }
             match &planned {
                 Some(plans) => plans[index].apply(&self.file)?,
@@ -228,7 +224,7 @@ impl CachedFile {
             cursor = start + extent.data.len() as u64;
         }
         if cursor < len {
-            crate::sparse::write_hole_at(&self.file, offset + cursor, len - cursor, hole_mode)?;
+            write_gap(offset + cursor, len - cursor)?;
         }
         Ok(())
     }

@@ -5077,15 +5077,15 @@ fn skip_nfs_preallocation(traits: FileSystemTraits) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn can_allocate_zero_range(file: &File) -> bool {
-    opened_file_system(file).is_ok_and(|(_, traits)| {
-        traits.file_system_type != 0
-            && !is_ntfs(traits.file_system_type)
-            && traits.file_system_type != 0x2fc1_2fc1 // ZFS_SUPER_MAGIC: ZERO_RANGE punches holes on OpenZFS
-            && traits.file_system_type != 0x794c_7630 // OVERLAYFS_SUPER_MAGIC: backing FS may be ZFS/NTFS
-            && !skip_nfs_preallocation(traits)
-            && !traits.uses_btrfs_compression(file)
-    })
+pub(crate) fn zero_range_file_system(file: &File) -> Option<u32> {
+    let (_, traits) = opened_file_system(file).ok()?;
+    let supported = traits.file_system_type != 0
+        && !is_ntfs(traits.file_system_type)
+        && traits.file_system_type != 0x2fc1_2fc1 // ZFS_SUPER_MAGIC: ZERO_RANGE punches holes on OpenZFS
+        && traits.file_system_type != 0x794c_7630 // OVERLAYFS_SUPER_MAGIC: backing FS may be ZFS/NTFS
+        && !skip_nfs_preallocation(traits)
+        && !traits.uses_btrfs_compression(file);
+    supported.then_some(traits.file_system_type)
 }
 
 #[cfg(target_os = "linux")]
