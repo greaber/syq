@@ -108,6 +108,8 @@ struct PipelineState {
     auto_small_size: Option<u64>,
     reject_small_puts: bool,
     immediate_batch_receipts: Option<Arc<crate::conn::BatchReceipts>>,
+    /// Generate the real source reply on send, with the usual queued delivery.
+    answer: Option<Box<dyn FnMut(Request) -> Response + Send>>,
     /// Answer `send_pending` as a remote connection does: its reply is read
     /// ahead of any later one and kept until taken.
     defers: bool,
@@ -354,7 +356,10 @@ impl Conn for PipelineConn {
             state.fail_send != Some(state.requests.len()),
             "injected send failure"
         );
-        if let Some(size) = state.auto_small_size {
+        if let Some(answer) = &mut state.answer {
+            let response = answer(request.clone());
+            state.replies.push_back(response);
+        } else if let Some(size) = state.auto_small_size {
             let response = match &request {
                 Request::ConfigureHashing(_) => {
                     assert_eq!(
@@ -6839,6 +6844,215 @@ fn an_approved_whole_file_hash_comparison_groups_files_within_one_charge() {
     assert_eq!(std::fs::metadata(unchanged).unwrap().ino(), inode);
     assert_eq!(progress.bytes_done.load(Relaxed), (192 << 10) + 1);
     assert_eq!(requests.load(Relaxed), 1);
+}
+
+#[test]
+fn matching_hashes_do_not_wait_for_rechecks_behind_the_window() {
+    // Model a full window without allocating the file contents.
+    let window = crate::transfer_tuning::COMPARE_WINDOW;
+    let size = 64 << 20;
+    let block = 4 << 20;
+    let sched = Arc::new(Sched::new(block, 32 << 20));
+    for n in 0..window {
+        let mut job = pipeline_job(format!("file{n}").as_bytes(), size);
+        job.compare_per_file = true;
+        job.dst_entry = Some(job.entry.to_entry());
+        sched.push_file(job);
+    }
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState {
+        defers: true,
+        answer: Some(Box::new(move |request| match request {
+            Request::HashBlocks { .. } => Response::Hashes(vec![[1; 32]; (size / block) as usize]),
+            Request::StatMany { paths, .. } => {
+                Response::Stats(vec![Some(pipeline_job(&paths[0], size).entry.to_entry())])
+            }
+            _ => panic!("a match should only need hashes and a recheck"),
+        })),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    opts.restricted_source = true;
+    opts.checksum = true;
+    opts.block = block;
+    opts.transfer_strategy = crate::cli::TransferStrategy::WholeFile;
+    worker
+        .batch_budget
+        .set_latency(std::time::Duration::from_millis(80));
+    let sent = src.clone();
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request| match request {
+            Request::Prepare { .. } => prepared_reply(),
+            Request::HashAndHold { .. } => {
+                // Waiting for any recheck would first drain the remaining
+                // source hashes while the destination is idle.
+                assert!(sent.lock().unwrap().received < window);
+                Response::HeldHashes {
+                    len: size,
+                    hashes: vec![[1; 32]; (size / block) as usize],
+                    refused: None,
+                }
+            }
+            Request::FinishBasis { .. } => Response::Ok,
+            _ => panic!("unexpected destination request"),
+        },
+        replies: Default::default(),
+    });
+    worker.process_item(sched.next()).unwrap();
+    worker.settle_publications(true).unwrap();
+    let state = src.lock().unwrap();
+    assert_eq!(state.received, 2 * window);
+    assert_eq!(state.max_pending, window);
+    assert!(state.deferred.is_empty() && state.arrived.is_empty());
+    assert!(sched.finished());
+}
+
+#[test]
+fn approved_whole_file_hashes_overlap_above_the_inline_limit() {
+    check_approved_hash_window(false);
+}
+
+#[test]
+fn approved_hash_window_returns_work_when_the_active_count_falls() {
+    check_approved_hash_window(true);
+}
+
+fn check_approved_hash_window(reduce_workers: bool) {
+    use std::os::unix::fs::MetadataExt;
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path();
+    let len = crate::proto::MAX_DIFFERING_FILE_BYTES as usize + 1;
+    // The first file differs. Its replacement must not consume any of the
+    // other files' queued checksums.
+    let mut files = vec![
+        ("edit", len, len - 1..len),
+        ("same", len, 0..0),
+        ("also-same", len, 0..0),
+    ];
+    if reduce_workers {
+        files.push(("last", len, 0..0));
+    }
+    let sched = differing_jobs(root, &files);
+    let unchanged = root.join("target/same");
+    let inode = std::fs::metadata(&unchanged).unwrap().ino();
+    let block = 4 << 20;
+    // The source allowance covers only the file whose contents changed.
+    let (reference, answer) =
+        crate::restricted::source::approved_file(&root.join("source"), len as u64, block);
+    for (i, (name, _, _)) in files.iter().enumerate() {
+        let path = reference.join(name.as_bytes()).unwrap();
+        sched.jobs.lock().unwrap()[i].edit_paths(|paths| paths.source = path);
+    }
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    worker.fast_batch_files = files.len();
+    if reduce_workers {
+        // Start on the per-file queue, after grouped inspection. The
+        // four files can supply two hashes to each of two active workers.
+        let mut jobs = sched.jobs.lock().unwrap();
+        for index in 0..files.len() {
+            jobs[index].compare_per_file = true;
+        }
+        worker.id = 1;
+        worker.gate = Gate::new(2);
+    }
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.capacity
+        .set(crate::resources::Capacity::estimate(128 << 20, u64::MAX))
+        .unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    opts.restricted_source = true;
+    opts.checksum = true;
+    opts.block = block;
+    opts.transfer_strategy = crate::cli::TransferStrategy::WholeFile;
+    opts.hash_policy.transfer_integrity = true;
+    let source = Arc::new(Mutex::new(PipelineState {
+        answer: Some(Box::new(answer)),
+        defers: true,
+        ..Default::default()
+    }));
+    worker.src = Box::new(PipelineConn(source.clone()));
+    let mut receiver = crate::fsops::FsOps::test_destination(&root.join("target"));
+    let sent = source.clone();
+    let expected = if reduce_workers { 2 } else { 3 };
+    let gate = worker.gate.clone();
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request: Request| {
+            if matches!(request, Request::HashAndHold { .. }) {
+                let state = sent.lock().unwrap();
+                // The first hash of the destination must overlap the
+                // source requests for the whole window.
+                assert!(state.requests[..expected]
+                    .iter()
+                    .all(|r| matches!(r, Request::HashBlocks { .. })));
+                if reduce_workers {
+                    gate.set_active(1);
+                }
+            }
+            receiver.handle(&request)
+        },
+        replies: Default::default(),
+    });
+    let progress = worker.progress.clone();
+    if reduce_workers {
+        worker.process_item(sched.next()).unwrap();
+        // The known difference is available to copy without a second
+        // comparison. The other file goes back without starting any data.
+        assert!(sched.jobs.lock().unwrap()[0].compared);
+        let state = source.lock().unwrap();
+        assert_eq!(state.requests.len(), 2);
+        assert!(state.deferred.is_empty() && state.arrived.is_empty());
+        drop(state);
+        assert!(worker.publications.is_empty());
+        worker.id = 0;
+    }
+    worker.run_inner().unwrap();
+    assert!(worker.publications.is_empty());
+    assert_eq!(progress.errors.load(Relaxed), 0);
+    assert!(sched.finished());
+    let state = source.lock().unwrap();
+    assert!(state.max_pending >= expected);
+    assert_eq!(state.received, state.requests.len());
+    assert!(state.deferred.is_empty() && state.arrived.is_empty());
+    let hashes = state
+        .requests
+        .iter()
+        .filter(|r| matches!(r, Request::HashBlocks { .. }))
+        .count();
+    // Only the unused hash returned to the scheduler is requested again.
+    assert_eq!(hashes, files.len() + usize::from(reduce_workers));
+    if !reduce_workers {
+        // This worker finishes comparing the other files before taking
+        // the queued replacement. Its data never waits behind their hashes.
+        let first_read = state
+            .requests
+            .iter()
+            .position(|request| {
+                matches!(request, Request::ReadRange { .. } | Request::ReadStream(_))
+            })
+            .unwrap();
+        assert_eq!(
+            state.requests[..first_read]
+                .iter()
+                .filter(|r| matches!(r, Request::StatMany { .. }))
+                .count(),
+            files.len() - 1
+        );
+    }
+    drop(state);
+    assert_eq!(std::fs::metadata(unchanged).unwrap().ino(), inode);
+    assert_eq!(progress.bytes_done.load(Relaxed), len as u64);
+    for (name, _, _) in files {
+        assert!(
+            std::fs::read(root.join("target").join(name)).unwrap()
+                == std::fs::read(root.join("source").join(name)).unwrap()
+        );
+    }
 }
 
 #[test]

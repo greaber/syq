@@ -1904,7 +1904,7 @@ impl Sched {
     /// being probed, like `Item::File`.
     #[cfg(test)]
     pub fn take_small(&self, max_size: u64, max_n: usize, max_bytes: u64) -> Vec<usize> {
-        self.take_small_group(None, max_size, max_n, max_bytes)
+        self.take_small_group(None, max_size, max_n, max_bytes, 1)
     }
 
     pub fn take_small_near(
@@ -1914,7 +1914,19 @@ impl Sched {
         max_n: usize,
         max_bytes: u64,
     ) -> Vec<usize> {
-        self.take_small_group(Some(first), max_size, max_n, max_bytes)
+        self.take_small_group(Some(first), max_size, max_n, max_bytes, 1)
+    }
+
+    /// Take additional files for this worker to hash. Bound both the
+    /// number of replies and the amount of source work sent ahead.
+    pub fn take_hash_peers(
+        &self,
+        first: usize,
+        active: usize,
+        max_n: usize,
+        max_bytes: u64,
+    ) -> Vec<usize> {
+        self.take_small_group(Some(first), max_bytes, max_n, max_bytes, active)
     }
 
     fn take_small_group(
@@ -1923,9 +1935,17 @@ impl Sched {
         max_size: u64,
         max_n: usize,
         max_bytes: u64,
+        active: usize,
     ) -> Vec<usize> {
         let mut g = self.inner.lock().unwrap();
         let files = &mut g.files;
+        // For hash look-ahead, leave each active worker an equal share.
+        // Count the file already claimed and choose under the queue lock.
+        let max_n = if active > 1 {
+            max_n.min(((files.len() + 1) / active).saturating_sub(1))
+        } else {
+            max_n
+        };
         let mut group = first.map(|idx| files.group_of[idx]);
         let mut out = Vec::new();
         let mut bytes = 0u64;

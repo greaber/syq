@@ -107,6 +107,18 @@ impl WorkBudget {
         )
     }
 
+    /// Source bytes to hash ahead of the current file when comparing
+    /// whole files. Payload for an early difference queues behind these
+    /// hashes. Keep that wait short on nearby links. Allow another 16 MiB
+    /// per millisecond of setup latency, from one group up to a window.
+    pub fn hash_lookahead_bytes(&self) -> u64 {
+        let group = crate::proto::MAX_PATCH_FILE_BYTES;
+        let window = crate::transfer_tuning::COMPARE_WINDOW as u64;
+        let bytes =
+            self.round_trip.as_micros() * u128::from(crate::proto::MAX_DIFFERING_FILE_BYTES) / 1000;
+        bytes.clamp(u128::from(group), u128::from(group * window)) as u64
+    }
+
     pub fn limit(&self) -> WorkSize {
         self.limit
     }
@@ -186,6 +198,27 @@ impl WorkBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_hash_lookahead_grows_with_latency_within_a_window() {
+        let mut budget = WorkBudget::default();
+        let mib = 1 << 20;
+        assert_eq!(budget.hash_lookahead_bytes(), 64 * mib);
+        for (micros, expected) in [
+            (3_999, 64 * mib),
+            (4_000, 64 * mib),
+            (4_001, 64 * mib + 16 * mib / 1_000),
+            (8_000, 128 * mib),
+            (63_999, 63_999 * 16 * mib / 1_000),
+            (64_000, 1024 * mib),
+            (64_001, 1024 * mib),
+        ] {
+            budget.set_latency(Duration::from_micros(micros));
+            assert_eq!(budget.hash_lookahead_bytes(), expected);
+        }
+        budget.set_latency(Duration::MAX);
+        assert_eq!(budget.hash_lookahead_bytes(), 1024 * mib);
+    }
 
     #[test]
     fn range_requests_shrink_and_recover_within_the_payload_ceiling() {

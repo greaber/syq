@@ -630,7 +630,9 @@ impl Worker {
                 }
                 let progress = self.progress.clone();
                 let _copying = progress.copying_interval();
-                if self.compare_candidate(idx) {
+                if self.look_ahead_hash(idx) {
+                    self.compare_whole_files(idx)?;
+                } else if self.compare_candidate(idx) {
                     self.compare_small_batch(idx)?;
                 } else if self.fast_eligible(idx) {
                     let first_bytes = self.job(idx).entry.size;
@@ -1681,9 +1683,133 @@ impl Worker {
         self.sched.jobs.lock().unwrap().snapshot(idx)
     }
 
+    /// Above the inline allowance, a whole-file checksum comparison on an
+    /// approved source needs hashes before requesting any of the contents.
+    /// The ordinary per-file path uses one source round trip for each file.
+    pub(super) fn overlaps_source_hashes(&self) -> bool {
+        self.opts.restricted_source
+            && self.opts.src_remote
+            && !self.opts.dst_remote
+            && !self.opts.same_host
+            && self.opts.checksum
+            && !self.opts.reuses_blocks()
+            && !self.opts.dry_run
+            && !self.opts.snapshots.enabled()
+            && !self.opts.inplace
+            && !self.opts.block_explicit
+            && !self.opts.protects_existing_contents()
+            && self.opts.tuning == Default::default()
+            && self.src.supports_request_pipelining()
+    }
+
+    fn look_ahead_hash(&self, idx: usize) -> bool {
+        if !self.overlaps_source_hashes() {
+            return false;
+        }
+        let jobs = self.sched.jobs.lock().unwrap();
+        let job = &jobs[idx];
+        // Preserve grouped inspection and its whole replacement fallback
+        // when a destination cannot be read. Larger files already go
+        // directly to the per-file comparison.
+        let per_file = job.compare_per_file
+            || (job.entry.size > self.compare_group_limits().0 && !self.inspects_destination(job));
+        per_file
+            && job.entry.size > crate::proto::MAX_DIFFERING_FILE_BYTES
+            && self.whole_file_hashes(job.entry.size)
+            && matches!(
+                job.target_condition,
+                TargetCondition::Any | TargetCondition::Matches { .. }
+            )
+            && !job.inplace
+            && !job.replace
+            && !job.compared
+            && job.attempt == 0
+            && !self.opts.has_expected_for(job)
+            && jobs
+                .destination(idx)
+                .is_some_and(|existing| self.compares_first(job, existing))
+    }
+
+    /// Keep a bounded window of source hashes in flight, then use the
+    /// normal per-file preparation, held destination and final source check.
+    /// Every file here has a regular probe claim, including the first.
+    fn compare_whole_files(&mut self, idx: usize) -> Result<()> {
+        let window = crate::transfer_tuning::COMPARE_WINDOW;
+        self.settle_setup_latency();
+        let budget = self.batch_budget.hash_lookahead_bytes();
+        // Include any checks still awaiting replies for earlier files.
+        let count = self
+            .src
+            .reply_queue()
+            .unwrap_or(window)
+            .min(window)
+            .saturating_sub(self.publications.len() + 1);
+        let mut files = vec![idx];
+        // The current file would be hashed even without look-ahead.
+        for other in self
+            .sched
+            .take_hash_peers(idx, self.gate.active(), count, budget)
+        {
+            if self.look_ahead_hash(other) {
+                files.push(other);
+            } else {
+                self.sched.return_unstarted(Item::File(other));
+            }
+        }
+        if files.len() == 1 {
+            return self.handle_file(idx).or_else(|e| self.file_error(idx, e));
+        }
+        let mut pending = std::collections::VecDeque::new();
+        for &i in &files {
+            let req = self.source_hash_request(&self.job(i));
+            match self.src.send_pending(req) {
+                Ok(reply) => pending.push_back((i, reply)),
+                Err(error) => {
+                    for &probe in &files {
+                        self.sched.requeue_probed(probe);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        while let Some((i, reply)) = pending.pop_front() {
+            let mut hash = Some(reply);
+            let handled = if self.sched.is_aborted() || self.hands_back_ranges() {
+                self.sched.return_unstarted(Item::File(i));
+                Ok(())
+            } else {
+                // A worker can retire or another can join while earlier
+                // files are being handled. Each file has its own data window.
+                self.select_windows();
+                self.handle_with_hash(i, &mut hash)
+                    .or_else(|e| self.file_error(i, e))
+            };
+            // Preparation can choose another route before the source hashes
+            // are needed. Consume an unused reply on a surviving connection.
+            let drained = hash.map_or(Ok(()), |r| self.src.take_reply(r).map(drop));
+            if let Err(error) = handled.and(drained) {
+                for (probe, _) in pending {
+                    self.sched.requeue_probed(probe);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn handle_file(&mut self, idx: usize) -> Result<()> {
+        self.handle_with_hash(idx, &mut None)
+    }
+
+    fn handle_with_hash(
+        &mut self,
+        idx: usize,
+        hash: &mut Option<crate::conn::PendingReply>,
+    ) -> Result<()> {
         /// How the file is completed once planned.
         enum Plan {
+            /// A peer can take this known difference before staging starts.
+            RequeueDifference,
             /// These ranges are sent, and then the staged or in-place file
             /// still needs `Finalize`.
             Send(Vec<(u64, u64)>),
@@ -1954,10 +2080,19 @@ impl Worker {
                     // Same-host files were probed before the copy decision;
                     // remote copies and empty files compare here.
                     if !known_different {
-                        let diff = self.diff_final_and_hold(&job)?;
+                        let prefetched = hash.is_some();
+                        let diff = self.diff_final_with_hash(&job, hash)?;
                         if diff.ranges.is_empty() && diff.held_len == Some(size) {
                             self.finish_matched_basis(idx, &job)?;
                             return Ok(Plan::Matched);
+                        }
+                        // A data read here would queue behind the remaining
+                        // source hashes while the destination is idle. Let
+                        // any worker take the replacement, including this
+                        // one after the window drains. A whole-file copy
+                        // needs no blocks from the held basis.
+                        if prefetched {
+                            return Ok(Plan::RequeueDifference);
                         }
                     }
                     let prepared = self.prepare_file(idx, &job, true)?;
@@ -2000,6 +2135,11 @@ impl Worker {
             }
         };
         let (ranges, matched) = match plan {
+            Plan::RequeueDifference => {
+                self.sched.jobs.lock().unwrap()[idx].compared = true;
+                self.sched.requeue_probed(idx);
+                return Ok(());
+            }
             Plan::Send(ranges) => (ranges, false),
             Plan::Matched => (Vec::new(), true),
             Plan::Linked => {
@@ -2388,6 +2528,7 @@ impl Worker {
                     job,
                     self.seed_request(job, Some(Vec::new())),
                     "seed partial",
+                    &mut None,
                 )
                 .map(|diff| diff.ranges);
         }
@@ -2712,6 +2853,14 @@ impl Worker {
     /// A file whose hashes do not fit one response is compared in windows,
     /// and its diff keeps no source hashes.
     pub(super) fn diff_final_and_hold(&mut self, job: &WorkerJob) -> Result<BlockDiff> {
+        self.diff_final_with_hash(job, &mut None)
+    }
+
+    fn diff_final_with_hash(
+        &mut self,
+        job: &WorkerJob,
+        hash: &mut Option<crate::conn::PendingReply>,
+    ) -> Result<BlockDiff> {
         if !self.whole_file_hashes(job.entry.size) {
             return self.diff_final_windows(job);
         }
@@ -2729,6 +2878,7 @@ impl Worker {
                 update: self.in_place_update(job),
             },
             "hash and retain destination basis",
+            hash,
         )?;
         diff.held_len
             .context("destination did not report its retained basis length")?;
@@ -2798,33 +2948,30 @@ impl Worker {
         Ok(diff)
     }
 
-    pub(super) fn diff_with(
+    fn diff_with(
         &mut self,
         job: &WorkerJob,
         destination_request: Request,
         destination_label: &str,
+        hash: &mut Option<crate::conn::PendingReply>,
     ) -> Result<BlockDiff> {
         let block = self.opts.block;
         let size = job.entry.size;
         let seeds = matches!(destination_request, Request::SeedBasis { .. });
-        // Send the destination request first: a local source hashes in place
-        // during `send`, and the destination is always a separate process, so
-        // this order lets both hashes run concurrently.
+        // A remote source hash can already be in flight. Otherwise send
+        // the destination request first, so even a synchronous local
+        // source can hash concurrently with the destination.
         self.dst.send(destination_request)?;
-        self.src.send(Request::HashBlocks {
-            off: 0,
-            path: job.src(),
-            source: self.source_reference(job),
-            which: Which::Final,
-            copy_id: self.copy_id(),
-            block,
-            len: size,
-            attempt: job.attempt,
-        })?;
+        if hash.is_none() {
+            self.src.send(self.source_hash_request(job))?;
+        }
         // Both requests are in flight. Always consume both responses before
         // interpreting either one so an ordinary endpoint error cannot leave
         // this reusable worker connection one response behind.
-        let source_response = self.src.recv();
+        let source_response = match hash.take() {
+            Some(reply) => self.src.take_reply(reply),
+            None => self.src.recv(),
+        };
         let destination_response = self.dst.recv();
         let source = Self::hashes(ok(source_response?, "hash source")?)?;
         // Seeding a basis prepares the file; the other requests only read.
@@ -2840,6 +2987,19 @@ impl Worker {
             held_len,
             refused,
         })
+    }
+
+    fn source_hash_request(&self, job: &WorkerJob) -> Request {
+        Request::HashBlocks {
+            off: 0,
+            path: job.src(),
+            source: self.source_reference(job),
+            which: Which::Final,
+            copy_id: self.copy_id(),
+            block: self.opts.block,
+            len: job.entry.size,
+            attempt: job.attempt,
+        }
     }
 
     pub(super) fn hashes(response: Response) -> Result<Vec<ContentDigest>> {

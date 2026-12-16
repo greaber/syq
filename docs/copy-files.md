@@ -197,7 +197,7 @@ including to a mounted network filesystem, copies whole files.
 
 | Strategy | Behavior |
 |---|---|
-| `whole-file` | Copy each file in full, without looking at the old destination file |
+| `whole-file` | Send each file selected for copying in full, without reusing blocks from the destination |
 | `aligned-block` | Send only the blocks that differ from the old destination file, matching blocks at the same offset |
 | `locality` (default) | `whole-file` within one machine, `aligned-block` between machines |
 
@@ -205,6 +205,9 @@ including to a mounted network filesystem, copies whole files.
 syq cp --srcs-in source --to server --into destination \
   --transfer-strategy whole-file
 ```
+
+With `--compare hash`, syq still checks whether the contents match before
+copying a file.
 
 In `syq rsync`, `-W` (`--whole-file`) selects `whole-file` and `--no-W`
 selects `aligned-block`. S3 and descriptor copies don't accept the option. See
