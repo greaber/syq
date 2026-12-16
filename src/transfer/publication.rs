@@ -31,6 +31,10 @@ use crate::conn::PendingReply;
 /// destination (`fsops::stages`).
 pub(super) const DEFERRED_PUBLICATIONS: usize = 2;
 
+/// A content match retains no stage. Share one comparison window between
+/// source hashes and the final metadata checks for matched files.
+pub(super) const DEFERRED_MATCHES: usize = crate::transfer_tuning::COMPARE_WINDOW / 2;
+
 /// A file whose publication is in flight.
 pub(super) struct Publication {
     idx: usize,
@@ -74,7 +78,15 @@ impl Worker {
     /// file is queued to be published again.
     pub(super) fn publish(&mut self, idx: usize, matched: bool) -> Result<()> {
         let room = self.settle_publications(false).and_then(|()| {
-            while self.publications.len() >= DEFERRED_PUBLICATIONS {
+            let limit = if matched
+                && self.overlaps_source_hashes()
+                && self.publications.iter().all(|p| p.matched)
+            {
+                DEFERRED_MATCHES
+            } else {
+                DEFERRED_PUBLICATIONS
+            };
+            while self.publications.len() >= limit {
                 self.settle_oldest_publication()?;
             }
             Ok(())

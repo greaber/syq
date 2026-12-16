@@ -108,6 +108,7 @@ const _: () = assert!(crate::proto::MAX_HASH_BLOCK_BYTES <= UNACKNOWLEDGED_PIECE
 /// publication's check or finalize, or the connection's setup.
 const OWED_REPLIES: usize = COMPARE_WINDOW;
 const _: () = assert!(super::publication::DEFERRED_PUBLICATIONS < OWED_REPLIES);
+const _: () = assert!(super::publication::DEFERRED_MATCHES < OWED_REPLIES);
 
 /// Pieces and reads a stream may have awaiting replies on a connection whose
 /// reader queues `queue` replies: the queue less the room for replies still
@@ -400,12 +401,23 @@ impl Worker {
         // groups to keep the pipeline full: two windows of them.
         // New files queue just a layout. Their bytes are bounded by the
         // stream's credits, independently of the size of comparison replies.
-        let batch_bytes = if first.dst_entry.is_none() {
-            COMPARE_GROUP_BYTES
+        let hash_only = self.overlaps_source_hashes()
+            && !first.inplace
+            && first.entry.size > crate::proto::MAX_DIFFERING_FILE_BYTES;
+        let target = if hash_only {
+            target.min(COMPARE_WINDOW)
         } else {
-            group_bytes
-        } * 2
-            * COMPARE_WINDOW as u64;
+            target
+        };
+        let batch_bytes = if hash_only {
+            // These groups determine whether there is a readable basis.
+            // No file data is read from the source in this step.
+            max_file * COMPARE_WINDOW as u64
+        } else if first.dst_entry.is_none() {
+            COMPARE_GROUP_BYTES * 2 * COMPARE_WINDOW as u64
+        } else {
+            group_bytes * 2 * COMPARE_WINDOW as u64
+        };
         let mut batch = vec![idx];
         batch.extend(self.sched.take_small_near(
             idx,
@@ -413,9 +425,13 @@ impl Worker {
             target - 1,
             batch_bytes.saturating_sub(first.entry.size),
         ));
-        let (batch, others): (Vec<usize>, Vec<usize>) = batch
-            .into_iter()
-            .partition(|&i| i == idx || self.compare_candidate(i));
+        let (batch, others): (Vec<usize>, Vec<usize>) = batch.into_iter().partition(|&i| {
+            i == idx
+                || (self.compare_candidate(i)
+                    && (!hash_only
+                        || self.sched.jobs.lock().unwrap()[i].entry.size
+                            > crate::proto::MAX_DIFFERING_FILE_BYTES))
+        });
         for i in others {
             self.sched.return_unstarted(Item::File(i));
         }

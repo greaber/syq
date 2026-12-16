@@ -6842,6 +6842,87 @@ fn an_approved_whole_file_hash_comparison_groups_files_within_one_charge() {
 }
 
 #[test]
+fn approved_whole_file_hashes_overlap_above_the_inline_limit() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path();
+    let len = crate::proto::MAX_DIFFERING_FILE_BYTES as usize + 1;
+    let files = [
+        ("same", len, 0..0),
+        ("edit", len, len - 1..len),
+        ("also-same", len, 0..0),
+    ];
+    let sched = differing_jobs(root, &files);
+    let unchanged = root.join("target/same");
+    let inode = std::fs::metadata(&unchanged).unwrap().ino();
+    let block = 4 << 20;
+    // The source allowance covers only the file whose contents changed.
+    let (reference, mut answer) =
+        crate::restricted::source::approved_file(&root.join("source"), len as u64, block);
+    for (i, (name, _, _)) in files.iter().enumerate() {
+        let path = reference.join(name.as_bytes()).unwrap();
+        sched.jobs.lock().unwrap()[i].edit_paths(|paths| paths.source = path);
+    }
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    worker.fast_batch_files = files.len();
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.capacity
+        .set(crate::resources::Capacity::estimate(128 << 20, u64::MAX))
+        .unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    opts.restricted_source = true;
+    opts.checksum = true;
+    opts.block = block;
+    opts.transfer_strategy = crate::cli::TransferStrategy::WholeFile;
+    opts.hash_policy.transfer_integrity = true;
+    let hashes = Arc::new(Mutex::new(Vec::new()));
+    let calls = hashes.clone();
+    worker.src = Box::new(AnsweringConn {
+        answer: move |request| {
+            calls
+                .lock()
+                .unwrap()
+                .push(matches!(request, Request::HashBlocks { .. }));
+            answer(request)
+        },
+        replies: Default::default(),
+    });
+    let mut receiver = crate::fsops::FsOps::test_destination(&root.join("target"));
+    let sent = hashes.clone();
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request: Request| {
+            if matches!(request, Request::HashAndHold { .. }) {
+                // Even the first per-file comparison should overlap the
+                // source work already sent for the following files.
+                assert!(sent.lock().unwrap().starts_with(&[true; 3]));
+            }
+            receiver.handle(&request)
+        },
+        replies: Default::default(),
+    });
+    let progress = worker.progress.clone();
+    worker.run_inner().unwrap();
+    assert!(worker.publications.is_empty());
+    assert_eq!(progress.errors.load(Relaxed), 0);
+    assert!(sched.finished());
+    // Get all three hashes under way before waiting for a source recheck
+    // or asking for the first changed file's contents.
+    let calls = hashes.lock().unwrap();
+    assert!(calls.starts_with(&[true; 3]), "{calls:?}");
+    assert_eq!(calls.iter().filter(|&&hash| hash).count(), 3);
+    assert_eq!(std::fs::metadata(unchanged).unwrap().ino(), inode);
+    assert_eq!(progress.bytes_done.load(Relaxed), len as u64);
+    for (name, _, _) in files {
+        assert!(
+            std::fs::read(root.join("target").join(name)).unwrap()
+                == std::fs::read(root.join("source").join(name)).unwrap()
+        );
+    }
+}
+
+#[test]
 fn an_approved_pull_needs_only_one_payload_allowance() {
     use std::os::unix::fs::MetadataExt;
     let block = 4 << 20;

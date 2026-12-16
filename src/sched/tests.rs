@@ -1647,6 +1647,47 @@ fn trickled_bursts_and_returned_work_leave_nothing_queued_while_workers_wait() {
 }
 
 #[test]
+fn hash_lookahead_leaves_work_and_bounds_extra_bytes() {
+    for (n, active, count, bytes, expected) in [
+        (7, 4, 7, 1024, 0),
+        (8, 4, 7, 1024, 1),
+        (9, 4, 7, 1024, 1),
+        (16, 1, 7, 255, 1),
+        (16, 1, 7, 256, 2),
+        (16, 1, 7, 257, 2),
+        (16, 1, 7, 2048, 7),
+        (16, 0, 7, 2048, 7),
+        (16, 1, 0, 2048, 0),
+    ] {
+        let sched = Sched::new(64, 128);
+        for i in 0..n {
+            sched.push_file(test_job(format!("dir/{i}").as_bytes(), 128));
+        }
+        sched.scan_done();
+        let Item::File(first) = sched.next() else {
+            panic!("missing first file")
+        };
+        let peers = sched.take_hash_peers(first, active, count, bytes);
+        assert_eq!(
+            peers.len(),
+            expected,
+            "{n} files, {active} workers, {count} slots, {bytes} bytes"
+        );
+        for idx in peers {
+            sched.return_unstarted(Item::File(idx));
+        }
+        let mut seen = HashSet::from([first]);
+        sched.ranges_ready(first, Vec::new());
+        while let Item::File(i) = sched.next() {
+            assert!(seen.insert(i));
+            sched.ranges_ready(i, Vec::new());
+        }
+        assert_eq!(seen.len(), n);
+        assert!(sched.finished());
+    }
+}
+
+#[test]
 fn small_batches_keep_siblings_and_requeue_preserves_directory() {
     let sched = Sched::new(64, 128);
     for parent in ["a", "b", "c"] {
