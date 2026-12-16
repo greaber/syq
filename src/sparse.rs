@@ -9,8 +9,7 @@ use std::{
 
 /// Smallest read length worth probing with `SEEK_DATA`/`SEEK_HOLE`.
 pub(crate) const MIN_SPARSE_PROBE_BYTES: u64 = 4096;
-/// Cap per-range extent fragmentation so alternating tiny holes fall back to
-/// one dense read rather than hundreds of `lseek`/`pread` calls.
+/// Maximum number of data spans on the wire and in the source read plan.
 pub(crate) const MAX_SPARSE_EXTENTS: usize = 256;
 
 const ZERO_CHUNK_BYTES: usize = 64 * 1024;
@@ -19,7 +18,7 @@ static ZEROS: [u8; ZERO_CHUNK_BYTES] = [0u8; ZERO_CHUNK_BYTES];
 /// Summary of the allocated extents inside one requested read interval.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum ExtentScan {
-    /// Read the interval densely (no holes, tiny savings, or too fragmented).
+    /// Read the interval densely (no holes or tiny savings).
     Dense,
     /// `SEEK_DATA`/`SEEK_HOLE` is unsupported on this filesystem.
     Unsupported,
@@ -97,6 +96,27 @@ impl SourceExtents {
     }
 }
 
+/// Keep the largest holes. Each joined span will be read in full, so a
+/// plan that drops a gap can only read more source bytes.
+fn join_short_gaps(extents: &mut Vec<(u64, u64)>, limit: usize) {
+    debug_assert!(limit > 0 && limit < extents.len());
+    let mut gaps = extents
+        .windows(2)
+        .map(|p| (p[0].1, p[1].0))
+        .collect::<Vec<_>>();
+    gaps.select_nth_unstable_by_key(limit - 1, |&(start, stop)| std::cmp::Reverse(stop - start));
+    gaps.truncate(limit - 1);
+    gaps.sort_unstable();
+    let mut start = extents[0].0;
+    let end = extents.last().unwrap().1;
+    extents.clear();
+    for (before, after) in gaps {
+        extents.push((start, before));
+        start = after;
+    }
+    extents.push((start, end));
+}
+
 /// Discover data in [off, end), keeping the full last data extent across ranges.
 fn collect_data_extents(
     file: &File,
@@ -109,7 +129,6 @@ fn collect_data_extents(
         return Ok(ExtentScan::Dense);
     }
     let mut extents = Vec::new();
-    let mut total_data = 0;
     let mut pos = off;
     while pos < end {
         let start = if known_data.contains(&pos) {
@@ -139,14 +158,29 @@ fn collect_data_extents(
             data
         };
         let stop = known_data.end.min(end);
-        if (start == off && stop == end) || extents.len() == max_extents {
+        if (start == off && stop == end) || max_extents == 0 {
             return Ok(ExtentScan::Dense);
         }
+        // Once the exact map fills, cover at least one plan slot's worth
+        // of bytes per new extent. This bounds the rest of the scan to at
+        // most max_extents more probes, even for alternating tiny holes.
+        let stop = if extents.len() >= max_extents {
+            let stride = (end - off).div_ceil(max_extents as u64);
+            stop.max(start + stride.min(end - start))
+        } else {
+            stop
+        };
         extents.push((start, stop));
-        total_data += stop - start;
         pos = stop;
     }
+    if extents.len() > max_extents {
+        join_short_gaps(&mut extents, max_extents);
+    }
     let len = end - off;
+    let total_data = extents
+        .iter()
+        .map(|(start, stop)| stop - start)
+        .sum::<u64>();
     let hole_bytes = len - total_data;
     if hole_bytes >= 64 * 1024 || hole_bytes.saturating_mul(4) >= len {
         Ok(ExtentScan::Sparse(extents))
@@ -508,6 +542,96 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), vec![1; 128 * 1024]);
     }
 
+    #[test]
+    fn fragmented_ranges_keep_large_holes_at_and_beyond_the_wire_limit() {
+        let directory = crate::test_support::tempdir().unwrap();
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(directory.path().join("fragmented"))
+            .unwrap();
+        // Leave room between writes even on filesystems with 128 KiB records.
+        let stride = 512 * 1024;
+        let offset = 123;
+        let count = MAX_SPARSE_EXTENTS + 2;
+        let end = (count as u64 + 1) * stride;
+        set_len(&file, end).unwrap();
+        for n in 1..=count {
+            let at = n as u64 * stride;
+            file.write_all_at(&[0x5a], at).unwrap();
+        }
+        file.sync_all().unwrap();
+        let mut previous = 0;
+        for n in [
+            MAX_SPARSE_EXTENTS - 1,
+            MAX_SPARSE_EXTENTS,
+            MAX_SPARSE_EXTENTS + 1,
+            count,
+        ] {
+            let stop = n as u64 * stride + stride / 2;
+            let scan =
+                collect_data_extents(&file, offset, stop, MAX_SPARSE_EXTENTS, &mut (0..0)).unwrap();
+            let ExtentScan::Sparse(spans) = scan else {
+                panic!("lost the known holes for {n} data blocks");
+            };
+            assert!(spans.len() <= MAX_SPARSE_EXTENTS);
+            assert!(spans.windows(2).all(|p| p[0].1 <= p[1].0));
+            assert!(spans
+                .iter()
+                .all(|&(a, b)| offset <= a && a < b && b <= stop));
+            for i in 1..=n {
+                let at = i as u64 * stride;
+                assert!(spans.iter().any(|&(a, b)| (a..b).contains(&at)));
+            }
+            let bytes = spans.iter().map(|(a, b)| b - a).sum::<u64>();
+            assert!(bytes < stop / 2);
+            if n <= MAX_SPARSE_EXTENTS {
+                assert_eq!(spans.len(), n);
+            }
+            if previous > 0 {
+                assert!(bytes <= previous + 3 * stride);
+            }
+            previous = bytes;
+        }
+        // Tight budgets force some probes to skip over several blocks.
+        // Reading the returned spans must still reproduce every byte.
+        let stop = 18 * stride + 1;
+        let mut expected = vec![0; (stop - offset) as usize];
+        file.read_exact_at(&mut expected, offset).unwrap();
+        for limit in [1, 2, 3, 5, 7] {
+            let ExtentScan::Sparse(spans) =
+                collect_data_extents(&file, offset, stop, limit, &mut (0..0)).unwrap()
+            else {
+                panic!("lost the leading hole with a budget of {limit}");
+            };
+            assert!(spans.len() <= limit);
+            let mut actual = vec![0; expected.len()];
+            for (start, end) in spans {
+                let slice = (start - offset) as usize..(end - offset) as usize;
+                file.read_exact_at(&mut actual[slice], start).unwrap();
+            }
+            assert!(
+                actual == expected,
+                "different contents with a budget of {limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn joining_data_spans_keeps_the_largest_gaps_and_all_data() {
+        let original = [(3, 6), (7, 8), (108, 113), (115, 118), (128, 137)];
+        for (limit, want) in [
+            (1, vec![(3, 137)]),
+            (2, vec![(3, 8), (108, 137)]),
+            (3, vec![(3, 8), (108, 118), (128, 137)]),
+            (4, vec![(3, 8), (108, 113), (115, 118), (128, 137)]),
+        ] {
+            let mut extents = original.to_vec();
+            join_short_gaps(&mut extents, limit);
+            assert_eq!(extents, want);
+        }
+    }
     #[test]
     fn extent_unsupported_recognizes_platform_errnos() {
         for errno in [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS] {
