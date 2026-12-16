@@ -28,8 +28,10 @@ Requires Linux (GNU /usr/bin/time) or macOS (/usr/bin/time). CPU affinity is
 Linux-only and applies to the WHOLE process, independently of worker count;
 it does not reproduce worker-only pinning. Wall time ends when the coordinator
 exits, including the small native time launcher. The harness then lets helpers
-exit within the same timeout. Linux CPU includes exit accounting for all local
-processes, using a subreaper for helpers the coordinator did not wait for.
+exit within the same timeout. The process-group clock includes that wait. It
+checks initially at 0.5 ms and backs off to the 20 ms sample interval.
+Linux CPU includes exit accounting for all local processes, using a
+subreaper for helpers the coordinator did not wait for.
 macOS copy/prune CPU is an estimate from cumulative per-process libproc samples;
 it can miss final work or entire short-lived processes. Missing either expected
 process makes that estimate unavailable. Native time CPU has 10 ms precision.
@@ -71,6 +73,7 @@ import time
 from tooling import sha256_file
 
 INTERRUPTED = None
+SAMPLE_INTERVAL = 0.02
 
 
 def example():
@@ -554,6 +557,24 @@ def reap_group(pgid, accounting):
                 input_blocks=usage.ru_inblock, output_blocks=usage.ru_oublock)))
 
 
+def wait_for_helpers(complete, sample, deadline):
+    # A helper finishing just after the coordinator should not add an entire
+    # sampling interval to a short copy. Only poll completion more often.
+    delay = 0.0005
+    next_sample = time.monotonic()
+    while True:
+        if time.monotonic() >= next_sample:
+            sample()
+            next_sample = time.monotonic() + SAMPLE_INTERVAL
+        if complete():
+            return
+        deadline.check("waiting for receiver/process group to finish")
+        remaining = next_sample - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, SAMPLE_INTERVAL)
+
+
 def measure(command, env, cpus, stem, timeout, operation=None, sample_processes=True):
     if not sample_processes and platform.system() != "Linux":
         raise ValueError("disabling sampling requires Linux exit accounting")
@@ -631,18 +652,19 @@ def measure_group(command, env, cpus, stem, timeout, operation, sample_processes
             while waiter.is_alive():
                 deadline.check(f"running {time.monotonic() - started:.1f}s")
                 sample()
-                waiter.join(0.02)
+                waiter.join(SAMPLE_INTERVAL)
             # The coordinator can exit before its receiver. Allow orderly
             # shutdown, account for adopted descendants, and keep the original
             # deadline. Successful trials must never kill unfinished helpers.
-            while True:
-                sample()
-                reaped = reap_group(child.pid, accounting) if system == "Linux" else True
-                if reaped and not (darwin.alive(child.pid) if darwin else group_alive(child.pid)):
-                    break
-                deadline.check("waiting for receiver/process group to finish")
-                time.sleep(0.02)
+            def group_done():
+                if system == "Linux" and not reap_group(child.pid, accounting):
+                    return False
+                return not (darwin.alive(child.pid) if darwin else group_alive(child.pid))
+
+            wait_for_helpers(group_done, sample, deadline)
             group_ended = time.monotonic()
+            for record in processes.values():
+                record.setdefault("first_missing_seconds", group_ended - started)
             finished = True
         finally:
             # On timeout/interruption, terminate and reap the entire group.
@@ -754,7 +776,7 @@ def main():
                   platform=platform.platform(), cpu_count=os.cpu_count(),
                   allowed_cpus=sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
                   binary_sha256={v["name"]: sha256_file(v["binary"]) for v in plan["variants"]},
-                  harness_sha256=sha256_file(__file__), sample_interval_seconds=0.02,
+                  harness_sha256=sha256_file(__file__), sample_interval_seconds=SAMPLE_INTERVAL,
                   sampling_enabled=not args.no_process_sampling,
                   native_time_cpu_resolution_seconds=0.01,
                   drain_clock="upper bound including sampling/polling delay after coordinator exit",
