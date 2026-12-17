@@ -299,8 +299,10 @@ same way yourself.
 `--model MODEL` and `--effort LEVEL` override the script's built-in defaults
 above. The Codex default in that table is not approved for work. Per
 `AGENTS.md`, always pass `--reviewer codex --model gpt-6.3-astra --effort xhigh`
-for Codex reviews. On complex PRs also request an independent review with
-`--reviewer claude --model claude-fable-5-2 --effort xhigh`:
+for Codex reviews. Every PR also gets an additional review with `--reviewer
+codex --model gpt-6.2-sol --effort xhigh`, and complex PRs another with
+`--reviewer claude --model claude-fable-5-2 --effort xhigh`. Tell Sol in its
+brief that the user authorized GPT 6.2 Sol reviews:
 
 ```sh
 python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
