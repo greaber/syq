@@ -3,7 +3,7 @@
 //! occasionally matters on slower devices, where submission alone lets the
 //! backlog keep growing. This controls memory use. It does not ensure durable storage.
 
-use super::{fs_caps, opened_file_system};
+use super::fs_caps;
 use crate::resources::Capacity;
 use std::cell::Cell;
 use std::fs::File;
@@ -44,54 +44,81 @@ impl Plan {
         offset / self.interval != end / self.interval
     }
 
-    /// The last piece is counted at publication, after setting the length.
-    pub(super) fn piece(self, file: &File, offset: u64, end: u64, size: u64) -> io::Result<()> {
-        if end < size && self.crosses(offset, end) {
-            self.written(file, self.interval)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn finish(self, file: &File, size: u64) -> io::Result<()> {
-        if size != 0 {
-            self.written(file, (size - 1) % self.interval + 1)?;
-        }
-        Ok(())
-    }
-
-    fn within_first_batch(self, previous: &Cell<u64>, size: u64) -> bool {
-        let total = previous.get().saturating_add(size);
-        previous.set(total);
+    fn batch_allowance(self) -> u64 {
         // Cover at most one ordinary whole-file batch without separate I/O.
-        total <= (self.cache_share / 2).clamp(4 << 20, crate::transfer_tuning::DEFAULT_BATCH_BYTES)
+        (self.cache_share / 2).clamp(4 << 20, crate::transfer_tuning::DEFAULT_BATCH_BYTES)
     }
 
-    fn sparse_wait(self, counter: &Cell<u64>, data: u64) -> Option<bool> {
-        // XFS already allocated the gaps. Count only the pages that
-        // received data. Start writes during a short transfer too, but
-        // only wait after using the writer's share of available memory.
+    fn request(self, counter: &Cell<u64>, bytes: u64, kind: Piece) -> Option<bool> {
+        if bytes == 0 {
+            return None;
+        }
         let before = counter.get();
-        let after = before.saturating_add(data);
+        let after = before.saturating_add(bytes);
         counter.set(after);
-        self.crosses(before, after)
-            .then_some(after >= self.cache_share)
+        let due = self.crosses(before, after);
+        let submit = match kind {
+            Piece::Stream => true,
+            Piece::Whole => after > self.batch_allowance(),
+            Piece::End => due || after > self.batch_allowance(),
+            Piece::Range | Piece::Allocated => due,
+        };
+        submit.then_some(due && (!matches!(kind, Piece::Allocated) || after >= self.cache_share))
     }
 
-    fn written(self, file: &File, recent: u64) -> io::Result<()> {
-        // One counter per receiving thread, across files. Intervals can
-        // cross request boundaries and ranges can arrive out of order.
-        // This only estimates the rate of writes.
+    fn account(self, file: &File, bytes: u64, kind: Piece) -> io::Result<()> {
+        // Count actual data across requests on this receiving thread. Holes
+        // and out-of-order ranges can straddle every fixed file offset.
         thread_local! {
             static SENT: Cell<u64> = const { Cell::new(0) };
         }
-        let count = SENT.get().saturating_add(recent);
-        let wait = count >= self.interval;
-        SENT.set(count % self.interval);
-        submit(file, wait)
+        if let Some(wait) = SENT.with(|counter| self.request(counter, bytes, kind)) {
+            submit(file, wait)?;
+        }
+        Ok(())
     }
 }
 
-/// A whole file needs no intermediate request.
+/// Count writes to the stage, including blocks copied into it by hand.
+/// A block already present in a seeded stage needs no further write.
+pub(super) struct Stream {
+    plan: Plan,
+    pending: u64,
+}
+
+impl Stream {
+    pub(super) fn new(file_system: u32) -> Option<Self> {
+        Plan::for_stage(file_system).map(|plan| Self { plan, pending: 0 })
+    }
+
+    pub(super) fn piece(&mut self, file: &File, len: u64, last: bool) -> io::Result<()> {
+        self.pending += len;
+        // Submit the last run after setting the final file length.
+        if !last && self.pending >= self.plan.interval {
+            self.finish(file)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(&mut self, file: &File) -> io::Result<()> {
+        self.plan
+            .account(file, std::mem::take(&mut self.pending), Piece::Stream)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Piece {
+    Whole,
+    Stream,
+    Range,
+    End,
+    Allocated,
+}
+
+pub(super) fn enabled() -> bool {
+    Plan::current().is_some()
+}
+
 pub(super) fn whole(file: &File, size: u64, dev: u64) -> io::Result<()> {
     let Some(plan) = Plan::current() else {
         return Ok(());
@@ -99,47 +126,32 @@ pub(super) fn whole(file: &File, size: u64, dev: u64) -> io::Result<()> {
     if size != 0 {
         let key = super::file_system_key(file, dev);
         if super::file_system_traits(file, key).file_system_type == fs_caps::XFS_SUPER_MAGIC {
-            // A short whole-file batch fits in the same allowance.
-            // Avoid turning a small tree into a separate I/O per file.
-            thread_local! {
-                static WARMUP: Cell<u64> = const { Cell::new(0) };
-            }
-            if !WARMUP.with(|used| plan.within_first_batch(used, size)) {
-                plan.written(file, size)?;
-            }
+            plan.account(file, size, Piece::Whole)?;
         }
     }
     Ok(())
 }
 
 pub(super) fn range(
-    file: &File,
+    file: &crate::write_gate::CachedFile,
     offset: u64,
     len: u64,
-    size: Option<u64>,
     dirty: u64,
 ) -> io::Result<()> {
     let Some(plan) = Plan::current() else {
         return Ok(());
     };
-    if dirty < len {
-        thread_local! {
-            static ALLOCATED: Cell<u64> = const { Cell::new(0) };
-        }
-        if let Some(wait) = ALLOCATED.with(|counter| plan.sparse_wait(counter, dirty)) {
-            submit(file, wait)?;
-        }
+    if dirty == 0 || !file.is_xfs() {
         return Ok(());
     }
-    let end = offset.saturating_add(len);
-    if len != 0
-        && (plan.crosses(offset, end) || size == Some(end))
-        && opened_file_system(file)
-            .is_ok_and(|(_, traits)| traits.file_system_type == fs_caps::XFS_SUPER_MAGIC)
-    {
-        plan.written(file, plan.interval)?;
-    }
-    Ok(())
+    let kind = if dirty < len {
+        Piece::Allocated
+    } else if file.declared() == Some(offset.saturating_add(len)) {
+        Piece::End
+    } else {
+        Piece::Range
+    };
+    plan.account(file.file(), dirty, kind)
 }
 
 fn submit(file: &File, wait: bool) -> io::Result<()> {
@@ -202,29 +214,92 @@ mod tests {
     fn writeback_counts_only_crossed_intervals() {
         let plan = Plan::for_memory(128 * MIB).unwrap();
         assert_eq!(plan.cache_share, 64 * MIB);
+        assert_eq!(plan.batch_allowance(), 16 * MIB);
         let sent = Cell::new(0);
-        assert!(plan.within_first_batch(&sent, 16 * MIB - 1));
-        assert!(plan.within_first_batch(&sent, 1));
-        assert!(!plan.within_first_batch(&sent, 1));
-        assert!(!plan.within_first_batch(&sent, u64::MAX));
-        let small = Plan::for_memory(32 * MIB).unwrap();
-        let shorter = Cell::new(0);
-        assert!(small.within_first_batch(&shorter, 8 * MIB));
-        assert!(!small.within_first_batch(&shorter, 1));
+        let whole = |size| plan.request(&sent, size, Piece::Whole);
+        assert_eq!(whole(16 * MIB - 1), None);
+        assert_eq!(whole(1), None);
+        assert_eq!(whole(1), Some(false));
+        assert_eq!(whole(u64::MAX), Some(true));
+        assert_eq!(
+            Plan::for_memory(32 * MIB).unwrap().batch_allowance(),
+            8 * MIB
+        );
         let cleared = Cell::new(0);
-        assert_eq!(plan.sparse_wait(&cleared, 8 * MIB - 1), None);
-        assert_eq!(plan.sparse_wait(&cleared, 1), Some(false));
-        assert_eq!(plan.sparse_wait(&cleared, 56 * MIB - 1), Some(false));
-        assert_eq!(plan.sparse_wait(&cleared, 1), Some(true));
-        assert_eq!(plan.sparse_wait(&cleared, 1), None);
-        assert_eq!(plan.sparse_wait(&cleared, 8 * MIB - 2), None);
-        assert_eq!(plan.sparse_wait(&cleared, 1), Some(true));
+        let piece = |bytes| plan.request(&cleared, bytes, Piece::Allocated);
+        assert_eq!(piece(8 * MIB - 1), None);
+        assert_eq!(piece(1), Some(false));
+        assert_eq!(piece(56 * MIB - 1), Some(false));
+        assert_eq!(piece(1), Some(true));
+        assert_eq!(piece(1), None);
+        assert_eq!(piece(8 * MIB - 2), None);
+        assert_eq!(piece(1), Some(true));
         let step = plan.interval;
         assert!(!plan.crosses(0, step - 1));
         assert!(plan.crosses(step - 1, step));
         assert!(plan.crosses(step - 1, step + 1));
         assert!(!plan.crosses(step, step + 1));
         assert!(plan.crosses(step + 1, 2 * step + 1));
+    }
+
+    #[test]
+    fn patched_stream_counts_only_bytes_written_to_the_stage() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let file = File::create(dir.path().join("patch")).unwrap();
+        let plan = Plan::for_memory(160 * MIB).unwrap();
+        let mut stream = Stream { plan, pending: 0 };
+        stream.piece(&file, 3 * MIB, false).unwrap();
+        stream.piece(&file, 5 * MIB - 1, false).unwrap();
+        assert_eq!(stream.pending, 8 * MIB - 1);
+        stream.piece(&file, 1, false).unwrap();
+        assert_eq!(stream.pending, 0);
+        stream.piece(&file, 2 * MIB, false).unwrap();
+        stream.piece(&file, 6 * MIB, true).unwrap();
+        assert_eq!(stream.pending, 8 * MIB);
+        stream.finish(&file).unwrap();
+        assert_eq!(stream.pending, 0);
+        stream.finish(&file).unwrap();
+        assert_eq!(stream.pending, 0);
+    }
+
+    #[test]
+    fn holes_at_interval_boundaries_do_not_hide_data_written_earlier() {
+        let plan = Plan::for_memory(128 * MIB).unwrap();
+        let data = Cell::new(0);
+        let mut requests = Vec::new();
+        // 192 MiB in 1 MiB requests. Each 8 MiB ends with two holes.
+        for _ in 0..24 {
+            for _ in 0..6 {
+                if let Some(wait) = plan.request(&data, MIB, Piece::Range) {
+                    requests.push(wait);
+                }
+            }
+            for _ in 0..2 {
+                assert_eq!(plan.request(&data, 0, Piece::Allocated), None);
+            }
+        }
+        assert_eq!(data.get(), 144 * MIB);
+        assert_eq!(requests.len(), 18);
+        assert_eq!(requests.iter().filter(|&&wait| wait).count(), 18);
+    }
+
+    #[test]
+    fn count_the_bytes_in_final_ranges_across_files() {
+        let plan = Plan::for_memory(128 * MIB).unwrap();
+        let data = Cell::new(0);
+        for i in 1..=4096 {
+            let got = plan.request(&data, 4096, Piece::End);
+            if i % 2048 == 0 {
+                assert_eq!(got, Some(true));
+            } else {
+                assert_eq!(got, None);
+            }
+        }
+        assert_eq!(data.get(), 16 * MIB);
+        assert_eq!(plan.request(&data, 48 * MIB, Piece::Range), Some(true));
+        assert_eq!(plan.request(&data, 1, Piece::End), Some(false));
+        assert_eq!(plan.request(&data, 8 * MIB - 1, Piece::End), Some(true));
+        assert_eq!(plan.request(&data, 1, Piece::Stream), Some(false));
     }
 
     #[test]

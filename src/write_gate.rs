@@ -173,6 +173,15 @@ impl CachedFile {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_xfs(&self) -> bool {
+        matches!(
+            self.dense_holes
+                .get_or_init(|| crate::sparse::HoleWrite::dense(&self.file)),
+            crate::sparse::HoleWrite::AllocateZeros { xfs: true }
+        )
+    }
+
     /// Count the whole range for writeback unless XFS allocated the gaps first.
     pub(crate) fn write_sparse_range_at(
         &self,

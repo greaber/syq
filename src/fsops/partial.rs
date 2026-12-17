@@ -3144,7 +3144,7 @@ impl FsOps {
             #[cfg(target_os = "linux")]
             let result = result.and_then(|dirty| {
                 if staged_dense {
-                    writeback::range(file.file(), off, len, file.declared(), dirty)
+                    writeback::range(file, off, len, dirty)
                 } else {
                     Ok(())
                 }

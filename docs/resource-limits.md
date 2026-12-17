@@ -79,11 +79,13 @@ buffers again can cost time. Each process keeps the settings it chose at
 startup, including a long-running receiver.
 
 On Linux, a receiver that starts with little memory can ask XFS to write
-temporary files to disk sooner and occasionally wait for those writes.
-This can keep unwritten data from exhausting memory. A copy can take
-longer, especially on slow storage. This applies even with fixed worker
-counts or transfer sizes. It excludes sparse output and in-place writes.
-It does not guarantee that data is durable when the copy ends.
+temporary files to disk sooner and sometimes wait for those writes. This
+applies when creating or replacing files, even with fixed worker counts
+or transfer sizes. It excludes sparse output and in-place writes.
+
+Writing sooner can keep unwritten data from exhausting memory. It can
+also make a copy take longer to return, especially on slow storage. It
+does not guarantee that data is durable when the copy ends.
 
 Syq estimates available resources at startup. Other jobs can use the same
 memory, and even a single worker can run out.

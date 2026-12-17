@@ -1442,13 +1442,18 @@ impl FsOps {
             file.set_len(0)?;
             self.preallocate_stage(stage, patch.len)?;
             let data = self.assemble(Some(&source.old), patch)?;
-            return match unobserved {
+            match unobserved {
                 None => observed_write(&self.operation, file, &data, 0, self.sparse),
                 Some(bytes) => write_data(file, &data, 0, self.sparse).inspect(|()| {
                     bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 }),
             }
-            .with_context(|| format!("write {}", stage.label.display()));
+            .with_context(|| format!("write {}", stage.label.display()))?;
+            #[cfg(target_os = "linux")]
+            if !self.sparse {
+                writeback::whole(file, data.len() as u64, stage.created.dev())?;
+            }
+            return Ok(());
         }
         #[cfg(test)]
         {
@@ -1472,6 +1477,10 @@ impl FsOps {
             (None, None) => {}
         }
         ensure_copy_length(file, patch.len)?;
+        #[cfg(target_os = "linux")]
+        if !self.sparse {
+            writeback::whole(file, taken, stage.created.dev())?;
+        }
         Ok(())
     }
 
