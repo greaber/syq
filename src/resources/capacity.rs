@@ -101,14 +101,29 @@ impl Capacity {
     }
 
     pub fn current() -> Self {
+        Self::local().0
+    }
+
+    /// Keep a byte estimate on this machine only. Remote helpers continue
+    /// reporting only the worker and window ceilings.
+    pub fn local() -> (Self, u64) {
         #[cfg(target_os = "linux")]
         {
             linux::current()
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Self::default()
+            (Self::default(), 0)
         }
+    }
+
+    /// A receiver-side local copy needs no read-ahead or range buffers.
+    /// Allow 16 MiB per worker for control, small files and local I/O.
+    /// Keep a reserve and never exceed the process and thread limit.
+    pub fn direct_workers(self, bytes: u64) -> usize {
+        let lanes = (bytes >> 20).saturating_sub(16) / 16;
+        self.workers()
+            .max(lanes.min(8).min(u64::from(self.tasks)) as usize)
     }
 
     pub fn combine(self, other: Self) -> Self {
@@ -139,6 +154,18 @@ impl Capacity {
 
     pub fn minimum_buffers(self) -> bool {
         self.memory == 0
+    }
+
+    pub fn job_limit(self, tmpfs: bool, available: u64) -> usize {
+        let limit = crate::scan::BATCH * usize::from(self.memory).max(1);
+        if !tmpfs {
+            return limit;
+        }
+        // On tmpfs the output itself needs the same memory as the job
+        // records. Keep one small batch on a tight host. Add another per
+        // 32 MiB beyond 128 MiB, up to the ordinary scan window.
+        let extra = available.saturating_sub(128 << 20) / (32 << 20);
+        (crate::scan::SMALL_BATCH * (extra.min(limit as u64) as usize + 1)).min(limit)
     }
 
     pub fn workers(self) -> usize {
@@ -305,6 +332,7 @@ mod linux {
         best
     }
 
+    #[cfg(test)]
     fn headroom(host_bytes: Option<u64>, hierarchy: Option<(PathBuf, PathBuf)>) -> Capacity {
         let (bytes, tasks) = limits(host_bytes, hierarchy, true);
         Capacity::estimate(bytes, tasks)
@@ -440,9 +468,10 @@ mod linux {
         assert_eq!(headroom(None, None), Capacity::default());
     }
 
-    pub(super) fn current() -> Capacity {
+    pub(super) fn current() -> (Capacity, u64) {
         let (bytes, hierarchy) = resources();
-        headroom(bytes, hierarchy)
+        let (bytes, tasks) = limits(bytes, hierarchy, true);
+        (Capacity::estimate(bytes, tasks), bytes)
     }
 
     #[cfg(target_env = "gnu")]
@@ -470,6 +499,61 @@ mod linux {
 mod tests {
     use super::*;
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn local_queues_fit_the_available_memory() {
+        let cap = |bytes| Capacity::estimate(bytes, u64::MAX);
+        for (bytes, windows) in [
+            (0, 1),
+            (256 * MIB - 1, 1),
+            (256 * MIB, 2),
+            (u64::MAX, usize::from(UNLIMITED)),
+        ] {
+            assert_eq!(
+                cap(bytes).job_limit(false, bytes),
+                windows * crate::scan::BATCH
+            );
+        }
+        let tiny = crate::scan::SMALL_BATCH;
+        for (extra, count) in [
+            (0, 1),
+            (32 * MIB - 1, 1),
+            (32 * MIB, 2),
+            (32 * MIB + 1, 2),
+            (992 * MIB - 1, 31),
+            (992 * MIB, 32),
+            (992 * MIB + 1, 32),
+            (416 * MIB, 14),
+            (2016 * MIB - 1, 63),
+            (2016 * MIB, 64),
+            (2016 * MIB + 1, 64),
+        ] {
+            let bytes = 128 * MIB + extra;
+            assert_eq!(cap(bytes).job_limit(true, bytes), count * tiny);
+        }
+        assert_eq!(
+            cap(u64::MAX).job_limit(true, u64::MAX),
+            crate::scan::BATCH * usize::from(UNLIMITED)
+        );
+    }
+
+    #[test]
+    fn local_direct_copies_stay_within_memory_and_task_limits() {
+        for workers in 2..=8 {
+            let at = (workers + 1) * 16 * MIB;
+            for (bytes, expected) in [(at - 1, workers - 1), (at, workers), (at + 1, workers)] {
+                let cap = Capacity::estimate(bytes, u64::MAX);
+                assert_eq!(cap.direct_workers(bytes), expected as usize);
+                assert_eq!(Capacity::estimate(bytes, 24).direct_workers(bytes), 1);
+            }
+        }
+        let room = Capacity::estimate(4096 * MIB, u64::MAX);
+        assert_eq!(room.direct_workers(4096 * MIB), room.workers());
+        assert_eq!(
+            Capacity::default().direct_workers(u64::MAX),
+            usize::from(UNLIMITED)
+        );
+    }
 
     #[test]
     fn one_worker_can_use_smaller_buffers_on_either_end() {

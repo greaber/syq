@@ -254,6 +254,8 @@ pub trait Conn: Send {
     fn transport_stats(&mut self) -> Option<TcpPairStats> {
         None
     }
+    /// Keep a local tree scan to one small group of entries ahead.
+    fn set_scan_batches(&mut self, _batches: crate::scan::Batching) {}
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,
     /// `ignored` gets the paths the patterns pruned (only if `report_ignored`).
     /// Returns the number of ignored entries/subtrees.

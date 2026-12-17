@@ -2821,3 +2821,91 @@ fn a_burst_file_taken_for_a_shared_patch_hands_on_the_patch_wakeup() {
     sched.scan_done();
     assert!(sched.finished());
 }
+
+#[test]
+fn recycling_waits_for_workers_and_work_returned_between_items() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::time::Duration;
+
+    let sched = Arc::new(Sched::new(64, 128));
+    sched.limit_jobs(1);
+    let idx = sched.push_file(test_job(b"first", 1));
+    // The full plan must still be available until the planner releases work.
+    assert_eq!(sched.retire_jobs(None), None);
+    sched.release_preflighted_work();
+    assert!(matches!(sched.next(),Item::File(i) if i==idx));
+    let first = sched.access_jobs().unwrap();
+    let last = sched.access_jobs().unwrap();
+    sched.ranges_ready(idx, Vec::new());
+    let (tx, rx) = channel();
+    let copy = sched.clone();
+    let planner = std::thread::spawn(move || tx.send(copy.retire_jobs(Some(1))).unwrap());
+    drop(first);
+    // The queue is empty, but a worker still has a reply to settle.
+    let waiting = || {
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(30)),
+            Err(RecvTimeoutError::Timeout)
+        )
+    };
+    waiting();
+    assert_eq!(sched.jobs.lock().unwrap()[idx].rel(), "first");
+    sched.requeue(idx);
+    drop(last);
+    // A reply can put the same file back on the queue.
+    waiting();
+    assert!(matches!(sched.next(),Item::File(i) if i==idx));
+    let claim = sched.access_jobs().unwrap();
+    sched.ranges_ready(idx, Vec::new());
+    drop(claim);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Some(false)
+    );
+    planner.join().unwrap();
+    assert!(sched.jobs.lock().unwrap().is_empty());
+    assert!(!sched.finished());
+    sched.scan_done();
+    assert!(sched.finished());
+}
+
+#[test]
+fn recycling_keeps_link_counts_and_resets_per_file_state() {
+    let sched = Arc::new(Sched::new(64, 128));
+    sched.limit_jobs(2);
+    sched.release_preflighted_work();
+    for round in 0..4 {
+        for slot in 0..2 {
+            let mut job = test_job(b"name", 1);
+            job.entry.dev = round + 1;
+            job.dst_entry = Some(Entry {
+                dev: 1,
+                ino: 2,
+                nlink: 10,
+                ..job.entry.to_entry()
+            });
+            let idx = sched.push_file(job);
+            assert_eq!(idx, slot);
+            let mut jobs = sched.jobs.lock().unwrap();
+            assert!(jobs.first_preparation(idx));
+            assert_eq!(jobs.multiple_files(), round > 0 || slot > 0);
+            drop(jobs);
+            assert!(!sched.is_failed(idx));
+            if slot == 0 {
+                assert_eq!(sched.retire_jobs(None), None);
+            }
+        }
+        let access = sched.access_jobs().unwrap();
+        for _ in 0..2 {
+            let Item::File(i) = sched.next() else {
+                panic!("queued file")
+            };
+            sched.ranges_ready(i, Vec::new());
+        }
+        if round == 3 {
+            assert_eq!(sched.jobs.lock().unwrap().destination_names(0), 8);
+        }
+        drop(access);
+        assert_eq!(sched.retire_jobs(Some(1)), Some(round != 0));
+    }
+}
