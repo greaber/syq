@@ -1069,6 +1069,39 @@ fn fresh_batch_leaves_payload_for_workers_still_connecting() {
 }
 
 #[test]
+fn fresh_batch_includes_first_files_already_taken_by_peers() {
+    // All workers wake together. Each removes its first file before
+    // anyone measures the remaining queue.
+    let size = 5 << 20;
+    for active in [4, 8, 16] {
+        let sched = Sched::new(4096, 8192);
+        {
+            let mut inner = sched.inner.lock().unwrap();
+            inner.scan_done = true;
+            for i in 0..2 * active {
+                inner.files.push_test((size, Reverse(FileOrder::new(i))));
+            }
+        }
+        let first = (0..active)
+            .map(|_| {
+                let Item::File(idx) = sched.next() else {
+                    panic!("expected first file")
+                };
+                idx
+            })
+            .collect::<Vec<_>>();
+        let mut batches = Vec::new();
+        for idx in first {
+            let (files, bytes) = sched.begin_sized_batch(active, 128, Some(size));
+            let others = sched.take_small_near(idx, size, files - 1, bytes.saturating_sub(size));
+            sched.mark_fast(others.len());
+            batches.push(1 + others.len());
+        }
+        assert_eq!(batches, vec![2; active]);
+    }
+}
+
+#[test]
 fn fresh_batch_preserves_single_worker_and_streaming_windows() {
     for (workers, trickle) in [(1, false), (8, true)] {
         let sched = Sched::new(4096, 8192);

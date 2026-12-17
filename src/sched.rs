@@ -1675,8 +1675,8 @@ impl Sched {
 
     /// With a first file size, also return a target for total batch bytes,
     /// including that file. Otherwise only the file count is bounded.
-    /// The first file is already out of the queue. Divide its bytes and
-    /// the remaining bytes among workers that have not taken a batch yet.
+    /// Divide the queued bytes and the first files already claimed
+    /// among workers that have not taken a batch yet.
     /// While directories are being created, arrivals are too irregular
     /// to use the size of the queue as a measure of the work left.
     pub fn begin_sized_batch(
@@ -1692,12 +1692,17 @@ impl Sched {
         let bytes = match first_bytes {
             // Round to the nearest whole file for equal sizes, while still
             // leaving an even share of the payload in a mixed directory.
-            Some(size) if g.trickle_batch.is_none() && peers > 1 => g
-                .files
-                .bytes
-                .saturating_add(size)
-                .div_ceil(peers as u64)
-                .saturating_add(size / 2),
+            Some(size) if g.trickle_batch.is_none() && peers > 1 => {
+                // Other workers may have taken their first file too.
+                // Estimate those files at this one's size. Ordinary probes
+                // also count here, so allow at most one per worker.
+                let first = (g.probing - g.fast_probing).min(peers);
+                g.files
+                    .bytes
+                    .saturating_add(size.saturating_mul(first as u64))
+                    .div_ceil(peers as u64)
+                    .saturating_add(size / 2)
+            }
             _ => u64::MAX,
         };
         let target = match g.trickle_batch {
