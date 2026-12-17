@@ -1105,6 +1105,39 @@ fn fresh_batch_includes_first_files_already_taken_by_peers() {
 }
 
 #[test]
+fn fresh_batch_gives_early_workers_the_extra_equal_files() {
+    // When workers reach the queue one at a time, leaving a third
+    // file to the last worker can cost a round trip on a download.
+    let size = 5 << 20;
+    for active in [4usize, 8, 16] {
+        for files in (2 * active - 1)..=(2 * active + 2) {
+            let sched = Sched::new(4096, 8192);
+            {
+                let mut inner = sched.inner.lock().unwrap();
+                inner.scan_done = true;
+                for i in 0..files {
+                    inner.files.push_test((size, Reverse(FileOrder::new(i))));
+                }
+            }
+            for i in 0..active {
+                let Item::File(idx) = sched.next() else {
+                    panic!("expected first file")
+                };
+                let peers =
+                    sched.take_comparison_peers((idx, size), active, 128, size, 128 << 20, true);
+                sched.mark_fast(peers.len());
+                let expected = files / active + usize::from(i < files % active);
+                assert_eq!(
+                    1 + peers.len(),
+                    expected,
+                    "worker {i} of {active}, {files} files"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn fresh_batch_preserves_single_worker_and_streaming_windows() {
     for (workers, trickle) in [(1, false), (8, true)] {
         let sched = Sched::new(4096, 8192);

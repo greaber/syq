@@ -1715,18 +1715,20 @@ impl Sched {
         let available_files = g.files.len() + 1;
         let peers = active.saturating_sub(g.fast_batches).max(1);
         let bytes = match first_bytes {
-            // Round to the nearest whole file for equal sizes, while still
-            // leaving an even share of the payload in a mixed directory.
+            // Give earlier workers the extra file when sizes are alike. Round
+            // by half a file when the leader is large compared to the rest.
             Some(size) if g.trickle_batch.is_none() && peers > 1 => {
                 // Other workers may have taken their first file too.
                 // Estimate those files at this one's size. Ordinary probes
                 // also count here, so allow at most one per worker.
                 let first = (g.probing - g.fast_probing).min(peers);
-                g.files
+                let bytes = g
+                    .files
                     .bytes
-                    .saturating_add(size.saturating_mul(first as u64))
-                    .div_ceil(peers as u64)
-                    .saturating_add(size / 2)
+                    .saturating_add(size.saturating_mul(first as u64));
+                let average = bytes / (g.files.len() + first).max(1) as u64;
+                let rounding = (size / 2).max(average.min(size).saturating_sub(1));
+                bytes.div_ceil(peers as u64).saturating_add(rounding)
             }
             _ => u64::MAX,
         };
