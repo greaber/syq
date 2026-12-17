@@ -1043,6 +1043,43 @@ fn claimed_small_files_do_not_request_replacement_capacity() {
 }
 
 #[test]
+fn fresh_batch_distinguishes_siblings_from_workers_first_files() {
+    let sched = Sched::new(4096, 8192);
+    let large = 8 << 20;
+    for i in 0..144 {
+        let size = if i < 16 { large } else { 4096 };
+        sched.push_file(test_job(format!("f{i}").as_bytes(), size));
+    }
+    sched.scan_done();
+    // Four of eight workers have their first files while the other
+    // four are still starting. Each can take one more large file.
+    let first: [_; 4] = std::array::from_fn(|_| {
+        let Item::File(idx) = sched.next() else {
+            panic!("expected first file")
+        };
+        idx
+    });
+    let groups = first.map(|idx| {
+        let peers = sched.take_comparison_peers((idx, large), 8, 128, large, 128 << 20, true);
+        assert_eq!(peers.iter().filter(|&&i| i < 16).count(), 1);
+        peers
+    });
+    // Small siblings are ineligible on this path. Returning them must
+    // restore both the queue size and the remaining work estimate.
+    for peers in groups {
+        let small: Vec<_> = peers.into_iter().filter(|&i| i >= 16).collect();
+        sched.return_comparison_peers(&small);
+        sched.complete_fast_batch(2);
+    }
+    let g = sched.inner.lock().unwrap();
+    assert_eq!(g.fast_batches, 0);
+    assert_eq!(g.probing, 0);
+    assert_eq!(g.fast_probing, 0);
+    assert_eq!(g.files.len(), 8 + 128);
+    assert_eq!(g.files.bytes, 8 * large + 128 * 4096);
+}
+
+#[test]
 fn fresh_batch_leaves_payload_for_workers_still_connecting() {
     // All the large files are siblings. Splitting only by file count
     // would let the first worker take all of them.
@@ -1062,7 +1099,6 @@ fn fresh_batch_leaves_payload_for_workers_still_connecting() {
         };
         assert!(idx < 16);
         let peers = sched.take_comparison_peers((idx, large), 8, 128, large, 128 << 20, true);
-        sched.mark_fast(peers.len());
         assert_eq!(peers.iter().filter(|&&i| i < 16).count(), 1);
     }
 }
@@ -1098,7 +1134,7 @@ fn fresh_batch_includes_first_files_already_taken_by_peers() {
             batches.push(1 + peers.len());
         }
         for &n in &batches {
-            sched.mark_fast(n - 1);
+            sched.complete_fast_batch(n);
         }
         assert_eq!(batches, vec![2; active]);
     }
@@ -1125,7 +1161,6 @@ fn fresh_batch_gives_early_workers_the_extra_equal_files() {
                 };
                 let peers =
                     sched.take_comparison_peers((idx, size), active, 128, size, 128 << 20, true);
-                sched.mark_fast(peers.len());
                 let expected = files / active + usize::from(i < files % active);
                 assert_eq!(
                     1 + peers.len(),
@@ -1185,7 +1220,6 @@ fn fresh_batch_rounds_near_an_even_share_of_large_files() {
                 assert!(idx < count);
                 let peers =
                     sched.take_comparison_peers((idx, large), active, 128, large, 128 << 20, true);
-                sched.mark_fast(peers.len());
                 let n = 1 + peers.iter().filter(|&&i| i < count).count();
                 if claimed == 0 {
                     assert_eq!(n, 2);

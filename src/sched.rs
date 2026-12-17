@@ -1689,14 +1689,39 @@ impl Sched {
         let mut g = self.inner.lock().unwrap();
         let (target, share) =
             Self::begin_sized_batch(&mut g, active, max_n, share_bytes.then_some(size));
-        Self::take_small_group(
+        let siblings = Self::take_small_group(
             &mut g,
             Some(first),
             max_size,
             target - 1,
             max_bytes.min(share).saturating_sub(size),
             1,
-        )
+        );
+        // Other workers sizing their batches must not count these
+        // siblings as first files while we check their eligibility.
+        g.fast_probing += siblings.len();
+        siblings
+    }
+
+    /// Return ineligible siblings together, preserving their queue order.
+    pub fn return_comparison_peers(&self, files: &[usize]) {
+        if files.is_empty() {
+            return;
+        }
+        let queued: Vec<_> = {
+            let jobs = self.jobs.lock().unwrap();
+            files
+                .iter()
+                .map(|&idx| (jobs[idx].entry.size, Reverse(FileOrder::new(idx))))
+                .collect()
+        };
+        let mut g = self.inner.lock().unwrap();
+        g.probing -= files.len();
+        g.fast_probing -= files.len();
+        for file in queued {
+            g.files.push(file);
+        }
+        self.wake_takers(g, files.len());
     }
 
     /// With a first file size, also return a target for total batch bytes,

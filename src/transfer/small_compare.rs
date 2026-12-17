@@ -485,8 +485,6 @@ impl Worker {
             // No file data is read from the source in this step.
             max_file * COMPARE_WINDOW as u64
         } else if first.dst_entry.is_none() {
-            // On a download, a few large files among many small ones can
-            // carry most of the data. Leave work for other connections.
             COMPARE_GROUP_BYTES * 2 * COMPARE_WINDOW as u64
         } else if self.compact_windows && self.overlaps_source_hashes() {
             // A file larger than the compact group forms a group on its
@@ -498,6 +496,8 @@ impl Worker {
             group_bytes * 2 * COMPARE_WINDOW as u64
         };
         let mut batch = vec![idx];
+        // A few large files may carry most of a new download's data.
+        // Leave a share for other connections.
         batch.extend(self.sched.take_comparison_peers(
             (idx, first.entry.size),
             self.gate.active(),
@@ -511,10 +511,7 @@ impl Worker {
                 || (self.compare_candidate(i)
                     && (!hash_only || self.sched.jobs.lock().unwrap()[i].entry.size > inline))
         });
-        for i in others {
-            self.sched.return_unstarted(Item::File(i));
-        }
-        self.sched.mark_fast(batch.len() - 1);
+        self.sched.return_comparison_peers(&others);
         self.benchmark.compared_files += batch.len() as u64;
         let (outcomes, result) = self.compare_small_files(&batch);
         // Requeue before releasing the claim, so the queue is never empty
