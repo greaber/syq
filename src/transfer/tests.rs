@@ -11328,6 +11328,29 @@ fn direct_copy_decline_returns_work_before_allocating_range_buffers() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn planning_windows_require_known_local_filesystems_at_both_ends() {
+    let hint = |kind: &str| FilesystemHint {
+        identity: String::new(),
+        kind: kind.into(),
+        device: 1,
+    };
+    let ext = hint("ext");
+    for kind in ["ext", "xfs", "btrfs", "zfs", "tmpfs", "overlay"] {
+        assert!(local_planning_filesystems(Some(&ext), Some(&hint(kind))));
+    }
+    for fs in [
+        None,
+        Some(hint("other")),
+        Some(hint("nfs")),
+        Some(hint("fuse")),
+    ] {
+        assert!(!local_planning_filesystems(Some(&ext), fs.as_ref()));
+        assert!(!local_planning_filesystems(fs.as_ref(), Some(&ext)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn local_whole_file_batches_keep_the_size_limit_of_the_selected_copy_path() {
     // Raising the direct worker ceiling must leave native file copies
     // above the ordinary local cutoff on their original path.

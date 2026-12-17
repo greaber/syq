@@ -311,6 +311,22 @@ fn initial_fast_workers(
 // receiver-side copy path without shrinking ordinary range requests.
 const LOCAL_FAST_FILE_BYTES: u64 = 64 * 1024;
 
+// Do not pause a scan waiting for batches on a network or unknown
+// filesystem. The destination's network hint alone can be false for both
+// a local filesystem and an unrecognized one.
+fn local_planning_filesystems(
+    source: Option<&FilesystemHint>,
+    destination: Option<&FilesystemHint>,
+) -> bool {
+    let local = |fs: &FilesystemHint| {
+        matches!(
+            fs.kind.as_str(),
+            "ext" | "xfs" | "btrfs" | "zfs" | "tmpfs" | "overlay"
+        )
+    };
+    source.is_some_and(local) && destination.is_some_and(local)
+}
+
 fn fast_file_size_limit(opts: &Opts, bwlimit: Option<&BandwidthLimit>) -> u64 {
     // New files have no comparison basis. Their batching ceiling follows
     // transfer payload and batch limits, independently of hash granularity.
@@ -5029,13 +5045,10 @@ fn run_transfer(
                 // the whole plan, and a remote receiver can retain claims.
                 if automatic_local_scan
                     && !network_destination
-                    && destination_filesystem.is_some()
-                    && source_filesystem.as_ref().is_some_and(|fs| {
-                        matches!(
-                            fs.kind.as_str(),
-                            "ext" | "xfs" | "btrfs" | "zfs" | "tmpfs" | "overlay"
-                        )
-                    })
+                    && local_planning_filesystems(
+                        source_filesystem.as_ref(),
+                        destination_filesystem.as_ref(),
+                    )
                 {
                     let n = resources.job_limit(
                         destination_filesystem

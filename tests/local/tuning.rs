@@ -3082,6 +3082,21 @@ fn matching_files_release_local_planning_records_between_small_batches() {
         .run()
         .unwrap();
     assert_output_ok(&output);
+    for i in 0..count {
+        assert_eq!(read(&t.path(&format!("dst/tree/f{i:04}"))), b"correct");
+    }
+    // Both endpoints live on the same temporary mount. A network,
+    // unfamiliar or anonymous mount keeps the ordinary unbounded scan.
+    let mount = syq_rooted::fs_caps::file_system_of(&fs::File::open(&t.0).unwrap()).unwrap();
+    if mount.fsid().iter().all(|b| *b == 0)
+        || !matches!(
+            mount.facts().kind,
+            "ext" | "xfs" | "btrfs" | "zfs" | "tmpfs" | "overlay"
+        )
+    {
+        assert!(!log.exists());
+        return;
+    }
     // Matches disappear from the progress total. They still occupy job
     // records until the planner releases a window. A 256-job window can
     // overshoot by at most one batch of fewer than 256 entries.
@@ -3095,7 +3110,4 @@ fn matching_files_release_local_planning_records_between_small_batches() {
         (count - 255..=count).contains(&groups.iter().sum()),
         "{groups:?}"
     );
-    for i in 0..count {
-        assert_eq!(read(&t.path(&format!("dst/tree/f{i:04}"))), b"correct");
-    }
 }
