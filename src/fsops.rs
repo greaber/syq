@@ -107,6 +107,8 @@ mod small_batch;
 mod source_selection;
 mod stages;
 pub(crate) mod vouch;
+#[cfg(target_os = "linux")]
+mod writeback;
 
 pub(crate) use apply::*;
 pub(crate) use entry::*;

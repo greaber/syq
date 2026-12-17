@@ -104,7 +104,7 @@ mod version_is;
 mod wire_budget;
 mod write_gate;
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(target_os = "linux")]
 fn copy_process(argv: &[std::ffi::OsString]) -> bool {
     match argv.get(1).and_then(|arg| arg.to_str()) {
         Some(cmd @ ("cp" | "rsync" | "mv")) => match argv.get(2).and_then(|arg| arg.to_str()) {
@@ -169,7 +169,14 @@ fn tune_allocator(argv: &[std::ffi::OsString]) {
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn tune_allocator(_: &[std::ffi::OsString]) {}
+fn tune_allocator(_argv: &[std::ffi::OsString]) {
+    // Without glibc there is no heap adjustment. Still sample before
+    // this process starts filling the page cache with the copy itself.
+    #[cfg(target_os = "linux")]
+    if copy_process(_argv) {
+        resources::Capacity::initial_memory();
+    }
+}
 
 /// Many workers each keep a few files open; the default soft limit (1024 on
 /// Linux, 256 on macOS) is too small for -j32, so use whatever the hard limit

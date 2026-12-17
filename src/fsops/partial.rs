@@ -3073,7 +3073,7 @@ impl FsOps {
         self.check_sparse_payload(len, extents, hash)?;
         let sparse = self.sparse;
         self.write_held_range(target, inplace, attempt, off, len, |file| {
-            file.write_sparse_range_at(off, len, extents, sparse)
+            file.write_sparse_range_at(off, len, extents, sparse, inplace)
         })
     }
 
@@ -3087,7 +3087,8 @@ impl FsOps {
         sparse: bool,
     ) -> Result<()> {
         self.write_held_range(target, inplace, attempt, off, data.len() as u64, |file| {
-            file.write_range_at(data, off, sparse)
+            file.write_range_at(data, off, sparse)?;
+            Ok(data.len() as u64)
         })
     }
 
@@ -3098,7 +3099,7 @@ impl FsOps {
         attempt: u32,
         off: u64,
         len: u64,
-        apply: impl Fn(&CachedFile) -> io::Result<()>,
+        apply: impl Fn(&CachedFile) -> io::Result<u64>,
     ) -> Result<()> {
         let operation = self.operation.clone();
         let rooted = self.destination_mutation_target(target.path)?;
@@ -3117,6 +3118,8 @@ impl FsOps {
             self.comparison_window = None;
         }
         let copy_id = *target.id;
+        #[cfg(target_os = "linux")]
+        let staged_dense = !inplace && !self.sparse;
         let mut write = |relative: &RelativePath, label: &Path| {
             let held = stages::of(self.stage_scope, &rooted, &copy_id, inplace);
             let (file, _) = self.cached_held(label, held, relative, attempt)?;
@@ -3138,6 +3141,16 @@ impl FsOps {
                 format_args!("write {off} {len}"),
             )?;
             let result = apply(file);
+            #[cfg(target_os = "linux")]
+            let result = result.and_then(|dirty| {
+                if staged_dense {
+                    writeback::range(file.file(), off, len, file.declared(), dirty)
+                } else {
+                    Ok(())
+                }
+            });
+            #[cfg(not(target_os = "linux"))]
+            let result = result.map(|_| ());
             if result.is_ok() {
                 writing.bytes(len);
             }

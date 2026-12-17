@@ -2245,6 +2245,10 @@ impl FsOps {
             }),
         }
         .with_context(|| format!("write {}", stage.label.display()))?;
+        #[cfg(target_os = "linux")]
+        if !self.sparse {
+            writeback::whole(&stage.file, data.len() as u64, stage.created.dev())?;
+        }
         Ok(())
     }
 

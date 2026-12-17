@@ -78,10 +78,12 @@ with fixed worker counts or transfer sizes. Sharing arenas or allocating
 buffers again can cost time. Each process keeps the settings it chose at
 startup, including a long-running receiver.
 
-On Linux, a receiver with little memory writing new files to XFS can ask
-the kernel to start writing completed files to disk sooner. This can
-reduce pauses while the receiver waits for memory. It does not guarantee
-that the files have reached durable storage when the copy ends.
+On Linux, a receiver that starts with little memory can ask XFS to write
+temporary files to disk sooner and occasionally wait for those writes.
+This can keep unwritten data from exhausting memory. A copy can take
+longer, especially on slow storage. This applies even with fixed worker
+counts or transfer sizes. It excludes sparse output and in-place writes.
+It does not guarantee that data is durable when the copy ends.
 
 Syq estimates available resources at startup. Other jobs can use the same
 memory, and even a single worker can run out.
