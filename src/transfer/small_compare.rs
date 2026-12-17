@@ -467,11 +467,6 @@ impl Worker {
         let first = self.job(idx);
         let fresh_download =
             self.opts.src_remote && !self.opts.dst_remote && first.dst_entry.is_none();
-        let (target, share) = self.sched.begin_sized_batch(
-            self.gate.active(),
-            self.fast_batch_files,
-            fresh_download.then_some(first.entry.size),
-        );
         let (max_file, group_bytes) = self.compare_group_limits();
         // Only differing blocks cross the network, so a batch holds enough
         // groups to keep the pipeline full: two windows of them.
@@ -480,10 +475,10 @@ impl Worker {
         let inline = self.whole_reply_limit();
         let hash_only =
             self.overlaps_source_hashes() && !first.inplace && first.entry.size > inline;
-        let target = if hash_only {
-            target.min(COMPARE_WINDOW)
+        let max_n = if hash_only {
+            self.fast_batch_files.min(COMPARE_WINDOW)
         } else {
-            target
+            self.fast_batch_files
         };
         let batch_bytes = if hash_only {
             // These groups determine whether there is a readable basis.
@@ -492,7 +487,7 @@ impl Worker {
         } else if first.dst_entry.is_none() {
             // On a download, a few large files among many small ones can
             // carry most of the data. Leave work for other connections.
-            (COMPARE_GROUP_BYTES * 2 * COMPARE_WINDOW as u64).min(share)
+            COMPARE_GROUP_BYTES * 2 * COMPARE_WINDOW as u64
         } else if self.compact_windows && self.overlaps_source_hashes() {
             // A file larger than the compact group forms a group on its
             // own. Keep two windows of these jobs available too. Only
@@ -503,11 +498,13 @@ impl Worker {
             group_bytes * 2 * COMPARE_WINDOW as u64
         };
         let mut batch = vec![idx];
-        batch.extend(self.sched.take_small_near(
-            idx,
+        batch.extend(self.sched.take_comparison_peers(
+            (idx, first.entry.size),
+            self.gate.active(),
+            max_n,
             max_file,
-            target - 1,
-            batch_bytes.saturating_sub(first.entry.size),
+            batch_bytes,
+            fresh_download && !hash_only,
         ));
         let (batch, others): (Vec<usize>, Vec<usize>) = batch.into_iter().partition(|&i| {
             i == idx

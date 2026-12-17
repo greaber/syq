@@ -1670,7 +1670,33 @@ impl Sched {
     /// that has not yet claimed a batch a comparable share of the queue. The
     /// WAN ceiling remains useful without letting early local workers drain it.
     pub fn begin_fast_batch(&self, active: usize, max_n: usize) -> usize {
-        self.begin_sized_batch(active, max_n, None).0
+        let mut g = self.inner.lock().unwrap();
+        Self::begin_sized_batch(&mut g, active, max_n, None).0
+    }
+
+    /// Size the batch and remove its siblings under the same queue lock.
+    /// Otherwise a second worker can divide the same files among fewer
+    /// workers before the first has taken its share.
+    pub fn take_comparison_peers(
+        &self,
+        (first, size): (usize, u64),
+        active: usize,
+        max_n: usize,
+        max_size: u64,
+        max_bytes: u64,
+        share_bytes: bool,
+    ) -> Vec<usize> {
+        let mut g = self.inner.lock().unwrap();
+        let (target, share) =
+            Self::begin_sized_batch(&mut g, active, max_n, share_bytes.then_some(size));
+        Self::take_small_group(
+            &mut g,
+            Some(first),
+            max_size,
+            target - 1,
+            max_bytes.min(share).saturating_sub(size),
+            1,
+        )
     }
 
     /// With a first file size, also return a target for total batch bytes,
@@ -1679,13 +1705,12 @@ impl Sched {
     /// among workers that have not taken a batch yet.
     /// While directories are being created, arrivals are too irregular
     /// to use the size of the queue as a measure of the work left.
-    pub fn begin_sized_batch(
-        &self,
+    fn begin_sized_batch(
+        g: &mut Inner,
         active: usize,
         max_n: usize,
         first_bytes: Option<u64>,
     ) -> (usize, u64) {
-        let mut g = self.inner.lock().unwrap();
         debug_assert!(g.probing > g.fast_probing);
         let available_files = g.files.len() + 1;
         let peers = active.saturating_sub(g.fast_batches).max(1);
@@ -2068,7 +2093,8 @@ impl Sched {
     /// being probed, like `Item::File`.
     #[cfg(test)]
     pub fn take_small(&self, max_size: u64, max_n: usize, max_bytes: u64) -> Vec<usize> {
-        self.take_small_group(None, max_size, max_n, max_bytes, 1)
+        let mut g = self.inner.lock().unwrap();
+        Self::take_small_group(&mut g, None, max_size, max_n, max_bytes, 1)
     }
 
     pub fn take_small_near(
@@ -2078,7 +2104,8 @@ impl Sched {
         max_n: usize,
         max_bytes: u64,
     ) -> Vec<usize> {
-        self.take_small_group(Some(first), max_size, max_n, max_bytes, 1)
+        let mut g = self.inner.lock().unwrap();
+        Self::take_small_group(&mut g, Some(first), max_size, max_n, max_bytes, 1)
     }
 
     /// Take additional files for this worker to hash. Bound both the
@@ -2090,18 +2117,18 @@ impl Sched {
         max_n: usize,
         max_bytes: u64,
     ) -> Vec<usize> {
-        self.take_small_group(Some(first), max_bytes, max_n, max_bytes, active)
+        let mut g = self.inner.lock().unwrap();
+        Self::take_small_group(&mut g, Some(first), max_bytes, max_n, max_bytes, active)
     }
 
     fn take_small_group(
-        &self,
+        g: &mut Inner,
         first: Option<usize>,
         max_size: u64,
         max_n: usize,
         max_bytes: u64,
         active: usize,
     ) -> Vec<usize> {
-        let mut g = self.inner.lock().unwrap();
         let files = &mut g.files;
         // For hash look-ahead, leave each active worker an equal share.
         // Count the file already claimed and choose under the queue lock.

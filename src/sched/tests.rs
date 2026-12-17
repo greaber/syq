@@ -1061,8 +1061,7 @@ fn fresh_batch_leaves_payload_for_workers_still_connecting() {
             panic!("expected large file")
         };
         assert!(idx < 16);
-        let (files, bytes) = sched.begin_sized_batch(8, 128, Some(large));
-        let peers = sched.take_small_near(idx, large, files - 1, bytes.saturating_sub(large));
+        let peers = sched.take_comparison_peers((idx, large), 8, 128, large, 128 << 20, true);
         sched.mark_fast(peers.len());
         assert_eq!(peers.iter().filter(|&&i| i < 16).count(), 1);
     }
@@ -1090,12 +1089,16 @@ fn fresh_batch_includes_first_files_already_taken_by_peers() {
                 idx
             })
             .collect::<Vec<_>>();
+        // Have the workers return to the queue in reverse order.
+        // Leave every sibling unclassified until all claims finish.
         let mut batches = Vec::new();
-        for idx in first {
-            let (files, bytes) = sched.begin_sized_batch(active, 128, Some(size));
-            let others = sched.take_small_near(idx, size, files - 1, bytes.saturating_sub(size));
-            sched.mark_fast(others.len());
-            batches.push(1 + others.len());
+        for idx in first.into_iter().rev() {
+            let peers =
+                sched.take_comparison_peers((idx, size), active, 128, size, 128 << 20, true);
+            batches.push(1 + peers.len());
+        }
+        for &n in &batches {
+            sched.mark_fast(n - 1);
         }
         assert_eq!(batches, vec![2; active]);
     }
@@ -1115,9 +1118,11 @@ fn fresh_batch_preserves_single_worker_and_streaming_windows() {
                 inner.files.push_test((8 << 20, Reverse(FileOrder::new(i))));
             }
         }
-        assert!(matches!(sched.try_next(), Some(Item::File(_))));
-        let (files, bytes) = sched.begin_sized_batch(workers, 128, Some(8 << 20));
-        let peers = sched.take_small(8 << 20, files - 1, bytes.saturating_sub(8 << 20));
+        let Some(Item::File(idx)) = sched.try_next() else {
+            panic!("expected first file")
+        };
+        let peers =
+            sched.take_comparison_peers((idx, 8 << 20), workers, 128, 8 << 20, 128 << 20, true);
         assert_eq!(peers.len(), 3);
     }
 }
@@ -1145,9 +1150,8 @@ fn fresh_batch_rounds_near_an_even_share_of_large_files() {
                     panic!("expected large file")
                 };
                 assert!(idx < count);
-                let (files, bytes) = sched.begin_sized_batch(active, 128, Some(large));
                 let peers =
-                    sched.take_small_near(idx, large, files - 1, bytes.saturating_sub(large));
+                    sched.take_comparison_peers((idx, large), active, 128, large, 128 << 20, true);
                 sched.mark_fast(peers.len());
                 let n = 1 + peers.iter().filter(|&&i| i < count).count();
                 if claimed == 0 {
