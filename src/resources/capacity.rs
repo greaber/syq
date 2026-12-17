@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 const UNLIMITED: u16 = crate::server::MAX_WORKER_CONNECTIONS as u16;
 const COMPACT_MIB: usize = 56;
 const FULL_MIB: usize = 128;
-#[cfg(any(target_os = "linux", test))]
 const CONTROL_MIB: u64 = 16;
 #[cfg(any(target_os = "linux", test))]
 const ONE_COMPACT_WORKER: u64 = (COMPACT_MIB as u64 + CONTROL_MIB) << 20;
@@ -144,7 +143,6 @@ impl Capacity {
         ssh_step_bytes(local_ssh_step(), self.ssh_step)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     fn budget(bytes: u64) -> u64 {
         // A coordinator and local receiver can share a limit. Two independent
         // copies can also sample the same headroom before either starts. Leave
