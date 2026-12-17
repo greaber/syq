@@ -3723,6 +3723,97 @@ fn independent_ssh_logins_increase_gradually_with_the_size_of_the_plan() {
 }
 
 #[test]
+fn short_ssh_setup_adjusts_only_the_volume_per_login() {
+    use std::time::Duration;
+    const MIB: u64 = 1 << 20;
+    // At 8 MiB per step, the original plan already opens every
+    // independent login by 88 MiB. A fast link delays these logins,
+    // with an upper bound even at a measured duration of zero.
+    for (sample, expected) in [
+        (None, 8 * MIB),
+        (Some(0), 32 * MIB),
+        (Some(1_999), 32 * MIB),
+        (Some(2_000), 32 * MIB),
+        (Some(2_001), 8 * MIB * 8_000 / 2_001),
+        (Some(4_000), 16 * MIB),
+        (Some(4_001), 8 * MIB * 8_000 / 4_001),
+        (Some(6_000), 8 * MIB * 8_000 / 6_000),
+        (Some(7_999), 8 * MIB * 8_000 / 7_999),
+        (Some(8_000), 8 * MIB),
+        (Some(8_001), 8 * MIB),
+        (Some(64_000), 8 * MIB),
+    ] {
+        let plan = SshChannels::default();
+        if let Some(micros) = sample {
+            plan.setup.set(Duration::from_micros(micros)).unwrap();
+        }
+        let progress = Progress::new(false, false, None);
+        plan.plan(8, 0, || 8 * MIB);
+        for n in 1..=6usize {
+            let bytes = (n + 5) as u64 * expected;
+            progress.bytes_total.store(bytes - 1, Relaxed);
+            assert_eq!(plan.shared(&progress), 9 - n);
+            assert!(plan.share_at_start(8 - n, &progress));
+            progress.bytes_total.store(bytes, Relaxed);
+            assert_eq!(plan.shared(&progress), 8 - n);
+            assert!(!plan.share_at_start(8 - n, &progress));
+            plan.plan(8, bytes + 1, || unreachable!());
+            assert_eq!(plan.shared(&progress), 8 - n);
+        }
+    }
+    for (step, micros, adjusted) in [
+        (4, 4_000, 8),
+        (4, 2_000, 16),
+        (12, 4_000, 16),
+        (16, 1_000, 32),
+        (64, 1_000, 64),
+    ] {
+        let plan = SshChannels::default();
+        plan.setup.set(Duration::from_micros(micros)).unwrap();
+        plan.plan(8, 0, || step * MIB);
+        let progress = Progress::new(false, false, None);
+        progress.bytes_total.store(6 * adjusted * MIB - 1, Relaxed);
+        assert_eq!(plan.shared(&progress), 8);
+        progress.bytes_total.store(6 * adjusted * MIB, Relaxed);
+        assert_eq!(plan.shared(&progress), 7);
+    }
+}
+
+#[test]
+fn short_ssh_copies_respect_the_initial_work_available() {
+    const MIB: u64 = 1 << 20;
+    for workers in 1..=12 {
+        let progress = Progress::new(false, false, None);
+        let channels = SshChannels::default();
+        channels
+            .setup
+            .set(std::time::Duration::from_millis(2))
+            .unwrap();
+        channels.plan(workers, 0, || 8 * MIB);
+        let starters = workers.min(8) as u64;
+        for files in 0..=17u64 {
+            progress.files_total.store(files, Relaxed);
+            let step = (4 * MIB * starters).max(8 * MIB);
+            for bytes in [
+                6 * step - 1,
+                6 * step,
+                6 * step + 1,
+                11 * step - 1,
+                11 * step,
+                11 * step + 1,
+            ] {
+                progress.bytes_total.store(bytes, Relaxed);
+                assert_eq!(
+                    channels.shared(&progress),
+                    planned_ssh_channels(workers, bytes, step),
+                    "{workers} workers with {files} files and {bytes} bytes"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn more_tcp_space_allows_one_more_shared_start_at_a_time() {
     let progress = Progress::new(false, false, None);
     assert!(!SshChannels::default().share_at_start(0, &progress));

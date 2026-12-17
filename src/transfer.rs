@@ -288,7 +288,19 @@ impl SshChannels {
             .bytes
             .load(Relaxed)
             .max(progress.bytes_total.load(Relaxed));
-        planned_ssh_channels(self.initial.load(Relaxed), bytes, step).max(1)
+        let workers = self.initial.load(Relaxed).min(tune::START_SSH);
+        // On a nearby link a small TCP window can turn over several
+        // times while another login opens. With fewer workers each
+        // independent connection matters more. Scale the adjustment
+        // down accordingly.
+        // share_at_start still uses the original buffer estimate for
+        // workers waiting for independent connections.
+        let step = self.setup.get().map_or(step, |setup| {
+            let micros = setup.as_micros().clamp(1_000, 8_000) as u64;
+            let nearby = step.min(8 << 20) * workers as u64 * 1_000 / micros;
+            step.max(nearby.min(32 << 20))
+        });
+        planned_ssh_channels(workers, bytes, step).max(1)
     }
 }
 
