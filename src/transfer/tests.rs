@@ -3188,9 +3188,12 @@ fn fresh_download_leaves_large_jobs_for_the_next_worker() {
     if !crate::identity::supports_capacity() {
         return;
     }
-    for (remote_source, remote_target, expected) in
-        [(true, false, 2), (false, true, 4), (true, true, 4)]
-    {
+    for (remote_source, remote_target, existing, expected) in [
+        (true, false, 0, 2),
+        (true, false, 4, 4),
+        (false, true, 0, 4),
+        (true, true, 0, 4),
+    ] {
         let temp = crate::test_support::tempdir().unwrap();
         let target = temp.path().join("target");
         std::fs::create_dir(&target).unwrap();
@@ -3210,6 +3213,18 @@ fn fresh_download_leaves_large_jobs_for_the_next_worker() {
             job.entry.mtime_nsec = md.mtime_nsec() as u32;
             job.entry.dev = md.dev();
             job.entry.ino = md.ino();
+            if n < existing {
+                let path = target.join(&name);
+                std::fs::write(&path, vec![0xff; len]).unwrap();
+                let previous = std::fs::metadata(path).unwrap();
+                job.dst_entry = Some(Entry {
+                    mtime: previous.mtime(),
+                    mtime_nsec: previous.mtime_nsec() as u32,
+                    dev: previous.dev(),
+                    ino: previous.ino(),
+                    ..job.entry.to_entry()
+                });
+            }
             sched.push_file(job);
         }
         sched.scan_done();
@@ -3232,8 +3247,8 @@ fn fresh_download_leaves_large_jobs_for_the_next_worker() {
             answer: move |request| dest.handle(&request),
             replies: Default::default(),
         });
-        // By file count the first batch could take six jobs. Only the
-        // four large ones qualify for streaming. A download takes two.
+        // By count the first batch could take six jobs. The four large
+        // ones qualify. Only a new-file download leaves two for a peer.
         worker.process_item(sched.next()).unwrap();
         assert_eq!(worker.benchmark.compared_files, expected);
         assert!(worker.progress.files_done.load(Relaxed) > 0);
@@ -3790,15 +3805,15 @@ fn short_ssh_setup_adjusts_only_the_volume_per_login() {
     for (sample, expected) in [
         (None, 8 * MIB),
         (Some(0), 32 * MIB),
-        (Some(1_999), 32 * MIB),
-        (Some(2_000), 32 * MIB),
-        (Some(2_001), 8 * MIB * 8_000 / 2_001),
-        (Some(4_000), 16 * MIB),
-        (Some(4_001), 8 * MIB * 8_000 / 4_001),
-        (Some(6_000), 8 * MIB * 8_000 / 6_000),
-        (Some(7_999), 8 * MIB * 8_000 / 7_999),
-        (Some(8_000), 8 * MIB),
-        (Some(8_001), 8 * MIB),
+        (Some(3_999), 32 * MIB),
+        (Some(4_000), 32 * MIB),
+        (Some(4_001), 8 * MIB * 16_000 / 4_001),
+        (Some(8_000), 16 * MIB),
+        (Some(8_001), 8 * MIB * 16_000 / 8_001),
+        (Some(12_000), 8 * MIB * 16_000 / 12_000),
+        (Some(15_999), 8 * MIB * 16_000 / 15_999),
+        (Some(16_000), 8 * MIB),
+        (Some(16_001), 8 * MIB),
         (Some(64_000), 8 * MIB),
     ] {
         let plan = SshChannels::default();
@@ -3806,6 +3821,7 @@ fn short_ssh_setup_adjusts_only_the_volume_per_login() {
             plan.setup.set(Duration::from_micros(micros)).unwrap();
         }
         let progress = Progress::new(false, false, None);
+        progress.files_total.store(128, Relaxed);
         plan.plan(8, 0, || 8 * MIB);
         for n in 1..=6usize {
             let bytes = (n + 5) as u64 * expected;
@@ -3820,9 +3836,9 @@ fn short_ssh_setup_adjusts_only_the_volume_per_login() {
         }
     }
     for (step, micros, adjusted) in [
-        (4, 4_000, 8),
-        (4, 2_000, 16),
-        (12, 4_000, 16),
+        (4, 8_000, 8),
+        (4, 4_000, 16),
+        (12, 8_000, 16),
         (16, 1_000, 32),
         (64, 1_000, 64),
     ] {
@@ -3830,6 +3846,7 @@ fn short_ssh_setup_adjusts_only_the_volume_per_login() {
         plan.setup.set(Duration::from_micros(micros)).unwrap();
         plan.plan(8, 0, || step * MIB);
         let progress = Progress::new(false, false, None);
+        progress.files_total.store(128, Relaxed);
         progress.bytes_total.store(6 * adjusted * MIB - 1, Relaxed);
         assert_eq!(plan.shared(&progress), 8);
         progress.bytes_total.store(6 * adjusted * MIB, Relaxed);
@@ -3839,35 +3856,79 @@ fn short_ssh_setup_adjusts_only_the_volume_per_login() {
 
 #[test]
 fn short_ssh_copies_respect_the_initial_work_available() {
-    const MIB: u64 = 1 << 20;
+    // The first independent login depends on the work per starter.
+    // One or two starters already stay together at every size.
     for workers in 1..=12 {
-        let progress = Progress::new(false, false, None);
+        let starters = workers.min(8);
         let channels = SshChannels::default();
         channels
             .setup
             .set(std::time::Duration::from_millis(2))
             .unwrap();
-        channels.plan(workers, 0, || 8 * MIB);
-        let starters = workers.min(8) as u64;
-        for files in 0..=17u64 {
-            progress.files_total.store(files, Relaxed);
-            let step = (4 * MIB * starters).max(8 * MIB);
-            for bytes in [
-                6 * step - 1,
-                6 * step,
-                6 * step + 1,
-                11 * step - 1,
-                11 * step,
-                11 * step + 1,
-            ] {
-                progress.bytes_total.store(bytes, Relaxed);
-                assert_eq!(
-                    channels.shared(&progress),
-                    planned_ssh_channels(workers, bytes, step),
-                    "{workers} workers with {files} files and {bytes} bytes"
-                );
-            }
+        channels.plan(workers, 0, || 8 << 20);
+        let progress = Progress::new(false, false, None);
+        for (jobs, cutoff) in [(1, 48u64), (2, 48), (4, 96), (8, 192), (16, 192)] {
+            progress.files_total.store(jobs * starters as u64, Relaxed);
+            progress.bytes_total.store((cutoff << 20) - 1, Relaxed);
+            assert_eq!(channels.shared(&progress), starters);
+            progress.bytes_total.store(cutoff << 20, Relaxed);
+            assert_eq!(
+                channels.shared(&progress),
+                starters - usize::from(starters > 2)
+            );
         }
+    }
+
+    // At 2 ms, a few large files need the independent logins even
+    // when the same byte count in short jobs can share one login.
+    let progress = Progress::new(false, false, None);
+    let channels = SshChannels::default();
+    channels
+        .setup
+        .set(std::time::Duration::from_millis(2))
+        .unwrap();
+    channels.plan(8, 0, || 8 << 20);
+    progress.bytes_total.store(160 << 20, Relaxed);
+    for (files, shared) in [
+        (0, 2),
+        (8, 2),
+        (10, 2),
+        (16, 2),
+        (29, 2),
+        (30, 3),
+        (32, 3),
+        (33, 4),
+        (40, 5),
+        (53, 7),
+        (54, 8),
+        (64, 8),
+        (4_080, 8),
+    ] {
+        progress.files_total.store(files, Relaxed);
+        assert_eq!(channels.shared(&progress), shared, "{files} files");
+        for id in 0..8 {
+            assert_eq!(channels.share_at_start(id, &progress), id < shared);
+        }
+    }
+
+    // One file below, at and above four files per worker.
+    // 32 files give a 16 MiB step, with the first independent login
+    // at 96 MiB and the last at 176 MiB.
+    for (files, before, at, after) in [(31, 7, 7, 7), (32, 8, 7, 7), (33, 8, 8, 8)] {
+        progress.files_total.store(files, Relaxed);
+        for (total, expected) in [
+            ((96 << 20) - 1, before),
+            (96 << 20, at),
+            ((96 << 20) + 1, after),
+        ] {
+            progress.bytes_total.store(total, Relaxed);
+            assert_eq!(channels.shared(&progress), expected);
+        }
+    }
+    progress.files_total.store(32, Relaxed);
+    for (total, expected) in [((176 << 20) - 1, 3), (176 << 20, 2), ((176 << 20) + 1, 2)] {
+        progress.bytes_total.store(total, Relaxed);
+        assert_eq!(channels.shared(&progress), expected);
     }
 }
 

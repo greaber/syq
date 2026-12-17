@@ -227,7 +227,7 @@ impl SshChannels {
         let slots = (step / (8 << 20)) as usize;
         // On a nearby link a new login is ready sooner. Four slots
         // suffice at very short delays. Allow one more per millisecond,
-        // up to eight, without moving the planned login thresholds.
+        // up to eight. Use the original buffer estimate for these slots.
         let slots = if let Some(time) = self.setup.get() {
             slots.min(time.as_millis().clamp(4, 8) as usize)
         } else {
@@ -289,15 +289,15 @@ impl SshChannels {
             .load(Relaxed)
             .max(progress.bytes_total.load(Relaxed));
         let workers = self.initial.load(Relaxed).min(tune::START_SSH);
-        // On a nearby link a small TCP window can turn over several
-        // times while another login opens. With fewer workers each
-        // independent connection matters more. Scale the adjustment
-        // down accordingly.
-        // share_at_start still uses the original buffer estimate for
-        // workers waiting for independent connections.
+        // With many short jobs the first login can carry several windows
+        // of data while another login opens. Count up to 16 jobs per
+        // starter, using only files seen so far. A few large files
+        // still benefit from independent connections.
         let step = self.setup.get().map_or(step, |setup| {
-            let micros = setup.as_micros().clamp(1_000, 8_000) as u64;
-            let nearby = step.min(8 << 20) * workers as u64 * 1_000 / micros;
+            let micros = setup.as_micros().clamp(1_000, 16_000) as u64;
+            let slots = workers.max(1) as u64;
+            let files = progress.files_total.load(Relaxed).min(16 * slots);
+            let nearby = step.min(8 << 20) * files * 1_000 / (slots * micros);
             step.max(nearby.min(32 << 20))
         });
         planned_ssh_channels(workers, bytes, step).max(1)
