@@ -300,15 +300,17 @@ same way yourself.
 above. The Codex default in that table is not approved for work. Per
 `AGENTS.md`, always pass `--reviewer codex --model gpt-6.3-astra --effort xhigh`
 for Codex reviews. On complex PRs also request an independent review with
-`--reviewer claude --model claude-fable-5-2 --effort xhigh`. This script cannot
-run Neon, which `AGENTS.md` requires on every PR, so get that review through T3
-`delegate_task`:
+`--reviewer claude --model claude-fable-5-2 --effort xhigh`:
 
 ```sh
 python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
   --reviewer codex --model gpt-6.3-astra --effort xhigh \
   --brief target/task-brief.md
 ```
+
+This script cannot run Neon, which `AGENTS.md` requires on every PR. Run the
+Neon review through T3 `delegate_task`; outside T3 Code, report the missing Neon
+review as a blocker instead of substituting another model.
 
 To add any other argument, repeat `--reviewer-option` once per argument; for
 example, `--reviewer-option=--append-system-prompt --reviewer-option='Focus on
