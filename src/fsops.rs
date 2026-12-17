@@ -3090,6 +3090,19 @@ impl FsOps {
         false
     }
 
+    /// Only the control for an automatic local scan opts into the smaller
+    /// metadata batches. A remote source or explicit sizes keep the pool.
+    pub(crate) fn size_local_metadata(&mut self, info: &crate::proto::DestinationFilesystemInfo) {
+        self.tight_tmpfs_destination = info
+            .filesystem
+            .as_ref()
+            .is_some_and(|fs| fs.kind == "tmpfs")
+            && {
+                let (capacity, available) = crate::resources::Capacity::local();
+                capacity.job_limit(true, available) < crate::scan::BATCH
+            };
+    }
+
     fn local_metadata_minimum(&self) -> usize {
         // A small local scan can append the last chunk to a partial
         // batch. Let the whole batch run on this thread on tmpfs.

@@ -1171,6 +1171,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     let sweep_on_loss = owns_process.then(|| SweepOnLoss::new(is_control));
     let _sweep = sweep_on_loss.clone();
     let mut ops = FsOps::with_descriptor_session(descriptor_session.clone());
+    let mut automatic_local_scan = false;
     if let Some(authority) = &authority {
         authority.configure_session(&mut ops);
     }
@@ -1942,6 +1943,17 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 };
                 if let (Some(gate), Some(settlement)) = (&mut stream_gate, settlement) {
                     gate.settle(settlement, &resp, ops.patch_stream_open());
+                }
+                if loopback_only && is_control {
+                    match (&other, &resp) {
+                        (Request::ConfigureTransferHashing(_), Response::Ok) => {
+                            automatic_local_scan = true
+                        }
+                        (_, Response::DestinationFilesystemInfo(info)) if automatic_local_scan => {
+                            ops.size_local_metadata(info);
+                        }
+                        _ => {}
+                    }
                 }
                 // Hello may have been sent long ago for a spare SSH session.
                 // Sample once for this control, after a successful setup,

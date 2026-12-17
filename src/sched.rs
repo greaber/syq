@@ -1134,7 +1134,18 @@ impl Drop for JobAccess {
 
 impl Sched {
     pub fn limit_jobs(&self, n: usize) {
+        // Exercise successive planning windows even on large CI hosts.
+        #[cfg(debug_assertions)]
+        let n = if std::env::var_os("SYQ_TEST_RETIRED_FILE_BATCHES").is_some() {
+            2 * crate::scan::SMALL_BATCH
+        } else {
+            n
+        };
         self.job_limit.set(n).expect("one limit per copy");
+    }
+
+    pub fn streaming_start_files(&self, default: usize) -> usize {
+        default.min(self.job_limit.get().copied().unwrap_or(default))
     }
 
     pub fn scan_batches(&self) -> crate::scan::Batching {
@@ -1178,6 +1189,12 @@ impl Sched {
         drop(g);
         let mut jobs = self.jobs.lock().unwrap();
         let mixed = source_device.is_some_and(|dev| jobs.iter().any(|j| j.entry.dev != dev));
+        #[cfg(debug_assertions)]
+        crate::fsops::record_test_event(
+            "SYQ_TEST_RETIRED_FILE_BATCHES",
+            format_args!("{}", jobs.len()),
+        )
+        .expect("record the number of settled jobs");
         jobs.recycle();
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if limit <= crate::scan::BATCH {

@@ -3822,20 +3822,7 @@ impl FsOps {
                 target,
             } => self
                 .destination_filesystem_info(*check_empty, target.as_ref())
-                .map(|info| {
-                    self.tight_tmpfs_destination = cfg!(target_os = "linux")
-                        && info
-                            .filesystem
-                            .as_ref()
-                            .is_some_and(|fs| fs.kind == "tmpfs")
-                        && {
-                            // Only skip the pool on memory-backed storage
-                            // when a local scan would use the smallest batches.
-                            let (capacity, available) = crate::resources::Capacity::local();
-                            capacity.job_limit(true, available) < crate::scan::BATCH
-                        };
-                    Response::DestinationFilesystemInfo(info)
-                }),
+                .map(Response::DestinationFilesystemInfo),
             Request::PruneLookup { paths } => (|| {
                 #[cfg(debug_assertions)]
                 record_test_event(

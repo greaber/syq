@@ -121,7 +121,7 @@ impl Capacity {
     /// Allow 16 MiB per worker for control, small files and local I/O.
     /// Keep a reserve and never exceed the process and thread limit.
     pub fn direct_workers(self, bytes: u64) -> usize {
-        let lanes = (bytes >> 20).saturating_sub(16) / 16;
+        let lanes = Self::budget(bytes) / (16 << 20);
         self.workers()
             .max(lanes.min(8).min(u64::from(self.tasks)) as usize)
     }
@@ -540,7 +540,7 @@ mod tests {
     #[test]
     fn local_direct_copies_stay_within_memory_and_task_limits() {
         for workers in 2..=8 {
-            let at = (workers + 1) * 16 * MIB;
+            let at = (workers + 1) * 32 * MIB;
             for (bytes, expected) in [(at - 1, workers - 1), (at, workers), (at + 1, workers)] {
                 let cap = Capacity::estimate(bytes, u64::MAX);
                 assert_eq!(cap.direct_workers(bytes), expected as usize);

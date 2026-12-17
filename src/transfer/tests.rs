@@ -11278,7 +11278,7 @@ fn direct_copy_decline_returns_work_before_allocating_range_buffers() {
     let opts = Arc::get_mut(&mut worker.opts).unwrap();
     opts.same_host = true;
     opts.dst_remote = false;
-    let bytes = 96 << 20;
+    let bytes = 128 << 20;
     let cap = crate::resources::Capacity::estimate(bytes, u64::MAX);
     opts.capacity.set(cap).unwrap();
     opts.local_range_workers.set(cap.workers()).unwrap();
@@ -11329,7 +11329,10 @@ fn direct_copy_decline_returns_work_before_allocating_range_buffers() {
 #[cfg(target_os = "linux")]
 #[test]
 fn local_whole_file_batches_keep_the_size_limit_of_the_selected_copy_path() {
-    for (larger_batches, limit) in [(false, 64 << 10), (true, 128 << 10)] {
+    // Raising the direct worker ceiling must leave native file copies
+    // above the ordinary local cutoff on their original path.
+    let limit = 64 << 10;
+    for direct_workers in [false, true] {
         let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
         let idx = sched.push_file(pipeline_job(b"file", limit));
         let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
@@ -11338,7 +11341,7 @@ fn local_whole_file_batches_keep_the_size_limit_of_the_selected_copy_path() {
         opts.dst_remote = false;
         opts.block = 4 << 20;
         opts.tuning = Default::default();
-        if larger_batches {
+        if direct_workers {
             opts.local_range_workers.set(1).unwrap();
         }
         for size in [limit - 1, limit, limit + 1] {

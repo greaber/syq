@@ -1334,11 +1334,6 @@ impl Worker {
         // enough in files to share out when every file is queued at once.
         // Groups bound for another machine keep only their byte limit: each
         // costs a round trip.
-        let group_bytes = if self.opts.local_range_workers.get().is_some() {
-            256 << 10
-        } else {
-            FAST_GROUP_BYTES
-        };
         let group_files = if self.opts.same_host {
             LOCAL_GROUP_FILES
         } else {
@@ -1372,7 +1367,7 @@ impl Worker {
             };
             if i > start
                 && (bytes.saturating_add(file_bytes)
-                    > group_bytes
+                    > FAST_GROUP_BYTES
                         .min(crate::proto::MAX_READ_BYTES)
                         .min(first_limit.bytes)
                     || path_bytes.saturating_add(source_bytes) > SOURCE_BATCH_PATH_BYTES
