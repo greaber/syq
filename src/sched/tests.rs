@@ -1043,6 +1043,92 @@ fn claimed_small_files_do_not_request_replacement_capacity() {
 }
 
 #[test]
+fn fresh_batch_leaves_payload_for_workers_still_connecting() {
+    // All the large files are siblings. Splitting only by file count
+    // would let the first worker take all of them.
+    let sched = Sched::new(4096, 8192);
+    let large = 8 << 20;
+    {
+        let mut inner = sched.inner.lock().unwrap();
+        inner.scan_done = true;
+        for i in 0..256 {
+            let size = if i < 16 { large } else { 4096 };
+            inner.files.push_test((size, Reverse(FileOrder::new(i))));
+        }
+    }
+    for _ in 0..8 {
+        let Item::File(idx) = sched.next() else {
+            panic!("expected large file")
+        };
+        assert!(idx < 16);
+        let (files, bytes) = sched.begin_sized_batch(8, 128, Some(large));
+        let peers = sched.take_small_near(idx, large, files - 1, bytes.saturating_sub(large));
+        sched.mark_fast(peers.len());
+        assert_eq!(peers.iter().filter(|&&i| i < 16).count(), 1);
+    }
+}
+
+#[test]
+fn fresh_batch_preserves_single_worker_and_streaming_windows() {
+    for (workers, trickle) in [(1, false), (8, true)] {
+        let sched = Sched::new(4096, 8192);
+        if trickle {
+            sched.trickling_files(Some(8));
+        }
+        {
+            let mut inner = sched.inner.lock().unwrap();
+            inner.work_released = true;
+            for i in 0..4 {
+                inner.files.push_test((8 << 20, Reverse(FileOrder::new(i))));
+            }
+        }
+        assert!(matches!(sched.try_next(), Some(Item::File(_))));
+        let (files, bytes) = sched.begin_sized_batch(workers, 128, Some(8 << 20));
+        let peers = sched.take_small(8 << 20, files - 1, bytes.saturating_sub(8 << 20));
+        assert_eq!(peers.len(), 3);
+    }
+}
+
+#[test]
+fn fresh_batch_rounds_near_an_even_share_of_large_files() {
+    // When the share is just under two full files, a strict byte limit
+    // would give the first worker a single file and leave two for a
+    // worker still connecting. Include smaller siblings in the count.
+    let large = (8 << 20) - 1;
+    for active in [8, 16] {
+        for count in [2 * active - 1, 2 * active, 2 * active + 1] {
+            let sched = Sched::new(4096, 8192);
+            {
+                let mut inner = sched.inner.lock().unwrap();
+                inner.scan_done = true;
+                for i in 0..(count * 7) {
+                    let bytes = if i < count { large } else { 4096 };
+                    inner.files.push_test((bytes, Reverse(FileOrder::new(i))));
+                }
+            }
+            let mut claimed = 0;
+            for _ in 0..active {
+                let Item::File(idx) = sched.next() else {
+                    panic!("expected large file")
+                };
+                assert!(idx < count);
+                let (files, bytes) = sched.begin_sized_batch(active, 128, Some(large));
+                let peers =
+                    sched.take_small_near(idx, large, files - 1, bytes.saturating_sub(large));
+                sched.mark_fast(peers.len());
+                let n = 1 + peers.iter().filter(|&&i| i < count).count();
+                if claimed == 0 {
+                    assert_eq!(n, 2);
+                }
+                assert!((count / active..=count.div_ceil(active)).contains(&n));
+                claimed += n;
+            }
+            assert_eq!(claimed, count);
+        }
+    }
+}
+
+#[test]
 fn fast_batches_share_the_queue_across_active_workers() {
     let sched = Sched::new(4096, 8192);
     {

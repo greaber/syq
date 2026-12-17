@@ -1670,9 +1670,36 @@ impl Sched {
     /// that has not yet claimed a batch a comparable share of the queue. The
     /// WAN ceiling remains useful without letting early local workers drain it.
     pub fn begin_fast_batch(&self, active: usize, max_n: usize) -> usize {
+        self.begin_sized_batch(active, max_n, None).0
+    }
+
+    /// With a first file size, also return a target for total batch bytes,
+    /// including that file. Otherwise only the file count is bounded.
+    /// The first file is already out of the queue. Divide its bytes and
+    /// the remaining bytes among workers that have not taken a batch yet.
+    /// While directories are being created, arrivals are too irregular
+    /// to use the size of the queue as a measure of the work left.
+    pub fn begin_sized_batch(
+        &self,
+        active: usize,
+        max_n: usize,
+        first_bytes: Option<u64>,
+    ) -> (usize, u64) {
         let mut g = self.inner.lock().unwrap();
         debug_assert!(g.probing > g.fast_probing);
         let available_files = g.files.len() + 1;
+        let peers = active.saturating_sub(g.fast_batches).max(1);
+        let bytes = match first_bytes {
+            // Round to the nearest whole file for equal sizes, while still
+            // leaving an even share of the payload in a mixed directory.
+            Some(size) if g.trickle_batch.is_none() && peers > 1 => g
+                .files
+                .bytes
+                .saturating_add(size)
+                .div_ceil(peers as u64)
+                .saturating_add(size / 2),
+            _ => u64::MAX,
+        };
         let target = match g.trickle_batch {
             // Files queued a few at a time leave busy workers holding few,
             // soon finished: this one takes its share against every worker,
@@ -1681,12 +1708,12 @@ impl Sched {
             // a few files would be split one per worker, each costing a
             // request of its own.
             Some(least) => available_files.div_ceil(active.max(1)).max(least),
-            None => available_files.div_ceil(active.saturating_sub(g.fast_batches).max(1)),
+            None => available_files.div_ceil(peers),
         }
         .clamp(1, max_n);
         g.fast_probing += 1;
         g.fast_batches += 1;
-        target
+        (target, bytes)
     }
 
     /// Further files claimed by a worker may include slow-path entries; mark

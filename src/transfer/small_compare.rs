@@ -465,9 +465,13 @@ impl Worker {
     /// failed marked to be replaced whole.
     pub(super) fn compare_small_batch(&mut self, idx: usize) -> Result<()> {
         let first = self.job(idx);
-        let target = self
-            .sched
-            .begin_fast_batch(self.gate.active(), self.fast_batch_files);
+        let fresh_download =
+            self.opts.src_remote && !self.opts.dst_remote && first.dst_entry.is_none();
+        let (target, share) = self.sched.begin_sized_batch(
+            self.gate.active(),
+            self.fast_batch_files,
+            fresh_download.then_some(first.entry.size),
+        );
         let (max_file, group_bytes) = self.compare_group_limits();
         // Only differing blocks cross the network, so a batch holds enough
         // groups to keep the pipeline full: two windows of them.
@@ -486,7 +490,9 @@ impl Worker {
             // No file data is read from the source in this step.
             max_file * COMPARE_WINDOW as u64
         } else if first.dst_entry.is_none() {
-            COMPARE_GROUP_BYTES * 2 * COMPARE_WINDOW as u64
+            // On a download, a few large files among many small ones can
+            // carry most of the data. Leave work for other connections.
+            (COMPARE_GROUP_BYTES * 2 * COMPARE_WINDOW as u64).min(share)
         } else if self.compact_windows && self.overlaps_source_hashes() {
             // A file larger than the compact group forms a group on its
             // own. Keep two windows of these jobs available too. Only

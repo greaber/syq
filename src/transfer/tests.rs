@@ -3183,6 +3183,64 @@ fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
 }
 
 #[test]
+fn fresh_download_leaves_large_jobs_for_the_next_worker() {
+    use std::os::unix::fs::MetadataExt;
+    if !crate::identity::supports_capacity() {
+        return;
+    }
+    for (remote_source, remote_target, expected) in
+        [(true, false, 2), (false, true, 4), (true, true, 4)]
+    {
+        let temp = crate::test_support::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        for n in 0..12 {
+            let name = format!("file-{n}");
+            let source = temp.path().join(&name);
+            let len = if n < 4 { 1 << 20 } else { 4096 };
+            std::fs::write(&source, vec![n as u8; len]).unwrap();
+            let md = std::fs::metadata(&source).unwrap();
+            let mut job = pipeline_job(name.as_bytes(), md.len());
+            job.edit_paths(|paths| {
+                paths.src = source.as_os_str().as_bytes().to_vec();
+                paths.dst = target.join(&name).as_os_str().as_bytes().to_vec();
+            });
+            job.entry.mtime = md.mtime();
+            job.entry.mtime_nsec = md.mtime_nsec() as u32;
+            job.entry.dev = md.dev();
+            job.entry.ino = md.ino();
+            sched.push_file(job);
+        }
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        worker.fast_batch_files = 128;
+        worker.gate = Gate::new(2);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.src_remote = remote_source;
+        opts.dst_remote = remote_target;
+        opts.tuning = Default::default();
+        opts.block = 4 << 20;
+        worker.src = Box::new(QueuingSource {
+            ops: crate::fsops::FsOps::new(),
+            replies: Default::default(),
+            in_process: !remote_source,
+            most: Default::default(),
+        });
+        let mut dest = crate::fsops::FsOps::test_destination(&target);
+        worker.dst = Box::new(AnsweringConn {
+            answer: move |request| dest.handle(&request),
+            replies: Default::default(),
+        });
+        // By file count the first batch could take six jobs. Only the
+        // four large ones qualify for streaming. A download takes two.
+        worker.process_item(sched.next()).unwrap();
+        assert_eq!(worker.benchmark.compared_files, expected);
+        assert!(worker.progress.files_done.load(Relaxed) > 0);
+    }
+}
+
+#[test]
 fn new_file_batch_limit_is_independent_of_comparison_blocks() {
     let sched = Arc::new(Sched::new(64 << 10, 32 << 20));
     let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), false);
