@@ -145,7 +145,7 @@ The PR description by itself is not evidence of what the user requested.
 
 ```sh
 python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
-  --reviewer codex --model gpt-6.3-astra --effort xhigh \
+  --reviewer claude --model claude-opus-5-5 --effort xhigh \
   --brief target/task-brief.md
 ```
 
@@ -297,14 +297,16 @@ Codex, without a sandbox. Start reviews only where you would run that tool the
 same way yourself.
 
 `--model MODEL` and `--effort LEVEL` override the script's built-in defaults
-above. The Codex default in that table is not approved for work. Per
-`AGENTS.md`, always pass `--reviewer codex --model gpt-6.3-astra --effort xhigh`
-for Codex reviews. On complex PRs also request an independent review with
-`--reviewer claude --model claude-fable-5-2 --effort xhigh`:
+above. The Codex default in that table is not approved for work. This script
+cannot run Neon, the `AGENTS.md` default reviewer for ordinary PRs, so use
+`--reviewer claude --model claude-opus-5-5 --effort xhigh` for those. On
+complex PRs, request independent reviews with `--reviewer codex --model
+gpt-6.3-astra --effort xhigh` and `--reviewer claude --model claude-fable-5-2
+--effort xhigh`, and get the required Neon review through T3 `delegate_task`:
 
 ```sh
 python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
-  --reviewer codex --model gpt-6.3-astra --effort xhigh \
+  --reviewer claude --model claude-opus-5-5 --effort xhigh \
   --brief target/task-brief.md
 ```
 
