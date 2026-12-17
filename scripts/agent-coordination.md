@@ -308,6 +308,10 @@ python3 scripts/agent-coordination.py review start --pr 123 --agent implementati
   --brief target/task-brief.md
 ```
 
+This script cannot run Neon, which `AGENTS.md` requires on every PR. Run the
+Neon review through T3 `delegate_task`; outside T3 Code, report the missing Neon
+review as a blocker instead of substituting another model.
+
 To add any other argument, repeat `--reviewer-option` once per argument; for
 example, `--reviewer-option=--append-system-prompt --reviewer-option='Focus on
 the wire protocol.'` adds to a Claude reviewer's system prompt. Each value is
