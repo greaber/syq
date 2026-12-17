@@ -21,6 +21,34 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const BATCH: usize = 4096;
+/// A local copy to memory-backed storage can end with only a few
+/// MiB free for the scanner and workers together.
+pub(crate) const SMALL_BATCH: usize = 128;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Batching {
+    #[default]
+    Normal,
+    /// Keep a short pipeline so the scanner can still overlap lookups.
+    Compact,
+    /// Use a single directory walker, without the parallel stat pools.
+    Minimal,
+}
+
+impl Batching {
+    fn chunk(self) -> usize {
+        match self {
+            Self::Normal | Self::Compact => FIRST_BATCH,
+            Self::Minimal => SMALL_BATCH,
+        }
+    }
+    fn batch(self) -> usize {
+        match self {
+            Self::Normal => BATCH,
+            Self::Compact => FIRST_BATCH,
+            Self::Minimal => SMALL_BATCH,
+        }
+    }
+}
 pub(crate) const FIRST_BATCH: usize = 1000;
 const FIRST_BATCH_MAX_DELAY: Duration = Duration::from_millis(50);
 /// Complete batches a scan that shows them early (`Conn::scan_ahead`) holds
@@ -100,7 +128,8 @@ fn send_scan_chunk(
     }
     *entries_sent += *entries_in_chunk;
     *entries_in_chunk = 0;
-    tx.send(std::mem::replace(chunk, Vec::with_capacity(FIRST_BATCH)))
+    let capacity = chunk.capacity();
+    tx.send(std::mem::replace(chunk, Vec::with_capacity(capacity)))
         .is_ok()
 }
 
@@ -224,6 +253,7 @@ struct DirectoryStep {
 }
 
 struct DescriptorScan<'a> {
+    batches: Batching,
     root: &'a Root,
     scan_root: &'a [u8],
     hold_destination_for_test: bool,
@@ -255,7 +285,7 @@ impl DescriptorScan<'_> {
             Some(entries) => entries,
             None => sorted_directory_entries(self.root.read_open_directory_entries(&opened)?),
         };
-        let batch: Vec<_> = entries.by_ref().take(FIRST_BATCH).collect();
+        let batch: Vec<_> = entries.by_ref().take(self.batches.chunk()).collect();
         let mut events = Vec::with_capacity(batch.len());
         let mut children = Vec::new();
         let mut retained = 0;
@@ -403,25 +433,16 @@ impl DescriptorScan<'_> {
 }
 
 fn produce_descriptor_scan(
-    root: Arc<Root>,
-    scan_root: PathBytes,
+    scan: DescriptorScan<'_>,
     mut directories: Vec<DescriptorDirectory>,
-    hold_destination_for_test: bool,
-    ignore: Option<Gitignore>,
-    report_ignored: bool,
     tx: SyncSender<ScanChunk>,
 ) -> u64 {
     const DIRECTORY_WORKERS: usize = 8;
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    let scan = DescriptorScan {
-        root: &root,
-        scan_root: &scan_root,
-        hold_destination_for_test,
-        ignore: ignore.as_ref(),
-        report_ignored,
-    };
+    let compact = scan.batches == Batching::Minimal;
+    let chunk_size = scan.batches.chunk();
     let mut ignored_count = 0;
-    let mut chunk = Vec::with_capacity(FIRST_BATCH);
+    let mut chunk = Vec::with_capacity(chunk_size);
     let mut entries_sent = 1;
     let mut entries_in_chunk = 0;
     let mut retained_directories = 0;
@@ -429,7 +450,7 @@ fn produce_descriptor_scan(
         // Step a lone directory on this thread. The pool would give it a
         // single worker anyway, and starting or waking the others only costs
         // CPU: each idle worker spins, yielding, before it sleeps.
-        let pool = if directories.len() > 1 {
+        let pool = if !compact && directories.len() > 1 {
             POOL.get_or_init(|| {
                 crate::resources::optional_pool("syq-scan-directory", DIRECTORY_WORKERS)
             })
@@ -446,7 +467,11 @@ fn produce_descriptor_scan(
         let mut step_rounds = || {
             let started = Instant::now();
             for round in 0..8 {
-                let count = DIRECTORY_WORKERS.min(directories.len());
+                let count = if compact {
+                    1
+                } else {
+                    DIRECTORY_WORKERS.min(directories.len())
+                };
                 let work: Vec<_> = (0..count).map(|_| directories.pop().unwrap()).collect();
                 retained_directories -= work.iter().filter(|d| d.opened.is_some()).count();
                 let available =
@@ -454,7 +479,7 @@ fn produce_descriptor_scan(
                 let inspect = |(index, directory): (usize, DescriptorDirectory)| {
                     let label = directory.relative.clone();
                     let retain = available / count + usize::from(index < available % count);
-                    scan.step(directory, retain, count == 1)
+                    scan.step(directory, retain, !compact && count == 1)
                         .map_err(|error| ScanWarning {
                             message: format!(
                                 "scan: {}: {error:#}",
@@ -510,7 +535,7 @@ fn produce_descriptor_scan(
             for event in events {
                 entries_in_chunk += usize::from(matches!(event, ScanEvent::Entry(_)));
                 chunk.push(event);
-                if chunk.len() >= FIRST_BATCH
+                if chunk.len() >= chunk_size
                     && !send_scan_chunk(&tx, &mut chunk, &mut entries_sent, &mut entries_in_chunk)
                 {
                     return ignored_count;
@@ -555,6 +580,7 @@ impl Held {
 /// any, last: shown to `upcoming` first. Returns whether it completed one.
 fn hold_chunk(
     chunk: ScanChunk,
+    limit: usize,
     batch: &mut Vec<Entry>,
     ignored_batch: &mut Vec<PathBytes>,
     (held, held_notes): (&mut VecDeque<Held>, &mut usize),
@@ -569,14 +595,14 @@ fn hold_chunk(
             ScanEvent::Entry(entry) => batch.push(entry),
             ScanEvent::Ignored(path) => {
                 ignored_batch.push(path);
-                if ignored_batch.len() >= BATCH {
+                if ignored_batch.len() >= limit {
                     hold(Held::Ignored(std::mem::take(ignored_batch)));
                 }
             }
             ScanEvent::Warning(message) => hold(Held::Warning(message)),
         }
     }
-    if batch.len() < BATCH {
+    if batch.len() < limit {
         return false;
     }
     if let Some(upcoming) = upcoming {
@@ -584,7 +610,7 @@ fn hold_chunk(
     }
     held.push_back(Held::Batch(std::mem::replace(
         batch,
-        Vec::with_capacity(BATCH),
+        Vec::with_capacity(limit),
     )));
     true
 }
@@ -624,6 +650,7 @@ fn first_batch_chunk(
 #[allow(clippy::too_many_arguments)]
 fn receive_scan(
     rx: &Receiver<ScanChunk>,
+    limit: usize,
     scan_started: Instant,
     batch: &mut Vec<Entry>,
     ignored_batch: &mut Vec<PathBytes>,
@@ -644,6 +671,7 @@ fn receive_scan(
                     Ok(chunk) => {
                         held_batches += usize::from(hold_chunk(
                             chunk,
+                            limit,
                             batch,
                             ignored_batch,
                             (&mut held, &mut held_notes),
@@ -687,7 +715,7 @@ fn receive_scan(
                 Err(RecvTimeoutError::Timeout) => {
                     held.push_back(Held::Batch(std::mem::replace(
                         batch,
-                        Vec::with_capacity(BATCH),
+                        Vec::with_capacity(limit),
                     )));
                     held_batches += 1;
                     continue;
@@ -711,6 +739,7 @@ fn receive_scan(
         };
         held_batches += usize::from(hold_chunk(
             chunk,
+            limit,
             batch,
             ignored_batch,
             (&mut held, &mut held_notes),
@@ -764,6 +793,7 @@ pub(crate) fn scan_descriptor(
         ignore,
         report_ignored,
         sink,
+        Batching::Normal,
         None,
         ignored,
         warn,
@@ -782,6 +812,7 @@ pub(crate) fn scan_descriptor_ahead(
     ignore: &[String],
     report_ignored: bool,
     sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
+    batches: Batching,
     upcoming: Option<Upcoming<'_>>,
     ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
     warn: &mut dyn FnMut(ScanWarning),
@@ -796,33 +827,45 @@ pub(crate) fn scan_descriptor_ahead(
     }
 
     let matcher = build_ignore(ignore)?;
-    let mut batch = Vec::with_capacity(FIRST_BATCH);
+    let mut batch = Vec::with_capacity(if batches == Batching::Minimal {
+        SMALL_BATCH + 1
+    } else {
+        FIRST_BATCH
+    });
     let scan_started = Instant::now();
     batch.push(root_entry);
     let mut ignored_batch = Vec::new();
-    let (tx, rx) = mpsc::sync_channel(queued_chunks(upcoming.is_some()));
+    let (tx, rx) = mpsc::sync_channel(if batches != Batching::Normal {
+        1
+    } else {
+        queued_chunks(upcoming.is_some())
+    });
     let scan_root = scan_root.to_vec();
     let producer = std::thread::Builder::new()
         .name("syq-descriptor-scan-producer".into())
         .spawn(move || {
             produce_descriptor_scan(
-                root,
-                scan_root,
+                DescriptorScan {
+                    root: &root,
+                    scan_root: &scan_root,
+                    hold_destination_for_test,
+                    ignore: matcher.as_ref(),
+                    report_ignored,
+                    batches,
+                },
                 vec![DescriptorDirectory {
                     relative: Vec::new(),
                     expected: metadata,
                     opened: None,
                     entries: None,
                 }],
-                hold_destination_for_test,
-                matcher,
-                report_ignored,
                 tx,
             )
         })
         .context("start descriptor scan producer")?;
     let received = receive_scan(
         &rx,
+        batches.batch(),
         scan_started,
         &mut batch,
         &mut ignored_batch,
@@ -872,13 +915,25 @@ pub(crate) fn scan_descriptor_selected(
     let producer = std::thread::Builder::new()
         .name("syq-descriptor-scan-producer".into())
         .spawn(move || {
-            produce_descriptor_scan(root, scan_root, directories, false, None, false, tx)
+            produce_descriptor_scan(
+                DescriptorScan {
+                    batches: Batching::Normal,
+                    root: &root,
+                    scan_root: &scan_root,
+                    hold_destination_for_test: false,
+                    ignore: None,
+                    report_ignored: false,
+                },
+                directories,
+                tx,
+            )
         })
         .context("start selected descriptor scan producer")?;
     let mut batch = Vec::with_capacity(FIRST_BATCH);
     let mut ignored_batch = Vec::new();
     let received = receive_scan(
         &rx,
+        BATCH,
         scan_started,
         &mut batch,
         &mut ignored_batch,
@@ -1125,6 +1180,57 @@ mod tests {
     }
 
     #[test]
+    fn small_local_scan_bounds_batches_and_reports_the_same_files() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let mut expected = vec![Vec::new()];
+        let mut excluded = Vec::new();
+        for n in 0..(2 * SMALL_BATCH + 1) {
+            for (suffix, names) in [("keep", &mut expected), ("tmp", &mut excluded)] {
+                let name = format!("{n:04}.{suffix}");
+                fs::write(temp.path().join(&name), b"").unwrap();
+                names.push(name.into_bytes());
+            }
+        }
+        let root = Arc::new(Root::open(temp.path()).unwrap());
+        for compact in [Batching::Normal, Batching::Compact, Batching::Minimal] {
+            let mut observed = Vec::new();
+            let mut ignored = Vec::new();
+            let mut batches = 0;
+            let count = scan_descriptor_ahead(
+                root.clone(),
+                b"",
+                None,
+                false,
+                false,
+                &["*.tmp".into()],
+                true,
+                &mut |entries| {
+                    if compact == Batching::Minimal {
+                        assert!(entries.len() < 2 * SMALL_BATCH);
+                    }
+                    batches += 1;
+                    observed.extend(entries.into_iter().map(|e| e.path));
+                    Ok(())
+                },
+                compact,
+                None,
+                &mut |paths| {
+                    ignored.extend(paths);
+                    Ok(())
+                },
+                &mut |warning| panic!("{warning}"),
+            )
+            .unwrap();
+            assert_eq!(observed, expected);
+            assert_eq!(ignored, excluded);
+            assert_eq!(count as usize, excluded.len());
+            if compact == Batching::Minimal {
+                assert!(batches > 1);
+            }
+        }
+    }
+
+    #[test]
     fn ignored_counts_include_pruned_directories_without_requesting_paths() {
         let temp = crate::test_support::tempdir().unwrap();
         // Many rounds with only excluded entries exercise the empty-round
@@ -1190,6 +1296,7 @@ mod tests {
         ])
         .unwrap();
         let scan = DescriptorScan {
+            batches: Batching::Normal,
             root: &root,
             scan_root: b"",
             hold_destination_for_test: false,
@@ -1452,6 +1559,7 @@ mod tests {
         let mut sizes = Vec::new();
         receive_scan(
             &rx,
+            BATCH,
             Instant::now(),
             &mut batch,
             &mut ignored_batch,
@@ -1493,6 +1601,7 @@ mod tests {
         let mut sizes = Vec::new();
         receive_scan(
             &rx,
+            BATCH,
             Instant::now(),
             &mut batch,
             &mut ignored_batch,
@@ -1546,6 +1655,7 @@ mod tests {
         let mut ignored_batch = Vec::new();
         receive_scan(
             &rx,
+            BATCH,
             Instant::now(),
             &mut batch,
             &mut ignored_batch,
@@ -1618,6 +1728,7 @@ mod tests {
         let mut ignored_batch = Vec::new();
         receive_scan(
             &rx,
+            BATCH,
             Instant::now(),
             &mut batch,
             &mut ignored_batch,
@@ -1668,6 +1779,7 @@ mod tests {
         let mut ignored_batch = Vec::new();
         receive_scan(
             &rx,
+            BATCH,
             Instant::now(),
             &mut batch,
             &mut ignored_batch,

@@ -311,6 +311,22 @@ fn initial_fast_workers(
 // receiver-side copy path without shrinking ordinary range requests.
 const LOCAL_FAST_FILE_BYTES: u64 = 64 * 1024;
 
+// Do not pause a scan waiting for batches on a network or unknown
+// filesystem. The destination's network hint alone can be false for both
+// a local filesystem and an unrecognized one.
+fn local_planning_filesystems(
+    source: Option<&FilesystemHint>,
+    destination: Option<&FilesystemHint>,
+) -> bool {
+    let local = |fs: &FilesystemHint| {
+        matches!(
+            fs.kind.as_str(),
+            "ext" | "xfs" | "btrfs" | "zfs" | "tmpfs" | "overlay"
+        )
+    };
+    source.is_some_and(local) && destination.is_some_and(local)
+}
+
 fn fast_file_size_limit(opts: &Opts, bwlimit: Option<&BandwidthLimit>) -> u64 {
     // New files have no comparison basis. Their batching ceiling follows
     // transfer payload and batch limits, independently of hash granularity.
@@ -352,6 +368,9 @@ pub struct Opts {
     benchmark: Option<Mutex<crate::transfer_tuning::BenchmarkStats>>,
     /// Settled before sharing these options; clone claims must fit preflight.
     local_copy_fd_budget: bool,
+    /// Direct copies on ZFS can fit more workers. Restore the lower
+    /// ceiling before a fallback that allocates range buffers.
+    local_range_workers: std::sync::OnceLock<usize>,
     pub flags: u8,
     pub matching_flags: u8,
     pub if_exists: Option<crate::cli::IfExists>,
@@ -3060,6 +3079,7 @@ fn run_transfer(
 
     let mut opts = Opts {
         local_copy_fd_budget: true,
+        local_range_workers: Default::default(),
         hash_policy: args.hashing,
         mapping_metadata: mapping_entries
             .as_ref()
@@ -3227,6 +3247,17 @@ fn run_transfer(
         Endpoint::Local { .. } => 0,
         Endpoint::Remote(_) => budgeted_workers.min(crate::conn::MAX_CONCURRENT_CONNECTS),
     };
+    let defer_destination_mutations =
+        args.hardlinks || multiple_distinct_sources || args.copy_policy.prune_before;
+    let automatic_local_scan = cfg!(target_os = "linux")
+        && autotune
+        && opts.same_host
+        && !opts.block_explicit
+        && opts.tuning == Default::default()
+        && !opts.restricted_source
+        && !opts.restricted_receiver
+        && !defer_destination_mutations
+        && !opts.dry_run;
     let small_copy_candidate = small_copy_eligible(&args, srcs, dst, &src_ep, &dst_ep);
     if !small_copy_candidate {
         start_tuning_history(&progress, history_details);
@@ -3261,10 +3292,7 @@ fn run_transfer(
                         remote_source_handoff_workers,
                     )
                 }?;
-                Ok((
-                    control,
-                    sample_here.then(crate::resources::Capacity::current),
-                ))
+                Ok((control, sample_here.then(crate::resources::Capacity::local)))
             })
             .map_err(crate::resources::allocation_error)
             .context("start source connection setup thread")?;
@@ -3273,6 +3301,14 @@ fn run_transfer(
         let destination_setup = progress.clock.setup.begin();
         let dst_ctl = if small_copy_candidate {
             open_control_connection(&dst_ep, &args)
+        } else if automatic_local_scan && crate::identity::supports_capacity() {
+            // The local receiver shares our limits. Mark this control as an
+            // automatic copy so it can also size metadata work for tmpfs.
+            configured_control(
+                &dst_ep,
+                &args,
+                Request::ConfigureTransferHashing(args.hashing),
+            )
         } else {
             copy_control(&dst_ep, &args)
         };
@@ -3653,6 +3689,7 @@ fn run_transfer(
                     let mut worker = Worker {
                         id,
                         compact_windows: false,
+                        job_access: None,
                         src,
                         dst,
                         sched: sched.clone(),
@@ -3767,7 +3804,7 @@ fn run_transfer(
                         });
                     // A worker that leaves because the copy ended releases the
                     // join from waiting on peers that are still connecting.
-                    ended.end_unneeded_worker_setups();
+                    ended.worker_exited(result.is_err());
                     result
                 })
             };
@@ -4479,8 +4516,6 @@ fn run_transfer(
             hardlink_inodes: Default::default(),
         })
     });
-    let defer_destination_mutations =
-        args.hardlinks || multiple_distinct_sources || args.copy_policy.prune_before;
     // Native new/existing forms check their pathnames above. A new exact
     // target (`--as-new`) is then also published without replacing
     // anything, so that one another program creates at its name first is
@@ -4999,16 +5034,55 @@ fn run_transfer(
                     }
                 }
             }
-            let resources = endpoints
-                .combine(local_capacity.unwrap_or_else(crate::resources::Capacity::current));
+            let (estimate, local_room) =
+                local_capacity.unwrap_or_else(crate::resources::Capacity::local);
+            let resources = endpoints.combine(estimate);
+            let mut workers = resources.workers();
             if !opts.block_explicit && opts.tuning == Default::default() {
                 let _ = opts.capacity.set(resources);
+                // Only an ordinary local scan can release a group of file
+                // jobs here. Preflight and hard links keep indices across
+                // the whole plan, and a remote receiver can retain claims.
+                if automatic_local_scan
+                    && !network_destination
+                    && local_planning_filesystems(
+                        source_filesystem.as_ref(),
+                        destination_filesystem.as_ref(),
+                    )
+                {
+                    let n = resources.job_limit(
+                        destination_filesystem
+                            .as_ref()
+                            .is_some_and(|fs| fs.kind == "tmpfs"),
+                        local_room,
+                    );
+                    sched.limit_jobs(n);
+                    if !opts.inplace
+                        && !opts.sparse
+                        && !opts.checksum
+                        && !opts.reuses_blocks()
+                        && !opts.protects_existing_contents()
+                        && !opts.snapshots.enabled()
+                        && opts.copy_policy(bwlimit.is_some()).prefer_whole_files()
+                        && destination_filesystem.as_ref().is_some_and(|fs| {
+                            fs.kind == "zfs"
+                                && source_filesystem
+                                    .as_ref()
+                                    .is_some_and(|s| s.device == fs.device)
+                        })
+                    {
+                        opts.local_range_workers
+                            .set(workers)
+                            .expect("one local copy plan");
+                        workers = resources.direct_workers(local_room);
+                    }
+                }
             }
             // The start can be selected before the scan has found even
             // one file. Keep the existing descriptor notice, but do not
             // report an estimated memory ceiling as actual demand.
-            if resources.workers() < capacity.min(maximum_workers) {
-                gate.limit_resources(resources.workers());
+            if workers < capacity.min(maximum_workers) {
+                gate.limit_resources(workers);
             } else if capacity < maximum_workers {
                 let progress = progress.clone();
                 let quiet = opts.quiet;
@@ -5179,6 +5253,8 @@ fn run_transfer(
     // Whether every file queued so far fits a small-file batch, checking each
     // queued job once as planning proceeds. Only network destinations ask.
     let streaming_batch_limit = fast_file_size_limit(&opts, bwlimit.as_deref());
+    let retired_mixed = std::cell::Cell::new(false);
+    let earlier_in_retired = std::cell::Cell::new(0usize);
     let streaming_checked_jobs = std::cell::Cell::new(0);
     let streaming_all_batched = std::cell::Cell::new(true);
     // For ordinary fresh SSH trees the total size matters more than
@@ -5270,48 +5346,61 @@ fn run_transfer(
             streaming_during_creation.get() && autotune && network_destination && all_batched;
         // An explicit count above the files queued so far waits for the
         // complete count, which can limit a small-file tree to a worker per file.
-        if queued == 0
-            || (files < STREAMING_START_FILES && !early)
-            || (!autotune && streaming_connections > files)
+        let start = sched.streaming_start_files(STREAMING_START_FILES);
+        if queued != 0 && (files >= start || early) && (autotune || streaming_connections <= files)
         {
-            return;
-        }
-        let initial = if autotune {
-            start_rule(streaming_connections).streaming(files, bytes, all_batched)
-        } else {
-            streaming_connections
-        };
-        if plan_channels(
-            initial,
-            files,
-            bytes,
-            matches!(streaming_profile, tune::TransportProfile::Tcp),
-        ) {
-            if streaming_all_shareable.replace(false) {
-                share_ssh_logins(false);
+            let initial = if autotune {
+                start_rule(streaming_connections).streaming(files, bytes, all_batched)
+            } else {
+                streaming_connections
+            };
+            if plan_channels(
+                initial,
+                files,
+                bytes,
+                matches!(streaming_profile, tune::TransportProfile::Tcp),
+            ) {
+                if streaming_all_shareable.replace(false) {
+                    share_ssh_logins(false);
+                }
+            } else if streaming_all_shareable.get() {
+                let jobs = sched.jobs.lock().unwrap();
+                let shareable = (streaming_checked_sharing.get()..jobs.len())
+                    .all(|idx| shares_ssh_login(&opts, &jobs, idx));
+                streaming_checked_sharing.set(jobs.len());
+                drop(jobs);
+                if !shareable {
+                    streaming_all_shareable.set(false);
+                    share_ssh_logins(false);
+                }
             }
-        } else if streaming_all_shareable.get() {
-            let jobs = sched.jobs.lock().unwrap();
-            let shareable = (streaming_checked_sharing.get()..jobs.len())
-                .all(|idx| shares_ssh_login(&opts, &jobs, idx));
-            streaming_checked_sharing.set(jobs.len());
-            drop(jobs);
-            if !shareable {
-                streaming_all_shareable.set(false);
-                share_ssh_logins(false);
+            if !workers_started.get() {
+                if streaming_all_shareable.get() {
+                    share_ssh_logins(true);
+                }
+                spawn_workers(initial, streaming_refine, streaming_profile);
+                workers_started.set(true);
+            } else if autotune && initial > streaming_worker_hint.get() {
+                sched.request_worker_count(initial);
             }
+            streaming_worker_hint.set(initial);
+            sched.release_preflighted_work();
         }
-        if !workers_started.get() {
-            if streaming_all_shareable.get() {
-                share_ssh_logins(true);
-            }
-            spawn_workers(initial, streaming_refine, streaming_profile);
-            workers_started.set(true);
-        } else if autotune && initial > streaming_worker_hint.get() {
-            sched.request_worker_count(initial);
+        // Progress counts shrink when workers find matches. Once the queue
+        // is live, retire by the records retained, even for an empty batch.
+        if let Some(mixed) = sched.retire_jobs(source_filesystem.as_ref().map(|fs| fs.device)) {
+            retired_mixed.set(retired_mixed.get() || mixed);
+            // The notice deduplicates retries by job index. Count the
+            // settled names before assigning those indices to new files.
+            let mut earlier = progress
+                .earlier_partials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            earlier_in_retired.set(earlier_in_retired.get() + earlier.len());
+            earlier.clear();
+            streaming_checked_jobs.set(0);
+            streaming_checked_sharing.set(0);
         }
-        streaming_worker_hint.set(initial);
-        sched.release_preflighted_work();
     };
 
     let mut st = Planner {
@@ -5623,14 +5712,15 @@ fn run_transfer(
         progress.tuning_history.get(),
         history_context.borrow_mut().as_mut(),
     ) {
-        let source_mixed = source_filesystem.as_ref().is_some_and(|fs| {
-            sched
-                .jobs
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|job| job.entry.dev != fs.device)
-        });
+        let source_mixed = retired_mixed.get()
+            || source_filesystem.as_ref().is_some_and(|fs| {
+                sched
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|job| job.entry.dev != fs.device)
+            });
         let destination_mixed = destination_filesystem.as_ref().is_some_and(|fs| {
             progress
                 .tuning_destination_devices
@@ -5979,11 +6069,12 @@ fn run_transfer(
         }
     }
     if !args.quiet && !aborted && !opts.dry_run {
-        let earlier = progress
-            .earlier_partials
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len();
+        let earlier = earlier_in_retired.get()
+            + progress
+                .earlier_partials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len();
         if earlier > 0 {
             progress.eprintln(&earlier_partials_notice(
                 earlier,
@@ -6894,7 +6985,11 @@ fn scan_into_planner(
             progress.error(&format!("syq: {w}"));
         }
     };
-    let ahead = ahead && pl.looks_up_early();
+    let batches = pl.sched.scan_batches();
+    if batches != crate::scan::Batching::Normal {
+        src.set_scan_batches(batches);
+    }
+    let ahead = ahead && batches == crate::scan::Batching::Normal && pl.looks_up_early();
     // The planner, `f`, and how many batches were shown and not yet planned.
     let state = std::cell::RefCell::new((pl, f, 0usize));
     let mut sink = |entries: Vec<Entry>| {

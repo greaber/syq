@@ -72,6 +72,17 @@ When memory is tight, syq can also keep less data in flight per worker.
 Fixing the worker count or setting transfer sizes with
 [`--performance-tuning`](tuning.md) disables this buffer adjustment.
 
+For ordinary local copies on Linux, syq can pause a directory scan
+until workers finish a group of files, then release the memory used to
+plan those files. When copying to tmpfs, smaller groups leave more room
+for the files themselves. Waiting for a group to finish can slow a copy.
+Some options, including preserving hard links, require keeping the full
+plan.
+
+On the same ZFS filesystem, automatic copies can use more workers for
+direct file copies than for transfers that need data buffers. The worker
+ceiling you set still applies.
+
 On Linux with glibc, syq can also share allocation arenas between threads
 and return large buffers to the system sooner. This can save memory even
 with fixed worker counts or transfer sizes. Sharing arenas or allocating

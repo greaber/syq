@@ -554,6 +554,7 @@ fn pipeline_worker(
 ) -> Worker {
     let opts = Arc::new(Opts {
         local_copy_fd_budget: true,
+        local_range_workers: Default::default(),
         capacity: Default::default(),
         ssh_channels: Default::default(),
         hash_policy: Default::default(),
@@ -632,6 +633,7 @@ fn pipeline_worker(
     Worker {
         id: 0,
         compact_windows: false,
+        job_access: None,
         src: Box::new(PipelineConn(src.clone())),
         dst: Box::new(PipelineConn(dst.clone())),
         sched: sched.clone(),
@@ -11211,4 +11213,166 @@ fn directory_widening_replies_fit_their_frames_when_every_directory_fails() {
         sizes.len() > 1 && sizes.iter().all(|&size| size < 400),
         "{sizes:?}"
     );
+}
+
+#[test]
+fn planning_windows_settle_real_worker_publications_before_recycling() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.limit_jobs(1);
+    sched.release_preflighted_work();
+    let src = Arc::new(Mutex::new(PipelineState::default()));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        defers: true,
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    let progress = worker.progress.clone();
+    let thread = std::thread::spawn(move || {
+        worker.run_inner().unwrap();
+        assert!(worker.publications.is_empty());
+    });
+    for (n, name) in [b"a", b"b", b"c"].iter().enumerate() {
+        let job = pipeline_job(*name, 512);
+        src.lock().unwrap().replies.extend([
+            block_reply(),
+            Response::Stats(vec![Some(job.entry.to_entry())]),
+        ]);
+        dst.lock()
+            .unwrap()
+            .replies
+            .extend([prepared_reply(), Response::Ok, Response::Ok]);
+        assert_eq!(sched.push_file(job), 0);
+        assert_eq!(sched.retire_jobs(None), Some(false));
+        assert_eq!(progress.files_done.load(Relaxed), n as u64 + 1);
+        assert!(dst.lock().unwrap().replies.is_empty());
+        assert!(src.lock().unwrap().replies.is_empty());
+    }
+    sched.scan_done();
+    thread.join().unwrap();
+    assert_eq!(
+        request_names(&dst),
+        [
+            "prepare a",
+            "write a",
+            "finalize a",
+            "prepare b",
+            "write b",
+            "finalize b",
+            "prepare c",
+            "write c",
+            "finalize c"
+        ]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_copy_decline_returns_work_before_allocating_range_buffers() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.push_file(pipeline_job(b"file", 512));
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(0)));
+    let src = Arc::new(Mutex::new(PipelineState::default()));
+    let dst = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.dst_remote = false;
+    let bytes = 128 << 20;
+    let cap = crate::resources::Capacity::estimate(bytes, u64::MAX);
+    opts.capacity.set(cap).unwrap();
+    opts.local_range_workers.set(cap.workers()).unwrap();
+    worker.gate = Gate::new(cap.direct_workers(bytes));
+    worker.id = 2;
+    assert!(worker.gate.allowed(worker.id));
+    dst.lock()
+        .unwrap()
+        .replies
+        .push_back(Response::CopyLocalUnsupported);
+    worker.handle_file(0).unwrap();
+    assert_eq!(worker.gate.resource_limit(), cap.workers());
+    assert!(!worker.gate.allowed(worker.id));
+    assert!(src.lock().unwrap().requests.is_empty());
+    assert!(matches!(
+        dst.lock().unwrap().requests.as_slice(),
+        [Request::CopyLocal { .. }]
+    ));
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 0);
+    assert!(matches!(sched.next(), Item::File(0)));
+    worker.id = 0;
+    src.lock().unwrap().replies.extend([
+        block_reply(),
+        Response::Stats(vec![Some(worker.job(0).entry.to_entry())]),
+    ]);
+    dst.lock().unwrap().replies.extend([
+        Response::CopyLocalUnsupported,
+        prepared_reply(),
+        Response::Ok,
+        Response::Ok,
+    ]);
+    worker.handle_file(0).unwrap();
+    assert!(matches!(
+        dst.lock().unwrap().requests.as_slice(),
+        [
+            Request::CopyLocal { .. },
+            Request::CopyLocal { .. },
+            Request::Prepare { .. },
+            Request::WriteRange { .. },
+            Request::Finalize { .. }
+        ]
+    ));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 1);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 512);
+    assert!(sched.finished());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn planning_windows_require_known_local_filesystems_at_both_ends() {
+    let hint = |kind: &str| FilesystemHint {
+        identity: String::new(),
+        kind: kind.into(),
+        device: 1,
+    };
+    let ext = hint("ext");
+    for kind in ["ext", "xfs", "btrfs", "zfs", "tmpfs", "overlay"] {
+        assert!(local_planning_filesystems(Some(&ext), Some(&hint(kind))));
+    }
+    for fs in [
+        None,
+        Some(hint("other")),
+        Some(hint("nfs")),
+        Some(hint("fuse")),
+    ] {
+        assert!(!local_planning_filesystems(Some(&ext), fs.as_ref()));
+        assert!(!local_planning_filesystems(fs.as_ref(), Some(&ext)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_whole_file_batches_keep_the_size_limit_of_the_selected_copy_path() {
+    // Raising the direct worker ceiling must leave native file copies
+    // above the ordinary local cutoff on their original path.
+    let limit = 64 << 10;
+    for direct_workers in [false, true] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        let idx = sched.push_file(pipeline_job(b"file", limit));
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.same_host = true;
+        opts.dst_remote = false;
+        opts.block = 4 << 20;
+        opts.tuning = Default::default();
+        if direct_workers {
+            opts.local_range_workers.set(1).unwrap();
+        }
+        for size in [limit - 1, limit, limit + 1] {
+            sched.jobs.lock().unwrap()[idx].entry.size = size;
+            assert_eq!(worker.fast_eligible(idx), size <= limit, "{size}");
+        }
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.tuning.request_size = Some(32 << 10);
+        assert_eq!(fast_file_size_limit(opts, None), 32 << 10);
+    }
 }

@@ -3055,3 +3055,59 @@ fn network_destinations_start_larger_small_file_trees_while_planning() {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn matching_files_release_local_planning_records_between_small_batches() {
+    let t = Tmp::new();
+    let count = 2_149usize;
+    for i in 0..count {
+        let name = format!("tree/f{i:04}");
+        write(&t.path(&format!("src/{name}")), b"correct");
+        write(
+            &t.path(&format!("dst/{name}")),
+            if i % 700 == 0 { b"changed" } else { b"correct" },
+        );
+    }
+    let log = t.path("retired");
+    let output = compat_command()
+        .args([
+            "-r",
+            "--checksum",
+            "--no-progress",
+            &t.s("src/"),
+            &t.s("dst/"),
+        ])
+        .env("SYQ_TEST_RETIRED_FILE_BATCHES", &log)
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    for i in 0..count {
+        assert_eq!(read(&t.path(&format!("dst/tree/f{i:04}"))), b"correct");
+    }
+    // Both endpoints live on the same temporary mount. A network,
+    // unfamiliar or anonymous mount keeps the ordinary unbounded scan.
+    let mount = syq_rooted::fs_caps::file_system_of(&fs::File::open(&t.0).unwrap()).unwrap();
+    if mount.fsid().iter().all(|b| *b == 0)
+        || !matches!(
+            mount.facts().kind,
+            "ext" | "xfs" | "btrfs" | "zfs" | "tmpfs" | "overlay"
+        )
+    {
+        assert!(!log.exists());
+        return;
+    }
+    // Matches disappear from the progress total. They still occupy job
+    // records until the planner releases a window. A 256-job window can
+    // overshoot by at most one batch of fewer than 256 entries.
+    let groups: Vec<usize> = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert!(groups.iter().all(|n| (256..512).contains(n)), "{groups:?}");
+    assert!(
+        (count - 255..=count).contains(&groups.iter().sum()),
+        "{groups:?}"
+    );
+}

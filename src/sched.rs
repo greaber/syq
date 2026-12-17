@@ -424,6 +424,8 @@ const JOBS_PER_CHUNK: usize = 1024;
 
 #[derive(Default)]
 pub struct Jobs {
+    /// Earlier files were already processed and their records released.
+    recycled: bool,
     chunks: Vec<Arc<JobChunk>>,
     destinations: Vec<Option<Arc<Destination>>>,
     retries: HashMap<usize, Arc<RetryVersion>>,
@@ -611,6 +613,21 @@ impl Jobs {
             }
         }
         self.named = end;
+    }
+
+    pub fn multiple_files(&self) -> bool {
+        self.recycled || self.len() > 1
+    }
+
+    /// Keep the counts used to bound retries for multiply linked targets.
+    /// No representative or worker may still refer to the old indices.
+    fn recycle(&mut self) {
+        self.name_destinations(self.len());
+        *self = Self {
+            recycled: true,
+            destination_names: std::mem::take(&mut self.destination_names),
+            ..Self::default()
+        };
     }
 
     fn release(&mut self) {
@@ -925,6 +942,8 @@ impl FileQueue {
 }
 
 struct Inner {
+    /// Workers that can still use a job index between queue operations.
+    users: usize,
     files: FileQueue,
     ranges: RangeQueue,
     finishes: Vec<(usize, bool)>,
@@ -993,8 +1012,11 @@ impl Inner {
     }
 
     fn finished(&self) -> bool {
-        self.scan_done
-            && self.probing == 0
+        self.scan_done && self.empty()
+    }
+
+    fn empty(&self) -> bool {
+        self.probing == 0
             && self.finishing == 0
             && self.patching == 0
             && self.inflight.is_empty()
@@ -1028,6 +1050,8 @@ pub struct Sched {
     /// (`wait_for_anticipated_file_work`). Their own condition variable keeps
     /// `cv`'s waiters all of one kind.
     file_work_cv: Condvar,
+    job_limit: OnceLock<usize>,
+    drained: Condvar,
     tune_cv: Condvar,
     /// Whether the copy is aborted, for workers pacing under `--bwlimit`
     /// (`sleep_unless_aborted`), with what wakes them on `abort`. Its own
@@ -1090,7 +1114,100 @@ impl Drop for FileBurst<'_> {
     }
 }
 
+/// A worker holds this across operations, through its last pending publication.
+/// A queue item is counted in Inner before the worker takes its first lease.
+pub struct JobAccess(Arc<Sched>);
+
+impl Drop for JobAccess {
+    fn drop(&mut self) {
+        let mut g = self
+            .0
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.users -= 1;
+        if g.users == 0 {
+            self.0.drained.notify_one();
+        }
+    }
+}
+
 impl Sched {
+    pub fn limit_jobs(&self, n: usize) {
+        // Exercise successive planning windows even on large CI hosts.
+        #[cfg(debug_assertions)]
+        let n = if std::env::var_os("SYQ_TEST_RETIRED_FILE_BATCHES").is_some() {
+            2 * crate::scan::SMALL_BATCH
+        } else {
+            n
+        };
+        self.job_limit.set(n).expect("one limit per copy");
+    }
+
+    pub fn streaming_start_files(&self, default: usize) -> usize {
+        default.min(self.job_limit.get().copied().unwrap_or(default))
+    }
+
+    pub fn scan_batches(&self) -> crate::scan::Batching {
+        use crate::scan::Batching;
+        match self.job_limit.get() {
+            Some(&n) if n < crate::scan::BATCH => Batching::Minimal,
+            Some(&n) if n < 2 * crate::scan::BATCH => Batching::Compact,
+            _ => Batching::Normal,
+        }
+    }
+
+    pub fn access_jobs(self: &Arc<Self>) -> Option<JobAccess> {
+        self.job_limit.get()?;
+        self.inner.lock().unwrap().users += 1;
+        Some(JobAccess(self.clone()))
+    }
+
+    /// Only the planner can add new files. Between scan batches wait for
+    /// the current files, including all retries and publication replies,
+    /// before releasing the memory for these jobs. A worker leaving its
+    /// final item signals the planner when it has no more pending replies.
+    pub fn retire_jobs(&self, source_device: Option<u64>) -> Option<bool> {
+        let limit = *self.job_limit.get()?;
+        if self.jobs.lock().unwrap().len() < limit {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if !g.work_released || g.bursts != 0 {
+            return None;
+        }
+        while !(g.abort || (g.empty() && g.users == 0)) {
+            g = self.drained.wait(g).unwrap();
+        }
+        if g.abort {
+            return None;
+        }
+        debug_assert!(g.fast_groups.is_empty() && g.outstanding.is_empty());
+        g.files = FileQueue::default();
+        g.failed.clear();
+        g.unannounced_files = 0;
+        drop(g);
+        let mut jobs = self.jobs.lock().unwrap();
+        let mixed = source_device.is_some_and(|dev| jobs.iter().any(|j| j.entry.dev != dev));
+        #[cfg(debug_assertions)]
+        crate::fsops::record_test_event(
+            "SYQ_TEST_RETIRED_FILE_BATCHES",
+            format_args!("{}", jobs.len()),
+        )
+        .expect("record the number of settled jobs");
+        jobs.recycle();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if limit <= crate::scan::BATCH {
+            // A whole group of paths just went away. Under this pressure
+            // there may be too little room to retain them on separate heaps.
+            // SAFETY: glibc manages its own heaps. No pointers are passed.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+        Some(mixed)
+    }
+
     pub(crate) fn start_upload(self: &Arc<Self>) -> Upload {
         self.uploading.fetch_add(1, Relaxed);
         Upload(self.clone())
@@ -1099,6 +1216,7 @@ impl Sched {
     pub fn new(block: u64, min_split: u64) -> Self {
         Sched {
             inner: Mutex::new(Inner {
+                users: 0,
                 files: FileQueue::default(),
                 ranges: RangeQueue::default(),
                 finishes: Vec::new(),
@@ -1126,6 +1244,8 @@ impl Sched {
             }),
             cv: Condvar::new(),
             file_work_cv: Condvar::new(),
+            job_limit: OnceLock::new(),
+            drained: Condvar::new(),
             tune_cv: Condvar::new(),
             paced_abort: Default::default(),
             direct_fallback_workers: AtomicUsize::new(0),
@@ -1155,9 +1275,20 @@ impl Sched {
         });
     }
 
+    /// The planner can be waiting for this worker to empty the queue.
+    /// On a terminal error it must advance to the join that reports the
+    /// error, even if the tuning thread could not start.
+    pub fn worker_exited(&self, failed: bool) {
+        if failed && self.job_limit.get().is_some() {
+            self.abort();
+        } else {
+            self.end_unneeded_worker_setups();
+        }
+    }
+
     /// Once the copy has finished or failed, a worker connection still being
     /// set up can never be used. End those setups rather than wait for them.
-    pub fn end_unneeded_worker_setups(&self) {
+    fn end_unneeded_worker_setups(&self) {
         if self.is_aborted() || self.finished() {
             self.worker_setups.cancel();
         }
@@ -1459,6 +1590,7 @@ impl Sched {
 
     pub fn abort(&self) {
         self.inner.lock().unwrap().abort = true;
+        self.drained.notify_one();
         self.cv.notify_all();
         self.file_work_cv.notify_all();
         *self.paced_abort.0.lock().unwrap() = true;

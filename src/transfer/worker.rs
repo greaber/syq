@@ -84,6 +84,7 @@ pub(super) struct Worker {
     pub(super) gate: Arc<Gate>,
     /// Fixed until the current operation has drained all of its replies.
     pub(super) compact_windows: bool,
+    pub(super) job_access: Option<crate::sched::JobAccess>,
     pub(super) observation: Option<Arc<crate::transfer_observations::Actor>>,
     pub(super) benchmark: crate::transfer_tuning::BenchmarkStats,
     /// True once a multi-file `CopyLocal` succeeded on a receiver that may hold
@@ -268,6 +269,7 @@ impl Worker {
         if let Err(error) = &r {
             self.abandon_publications(error);
         }
+        self.job_access = None;
         r
     }
 
@@ -327,6 +329,7 @@ impl Worker {
                 // A parked worker keeps no publication waiting, nor a range
                 // read buffer.
                 self.settle_between_items(true)?;
+                self.job_access = None;
                 self.src.release_read_buffer();
                 let _parked = self
                     .observation
@@ -365,11 +368,15 @@ impl Worker {
                 self.sched.try_next().unwrap_or_else(|| {
                     // A worker waiting for work keeps no range read buffer.
                     self.src.release_read_buffer();
+                    self.job_access = None;
                     self.sched.next()
                 })
             };
             if matches!(item, Item::Exit) {
                 return Ok(());
+            }
+            if self.job_access.is_none() {
+                self.job_access = self.sched.access_jobs();
             }
             let Some(item) = self.take_own_login_before(item)? else {
                 return Ok(());
@@ -1816,6 +1823,7 @@ impl Worker {
         enum Plan {
             /// A peer can take this known difference before staging starts.
             RequeueDifference,
+            RequeueForRanges,
             /// These ranges are sent, and then the staged or in-place file
             /// still needs `Finalize`.
             Send(Vec<(u64, u64)>),
@@ -1944,6 +1952,17 @@ impl Worker {
             {
                 if self.try_copy_local(&job)? {
                     return Ok(Plan::Copied);
+                }
+                // Some local filesystems can fit more direct copies than
+                // range transfers. On the first decline, reduce the limit
+                // before creating any range work or allocating its buffers.
+                if let Some(&workers) = self.opts.local_range_workers.get() {
+                    if self.gate.resource_limit() > workers {
+                        self.gate.limit_resources(workers);
+                    }
+                    if self.id >= workers {
+                        return Ok(Plan::RequeueForRanges);
+                    }
                 }
                 // The one-worker automatic start was only a cheap direct
                 // copy probe. Restore the normal local worker count before
@@ -2141,6 +2160,10 @@ impl Worker {
             }
         };
         let (ranges, matched) = match plan {
+            Plan::RequeueForRanges => {
+                self.sched.requeue_probed(idx);
+                return Ok(());
+            }
             Plan::RequeueDifference => {
                 self.sched.jobs.lock().unwrap()[idx].compared = true;
                 self.sched.requeue_probed(idx);
@@ -2590,7 +2613,7 @@ impl Worker {
         );
         // Keep range parallelism for a single-file copy. Read the planned
         // file count before the RPC so no scheduler lock spans the copy.
-        let allow_sequential_local_fallback = self.sched.jobs.lock().unwrap().len() > 1;
+        let allow_sequential_local_fallback = self.sched.jobs.lock().unwrap().multiple_files();
         let mut credited = 0;
         let resp = self.dst.copy_local(
             Request::CopyLocal {
