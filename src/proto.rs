@@ -2215,7 +2215,7 @@ pub enum WireResponse<Data> {
     ScanWarnAt(ScanWarning),
     /// Reply to NewFileOwner.
     NewFileOwner(NewFileOwner),
-    /// Rich metadata needs the ordinary, chunked directory and leaf lookups.
+    /// The planner should request directory and leaf metadata separately.
     BatchPlanDeferred,
     /// A logical `len`-byte block at `off` encoded as its allocated `extents`,
     /// omitting `SEEK_DATA`/`SEEK_HOLE` zero gaps. `hash` covers the full

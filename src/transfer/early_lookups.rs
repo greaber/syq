@@ -99,8 +99,8 @@ pub(super) struct EarlyLookups {
     /// by others that do, so the count starts again from none, and a copy
     /// whose batches keep sending more wastes few.
     quiet_run: usize,
-    /// The receiver asked for chunked rich metadata lookups on this run.
-    pub(super) rich_batch_deferred: bool,
+    /// The receiver asked for chunked metadata lookups on this run.
+    pub(super) batch_deferred: bool,
 }
 
 impl Planner<'_> {
@@ -120,7 +120,7 @@ impl Planner<'_> {
     /// ahead of the batch currently being planned.
     pub(super) fn early_lookup_window(&self) -> usize {
         if !self.looks_up_early()
-            || self.early_lookups.rich_batch_deferred
+            || self.early_lookups.batch_deferred
             || self.collision
             || self.early_lookups.quiet_run == 0
         {
@@ -151,7 +151,7 @@ impl Planner<'_> {
         sub: &[u8],
         dst_root: &[u8],
     ) {
-        if self.early_lookups.rich_batch_deferred {
+        if self.early_lookups.batch_deferred {
             return;
         }
         let mut directories = Vec::new();
@@ -258,10 +258,10 @@ impl Planner<'_> {
                 .iter()
                 .eq(mapped.others.iter().map(|planned| &planned.dst));
         // A deferral carries no observations that can go stale. Even a
-        // discarded lookup can tell us to stop requesting rich batches.
+        // discarded lookup can tell us to stop requesting combined batches.
         let response = response.ok().filter(|response| match response {
             Response::BatchPlan { .. } => current,
-            Response::BatchPlanDeferred => current || self.opts.inode_preservation.any(),
+            Response::BatchPlanDeferred => true,
             _ => false,
         });
         #[cfg(debug_assertions)]
@@ -283,7 +283,7 @@ impl Planner<'_> {
     pub(super) fn discard_early_lookup(&mut self, mut early: EarlyLookup) {
         early.discard_reply(
             self.dst,
-            &mut self.early_lookups.rich_batch_deferred,
+            &mut self.early_lookups.batch_deferred,
             "discarded",
         );
     }
@@ -295,7 +295,7 @@ impl Planner<'_> {
         for early in &mut self.early_lookups.shown {
             early.discard_reply(
                 self.dst,
-                &mut self.early_lookups.rich_batch_deferred,
+                &mut self.early_lookups.batch_deferred,
                 "withdrawn",
             );
         }

@@ -1,6 +1,60 @@
 use crate::fsops;
 
 #[test]
+fn ordinary_scans_split_long_names_and_link_targets_in_order() {
+    use crate::proto::{FrameReader, FrameWriter, Response};
+    use crate::scan::Batching;
+
+    // Make the long names in memory so the temporary filesystem's path
+    // and symlink limits do not determine the size of the test messages.
+    let tree = crate::test_support::tempdir().unwrap();
+    let link = tree.path().join("link");
+    std::os::unix::fs::symlink("file", &link).unwrap();
+    let mut entry = fsops::entry_from_meta(vec![], &link, &link.symlink_metadata().unwrap());
+    entry.link = Some(b"dir/".repeat(464));
+    let prefix = "dir/".repeat(511);
+    let path = |i| format!("{prefix}{i:04}").into_bytes();
+    let entries = (0..2304)
+        .map(|i| crate::proto::Entry {
+            path: path(i),
+            ..entry.clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(entries[0].size_hint(), 4096);
+
+    for (mode, per_batch) in [(Batching::Normal, 1536), (Batching::Compact, 512)] {
+        let registry = std::sync::Arc::new(crate::transfer_observations::Registry::default());
+        let mut writer = super::ObservedWriter {
+            inner: FrameWriter::new(Vec::new(), false),
+            actor: registry.actor("server"),
+            registry,
+            last: std::time::Instant::now(),
+            enabled: false,
+            socket: None,
+            source_authority: None,
+            destination_results: None,
+        };
+        writer.write_scan_batch(entries.clone(), mode).unwrap();
+        let data = writer.inner.into_inner().unwrap();
+        let mut reader = FrameReader::new(data.as_slice());
+        for expected in entries.chunks(per_batch) {
+            let Response::ScanBatch(actual) = reader.read_msg::<Response>().unwrap() else {
+                panic!("expected scan batch");
+            };
+            assert_eq!(actual.len(), expected.len());
+            for (got, want) in actual.iter().zip(expected) {
+                assert_eq!(got.path, want.path);
+                assert_eq!(got.link, want.link);
+            }
+        }
+        assert_eq!(
+            reader.read_msg::<Response>().unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+}
+
+#[test]
 fn read_stream_shrinks_before_the_next_read_and_fences_late_updates() {
     use std::sync::mpsc;
     let (tx, rx) = mpsc::channel();
