@@ -34,6 +34,16 @@ pub(super) fn seed(
     len: u64,
     prepare_copy: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    seed_stage(input, output, len, false, prepare_copy)
+}
+
+pub(super) fn seed_stage(
+    input: &File,
+    output: &File,
+    len: u64,
+    dense_stage: bool,
+    prepare_copy: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let metadata = input.metadata()?;
     let len = len.min(metadata.len());
     #[cfg(all(test, target_os = "linux"))]
@@ -46,128 +56,268 @@ pub(super) fn seed(
         return Ok(());
     }
     prepare_copy()?;
-    copy_data(
-        input,
-        output,
-        0,
-        len,
-        crate::sparse::reliable_extent_map(input, &metadata),
-    )
-}
-
-/// Copy the data of `input` between `start` and `end` into `output` at the
-/// same offsets, in the kernel where it can, keeping holes as holes.
-pub(super) fn copy_data(
-    input: &File,
-    output: &File,
-    start: u64,
-    end: u64,
-    probe: bool,
-) -> anyhow::Result<()> {
-    if !probe {
-        return buffered(input, output, start, end).map_err(Into::into);
+    let probe = crate::sparse::reliable_extent_map(input, &metadata);
+    let mut copy = DonorCopy::new(input, output);
+    #[cfg(target_os = "linux")]
+    if dense_stage {
+        copy.pace(super::writeback::Target::on_file(
+            output,
+            std::os::unix::fs::MetadataExt::dev(&output.metadata()?),
+        ));
     }
-    // Whole-file copy_file_range can materialize holes on ext4. Discover data
-    // extents first; filesystems without SEEK_DATA use bounded sparse writes.
-    let len = end;
-    let mut off = start;
-    while off < len {
-        let data = match crate::sparse::seek_extent(input, off, libc::SEEK_DATA) {
-            Ok(data) => data.min(len),
-            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
-            Err(e) if crate::sparse::extent_unsupported(&e) => {
-                return buffered(input, output, off, len).map_err(Into::into)
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if data == len {
-            break;
-        }
-        let end = match crate::sparse::seek_extent(input, data, libc::SEEK_HOLE) {
-            Ok(end) => end.min(len),
-            // A donor can shrink between extent queries. Missing bytes are
-            // obtained from the source after the staged file is compared.
-            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
-            Err(e) if crate::sparse::extent_unsupported(&e) => {
-                return buffered(input, output, off, len).map_err(Into::into)
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if data < off || end <= data {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid donor extent").into());
-        }
-        copy_extent(input, output, data, end)?;
-        off = end;
-    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dense_stage;
+    copy.data(0, len, probe)?;
+    #[cfg(target_os = "linux")]
+    copy.finish()?;
     Ok(())
 }
 
-pub(super) fn copy_extent(input: &File, output: &File, start: u64, end: u64) -> io::Result<()> {
+/// Keep accounting with the copy, so neither holes nor successful NFS
+/// offloads get charged as client writes. A fallback can start mid-extent.
+pub(super) struct DonorCopy<'a> {
+    input: &'a File,
+    output: &'a File,
     #[cfg(target_os = "linux")]
-    {
-        let mut pos = start;
-        while pos < end {
-            let mut src = pos as libc::loff_t;
-            let mut dst = src;
-            // SAFETY: both descriptors and explicit offsets remain live; no
-            // userspace buffers are passed to the kernel.
-            let n = unsafe {
-                libc::copy_file_range(
-                    input.as_raw_fd(),
-                    &mut src,
-                    output.as_raw_fd(),
-                    &mut dst,
-                    (end - pos).min(16 << 20) as usize,
-                    0,
-                )
-            };
-            if n > 0 {
-                pos += n as u64;
-                continue;
-            }
-            if n == 0 {
-                // The donor is only a hint; a concurrent truncation must not
-                // fail a copy whose source still has all the required bytes.
-                return Ok(());
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
-            ) {
-                return buffered(input, output, pos, end);
-            }
-            return Err(error);
+    pending: Option<super::writeback::Stream>,
+    #[cfg(target_os = "linux")]
+    kernel_step: Option<u64>,
+    #[cfg(target_os = "linux")]
+    defer_until_checked: bool,
+}
+
+impl<'a> DonorCopy<'a> {
+    pub(super) fn new(input: &'a File, output: &'a File) -> Self {
+        Self {
+            input,
+            output,
+            #[cfg(target_os = "linux")]
+            pending: None,
+            #[cfg(target_os = "linux")]
+            kernel_step: None,
+            #[cfg(target_os = "linux")]
+            defer_until_checked: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn pace(&mut self, target: Option<super::writeback::Target>) {
+        self.kernel_step = target
+            .and_then(|t| t.kernel_copy_step(|| super::writeback::nfs_client_copy(self.output)));
+        self.pending = target.map(super::writeback::Target::stream);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn defer_until_checked(&mut self) {
+        self.defer_until_checked = true;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn after_check(&mut self) -> io::Result<()> {
+        if let Some(p) = &mut self.pending {
+            p.checkpoint(self.output)?;
         }
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
-    buffered(input, output, start, end)
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn finish(self) -> io::Result<()> {
+        if let Some(mut pending) = self.pending {
+            pending.finish(self.output)?;
+        }
+        Ok(())
+    }
+
+    /// Copy the donor's data at its original offsets, keeping holes as holes.
+    pub(super) fn data(&mut self, start: u64, end: u64, probe: bool) -> io::Result<()> {
+        let input = self.input;
+        if !probe {
+            return self.buffered(start, end);
+        }
+        // Whole-file copy_file_range can materialize holes on ext4. Discover data
+        // extents first; filesystems without SEEK_DATA use bounded sparse writes.
+        let len = end;
+        let mut off = start;
+        while off < len {
+            let data = match crate::sparse::seek_extent(input, off, libc::SEEK_DATA) {
+                Ok(data) => data.min(len),
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
+                Err(e) if crate::sparse::extent_unsupported(&e) => return self.buffered(off, len),
+                Err(e) => return Err(e),
+            };
+            if data == len {
+                break;
+            }
+            let end = match crate::sparse::seek_extent(input, data, libc::SEEK_HOLE) {
+                Ok(end) => end.min(len),
+                // A donor can shrink between extent queries. Missing bytes are
+                // obtained from the source after the staged file is compared.
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
+                Err(e) if crate::sparse::extent_unsupported(&e) => return self.buffered(off, len),
+                Err(e) => return Err(e),
+            };
+            if data < off || end <= data {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid donor extent",
+                ));
+            }
+            self.extent(data, end)?;
+            off = end;
+        }
+        Ok(())
+    }
+
+    fn extent(&mut self, start: u64, end: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let input = self.input;
+            let output = self.output;
+            let limit = self.kernel_step.unwrap_or(16 << 20);
+            let mut pos = start;
+            while pos < end {
+                let mut src = pos as libc::loff_t;
+                let mut dst = src;
+                // SAFETY: both descriptors and explicit offsets remain live; no
+                // userspace buffers are passed to the kernel.
+                let n = unsafe {
+                    libc::copy_file_range(
+                        input.as_raw_fd(),
+                        &mut src,
+                        output.as_raw_fd(),
+                        &mut dst,
+                        (end - pos).min(limit) as usize,
+                        0,
+                    )
+                };
+                if n > 0 {
+                    if let Some(p) = self.pending.as_mut().filter(|_| self.kernel_step.is_some()) {
+                        p.piece(output, n as u64, self.defer_until_checked)?;
+                    }
+                    pos += n as u64;
+                    continue;
+                }
+                if n == 0 {
+                    // The donor is only a hint; a concurrent truncation must not
+                    // fail a copy whose source still has all the required bytes.
+                    return Ok(());
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+                ) {
+                    return self.buffered(pos, end);
+                }
+                return Err(error);
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.buffered(start, end)
+    }
+
+    fn buffered(&mut self, mut off: u64, end: u64) -> io::Result<()> {
+        let input = self.input;
+        let output = self.output;
+        let mut buf = vec![0; (end - off).min(4 << 20) as usize];
+        while off < end {
+            let n = (end - off).min(buf.len() as u64) as usize;
+            let n = match input.read_at(&mut buf[..n], off) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            let plan = crate::sparse::plan(output, &buf[..n], off, false)?;
+            #[cfg(target_os = "linux")]
+            {
+                let bytes = plan.apply_counted(output)?;
+                if let Some(p) = &mut self.pending {
+                    p.piece(output, bytes, self.defer_until_checked)?;
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            plan.apply(output)?;
+            off += n as u64;
+        }
+        Ok(())
+    }
 }
 
-fn buffered(input: &File, output: &File, mut off: u64, end: u64) -> io::Result<()> {
-    let mut buf = vec![0; (end - off).min(4 << 20) as usize];
-    while off < end {
-        let n = (end - off).min(buf.len() as u64) as usize;
-        let n = match input.read_at(&mut buf[..n], off) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        crate::sparse::write_at(output, &buf[..n], off, false)?;
-        off += n as u64;
-    }
-    Ok(())
+pub(super) fn copy_extent(input: &File, output: &File, start: u64, end: u64) -> io::Result<()> {
+    DonorCopy::new(input, output).extent(start, end)
+}
+
+#[cfg(test)]
+fn buffered(input: &File, output: &File, start: u64, end: u64) -> io::Result<()> {
+    DonorCopy::new(input, output).buffered(start, end)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checked_donor_keeps_the_current_chunk_until_verification() {
+        use crate::fsops::writeback::{Target, INTERVAL};
+
+        let tree = crate::test_support::tempdir().unwrap();
+        let input = File::create_new(tree.path().join("input")).unwrap();
+        let output = File::create_new(tree.path().join("output")).unwrap();
+        let block = [0x73; 4096];
+        for offset in (0..INTERVAL).step_by(block.len()) {
+            input.write_all_at(&block, offset).unwrap();
+        }
+        let mut copy = DonorCopy::new(&input, &output);
+        copy.pace(Some(Target::Disk));
+        copy.defer_until_checked();
+        let half = INTERVAL / 2;
+        for start in [0, half] {
+            copy.data(start, start + half, false).unwrap();
+            assert_eq!(copy.pending.as_ref().unwrap().pending_bytes(), start + half);
+            let mut last = [0; 4096];
+            output
+                .read_exact_at(&mut last, start + half - block.len() as u64)
+                .unwrap();
+            assert_eq!(last, block);
+            copy.after_check().unwrap();
+            assert_eq!(
+                copy.pending.as_ref().unwrap().pending_bytes(),
+                (start + half) % INTERVAL
+            );
+        }
+        copy.finish().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn buffered_nfs_donor_counts_only_written_bytes() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let data = [7; 4096];
+        let input = File::create_new(tree.path().join("input")).unwrap();
+        input.write_all_at(&data, 0).unwrap();
+        input.set_len(8192).unwrap();
+        let output = File::create_new(tree.path().join("output")).unwrap();
+        output.set_len(8192).unwrap();
+        let mut copy = DonorCopy::new(&input, &output);
+        copy.pace(Some(crate::fsops::writeback::Target::Nfs));
+        // Without an extent map, the client copies the first block and
+        // leaves the following zero block untouched.
+        copy.data(0, 4096, false).unwrap();
+        copy.data(4096, 8192, false).unwrap();
+        assert_eq!(copy.pending.as_ref().unwrap().pending_bytes(), 4096);
+        copy.finish().unwrap();
+        let mut result = [0; 8192];
+        output.read_exact_at(&mut result, 0).unwrap();
+        assert_eq!(&result[..4096], &data);
+        assert_eq!(&result[4096..], &[0; 4096]);
+    }
 
     #[test]
     fn donor_truncated_after_extent_discovery_keeps_available_bytes() {

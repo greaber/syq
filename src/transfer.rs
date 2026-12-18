@@ -361,6 +361,20 @@ fn local_planning_filesystems(
     source.is_some_and(local) && destination.is_some_and(local)
 }
 
+// These local receivers can handle the ordinary data path with a
+// smaller per-worker budget. A declined direct copy reinstates the
+// lower range-worker limit before allocating buffers.
+fn local_direct_workers(
+    source: Option<&FilesystemHint>,
+    destination: Option<&FilesystemHint>,
+) -> bool {
+    source.zip(destination).is_some_and(|(src, dst)| {
+        src.device == dst.device
+            && src.kind == dst.kind
+            && matches!(dst.kind.as_str(), "zfs" | "overlay")
+    })
+}
+
 fn fast_file_size_limit(opts: &Opts, bwlimit: Option<&BandwidthLimit>) -> u64 {
     // New files have no comparison basis. Their batching ceiling follows
     // transfer payload and batch limits, independently of hash granularity.
@@ -5103,12 +5117,10 @@ fn run_transfer(
                         && !opts.protects_existing_contents()
                         && !opts.snapshots.enabled()
                         && opts.copy_policy(bwlimit.is_some()).prefer_whole_files()
-                        && destination_filesystem.as_ref().is_some_and(|fs| {
-                            fs.kind == "zfs"
-                                && source_filesystem
-                                    .as_ref()
-                                    .is_some_and(|s| s.device == fs.device)
-                        })
+                        && local_direct_workers(
+                            source_filesystem.as_ref(),
+                            destination_filesystem.as_ref(),
+                        )
                     {
                         opts.local_range_workers
                             .set(workers)

@@ -11670,6 +11670,30 @@ fn direct_copy_decline_returns_work_before_allocating_range_buffers() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn direct_workers_only_on_the_same_zfs_or_overlay_filesystem() {
+    let volume = |kind: &str, device| FilesystemHint {
+        identity: String::new(),
+        kind: kind.into(),
+        device,
+    };
+    for kind in ["overlay", "zfs", "xfs", "ext", "nfs", "other"] {
+        let local = volume(kind, 1);
+        assert_eq!(
+            local_direct_workers(Some(&local), Some(&local)),
+            matches!(kind, "overlay" | "zfs")
+        );
+        assert!(!local_direct_workers(Some(&local), Some(&volume(kind, 2))));
+        assert!(!local_direct_workers(Some(&local), None));
+        assert!(!local_direct_workers(None, Some(&local)));
+    }
+    assert!(!local_direct_workers(
+        Some(&volume("zfs", 1)),
+        Some(&volume("overlay", 1))
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn planning_windows_require_known_local_filesystems_at_both_ends() {
     let hint = |kind: &str| FilesystemHint {
         identity: String::new(),

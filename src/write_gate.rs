@@ -88,6 +88,8 @@ pub(crate) struct CachedFile {
     declared: Option<u64>,
     source_extents: crate::sparse::SourceExtents,
     dense_holes: OnceLock<crate::sparse::HoleWrite>,
+    #[cfg(target_os = "linux")]
+    stage_fs: OnceLock<Option<u32>>,
 }
 
 impl CachedFile {
@@ -100,6 +102,8 @@ impl CachedFile {
             declared: None,
             source_extents: Default::default(),
             dense_holes: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            stage_fs: OnceLock::new(),
         }
     }
 
@@ -173,13 +177,24 @@ impl CachedFile {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stage_fs(&self) -> Option<u32> {
+        *self.stage_fs.get_or_init(|| {
+            crate::fsops::file_system_of(&self.file)
+                .ok()
+                .map(|fs| fs.magic())
+        })
+    }
+
+    /// Count data and explicit zero writes, excluding gaps cleared by allocation.
     pub(crate) fn write_sparse_range_at(
         &self,
         offset: u64,
         len: u64,
         extents: &[crate::proto::SparseExtent],
         sparse: bool,
-    ) -> io::Result<()> {
+        _inplace: bool,
+    ) -> io::Result<u64> {
         offset
             .checked_add(len)
             .filter(|end| *end <= i64::MAX as u64)
@@ -210,23 +225,65 @@ impl CachedFile {
                 .dense_holes
                 .get_or_init(|| crate::sparse::HoleWrite::dense(&self.file))
         };
+        // This request replaces its entire range. On a stage an XFS
+        // receiver can clear and allocate all the gaps at once before
+        // writing the data. In-place copies only clear the actual gaps.
+        #[cfg(target_os = "linux")]
+        if len != 0
+            && clear_staged_range(hole_mode, _inplace, || {
+                crate::fsops::fallocate_at(
+                    &self.file,
+                    libc::FALLOC_FL_ZERO_RANGE,
+                    offset as i64,
+                    len as i64,
+                )
+            })?
+        {
+            let mut dirty = 0;
+            for extent in extents {
+                dirty += extent.data.len() as u64;
+                self.file
+                    .write_all_at(&extent.data, offset + u64::from(extent.off))?;
+            }
+            return Ok(dirty);
+        }
         let mut write_gap = hole_mode.writer(&self.file);
+        let mut dirty = 0;
         let mut cursor = 0u64;
         for (index, extent) in extents.iter().enumerate() {
             let start = u64::from(extent.off);
             if start > cursor {
-                write_gap(offset + cursor, start - cursor)?;
+                dirty += write_gap(offset + cursor, start - cursor)?;
             }
-            match &planned {
-                Some(plans) => plans[index].apply(&self.file)?,
-                None => self.file.write_all_at(&extent.data, offset + start)?,
-            }
+            dirty += match &planned {
+                Some(plans) => plans[index].apply_counted(&self.file)?,
+                None => {
+                    self.file.write_all_at(&extent.data, offset + start)?;
+                    extent.data.len() as u64
+                }
+            };
             cursor = start + extent.data.len() as u64;
         }
         if cursor < len {
-            write_gap(offset + cursor, len - cursor)?;
+            dirty += write_gap(offset + cursor, len - cursor)?;
         }
-        Ok(())
+        Ok(dirty)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn clear_staged_range(
+    mode: crate::sparse::HoleWrite,
+    inplace: bool,
+    clear: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
+    if inplace || !matches!(mode, crate::sparse::HoleWrite::AllocateZeros { xfs: true }) {
+        return Ok(false);
+    }
+    match clear() {
+        Ok(()) => Ok(true),
+        Err(e) if crate::sparse::extent_unsupported(&e) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -234,6 +291,87 @@ impl CachedFile {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_dense_xfs_stage_can_clear_a_whole_range() {
+        use crate::sparse::HoleWrite::{AllocateZeros, Punch, WriteZeros};
+        let xfs = AllocateZeros { xfs: true };
+        for (mode, inplace) in [
+            (Punch, false),
+            (WriteZeros, false),
+            (AllocateZeros { xfs: false }, false),
+            (xfs, true),
+        ] {
+            assert!(
+                !clear_staged_range(mode, inplace, || panic!("unexpected allocation")).unwrap()
+            );
+        }
+        assert!(clear_staged_range(xfs, false, || Ok(())).unwrap());
+        let fail =
+            |code| clear_staged_range(xfs, false, || Err(io::Error::from_raw_os_error(code)));
+        assert!(!fail(libc::EOPNOTSUPP).unwrap());
+        assert_eq!(
+            fail(libc::ENOSPC).unwrap_err().raw_os_error(),
+            Some(libc::ENOSPC)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dense_sparse_requests_replace_just_the_selected_interval() {
+        use crate::proto::SparseExtent;
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("data");
+        let offset = 2759;
+        let len = 128 << 10;
+        let extents = [
+            SparseExtent {
+                off: 37,
+                data: vec![3; 1024],
+            },
+            SparseExtent {
+                off: 1061,
+                data: vec![2; 6000],
+            },
+            SparseExtent {
+                off: 90_201,
+                data: vec![1; 22_001],
+            },
+        ];
+        for inplace in [false, true] {
+            for parts in [&extents[..], &extents[..1], &extents[..0]] {
+                let mut expected = vec![6; 2 * len];
+                std::fs::write(&path, &expected).unwrap();
+                let writer = CachedFile::new(File::options().write(true).open(&path).unwrap());
+                assert!(writer
+                    .dense_holes
+                    .set(crate::sparse::HoleWrite::AllocateZeros { xfs: true })
+                    .is_ok());
+                let written = writer
+                    .write_sparse_range_at(offset as u64, len as u64, parts, false, inplace)
+                    .unwrap();
+                // Unsupported zero-range calls fall back to writing each gap.
+                if inplace {
+                    assert_eq!(written, len as u64);
+                } else {
+                    let data = parts.iter().map(|e| e.data.len() as u64).sum::<u64>();
+                    assert!(written == len as u64 || written == data);
+                }
+                expected[offset..offset + len].fill(0);
+                for e in parts {
+                    let start = offset + e.off as usize;
+                    expected[start..start + e.data.len()].copy_from_slice(&e.data);
+                }
+                let actual = std::fs::read(&path).unwrap();
+                assert!(
+                    actual == expected,
+                    "inplace={inplace}, spans={}",
+                    parts.len()
+                );
+            }
+        }
+    }
 
     #[test]
     fn registry_sweeps_leave_room_for_live_gates_and_reclaim_idle_entries() {

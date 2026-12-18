@@ -30,6 +30,8 @@ pub(in crate::fsops) struct PatchStream {
     received: u64,
     /// For a new file only, the copy that may resume a dropped connection.
     streaming: Option<stages::Streaming>,
+    #[cfg(target_os = "linux")]
+    writeback: Option<writeback::Stream>,
     stage: Option<SmallStage>,
     /// The file whose blocks are reused.
     old: Option<File>,
@@ -202,6 +204,8 @@ impl FsOps {
             data_len,
             received: 0,
             streaming: None,
+            #[cfg(target_os = "linux")]
+            writeback: None,
             stage: None,
             old: None,
             seeded: false,
@@ -308,10 +312,18 @@ impl FsOps {
         };
         // Keep a resumable file's length at its received prefix. A new
         // exclusive stage already starts empty.
-        if resumable {
-            #[cfg(target_os = "linux")]
-            reserve_stream_space(&stage.file, stage.created.dev(), patch.len)?;
-        } else if !seeded {
+        #[cfg(target_os = "linux")]
+        if resumable || !self.sparse {
+            let key = file_system_key(&stage.file, stage.created.dev());
+            let traits = file_system_traits(&stage.file, key);
+            if resumable {
+                reserve_stream_space(&stage.file, traits, patch.len)?;
+            }
+            if !self.sparse {
+                stream.writeback = writeback::Stream::new(traits.file_system_type);
+            }
+        }
+        if !resumable && !seeded {
             stage.file.set_len(0)?;
             self.preallocate_stage(stage, patch.len)?;
         }
@@ -457,6 +469,10 @@ impl FsOps {
                 write_data(&stage.file, bytes, off, self.sparse)
             }
             .with_context(|| format!("write {} @{off}", stage.label.display()))?;
+            #[cfg(target_os = "linux")]
+            if let Some(plan) = &mut stream.writeback {
+                plan.piece(&stage.file, run as u64, off + run as u64 == patch.len)?;
+            }
             taken += run;
             written += run as u64;
             stream.next = end;
@@ -505,6 +521,10 @@ impl FsOps {
                 .context("streamed patch has no stage")?;
             write_data(&stage.file, bytes, off, self.sparse)
                 .with_context(|| format!("write {} @{off}", stage.label.display()))?;
+            #[cfg(target_os = "linux")]
+            if let Some(plan) = &mut stream.writeback {
+                plan.piece(&stage.file, len as u64, off + len as u64 == patch.len)?;
+            }
             written += len as u64;
             stream.next = end;
         }
@@ -593,6 +613,10 @@ impl FsOps {
             .as_mut()
             .context("streamed patch has no stage")?;
         ensure_copy_length(&stage.file, stream.patch.len)?;
+        #[cfg(target_os = "linux")]
+        if let Some(plan) = &mut stream.writeback {
+            plan.finish(&stage.file)?;
+        }
         check_written_file(
             &stage.target.root,
             Some(stage.created.dev()),

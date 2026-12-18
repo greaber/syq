@@ -93,10 +93,33 @@ impl Capacity {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub(crate) fn heap_settings(copy: bool) -> HeapSettings {
         if copy {
-            HeapSettings::for_memory(linux::memory())
+            HeapSettings::for_memory(Self::initial_memory())
         } else {
             HeapSettings::NORMAL
         }
+    }
+
+    // Share the process startup sample with the allocator on glibc.
+    // The per-copy admission estimate below must stay independent.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn initial_memory() -> u64 {
+        static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *BYTES.get_or_init(linux::memory)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) const COMPACT_BYTES: u64 = (COMPACT_MIB as u64) << 20;
+
+    /// Remaining space, and the dirty backlog when space is running low.
+    /// Keep a reserve before Linux has to reclaim cache just to accept a write.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn write_memory(max_cache: u64, initial: u64) -> (Option<u64>, Option<u64>) {
+        linux::write_memory(max_cache, initial)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn can_defer_write_sample(initial: u64) -> bool {
+        linux::can_defer_write_sample(initial)
     }
 
     pub fn current() -> Self {
@@ -359,6 +382,17 @@ mod linux {
         Capacity::estimate(bytes, tasks)
     }
 
+    fn number(path: &Path) -> Option<u64> {
+        fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    fn memory_ceiling(dir: &Path) -> Option<u64> {
+        ["memory.high", "memory.max"]
+            .into_iter()
+            .filter_map(|name| number(&dir.join(name)))
+            .min()
+    }
+
     fn limits(
         host_bytes: Option<u64>,
         hierarchy: Option<(PathBuf, PathBuf)>,
@@ -373,19 +407,8 @@ mod linux {
             for dir in leaf.ancestors() {
                 // Missing files, inaccessible controllers and "max" give
                 // no estimate. A tighter known ancestor still counts.
-                let value = |name| {
-                    fs::read_to_string(dir.join(name))
-                        .ok()?
-                        .trim()
-                        .parse::<u64>()
-                        .ok()
-                };
-                let cap = [value("memory.high"), value("memory.max")]
-                    .into_iter()
-                    .flatten()
-                    .min();
-                if let Some(limit) = cap {
-                    if let Some(current) = value("memory.current") {
+                if let Some(limit) = memory_ceiling(dir) {
+                    if let Some(current) = number(&dir.join("memory.current")) {
                         if limit.saturating_sub(current) < bytes {
                             let stat =
                                 fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
@@ -395,8 +418,8 @@ mod linux {
                     }
                 }
                 if count_tasks {
-                    if let Some(limit) = value("pids.max") {
-                        if let Some(current) = value("pids.current") {
+                    if let Some(limit) = number(&dir.join("pids.max")) {
+                        if let Some(current) = number(&dir.join("pids.current")) {
                             tasks = tasks.min(limit.saturating_sub(current));
                         }
                     }
@@ -500,18 +523,254 @@ mod linux {
         limits(bytes, hierarchy, false).0
     }
 
+    fn available(meminfo: &str) -> Option<u64> {
+        field(meminfo, "MemAvailable:")?.checked_mul(1024)
+    }
+
     fn resources() -> (Option<u64>, Option<(PathBuf, PathBuf)>) {
-        let bytes = fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|text| field(&text, "MemAvailable:"))
-            .and_then(|kib| kib.checked_mul(1024));
         let hierarchy = fs::read_to_string("/proc/self/cgroup").ok().and_then(|s| {
             cgroup(
                 &s,
                 BufReader::with_capacity(2048, fs::File::open("/proc/self/mountinfo").ok()?),
             )
         });
-        (bytes, hierarchy)
+        let host = fs::read_to_string("/proc/meminfo").ok();
+        (host.as_deref().and_then(available), hierarchy)
+    }
+
+    // Reuse the paths, but read the limits again. A container's allowance
+    // can change while a receiver is running. Keep no open descriptors.
+    fn controllers(hierarchy: Option<(PathBuf, PathBuf)>) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        if let Some((leaf, mount)) = hierarchy {
+            for dir in leaf.ancestors() {
+                files.push(dir.to_owned());
+                if dir == mount {
+                    break;
+                }
+            }
+        }
+        files
+    }
+
+    fn write_sample(
+        files: &[PathBuf],
+        meminfo: &str,
+        max_cache: u64,
+        initial: u64,
+    ) -> (Option<u64>, Option<u64>) {
+        // A parent or the host can have less room than a narrower limit.
+        // Use the backlog from the same counter set as the free space.
+        let groups = files.iter().filter_map(|dir| {
+            let limit = memory_ceiling(dir)?;
+            let used = number(&dir.join("memory.current"))?;
+            let raw = limit.saturating_sub(used);
+            // Reading memory.stat can make the kernel refresh its own
+            // writeback counters. Usually wait until the last quarter.
+            // A writer that joined a busy group may have started with
+            // very little room. Check sooner if the backlog could already
+            // exceed the space left, even after the limit was raised.
+            let check_at = if initial < limit / 2 {
+                limit / 2
+            } else {
+                limit / 4
+            };
+            if raw > check_at {
+                return Some((raw, None));
+            }
+            let stat = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+            let pending = field(&stat, "file_dirty")
+                .zip(field(&stat, "file_writeback"))
+                .and_then(|(dirty, writing)| dirty.checked_add(writing));
+            let clean = if pending.is_some() {
+                reclaimable(&stat).min(max_cache)
+            } else {
+                0
+            };
+            let free = limit.saturating_sub(used.saturating_sub(clean));
+            Some((free, pending))
+        });
+        let host = available(meminfo).map(|free| {
+            let pending = field(meminfo, "Dirty:")
+                .zip(field(meminfo, "Writeback:"))
+                .and_then(|(dirty, writing)| dirty.checked_add(writing))
+                .and_then(|kb| kb.checked_mul(1024));
+            (free, pending)
+        });
+        match groups.chain(host).min_by_key(|&(free, _)| free) {
+            Some((free, pending)) => (Some(free), pending),
+            None => (None, None),
+        }
+    }
+
+    fn write_controllers() -> &'static [PathBuf] {
+        static DIRS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+        DIRS.get_or_init(|| controllers(resources().1))
+    }
+
+    fn can_defer(files: &[PathBuf], host: Option<u64>, initial: u64) -> bool {
+        // The first local writes use at most half the initial allowance.
+        // A limit can still exceed that allowance while other jobs
+        // occupy most of it. Check current usage before postponing a
+        // full sample, without reading memory.stat on the fast path.
+        host.is_none_or(|free| free >= initial / 2)
+            && files.iter().all(|dir| {
+                memory_ceiling(dir).is_none_or(|limit| {
+                    limit >= initial
+                        && number(&dir.join("memory.current"))
+                            .is_none_or(|used| limit.saturating_sub(used) >= initial / 2)
+                })
+            })
+    }
+
+    pub(super) fn can_defer_write_sample(initial: u64) -> bool {
+        let host = fs::read_to_string("/proc/meminfo").ok();
+        can_defer(
+            write_controllers(),
+            host.as_deref().and_then(available),
+            initial,
+        )
+    }
+
+    pub(super) fn write_memory(max_cache: u64, initial: u64) -> (Option<u64>, Option<u64>) {
+        let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        write_sample(write_controllers(), &meminfo, max_cache, initial)
+    }
+
+    #[cfg(test)]
+    fn sample(files: &[PathBuf], meminfo: &str, max_cache: u64) -> (Option<u64>, Option<u64>) {
+        write_sample(files, meminfo, max_cache, u64::MAX)
+    }
+
+    #[test]
+    fn local_writes_recheck_host_and_parent_limits_before_the_first_sample() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let parent = tree.path();
+        let child = parent.join("child");
+        fs::create_dir(&child).unwrap();
+        let files = controllers(Some((child.clone(), parent.to_owned())));
+        fs::write(child.join("memory.max"), "4096").unwrap();
+        assert!(can_defer(&files, None, 4096));
+        assert!(can_defer(&files, Some(2048), 4096));
+        assert!(!can_defer(&files, Some(2047), 4096));
+        fs::write(parent.join("memory.high"), "128").unwrap();
+        assert!(!can_defer(&files, Some(4096), 4096));
+        fs::write(parent.join("memory.high"), "max").unwrap();
+        assert!(can_defer(&files, Some(4096), 4096));
+
+        // A sibling can consume space without changing either limit.
+        fs::write(parent.join("memory.max"), "8192").unwrap();
+        fs::write(parent.join("memory.current"), "6144").unwrap();
+        assert!(can_defer(&files, Some(4096), 4096));
+        fs::write(parent.join("memory.current"), "6145").unwrap();
+        assert!(!can_defer(&files, Some(4096), 4096));
+
+        // A lowered ceiling can still exceed the initial free space.
+        fs::write(parent.join("memory.current"), "6144").unwrap();
+        fs::write(parent.join("memory.high"), "8191").unwrap();
+        assert!(!can_defer(&files, Some(4096), 4096));
+        fs::write(parent.join("memory.high"), "max").unwrap();
+        fs::write(child.join("memory.current"), "4097").unwrap();
+        assert!(!can_defer(&files, Some(4096), 4096));
+    }
+
+    #[test]
+    fn a_late_writer_sees_a_backlog_larger_than_its_starting_space() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let dir = tree.path();
+        fs::write(dir.join("memory.max"), "320").unwrap();
+        fs::write(dir.join("memory.current"), "224").unwrap();
+        fs::write(dir.join("memory.stat"), "file_dirty 192\nfile_writeback 32").unwrap();
+        let files = [dir.to_owned()];
+        assert_eq!(write_sample(&files, "", 30, 64), (Some(96), Some(224)));
+        fs::write(dir.join("memory.current"), "159").unwrap();
+        assert_eq!(write_sample(&files, "", 30, 64), (Some(161), None));
+    }
+
+    #[test]
+    fn write_samples_count_only_clean_inactive_pages_within_the_allowance() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let base = temp.path();
+        let current = base.join("memory.current");
+        let stat = base.join("memory.stat");
+        fs::write(&current, "480").unwrap();
+        fs::write(base.join("memory.max"), "512").unwrap();
+        let files = [base.to_owned()];
+        fs::write(&stat, "inactive_file 200\nfile_dirty 51\nfile_writeback 49").unwrap();
+        // 32 unused and another 100 reclaimable. Never count the pending 100.
+        assert_eq!(sample(&files, "", 200), (Some(132), Some(100)));
+        assert_eq!(sample(&files, "", 64), (Some(96), Some(100)));
+
+        // The extra 38 in use must come out of the allowance first.
+        fs::write(&current, "550").unwrap();
+        assert_eq!(sample(&files, "", 64), (Some(26), Some(100)));
+        fs::write(&stat, "inactive_file 200\nfile_dirty 51").unwrap();
+        assert_eq!(sample(&files, "", 64), (Some(0), None));
+        fs::remove_file(&stat).unwrap();
+        assert_eq!(sample(&files, "", 64), (Some(0), None));
+    }
+
+    #[test]
+    fn write_samples_follow_limits_changed_during_a_copy() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let dir = temp.path();
+        let dirs = controllers(Some((dir.to_owned(), dir.to_owned())));
+        fs::write(dir.join("memory.current"), "128").unwrap();
+        fs::write(dir.join("memory.stat"), "file_dirty 25\nfile_writeback 23").unwrap();
+        let read = || sample(&dirs, "", 0);
+        assert_eq!(read(), (None, None));
+        fs::write(dir.join("memory.max"), "1536").unwrap();
+        assert_eq!(read(), (Some(1408), None));
+        fs::write(dir.join("memory.high"), "192").unwrap();
+        assert_eq!(read(), (Some(64), None));
+        fs::write(dir.join("memory.current"), "143").unwrap();
+        assert_eq!(read(), (Some(49), None));
+        fs::write(dir.join("memory.current"), "144").unwrap();
+        assert_eq!(read(), (Some(48), Some(48)));
+        fs::write(dir.join("memory.current"), "145").unwrap();
+        assert_eq!(read(), (Some(47), Some(48)));
+        fs::write(dir.join("memory.max"), "128").unwrap();
+        assert_eq!(read(), (Some(0), Some(48)));
+        fs::write(dir.join("memory.max"), "max").unwrap();
+        assert_eq!(read(), (Some(47), Some(48)));
+    }
+
+    #[test]
+    fn write_samples_respect_the_host_and_every_visible_controller() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let mount = temp.path();
+        let leaf = mount.join("child");
+        fs::create_dir(&leaf).unwrap();
+        fs::write(mount.join("memory.high"), "900").unwrap();
+        fs::write(mount.join("memory.max"), "1100").unwrap();
+        fs::write(mount.join("memory.current"), "720").unwrap();
+        fs::write(leaf.join("memory.high"), "max").unwrap();
+        fs::write(leaf.join("memory.max"), "450").unwrap();
+        fs::write(leaf.join("memory.current"), "100").unwrap();
+        let files = controllers(Some((leaf.clone(), mount.to_owned())));
+        let host = "MemAvailable: 4 kB\nDirty: 1 kB\nWriteback: 2 kB";
+        fs::write(
+            mount.join("memory.stat"),
+            "file_dirty 25\nfile_writeback 20",
+        )
+        .unwrap();
+        fs::write(leaf.join("memory.stat"), "file_dirty 2\nfile_writeback 10").unwrap();
+        assert_eq!(sample(&files, host, 0), (Some(180), Some(45)));
+        assert_eq!(sample(&files, "MemAvailable: 0 kB", 0), (Some(0), None));
+        fs::write(leaf.join("memory.current"), "449").unwrap();
+        assert_eq!(sample(&files, "", 0), (Some(1), Some(12)));
+        fs::write(leaf.join("memory.current"), "530").unwrap();
+        assert_eq!(sample(&files, "", 0), (Some(0), Some(12)));
+        fs::remove_file(leaf.join("memory.current")).unwrap();
+        assert_eq!(sample(&files, "", 0), (Some(180), Some(45)));
+        fs::write(mount.join("memory.stat"), "file_dirty 2").unwrap();
+        assert_eq!(sample(&files, "", 0), (Some(180), None));
+        assert_eq!(sample(&controllers(None), "", 0), (None, None));
+        assert_eq!(sample(&[], host, 0), (Some(4096), Some(3072)));
+        fs::write(mount.join("memory.high"), "max").unwrap();
+        fs::write(mount.join("memory.max"), "5000").unwrap();
+        let roomier = [mount.to_owned()];
+        assert_eq!(sample(&roomier, host, 0), (Some(4096), Some(3072)));
     }
 }
 

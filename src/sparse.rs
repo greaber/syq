@@ -254,7 +254,8 @@ impl HoleWrite {
         Self::WriteZeros
     }
 
-    pub(crate) fn writer(self, file: &File) -> impl FnMut(u64, u64) -> io::Result<()> + '_ {
+    /// Return the bytes filled with writes, excluding allocated or punched gaps.
+    pub(crate) fn writer(self, file: &File) -> impl FnMut(u64, u64) -> io::Result<u64> + '_ {
         #[cfg(target_os = "linux")]
         let mut remainder = XFS_TRANSITION / 2;
         move |offset, len| {
@@ -269,16 +270,17 @@ impl HoleWrite {
     }
 }
 
-fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Result<()> {
+fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Result<u64> {
     let end = offset
         .checked_add(len)
         .filter(|end| *end <= i64::MAX as u64)
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
     if len == 0 {
-        return Ok(());
+        return Ok(0);
     }
+    let zeros = || write_zeros_at(file, offset, len).map(|()| len);
     match mode {
-        HoleWrite::WriteZeros => return write_zeros_at(file, offset, len),
+        HoleWrite::WriteZeros => return zeros(),
         #[cfg(target_os = "linux")]
         HoleWrite::AllocateZeros { .. } => {
             // ZERO_RANGE allocates holes, clears old in-place bytes, and grows
@@ -289,8 +291,8 @@ fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Res
                 offset as i64,
                 len as i64,
             ) {
-                Err(e) if extent_unsupported(&e) => write_zeros_at(file, offset, len),
-                result => result,
+                Err(e) if extent_unsupported(&e) => zeros(),
+                result => result.map(|()| 0),
             };
         }
         HoleWrite::Punch => {}
@@ -307,7 +309,7 @@ fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Res
         .min(end);
     let aligned_end = end - (end % block);
     if aligned_end <= aligned_start {
-        return write_zeros_at(file, offset, len);
+        return zeros();
     }
     if aligned_start > offset {
         write_zeros_at(file, offset, aligned_start - offset)?;
@@ -316,7 +318,7 @@ fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Res
     if end > aligned_end {
         write_zeros_at(file, aligned_end, end - aligned_end)?;
     }
-    Ok(())
+    Ok(len - (aligned_end - aligned_start))
 }
 
 /// `clear_existing` is false only for a newly created or truncated output. Old
@@ -403,6 +405,10 @@ pub(crate) fn plan<'a>(
 impl Planned<'_> {
     /// Make the planned requests, in order.
     pub(crate) fn apply(&self, file: &File) -> io::Result<()> {
+        self.apply_counted(file).map(|_| ())
+    }
+
+    pub(crate) fn apply_counted(&self, file: &File) -> io::Result<u64> {
         // Establish EOF before writes on APFS. Explicitly punch even fresh
         // zero ranges: merely skipping writes can leave delayed zero
         // allocations.
@@ -413,17 +419,19 @@ impl Planned<'_> {
                 set_len(file, end)?;
             }
         }
+        let mut written = 0;
         for request in &self.requests {
             match request {
                 Request::Write(range) => {
-                    file.write_all_at(&self.data[range.clone()], self.offset + range.start as u64)?
+                    file.write_all_at(&self.data[range.clone()], self.offset + range.start as u64)?;
+                    written += range.len() as u64;
                 }
                 Request::Punch(range) => {
                     punch(file, self.offset + range.start as u64, range.len() as u64)?
                 }
             }
         }
-        Ok(())
+        Ok(written)
     }
 }
 

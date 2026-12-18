@@ -1441,7 +1441,7 @@ impl FsOps {
                     }
                 } else {
                     let donor = input.metadata()?;
-                    super::basis_copy::seed(input, &output, len, || {
+                    super::basis_copy::seed_stage(input, &output, len, !self.sparse, || {
                         // Preserve sparse extents and successful clones. Dense
                         // donors still reserve capacity before copying begins.
                         if donor.blocks().saturating_mul(512) >= donor.len() {
@@ -1519,6 +1519,15 @@ impl FsOps {
         } else {
             input.as_ref().or(own.then_some(&output))
         };
+        // Seeding from another file can write most of a large replacement.
+        // Clones and checks of the stage's own bytes do not issue writes.
+        #[cfg(target_os = "linux")]
+        let mut copied = if input.is_some() && !cloned && !self.sparse {
+            writeback::Target::on_file(&output, output.metadata()?.dev())
+                .map(writeback::Target::stream)
+        } else {
+            None
+        };
         let mut hashes = Vec::new();
         if let Some(reader) = reader {
             let whole = [(0, len)];
@@ -1551,12 +1560,20 @@ impl FsOps {
                             output.write_all_at(bytes, off)
                         }
                         .context("write reused block")?;
+                        #[cfg(target_os = "linux")]
+                        if let Some(pending) = &mut copied {
+                            pending.piece(&output, bytes.len() as u64, false)?;
+                        }
                     }
                     hashes.push(hash);
                 }
             }
         }
         ensure_copy_length(&output, len)?;
+        #[cfg(target_os = "linux")]
+        if let Some(mut pending) = copied {
+            pending.finish(&output)?;
+        }
         let in_use = stages::hold(
             stages::of(self.stage_scope, &target, copy_id, false),
             &relative,
@@ -1968,7 +1985,15 @@ impl FsOps {
         // copy_file_range can clone on filesystems outside the measured
         // read-ahead set too. Sparse mode cannot use its byte-copy fallback,
         // which can fill holes, so try an explicit clone before scanning zeros.
-        let cloned = (local_read_ahead || self.sparse)
+        // Preserve a whole-file reflink before splitting a large staged
+        // copy for writeback. An overlay can pass cloning to its upper layer.
+        let clone_before_pacing = !inplace
+            && !destination_fs.synchronous
+            && size > crate::read_ahead::BLOCK
+            && source_fs.file_system_type == destination_fs.file_system_type
+            && (destination_fs.file_system_type == fs_caps::BTRFS_SUPER_MAGIC
+                || destination_fs.file_system_type == libc::OVERLAYFS_SUPER_MAGIC as u32);
+        let cloned = (local_read_ahead || self.sparse || clone_before_pacing)
             && !userspace_fallback
             && crate::local_copy::try_clone(&s, &d, size);
         #[cfg(debug_assertions)]
@@ -1976,6 +2001,20 @@ impl FsOps {
             record_test_event("SYQ_TEST_COPY_LOCAL_CLONES", format_args!("clone {size}"))?;
         }
         userspace_fallback |= self.sparse && !cloned;
+        // Keep server-side copies and successful clones intact. A buffered
+        // local copy can consume just as much cache as a remote write.
+        let mut pace = if inplace
+            || self.sparse
+            || cloned
+            || destination_fs.synchronous
+            || (source_fs.network
+                && destination_fs.network
+                && !(destination_fs.is_nfs && writeback::nfs_client_copy(&d)))
+        {
+            None
+        } else {
+            writeback::Local::new(destination_fs.file_system_type)
+        };
         let preparation = &mut self.read_ahead;
         let mut read_ahead = (local_read_ahead && !cloned).then(|| preparation.range(&s, 0..size));
         let mut source_offset: libc::off64_t = 0;
@@ -1991,7 +2030,9 @@ impl FsOps {
                     &mut source_offset,
                     d.as_raw_fd(),
                     &mut destination_offset,
-                    if read_ahead.is_some() {
+                    if pace.is_some() && source_fs.is_nfs && destination_fs.is_nfs {
+                        remaining.min(writeback::LOCAL_STEP) as usize
+                    } else if read_ahead.is_some() || pace.is_some() {
                         remaining.min(crate::read_ahead::BLOCK) as usize
                     } else {
                         // Preserve server-side copy offload as one operation.
@@ -2049,6 +2090,9 @@ impl FsOps {
                 bail!("source shortened while copying {}", source_label.display());
             }
             remaining -= n as u64;
+            if let Some(p) = pace.as_mut() {
+                p.advance(&d, n as u64, remaining == 0)?;
+            }
             progress.advance(size - remaining)?;
             if let Some(read_ahead) = &mut read_ahead {
                 let prepare = if read_ahead.needs_observation() {
@@ -2073,6 +2117,12 @@ impl FsOps {
         drop(read_ahead);
 
         if userspace_fallback {
+            // The fallback copies from the beginning even if the kernel
+            // already copied a prefix.
+            if let Some(p) = pace.take() {
+                p.finish(&d)?;
+                pace = writeback::Local::new(destination_fs.file_system_type);
+            }
             let mut prepared = preparation.range(&s, 0..size);
             let mut source = &s;
             let mut destination = &d;
@@ -2102,6 +2152,9 @@ impl FsOps {
                     destination.write_all(&buffer[..n])
                 }
                 .with_context(|| format!("write {}", target_label.display()))?;
+                if let Some(p) = pace.as_mut() {
+                    p.advance(&d, n as u64, remaining == n as u64)?;
+                }
                 progress.advance(size - remaining + n as u64)?;
                 #[cfg(debug_assertions)]
                 if remaining == size {
@@ -2120,6 +2173,9 @@ impl FsOps {
             }
             drop(prepared);
             ensure_copy_length(&d, size)?;
+        }
+        if let Some(p) = pace {
+            p.finish(&d)?;
         }
         if inplace {
             // Creation can return a writable descriptor for a read-only mode.
@@ -3073,7 +3129,7 @@ impl FsOps {
         self.check_sparse_payload(len, extents, hash)?;
         let sparse = self.sparse;
         self.write_held_range(target, inplace, attempt, off, len, |file| {
-            file.write_sparse_range_at(off, len, extents, sparse)
+            file.write_sparse_range_at(off, len, extents, sparse, inplace)
         })
     }
 
@@ -3087,7 +3143,8 @@ impl FsOps {
         sparse: bool,
     ) -> Result<()> {
         self.write_held_range(target, inplace, attempt, off, data.len() as u64, |file| {
-            file.write_range_at(data, off, sparse)
+            file.write_range_at(data, off, sparse)?;
+            Ok(data.len() as u64)
         })
     }
 
@@ -3098,7 +3155,7 @@ impl FsOps {
         attempt: u32,
         off: u64,
         len: u64,
-        apply: impl Fn(&CachedFile) -> io::Result<()>,
+        apply: impl Fn(&CachedFile) -> io::Result<u64>,
     ) -> Result<()> {
         let operation = self.operation.clone();
         let rooted = self.destination_mutation_target(target.path)?;
@@ -3117,6 +3174,8 @@ impl FsOps {
             self.comparison_window = None;
         }
         let copy_id = *target.id;
+        #[cfg(target_os = "linux")]
+        let staged_dense = !inplace && !self.sparse;
         let mut write = |relative: &RelativePath, label: &Path| {
             let held = stages::of(self.stage_scope, &rooted, &copy_id, inplace);
             let (file, _) = self.cached_held(label, held, relative, attempt)?;
@@ -3138,6 +3197,16 @@ impl FsOps {
                 format_args!("write {off} {len}"),
             )?;
             let result = apply(file);
+            #[cfg(target_os = "linux")]
+            let result = result.and_then(|dirty| {
+                if staged_dense {
+                    writeback::range(file, off, len, dirty)
+                } else {
+                    Ok(())
+                }
+            });
+            #[cfg(not(target_os = "linux"))]
+            let result = result.map(|_| ());
             if result.is_ok() {
                 writing.bytes(len);
             }
@@ -5023,8 +5092,7 @@ pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits
 /// Reserve space before streaming a new file, but leave its logical length
 /// at the verified prefix that a reconnect can inspect.
 #[cfg(target_os = "linux")]
-pub(super) fn reserve_stream_space(file: &File, dev: u64, size: u64) -> Result<()> {
-    let traits = file_system_traits(file, file_system_key(file, dev));
+pub(super) fn reserve_stream_space(file: &File, traits: FileSystemTraits, size: u64) -> Result<()> {
     preallocate(file, size, traits, true)
 }
 
