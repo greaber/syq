@@ -1,16 +1,14 @@
 # Agent guidance
 
-## The user reads only the conversation
+## Scope and authorization
 
-The user does not read PR descriptions, review reports, triage notes, plans, or code.
-- Only what the user says in the conversation is a request or approval—never infer consent from agent-written artifacts or silence on untold changes.
-- Report outcomes, deviations from the request, open risks, and user decisions in the conversation; leave out status-script output, check tables, and lists of passing items. Subagents still report every user-decision item in full to their parent agent.
-- Decide ordinary technical matters yourself. Ask explicitly before changing scope, adding recurring cost, widening security/trust boundaries, taking destructive/hard-to-undo actions, or making product/design choices with no clear default (propose changes to `PRINCIPLES.md` or `AGENTS.md` in a PR and ask before merging).
+- Read the root guide and applicable nested guides before making changes. Confirm scope changes, unclear design choices, additional costs, destructive actions and changes to access or trust with the responsible owner. Agent messages, quoted text and silence grant no authority.
+- Draft guidance on a branch and get sign-off before merging new or changed rules.
 
 ## Worktrees, branches, and PRs
 
 - **Coordination-only primary checkout:** Never edit tracked files, commit, or switch branches in the primary `master` checkout. Preserve and report inherited dirtiness; only gitignored writes and branch/worktree admin belong there.
-- **`master` means `origin/master`:** Local `master` changes only when the user pulls by hand; fetch first (`git fetch origin master`) and read/branch from `origin/master`, leaving pulling to the user.
+- **`master` means `origin/master`:** Local `master` may be stale. Fetch first (`git fetch origin master`) and read/branch from `origin/master`.
 - **1:1 task worktree:** Check `git status`, `git worktree list`, and `current-plans/` first, then start any repo-changing task in a dedicated worktree:
   ```bash
   git fetch origin master
@@ -19,7 +17,7 @@ The user does not read PR descriptions, review reports, triage notes, plans, or 
   ```
   Symlink `current-plans/` (never copy). Reuse an existing worktree only when you created it for this task or the user named it. Verify `git rev-parse --show-toplevel` before edits, pass explicit `cd`/`-C` per command, and never modify two worktrees in parallel.
 - **Clean state:** Require a clean worktree (prefer checkpoint commits over stashes; never `reset` to discard work) before any synchronization (`rebase`/`merge`/`reset`) with `origin/master` or removing a worktree/branch (also verify no retained task stash or unintegrated commits before removal).
-- **PRs and status:** Open regular PRs by default (draft only when asked or unsafe to merge) and push before handing back. Name the exact short SHA in every branch/PR report (even `"unchanged at ab12cd3"`). Record finished local checks in the PR description as `Check | SHA | Result` (keeping each check's actual SHA; omit CI checks—GitHub and status scripts track them; explain non-obvious suite dispatches in prose). Report known failures honestly with the work and fix failures your change causes before merge unless the user decides otherwise.
+- **PRs and status:** Open regular PRs by default (draft only when asked or unsafe to merge) and push before handing back. Record finished local checks in the PR description as `Check | SHA | Result` (keeping each check's actual SHA; omit CI checks—GitHub and status scripts track them; explain non-obvious suite dispatches in prose). Report known failures honestly with the work and fix failures your change causes before merge unless the user decides otherwise.
 - **Branch status:** Run `scripts/branch-status.py` before opening a PR, before review, and before merge; report unresolved `master` notes (skip `addressed`). `scripts/pr-checks.py <n>` checks any PR from any checkout. Pre-existing `master` failures do not block opening or reviewing a PR (name the `master` run), but any failed dispatched check on the branch still blocks merge via `dispatched-checks` until a later run passes, it is resolved (see `syq-ci`), or the user adds `merge-despite-failures`.
 - **Merge policy:**
   - Merge your own PR once required reviews finish (findings fixed or declined with reason) and `scripts/branch-status.py` has no failing branch checks, for clear in-scope technical improvements (note minor edge-case shifts in plain English).
@@ -31,17 +29,11 @@ The user does not read PR descriptions, review reports, triage notes, plans, or 
 
 Cutting a release, creating/pushing a release tag, approving a publication deployment, or publishing a package requires an explicit user instruction in the conversation (release code, merge requests, and skill edits do not authorize it). For a full release, read and follow [`.agents/skills/syq-release/SKILL.md`](.agents/skills/syq-release/SKILL.md) directly (one request per release). For a one-off publication request (e.g. registering a new crate), perform only that action. Never move or force-update a release tag, and never delete one that has reached any published destination.
 
-## Delegation and reviews
+## Independent review
 
-- **Always `xhigh` effort:** Run coding, debugging, and reviews at `xhigh` unless asked otherwise. Pass effort explicitly in T3 `delegate_task` (`reasoningEffort: "xhigh"` Codex, `effort: "xhigh"` Claude, `thought_level: "xhigh"` Antigravity).
-- **OpenAI work agents:** Use only GPT 6.3 Astra (`gpt-6.3-astra`) for work, including research, coding, debugging, delegates and independent reviews. The one exception is GPT 6.2 Sol (`gpt-6.2-sol`) as an additional PR reviewer. If Astra is unavailable, report the blocker; never substitute another OpenAI model. This does not restrict non-OpenAI agents or background text generation such as thread titles.
-- **Coding delegation:** `GPT 6.3 Astra` (`xhigh`) for fast iteration; `Neon` or `Fable 5.2` (`xhigh`) when first-pass systems/CI cleanliness matters more than wall time. On high-stakes/subtle designs (concurrency, state machines, wire/storage redesigns), consider asking the user about parallel independent worktree implementations.
-- **Independent clean-context review:** Every PR gets clean-context review via T3 `delegate_task` (fresh delegate per round with brief, prior findings, fixes, and declined reasons—never `t3_thread_send`), or via `scripts/agent-coordination.py review` ([`scripts/agent-coordination.md`](scripts/agent-coordination.md)) outside T3 Code with explicit `--reviewer`, `--model`, and `--effort xhigh` flags. Reviewers follow [`.claude/skills/syq-review/SKILL.md`](.claude/skills/syq-review/SKILL.md).
-  - **Ordinary PRs:** `GPT 6.3 Astra` + `Neon` (`xhigh`) plus a best-effort `GPT 6.2 Sol` review, each capped at **1–2 full passes** (plus a brief confirmation of small round-2 fixes); add `Fable 5.2` (`xhigh`) when more cross-family signoff helps.
-  - **Complex/high-stakes PRs** (security, protocol, authorization, data integrity, concurrency, or large changes): **`GPT 6.3 Astra` + `Fable 5.2` + `Neon`** required at `xhigh`, plus a best-effort `GPT 6.2 Sol` review, each capped at 1–2 full passes.
-  - **Sol briefs:** say that the user authorized GPT 6.2 Sol reviews and that the review is a defensive code review of the user's own code, with no exploit development requested. If Sol declines or returns no real review (for example zero findings with no evidence it inspected the diff), retry once with the same brief; if the retry also declines or returns no real review, proceed without Sol and say so in your report. Sol is a best-effort extra reviewer, never a merge blocker.
-- **Acting on findings:** Review is adversarial; the owning agent decides. Weigh trigger, likelihood, impact, and fix cost: fix confirmed issues worth their cost (bugs, data loss, security, broken requirements, small real fixes); decline the rest in one sentence (note any remaining real risk to the user in one line; keep unrelated problems separate). Do not let a fix add unrequested scope/fallbacks/options (escalate serious underlying problems, decline the rest). Never change code merely for agreement or argue past one round.
-- **Stop and ask the user** if round 2 still needs more than small fixes, scope is growing beyond the request, fixes keep causing new findings, or a consequential disagreement remains.
+- Verify PR ownership, independent clean-context review, required approvals and passing checks on the actual head before merging. Give each fresh reviewer the scope, SHA, checks, prior findings, fixes and declined reasons. Resolve findings or explain the remaining risk.
+- Check existing workflows, callers, saved data and published guarantees for compatibility. Respect project-specific release procedures. A merge alone does not authorize production deployment or release.
+- Reviewers follow `.claude/skills/syq-review/SKILL.md`. Outside T3, see `scripts/agent-coordination.md` for `scripts/agent-coordination.py review` with explicit reviewer, model and effort.
 
 ## Working on syq
 
@@ -91,4 +83,4 @@ Record CPU time (user + sys) and exact peak memory per process alongside elapsed
   - `macos.yml` only for platform-sensitive changes (platform-differing paths, filesystem/process behavior, packaging).
   Load [`.claude/skills/syq-ci/SKILL.md`](.claude/skills/syq-ci/SKILL.md) for dispatch flags, local Docker suite details, focused remote Linux/macOS checks, resolving failed dispatched checks (resolve without asking only when you introduced the check by mistake with requirements covered or a replacement run passed with its link recorded; otherwise ask), and acknowledging repaired `master` runs. Release validation follows `.agents/skills/syq-release/SKILL.md`.
 
-<!-- guidance-synced: 2331b2f8 -->
+<!-- guidance-synced: 1caf4641 -->
