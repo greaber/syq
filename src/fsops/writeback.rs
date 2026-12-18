@@ -39,12 +39,6 @@ impl Target {
         Self::new(super::file_system_traits(file, key).file_system_type)
     }
 
-    // Leave copies within an NFS mount to the server. Writes from the
-    // client can still fill its page cache and need ordinary pacing.
-    pub(super) fn seed(self) -> Option<Stream> {
-        (self != Self::Nfs).then(|| self.stream())
-    }
-
     pub(super) fn stream(self) -> Stream {
         Stream {
             target: self,
@@ -246,9 +240,17 @@ pub(super) fn range(
     let Some(target) = file.stage_fs().and_then(Target::new) else {
         return Ok(());
     };
-    let end = dirty == len && file.declared() == Some(offset.saturating_add(len));
-    let piece = if end { Piece::End } else { Piece::Range };
+    // Holes count towards the logical end but only writes consume the budget.
+    let piece = range_piece(file.declared(), offset, len);
     target.flush(file.file(), account(dirty, piece))
+}
+
+fn range_piece(size: Option<u64>, offset: u64, len: u64) -> Piece {
+    if size == Some(offset.saturating_add(len)) {
+        Piece::End
+    } else {
+        Piece::Range
+    }
 }
 
 /// A stream can include blocks copied from a previous file. Charge only
@@ -259,6 +261,15 @@ pub(super) struct Stream {
 }
 
 impl Stream {
+    #[cfg(test)]
+    pub(super) fn pending_bytes(&self) -> u64 {
+        self.pending
+    }
+
+    pub(super) fn can_offload(&self) -> bool {
+        self.target == Target::Nfs
+    }
+
     pub(super) fn new(fs: u32) -> Option<Self> {
         Target::new(fs).map(Target::stream)
     }
@@ -529,11 +540,12 @@ mod tests {
     #[test]
     fn offloaded_copies_do_not_request_client_writeback() {
         let nfs = Target::new(fs_caps::NFS_SUPER_MAGIC).unwrap();
-        assert!(nfs.seed().is_none());
+        assert!(nfs.stream().can_offload());
         assert_eq!(nfs.stream().target, Target::Nfs);
         for fs in [libc::OVERLAYFS_SUPER_MAGIC as u32, fs_caps::XFS_SUPER_MAGIC] {
             let target = Target::new(fs).unwrap();
-            assert_eq!(target.seed().unwrap().target, target);
+            assert!(!target.stream().can_offload());
+            assert_eq!(target.stream().target, target);
         }
     }
 
@@ -628,6 +640,20 @@ mod tests {
                 assert_eq!(request(1, INTERVAL, piece, action, allowance), action);
             }
         }
+    }
+
+    #[test]
+    fn final_ranges_count_their_writes_and_end_at_the_logical_length() {
+        let initial = 2 * INTERVAL;
+        let size = initial + 2 * MIB;
+        let account = |len| {
+            let piece = range_piece(Some(size), initial, len);
+            request(initial, 4096, piece, Pace::Wait, initial)
+        };
+        // A 4 KiB write followed by zeros ends the file in the second case.
+        assert_eq!(account(MIB), Pace::Off);
+        assert_eq!(account(2 * MIB), Pace::Submit);
+        assert!(matches!(range_piece(None, initial, 2 * MIB), Piece::Range));
     }
 
     #[test]

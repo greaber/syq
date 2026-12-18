@@ -1603,14 +1603,16 @@ impl FsOps {
                 .div_ceil(MIN_HASH_BLOCK_BYTES)
                 .saturating_mul(MIN_HASH_BLOCK_BYTES);
             let len = source.basis.len.min(reusable);
-            let mut stream = self
-                .writeback_target(stage)
-                .and_then(writeback::Target::seed);
-            if !check && stream.is_none() {
-                return Ok(super::basis_copy::seed(
+            let target = self.writeback_target(stage);
+            // Preserve a whole-file offload on NFS. The copy still accounts
+            // for writes if it needs the client's buffered path instead.
+            let selective = target.is_some_and(|t| t != writeback::Target::Nfs);
+            if !check && !selective {
+                return Ok(super::basis_copy::seed_stage(
                     &source.old,
                     &stage.file,
-                    source.basis.len.min(reusable),
+                    len,
+                    target.is_some(),
                     || {
                         let old = source.old.metadata()?;
                         if old.blocks().saturating_mul(512) >= old.len() {
@@ -1648,38 +1650,32 @@ impl FsOps {
                 crate::sparse::set_len(&stage.file, patch.len)?;
             }
             let probe = crate::sparse::reliable_extent_map(&source.old, &old);
+            let mut copy = super::basis_copy::DonorCopy::new(&source.old, &stage.file);
+            copy.pace(target);
             let chunk = (CHECKED_COPY_CHUNK / patch.block).max(1) as usize;
             let mut first = 0;
             while first < patch.reuse.len() {
-                if stream.is_some() && patch.reuse[first].is_none() {
+                if selective && patch.reuse[first].is_none() {
                     first += 1;
                     continue;
                 }
                 let mut last = (first + chunk).min(patch.reuse.len());
-                if stream.is_some() {
+                if selective {
                     if let Some(skip) = patch.reuse[first..last].iter().position(Option::is_none) {
                         last = first + skip;
                     }
                 }
                 let start = first as u64 * patch.block;
                 let end = (last as u64 * patch.block).min(len);
-                if start < end
-                    && super::basis_copy::copy_data(&source.old, &stage.file, start, end, probe)
-                        .is_err()
-                {
+                if start < end && copy.data(start, end, probe).is_err() {
                     return Ok(false);
                 }
                 if check && !self.holds_reused_between(&stage.file, patch, first..last)? {
                     return Ok(false);
                 }
-                if let Some(s) = stream.as_mut().filter(|_| start < end) {
-                    s.piece(&stage.file, end - start, false)?;
-                }
                 first = last;
             }
-            if let Some(mut s) = stream {
-                s.finish(&stage.file)?;
-            }
+            copy.finish()?;
             Ok(true)
         }
         #[cfg(not(target_os = "linux"))]

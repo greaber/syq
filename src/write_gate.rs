@@ -186,7 +186,7 @@ impl CachedFile {
         })
     }
 
-    /// Count the whole range for writeback unless XFS allocated the gaps first.
+    /// Count data and explicit zero writes, excluding gaps cleared by allocation.
     pub(crate) fn write_sparse_range_at(
         &self,
         offset: u64,
@@ -248,22 +248,26 @@ impl CachedFile {
             return Ok(dirty);
         }
         let mut write_gap = hole_mode.writer(&self.file);
+        let mut dirty = 0;
         let mut cursor = 0u64;
         for (index, extent) in extents.iter().enumerate() {
             let start = u64::from(extent.off);
             if start > cursor {
-                write_gap(offset + cursor, start - cursor)?;
+                dirty += write_gap(offset + cursor, start - cursor)?;
             }
-            match &planned {
-                Some(plans) => plans[index].apply(&self.file)?,
-                None => self.file.write_all_at(&extent.data, offset + start)?,
-            }
+            dirty += match &planned {
+                Some(plans) => plans[index].apply_counted(&self.file)?,
+                None => {
+                    self.file.write_all_at(&extent.data, offset + start)?;
+                    extent.data.len() as u64
+                }
+            };
             cursor = start + extent.data.len() as u64;
         }
         if cursor < len {
-            write_gap(offset + cursor, len - cursor)?;
+            dirty += write_gap(offset + cursor, len - cursor)?;
         }
-        Ok(len)
+        Ok(dirty)
     }
 }
 

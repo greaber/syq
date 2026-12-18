@@ -1519,6 +1519,15 @@ impl FsOps {
         } else {
             input.as_ref().or(own.then_some(&output))
         };
+        // Seeding from another file can write most of a large replacement.
+        // Clones and checks of the stage's own bytes do not issue writes.
+        #[cfg(target_os = "linux")]
+        let mut copied = if input.is_some() && !cloned && !self.sparse {
+            writeback::Target::on_file(&output, output.metadata()?.dev())
+                .map(writeback::Target::stream)
+        } else {
+            None
+        };
         let mut hashes = Vec::new();
         if let Some(reader) = reader {
             let whole = [(0, len)];
@@ -1551,12 +1560,20 @@ impl FsOps {
                             output.write_all_at(bytes, off)
                         }
                         .context("write reused block")?;
+                        #[cfg(target_os = "linux")]
+                        if let Some(pending) = &mut copied {
+                            pending.piece(&output, bytes.len() as u64, false)?;
+                        }
                     }
                     hashes.push(hash);
                 }
             }
         }
         ensure_copy_length(&output, len)?;
+        #[cfg(target_os = "linux")]
+        if let Some(mut pending) = copied {
+            pending.finish(&output)?;
+        }
         let in_use = stages::hold(
             stages::of(self.stage_scope, &target, copy_id, false),
             &relative,
@@ -1968,7 +1985,15 @@ impl FsOps {
         // copy_file_range can clone on filesystems outside the measured
         // read-ahead set too. Sparse mode cannot use its byte-copy fallback,
         // which can fill holes, so try an explicit clone before scanning zeros.
-        let cloned = (local_read_ahead || self.sparse)
+        // Preserve a whole-file reflink before splitting a large staged
+        // copy for writeback. An overlay can pass cloning to its upper layer.
+        let clone_before_pacing = !inplace
+            && !destination_fs.synchronous
+            && size > crate::read_ahead::BLOCK
+            && source_fs.file_system_type == destination_fs.file_system_type
+            && (destination_fs.file_system_type == fs_caps::BTRFS_SUPER_MAGIC
+                || destination_fs.file_system_type == libc::OVERLAYFS_SUPER_MAGIC as u32);
+        let cloned = (local_read_ahead || self.sparse || clone_before_pacing)
             && !userspace_fallback
             && crate::local_copy::try_clone(&s, &d, size);
         #[cfg(debug_assertions)]
