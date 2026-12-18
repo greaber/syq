@@ -237,5 +237,6 @@ def result_lines(results, active):
               for run in active]
     if active and not any(unresolved(entry) for entry in ordered):
         lines.append("  Pending runs alone do not block dispatched-checks. "
-                     "Verify the required status on the reviewed head.")
+                     "Verify the required status on the reviewed head. "
+                     "Check known failures for a later pass or resolution.")
     return lines or ["  none"]
