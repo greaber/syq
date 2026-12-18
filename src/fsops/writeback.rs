@@ -97,18 +97,18 @@ impl Budget {
             .saturating_sub(2 * self.stride)
     }
 
-    // The cost of an extra disk request is largest for tiny files.
-    // Once writes need pacing, leave up to one page per file for each
-    // backlog that fits in a quarter of the initial memory. Keep at least one
-    // page so Linux can flush file metadata with the data.
-    fn buffered_limit(&self, level: Pace, pending: Option<u64>) -> u64 {
-        match pending {
-            _ if level == Pace::Off => SMALL,
-            Some(0) => SMALL,
-            Some(n) => ((self.initial / 4).saturating_mul(page_size()) / n)
-                .clamp(page_size().min(SMALL), SMALL),
-            None => page_size(),
+    // A local kernel copy often starts with its input already cached. Reading
+    // detailed memory counters on every step can itself affect writeback. Give
+    // the first direct writes a share of the initial budget before sampling.
+    // Other writers, including remote senders, start sampling immediately.
+    fn should_sample(&self, before: u64, total: u64, piece: Piece) -> bool {
+        if before / self.stride == total / self.stride {
+            return false;
         }
+        let first = (self.initial - self.submit_at)
+            .max(self.initial / 4)
+            .min(512 * MIB);
+        !matches!(piece, Piece::Local) || total >= first
     }
 
     // A full cache of clean input can leave the estimate permanently below
@@ -169,7 +169,6 @@ fn budget() -> &'static Budget {
 // initial space has gone, when pending writes rival the space left,
 // or if we cannot read the counters anymore.
 static LOW_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static BUFFER_UP_TO: AtomicU64 = AtomicU64::new(SMALL);
 static LEVEL: AtomicU8 = AtomicU8::new(Pace::Off as u8);
 
 fn current() -> Pace {
@@ -183,16 +182,15 @@ fn current() -> Pace {
 // One sample per stride across the receiver, even with multiple writers.
 // No transfer lock is taken here. A concurrent writer can keep using the
 // last published estimate while the sampler is reading the counters.
-fn sample(bytes: u64) -> Pace {
+fn sample(bytes: u64, piece: Piece) -> Pace {
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     static SAMPLING: Mutex<()> = Mutex::new(());
     let b = budget();
     let before = WRITTEN.fetch_add(bytes, Relaxed);
     let total = before.saturating_add(bytes);
-    if before / b.stride != total / b.stride {
+    if b.should_sample(before, total, piece) {
         if let Ok(_guard) = SAMPLING.try_lock() {
-            let (remaining, pending) =
-                Capacity::write_memory(b.submit_at + b.margin, b.cache_allowance());
+            let (remaining, pending) = Capacity::write_memory(b.cache_allowance());
             LOW_ROOM.store(
                 remaining.is_none_or(|left| {
                     left <= b.initial / 2 || pending.is_some_and(|dirty| dirty >= left)
@@ -200,7 +198,6 @@ fn sample(bytes: u64) -> Pace {
                 Relaxed,
             );
             let level = b.feedback(current(), remaining, pending, total);
-            BUFFER_UP_TO.store(b.buffered_limit(level, pending), Relaxed);
             LEVEL.store(level as u8, Relaxed);
             return level;
         }
@@ -211,8 +208,9 @@ fn sample(bytes: u64) -> Pace {
 #[derive(Clone, Copy)]
 enum Piece {
     Whole,
-    Hinted,
+    Small,
     Stream,
+    Local,
     Range,
     End,
 }
@@ -221,10 +219,10 @@ fn request(before: u64, bytes: u64, piece: Piece, level: Pace, allowance: u64) -
     let after = before.saturating_add(bytes);
     let due = before / INTERVAL != after / INTERVAL;
     let submit = match piece {
-        Piece::Stream => true,
+        Piece::Stream | Piece::Local => true,
         Piece::Whole => after > allowance || (due && level == Pace::Wait),
         Piece::End => due || after > allowance,
-        Piece::Range | Piece::Hinted => due,
+        Piece::Range | Piece::Small => due,
     };
     if bytes == 0 || !submit {
         Pace::Off
@@ -254,7 +252,7 @@ fn account(bytes: u64, piece: Piece) -> Pace {
     // A one-byte write into an empty file can still dirty an entire page.
     let page = page_size();
     let bytes = bytes.div_ceil(page).saturating_mul(page);
-    let pace = sample(bytes);
+    let pace = sample(bytes, piece);
     // Use cumulative data per writer. A hole can land at every interval
     // boundary, and concurrent range writes need not arrive in order.
     thread_local! { static SENT: Cell<u64> = const { Cell::new(0) }; }
@@ -349,7 +347,7 @@ impl Local {
         self.pending += bytes;
         if !last && self.pending >= INTERVAL / 2 {
             let n = std::mem::take(&mut self.pending);
-            self.pace = self.pace.max(account(n, Piece::Stream));
+            self.pace = self.pace.max(account(n, Piece::Local));
             // Start the server's work before the file closes.
             if self.target == Target::Nfs {
                 self.pace = self.pace.max(Pace::Submit);
@@ -366,55 +364,34 @@ impl Local {
     }
 
     pub(super) fn finish(self, file: &File) -> io::Result<()> {
+        if self.submitted == 0 && self.target.buffered(self.pending) {
+            return self.target.whole(file, self.pending);
+        }
         self.target
-            .flush(file, self.pace.max(account(self.pending, Piece::Stream)))
+            .flush(file, self.pace.max(account(self.pending, Piece::Local)))
     }
-}
-
-pub(super) fn small(bytes: usize) -> bool {
-    (1..SMALL as usize).contains(&bytes)
 }
 
 impl Target {
-    pub(super) fn budget_small(self, bytes: usize) -> bool {
-        small(bytes)
-            && match self {
-                Self::Disk => bytes as u64 <= BUFFER_UP_TO.load(Relaxed),
-                Self::Overlay => bytes as u64 <= page_size(),
-                Self::Nfs => false,
-            }
+    fn buffered(self, bytes: u64) -> bool {
+        self != Self::Nfs && (1..SMALL).contains(&bytes)
     }
 
-    // Keep tiny writes buffered so the kernel can combine them and clean
-    // file metadata along with their pages. When the receiver has little
-    // room, wait on one file per interval, never the entire filesystem.
-    pub(super) fn next_small(self, file: &File, bytes: u64) -> io::Result<()> {
-        if account(bytes, Piece::Hinted) == Pace::Wait {
-            if bytes <= page_size() {
+    // Submitting each small file separately can turn a single batch into
+    // thousands of disk requests. Let Linux group them and flush their
+    // metadata with the data. Under pressure, wait on one file per interval.
+    pub(super) fn whole(self, file: &File, bytes: u64) -> io::Result<()> {
+        if !self.buffered(bytes) {
+            return self.flush(file, account(bytes, Piece::Whole));
+        }
+        if account(bytes, Piece::Small) == Pace::Wait && LOW_ROOM.load(Relaxed) {
+            if self == Self::Disk || bytes <= page_size() {
                 optional(file.sync_data())?;
             } else {
                 self.flush(file, Pace::Wait)?;
             }
         }
         Ok(())
-    }
-
-    pub(super) fn whole(self, file: &File, bytes: u64) -> io::Result<()> {
-        self.flush(file, account(bytes, Piece::Whole))
-    }
-
-    /// A tiny staged file can request page release in the write itself. When
-    /// unavailable, leave the ordinary write to the caller. A short write is
-    /// safe to repeat here because this is an unpublished private file.
-    pub(super) fn write_small(self, file: &File, data: &[u8]) -> io::Result<bool> {
-        if current() == Pace::Off {
-            return Ok(false);
-        }
-        if write_hint(file, data)? {
-            self.flush(file, account(data.len() as u64, Piece::Hinted))?;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     fn flush(self, file: &File, pace: Pace) -> io::Result<()> {
@@ -481,41 +458,6 @@ fn release_pages(file: &File, offset: u64, len: u64) {
     }
 }
 
-#[cfg(not(any(target_env = "gnu", target_env = "musl")))]
-fn write_hint(_file: &File, _data: &[u8]) -> io::Result<bool> {
-    Ok(false)
-}
-
-#[cfg(any(target_env = "gnu", target_env = "musl"))]
-fn write_hint(file: &File, data: &[u8]) -> io::Result<bool> {
-    let buf = libc::iovec {
-        iov_base: data.as_ptr().cast_mut().cast(),
-        iov_len: data.len(),
-    };
-    loop {
-        // SAFETY: the kernel only reads the live data slice and the
-        // descriptor is borrowed for the duration of this call.
-        let n = unsafe { libc::pwritev2(file.as_raw_fd(), &buf, 1, 0, libc::RWF_DONTCACHE) };
-        if n >= 0 {
-            if n == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            if n as usize != data.len() {
-                return Ok(false);
-            }
-            return Ok(true);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return match error.raw_os_error() {
-            Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL | libc::EPERM) => Ok(false),
-            _ => Err(error),
-        };
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,14 +481,17 @@ mod tests {
     }
 
     #[test]
-    fn small_overlay_files_stay_buffered_through_one_page() {
-        let page = page_size() as usize;
-        assert!(!Target::Overlay.budget_small(0));
-        assert!(Target::Overlay.budget_small(1));
-        assert_eq!(Target::Overlay.budget_small(page), small(page));
-        assert!(!Target::Overlay.budget_small(page + 1));
-        assert!(!Target::Nfs.budget_small(1));
-        assert!(!Target::Nfs.budget_small(page));
+    fn small_disk_and_overlay_files_share_writes_across_the_page_boundary() {
+        let page = page_size();
+        for target in [Target::Disk, Target::Overlay] {
+            assert!(!target.buffered(0));
+            for size in [1, page - 1, page, page + 1, SMALL - 1] {
+                assert_eq!(target.buffered(size), size < SMALL);
+                assert!(!Target::Nfs.buffered(size));
+            }
+            assert!(!target.buffered(SMALL));
+            assert!(!target.buffered(SMALL + 1));
+        }
     }
 
     #[test]
@@ -579,24 +524,30 @@ mod tests {
     }
 
     #[test]
-    fn buffered_files_follow_the_pending_writes() {
-        for initial in [128 * MIB, 1024 * MIB] {
-            let budget = Budget::new(initial);
-            for level in [Pace::Submit, Pace::Wait] {
-                let allowed = |n| budget.buffered_limit(level, Some(n));
-                assert_eq!(allowed(0), SMALL);
-                assert_eq!(allowed(1), SMALL);
-                assert_eq!(allowed(u64::MAX), page_size());
-                assert_eq!(budget.buffered_limit(level, None), page_size());
-                for pages in [1, 2, 4, 8, 16, 32, 64, 128] {
-                    let threshold = initial / (4 * pages);
-                    assert_eq!(allowed(threshold), (pages * page_size()).min(SMALL));
-                    assert!(allowed(threshold - 1) >= allowed(threshold));
-                    assert!(allowed(threshold) >= allowed(threshold + 1));
-                }
+    fn the_first_local_sample_stays_within_the_copy_budget() {
+        for (room, first) in [
+            (16, 4),
+            (96, 24),
+            (160, 40),
+            (512, 144),
+            (1024, 400),
+            (4096, 512),
+        ] {
+            let b = Budget::new(room * MIB);
+            let first = first * MIB;
+            assert!(b.should_sample(first - b.stride, first, Piece::Local));
+            assert!(!b.should_sample(0, first - 1, Piece::Local));
+            assert!(!b.should_sample(first, first + 1, Piece::Local));
+            for piece in [
+                Piece::Stream,
+                Piece::End,
+                Piece::Small,
+                Piece::Whole,
+                Piece::Range,
+            ] {
+                assert!(b.should_sample(0, b.stride, piece));
+                assert!(!b.should_sample(0, b.stride - 1, piece));
             }
-            assert_eq!(budget.buffered_limit(Pace::Off, None), SMALL);
-            assert_eq!(budget.buffered_limit(Pace::Off, Some(u64::MAX)), SMALL);
         }
     }
 
@@ -694,7 +645,7 @@ mod tests {
         assert_eq!(whole(allowance, INTERVAL - 1), Pace::Submit);
         assert_eq!(whole(allowance, INTERVAL), Pace::Wait);
         for action in [Pace::Off, Pace::Submit, Pace::Wait] {
-            for piece in [Piece::Range, Piece::Hinted] {
+            for piece in [Piece::Range, Piece::Small] {
                 assert_eq!(
                     request(1, INTERVAL - 2, piece, action, allowance),
                     Pace::Off
@@ -721,7 +672,13 @@ mod tests {
 
     #[test]
     fn each_batch_path_shares_waits_across_files_of_different_sizes() {
-        for piece in [Piece::Stream, Piece::Whole, Piece::End, Piece::Hinted] {
+        for piece in [
+            Piece::Stream,
+            Piece::Local,
+            Piece::Whole,
+            Piece::End,
+            Piece::Small,
+        ] {
             for size in [4096, SMALL, MIB, 4 * MIB] {
                 let waits = (0..4 * INTERVAL / size)
                     .filter(|i| request(i * size, size, piece, Pace::Wait, 16 * MIB) == Pace::Wait)
@@ -733,11 +690,7 @@ mod tests {
 
     #[test]
     fn a_partial_interval_of_small_writes_only_submits_at_the_boundary() {
-        assert!(!small(0));
-        assert!(small(SMALL as usize - 1));
-        assert!(!small(SMALL as usize));
-        assert!(!small(SMALL as usize + 1));
-        let next = |before, n| request(before, n, Piece::Hinted, Pace::Wait, 0);
+        let next = |before, n| request(before, n, Piece::Small, Pace::Wait, 0);
         assert_eq!(next(0, SMALL - 1), Pace::Off);
         assert_eq!(next(INTERVAL - SMALL, SMALL - 1), Pace::Off);
         assert_eq!(next(INTERVAL - SMALL + 1, SMALL - 1), Pace::Wait);
@@ -746,15 +699,14 @@ mod tests {
     }
 
     #[test]
-    fn staged_write_hint_and_ordinary_fallback_preserve_the_same_bytes() {
+    fn finishing_a_small_group_preserves_its_contents() {
         let dir = crate::test_support::tempdir().unwrap();
         let path = dir.path().join("stage");
         let file = File::create(&path).unwrap();
         let data = vec![37; 17_143];
-        if !write_hint(&file, &data).unwrap() {
-            use std::os::unix::fs::FileExt;
-            file.write_all_at(&data, 0).unwrap();
-        }
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(&data, 0).unwrap();
+        Target::Disk.whole(&file, data.len() as u64).unwrap();
         Target::Disk.flush(&file, Pace::Wait).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), data);
     }

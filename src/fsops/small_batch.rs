@@ -2302,21 +2302,8 @@ impl FsOps {
             self.operation
                 .span(crate::transfer_observations::Stage::DestinationWrite)
         });
-        #[cfg(target_os = "linux")]
-        let buffered = target.is_some_and(|target| target.budget_small(data.len()));
-        #[cfg(target_os = "linux")]
-        let hinted = match target {
-            Some(target) if writeback::small(data.len()) && !buffered => target
-                .write_small(&stage.file, data)
-                .with_context(|| format!("write {}", stage.label.display()))?,
-            _ => false,
-        };
-        #[cfg(not(target_os = "linux"))]
-        let hinted = false;
-        if !hinted {
-            write_data(&stage.file, data, 0, self.sparse)
-                .with_context(|| format!("write {}", stage.label.display()))?;
-        }
+        write_data(&stage.file, data, 0, self.sparse)
+            .with_context(|| format!("write {}", stage.label.display()))?;
         let bytes = data.len() as u64;
         if let Some(writing) = writing {
             writing.bytes(bytes);
@@ -2324,12 +2311,8 @@ impl FsOps {
             total.fetch_add(bytes, Ordering::Relaxed);
         }
         #[cfg(target_os = "linux")]
-        if let Some(target) = target.filter(|_| !hinted) {
-            if buffered {
-                target.next_small(&stage.file, bytes)?;
-            } else {
-                target.whole(&stage.file, bytes)?;
-            }
+        if let Some(target) = target {
+            target.whole(&stage.file, bytes)?;
         }
         Ok(())
     }
