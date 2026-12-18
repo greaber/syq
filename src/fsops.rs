@@ -725,6 +725,8 @@ pub struct FsOps {
     source_roots: HashMap<RegisteredRootId, SourceRootHandle>,
     destination_root: Option<Arc<Root>>,
     destination_prefix: Option<PathBytes>,
+    /// The output may use the same memory that would start the metadata pool.
+    tight_tmpfs_destination: bool,
     /// Whether an Apply operation creates the missing directories on its
     /// way. A restricted receiver's session never does: each directory it
     /// creates passes its authority.
@@ -1092,6 +1094,7 @@ impl FsOps {
             destination_root: None,
             create_missing_parents: true,
             destination_prefix: None,
+            tight_tmpfs_destination: false,
             network_entries: HashMap::new(),
             #[cfg(target_os = "linux")]
             listing_requests: HashMap::new(),
@@ -3089,6 +3092,29 @@ impl FsOps {
         false
     }
 
+    /// Only the control for an automatic local scan opts into the smaller
+    /// metadata batches. A remote source or explicit sizes keep the pool.
+    pub(crate) fn size_local_metadata(&mut self, info: &crate::proto::DestinationFilesystemInfo) {
+        self.tight_tmpfs_destination = info
+            .filesystem
+            .as_ref()
+            .is_some_and(|fs| fs.kind == "tmpfs")
+            && {
+                let (capacity, available) = crate::resources::Capacity::local();
+                capacity.job_limit(true, available) < crate::scan::BATCH
+            };
+    }
+
+    fn local_metadata_minimum(&self) -> usize {
+        // A small local scan can append the last chunk to a partial
+        // batch. Let the whole batch run on this thread on tmpfs.
+        if self.tight_tmpfs_destination {
+            2 * crate::scan::SMALL_BATCH
+        } else {
+            parallel_minimum(false)
+        }
+    }
+
     /// The fewest of `count` destination lookups or changes, on `paths`, that
     /// run in parallel (see `parallel_minimum`).
     fn destination_parallel_minimum<'a>(
@@ -3096,10 +3122,14 @@ impl FsOps {
         count: usize,
         paths: impl Iterator<Item = &'a [u8]>,
     ) -> usize {
-        let short = (2..PAR_MIN).contains(&count);
-        parallel_minimum(
-            short && self.destination_on_network_file_system(&paths.collect::<Vec<_>>()),
-        )
+        let minimum = self.local_metadata_minimum();
+        if (2..minimum).contains(&count)
+            && self.destination_on_network_file_system(&paths.collect::<Vec<_>>())
+        {
+            parallel_minimum(true)
+        } else {
+            minimum
+        }
     }
 
     /// A receiver whose destination root is the existing directory `root`,
@@ -3176,15 +3206,19 @@ impl FsOps {
             .collect();
         let meta_idx: Vec<usize> = (0..ops.len()).filter(|&i| is_meta(&ops[i])).collect();
         let waves = creation_waves(ops, &create_idx);
+        let local_minimum = self.local_metadata_minimum();
         let short: Vec<&[u8]> = [&guarded_idx, &meta_idx]
             .into_iter()
             .chain(&waves)
-            .filter(|phase| (2..PAR_MIN).contains(&phase.len()))
+            .filter(|phase| (2..local_minimum).contains(&phase.len()))
             .flatten()
             .map(|&index| op_path(&ops[index]))
             .collect();
-        let minimum =
-            parallel_minimum(!short.is_empty() && self.destination_on_network_file_system(&short));
+        let minimum = if !short.is_empty() && self.destination_on_network_file_system(&short) {
+            parallel_minimum(true)
+        } else {
+            local_minimum
+        };
         let directories = &self.receiver_directories;
         let owned = self.owned.as_deref();
         let scope = self.destination_scope();

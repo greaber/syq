@@ -465,9 +465,8 @@ impl Worker {
     /// failed marked to be replaced whole.
     pub(super) fn compare_small_batch(&mut self, idx: usize) -> Result<()> {
         let first = self.job(idx);
-        let target = self
-            .sched
-            .begin_fast_batch(self.gate.active(), self.fast_batch_files);
+        let fresh_download =
+            self.opts.src_remote && !self.opts.dst_remote && first.dst_entry.is_none();
         let (max_file, group_bytes) = self.compare_group_limits();
         // Only differing blocks cross the network, so a batch holds enough
         // groups to keep the pipeline full: two windows of them.
@@ -476,10 +475,10 @@ impl Worker {
         let inline = self.whole_reply_limit();
         let hash_only =
             self.overlaps_source_hashes() && !first.inplace && first.entry.size > inline;
-        let target = if hash_only {
-            target.min(COMPARE_WINDOW)
+        let max_n = if hash_only {
+            self.fast_batch_files.min(COMPARE_WINDOW)
         } else {
-            target
+            self.fast_batch_files
         };
         let batch_bytes = if hash_only {
             // These groups determine whether there is a readable basis.
@@ -497,21 +496,22 @@ impl Worker {
             group_bytes * 2 * COMPARE_WINDOW as u64
         };
         let mut batch = vec![idx];
-        batch.extend(self.sched.take_small_near(
-            idx,
+        // A few large files may carry most of a new download's data.
+        // Leave a share for other connections.
+        batch.extend(self.sched.take_comparison_peers(
+            (idx, first.entry.size),
+            self.gate.active(),
+            max_n,
             max_file,
-            target - 1,
-            batch_bytes.saturating_sub(first.entry.size),
+            batch_bytes,
+            fresh_download && !hash_only,
         ));
         let (batch, others): (Vec<usize>, Vec<usize>) = batch.into_iter().partition(|&i| {
             i == idx
                 || (self.compare_candidate(i)
                     && (!hash_only || self.sched.jobs.lock().unwrap()[i].entry.size > inline))
         });
-        for i in others {
-            self.sched.return_unstarted(Item::File(i));
-        }
-        self.sched.mark_fast(batch.len() - 1);
+        self.sched.return_comparison_peers(&others);
         self.benchmark.compared_files += batch.len() as u64;
         let (outcomes, result) = self.compare_small_files(&batch);
         // Requeue before releasing the claim, so the queue is never empty

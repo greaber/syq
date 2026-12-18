@@ -84,6 +84,7 @@ pub(super) struct Worker {
     pub(super) gate: Arc<Gate>,
     /// Fixed until the current operation has drained all of its replies.
     pub(super) compact_windows: bool,
+    pub(super) job_access: Option<crate::sched::JobAccess>,
     pub(super) observation: Option<Arc<crate::transfer_observations::Actor>>,
     pub(super) benchmark: crate::transfer_tuning::BenchmarkStats,
     /// True once a multi-file `CopyLocal` succeeded on a receiver that may hold
@@ -268,6 +269,7 @@ impl Worker {
         if let Err(error) = &r {
             self.abandon_publications(error);
         }
+        self.job_access = None;
         r
     }
 
@@ -327,6 +329,7 @@ impl Worker {
                 // A parked worker keeps no publication waiting, nor a range
                 // read buffer.
                 self.settle_between_items(true)?;
+                self.job_access = None;
                 self.src.release_read_buffer();
                 let _parked = self
                     .observation
@@ -365,11 +368,15 @@ impl Worker {
                 self.sched.try_next().unwrap_or_else(|| {
                     // A worker waiting for work keeps no range read buffer.
                     self.src.release_read_buffer();
+                    self.job_access = None;
                     self.sched.next()
                 })
             };
             if matches!(item, Item::Exit) {
                 return Ok(());
+            }
+            if self.job_access.is_none() {
+                self.job_access = self.sched.access_jobs();
             }
             let Some(item) = self.take_own_login_before(item)? else {
                 return Ok(());
@@ -819,6 +826,10 @@ impl Worker {
         self.automatic_upload().then(|| self.sched.start_upload())
     }
 
+    fn one_worker_fits(&self) -> bool {
+        self.opts.capacity.get().is_some_and(|c| c.workers() == 1)
+    }
+
     fn automatic_remote_batches(&self) -> bool {
         !self.opts.same_host
             && (self.opts.src_remote || self.opts.dst_remote)
@@ -1036,15 +1047,10 @@ impl Worker {
         } else {
             crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH
         };
-        // Whole files can leave a group just over half full. Size the
-        // window in half groups so the extra request at that boundary
-        // need not wait for another round trip. Keep the usual short
-        // window for light batches so other workers can take their files.
-        // Read and write groups share one batch (at most 16 MiB).
         let window = if self.automatic_remote_batches() {
             let bytes = jobs.iter().map(|job| job.entry.size).sum::<u64>();
-            let budget = bytes.min(crate::transfer_tuning::DEFAULT_BATCH_BYTES);
-            window.max(budget.div_ceil(FAST_GROUP_BYTES / 2) as usize)
+            let single = self.one_worker_fits();
+            remote_batch_window(window, jobs.len(), bytes, single)
         } else {
             window
         };
@@ -1325,10 +1331,14 @@ impl Worker {
         // A same-machine copy's receiver runs on this machine, so its
         // requests cost no network round trip and its groups stay small
         // enough in files to share out when every file is queued at once.
-        // Groups bound for another machine keep only their byte limit: each
-        // costs a round trip.
+        // When only one worker fits, it can overlap several requests
+        // within the same batch. Start writing tiny files before the
+        // entire batch has been read. Otherwise keep groups large so
+        // that the remote end needs fewer round trips.
         let group_files = if self.opts.same_host {
             LOCAL_GROUP_FILES
+        } else if self.automatic_remote_batches() && self.one_worker_fits() {
+            STARTUP_BATCH_FILES
         } else {
             usize::MAX
         };
@@ -1816,6 +1826,7 @@ impl Worker {
         enum Plan {
             /// A peer can take this known difference before staging starts.
             RequeueDifference,
+            RequeueForRanges,
             /// These ranges are sent, and then the staged or in-place file
             /// still needs `Finalize`.
             Send(Vec<(u64, u64)>),
@@ -1944,6 +1955,17 @@ impl Worker {
             {
                 if self.try_copy_local(&job)? {
                     return Ok(Plan::Copied);
+                }
+                // Some local filesystems can fit more direct copies than
+                // range transfers. On the first decline, reduce the limit
+                // before creating any range work or allocating its buffers.
+                if let Some(&workers) = self.opts.local_range_workers.get() {
+                    if self.gate.resource_limit() > workers {
+                        self.gate.limit_resources(workers);
+                    }
+                    if self.id >= workers {
+                        return Ok(Plan::RequeueForRanges);
+                    }
                 }
                 // The one-worker automatic start was only a cheap direct
                 // copy probe. Restore the normal local worker count before
@@ -2141,6 +2163,10 @@ impl Worker {
             }
         };
         let (ranges, matched) = match plan {
+            Plan::RequeueForRanges => {
+                self.sched.requeue_probed(idx);
+                return Ok(());
+            }
             Plan::RequeueDifference => {
                 self.sched.jobs.lock().unwrap()[idx].compared = true;
                 self.sched.requeue_probed(idx);
@@ -2590,7 +2616,7 @@ impl Worker {
         );
         // Keep range parallelism for a single-file copy. Read the planned
         // file count before the RPC so no scheduler lock spans the copy.
-        let allow_sequential_local_fallback = self.sched.jobs.lock().unwrap().len() > 1;
+        let allow_sequential_local_fallback = self.sched.jobs.lock().unwrap().multiple_files();
         let mut credited = 0;
         let resp = self.dst.copy_local(
             Request::CopyLocal {

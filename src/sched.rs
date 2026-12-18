@@ -424,6 +424,9 @@ const JOBS_PER_CHUNK: usize = 1024;
 
 #[derive(Default)]
 pub struct Jobs {
+    /// Keep the full plan size for SSH scheduling after releasing jobs.
+    retired_files: usize,
+    retired_bytes: u64,
     chunks: Vec<Arc<JobChunk>>,
     destinations: Vec<Option<Arc<Destination>>>,
     retries: HashMap<usize, Arc<RetryVersion>>,
@@ -611,6 +614,30 @@ impl Jobs {
             }
         }
         self.named = end;
+    }
+
+    pub fn multiple_files(&self) -> bool {
+        self.retired_files != 0 || self.len() > 1
+    }
+
+    pub fn planned_size(&self) -> (usize, u64) {
+        let bytes = self.iter().fold(self.retired_bytes, |total, job| {
+            total.saturating_add(job.entry.size)
+        });
+        (self.retired_files.saturating_add(self.len()), bytes)
+    }
+
+    /// Keep the counts used to bound retries for multiply linked targets.
+    /// No representative or worker may still refer to the old indices.
+    fn recycle(&mut self) {
+        self.name_destinations(self.len());
+        let (retired_files, retired_bytes) = self.planned_size();
+        *self = Self {
+            retired_files,
+            retired_bytes,
+            destination_names: std::mem::take(&mut self.destination_names),
+            ..Self::default()
+        };
     }
 
     fn release(&mut self) {
@@ -925,6 +952,8 @@ impl FileQueue {
 }
 
 struct Inner {
+    /// Workers that can still use a job index between queue operations.
+    users: usize,
     files: FileQueue,
     ranges: RangeQueue,
     finishes: Vec<(usize, bool)>,
@@ -993,8 +1022,11 @@ impl Inner {
     }
 
     fn finished(&self) -> bool {
-        self.scan_done
-            && self.probing == 0
+        self.scan_done && self.empty()
+    }
+
+    fn empty(&self) -> bool {
+        self.probing == 0
             && self.finishing == 0
             && self.patching == 0
             && self.inflight.is_empty()
@@ -1028,6 +1060,8 @@ pub struct Sched {
     /// (`wait_for_anticipated_file_work`). Their own condition variable keeps
     /// `cv`'s waiters all of one kind.
     file_work_cv: Condvar,
+    job_limit: OnceLock<usize>,
+    drained: Condvar,
     tune_cv: Condvar,
     /// Whether the copy is aborted, for workers pacing under `--bwlimit`
     /// (`sleep_unless_aborted`), with what wakes them on `abort`. Its own
@@ -1090,7 +1124,130 @@ impl Drop for FileBurst<'_> {
     }
 }
 
+/// A worker holds this across operations, through its last pending publication.
+/// A queue item is counted in Inner before the worker takes its first lease.
+pub struct JobAccess(Arc<Sched>);
+
+impl Drop for JobAccess {
+    fn drop(&mut self) {
+        let mut g = self
+            .0
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.users -= 1;
+        if g.users == 0 {
+            self.0.drained.notify_one();
+        }
+    }
+}
+
 impl Sched {
+    pub fn limit_jobs(&self, n: usize) {
+        // Exercise successive planning windows even on large CI hosts.
+        #[cfg(debug_assertions)]
+        let n = if std::env::var_os("SYQ_TEST_RETIRED_FILE_BATCHES").is_some() {
+            2 * crate::scan::SMALL_BATCH
+        } else {
+            n
+        };
+        self.job_limit.set(n).expect("one limit per copy");
+    }
+
+    /// Keep scanning while the current group fits. Only the planner
+    /// adds jobs. It samples memory without holding either scheduler lock,
+    /// then checks again after at most one more group.
+    pub fn extend_remote_scan(
+        &self,
+        next: &std::cell::Cell<usize>,
+        extra: impl FnOnce() -> usize,
+    ) -> bool {
+        let Some(&step) = self.job_limit.get() else {
+            return false;
+        };
+        // Smaller windows force retirement in tests.
+        if step < crate::scan::BATCH {
+            return false;
+        }
+        let count = self.jobs.lock().unwrap().len();
+        if count < step.max(next.get()) {
+            return true;
+        }
+        // The current estimate may cover only part of a group, especially
+        // if available memory has fallen since the scan started.
+        let remaining = extra().saturating_sub(count - step);
+        if remaining > 0 {
+            next.set(count.saturating_add(step.min(remaining)));
+            return true;
+        }
+        next.set(0);
+        false
+    }
+
+    pub fn streaming_start_files(&self, default: usize) -> usize {
+        default.min(self.job_limit.get().copied().unwrap_or(default))
+    }
+
+    pub fn scan_batches(&self) -> crate::scan::Batching {
+        use crate::scan::Batching;
+        match self.job_limit.get() {
+            Some(&n) if n < crate::scan::BATCH => Batching::Minimal,
+            Some(&n) if n < 2 * crate::scan::BATCH => Batching::Compact,
+            _ => Batching::Normal,
+        }
+    }
+
+    pub fn access_jobs(self: &Arc<Self>) -> Option<JobAccess> {
+        self.job_limit.get()?;
+        self.inner.lock().unwrap().users += 1;
+        Some(JobAccess(self.clone()))
+    }
+
+    /// Only the planner can add new files. Between scan batches wait for
+    /// the current files, including all retries and publication replies,
+    /// before releasing the memory for these jobs. A worker leaving its
+    /// final item signals the planner when it has no more pending replies.
+    pub fn retire_jobs(&self, source_device: Option<u64>) -> Option<bool> {
+        let limit = *self.job_limit.get()?;
+        if self.jobs.lock().unwrap().len() < limit {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if !g.work_released || g.bursts != 0 {
+            return None;
+        }
+        while !(g.abort || (g.empty() && g.users == 0)) {
+            g = self.drained.wait(g).unwrap();
+        }
+        if g.abort {
+            return None;
+        }
+        debug_assert!(g.fast_groups.is_empty() && g.outstanding.is_empty());
+        g.files = FileQueue::default();
+        g.failed.clear();
+        g.unannounced_files = 0;
+        drop(g);
+        let mut jobs = self.jobs.lock().unwrap();
+        let mixed = source_device.is_some_and(|dev| jobs.iter().any(|j| j.entry.dev != dev));
+        #[cfg(debug_assertions)]
+        crate::fsops::record_test_event(
+            "SYQ_TEST_RETIRED_FILE_BATCHES",
+            format_args!("{}", jobs.len()),
+        )
+        .expect("record the number of settled jobs");
+        jobs.recycle();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            // Return freed path storage while all workers are idle.
+            // It can remain spread across several heaps even on larger copies.
+            // SAFETY: glibc manages its own heaps. No pointers are passed.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+        Some(mixed)
+    }
+
     pub(crate) fn start_upload(self: &Arc<Self>) -> Upload {
         self.uploading.fetch_add(1, Relaxed);
         Upload(self.clone())
@@ -1099,6 +1256,7 @@ impl Sched {
     pub fn new(block: u64, min_split: u64) -> Self {
         Sched {
             inner: Mutex::new(Inner {
+                users: 0,
                 files: FileQueue::default(),
                 ranges: RangeQueue::default(),
                 finishes: Vec::new(),
@@ -1126,6 +1284,8 @@ impl Sched {
             }),
             cv: Condvar::new(),
             file_work_cv: Condvar::new(),
+            job_limit: OnceLock::new(),
+            drained: Condvar::new(),
             tune_cv: Condvar::new(),
             paced_abort: Default::default(),
             direct_fallback_workers: AtomicUsize::new(0),
@@ -1155,9 +1315,20 @@ impl Sched {
         });
     }
 
+    /// The planner can be waiting for this worker to empty the queue.
+    /// On a terminal error it must advance to the join that reports the
+    /// error, even if the tuning thread could not start.
+    pub fn worker_exited(&self, failed: bool) {
+        if failed && self.job_limit.get().is_some() {
+            self.abort();
+        } else {
+            self.end_unneeded_worker_setups();
+        }
+    }
+
     /// Once the copy has finished or failed, a worker connection still being
     /// set up can never be used. End those setups rather than wait for them.
-    pub fn end_unneeded_worker_setups(&self) {
+    fn end_unneeded_worker_setups(&self) {
         if self.is_aborted() || self.finished() {
             self.worker_setups.cancel();
         }
@@ -1459,6 +1630,7 @@ impl Sched {
 
     pub fn abort(&self) {
         self.inner.lock().unwrap().abort = true;
+        self.drained.notify_one();
         self.cv.notify_all();
         self.file_work_cv.notify_all();
         *self.paced_abort.0.lock().unwrap() = true;
@@ -1539,8 +1711,92 @@ impl Sched {
     /// WAN ceiling remains useful without letting early local workers drain it.
     pub fn begin_fast_batch(&self, active: usize, max_n: usize) -> usize {
         let mut g = self.inner.lock().unwrap();
+        Self::begin_sized_batch(&mut g, active, max_n, None).0
+    }
+
+    /// Size the batch and remove its siblings under the same queue lock.
+    /// Otherwise a second worker can divide the same files among fewer
+    /// workers before the first has taken its share.
+    pub fn take_comparison_peers(
+        &self,
+        (first, size): (usize, u64),
+        active: usize,
+        max_n: usize,
+        max_size: u64,
+        max_bytes: u64,
+        share_bytes: bool,
+    ) -> Vec<usize> {
+        let mut g = self.inner.lock().unwrap();
+        let (target, share) =
+            Self::begin_sized_batch(&mut g, active, max_n, share_bytes.then_some(size));
+        let siblings = Self::take_small_group(
+            &mut g,
+            Some(first),
+            max_size,
+            target - 1,
+            max_bytes.min(share).saturating_sub(size),
+            1,
+        );
+        // Other workers sizing their batches must not count these
+        // siblings as first files while we check their eligibility.
+        g.fast_probing += siblings.len();
+        siblings
+    }
+
+    /// Return ineligible siblings together, preserving their queue order.
+    pub fn return_comparison_peers(&self, files: &[usize]) {
+        if files.is_empty() {
+            return;
+        }
+        let queued: Vec<_> = {
+            let jobs = self.jobs.lock().unwrap();
+            files
+                .iter()
+                .map(|&idx| (jobs[idx].entry.size, Reverse(FileOrder::new(idx))))
+                .collect()
+        };
+        let mut g = self.inner.lock().unwrap();
+        g.probing -= files.len();
+        g.fast_probing -= files.len();
+        for file in queued {
+            g.files.push(file);
+        }
+        self.wake_takers(g, files.len());
+    }
+
+    /// With a first file size, also return a target for total batch bytes,
+    /// including that file. Otherwise only the file count is bounded.
+    /// Divide the queued bytes and the first files already claimed
+    /// among workers that have not taken a batch yet.
+    /// While directories are being created, arrivals are too irregular
+    /// to use the size of the queue as a measure of the work left.
+    fn begin_sized_batch(
+        g: &mut Inner,
+        active: usize,
+        max_n: usize,
+        first_bytes: Option<u64>,
+    ) -> (usize, u64) {
         debug_assert!(g.probing > g.fast_probing);
         let available_files = g.files.len() + 1;
+        let peers = active.saturating_sub(g.fast_batches).max(1);
+        let bytes = match first_bytes {
+            // Give earlier workers the extra file when sizes are alike. Round
+            // by half a file when the leader is large compared to the rest.
+            Some(size) if g.trickle_batch.is_none() && peers > 1 => {
+                // Other workers may have taken their first file too.
+                // Estimate those files at this one's size. Ordinary probes
+                // also count here, so allow at most one per worker.
+                let first = (g.probing - g.fast_probing).min(peers);
+                let bytes = g
+                    .files
+                    .bytes
+                    .saturating_add(size.saturating_mul(first as u64));
+                let average = bytes / (g.files.len() + first).max(1) as u64;
+                let rounding = (size / 2).max(average.min(size).saturating_sub(1));
+                bytes.div_ceil(peers as u64).saturating_add(rounding)
+            }
+            _ => u64::MAX,
+        };
         let target = match g.trickle_batch {
             // Files queued a few at a time leave busy workers holding few,
             // soon finished: this one takes its share against every worker,
@@ -1549,12 +1805,12 @@ impl Sched {
             // a few files would be split one per worker, each costing a
             // request of its own.
             Some(least) => available_files.div_ceil(active.max(1)).max(least),
-            None => available_files.div_ceil(active.saturating_sub(g.fast_batches).max(1)),
+            None => available_files.div_ceil(peers),
         }
         .clamp(1, max_n);
         g.fast_probing += 1;
         g.fast_batches += 1;
-        target
+        (target, bytes)
     }
 
     /// Further files claimed by a worker may include slow-path entries; mark
@@ -1904,7 +2160,8 @@ impl Sched {
     /// being probed, like `Item::File`.
     #[cfg(test)]
     pub fn take_small(&self, max_size: u64, max_n: usize, max_bytes: u64) -> Vec<usize> {
-        self.take_small_group(None, max_size, max_n, max_bytes, 1)
+        let mut g = self.inner.lock().unwrap();
+        Self::take_small_group(&mut g, None, max_size, max_n, max_bytes, 1)
     }
 
     pub fn take_small_near(
@@ -1914,7 +2171,8 @@ impl Sched {
         max_n: usize,
         max_bytes: u64,
     ) -> Vec<usize> {
-        self.take_small_group(Some(first), max_size, max_n, max_bytes, 1)
+        let mut g = self.inner.lock().unwrap();
+        Self::take_small_group(&mut g, Some(first), max_size, max_n, max_bytes, 1)
     }
 
     /// Take additional files for this worker to hash. Bound both the
@@ -1926,18 +2184,18 @@ impl Sched {
         max_n: usize,
         max_bytes: u64,
     ) -> Vec<usize> {
-        self.take_small_group(Some(first), max_bytes, max_n, max_bytes, active)
+        let mut g = self.inner.lock().unwrap();
+        Self::take_small_group(&mut g, Some(first), max_bytes, max_n, max_bytes, active)
     }
 
     fn take_small_group(
-        &self,
+        g: &mut Inner,
         first: Option<usize>,
         max_size: u64,
         max_n: usize,
         max_bytes: u64,
         active: usize,
     ) -> Vec<usize> {
-        let mut g = self.inner.lock().unwrap();
         let files = &mut g.files;
         // For hash look-ahead, leave each active worker an equal share.
         // Count the file already claimed and choose under the queue lock.

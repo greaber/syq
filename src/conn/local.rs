@@ -1,6 +1,7 @@
 use super::*;
 
 pub struct LocalConn {
+    batches: crate::scan::Batching,
     pub(super) rpc_observation: Option<RpcObservation>,
     pub(super) ops: FsOps,
     pub(super) pending: VecDeque<Response>,
@@ -64,6 +65,7 @@ impl LocalConn {
                 ignore,
                 report_ignored,
                 &mut capture,
+                self.batches,
                 upcoming,
                 ignored,
                 warn,
@@ -79,6 +81,7 @@ impl LocalConn {
         descriptor_session: crate::descriptor_broker::DescriptorSessionSlot,
     ) -> Self {
         LocalConn {
+            batches: Default::default(),
             ops: FsOps::with_descriptor_session(descriptor_session),
             pending: VecDeque::new(),
             role: role.into(),
@@ -277,6 +280,10 @@ impl Conn for LocalConn {
         );
         streaming_result(state.error)
     }
+    fn set_scan_batches(&mut self, batches: crate::scan::Batching) {
+        self.batches = batches;
+    }
+
     fn scan(
         &mut self,
         root: &[u8],
@@ -309,7 +316,7 @@ impl Conn for LocalConn {
         ignore: &[String],
         report_ignored: bool,
         sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
-        upcoming: &mut dyn FnMut(&[Entry]),
+        upcoming: Option<crate::scan::Upcoming<'_>>,
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
@@ -320,7 +327,7 @@ impl Conn for LocalConn {
             ignore,
             report_ignored,
             sink,
-            Some(upcoming),
+            upcoming,
             ignored,
             warn,
         )

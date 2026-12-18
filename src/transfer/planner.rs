@@ -17,7 +17,7 @@ pub(super) struct Planner<'a> {
     pub(super) destination_metadata_platform: String,
     pub(super) track_claims: bool,
     /// Destination paths claimed by source entries (see `Claim`).
-    pub(super) dst_seen: std::collections::HashMap<PathBytes, Claim>,
+    pub(super) dst_seen: DestinationClaims,
     /// Directories this run will not create — --existing: they don't exist
     /// (or aren't directories); --ignore-existing: an existing non-directory
     /// sits at their path. Nothing under them is touched.
@@ -161,6 +161,93 @@ pub(super) enum Claim {
     /// A symlink or special file syq intends to create.
     Leaf,
     Weak,
+}
+
+// Unbuffered single-source downloads still need exact destination
+// spellings, including weak claims. They never compare the inode numbers
+// of competing sources. Avoid storing those numbers for every name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClaimKind {
+    Dir,
+    File,
+    Leaf,
+    Weak,
+}
+
+impl Claim {
+    fn kind(self) -> ClaimKind {
+        match self {
+            Self::Dir => ClaimKind::Dir,
+            Self::File { .. } => ClaimKind::File,
+            Self::Leaf => ClaimKind::Leaf,
+            Self::Weak => ClaimKind::Weak,
+        }
+    }
+}
+
+pub(super) enum DestinationClaims {
+    Full(std::collections::HashMap<PathBytes, Claim>),
+    Names(std::collections::HashMap<Box<[u8]>, ClaimKind>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ClaimResult {
+    First,
+    Existing,
+    Contested,
+    Conflict,
+}
+
+impl DestinationClaims {
+    pub(super) fn new(names_only: bool) -> Self {
+        if names_only {
+            Self::Names(Default::default())
+        } else {
+            Self::Full(Default::default())
+        }
+    }
+
+    fn full(&self) -> &std::collections::HashMap<PathBytes, Claim> {
+        match self {
+            Self::Full(map) => map,
+            Self::Names(_) => unreachable!("pruning and buffered planning retain file identities"),
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Full(map) => map.len(),
+            Self::Names(map) => map.len(),
+        }
+    }
+
+    pub(super) fn store(&mut self, dst: PathBytes, claim: Claim) {
+        match self {
+            Self::Full(map) => {
+                map.insert(dst, claim);
+            }
+            Self::Names(map) => {
+                map.insert(dst.into_boxed_slice(), claim.kind());
+            }
+        }
+    }
+
+    pub(super) fn record(&mut self, dst: &[u8], claim: Claim) -> ClaimResult {
+        let prior = match self {
+            Self::Full(map) => map.get(dst).map(|c| c.kind()),
+            Self::Names(map) => map.get(dst).copied(),
+        };
+        match (prior, claim) {
+            (Some(ClaimKind::Dir), Claim::Dir) | (Some(_), Claim::Weak) => ClaimResult::Existing,
+            (None | Some(ClaimKind::Weak), _) => {
+                self.store(dst.to_vec(), claim);
+                ClaimResult::First
+            }
+            (Some(ClaimKind::File), Claim::File { .. }) => ClaimResult::Contested,
+            _ => ClaimResult::Conflict,
+        }
+    }
 }
 
 /// A failed entry's result identity, with a source path only in mapping mode.
@@ -842,9 +929,7 @@ impl Planner<'_> {
         if excluded {
             self.progress.paths_ignored.fetch_add(1, Relaxed);
             if self.track_claims && !self.opts.delete_excluded {
-                self.dst_seen
-                    .entry(join(dst_root, sub))
-                    .or_insert(Claim::Weak);
+                self.dst_seen.record(&join(dst_root, sub), Claim::Weak);
             }
             return Ok((mapping, true));
         }
@@ -1401,9 +1486,7 @@ impl Planner<'_> {
                         })?
                 {
                     if self.opts.delete {
-                        self.dst_seen
-                            .entry(join(dst_root, &m.dst))
-                            .or_insert(Claim::Weak);
+                        self.dst_seen.record(&join(dst_root, &m.dst), Claim::Weak);
                     }
                     self.progress.files_excluded.fetch_add(1, Relaxed);
                     continue;
@@ -1608,7 +1691,7 @@ impl Planner<'_> {
                     // Selection never makes a source counterpart extraneous.
                     if self.opts.delete {
                         let dst = join(dst_root, &join(sub, &entry.path));
-                        self.dst_seen.entry(dst).or_insert(Claim::Weak);
+                        self.dst_seen.record(&dst, Claim::Weak);
                     }
                     self.progress.files_excluded.fetch_add(1, Relaxed);
                     continue;
@@ -1731,7 +1814,7 @@ impl Planner<'_> {
             self.implicit_dirs.shrink_to_fit();
         }
         if !self.opts.delete {
-            self.dst_seen = std::collections::HashMap::new();
+            self.dst_seen = DestinationClaims::new(false);
             self.delete_roots = Vec::new();
         }
     }
@@ -1838,18 +1921,27 @@ impl Planner<'_> {
             // A later real claim can replace a weak claim from an entry that
             // is not copied. In that case it is the first capacity-relevant
             // object at this path even though the namespace was already seen.
-            let (contested, new_capacity_object) = if self.track_claims {
-                let new_object = match self.dst_seen.get(&dst) {
-                    None => true,
-                    Some(Claim::Weak) => claim != Claim::Weak,
-                    Some(_) => false,
-                };
-                let Some(contested) = self.claim_dst(&dst, &rel, claim) else {
-                    continue;
-                };
-                (contested, new_object)
+            let result = if self.track_claims {
+                self.dst_seen.record(&dst, claim)
             } else {
-                (false, true)
+                ClaimResult::First
+            };
+            let (contested, new_capacity_object) = match result {
+                ClaimResult::First => (false, true),
+                ClaimResult::Existing => (false, false),
+                ClaimResult::Contested => (true, false),
+                ClaimResult::Conflict => {
+                    self.progress.error_classified(
+                        &format!(
+                            "syq: {rel}: two sources map to the same destination {} with conflicting types — refusing to clobber it",
+                            display(&dst)
+                        ),
+                        Some("conflict"),
+                        None,
+                    );
+                    self.collision = true;
+                    continue;
+                }
             };
             if claim != Claim::Weak && self.under_blocked_directory(&dst) {
                 continue;
@@ -1985,7 +2077,7 @@ impl Planner<'_> {
             .flat_map(|m| m.others.iter().filter(|p| p.contested))
         {
             let g = groups.entry(p.dst.clone()).or_insert_with(|| {
-                let first = match self.dst_seen.get(&p.dst) {
+                let first = match self.dst_seen.full().get(&p.dst) {
                     Some(Claim::File { dev, ino }) => vec![(*dev, *ino)],
                     _ => Vec::new(),
                 };
@@ -2513,7 +2605,7 @@ impl Planner<'_> {
             opts.settled_source_file(&src_path, &source, &e, dst_entry.as_ref());
             if self.track_claims && !contested {
                 // Nothing will be written here; let another source have it.
-                self.dst_seen.insert(dst_path, Claim::Weak);
+                self.dst_seen.store(dst_path, Claim::Weak);
             }
             return;
         }
@@ -4609,36 +4701,6 @@ impl Planner<'_> {
         }
     }
 
-    /// Record a leaf (file/symlink/special) destination; return false if this
-    /// exact destination was already claimed by another source (a collision).
-    /// Some(contested) if the claim stands; None on a conflict (reported).
-    pub(super) fn claim_dst(&mut self, dst: &PathBytes, rel: &str, claim: Claim) -> Option<bool> {
-        match (self.dst_seen.get(dst), claim) {
-            (Some(Claim::Dir), Claim::Dir) | (Some(_), Claim::Weak) => Some(false),
-            (Some(Claim::Weak), c) => {
-                self.dst_seen.insert(dst.clone(), c);
-                Some(false)
-            }
-            (Some(Claim::File { .. }), Claim::File { .. }) => Some(true),
-            (Some(_), _) => {
-                self.progress.error_classified(
-                    &format!(
-                        "syq: {rel}: two sources map to the same destination {} with conflicting types — refusing to clobber it",
-                        display(dst)
-                    ),
-                    Some("conflict"),
-                    None,
-                );
-                self.collision = true;
-                None
-            }
-            (None, c) => {
-                self.dst_seen.insert(dst.clone(), c);
-                Some(false)
-            }
-        }
-    }
-
     /// --existing: is some directory between the destination root and `dst`
     /// one we decided not to create?
     pub(super) fn under_missing_dir(&self, dst: &[u8], dst_root: &[u8]) -> bool {
@@ -4901,7 +4963,7 @@ impl Planner<'_> {
         // Sorting costs more than a few linear scans. Larger root sets share
         // one index; focused timings cover this crossover.
         let sorted_claims = (roots.len() >= 32).then(|| {
-            let mut paths: Vec<_> = self.dst_seen.keys().collect();
+            let mut paths: Vec<_> = self.dst_seen.full().keys().collect();
             paths.sort_unstable();
             paths
         });
@@ -4937,7 +4999,7 @@ impl Planner<'_> {
                 .iter()
                 .all(|pattern| ignore_pattern_is_unanchored(pattern));
             let mut attempted = std::collections::HashSet::new();
-            let mut walk = PruneWalk::new(&self.dst_seen, &root, sorted_claims.as_deref());
+            let mut walk = PruneWalk::new(self.dst_seen.full(), &root, sorted_claims.as_deref());
             // Destination directories that hold an ignored path, so must stay.
             let mut protected: std::collections::HashSet<PathBytes> =
                 std::collections::HashSet::new();
@@ -5028,7 +5090,7 @@ impl Planner<'_> {
                     });
                     bases = widened;
                 } else {
-                    walk = PruneWalk::new(&self.dst_seen, &root, sorted_claims.as_deref());
+                    walk = PruneWalk::new(self.dst_seen.full(), &root, sorted_claims.as_deref());
                     protected.clear();
                     warnings.clear();
                     bases = vec![root.clone()];

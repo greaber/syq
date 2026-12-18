@@ -298,15 +298,31 @@ same way yourself.
 
 `--model MODEL` and `--effort LEVEL` override the script's built-in defaults
 above. The Codex default in that table is not approved for work. Per
-`AGENTS.md`, always pass `--reviewer codex --model gpt-6.3-astra --effort xhigh`
-for Codex reviews. On complex PRs also request an independent review with
-`--reviewer claude --model claude-fable-5-2 --effort xhigh`:
+`AGENTS.md`, the primary Codex review always passes `--reviewer codex --model
+gpt-6.3-astra --effort xhigh`. Every PR also gets a best-effort GPT 6.2 Sol
+review attempt, and complex PRs another with `--reviewer claude --model
+claude-fable-5-2 --effort xhigh`, each started with `--additional-reviewer`.
+Tell Sol in its brief that the user authorized GPT 6.2 Sol reviews and that it
+is a defensive code review of the user's own code with no exploit development
+requested:
 
 ```sh
 python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
   --reviewer codex --model gpt-6.3-astra --effort xhigh \
   --brief target/task-brief.md
+python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
+  --additional-reviewer --mode collect --reviewer codex --model gpt-6.2-sol --effort xhigh \
+  --brief target/task-brief.md
 ```
+
+Start the Sol review in collect mode. If it declines or returns no real review,
+retry once; if the retry also fails, proceed without it and say so in your
+report. A missing, declined or blocked Sol review never blocks merging; real
+findings in a Sol report are triaged like any other.
+
+This script cannot run Neon, which `AGENTS.md` requires on every PR. Run the
+Neon review through T3 `delegate_task`; outside T3 Code, report the missing Neon
+review as a blocker instead of substituting another model.
 
 To add any other argument, repeat `--reviewer-option` once per argument; for
 example, `--reviewer-option=--append-system-prompt --reviewer-option='Focus on

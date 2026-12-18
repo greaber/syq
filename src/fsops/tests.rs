@@ -10806,3 +10806,52 @@ fn pinned_source_descriptors_count_once_in_the_capacity_check() {
     };
     assert_eq!(roots.len(), FILES);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tight_tmpfs_destinations_apply_and_stat_without_starting_a_pool() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let mut ops = FsOps::rooted_for_test(dir.path());
+    ops.tight_tmpfs_destination = true;
+    let minimum = 2 * crate::scan::SMALL_BATCH;
+    let paths: Vec<PathBytes> = (0..minimum - 1)
+        .map(|i| format!("dir{i}").into_bytes())
+        .collect();
+    let changes: Vec<_> = paths
+        .iter()
+        .map(|path| Op::Mkdir {
+            path: path.clone(),
+            mode: 0o755,
+            condition: TargetCondition::Any,
+        })
+        .collect();
+    assert_eq!(
+        ops.destination_parallel_minimum(paths.len(), paths.iter().map(Vec::as_slice)),
+        minimum
+    );
+    let pooled = POOLED_BATCHES.get();
+    let started = metadata_pool_started_for_test();
+    assert!(ops.apply(&changes).iter().all(Option::is_none));
+    let observed = ops.stat_many(&paths, false);
+    assert_eq!(observed.len(), paths.len());
+    assert!(observed.iter().all(Option::is_some));
+    assert_eq!(pooled, POOLED_BATCHES.get());
+    assert_eq!(started, metadata_pool_started_for_test());
+    for count in [minimum - 1, minimum, minimum + 1] {
+        assert_eq!(
+            ops.destination_parallel_minimum(count, std::iter::repeat_n(b"file".as_slice(), count)),
+            minimum
+        );
+    }
+    let mut network = FsOps::rooted_for_test(dir.path());
+    network.tight_tmpfs_destination = true;
+    network
+        .destination_root
+        .as_ref()
+        .unwrap()
+        .assume_network_file_system_for_test();
+    assert_eq!(
+        network.destination_parallel_minimum(paths.len(), paths.iter().map(Vec::as_slice)),
+        parallel_minimum(true)
+    );
+}

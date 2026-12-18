@@ -111,12 +111,14 @@ starts from the default count, set `SYQ_TUNING_CACHE` to an empty value.
 
 When file data goes over SSH, several workers can share a login. On an
 automatic copy of several files to a new or empty directory, syq uses the
-total size found so far and, when available, the TCP buffer limits at both
-ends to decide how many workers share the first login. Sharing saves login
-time on short copies. Separate logins can carry more data in parallel on a
+file count and total size found so far to decide how many workers
+share the first login. It also considers setup time and any available
+TCP buffer limits at both ends. With many small files and a short round
+trip, syq can save time by sending more over the first login before
+opening another. Separate logins can carry more data in parallel on a
 longer copy. With more TCP buffer space, more workers can start on the
-first login while their separate logins open. On links with short round
-trips, more workers wait for their own logins before taking files.
+first login while their separate logins open. Fewer workers need this
+head start on nearby links.
 If the server limits sessions on a login, SSH may open a separate login
 itself. When setup takes long enough to suggest that happened, the worker
 keeps its connection for the rest of the copy. Sharing applies only within

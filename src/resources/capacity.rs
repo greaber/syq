@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 const UNLIMITED: u16 = crate::server::MAX_WORKER_CONNECTIONS as u16;
 const COMPACT_MIB: usize = 56;
 const FULL_MIB: usize = 128;
-#[cfg(any(target_os = "linux", test))]
 const CONTROL_MIB: u64 = 16;
 #[cfg(any(target_os = "linux", test))]
 const ONE_COMPACT_WORKER: u64 = (COMPACT_MIB as u64 + CONTROL_MIB) << 20;
@@ -109,14 +108,29 @@ impl Capacity {
     }
 
     pub fn current() -> Self {
+        Self::local().0
+    }
+
+    /// Keep a byte estimate on this machine only. Remote helpers continue
+    /// reporting only the worker and window ceilings.
+    pub fn local() -> (Self, u64) {
         #[cfg(target_os = "linux")]
         {
             linux::current()
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Self::default()
+            (Self::default(), 0)
         }
+    }
+
+    /// A receiver-side local copy needs no read-ahead or range buffers.
+    /// Allow 16 MiB per worker for control, small files and local I/O.
+    /// Keep a reserve and never exceed the process and thread limit.
+    pub fn direct_workers(self, bytes: u64) -> usize {
+        let lanes = Self::budget(bytes) / (16 << 20);
+        self.workers()
+            .max(lanes.min(8).min(u64::from(self.tasks)) as usize)
     }
 
     pub fn combine(self, other: Self) -> Self {
@@ -137,7 +151,6 @@ impl Capacity {
         ssh_step_bytes(local_ssh_step(), self.ssh_step)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     fn budget(bytes: u64) -> u64 {
         // A coordinator and local receiver can share a limit. Two independent
         // copies can also sample the same headroom before either starts. Leave
@@ -147,6 +160,41 @@ impl Capacity {
 
     pub fn minimum_buffers(self) -> bool {
         self.memory == 0
+    }
+
+    pub fn compact_scan(self) -> bool {
+        self.memory <= 1
+    }
+
+    // A remote copy pays for a round trip every time its queue drains.
+    // Recheck the coordinator's own memory before waiting for a group.
+    // Neither the remote receiver's ceiling nor the worker count changes.
+    pub fn extra_remote_jobs() -> usize {
+        #[cfg(target_os = "linux")]
+        let available = linux::memory();
+        #[cfg(not(target_os = "linux"))]
+        let available = 0;
+        Self::remote_job_space(available)
+    }
+
+    fn remote_job_space(available: u64) -> usize {
+        // Keep the ordinary half-memory reserve, the scan allowance and
+        // one compact worker. Charge 1 KiB per extra job. Long paths
+        // and the receiver's writes also count against the next sample.
+        let spare = Self::budget(available).saturating_sub((COMPACT_MIB as u64) << 20);
+        usize::try_from(spare / 1024).unwrap_or(usize::MAX)
+    }
+
+    pub fn job_limit(self, tmpfs: bool, available: u64) -> usize {
+        let limit = crate::scan::BATCH * usize::from(self.memory).max(1);
+        if !tmpfs {
+            return limit;
+        }
+        // On tmpfs the output itself needs the same memory as the job
+        // records. Keep one small batch on a tight host. Add another per
+        // 32 MiB beyond 128 MiB, up to the ordinary scan window.
+        let extra = available.saturating_sub(128 << 20) / (32 << 20);
+        (crate::scan::SMALL_BATCH * (extra.min(limit as u64) as usize + 1)).min(limit)
     }
 
     pub fn workers(self) -> usize {
@@ -313,6 +361,7 @@ mod linux {
         best
     }
 
+    #[cfg(test)]
     fn headroom(host_bytes: Option<u64>, hierarchy: Option<(PathBuf, PathBuf)>) -> Capacity {
         let (bytes, tasks) = limits(host_bytes, hierarchy, true);
         Capacity::estimate(bytes, tasks)
@@ -448,9 +497,10 @@ mod linux {
         assert_eq!(headroom(None, None), Capacity::default());
     }
 
-    pub(super) fn current() -> Capacity {
+    pub(super) fn current() -> (Capacity, u64) {
         let (bytes, hierarchy) = resources();
-        headroom(bytes, hierarchy)
+        let (bytes, tasks) = limits(bytes, hierarchy, true);
+        (Capacity::estimate(bytes, tasks), bytes)
     }
 
     pub(super) fn memory() -> u64 {
@@ -477,6 +527,89 @@ mod linux {
 mod tests {
     use super::*;
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn extra_scan_jobs_keep_the_memory_reserve() {
+        let minimum = 144 * MIB;
+        let space = Capacity::remote_job_space;
+        assert_eq!(space(0), 0);
+        assert_eq!(space(minimum - 1), 0);
+        assert_eq!(space(minimum), 0);
+        assert_eq!(space(minimum + 2047), 0);
+        assert_eq!(space(minimum + 2048), 1);
+        assert_eq!(space(minimum + 8 * MIB), 4096);
+        assert!(space(u64::MAX) >= space(1024 * MIB));
+    }
+
+    #[test]
+    fn remote_scan_batches_depend_on_memory_even_when_processes_are_limited() {
+        for tasks in [1, u64::MAX] {
+            for (bytes, compact) in [
+                (0, true),
+                (256 * MIB - 1, true),
+                (256 * MIB, false),
+                (256 * MIB + 1, false),
+            ] {
+                assert_eq!(Capacity::estimate(bytes, tasks).compact_scan(), compact);
+            }
+        }
+        assert!(!Capacity::default().compact_scan());
+    }
+
+    #[test]
+    fn local_queues_fit_the_available_memory() {
+        let cap = |bytes| Capacity::estimate(bytes, u64::MAX);
+        for (bytes, windows) in [
+            (0, 1),
+            (256 * MIB - 1, 1),
+            (256 * MIB, 2),
+            (u64::MAX, usize::from(UNLIMITED)),
+        ] {
+            assert_eq!(
+                cap(bytes).job_limit(false, bytes),
+                windows * crate::scan::BATCH
+            );
+        }
+        let tiny = crate::scan::SMALL_BATCH;
+        for (extra, count) in [
+            (0, 1),
+            (32 * MIB - 1, 1),
+            (32 * MIB, 2),
+            (32 * MIB + 1, 2),
+            (992 * MIB - 1, 31),
+            (992 * MIB, 32),
+            (992 * MIB + 1, 32),
+            (416 * MIB, 14),
+            (2016 * MIB - 1, 63),
+            (2016 * MIB, 64),
+            (2016 * MIB + 1, 64),
+        ] {
+            let bytes = 128 * MIB + extra;
+            assert_eq!(cap(bytes).job_limit(true, bytes), count * tiny);
+        }
+        assert_eq!(
+            cap(u64::MAX).job_limit(true, u64::MAX),
+            crate::scan::BATCH * usize::from(UNLIMITED)
+        );
+    }
+
+    #[test]
+    fn local_direct_copies_stay_within_memory_and_task_limits() {
+        for workers in 2..=8 {
+            let at = (workers + 1) * 32 * MIB;
+            for (bytes, expected) in [(at - 1, workers - 1), (at, workers), (at + 1, workers)] {
+                let cap = Capacity::estimate(bytes, u64::MAX);
+                assert_eq!(cap.direct_workers(bytes), expected as usize);
+                assert_eq!(Capacity::estimate(bytes, 24).direct_workers(bytes), 1);
+            }
+        }
+        let room = Capacity::estimate(4096 * MIB, u64::MAX);
+        assert_eq!(room.direct_workers(4096 * MIB), room.workers());
+        assert_eq!(
+            Capacity::default().direct_workers(u64::MAX),
+            usize::from(UNLIMITED)
+        );
+    }
 
     #[test]
     fn one_worker_can_use_smaller_buffers_on_either_end() {
