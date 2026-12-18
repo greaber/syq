@@ -88,6 +88,8 @@ pub(crate) struct CachedFile {
     declared: Option<u64>,
     source_extents: crate::sparse::SourceExtents,
     dense_holes: OnceLock<crate::sparse::HoleWrite>,
+    #[cfg(target_os = "linux")]
+    stage_fs: OnceLock<Option<u32>>,
 }
 
 impl CachedFile {
@@ -100,6 +102,8 @@ impl CachedFile {
             declared: None,
             source_extents: Default::default(),
             dense_holes: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            stage_fs: OnceLock::new(),
         }
     }
 
@@ -174,12 +178,12 @@ impl CachedFile {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn is_xfs(&self) -> bool {
-        matches!(
-            self.dense_holes
-                .get_or_init(|| crate::sparse::HoleWrite::dense(&self.file)),
-            crate::sparse::HoleWrite::AllocateZeros { xfs: true }
-        )
+    pub(crate) fn stage_fs(&self) -> Option<u32> {
+        *self.stage_fs.get_or_init(|| {
+            crate::fsops::file_system_of(&self.file)
+                .ok()
+                .map(|fs| fs.magic())
+        })
     }
 
     /// Count the whole range for writeback unless XFS allocated the gaps first.

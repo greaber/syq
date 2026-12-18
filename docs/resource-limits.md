@@ -88,9 +88,9 @@ and the filesystem's own records can use substantial memory on large
 trees. Some options, including preserving hard links, require keeping
 the full plan.
 
-On the same ZFS filesystem, automatic copies can use more workers for
-direct file copies than for transfers that need data buffers. The worker
-ceiling you set still applies.
+When copying within one ZFS or Linux OverlayFS filesystem, syq can
+automatically use more workers for direct copies than for transfers that
+need data buffers. A worker count or ceiling you set still applies.
 
 On Linux with glibc, syq can also share allocation arenas between threads
 and return large buffers to the system sooner. This can save memory even
@@ -98,17 +98,26 @@ with fixed worker counts or transfer sizes. Sharing arenas or allocating
 buffers again can cost time. Each process keeps the settings it chose at
 startup, including a long-running receiver.
 
-On Linux, a receiver that starts with little memory can ask XFS to write
-temporary files to disk sooner and sometimes wait for those writes. This
-applies when creating or replacing files, even with fixed worker counts
-or transfer sizes. It excludes sparse output and in-place writes.
+On Linux, data waiting to be written to disk uses memory.
+If a copy gets ahead of the disk, that data can use up the receiver's
+memory allowance even when syq itself uses very little. On XFS, ext2,
+ext3, ext4, Btrfs, NFS and OverlayFS, syq can ask Linux to write temporary
+files sooner and wait for writes as available memory falls. This applies
+to new files and replacements, even with fixed worker counts or transfer
+sizes. It excludes sparse output and in-place writes. NFS copies handled
+by the server do not need to buffer file data on the client.
 
-Writing sooner can keep unwritten data from exhausting memory. It can
-also make a copy take longer to return, especially on slow storage. It
-does not guarantee that data is durable when the copy ends.
+Linux can use spare memory to cache files it has read. When estimating
+how much room remains for writes, syq counts some of that cache as
+available if Linux can discard it without writing it first. A high
+memory reading alone can include this cache.
 
-Syq estimates available resources at startup. Other jobs can use the same
-memory, and even a single worker can run out.
+On slow storage, waiting for writes can delay the end of a copy. It
+does not guarantee that the data will survive a power failure.
+
+Syq estimates available resources at startup and checks memory again
+while writing when it can. Other jobs can use the same memory, and even
+a single worker can run out.
 
 Use `workers` for filesystem copies and the S3 keys for S3 copies. S3 ceilings
 are nested: object and per-object part counts also share the request ceiling.

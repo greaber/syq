@@ -194,6 +194,14 @@ impl SmallStage {
     }
 }
 
+/// A short write without a cache hint may need to wait for the other
+/// files in this group to start writeback before it is published.
+pub(super) enum GroupWrite {
+    Complete,
+    #[cfg(target_os = "linux")]
+    Small(writeback::Target),
+}
+
 /// Keep each connection's network writes independent of other workers.
 fn map_writes<T: Send, R: Send>(
     pool: Option<&rayon::ThreadPool>,
@@ -300,7 +308,7 @@ pub(super) const CLONE_MIN_REUSED: u64 = 1 << 20;
 const PREALLOCATE_MIN_STAGE: u64 = 1 << 20;
 
 /// Bytes of a stage's kernel copy made, and then read back and checked, at
-/// once (`copy_basis_checked`): little enough that what was just copied is
+/// once (`copy_basis` with checking): little enough that what was just copied is
 /// still in the page cache when it is read back.
 #[cfg(target_os = "linux")]
 const CHECKED_COPY_CHUNK: u64 = 4 << 20;
@@ -763,6 +771,19 @@ impl FsOps {
     /// of reused blocks, up to a chunk, is read and checked at once.
     fn assemble(&self, old: Option<&File>, patch: &SmallPatch) -> Result<Vec<u8>> {
         let mut data = Vec::with_capacity(patch.len as usize);
+        self.assemble_into(old, patch, &mut data, |_, _| Ok(()))?;
+        Ok(data)
+    }
+
+    /// The caller can consume and clear the checked prefix as it goes. The
+    /// in-place path retains it all until every block has passed its check.
+    fn assemble_into(
+        &self,
+        old: Option<&File>,
+        patch: &SmallPatch,
+        data: &mut Vec<u8>,
+        mut accept: impl FnMut(u64, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
         let run = chunk_blocks(patch.block);
         let mut taken = 0;
         let mut index = 0;
@@ -776,10 +797,10 @@ impl FsOps {
                         end += 1;
                     }
                     let len = ((end as u64 * patch.block).min(patch.len) - off) as usize;
-                    data.resize(off as usize + len, 0);
-                    let (blocks, expected) = (&mut data[off as usize..], &patch.reuse[index..end]);
+                    let start = data.len();
+                    data.resize(start + len, 0);
+                    let (blocks, expected) = (&mut data[start..], &patch.reuse[index..end]);
                     if !self.holds_blocks(old, off, blocks, patch.block, expected)? {
-                        // Built in memory: nothing was written.
                         return Err(anyhow!("the destination changed after it was compared"));
                     }
                     index = end;
@@ -795,11 +816,12 @@ impl FsOps {
                     index += 1;
                 }
             }
+            accept((index as u64 * patch.block).min(patch.len), data)?;
         }
         if taken != patch.data.len() {
             bail!("patch contents run past the file");
         }
-        Ok(data)
+        Ok(())
     }
 
     /// Whether `file` is exactly as long as a patch's file and every block
@@ -1441,6 +1463,31 @@ impl FsOps {
         if !copied {
             file.set_len(0)?;
             self.preallocate_stage(stage, patch.len)?;
+            #[cfg(target_os = "linux")]
+            if let Some(target) = self.writeback_target(stage) {
+                // Assemble into the private file in bounded pieces. A later
+                // mismatch discards the stage, just like a write failure.
+                let mut stream = target.stream();
+                let mut data = Vec::with_capacity(patch.len.min(HASH_CHUNK_BYTES) as usize);
+                self.assemble_into(Some(&source.old), patch, &mut data, |end, buf| {
+                    let bytes = buf.len() as u64;
+                    if bytes >= HASH_CHUNK_BYTES || end == patch.len {
+                        let offset = end - bytes;
+                        match unobserved {
+                            None => observed_write(&self.operation, file, buf, offset, false),
+                            Some(total) => write_data(file, buf, offset, false).inspect(|()| {
+                                total.fetch_add(bytes, Ordering::Relaxed);
+                            }),
+                        }
+                        .with_context(|| format!("write {}", stage.label.display()))?;
+                        stream.piece(file, bytes, end == patch.len)?;
+                        buf.clear();
+                    }
+                    Ok(())
+                })?;
+                stream.finish(file)?;
+                return Ok(());
+            }
             let data = self.assemble(Some(&source.old), patch)?;
             match unobserved {
                 None => observed_write(&self.operation, file, &data, 0, self.sparse),
@@ -1449,10 +1496,6 @@ impl FsOps {
                 }),
             }
             .with_context(|| format!("write {}", stage.label.display()))?;
-            #[cfg(target_os = "linux")]
-            if !self.sparse {
-                writeback::whole(file, data.len() as u64, stage.created.dev())?;
-            }
             return Ok(());
         }
         #[cfg(test)]
@@ -1478,8 +1521,10 @@ impl FsOps {
         }
         ensure_copy_length(file, patch.len)?;
         #[cfg(target_os = "linux")]
-        if !self.sparse {
-            writeback::whole(file, taken, stage.created.dev())?;
+        if taken != 0 {
+            if let Some(target) = self.writeback_target(stage) {
+                target.whole(file, taken)?;
+            }
         }
         Ok(())
     }
@@ -1491,7 +1536,7 @@ impl FsOps {
     /// intact once the stage holds its copy shows that no one has opened the
     /// file for writing since its comparison read it, so the copy is kept
     /// unread; a stage taken from a file whose lease was refused or broken
-    /// is read back and checked (`copy_basis_checked`). A file without a
+    /// is read back and checked (`copy_basis` with checking). A file without a
     /// guard, on a filesystem where a lease would not show every writer, is
     /// trusted while it keeps the fingerprint it had when compared, as
     /// `integrity-checking.md` describes. A patch to update in place that is
@@ -1509,11 +1554,11 @@ impl FsOps {
                 && if stage.cloned {
                     self.stage_holds_reused(stage, patch)?
                 } else {
-                    self.copy_basis_checked(source, stage)?
+                    self.copy_basis(source, stage, true)?
                 };
             (checked, "checked")
         } else if let Some(lease) = lease {
-            let seeded = stage.cloned || self.copy_basis(source, stage);
+            let seeded = stage.cloned || self.copy_basis(source, stage, false)?;
             let held = lease.intact();
             lease.release();
             match (seeded, held) {
@@ -1527,7 +1572,7 @@ impl FsOps {
             // nothing changed it before or while it was copied, as far as
             // its fingerprint shows.
             (
-                (stage.cloned || self.copy_basis(source, stage)) && unchanged()?,
+                (stage.cloned || self.copy_basis(source, stage, false)?) && unchanged()?,
                 "fingerprint",
             )
         };
@@ -1540,51 +1585,16 @@ impl FsOps {
     /// cloned where the filesystem can, or else copied with
     /// copy_file_range, keeping the file's holes. A stage taking a copy of
     /// a dense file is allocated first, as a partial seeded from one is.
-    /// Only what the new file can reuse is copied: the old file up to the new
-    /// length, rounded up to 64 KiB, which keeps a clone aligned whatever the
-    /// comparison block is.
-    /// False when the file could not be copied so.
-    fn copy_basis(&self, source: &PatchSource<'_>, stage: &SmallStage) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            let reusable = source
-                .patch
-                .len
-                .div_ceil(MIN_HASH_BLOCK_BYTES)
-                .saturating_mul(MIN_HASH_BLOCK_BYTES);
-            super::basis_copy::seed(
-                &source.old,
-                &stage.file,
-                source.basis.len.min(reusable),
-                || {
-                    let old = source.old.metadata()?;
-                    if old.blocks().saturating_mul(512) >= old.len() {
-                        self.preallocate_stage(stage, source.patch.len)?;
-                    }
-                    Ok(())
-                },
-            )
-            .is_ok()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (source, stage);
-            false
-        }
-    }
-
-    /// `copy_basis`, checking each block the patch reuses as the stage holds
-    /// it, read back from the stage. Where the filesystem can, the file is
-    /// cloned, and the clone read back. Otherwise it is copied with
-    /// copy_file_range, keeping its holes, a chunk at a time
-    /// (`CHECKED_COPY_CHUNK`), each chunk read back as soon as it is copied,
-    /// while it is still in the page cache; a server-side copy, as NFS 4.2
-    /// makes, still stays on the server. The copy runs to the file's length
-    /// as compared: if the file has shrunk since, the blocks it no longer
-    /// holds read back as zeros and fail the check. False when the file
-    /// could not be copied so, or the stage does not hold a reused block as
-    /// compared.
-    fn copy_basis_checked(&self, source: &PatchSource<'_>, stage: &SmallStage) -> Result<bool> {
+    /// Try a clone up to the new length, rounded to 64 KiB for alignment.
+    /// On a paced device, copy only reused blocks after a refused clone.
+    /// Leave other whole-file copies intact, including NFS server offload.
+    /// With `check`, read back each chunk while it is still in cache.
+    fn copy_basis(
+        &self,
+        source: &PatchSource<'_>,
+        stage: &SmallStage,
+        check: bool,
+    ) -> Result<bool> {
         #[cfg(target_os = "linux")]
         {
             let patch = source.patch;
@@ -1593,9 +1603,28 @@ impl FsOps {
                 .div_ceil(MIN_HASH_BLOCK_BYTES)
                 .saturating_mul(MIN_HASH_BLOCK_BYTES);
             let len = source.basis.len.min(reusable);
+            let mut stream = self
+                .writeback_target(stage)
+                .and_then(writeback::Target::seed);
+            if !check && stream.is_none() {
+                return Ok(super::basis_copy::seed(
+                    &source.old,
+                    &stage.file,
+                    source.basis.len.min(reusable),
+                    || {
+                        let old = source.old.metadata()?;
+                        if old.blocks().saturating_mul(512) >= old.len() {
+                            self.preallocate_stage(stage, source.patch.len)?;
+                        }
+                        Ok(())
+                    },
+                )
+                .is_ok());
+            }
             #[cfg(test)]
-            {
-                super::basis_copy::SEEDED.set(len);
+            super::basis_copy::SEEDED.set(len);
+            #[cfg(test)]
+            if check {
                 BEFORE_CHECKED_COPY.with_borrow_mut(|hook| {
                     if let Some(hook) = hook {
                         hook()
@@ -1603,7 +1632,11 @@ impl FsOps {
                 });
             }
             if len > 0 && super::basis_copy::try_clone(&source.old, &stage.file, len) {
-                return self.stage_holds_reused(stage, patch);
+                return if check {
+                    self.stage_holds_reused(stage, patch)
+                } else {
+                    Ok(true)
+                };
             }
             let old = source.old.metadata()?;
             if old.blocks().saturating_mul(512) >= old.len() {
@@ -1615,27 +1648,43 @@ impl FsOps {
                 crate::sparse::set_len(&stage.file, patch.len)?;
             }
             let probe = crate::sparse::reliable_extent_map(&source.old, &old);
-            let chunk = (CHECKED_COPY_CHUNK / patch.block).max(1) * patch.block;
-            let mut start = 0;
-            while start < len {
-                let end = start.saturating_add(chunk).min(len);
-                if super::basis_copy::copy_data(&source.old, &stage.file, start, end, probe)
-                    .is_err()
+            let chunk = (CHECKED_COPY_CHUNK / patch.block).max(1) as usize;
+            let mut first = 0;
+            while first < patch.reuse.len() {
+                if stream.is_some() && patch.reuse[first].is_none() {
+                    first += 1;
+                    continue;
+                }
+                let mut last = (first + chunk).min(patch.reuse.len());
+                if stream.is_some() {
+                    if let Some(skip) = patch.reuse[first..last].iter().position(Option::is_none) {
+                        last = first + skip;
+                    }
+                }
+                let start = first as u64 * patch.block;
+                let end = (last as u64 * patch.block).min(len);
+                if start < end
+                    && super::basis_copy::copy_data(&source.old, &stage.file, start, end, probe)
+                        .is_err()
                 {
                     return Ok(false);
                 }
-                let blocks = (start / patch.block) as usize
-                    ..(end.div_ceil(patch.block) as usize).min(patch.reuse.len());
-                if !self.holds_reused_between(&stage.file, patch, blocks)? {
+                if check && !self.holds_reused_between(&stage.file, patch, first..last)? {
                     return Ok(false);
                 }
-                start = end;
+                if let Some(s) = stream.as_mut().filter(|_| start < end) {
+                    s.piece(&stage.file, end - start, false)?;
+                }
+                first = last;
+            }
+            if let Some(mut s) = stream {
+                s.finish(&stage.file)?;
             }
             Ok(true)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (source, stage);
+            let _ = (source, stage, check);
             Ok(false)
         }
     }
@@ -1689,6 +1738,14 @@ impl FsOps {
             index = end;
         }
         Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn writeback_target(&self, stage: &SmallStage) -> Option<writeback::Target> {
+        if self.sparse {
+            return None;
+        }
+        writeback::Target::on_file(&stage.file, stage.created.dev())
     }
 
     /// Allocate a stage of `len` bytes before it is written, as a
@@ -1943,7 +2000,7 @@ impl FsOps {
                     .as_ref()
             })
             .flatten();
-        let written: Vec<Result<()>> = if network {
+        let written: Vec<Result<GroupWrite>> = if network {
             let writing = self
                 .operation
                 .span(crate::transfer_observations::Stage::DestinationWrite);
@@ -1964,8 +2021,16 @@ impl FsOps {
         };
         let mut written = written.into_iter();
         stages.retain(
-            |(index, _)| match written.next().expect("one result per stage") {
-                Ok(()) => true,
+            |(index, _stage)| match written.next().expect("one result per stage") {
+                Ok(GroupWrite::Complete) => true,
+                #[cfg(target_os = "linux")]
+                Ok(GroupWrite::Small(target)) => match target.finish_group(&_stage.file) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        results[*index] = Err(wire_error(&error.into()));
+                        false
+                    }
+                },
                 Err(error) => {
                     results[*index] = Err(wire_error(&error));
                     false
@@ -2212,18 +2277,19 @@ impl FsOps {
         source: Option<&PatchSource<'_>>,
         stage: &SmallStage,
         unobserved: Option<&AtomicU64>,
-    ) -> Result<()> {
+    ) -> Result<GroupWrite> {
         #[cfg(debug_assertions)]
         test_race_barrier(
             "SYQ_TEST_SMALL_STAGE_READY_FILE",
             "SYQ_TEST_SMALL_STAGE_CONTINUE_FILE",
             "small-file stage before data",
         )?;
-        if let Some(source) = source {
+        let group = if let Some(source) = source {
             self.write_patch_stage(source, stage, unobserved)?;
+            GroupWrite::Complete
         } else {
-            self.write_small_contents(stage, &put.data, unobserved)?;
-        }
+            self.write_small_contents(stage, &put.data, unobserved)?
+        };
         stage.prepare_publication(&put.meta, put.flags)?;
         // A new name published by a hard link has its permission check
         // done here, on the writing thread, rather than under the
@@ -2237,7 +2303,7 @@ impl FsOps {
         {
             crate::rooted::Root::prepare_link_from(&stage.file);
         }
-        Ok(())
+        Ok(group)
     }
 
     pub(super) fn write_small_contents(
@@ -2245,20 +2311,51 @@ impl FsOps {
         stage: &SmallStage,
         data: &[u8],
         unobserved: Option<&AtomicU64>,
-    ) -> Result<()> {
+    ) -> Result<GroupWrite> {
         self.preallocate_stage(stage, data.len() as u64)?;
-        match unobserved {
-            None => observed_write(&self.operation, &stage.file, data, 0, self.sparse),
-            Some(bytes) => write_data(&stage.file, data, 0, self.sparse).inspect(|()| {
-                bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-            }),
-        }
-        .with_context(|| format!("write {}", stage.label.display()))?;
         #[cfg(target_os = "linux")]
-        if !self.sparse {
-            writeback::whole(&stage.file, data.len() as u64, stage.created.dev())?;
+        let target = if data.is_empty() {
+            None
+        } else {
+            self.writeback_target(stage)
+        };
+        let writing = unobserved.is_none().then(|| {
+            self.operation
+                .span(crate::transfer_observations::Stage::DestinationWrite)
+        });
+        #[cfg(target_os = "linux")]
+        let buffered = target.is_some_and(|target| target.budget_small(data.len()));
+        #[cfg(target_os = "linux")]
+        let hinted = match target {
+            Some(target) if writeback::small(data.len()) && !buffered => target
+                .write_small(&stage.file, data)
+                .with_context(|| format!("write {}", stage.label.display()))?,
+            _ => false,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let hinted = false;
+        if !hinted {
+            write_data(&stage.file, data, 0, self.sparse)
+                .with_context(|| format!("write {}", stage.label.display()))?;
         }
-        Ok(())
+        let bytes = data.len() as u64;
+        if let Some(writing) = writing {
+            writing.bytes(bytes);
+        } else if let Some(total) = unobserved {
+            total.fetch_add(bytes, Ordering::Relaxed);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(target) = target.filter(|_| !hinted) {
+            if buffered {
+                target.next_small(&stage.file, bytes)?;
+                return Ok(GroupWrite::Complete);
+            }
+            target.whole(&stage.file, bytes)?;
+            if writeback::small(data.len()) {
+                return Ok(GroupWrite::Small(target));
+            }
+        }
+        Ok(GroupWrite::Complete)
     }
 
     /// Publication re-resolves both names from the root and checks the staged

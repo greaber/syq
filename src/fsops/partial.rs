@@ -1441,7 +1441,7 @@ impl FsOps {
                     }
                 } else {
                     let donor = input.metadata()?;
-                    super::basis_copy::seed(input, &output, len, || {
+                    super::basis_copy::seed_stage(input, &output, len, !self.sparse, || {
                         // Preserve sparse extents and successful clones. Dense
                         // donors still reserve capacity before copying begins.
                         if donor.blocks().saturating_mul(512) >= donor.len() {
@@ -1976,6 +1976,18 @@ impl FsOps {
             record_test_event("SYQ_TEST_COPY_LOCAL_CLONES", format_args!("clone {size}"))?;
         }
         userspace_fallback |= self.sparse && !cloned;
+        // Keep server-side copies and successful clones intact. A buffered
+        // local copy can consume just as much cache as a remote write.
+        let mut pace = if inplace
+            || self.sparse
+            || cloned
+            || destination_fs.synchronous
+            || (source_fs.network && destination_fs.network)
+        {
+            None
+        } else {
+            writeback::Local::new(destination_fs.file_system_type)
+        };
         let preparation = &mut self.read_ahead;
         let mut read_ahead = (local_read_ahead && !cloned).then(|| preparation.range(&s, 0..size));
         let mut source_offset: libc::off64_t = 0;
@@ -1991,7 +2003,7 @@ impl FsOps {
                     &mut source_offset,
                     d.as_raw_fd(),
                     &mut destination_offset,
-                    if read_ahead.is_some() {
+                    if read_ahead.is_some() || pace.is_some() {
                         remaining.min(crate::read_ahead::BLOCK) as usize
                     } else {
                         // Preserve server-side copy offload as one operation.
@@ -2049,6 +2061,9 @@ impl FsOps {
                 bail!("source shortened while copying {}", source_label.display());
             }
             remaining -= n as u64;
+            if let Some(p) = pace.as_mut() {
+                p.advance(&d, n as u64, remaining == 0)?;
+            }
             progress.advance(size - remaining)?;
             if let Some(read_ahead) = &mut read_ahead {
                 let prepare = if read_ahead.needs_observation() {
@@ -2073,6 +2088,12 @@ impl FsOps {
         drop(read_ahead);
 
         if userspace_fallback {
+            // The fallback copies from the beginning even if the kernel
+            // already copied a prefix.
+            if let Some(p) = pace.take() {
+                p.finish(&d)?;
+                pace = writeback::Local::new(destination_fs.file_system_type);
+            }
             let mut prepared = preparation.range(&s, 0..size);
             let mut source = &s;
             let mut destination = &d;
@@ -2102,6 +2123,9 @@ impl FsOps {
                     destination.write_all(&buffer[..n])
                 }
                 .with_context(|| format!("write {}", target_label.display()))?;
+                if let Some(p) = pace.as_mut() {
+                    p.advance(&d, n as u64, remaining == n as u64)?;
+                }
                 progress.advance(size - remaining + n as u64)?;
                 #[cfg(debug_assertions)]
                 if remaining == size {
@@ -2120,6 +2144,9 @@ impl FsOps {
             }
             drop(prepared);
             ensure_copy_length(&d, size)?;
+        }
+        if let Some(p) = pace {
+            p.finish(&d)?;
         }
         if inplace {
             // Creation can return a writable descriptor for a read-only mode.

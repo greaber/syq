@@ -313,7 +313,7 @@ impl FsOps {
         // Keep a resumable file's length at its received prefix. A new
         // exclusive stage already starts empty.
         #[cfg(target_os = "linux")]
-        if resumable || (!self.sparse && writeback::enabled()) {
+        if resumable || !self.sparse {
             let key = file_system_key(&stage.file, stage.created.dev());
             let traits = file_system_traits(&stage.file, key);
             if resumable {

@@ -34,6 +34,16 @@ pub(super) fn seed(
     len: u64,
     prepare_copy: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    seed_stage(input, output, len, false, prepare_copy)
+}
+
+pub(super) fn seed_stage(
+    input: &File,
+    output: &File,
+    len: u64,
+    dense_stage: bool,
+    prepare_copy: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let metadata = input.metadata()?;
     let len = len.min(metadata.len());
     #[cfg(all(test, target_os = "linux"))]
@@ -46,13 +56,36 @@ pub(super) fn seed(
         return Ok(());
     }
     prepare_copy()?;
-    copy_data(
-        input,
-        output,
-        0,
-        len,
-        crate::sparse::reliable_extent_map(input, &metadata),
-    )
+    let probe = crate::sparse::reliable_extent_map(input, &metadata);
+    #[cfg(target_os = "linux")]
+    let stream = if dense_stage {
+        super::writeback::Target::on_file(
+            output,
+            std::os::unix::fs::MetadataExt::dev(&output.metadata()?),
+        )
+        .and_then(super::writeback::Target::seed)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(mut pending) = stream {
+        // A previous partial may supply nearly the whole file. Bound its
+        // copied data too, without walking a large hole in fixed steps.
+        for_data(input, 0, len, probe, |copy, mut start, end| {
+            while start < end {
+                let next = end.min(start.saturating_add(super::writeback::INTERVAL));
+                copy(input, output, start, next)?;
+                pending.piece(output, next - start, false)?;
+                start = next;
+            }
+            Ok(())
+        })?;
+        pending.finish(output)?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dense_stage;
+    copy_data(input, output, 0, len, probe)
 }
 
 /// Copy the data of `input` between `start` and `end` into `output` at the
@@ -64,8 +97,22 @@ pub(super) fn copy_data(
     end: u64,
     probe: bool,
 ) -> anyhow::Result<()> {
+    for_data(input, start, end, probe, |copy, start, end| {
+        copy(input, output, start, end)
+    })
+}
+
+type CopyRun = fn(&File, &File, u64, u64) -> io::Result<()>;
+
+fn for_data(
+    input: &File,
+    start: u64,
+    end: u64,
+    probe: bool,
+    mut run: impl FnMut(CopyRun, u64, u64) -> io::Result<()>,
+) -> anyhow::Result<()> {
     if !probe {
-        return buffered(input, output, start, end).map_err(Into::into);
+        return run(buffered, start, end).map_err(Into::into);
     }
     // Whole-file copy_file_range can materialize holes on ext4. Discover data
     // extents first; filesystems without SEEK_DATA use bounded sparse writes.
@@ -76,7 +123,7 @@ pub(super) fn copy_data(
             Ok(data) => data.min(len),
             Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
             Err(e) if crate::sparse::extent_unsupported(&e) => {
-                return buffered(input, output, off, len).map_err(Into::into)
+                return run(buffered, off, len).map_err(Into::into)
             }
             Err(e) => return Err(e.into()),
         };
@@ -89,14 +136,14 @@ pub(super) fn copy_data(
             // obtained from the source after the staged file is compared.
             Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
             Err(e) if crate::sparse::extent_unsupported(&e) => {
-                return buffered(input, output, off, len).map_err(Into::into)
+                return run(buffered, off, len).map_err(Into::into)
             }
             Err(e) => return Err(e.into()),
         };
         if data < off || end <= data {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid donor extent").into());
         }
-        copy_extent(input, output, data, end)?;
+        run(copy_extent, data, end)?;
         off = end;
     }
     Ok(())
