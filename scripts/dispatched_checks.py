@@ -235,4 +235,7 @@ def result_lines(results, active):
     lines += [f"  {labels.get(run.get('status'), run.get('status') or 'unknown'):<8} "
               f"{run['workflow']} at {(run.get('headSha') or '')[:7]}  {run.get('url')}"
               for run in active]
+    if active and not any(unresolved(entry) for entry in ordered):
+        lines.append("  Pending runs alone do not block dispatched-checks. "
+                     "Verify the required status on the reviewed head.")
     return lines or ["  none"]

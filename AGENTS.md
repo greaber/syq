@@ -58,7 +58,7 @@ This repo is public: keep account IDs, credential paths, private infrastructure 
 
 ## Performance evidence
 
-Record CPU time (user + sys) and exact peak memory per process alongside elapsed time vs baseline, and follow `.claude/skills/syq-benchmark/SKILL.md` for benchmarks, performance claims, or copy/I/O path replacements.
+Record CPU time (user + sys) and exact peak memory per process alongside elapsed time vs baseline. Follow `.claude/skills/syq-benchmark/SKILL.md` for benchmarks, performance claims and copy/I/O path replacements. Split long campaigns into bounded questions with brief handoffs while jobs continue.
 
 ## Operational hygiene
 
@@ -77,7 +77,7 @@ Record CPU time (user + sys) and exact peak memory per process alongside elapsed
   - Code, tooling, tests, or executable docs: run `scripts/run-tooling-tests.py --quick` once on the final relevant changes (reuse when later edits can't affect it).
   - Shell scripts: run ShellCheck on changed scripts.
   - After syncing with `master`, rebuild (and rerun focused tests if conflicts touched code). Commit intended generated changes before reporting the SHA.
-- **CI, heavy suites, and gates:** Pull requests do not auto-run tests; failed dispatched checks block merge via `dispatched-checks`. Dispatch heavy/platform suites via `gh workflow run` without waiting before replying or merging (don't have subagents run slow suites):
+- **CI, heavy suites, and gates:** Push checkpoints freely. Dispatch applicable heavy suites via `gh workflow run` once the change settles, then repeat only affected coverage. Before merge, verify the required `dispatched-checks` status on the reviewed head. Unresolved failures block it. Pending suites alone do not delay review, handoff or merge. Keep slow suites with the coordinator.
   - `suites=rust` for substantial runtime changes (instead of running clippy and every target locally);
   - `suites='real-ssh s3'` when scenarios exercise them—including copy planning, expressions, directory creation, or restricted receivers even when no SSH/S3 code changed (iterate locally with `scripts/test-real-ssh.py` / `scripts/test-s3.py`);
   - `macos.yml` only for platform-sensitive changes (platform-differing paths, filesystem/process behavior, packaging).

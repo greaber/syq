@@ -10,16 +10,32 @@ skill holds the commands and their details.
 
 ## Dispatching suites
 
+Push checkpoints as useful and start review alongside focused checks. An
+ordinary PR push refreshes the `dispatched-checks` status. It does not launch
+the expensive suites.
+
+1. Select coverage from the whole change using `AGENTS.md`. When the relevant
+   code settles, dispatch each needed suite once on the pushed branch. If
+   review fixes are already in flight, finish those first.
+2. Before another dispatch, check `scripts/branch-status.py` and compare
+   the tested revision with the new head. Reuse an applicable pass or
+   in-flight run for unchanged behavior. Repeat affected coverage for
+   changes to code, fixtures or build inputs, and cover new scenarios.
+   A retry in progress leaves an earlier failure in effect.
+3. Before merging, recheck branch status and the required GitHub gate at
+   the reviewed head. Once all required checks, reviews and approvals are
+   satisfied, report any pending suites and proceed. Avoid waiting on the
+   entire check list or setting a watcher solely for those suites. Honor
+   explicit requests to wait and separate release certification rules.
+
 ```bash
 gh workflow run ci.yml --ref <task-branch> -f suites='real-ssh s3'
 ```
 
-`suites` takes the names listed in `SUITES` in `scripts/ci-scope.py`. Report
-such checks as running in your reply; GitHub keeps their results, so the pull
-request needs no update when they finish. They keep running if the pull
-request merges. A later run with the same `suites` value on the branch cancels
-the earlier run of those jobs, so dispatch once the change has settled rather
-than after every commit. A check is a job name, and a combined selection names
+`suites` takes the names listed in `SUITES` in `scripts/ci-scope.py`. Runs
+continue after merge and GitHub keeps the results. A later run with the
+same `suites` value on the branch cancels the earlier run of those jobs.
+A check is a job name, and a combined selection names
 the `rust` job after all its parts, so to clear a failed check, dispatch the
 same `suites` value again or rerun the failed run.
 
