@@ -194,14 +194,6 @@ impl SmallStage {
     }
 }
 
-/// A short write without a cache hint may need to wait for the other
-/// files in this group to start writeback before it is published.
-pub(super) enum GroupWrite {
-    Complete,
-    #[cfg(target_os = "linux")]
-    Small(writeback::Target),
-}
-
 /// Keep each connection's network writes independent of other workers.
 fn map_writes<T: Send, R: Send>(
     pool: Option<&rayon::ThreadPool>,
@@ -1996,7 +1988,7 @@ impl FsOps {
                     .as_ref()
             })
             .flatten();
-        let written: Vec<Result<GroupWrite>> = if network {
+        let written: Vec<Result<()>> = if network {
             let writing = self
                 .operation
                 .span(crate::transfer_observations::Stage::DestinationWrite);
@@ -2017,16 +2009,8 @@ impl FsOps {
         };
         let mut written = written.into_iter();
         stages.retain(
-            |(index, _stage)| match written.next().expect("one result per stage") {
-                Ok(GroupWrite::Complete) => true,
-                #[cfg(target_os = "linux")]
-                Ok(GroupWrite::Small(target)) => match target.finish_group(&_stage.file) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        results[*index] = Err(wire_error(&error.into()));
-                        false
-                    }
-                },
+            |(index, _)| match written.next().expect("one result per stage") {
+                Ok(()) => true,
                 Err(error) => {
                     results[*index] = Err(wire_error(&error));
                     false
@@ -2273,19 +2257,18 @@ impl FsOps {
         source: Option<&PatchSource<'_>>,
         stage: &SmallStage,
         unobserved: Option<&AtomicU64>,
-    ) -> Result<GroupWrite> {
+    ) -> Result<()> {
         #[cfg(debug_assertions)]
         test_race_barrier(
             "SYQ_TEST_SMALL_STAGE_READY_FILE",
             "SYQ_TEST_SMALL_STAGE_CONTINUE_FILE",
             "small-file stage before data",
         )?;
-        let group = if let Some(source) = source {
+        if let Some(source) = source {
             self.write_patch_stage(source, stage, unobserved)?;
-            GroupWrite::Complete
         } else {
-            self.write_small_contents(stage, &put.data, unobserved)?
-        };
+            self.write_small_contents(stage, &put.data, unobserved)?;
+        }
         stage.prepare_publication(&put.meta, put.flags)?;
         // A new name published by a hard link has its permission check
         // done here, on the writing thread, rather than under the
@@ -2299,7 +2282,7 @@ impl FsOps {
         {
             crate::rooted::Root::prepare_link_from(&stage.file);
         }
-        Ok(group)
+        Ok(())
     }
 
     pub(super) fn write_small_contents(
@@ -2307,7 +2290,7 @@ impl FsOps {
         stage: &SmallStage,
         data: &[u8],
         unobserved: Option<&AtomicU64>,
-    ) -> Result<GroupWrite> {
+    ) -> Result<()> {
         self.preallocate_stage(stage, data.len() as u64)?;
         #[cfg(target_os = "linux")]
         let target = if data.is_empty() {
@@ -2344,14 +2327,11 @@ impl FsOps {
         if let Some(target) = target.filter(|_| !hinted) {
             if buffered {
                 target.next_small(&stage.file, bytes)?;
-                return Ok(GroupWrite::Complete);
-            }
-            target.whole(&stage.file, bytes)?;
-            if writeback::small(data.len()) {
-                return Ok(GroupWrite::Small(target));
+            } else {
+                target.whole(&stage.file, bytes)?;
             }
         }
-        Ok(GroupWrite::Complete)
+        Ok(())
     }
 
     /// Publication re-resolves both names from the root and checks the staged

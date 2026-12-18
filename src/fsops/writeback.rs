@@ -111,6 +111,32 @@ impl Budget {
         }
     }
 
+    // A full cache of clean input can leave the estimate permanently below
+    // the wait threshold. With two more samples' worth of space, hold off
+    // until the backlog itself reaches a share of the remaining room.
+    // Conversely, a worker starting partway through a copy can already be
+    // sharing a substantial backlog with the workers that got there first.
+    fn feedback(
+        &self,
+        previous: Pace,
+        free: Option<u64>,
+        pending: Option<u64>,
+        written: u64,
+    ) -> Pace {
+        let Some((room, dirty)) = free.zip(pending) else {
+            return self.pace(previous, free, written);
+        };
+        if room > 2 * self.stride && dirty < room / 8 {
+            return Pace::Off;
+        }
+        let total = room.saturating_add(dirty);
+        if total > self.initial {
+            Self::new(total).pace(previous, free, written)
+        } else {
+            self.pace(previous, free, written)
+        }
+    }
+
     fn pace(&self, previous: Pace, free: Option<u64>, written: u64) -> Pace {
         let Some(free) = free else {
             // A confined helper may have only the startup estimate.
@@ -140,7 +166,8 @@ fn budget() -> &'static Budget {
 }
 
 // OverlayFS needs a whole-file wait. Use it only once half the
-// initial space has gone, or if we cannot read the counters anymore.
+// initial space has gone, when pending writes rival the space left,
+// or if we cannot read the counters anymore.
 static LOW_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BUFFER_UP_TO: AtomicU64 = AtomicU64::new(SMALL);
 static LEVEL: AtomicU8 = AtomicU8::new(Pace::Off as u8);
@@ -166,8 +193,13 @@ fn sample(bytes: u64) -> Pace {
         if let Ok(_guard) = SAMPLING.try_lock() {
             let (remaining, pending) =
                 Capacity::write_memory(b.submit_at + b.margin, b.cache_allowance());
-            LOW_ROOM.store(remaining.is_none_or(|left| left <= b.initial / 2), Relaxed);
-            let level = b.pace(current(), remaining, total);
+            LOW_ROOM.store(
+                remaining.is_none_or(|left| {
+                    left <= b.initial / 2 || pending.is_some_and(|dirty| dirty >= left)
+                }),
+                Relaxed,
+            );
+            let level = b.feedback(current(), remaining, pending, total);
             BUFFER_UP_TO.store(b.buffered_limit(level, pending), Relaxed);
             LEVEL.store(level as u8, Relaxed);
             return level;
@@ -190,13 +222,15 @@ fn request(before: u64, bytes: u64, piece: Piece, level: Pace, allowance: u64) -
     let due = before / INTERVAL != after / INTERVAL;
     let submit = match piece {
         Piece::Stream => true,
-        Piece::Whole => after > allowance,
+        Piece::Whole => after > allowance || (due && level == Pace::Wait),
         Piece::End => due || after > allowance,
         Piece::Range | Piece::Hinted => due,
     };
     if bytes == 0 || !submit {
         Pace::Off
-    } else if level == Pace::Wait && !due && bytes < SMALL {
+    } else if level == Pace::Wait && !due {
+        // Start these writes, but avoid forcing a journal commit (or
+        // waiting for an NFS reply) once per file on a slow destination.
         Pace::Submit
     } else {
         level
@@ -342,15 +376,6 @@ pub(super) fn small(bytes: usize) -> bool {
 }
 
 impl Target {
-    /// A large group of small files needs backpressure too. Keep this as a
-    /// separate pass so the filesystem can combine adjacent writes.
-    pub(super) fn finish_group(self, file: &File) -> io::Result<()> {
-        if current() == Pace::Wait {
-            self.flush(file, Pace::Wait)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn budget_small(self, bytes: usize) -> bool {
         small(bytes)
             && match self {
@@ -364,8 +389,12 @@ impl Target {
     // file metadata along with their pages. When the receiver has little
     // room, wait on one file per interval, never the entire filesystem.
     pub(super) fn next_small(self, file: &File, bytes: u64) -> io::Result<()> {
-        if account(bytes, Piece::Hinted) == Pace::Wait && bytes <= page_size() {
-            optional(file.sync_data())?;
+        if account(bytes, Piece::Hinted) == Pace::Wait {
+            if bytes <= page_size() {
+                optional(file.sync_data())?;
+            } else {
+                self.flush(file, Pace::Wait)?;
+            }
         }
         Ok(())
     }
@@ -589,6 +618,37 @@ mod tests {
     }
 
     #[test]
+    fn clean_cache_releases_waits_and_late_writers_see_existing_pressure() {
+        for initial in [128, 512, 4096, 65536] {
+            let b = Budget::new(initial * MIB);
+            let room = b.cache_allowance();
+            assert!(room > 2 * b.stride);
+            assert_eq!(b.feedback(Pace::Wait, Some(room), Some(0), 0), Pace::Off);
+            assert_eq!(
+                b.feedback(Pace::Wait, Some(room), Some(room / 8 - 1), 0),
+                Pace::Off
+            );
+            assert_eq!(
+                b.feedback(Pace::Off, Some(room), Some(room / 8), 0),
+                Pace::Wait
+            );
+            assert_eq!(
+                b.feedback(Pace::Off, Some(2 * b.stride), Some(0), 0),
+                Pace::Wait
+            );
+        }
+        let late = Budget::new(64 * MIB);
+        assert_eq!(
+            late.feedback(Pace::Off, Some(96 * MIB), Some(224 * MIB), 0),
+            Pace::Wait
+        );
+        assert_eq!(
+            late.feedback(Pace::Wait, Some(96 * MIB), Some(MIB), 0),
+            Pace::Off
+        );
+    }
+
+    #[test]
     fn pressure_depends_on_available_space_and_relaxes_after_recovery() {
         let small = Budget::new(160 * MIB);
         assert_eq!((small.submit_at, small.wait_at), (140 * MIB, 120 * MIB));
@@ -624,12 +684,15 @@ mod tests {
         assert_eq!(allowance, 16 * MIB);
         assert_eq!(Budget::new(32 * MIB).allowance, 8 * MIB);
         let whole = |pos, n| request(pos, n, Piece::Whole, Pace::Wait, allowance);
-        assert_eq!(whole(0, allowance - 1), Pace::Off);
-        assert_eq!(whole(allowance - 1, 1), Pace::Off);
+        assert_eq!(whole(0, INTERVAL - 1), Pace::Off);
+        assert_eq!(whole(0, allowance - 1), Pace::Wait);
+        assert_eq!(whole(allowance - 1, 1), Pace::Wait);
         assert_eq!(whole(allowance, 1), Pace::Submit);
         assert_eq!(whole(allowance, u64::MAX), Pace::Wait);
         assert_eq!(whole(allowance, SMALL - 1), Pace::Submit);
-        assert_eq!(whole(allowance, SMALL), Pace::Wait);
+        assert_eq!(whole(allowance, SMALL), Pace::Submit);
+        assert_eq!(whole(allowance, INTERVAL - 1), Pace::Submit);
+        assert_eq!(whole(allowance, INTERVAL), Pace::Wait);
         for action in [Pace::Off, Pace::Submit, Pace::Wait] {
             for piece in [Piece::Range, Piece::Hinted] {
                 assert_eq!(
@@ -654,6 +717,18 @@ mod tests {
         assert_eq!(account(MIB), Pace::Off);
         assert_eq!(account(2 * MIB), Pace::Submit);
         assert!(matches!(range_piece(None, initial, 2 * MIB), Piece::Range));
+    }
+
+    #[test]
+    fn each_batch_path_shares_waits_across_files_of_different_sizes() {
+        for piece in [Piece::Stream, Piece::Whole, Piece::End, Piece::Hinted] {
+            for size in [4096, SMALL, MIB, 4 * MIB] {
+                let waits = (0..4 * INTERVAL / size)
+                    .filter(|i| request(i * size, size, piece, Pace::Wait, 16 * MIB) == Pace::Wait)
+                    .count();
+                assert_eq!(waits, 4);
+            }
+        }
     }
 
     #[test]

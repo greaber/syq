@@ -533,16 +533,13 @@ mod linux {
         (host.as_deref().and_then(available), hierarchy)
     }
 
-    // Reuse the controller paths and limits for this receiver. Reading
-    // memory.stat and walking the mount table for each sample can take
-    // longer than writing the data. Never retain an open descriptor.
-    fn controllers(hierarchy: Option<(PathBuf, PathBuf)>) -> Vec<(PathBuf, u64)> {
+    // Reuse the paths, but read the limits again. A container's allowance
+    // can change while a receiver is running. Keep no open descriptors.
+    fn controllers(hierarchy: Option<(PathBuf, PathBuf)>) -> Vec<PathBuf> {
         let mut files = Vec::new();
         if let Some((leaf, mount)) = hierarchy {
             for dir in leaf.ancestors() {
-                if let Some(limit) = memory_ceiling(dir) {
-                    files.push((dir.join("memory.current"), limit));
-                }
+                files.push(dir.to_owned());
                 if dir == mount {
                     break;
                 }
@@ -552,20 +549,22 @@ mod linux {
     }
 
     fn sample(
-        files: &[(PathBuf, u64)],
+        files: &[PathBuf],
         meminfo: &str,
         inspect_at: u64,
         max_cache: u64,
     ) -> (Option<u64>, Option<u64>) {
         // A parent or the host can have less room than a narrower limit.
         // Use the backlog from the same counter set as the free space.
-        let groups = files.iter().filter_map(|(file, limit)| {
-            let used = number(file)?;
+        let groups = files.iter().filter_map(|dir| {
+            let limit = memory_ceiling(dir)?;
+            let used = number(&dir.join("memory.current"))?;
             let raw = limit.saturating_sub(used);
-            if raw > inspect_at {
+            // Even if all the usage is dirty, there is little backlog.
+            if raw > inspect_at && used < raw / 8 {
                 return Some((raw, None));
             }
-            let stat = fs::read_to_string(file.with_file_name("memory.stat")).unwrap_or_default();
+            let stat = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
             let pending = field(&stat, "file_dirty")
                 .zip(field(&stat, "file_writeback"))
                 .and_then(|(dirty, writing)| dirty.checked_add(writing));
@@ -585,15 +584,14 @@ mod linux {
             (free, pending)
         });
         match groups.chain(host).min_by_key(|&(free, _)| free) {
-            Some((free, pending)) if free <= inspect_at => (Some(free), pending),
-            Some((free, _)) => (Some(free), None),
+            Some((free, pending)) => (Some(free), pending),
             None => (None, None),
         }
     }
 
     pub(super) fn write_memory(inspect_at: u64, max_cache: u64) -> (Option<u64>, Option<u64>) {
-        static LIMITS: std::sync::OnceLock<Vec<(PathBuf, u64)>> = std::sync::OnceLock::new();
-        let files = LIMITS.get_or_init(|| controllers(resources().1));
+        static DIRS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+        let files = DIRS.get_or_init(|| controllers(resources().1));
         let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
         sample(files, &meminfo, inspect_at, max_cache)
     }
@@ -605,11 +603,12 @@ mod linux {
         let current = base.join("memory.current");
         let stat = base.join("memory.stat");
         fs::write(&current, "480").unwrap();
-        let files = [(current.clone(), 512)];
+        fs::write(base.join("memory.max"), "512").unwrap();
+        let files = [base.to_owned()];
         fs::write(&stat, "inactive_file 200\nfile_dirty 51\nfile_writeback 49").unwrap();
         // 32 unused and another 100 reclaimable. Never count the pending 100.
         assert_eq!(sample(&files, "", 132, 200), (Some(132), Some(100)));
-        assert_eq!(sample(&files, "", 131, 200), (Some(132), None));
+        assert_eq!(sample(&files, "", 131, 200), (Some(132), Some(100)));
         assert_eq!(sample(&files, "", 96, 64), (Some(96), Some(100)));
 
         // The extra 38 in use must come out of the allowance first.
@@ -619,6 +618,25 @@ mod linux {
         assert_eq!(sample(&files, "", 96, 64), (Some(0), None));
         fs::remove_file(&stat).unwrap();
         assert_eq!(sample(&files, "", 96, 64), (Some(0), None));
+    }
+
+    #[test]
+    fn write_samples_follow_limits_changed_during_a_copy() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let dir = temp.path();
+        let dirs = controllers(Some((dir.to_owned(), dir.to_owned())));
+        fs::write(dir.join("memory.current"), "128").unwrap();
+        fs::write(dir.join("memory.stat"), "file_dirty 25\nfile_writeback 23").unwrap();
+        let read = || sample(&dirs, "", 128, 0);
+        assert_eq!(read(), (None, None));
+        fs::write(dir.join("memory.max"), "1536").unwrap();
+        assert_eq!(read(), (Some(1408), None));
+        fs::write(dir.join("memory.high"), "192").unwrap();
+        assert_eq!(read(), (Some(64), Some(48)));
+        fs::write(dir.join("memory.max"), "128").unwrap();
+        assert_eq!(read(), (Some(0), Some(48)));
+        fs::write(dir.join("memory.max"), "max").unwrap();
+        assert_eq!(read(), (Some(64), Some(48)));
     }
 
     #[test]
@@ -641,7 +659,7 @@ mod linux {
         )
         .unwrap();
         fs::write(leaf.join("memory.stat"), "file_dirty 2\nfile_writeback 10").unwrap();
-        assert_eq!(sample(&files, host, 179, 0), (Some(180), None));
+        assert_eq!(sample(&files, host, 179, 0), (Some(180), Some(45)));
         assert_eq!(sample(&files, host, 180, 0), (Some(180), Some(45)));
         assert_eq!(
             sample(&files, "MemAvailable: 0 kB", 180, 0),
@@ -657,7 +675,9 @@ mod linux {
         assert_eq!(sample(&files, "", 180, 0), (Some(180), None));
         assert_eq!(sample(&controllers(None), "", 180, 0), (None, None));
         assert_eq!(sample(&[], host, 4096, 0), (Some(4096), Some(3072)));
-        let roomier = [(mount.join("memory.current"), 5000)];
+        fs::write(mount.join("memory.high"), "max").unwrap();
+        fs::write(mount.join("memory.max"), "5000").unwrap();
+        let roomier = [mount.to_owned()];
         assert_eq!(sample(&roomier, host, 4096, 0), (Some(4096), Some(3072)));
     }
 }
