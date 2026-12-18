@@ -2028,6 +2028,95 @@ fn hostile_scan_cannot_deliver_excluded_entries_to_the_planner() {
 }
 
 #[test]
+fn relay_scan_overlaps_ready_batches_in_order_with_bounded_storage() {
+    use crate::scan::{AHEAD, FIRST_BATCH};
+    let mut conn = connection_replaying(&[]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    conn.rx = Some(Replies::new(rx, None));
+    let budget = crate::wire_budget::Budget::with_limit(16 << 20);
+    let send = |value, bytes| {
+        let mut hold = crate::wire_budget::Hold::with_budget(budget.clone());
+        hold.grow(bytes).unwrap();
+        tx.send(Ok(ReceivedResponse {
+            value,
+            _hold: hold,
+            started_at: std::time::Instant::now(),
+            bytes: 0,
+        }))
+        .unwrap();
+    };
+    let batch = |i: usize, n, bytes| {
+        let entries = (0..n)
+            .map(|j| entry(format!("{i}/{j}").as_bytes()))
+            .collect();
+        send(Response::ScanBatch(entries), bytes);
+    };
+    let mut root = entry(b"");
+    root.kind = Kind::Dir;
+    send(Response::ScanBatch(vec![root]), 0);
+    // One batch past the look-ahead limit, then one entry and one
+    // byte over the two limits, followed by another small batch.
+    for i in 0..=AHEAD {
+        batch(i, FIRST_BATCH, 1 << 20);
+    }
+    batch(AHEAD + 1, FIRST_BATCH + 1, 1 << 20);
+    batch(AHEAD + 2, 1, (1 << 20) + 1);
+    batch(AHEAD + 3, 1, 1);
+
+    let queued = budget.used();
+    let shown = std::cell::Cell::new(0);
+    let mut delivered = 0;
+    let count = conn
+        .scan_ahead(
+            b"source",
+            None,
+            false,
+            &[],
+            false,
+            &mut |entries| {
+                if delivered == 0 {
+                    assert!(entries[0].path.is_empty());
+                    assert_eq!(shown.get(), 0);
+                } else {
+                    let i = delivered - 1;
+                    assert_eq!(entries[0].path, format!("{i}/0").as_bytes());
+                    assert_eq!(
+                        shown.get(),
+                        match i {
+                            0 => AHEAD,
+                            j if j <= AHEAD + 2 => AHEAD + 1,
+                            _ => AHEAD + 2,
+                        }
+                    );
+                    if i == AHEAD + 3 {
+                        // A quiet source need not send another reply for the last
+                        // ready batch to reach the planner.
+                        send(Response::ScanIgnoredCount(17), 0);
+                        send(Response::ScanDone, 0);
+                    }
+                    if i == 0 {
+                        // The remaining batches still hold their decoded memory.
+                        assert_eq!(budget.used(), queued - (1 << 20));
+                    }
+                }
+                delivered += 1;
+                Ok(())
+            },
+            Some(&mut |entries| {
+                let i = shown.get();
+                let k = if i <= AHEAD { i } else { AHEAD + 3 };
+                assert_eq!(entries[0].path, format!("{k}/0").as_bytes());
+                shown.set(i + 1);
+            }),
+            &mut |_| unreachable!(),
+            &mut |_| unreachable!(),
+        )
+        .unwrap();
+    assert_eq!((delivered, shown.get(), count), (AHEAD + 5, AHEAD + 2, 17));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn remote_scan_returns_aggregate_ignores_without_path_batches() {
     for count in [0, 25_000] {
         let mut root = entry(b"");

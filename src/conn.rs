@@ -271,7 +271,7 @@ pub trait Conn: Send {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64>;
-    /// `scan`, which also shows `upcoming` each batch after the first as
+    /// `scan`, which can show `upcoming` each batch after the first as
     /// soon as the scan has it, while `sink` may still have earlier batches
     /// to take: at most `scan::AHEAD` wait at once. `sink` then gets those
     /// batches in the same order. A connection that cannot hold batches
@@ -285,7 +285,7 @@ pub trait Conn: Send {
         ignore: &[String],
         report_ignored: bool,
         sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
-        _upcoming: &mut dyn FnMut(&[Entry]),
+        _upcoming: Option<crate::scan::Upcoming<'_>>,
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
@@ -1772,6 +1772,31 @@ impl Conn for RemoteConn {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
+        self.scan_ahead(
+            root,
+            source,
+            follow_root,
+            ignore,
+            report_ignored,
+            sink,
+            None,
+            ignored,
+            warn,
+        )
+    }
+
+    fn scan_ahead(
+        &mut self,
+        root: &[u8],
+        source: Option<&RegisteredPath>,
+        follow_root: bool,
+        ignore: &[String],
+        report_ignored: bool,
+        sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
+        mut upcoming: Option<crate::scan::Upcoming<'_>>,
+        ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
+        warn: &mut dyn FnMut(crate::proto::ScanWarning),
+    ) -> Result<u64> {
         self.send(Request::Scan {
             root: root.to_vec(),
             source: source.cloned(),
@@ -1782,12 +1807,50 @@ impl Conn for RemoteConn {
         let matcher = crate::scan::build_ignore(ignore)?;
         let mut saw_root = false;
         let mut ignored_count = 0;
+        // On a relay the source can deliver small batches faster than the
+        // destination answers lookups. Start those lookups together, without
+        // waiting for another batch or holding back the root. Keep the
+        // decoded storage charged until each batch goes to the planner.
+        let mut held = VecDeque::new();
         loop {
-            match self.recv()? {
+            let frame = if held.is_empty() {
+                Some(self.receive_response())
+            } else if held.len() < crate::scan::AHEAD {
+                // The first blocking receive already settled earlier requests.
+                self.try_receive_next_response().transpose()
+            } else {
+                None
+            };
+            let Some(frame) = frame else {
+                let (batch, _) = held.pop_front().unwrap();
+                sink(batch)?;
+                continue;
+            };
+            // Larger batches already combine many lookups. Keep the
+            // additional window to at most one MiB per queued batch.
+            let show = upcoming.as_mut().filter(|_| {
+                saw_root && frame.as_ref().is_ok_and(|f| {
+                    matches!(&f.value, Response::ScanBatch(b) if b.len() <= crate::scan::FIRST_BATCH)
+                        && f._hold.used() <= 1024 * 1024
+                })
+            });
+            if show.is_none() {
+                for (batch, _) in held.drain(..) {
+                    sink(batch)?;
+                }
+            }
+            let frame = frame?;
+            match frame.value {
                 Response::ScanBatch(b) => {
                     validate_remote_scan_batch(&b, &mut saw_root, matcher.as_ref())
                         .with_context(|| format!("{}: unsafe remote scan", self.label))?;
-                    sink(b)?;
+                    if let Some(show) = show {
+                        show(&b);
+                        held.push_back((b, frame._hold));
+                    } else {
+                        drop(frame._hold);
+                        sink(b)?;
+                    }
                 }
                 Response::ScanIgnored(v) => ignored(v)?,
                 Response::ScanIgnoredCount(count) => ignored_count = count,

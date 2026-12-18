@@ -7060,36 +7060,24 @@ fn scan_into_planner(
             },
         )
     };
-    let res = if ahead {
-        src.scan_ahead(
-            root,
-            source,
-            follow_root,
-            ignore,
-            false,
-            &mut sink,
-            &mut |entries| {
-                let (pl, f, shown) = &mut *state.borrow_mut();
-                // Only a hint: the batch's own turn reports what goes wrong.
-                if f(pl, Scanned::Upcoming(entries)).is_ok() {
-                    *shown += 1;
-                }
-            },
-            &mut |_| Ok(()),
-            &mut warn,
-        )
-    } else {
-        src.scan(
-            root,
-            source,
-            follow_root,
-            ignore,
-            false,
-            &mut sink,
-            &mut |_| Ok(()),
-            &mut warn,
-        )
+    let mut upcoming = |entries: &[Entry]| {
+        let (pl, f, shown) = &mut *state.borrow_mut();
+        // Only a hint: the batch's own turn reports what goes wrong.
+        if f(pl, Scanned::Upcoming(entries)).is_ok() {
+            *shown += 1;
+        }
     };
+    let res = src.scan_ahead(
+        root,
+        source,
+        follow_root,
+        ignore,
+        false,
+        &mut sink,
+        ahead.then_some(&mut upcoming as crate::scan::Upcoming<'_>),
+        &mut |_| Ok(()),
+        &mut warn,
+    );
     let (pl, ..) = state.into_inner();
     // Batches shown but never planned leave their lookups unanswered.
     pl.drop_early_lookups();
