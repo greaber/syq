@@ -610,12 +610,17 @@ mod linux {
 
     fn can_defer(files: &[PathBuf], host: Option<u64>, initial: u64) -> bool {
         // The first local writes use at most half the initial allowance.
-        // Recheck the ceiling even before that point. Avoid memory.stat
-        // while the estimate is still plausible.
+        // A limit can still exceed that allowance while other jobs
+        // occupy most of it. Check current usage before postponing a
+        // full sample, without reading memory.stat on the fast path.
         host.is_none_or(|free| free >= initial / 2)
-            && files
-                .iter()
-                .all(|dir| memory_ceiling(dir).is_none_or(|limit| limit >= initial))
+            && files.iter().all(|dir| {
+                memory_ceiling(dir).is_none_or(|limit| {
+                    limit >= initial
+                        && number(&dir.join("memory.current"))
+                            .is_none_or(|used| limit.saturating_sub(used) >= initial / 2)
+                })
+            })
     }
 
     pub(super) fn can_defer_write_sample(initial: u64) -> bool {
@@ -652,6 +657,21 @@ mod linux {
         assert!(!can_defer(&files, Some(4096), 4096));
         fs::write(parent.join("memory.high"), "max").unwrap();
         assert!(can_defer(&files, Some(4096), 4096));
+
+        // A sibling can consume space without changing either limit.
+        fs::write(parent.join("memory.max"), "8192").unwrap();
+        fs::write(parent.join("memory.current"), "6144").unwrap();
+        assert!(can_defer(&files, Some(4096), 4096));
+        fs::write(parent.join("memory.current"), "6145").unwrap();
+        assert!(!can_defer(&files, Some(4096), 4096));
+
+        // A lowered ceiling can still exceed the initial free space.
+        fs::write(parent.join("memory.current"), "6144").unwrap();
+        fs::write(parent.join("memory.high"), "8191").unwrap();
+        assert!(!can_defer(&files, Some(4096), 4096));
+        fs::write(parent.join("memory.high"), "max").unwrap();
+        fs::write(child.join("memory.current"), "4097").unwrap();
+        assert!(!can_defer(&files, Some(4096), 4096));
     }
 
     #[test]
