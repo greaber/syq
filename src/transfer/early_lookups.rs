@@ -76,9 +76,10 @@ impl EarlyLookup {
         )
     }
 
-    fn discard_reply(&mut self, dst: &mut dyn Conn, deferred: &mut bool, _fate: &str) {
+    fn discard_reply(&mut self, dst: &mut dyn Conn, rich: bool, deferred: &mut bool, _fate: &str) {
         if let Some((reply, _)) = self.reply.take() {
-            *deferred |= matches!(dst.take_reply(reply), Ok(Response::BatchPlanDeferred));
+            let response = dst.take_reply(reply);
+            *deferred |= rich && matches!(response, Ok(Response::BatchPlanDeferred));
             #[cfg(debug_assertions)]
             let _ =
                 crate::fsops::record_test_event("SYQ_TEST_EARLY_LOOKUPS", format_args!("{_fate}"));
@@ -283,6 +284,7 @@ impl Planner<'_> {
     pub(super) fn discard_early_lookup(&mut self, mut early: EarlyLookup) {
         early.discard_reply(
             self.dst,
+            self.opts.inode_preservation.any(),
             &mut self.early_lookups.rich_batch_deferred,
             "discarded",
         );
@@ -295,6 +297,7 @@ impl Planner<'_> {
         for early in &mut self.early_lookups.shown {
             early.discard_reply(
                 self.dst,
+                self.opts.inode_preservation.any(),
                 &mut self.early_lookups.rich_batch_deferred,
                 "withdrawn",
             );

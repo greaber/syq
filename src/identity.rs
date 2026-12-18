@@ -11,7 +11,7 @@ pub const fn build() -> &'static str {
 
 /// A build explicitly claiming the v0.12.0 wire identity must still speak
 /// its protocol, without capacity replies, compact batch reads or
-/// resumable streams for new files.
+/// resumable streams for new files, or deferral of ordinary plan lookups.
 pub(crate) fn supports_capacity() -> bool {
     build() != "v0.12.0"
 }

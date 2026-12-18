@@ -1778,7 +1778,18 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 // Warnings are collected and sent between batches so a single
                 // writer borrow suffices.
                 let warns = std::cell::RefCell::new(Vec::new());
-                let wref = std::cell::RefCell::new(&mut w);
+                let wref = std::cell::RefCell::new((&mut w, Vec::new()));
+                let batches = if cfg!(target_os = "linux")
+                    && source_scan.is_some()
+                    && !ops.comparison
+                    && checker.is_none()
+                    && source_permit.is_none()
+                    && capacity.is_some_and(|c| c.compact_scan())
+                {
+                    crate::scan::Batching::Compact
+                } else {
+                    crate::scan::Batching::Normal
+                };
                 let mut sink = |mut batch: Vec<crate::proto::Entry>| {
                     if let Some(permit) = &source_permit {
                         permit.record_scan(
@@ -1794,22 +1805,13 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         follow_root,
                         &mut batch,
                     )?;
-                    let mut w = wref.borrow_mut();
+                    let (w, tail) = &mut *wref.borrow_mut();
                     for m in warns.borrow_mut().drain(..) {
+                        w.flush_scan_tail(tail)?;
                         w.write_msg(&Response::ScanWarnAt(m))?;
                     }
-                    if ops.preserving_inode_metadata() {
-                        write_metadata_batches(
-                            &mut w,
-                            batch,
-                            crate::proto::Entry::size_hint,
-                            Response::ScanBatch,
-                            Response::ScanBatch,
-                        )?;
-                        Ok(())
-                    } else {
-                        Ok(w.write_msg(&Response::ScanBatch(batch))?)
-                    }
+                    w.write_scan_batch(batch, batches, tail)?;
+                    Ok(())
                 };
                 let mut ignored = |paths: Vec<crate::proto::PathBytes>| {
                     if let Some(permit) = &source_permit {
@@ -1820,21 +1822,15 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                             paths.iter().map(Vec::as_slice),
                         )?;
                     }
-                    Ok(wref.borrow_mut().write_msg(&Response::ScanIgnored(paths))?)
+                    let (w, tail) = &mut *wref.borrow_mut();
+                    w.flush_scan_tail(tail)?;
+                    w.write_ignored_paths(paths)?;
+                    Ok(())
                 };
                 let res = if let Some(source) = source_scan {
                     if ops.comparison {
                         crate::scan::ordered::walk(source, &ignore, &mut sink)
                     } else {
-                        let batches = if cfg!(target_os = "linux")
-                            && checker.is_none()
-                            && source_permit.is_none()
-                            && capacity.is_some_and(|c| c.compact_scan())
-                        {
-                            crate::scan::Batching::Compact
-                        } else {
-                            crate::scan::Batching::Normal
-                        };
                         crate::scan::scan_descriptor_ahead(
                             source.root,
                             &source.relative,
@@ -1866,6 +1862,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         &mut |msg| warns.borrow_mut().push(msg),
                     )
                 };
+                let (_, mut tail) = wref.into_inner();
+                if res.is_ok() {
+                    w.flush_scan_tail(&mut tail)?;
+                }
                 for m in warns.borrow_mut().drain(..) {
                     w.write_msg(&Response::ScanWarnAt(m))?;
                 }
@@ -1996,21 +1996,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 if drop_after_handling_for_test(&other) {
                     return Ok(());
                 }
-                if ops.preserving_inode_metadata() {
-                    if let Response::Stats(entries) = resp {
-                        write_metadata_batches(
-                            &mut w,
-                            entries,
-                            |e| e.as_ref().map_or(1, crate::proto::Entry::size_hint),
-                            Response::StatsMore,
-                            Response::Stats,
-                        )?;
-                    } else {
-                        w.write_owned(resp)?;
-                    }
-                } else {
-                    w.write_owned(resp)?;
-                }
+                w.write_reply(resp)?;
             }
         }
     }
@@ -2528,6 +2514,90 @@ impl<W: Write> ObservedWriter<W> {
         self.inner.write_owned(response)
     }
 
+    fn write_reply(&mut self, response: Response) -> io::Result<()> {
+        match response {
+            Response::Stats(entries) => write_metadata_batches(
+                self,
+                entries,
+                METADATA_BATCH_BYTES,
+                |e| e.as_ref().map_or(1, Entry::size_hint),
+                Response::StatsMore,
+                Response::Stats,
+            ),
+            // v0.12.0 accepts deferral only for rich lookups, which the
+            // receiver already handles during metadata capture.
+            Response::BatchPlan { .. }
+                if crate::identity::supports_capacity() && response.oversized_metadata()? =>
+            {
+                self.write_owned(Response::BatchPlanDeferred)
+            }
+            _ => self.write_owned(response),
+        }
+    }
+
+    fn write_ignored_paths(&mut self, paths: Vec<crate::proto::PathBytes>) -> io::Result<()> {
+        write_metadata_batches(
+            self,
+            paths,
+            METADATA_BATCH_BYTES,
+            |path| path.len() + 8,
+            Response::ScanIgnored,
+            Response::ScanIgnored,
+        )
+    }
+
+    fn flush_scan_tail(&mut self, tail: &mut Vec<Entry>) -> io::Result<()> {
+        if !tail.is_empty() {
+            self.write_owned(Response::ScanBatch(std::mem::take(tail)))?;
+        }
+        Ok(())
+    }
+
+    fn write_scan_batch(
+        &mut self,
+        batch: Vec<Entry>,
+        batches: crate::scan::Batching,
+        tail: &mut Vec<Entry>,
+    ) -> io::Result<()> {
+        // Leave room for a second early lookup at the relay. Carry the
+        // last part into the next batch so crossing the byte limit by a
+        // single entry doesn't double the number of messages.
+        if batches == crate::scan::Batching::Compact {
+            use crate::scan::{FIRST_BATCH, RELAY_LOOKUP_BYTES};
+            let limit = METADATA_BATCH_BYTES.min(RELAY_LOOKUP_BYTES / 2);
+            let bytes = batch.iter().map(Entry::size_hint).sum::<usize>();
+            if bytes <= limit && tail.is_empty() {
+                return self.write_owned(Response::ScanBatch(batch));
+            }
+            let mut used = tail.iter().map(Entry::size_hint).sum::<usize>();
+            for entry in batch {
+                let size = entry.size_hint();
+                if tail.len() >= FIRST_BATCH || used.saturating_add(size) > limit {
+                    self.flush_scan_tail(tail)?;
+                    used = 0;
+                }
+                used += size;
+                tail.push(entry);
+            }
+            if bytes <= limit {
+                self.flush_scan_tail(tail)?;
+            }
+            return Ok(());
+        }
+        let reply = Response::ScanBatch(batch);
+        match reply {
+            Response::ScanBatch(entries) if reply.oversized_metadata()? => write_metadata_batches(
+                self,
+                entries,
+                METADATA_BATCH_BYTES,
+                Entry::size_hint,
+                Response::ScanBatch,
+                Response::ScanBatch,
+            ),
+            _ => self.write_owned(reply),
+        }
+    }
+
     /// Check a response the source authority must allow, and send the
     /// periodic transport statistics before it.
     fn prepare_write(&mut self, response: &Response) -> std::io::Result<()> {
@@ -2570,21 +2640,26 @@ mod tests;
 fn write_metadata_batches<W: std::io::Write, T>(
     writer: &mut ObservedWriter<W>,
     items: Vec<T>,
+    limit: usize,
     size: impl Fn(&T) -> usize,
     more: fn(Vec<T>) -> Response,
     last: fn(Vec<T>) -> Response,
 ) -> std::io::Result<()> {
+    // The usual case fits. Keep the original vector and avoid building
+    // a second one just to send it as a single response.
+    if items.iter().map(&size).sum::<usize>() <= limit {
+        return writer.write_owned(last(items));
+    }
     let mut batch = Vec::new();
     let mut bytes = 0usize;
     for item in items {
         let item_size = size(&item);
-        if !batch.is_empty() && bytes.saturating_add(item_size) > crate::proto::METADATA_BATCH_BYTES
-        {
-            writer.write_msg(&more(std::mem::take(&mut batch)))?;
+        if !batch.is_empty() && bytes.saturating_add(item_size) > limit {
+            writer.write_owned(more(std::mem::take(&mut batch)))?;
             bytes = 0;
         }
         bytes = bytes.saturating_add(item_size);
         batch.push(item);
     }
-    writer.write_msg(&last(batch))
+    writer.write_owned(last(batch))
 }
