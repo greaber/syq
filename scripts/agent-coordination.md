@@ -317,7 +317,8 @@ python3 scripts/agent-coordination.py review start --pr 123 --agent implementati
 
 Start the Sol review in collect mode. If it declines or returns no real review,
 retry once; if the retry also fails, proceed without it and say so in your
-report. A Sol report never blocks merging.
+report. A missing, declined or blocked Sol review never blocks merging; real
+findings in a Sol report are triaged like any other.
 
 This script cannot run Neon, which `AGENTS.md` requires on every PR. Run the
 Neon review through T3 `delegate_task`; outside T3 Code, report the missing Neon
