@@ -271,7 +271,7 @@ pub trait Conn: Send {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64>;
-    /// `scan`, which also shows `upcoming` each batch after the first as
+    /// `scan`, which can show `upcoming` each batch after the first as
     /// soon as the scan has it, while `sink` may still have earlier batches
     /// to take: at most `scan::AHEAD` wait at once. `sink` then gets those
     /// batches in the same order. A connection that cannot hold batches
@@ -285,7 +285,7 @@ pub trait Conn: Send {
         ignore: &[String],
         report_ignored: bool,
         sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
-        _upcoming: &mut dyn FnMut(&[Entry]),
+        _upcoming: Option<crate::scan::Upcoming<'_>>,
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
@@ -1772,6 +1772,31 @@ impl Conn for RemoteConn {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
+        self.scan_ahead(
+            root,
+            source,
+            follow_root,
+            ignore,
+            report_ignored,
+            sink,
+            None,
+            ignored,
+            warn,
+        )
+    }
+
+    fn scan_ahead(
+        &mut self,
+        root: &[u8],
+        source: Option<&RegisteredPath>,
+        follow_root: bool,
+        ignore: &[String],
+        report_ignored: bool,
+        sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
+        mut upcoming: Option<crate::scan::Upcoming<'_>>,
+        ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
+        warn: &mut dyn FnMut(crate::proto::ScanWarning),
+    ) -> Result<u64> {
         self.send(Request::Scan {
             root: root.to_vec(),
             source: source.cloned(),
@@ -1782,12 +1807,67 @@ impl Conn for RemoteConn {
         let matcher = crate::scan::build_ignore(ignore)?;
         let mut saw_root = false;
         let mut ignored_count = 0;
+        // On a relay the source can deliver small batches faster than the
+        // destination answers lookups. Start those lookups together, without
+        // waiting for another batch or holding back the root. Keep the
+        // decoded storage charged until each batch goes to the planner.
+        const LOOKUP_BYTES: usize = crate::scan::AHEAD * 1024 * 1024;
+        let mut held = VecDeque::new();
+        let mut held_bytes = 0;
         loop {
-            match self.recv()? {
+            let frame = if held.is_empty() {
+                Some(self.receive_response())
+            } else if held.len() < crate::scan::AHEAD {
+                // The first blocking receive already settled earlier requests.
+                self.try_receive_next_response().transpose()
+            } else {
+                None
+            };
+            let Some(frame) = frame else {
+                let (batch, _, bytes) = held.pop_front().unwrap();
+                held_bytes -= bytes;
+                sink(batch)?;
+                continue;
+            };
+            // Share the byte allowance across ready batches. Long names
+            // can reduce the depth without serializing every lookup.
+            // Use the sender's estimate, since the decoder also reserves
+            // space for collection growth.
+            let show = match (&frame, upcoming.as_mut()) {
+                (
+                    Ok(ReceivedResponse {
+                        value: Response::ScanBatch(b),
+                        ..
+                    }),
+                    Some(show),
+                ) if saw_root && b.len() <= crate::scan::FIRST_BATCH => {
+                    let bytes = b.iter().map(Entry::size_hint).sum::<usize>();
+                    (bytes <= LOOKUP_BYTES).then_some((show, bytes))
+                }
+                _ => None,
+            };
+            while !held.is_empty()
+                && show
+                    .as_ref()
+                    .is_none_or(|(_, bytes)| held_bytes + bytes > LOOKUP_BYTES)
+            {
+                let (batch, _, bytes) = held.pop_front().unwrap();
+                held_bytes -= bytes;
+                sink(batch)?;
+            }
+            let frame = frame?;
+            match frame.value {
                 Response::ScanBatch(b) => {
                     validate_remote_scan_batch(&b, &mut saw_root, matcher.as_ref())
                         .with_context(|| format!("{}: unsafe remote scan", self.label))?;
-                    sink(b)?;
+                    if let Some((show, bytes)) = show {
+                        show(&b);
+                        held_bytes += bytes;
+                        held.push_back((b, frame._hold, bytes));
+                    } else {
+                        drop(frame._hold);
+                        sink(b)?;
+                    }
                 }
                 Response::ScanIgnored(v) => ignored(v)?,
                 Response::ScanIgnoredCount(count) => ignored_count = count,

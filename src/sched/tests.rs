@@ -3031,6 +3031,43 @@ fn a_burst_file_taken_for_a_shared_patch_hands_on_the_patch_wakeup() {
 }
 
 #[test]
+fn remote_scans_check_space_again_before_retaining_another_group() {
+    let sched = Sched::new(64, 128);
+    let next = std::cell::Cell::new(0);
+    let step = crate::scan::BATCH;
+    let no_sample = || panic!("sampled memory between groups");
+    assert!(!sched.extend_remote_scan(&next, no_sample));
+    sched.limit_jobs(step);
+    let fill = |n| {
+        let mut jobs = sched.jobs.lock().unwrap();
+        for _ in 0..n {
+            jobs.push(test_job(b"file", 1));
+        }
+    };
+    fill(step - 1);
+    assert!(sched.extend_remote_scan(&next, no_sample));
+    fill(1);
+    assert!(sched.extend_remote_scan(&next, || 3 * step));
+    fill(step - 1);
+    assert!(sched.extend_remote_scan(&next, no_sample));
+    fill(1);
+    // Previous credit cannot outlive a drop in available memory.
+    assert!(!sched.extend_remote_scan(&next, || step));
+    assert_eq!(next.get(), 0);
+    assert!(sched.extend_remote_scan(&next, || step + 1));
+    assert_eq!(next.get(), 2 * step + 1);
+    fill(1);
+    assert!(!sched.extend_remote_scan(&next, || step + 1));
+
+    // If only part of a group fits, stop at that allowance.
+    assert!(sched.extend_remote_scan(&next, || step + 1 + step / 2));
+    fill(step / 2 - 1);
+    assert!(sched.extend_remote_scan(&next, no_sample));
+    fill(1);
+    assert!(!sched.extend_remote_scan(&next, || 0));
+}
+
+#[test]
 fn recycling_waits_for_workers_and_work_returned_between_items() {
     use std::sync::mpsc::{channel, RecvTimeoutError};
     use std::time::Duration;
@@ -3075,6 +3112,19 @@ fn recycling_waits_for_workers_and_work_returned_between_items() {
     assert!(!sched.finished());
     sched.scan_done();
     assert!(sched.finished());
+}
+
+#[test]
+fn the_ssh_plan_counts_retired_windows_before_a_single_file_tail() {
+    let mut jobs = Jobs::default();
+    for _ in 0..2 {
+        jobs.push(test_job(b"large", 10_000_000));
+        jobs.push(test_job(b"small", 17));
+        jobs.recycle();
+    }
+    jobs.push(test_job(b"last", 1));
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs.planned_size(), (5, 20_000_035));
 }
 
 #[test]

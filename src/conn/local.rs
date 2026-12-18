@@ -316,7 +316,7 @@ impl Conn for LocalConn {
         ignore: &[String],
         report_ignored: bool,
         sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
-        upcoming: &mut dyn FnMut(&[Entry]),
+        upcoming: Option<crate::scan::Upcoming<'_>>,
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
@@ -327,7 +327,7 @@ impl Conn for LocalConn {
             ignore,
             report_ignored,
             sink,
-            Some(upcoming),
+            upcoming,
             ignored,
             warn,
         )

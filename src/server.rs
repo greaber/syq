@@ -1826,7 +1826,16 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     if ops.comparison {
                         crate::scan::ordered::walk(source, &ignore, &mut sink)
                     } else {
-                        crate::scan::scan_descriptor(
+                        let batches = if cfg!(target_os = "linux")
+                            && checker.is_none()
+                            && source_permit.is_none()
+                            && capacity.is_some_and(|c| c.compact_scan())
+                        {
+                            crate::scan::Batching::Compact
+                        } else {
+                            crate::scan::Batching::Normal
+                        };
+                        crate::scan::scan_descriptor_ahead(
                             source.root,
                             &source.relative,
                             source.expected_leaf,
@@ -1835,6 +1844,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                             &ignore,
                             report_ignored,
                             &mut sink,
+                            batches,
+                            None,
                             &mut ignored,
                             &mut |msg| warns.borrow_mut().push(msg),
                         )

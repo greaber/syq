@@ -28,6 +28,8 @@ pub(crate) const SMALL_BATCH: usize = 128;
 pub(crate) enum Batching {
     #[default]
     Normal,
+    /// Release directory storage but keep full batches for remote lookups.
+    Remote,
     /// Keep a short pipeline so the scanner can still overlap lookups.
     Compact,
     /// Use a single directory walker, without the parallel stat pools.
@@ -37,13 +39,31 @@ pub(crate) enum Batching {
 impl Batching {
     fn chunk(self) -> usize {
         match self {
-            Self::Normal | Self::Compact => FIRST_BATCH,
+            Self::Normal | Self::Remote | Self::Compact => FIRST_BATCH,
             Self::Minimal => SMALL_BATCH,
         }
     }
+    fn take_entries(self, entries: &mut VecDeque<RootDirectoryEntry>) -> Vec<RootDirectoryEntry> {
+        let batch = entries.drain(..self.chunk().min(entries.len())).collect();
+        // Wait until at least half the allocation can go. This bounds
+        // total movement and avoids trimming a heap for small directories.
+        if self != Self::Normal
+            && entries.capacity() > 2 * BATCH
+            && entries.len() <= entries.capacity() / 2
+        {
+            entries.shrink_to_fit();
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            // SAFETY: glibc releases unused pages from its own heaps.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+        batch
+    }
+
     fn batch(self) -> usize {
         match self {
-            Self::Normal => BATCH,
+            Self::Normal | Self::Remote => BATCH,
             Self::Compact => FIRST_BATCH,
             Self::Minimal => SMALL_BATCH,
         }
@@ -198,10 +218,8 @@ pub(crate) fn inspect_descriptor_entries(
 // Concurrent directory updates can make enumeration return the same name twice.
 // Look each name up once against the open directory, clearing cached hints on
 // duplicates so `fstatat` fetches a fresh snapshot.
-fn sorted_directory_entries(
-    mut entries: Vec<RootDirectoryEntry>,
-) -> std::vec::IntoIter<RootDirectoryEntry> {
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+fn sorted_directory_entries(mut entries: Vec<RootDirectoryEntry>) -> Vec<RootDirectoryEntry> {
+    entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     entries.dedup_by(|duplicate, kept| {
         if duplicate.name == kept.name {
             kept.clear_hints();
@@ -210,14 +228,14 @@ fn sorted_directory_entries(
             false
         }
     });
-    entries.into_iter()
+    entries
 }
 
 struct DescriptorDirectory {
     relative: PathBytes,
     expected: RootMetadata,
     opened: Option<File>,
-    entries: Option<std::vec::IntoIter<RootDirectoryEntry>>,
+    entries: Option<VecDeque<RootDirectoryEntry>>,
 }
 
 /// Hold a destination scan, or with `source` a source scan, before it reads
@@ -283,9 +301,11 @@ impl DescriptorScan<'_> {
         };
         let mut entries = match directory.entries.take() {
             Some(entries) => entries,
-            None => sorted_directory_entries(self.root.read_open_directory_entries(&opened)?),
+            None => {
+                sorted_directory_entries(self.root.read_open_directory_entries(&opened)?).into()
+            }
         };
-        let batch: Vec<_> = entries.by_ref().take(self.batches.chunk()).collect();
+        let batch = self.batches.take_entries(&mut entries);
         let mut events = Vec::with_capacity(batch.len());
         let mut children = Vec::new();
         let mut retained = 0;
@@ -416,7 +436,7 @@ impl DescriptorScan<'_> {
                 });
             }
         }
-        let remainder = if entries.len() == 0 {
+        let remainder = if entries.is_empty() {
             None
         } else {
             directory.opened = Some(opened);
@@ -835,7 +855,7 @@ pub(crate) fn scan_descriptor_ahead(
     let scan_started = Instant::now();
     batch.push(root_entry);
     let mut ignored_batch = Vec::new();
-    let (tx, rx) = mpsc::sync_channel(if batches != Batching::Normal {
+    let (tx, rx) = mpsc::sync_channel(if batches != Batching::Normal && upcoming.is_none() {
         1
     } else {
         queued_chunks(upcoming.is_some())
@@ -962,11 +982,43 @@ mod tests {
     use std::process::Command;
 
     #[test]
+    fn compact_directory_scans_keep_every_name_in_order_across_shrinks() {
+        for batches in [Batching::Compact, Batching::Minimal, Batching::Remote] {
+            let count = 4 * BATCH + 1;
+            let name = |i: usize| format!("name-{i:08}").into_bytes();
+            let input = (0..count)
+                .rev()
+                .map(|i| RootDirectoryEntry::from_name(name(i), Some(crate::sys::MODE_REGULAR)))
+                .collect();
+            let mut entries = VecDeque::from(sorted_directory_entries(input));
+            let mut next = 0;
+            let mut shrinks = 0;
+            while !entries.is_empty() {
+                let before = entries.capacity();
+                let batch = batches.take_entries(&mut entries);
+                if entries.capacity() < before {
+                    assert!(entries.len() <= before / 2);
+                    shrinks += 1;
+                }
+                assert_eq!(batch.len(), batches.chunk().min(count - next));
+                for entry in batch {
+                    assert_eq!(entry.name, name(next));
+                    assert_eq!(entry.file_type, Some(crate::sys::MODE_REGULAR));
+                    next += 1;
+                }
+                assert_eq!(entries.len(), count - next);
+            }
+            assert_eq!(next, count);
+            assert!(shrinks > 0);
+        }
+    }
+
+    #[test]
     fn duplicate_directory_names_leave_each_distinct_name_to_be_scanned() {
         let entries = [b"b", b"a", b"b", b"c", b"a"].map(|name| {
             RootDirectoryEntry::from_name(name.to_vec(), Some(crate::sys::MODE_REGULAR))
         });
-        let sorted: Vec<_> = sorted_directory_entries(entries.into()).collect();
+        let sorted = sorted_directory_entries(entries.into());
         assert_eq!(
             sorted
                 .iter()
@@ -1325,7 +1377,7 @@ mod tests {
                         relative: Vec::new(),
                         expected: root_meta,
                         opened: Some(opened.try_clone().unwrap()),
-                        entries: Some(entries.into_iter()),
+                        entries: Some(entries.into()),
                     },
                     0,
                     false,

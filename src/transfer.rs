@@ -95,6 +95,21 @@ const CONNECTION_RECOVERY_ATTEMPTS: u32 = 3;
 
 // Group whole files up to this payload. A larger file travels alone.
 const FAST_GROUP_BYTES: u64 = 1 << 20;
+
+// A group of whole files can be just over half full. The read and
+// write requests share the same bounded batch. If only one worker fits,
+// also cover one request per startup group so a batch of tiny files
+// can overlap its round trips. Otherwise leave groups for other workers.
+fn remote_batch_window(minimum: usize, files: usize, bytes: u64, single: bool) -> usize {
+    let budget = bytes.min(crate::transfer_tuning::DEFAULT_BATCH_BYTES);
+    let window = minimum.max(budget.div_ceil(FAST_GROUP_BYTES / 2) as usize);
+    if single {
+        window.max(files.div_ceil(STARTUP_BATCH_FILES))
+    } else {
+        window
+    }
+}
+
 /// Files per group of a same-machine small-file batch. A worker that took a
 /// large batch while others were still connecting hands its later groups to
 /// them; with one group per batch it kept them all. Measured against 16, 256
@@ -3268,15 +3283,15 @@ fn run_transfer(
     };
     let defer_destination_mutations =
         args.hardlinks || multiple_distinct_sources || args.copy_policy.prune_before;
-    let automatic_local_scan = cfg!(target_os = "linux")
+    let automatic_scan = cfg!(target_os = "linux")
         && autotune
-        && opts.same_host
         && !opts.block_explicit
         && opts.tuning == Default::default()
         && !opts.restricted_source
         && !opts.restricted_receiver
         && !defer_destination_mutations
         && !opts.dry_run;
+    let automatic_local_scan = automatic_scan && opts.same_host;
     let small_copy_candidate = small_copy_eligible(&args, srcs, dst, &src_ep, &dst_ep);
     if !small_copy_candidate {
         start_tuning_history(&progress, history_details);
@@ -5059,24 +5074,29 @@ fn run_transfer(
             let mut workers = resources.workers();
             if !opts.block_explicit && opts.tuning == Default::default() {
                 let _ = opts.capacity.set(resources);
-                // Only an ordinary local scan can release a group of file
-                // jobs here. Preflight and hard links keep indices across
-                // the whole plan, and a remote receiver can retain claims.
-                if automatic_local_scan
+                // Preflight and hard links keep indices across the whole plan.
+                // A receiver that reports failures can also retain file claims.
+                if automatic_scan
+                    && !progress.receiver_lists_failures()
                     && !network_destination
                     && local_planning_filesystems(
                         source_filesystem.as_ref(),
                         destination_filesystem.as_ref(),
                     )
                 {
-                    let n = resources.job_limit(
-                        destination_filesystem
-                            .as_ref()
-                            .is_some_and(|fs| fs.kind == "tmpfs"),
-                        local_room,
-                    );
+                    let n = if !opts.same_host {
+                        estimate.job_limit(false, local_room)
+                    } else {
+                        resources.job_limit(
+                            destination_filesystem
+                                .as_ref()
+                                .is_some_and(|fs| fs.kind == "tmpfs"),
+                            local_room,
+                        )
+                    };
                     sched.limit_jobs(n);
-                    if !opts.inplace
+                    if opts.same_host
+                        && !opts.inplace
                         && !opts.sparse
                         && !opts.checksum
                         && !opts.reuses_blocks()
@@ -5274,6 +5294,7 @@ fn run_transfer(
     let streaming_batch_limit = fast_file_size_limit(&opts, bwlimit.as_deref());
     let retired_mixed = std::cell::Cell::new(false);
     let earlier_in_retired = std::cell::Cell::new(0usize);
+    let next_job_check = std::cell::Cell::new(0);
     let streaming_checked_jobs = std::cell::Cell::new(0);
     let streaming_all_batched = std::cell::Cell::new(true);
     // For ordinary fresh SSH trees the total size matters more than
@@ -5407,6 +5428,14 @@ fn run_transfer(
         }
         // Progress counts shrink when workers find matches. Once the queue
         // is live, retire by the records retained, even for an empty batch.
+        if !opts.same_host
+            && sched.extend_remote_scan(
+                &next_job_check,
+                crate::resources::Capacity::extra_remote_jobs,
+            )
+        {
+            return;
+        }
         if let Some(mixed) = sched.retire_jobs(source_filesystem.as_ref().map(|fs| fs.device)) {
             retired_mixed.set(retired_mixed.get() || mixed);
             // The notice deduplicates retries by job index. Count the
@@ -5445,7 +5474,9 @@ fn run_transfer(
             || multiple_distinct_sources
             || opts.src_remote
             || args.mapping.path.is_some(),
-        dst_seen: std::collections::HashMap::new(),
+        dst_seen: DestinationClaims::new(
+            automatic_scan && opts.src_remote && !opts.delete && args.mapping.path.is_none(),
+        ),
         missing_dirs: std::collections::HashSet::new(),
         blocked_directory_paths: std::collections::HashSet::new(),
         start_streaming: &start_streaming,
@@ -5792,13 +5823,12 @@ fn run_transfer(
             } else {
                 let (multiplex_small_files, file_jobs, file_bytes) = {
                     let jobs = sched.jobs.lock().unwrap();
-                    (
-                        ssh_sharing_possible
-                            && (0..jobs.len()).all(|idx| shares_ssh_login(&opts, &jobs, idx)),
-                        jobs.len(),
-                        jobs.iter()
-                            .fold(0u64, |total, job| total.saturating_add(job.entry.size)),
-                    )
+                    // Releasing an earlier batch must not make an unsuitable
+                    // tree share one login just because the tail is small.
+                    let share = streaming_all_shareable.get()
+                        && (0..jobs.len()).all(|idx| shares_ssh_login(&opts, &jobs, idx));
+                    let (files, bytes) = jobs.planned_size();
+                    (share, files, bytes)
                 };
                 if workers_started.get() {
                     let planned = plan_channels(
@@ -7004,11 +7034,18 @@ fn scan_into_planner(
             progress.error(&format!("syq: {w}"));
         }
     };
-    let batches = pl.sched.scan_batches();
-    if batches != crate::scan::Batching::Normal {
+    use crate::scan::Batching;
+    // Existing remote trees still need large batches and overlapping
+    // lookups even when we retire completed jobs between batches.
+    let batches = match pl.sched.scan_batches() {
+        Batching::Normal => Batching::Normal,
+        _ if pl.batch_lookups_configured() => Batching::Remote,
+        local => local,
+    };
+    if batches != Batching::Normal {
         src.set_scan_batches(batches);
     }
-    let ahead = ahead && batches == crate::scan::Batching::Normal && pl.looks_up_early();
+    let ahead = ahead && pl.looks_up_early();
     // The planner, `f`, and how many batches were shown and not yet planned.
     let state = std::cell::RefCell::new((pl, f, 0usize));
     let mut sink = |entries: Vec<Entry>| {
@@ -7023,36 +7060,24 @@ fn scan_into_planner(
             },
         )
     };
-    let res = if ahead {
-        src.scan_ahead(
-            root,
-            source,
-            follow_root,
-            ignore,
-            false,
-            &mut sink,
-            &mut |entries| {
-                let (pl, f, shown) = &mut *state.borrow_mut();
-                // Only a hint: the batch's own turn reports what goes wrong.
-                if f(pl, Scanned::Upcoming(entries)).is_ok() {
-                    *shown += 1;
-                }
-            },
-            &mut |_| Ok(()),
-            &mut warn,
-        )
-    } else {
-        src.scan(
-            root,
-            source,
-            follow_root,
-            ignore,
-            false,
-            &mut sink,
-            &mut |_| Ok(()),
-            &mut warn,
-        )
+    let mut upcoming = |entries: &[Entry]| {
+        let (pl, f, shown) = &mut *state.borrow_mut();
+        // Only a hint: the batch's own turn reports what goes wrong.
+        if f(pl, Scanned::Upcoming(entries)).is_ok() {
+            *shown += 1;
+        }
     };
+    let res = src.scan_ahead(
+        root,
+        source,
+        follow_root,
+        ignore,
+        false,
+        &mut sink,
+        ahead.then_some(&mut upcoming as crate::scan::Upcoming<'_>),
+        &mut |_| Ok(()),
+        &mut warn,
+    );
     let (pl, ..) = state.into_inner();
     // Batches shown but never planned leave their lookups unanswered.
     pl.drop_early_lookups();

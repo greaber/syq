@@ -2299,6 +2299,88 @@ fn range_mismatch_aborts_worker_with_both_pipelines_outstanding() {
 }
 
 #[test]
+fn one_remote_worker_can_overlap_groups_of_tiny_files() {
+    let group = STARTUP_BATCH_FILES;
+    for memory in [128, 256] {
+        let count = group * 3;
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        for i in 0..count {
+            sched.push_file(pipeline_job(format!("file{i}").as_bytes(), 32));
+        }
+        sched.scan_done();
+        let endpoint = || {
+            Arc::new(Mutex::new(PipelineState {
+                auto_small_size: Some(32),
+                ..Default::default()
+            }))
+        };
+        let (src, dst) = (endpoint(), endpoint());
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.block = 4 << 20;
+        opts.capacity
+            .set(crate::resources::Capacity::estimate(memory << 20, u64::MAX))
+            .unwrap();
+        // Warm the adaptive budget past its initial 64-file limit so
+        // the number of files per request is set by the worker count.
+        for _ in 0..2 {
+            let work = worker.batch_budget.limit();
+            worker
+                .batch_budget
+                .observe(work, std::time::Duration::from_millis(1));
+        }
+        assert!(worker.batch_budget.limit().files >= count);
+        worker.fast_batch_files = count;
+        worker.process_item(sched.next()).unwrap();
+        let state = dst.lock().unwrap();
+        let requests: Vec<_> = state
+            .requests
+            .iter()
+            .filter_map(|r| match r {
+                Request::PutSmallBatch(files) => Some(files.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.iter().sum::<usize>(), count);
+        let biggest = requests.into_iter().max().unwrap();
+        if memory == 128 {
+            assert_eq!(biggest, group);
+            assert!(state.max_pending > 1);
+            assert_eq!(state.received, state.requests.len());
+            assert!(src.lock().unwrap().max_pending > 1);
+        } else {
+            assert!(biggest > group);
+        }
+    }
+}
+
+#[test]
+fn remote_batch_windows_cover_tiny_files_and_half_full_groups() {
+    for minimum in [2, crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH] {
+        assert_eq!(
+            remote_batch_window(minimum, FAST_BATCH_FILES, 0, false),
+            minimum
+        );
+        let files = minimum * STARTUP_BATCH_FILES;
+        let bytes = minimum as u64 * FAST_GROUP_BYTES / 2;
+        for i in [files - 1, files, files + 1] {
+            assert_eq!(
+                remote_batch_window(minimum, i, 0, true),
+                minimum + usize::from(i > files)
+            );
+        }
+        for n in [bytes - 1, bytes, bytes + 1] {
+            assert_eq!(
+                remote_batch_window(minimum, 1, n, true),
+                minimum + usize::from(n > bytes)
+            );
+        }
+    }
+    assert_eq!(remote_batch_window(2, FAST_BATCH_FILES, 0, true), 16);
+    assert_eq!(remote_batch_window(2, FAST_BATCH_FILES, u64::MAX, true), 32);
+}
+
+#[test]
 fn whole_file_groups_overlap_and_drain_both_endpoint_windows() {
     for (source_sync, destination_sync) in [(false, false), (true, false), (false, true)] {
         for failure in [
@@ -11634,5 +11716,43 @@ fn local_whole_file_batches_keep_the_size_limit_of_the_selected_copy_path() {
         let opts = Arc::get_mut(&mut worker.opts).unwrap();
         opts.tuning.request_size = Some(32 << 10);
         assert_eq!(fast_file_size_limit(opts, None), 32 << 10);
+    }
+}
+
+#[test]
+fn streaming_downloads_keep_exact_claims_without_buffered_file_ids() {
+    // All four claim types may recur across scan batches. A real claim
+    // supersedes a weak one. A second file must remain contested.
+    let first = Claim::File { dev: 1, ino: 11 };
+    let next = Claim::File { dev: 2, ino: 22 };
+    let name = b"dir/f\xff";
+    use ClaimResult::{Conflict, Contested, Existing, First};
+    for names_only in [false, true] {
+        for (prior, expected) in [
+            (Claim::Weak, [Existing, First, First, First]),
+            (Claim::Dir, [Existing, Existing, Conflict, Conflict]),
+            (Claim::Leaf, [Existing, Conflict, Conflict, Conflict]),
+            (first, [Existing, Conflict, Conflict, Contested]),
+        ] {
+            for (incoming, outcome) in [Claim::Weak, Claim::Dir, Claim::Leaf, next]
+                .into_iter()
+                .zip(expected)
+            {
+                let mut seen = DestinationClaims::new(names_only);
+                assert_eq!(seen.record(name, prior), First);
+                assert_eq!(seen.record(b"dir/f\xfe", first), First);
+                assert_eq!(seen.record(name, incoming), outcome);
+                assert_eq!(seen.record(b"dir/f\xfe", next), Contested);
+                if let DestinationClaims::Full(map) = &seen {
+                    let stored = if outcome == First { incoming } else { prior };
+                    assert_eq!(map[name.as_slice()], stored);
+                }
+                // A source that turned out to be the destination is skipped.
+                // A later regular file can then take its place.
+                seen.store(name.to_vec(), Claim::Weak);
+                assert_eq!(seen.record(name, next), First);
+                assert_eq!(seen.record(name, first), Contested);
+            }
+        }
     }
 }
