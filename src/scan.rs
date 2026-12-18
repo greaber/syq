@@ -41,6 +41,31 @@ impl Batching {
             Self::Minimal => SMALL_BATCH,
         }
     }
+    fn take_entries(
+        self,
+        entries: &mut std::vec::IntoIter<RootDirectoryEntry>,
+    ) -> Vec<RootDirectoryEntry> {
+        let before = entries.len();
+        let batch = entries.by_ref().take(self.chunk()).collect();
+        if self != Self::Normal
+            && before > BATCH
+            && entries.len().next_power_of_two() < before.next_power_of_two()
+        {
+            // Moving out individual names leaves the directory's full allocation
+            // in the iterator. Repack at powers of two so the total work stays
+            // linear even when a large directory takes many batches.
+            let mut tail: Vec<_> = std::mem::take(entries).collect();
+            tail.shrink_to_fit();
+            *entries = tail.into_iter();
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            // SAFETY: glibc releases unused pages from its own heaps.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+        batch
+    }
+
     fn batch(self) -> usize {
         match self {
             Self::Normal => BATCH,
@@ -285,7 +310,7 @@ impl DescriptorScan<'_> {
             Some(entries) => entries,
             None => sorted_directory_entries(self.root.read_open_directory_entries(&opened)?),
         };
-        let batch: Vec<_> = entries.by_ref().take(self.batches.chunk()).collect();
+        let batch = self.batches.take_entries(&mut entries);
         let mut events = Vec::with_capacity(batch.len());
         let mut children = Vec::new();
         let mut retained = 0;
@@ -960,6 +985,31 @@ mod tests {
     use std::fs;
     use std::os::unix::ffi::OsStringExt;
     use std::process::Command;
+
+    #[test]
+    fn compact_directory_scans_keep_every_name_in_order_across_shrinks() {
+        for batches in [Batching::Compact, Batching::Minimal] {
+            let count = 4 * BATCH + 1;
+            let name = |i: usize| format!("name-{i:08}").into_bytes();
+            let input = (0..count)
+                .rev()
+                .map(|i| RootDirectoryEntry::from_name(name(i), Some(crate::sys::MODE_REGULAR)))
+                .collect();
+            let mut entries = sorted_directory_entries(input);
+            let mut next = 0;
+            while !entries.as_slice().is_empty() {
+                let batch = batches.take_entries(&mut entries);
+                assert_eq!(batch.len(), batches.chunk().min(count - next));
+                for entry in batch {
+                    assert_eq!(entry.name, name(next));
+                    assert_eq!(entry.file_type, Some(crate::sys::MODE_REGULAR));
+                    next += 1;
+                }
+                assert_eq!(entries.len(), count - next);
+            }
+            assert_eq!(next, count);
+        }
+    }
 
     #[test]
     fn duplicate_directory_names_leave_each_distinct_name_to_be_scanned() {
