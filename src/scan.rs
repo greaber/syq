@@ -76,6 +76,8 @@ const FIRST_BATCH_MAX_DELAY: Duration = Duration::from_millis(50);
 /// one's destination up as it is shown, and a control connection keeps this
 /// many requests in flight (`conn::reply_queue`).
 pub(crate) const AHEAD: usize = crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH;
+/// A relay keeps at most this much estimated metadata for early lookups.
+pub(crate) const RELAY_LOOKUP_BYTES: usize = AHEAD * 1024 * 1024;
 /// Warnings and ignored paths such a scan holds with those batches before it
 /// stops reading ahead, so that a scan producing mostly these, faster than
 /// they are reported, holds no more of them than about a batch's worth.

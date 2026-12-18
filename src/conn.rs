@@ -1811,7 +1811,6 @@ impl Conn for RemoteConn {
         // destination answers lookups. Start those lookups together, without
         // waiting for another batch or holding back the root. Keep the
         // decoded storage charged until each batch goes to the planner.
-        const LOOKUP_BYTES: usize = crate::scan::AHEAD * 1024 * 1024;
         let mut held = VecDeque::new();
         let mut held_bytes = 0;
         loop {
@@ -1842,14 +1841,14 @@ impl Conn for RemoteConn {
                     Some(show),
                 ) if saw_root && b.len() <= crate::scan::FIRST_BATCH => {
                     let bytes = b.iter().map(Entry::size_hint).sum::<usize>();
-                    (bytes <= LOOKUP_BYTES).then_some((show, bytes))
+                    (bytes <= crate::scan::RELAY_LOOKUP_BYTES).then_some((show, bytes))
                 }
                 _ => None,
             };
             while !held.is_empty()
                 && show
                     .as_ref()
-                    .is_none_or(|(_, bytes)| held_bytes + bytes > LOOKUP_BYTES)
+                    .is_none_or(|(_, bytes)| held_bytes + bytes > crate::scan::RELAY_LOOKUP_BYTES)
             {
                 let (batch, _, bytes) = held.pop_front().unwrap();
                 held_bytes -= bytes;

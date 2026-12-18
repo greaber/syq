@@ -4496,8 +4496,10 @@ impl Planner<'_> {
                 }
                 Ok(())
             }
-            Response::BatchPlanDeferred if self.opts.inode_preservation.any() => {
-                self.early_lookups.rich_batch_deferred = true;
+            Response::BatchPlanDeferred => {
+                // A long link target can fill an ordinary reply. The next
+                // batch can still use early lookups.
+                self.early_lookups.rich_batch_deferred = self.opts.inode_preservation.any();
                 #[cfg(debug_assertions)]
                 let _ = crate::fsops::record_test_event(
                     "SYQ_TEST_DESTINATION_LOOKUPS",
