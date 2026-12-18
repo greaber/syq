@@ -2299,6 +2299,62 @@ fn range_mismatch_aborts_worker_with_both_pipelines_outstanding() {
 }
 
 #[test]
+fn one_remote_worker_can_overlap_groups_of_tiny_files() {
+    let group = STARTUP_BATCH_FILES;
+    for memory in [128, 256] {
+        let count = group * 3;
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        for i in 0..count {
+            sched.push_file(pipeline_job(format!("file{i}").as_bytes(), 32));
+        }
+        sched.scan_done();
+        let endpoint = || {
+            Arc::new(Mutex::new(PipelineState {
+                auto_small_size: Some(32),
+                ..Default::default()
+            }))
+        };
+        let (src, dst) = (endpoint(), endpoint());
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.block = 4 << 20;
+        opts.capacity
+            .set(crate::resources::Capacity::estimate(memory << 20, u64::MAX))
+            .unwrap();
+        // Warm the adaptive budget past its initial 64-file limit so
+        // the number of files per request is set by the worker count.
+        for _ in 0..2 {
+            let work = worker.batch_budget.limit();
+            worker
+                .batch_budget
+                .observe(work, std::time::Duration::from_millis(1));
+        }
+        assert!(worker.batch_budget.limit().files >= count);
+        worker.fast_batch_files = count;
+        worker.process_item(sched.next()).unwrap();
+        let state = dst.lock().unwrap();
+        let requests: Vec<_> = state
+            .requests
+            .iter()
+            .filter_map(|r| match r {
+                Request::PutSmallBatch(files) => Some(files.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.iter().sum::<usize>(), count);
+        let biggest = requests.into_iter().max().unwrap();
+        if memory == 128 {
+            assert_eq!(biggest, group);
+            assert!(state.max_pending > 1);
+            assert_eq!(state.received, state.requests.len());
+            assert!(src.lock().unwrap().max_pending > 1);
+        } else {
+            assert!(biggest > group);
+        }
+    }
+}
+
+#[test]
 fn remote_batch_windows_cover_tiny_files_and_half_full_groups() {
     for minimum in [2, crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH] {
         assert_eq!(

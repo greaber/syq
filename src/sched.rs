@@ -1154,6 +1154,33 @@ impl Sched {
         self.job_limit.set(n).expect("one limit per copy");
     }
 
+    /// Keep scanning while the current group fits. Only the planner
+    /// adds jobs. It samples memory without holding either scheduler lock,
+    /// at most once per group of new records.
+    pub fn extend_remote_scan(
+        &self,
+        next: &std::cell::Cell<usize>,
+        extra: impl FnOnce() -> usize,
+    ) -> bool {
+        let Some(&step) = self.job_limit.get() else {
+            return false;
+        };
+        // Smaller windows force retirement in tests.
+        if step < crate::scan::BATCH {
+            return false;
+        }
+        let count = self.jobs.lock().unwrap().len();
+        if count < step.max(next.get()) {
+            return true;
+        }
+        if count - step < extra() {
+            next.set(count.saturating_add(step));
+            return true;
+        }
+        next.set(0);
+        false
+    }
+
     pub fn streaming_start_files(&self, default: usize) -> usize {
         default.min(self.job_limit.get().copied().unwrap_or(default))
     }

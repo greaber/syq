@@ -158,6 +158,25 @@ impl Capacity {
         self.memory <= 1
     }
 
+    // A remote copy pays for a round trip every time its queue drains.
+    // Recheck the coordinator's own memory before waiting for a group.
+    // Neither the remote receiver's ceiling nor the worker count changes.
+    pub fn extra_remote_jobs() -> usize {
+        #[cfg(target_os = "linux")]
+        let available = linux::memory();
+        #[cfg(not(target_os = "linux"))]
+        let available = 0;
+        Self::remote_job_space(available)
+    }
+
+    fn remote_job_space(available: u64) -> usize {
+        // Keep the ordinary half-memory reserve, the scan allowance and
+        // one compact worker. Charge 1 KiB per extra job. Long paths
+        // and the receiver's writes also count against the next sample.
+        let spare = Self::budget(available).saturating_sub((COMPACT_MIB as u64) << 20);
+        usize::try_from(spare / 1024).unwrap_or(usize::MAX)
+    }
+
     pub fn job_limit(self, tmpfs: bool, available: u64) -> usize {
         let limit = crate::scan::BATCH * usize::from(self.memory).max(1);
         if !tmpfs {
@@ -476,7 +495,6 @@ mod linux {
         (Capacity::estimate(bytes, tasks), bytes)
     }
 
-    #[cfg(target_env = "gnu")]
     pub(super) fn memory() -> u64 {
         let (bytes, hierarchy) = resources();
         limits(bytes, hierarchy, false).0
@@ -501,6 +519,19 @@ mod linux {
 mod tests {
     use super::*;
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn extra_scan_jobs_keep_the_memory_reserve() {
+        let minimum = 144 * MIB;
+        let space = Capacity::remote_job_space;
+        assert_eq!(space(0), 0);
+        assert_eq!(space(minimum - 1), 0);
+        assert_eq!(space(minimum), 0);
+        assert_eq!(space(minimum + 2047), 0);
+        assert_eq!(space(minimum + 2048), 1);
+        assert_eq!(space(minimum + 8 * MIB), 4096);
+        assert!(space(u64::MAX) >= space(1024 * MIB));
+    }
 
     #[test]
     fn remote_scan_batches_depend_on_memory_even_when_processes_are_limited() {

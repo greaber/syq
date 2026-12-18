@@ -5294,6 +5294,7 @@ fn run_transfer(
     let streaming_batch_limit = fast_file_size_limit(&opts, bwlimit.as_deref());
     let retired_mixed = std::cell::Cell::new(false);
     let earlier_in_retired = std::cell::Cell::new(0usize);
+    let next_job_check = std::cell::Cell::new(0);
     let streaming_checked_jobs = std::cell::Cell::new(0);
     let streaming_all_batched = std::cell::Cell::new(true);
     // For ordinary fresh SSH trees the total size matters more than
@@ -5427,6 +5428,14 @@ fn run_transfer(
         }
         // Progress counts shrink when workers find matches. Once the queue
         // is live, retire by the records retained, even for an empty batch.
+        if !opts.same_host
+            && sched.extend_remote_scan(
+                &next_job_check,
+                crate::resources::Capacity::extra_remote_jobs,
+            )
+        {
+            return;
+        }
         if let Some(mixed) = sched.retire_jobs(source_filesystem.as_ref().map(|fs| fs.device)) {
             retired_mixed.set(retired_mixed.get() || mixed);
             // The notice deduplicates retries by job index. Count the

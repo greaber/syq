@@ -826,6 +826,10 @@ impl Worker {
         self.automatic_upload().then(|| self.sched.start_upload())
     }
 
+    fn one_worker_fits(&self) -> bool {
+        self.opts.capacity.get().is_some_and(|c| c.workers() == 1)
+    }
+
     fn automatic_remote_batches(&self) -> bool {
         !self.opts.same_host
             && (self.opts.src_remote || self.opts.dst_remote)
@@ -1045,7 +1049,7 @@ impl Worker {
         };
         let window = if self.automatic_remote_batches() {
             let bytes = jobs.iter().map(|job| job.entry.size).sum::<u64>();
-            let single = self.opts.capacity.get().is_some_and(|c| c.workers() == 1);
+            let single = self.one_worker_fits();
             remote_batch_window(window, jobs.len(), bytes, single)
         } else {
             window
@@ -1327,10 +1331,14 @@ impl Worker {
         // A same-machine copy's receiver runs on this machine, so its
         // requests cost no network round trip and its groups stay small
         // enough in files to share out when every file is queued at once.
-        // Groups bound for another machine keep only their byte limit: each
-        // costs a round trip.
+        // When only one worker fits, it can overlap several requests
+        // within the same batch. Start writing tiny files before the
+        // entire batch has been read. Otherwise keep groups large so
+        // that the remote end needs fewer round trips.
         let group_files = if self.opts.same_host {
             LOCAL_GROUP_FILES
+        } else if self.automatic_remote_batches() && self.one_worker_fits() {
+            STARTUP_BATCH_FILES
         } else {
             usize::MAX
         };

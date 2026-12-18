@@ -75,9 +75,10 @@ Fixing the worker count or setting transfer sizes with
 On Linux, syq can pause a directory scan until workers finish a group
 of files, then release the memory used to plan them. This applies to
 automatic local and remote copies when syq recognizes local storage at
-both ends. For a local copy to tmpfs, smaller groups leave more room for
-the files themselves. Waiting for a group to finish can slow a copy,
-especially on a slow link.
+both ends. During a remote copy, syq checks available memory again and
+can keep scanning while there is room. For a local copy to tmpfs,
+smaller groups leave more room for the files themselves. Waiting for a
+group to finish can slow a copy, especially on a slow link.
 
 A Linux source with little free memory can release directory entries
 as it scans and send smaller batches of names. A slow connection can
