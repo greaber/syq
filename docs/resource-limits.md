@@ -79,11 +79,13 @@ both ends. For a local copy to tmpfs, smaller groups leave more room for
 the files themselves. Waiting for a group to finish can slow a copy,
 especially on a slow link.
 
-A Linux source with little free memory can send smaller batches of
-directory entries. The planner still keeps the destination names it
-needs to detect conflicts. These names and the filesystem's own records
-can use substantial memory on large trees. Some options, including
-preserving hard links, require keeping the full plan.
+A Linux source with little free memory can release directory entries
+as it scans and send smaller batches of names. A slow connection can
+make the extra batches noticeable. Syq still needs space to sort each
+directory and keep destination names for conflict checks. These names
+and the filesystem's own records can use substantial memory on large
+trees. Some options, including preserving hard links, require keeping
+the full plan.
 
 On the same ZFS filesystem, automatic copies can use more workers for
 direct file copies than for transfers that need data buffers. The worker

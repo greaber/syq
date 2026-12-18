@@ -3078,6 +3078,19 @@ fn recycling_waits_for_workers_and_work_returned_between_items() {
 }
 
 #[test]
+fn the_ssh_plan_counts_retired_windows_before_a_single_file_tail() {
+    let mut jobs = Jobs::default();
+    for _ in 0..2 {
+        jobs.push(test_job(b"large", 10_000_000));
+        jobs.push(test_job(b"small", 17));
+        jobs.recycle();
+    }
+    jobs.push(test_job(b"last", 1));
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs.planned_size(), (5, 20_000_035));
+}
+
+#[test]
 fn recycling_keeps_link_counts_and_resets_per_file_state() {
     let sched = Arc::new(Sched::new(64, 128));
     sched.limit_jobs(2);

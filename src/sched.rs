@@ -424,8 +424,9 @@ const JOBS_PER_CHUNK: usize = 1024;
 
 #[derive(Default)]
 pub struct Jobs {
-    /// Earlier files were already processed and their records released.
-    recycled: bool,
+    /// Keep the full plan size for SSH scheduling after releasing jobs.
+    retired_files: usize,
+    retired_bytes: u64,
     chunks: Vec<Arc<JobChunk>>,
     destinations: Vec<Option<Arc<Destination>>>,
     retries: HashMap<usize, Arc<RetryVersion>>,
@@ -616,15 +617,24 @@ impl Jobs {
     }
 
     pub fn multiple_files(&self) -> bool {
-        self.recycled || self.len() > 1
+        self.retired_files != 0 || self.len() > 1
+    }
+
+    pub fn planned_size(&self) -> (usize, u64) {
+        let bytes = self.iter().fold(self.retired_bytes, |total, job| {
+            total.saturating_add(job.entry.size)
+        });
+        (self.retired_files.saturating_add(self.len()), bytes)
     }
 
     /// Keep the counts used to bound retries for multiply linked targets.
     /// No representative or worker may still refer to the old indices.
     fn recycle(&mut self) {
         self.name_destinations(self.len());
+        let (retired_files, retired_bytes) = self.planned_size();
         *self = Self {
-            recycled: true,
+            retired_files,
+            retired_bytes,
             destination_names: std::mem::take(&mut self.destination_names),
             ..Self::default()
         };
@@ -1197,9 +1207,9 @@ impl Sched {
         .expect("record the number of settled jobs");
         jobs.recycle();
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        if limit <= crate::scan::BATCH {
-            // A whole group of paths just went away. Under this pressure
-            // there may be too little room to retain them on separate heaps.
+        {
+            // Return freed path storage while all workers are idle.
+            // It can remain spread across several heaps even on larger copies.
             // SAFETY: glibc manages its own heaps. No pointers are passed.
             unsafe {
                 libc::malloc_trim(0);

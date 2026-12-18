@@ -95,6 +95,21 @@ const CONNECTION_RECOVERY_ATTEMPTS: u32 = 3;
 
 // Group whole files up to this payload. A larger file travels alone.
 const FAST_GROUP_BYTES: u64 = 1 << 20;
+
+// A group of whole files can be just over half full. The read and
+// write requests share the same bounded batch. If only one worker fits,
+// also cover one request per startup group so a batch of tiny files
+// can overlap its round trips. Otherwise leave groups for other workers.
+fn remote_batch_window(minimum: usize, files: usize, bytes: u64, single: bool) -> usize {
+    let budget = bytes.min(crate::transfer_tuning::DEFAULT_BATCH_BYTES);
+    let window = minimum.max(budget.div_ceil(FAST_GROUP_BYTES / 2) as usize);
+    if single {
+        window.max(files.div_ceil(STARTUP_BATCH_FILES))
+    } else {
+        window
+    }
+}
+
 /// Files per group of a same-machine small-file batch. A worker that took a
 /// large batch while others were still connecting hands its later groups to
 /// them; with one group per batch it kept them all. Measured against 16, 256
@@ -5799,13 +5814,12 @@ fn run_transfer(
             } else {
                 let (multiplex_small_files, file_jobs, file_bytes) = {
                     let jobs = sched.jobs.lock().unwrap();
-                    (
-                        ssh_sharing_possible
-                            && (0..jobs.len()).all(|idx| shares_ssh_login(&opts, &jobs, idx)),
-                        jobs.len(),
-                        jobs.iter()
-                            .fold(0u64, |total, job| total.saturating_add(job.entry.size)),
-                    )
+                    // Releasing an earlier batch must not make an unsuitable
+                    // tree share one login just because the tail is small.
+                    let share = streaming_all_shareable.get()
+                        && (0..jobs.len()).all(|idx| shares_ssh_login(&opts, &jobs, idx));
+                    let (files, bytes) = jobs.planned_size();
+                    (share, files, bytes)
                 };
                 if workers_started.get() {
                     let planned = plan_channels(
@@ -7011,11 +7025,18 @@ fn scan_into_planner(
             progress.error(&format!("syq: {w}"));
         }
     };
-    let batches = pl.sched.scan_batches();
-    if batches != crate::scan::Batching::Normal {
+    use crate::scan::Batching;
+    // Existing remote trees still need large batches and overlapping
+    // lookups even when we retire completed jobs between batches.
+    let batches = match pl.sched.scan_batches() {
+        Batching::Normal => Batching::Normal,
+        _ if pl.batch_lookups_configured() => Batching::Remote,
+        local => local,
+    };
+    if batches != Batching::Normal {
         src.set_scan_batches(batches);
     }
-    let ahead = ahead && batches == crate::scan::Batching::Normal && pl.looks_up_early();
+    let ahead = ahead && pl.looks_up_early();
     // The planner, `f`, and how many batches were shown and not yet planned.
     let state = std::cell::RefCell::new((pl, f, 0usize));
     let mut sink = |entries: Vec<Entry>| {

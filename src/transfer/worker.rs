@@ -1043,15 +1043,10 @@ impl Worker {
         } else {
             crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH
         };
-        // Whole files can leave a group just over half full. Size the
-        // window in half groups so the extra request at that boundary
-        // need not wait for another round trip. Keep the usual short
-        // window for light batches so other workers can take their files.
-        // Read and write groups share one batch (at most 16 MiB).
         let window = if self.automatic_remote_batches() {
             let bytes = jobs.iter().map(|job| job.entry.size).sum::<u64>();
-            let budget = bytes.min(crate::transfer_tuning::DEFAULT_BATCH_BYTES);
-            window.max(budget.div_ceil(FAST_GROUP_BYTES / 2) as usize)
+            let single = self.opts.capacity.get().is_some_and(|c| c.workers() == 1);
+            remote_batch_window(window, jobs.len(), bytes, single)
         } else {
             window
         };

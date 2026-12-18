@@ -2299,6 +2299,32 @@ fn range_mismatch_aborts_worker_with_both_pipelines_outstanding() {
 }
 
 #[test]
+fn remote_batch_windows_cover_tiny_files_and_half_full_groups() {
+    for minimum in [2, crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH] {
+        assert_eq!(
+            remote_batch_window(minimum, FAST_BATCH_FILES, 0, false),
+            minimum
+        );
+        let files = minimum * STARTUP_BATCH_FILES;
+        let bytes = minimum as u64 * FAST_GROUP_BYTES / 2;
+        for i in [files - 1, files, files + 1] {
+            assert_eq!(
+                remote_batch_window(minimum, i, 0, true),
+                minimum + usize::from(i > files)
+            );
+        }
+        for n in [bytes - 1, bytes, bytes + 1] {
+            assert_eq!(
+                remote_batch_window(minimum, 1, n, true),
+                minimum + usize::from(n > bytes)
+            );
+        }
+    }
+    assert_eq!(remote_batch_window(2, FAST_BATCH_FILES, 0, true), 16);
+    assert_eq!(remote_batch_window(2, FAST_BATCH_FILES, u64::MAX, true), 32);
+}
+
+#[test]
 fn whole_file_groups_overlap_and_drain_both_endpoint_windows() {
     for (source_sync, destination_sync) in [(false, false), (true, false), (false, true)] {
         for failure in [

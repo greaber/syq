@@ -3062,7 +3062,8 @@ fn remote_copies_retire_completed_file_jobs_during_the_scan() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     t.expose_remote_syq();
-    let count = 2_149usize;
+    // Even the normal scan can supply a first batch of nearly 5,000 names.
+    let count = 6_001usize;
     for i in 0..count {
         write(&t.path(&format!("src/entry-{i}")), &i.to_le_bytes());
     }
@@ -3122,9 +3123,24 @@ fn remote_copies_retire_completed_file_jobs_during_the_scan() {
             (count - 255..=count).contains(&groups.iter().sum()),
             "{name}: {groups:?}"
         );
+        assert!(groups.len() >= 2, "{name}: {groups:?}");
         if !pull {
-            // The local scanner also observes the reduced batch size.
-            assert!(groups.len() >= 4, "{groups:?}");
+            // Existing destinations still get overlapping lookups in full
+            // batches with the planning limit enabled.
+            let log = t.path("lookups");
+            let output = command
+                .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+                .env("SYQ_TEST_EARLY_LOOKUPS", &log)
+                .run()
+                .unwrap();
+            assert_output_ok(&output);
+            let events = fs::read_to_string(log).unwrap();
+            let sent = events
+                .lines()
+                .filter(|line| line.starts_with("sent "))
+                .count();
+            assert!((1..=2).contains(&sent), "{events}");
+            assert_eq!(events.lines().filter(|line| *line == "used").count(), sent);
         }
     }
 }

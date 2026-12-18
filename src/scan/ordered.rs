@@ -22,7 +22,7 @@ impl Directory {
         Ok(Self {
             path,
             opened,
-            names,
+            names: names.into_iter(),
             ready: VecDeque::new(),
             descend: BTreeMap::new(),
         })
