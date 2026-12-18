@@ -309,7 +309,14 @@ impl Stream {
     pub(super) fn piece(&mut self, file: &File, len: u64, last: bool) -> io::Result<()> {
         self.pending += len;
         // Submit the final piece after the length has been set.
-        if !last && self.pending >= INTERVAL {
+        if !last {
+            self.checkpoint(file)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn checkpoint(&mut self, file: &File) -> io::Result<()> {
+        if self.pending >= INTERVAL {
             self.finish(file)?;
         }
         Ok(())

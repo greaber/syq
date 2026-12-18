@@ -1644,6 +1644,11 @@ impl FsOps {
             let probe = crate::sparse::reliable_extent_map(&source.old, &old);
             let mut copy = super::basis_copy::DonorCopy::new(&source.old, &stage.file);
             copy.pace(target);
+            if check {
+                // A wait can discard clean pages. Finish reading back each
+                // copied chunk before allowing writeback to discard it.
+                copy.defer_until_checked();
+            }
             let chunk = (CHECKED_COPY_CHUNK / patch.block).max(1) as usize;
             let mut first = 0;
             while first < patch.reuse.len() {
@@ -1662,8 +1667,11 @@ impl FsOps {
                 if start < end && copy.data(start, end, probe).is_err() {
                     return Ok(false);
                 }
-                if check && !self.holds_reused_between(&stage.file, patch, first..last)? {
-                    return Ok(false);
+                if check {
+                    if !self.holds_reused_between(&stage.file, patch, first..last)? {
+                        return Ok(false);
+                    }
+                    copy.after_check()?;
                 }
                 first = last;
             }

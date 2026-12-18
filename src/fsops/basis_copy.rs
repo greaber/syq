@@ -80,6 +80,8 @@ pub(super) struct DonorCopy<'a> {
     output: &'a File,
     #[cfg(target_os = "linux")]
     pending: Option<super::writeback::Stream>,
+    #[cfg(target_os = "linux")]
+    defer_until_checked: bool,
 }
 
 impl<'a> DonorCopy<'a> {
@@ -89,12 +91,27 @@ impl<'a> DonorCopy<'a> {
             output,
             #[cfg(target_os = "linux")]
             pending: None,
+            #[cfg(target_os = "linux")]
+            defer_until_checked: false,
         }
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn pace(&mut self, target: Option<super::writeback::Target>) {
         self.pending = target.map(super::writeback::Target::stream);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn defer_until_checked(&mut self) {
+        self.defer_until_checked = true;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn after_check(&mut self) -> io::Result<()> {
+        if let Some(p) = &mut self.pending {
+            p.checkpoint(self.output)?;
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -174,7 +191,7 @@ impl<'a> DonorCopy<'a> {
                 };
                 if n > 0 {
                     if let Some(p) = self.pending.as_mut().filter(|_| account) {
-                        p.piece(output, n as u64, false)?;
+                        p.piece(output, n as u64, self.defer_until_checked)?;
                     }
                     pos += n as u64;
                     continue;
@@ -219,7 +236,7 @@ impl<'a> DonorCopy<'a> {
             {
                 let bytes = plan.apply_counted(output)?;
                 if let Some(p) = &mut self.pending {
-                    p.piece(output, bytes, false)?;
+                    p.piece(output, bytes, self.defer_until_checked)?;
                 }
             }
             #[cfg(not(target_os = "linux"))]
@@ -243,6 +260,39 @@ fn buffered(input: &File, output: &File, start: u64, end: u64) -> io::Result<()>
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checked_donor_keeps_the_current_chunk_until_verification() {
+        use crate::fsops::writeback::{Target, INTERVAL};
+
+        let tree = crate::test_support::tempdir().unwrap();
+        let input = File::create_new(tree.path().join("input")).unwrap();
+        let output = File::create_new(tree.path().join("output")).unwrap();
+        let block = [0x73; 4096];
+        for offset in (0..INTERVAL).step_by(block.len()) {
+            input.write_all_at(&block, offset).unwrap();
+        }
+        let mut copy = DonorCopy::new(&input, &output);
+        copy.pace(Some(Target::Disk));
+        copy.defer_until_checked();
+        let half = INTERVAL / 2;
+        for start in [0, half] {
+            copy.data(start, start + half, false).unwrap();
+            assert_eq!(copy.pending.as_ref().unwrap().pending_bytes(), start + half);
+            let mut last = [0; 4096];
+            output
+                .read_exact_at(&mut last, start + half - block.len() as u64)
+                .unwrap();
+            assert_eq!(last, block);
+            copy.after_check().unwrap();
+            assert_eq!(
+                copy.pending.as_ref().unwrap().pending_bytes(),
+                (start + half) % INTERVAL
+            );
+        }
+        copy.finish().unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
