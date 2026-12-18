@@ -1043,6 +1043,214 @@ fn claimed_small_files_do_not_request_replacement_capacity() {
 }
 
 #[test]
+fn fresh_batch_distinguishes_siblings_from_workers_first_files() {
+    let sched = Sched::new(4096, 8192);
+    let large = 8 << 20;
+    for i in 0..144 {
+        let size = if i < 16 { large } else { 4096 };
+        sched.push_file(test_job(format!("f{i}").as_bytes(), size));
+    }
+    sched.scan_done();
+    // Four of eight workers have their first files while the other
+    // four are still starting. Each can take one more large file.
+    let first: [_; 4] = std::array::from_fn(|_| {
+        let Item::File(idx) = sched.next() else {
+            panic!("expected first file")
+        };
+        idx
+    });
+    let groups = first.map(|idx| {
+        let peers = sched.take_comparison_peers((idx, large), 8, 128, large, 128 << 20, true);
+        assert_eq!(peers.iter().filter(|&&i| i < 16).count(), 1);
+        peers
+    });
+    // Each batch has one more large file. The next large sibling
+    // is over budget and stops the scan before the small files.
+    for peers in groups {
+        assert_eq!(peers.len(), 1);
+        sched.complete_fast_batch(2);
+    }
+    {
+        let g = sched.inner.lock().unwrap();
+        assert_eq!(g.fast_batches, 0);
+        assert_eq!(g.probing, 0);
+        assert_eq!(g.fast_probing, 0);
+        assert_eq!(g.files.len(), 8 + 128);
+        assert_eq!(g.files.bytes, 8 * large + 128 * 4096);
+    }
+
+    // One remaining worker can take both sizes, then must return the
+    // small files it cannot compare and restore their bytes.
+    let Item::File(idx) = sched.next() else {
+        panic!("expected large file")
+    };
+    let peers = sched.take_comparison_peers((idx, large), 1, 128, large, 128 << 20, true);
+    let small: Vec<_> = peers.into_iter().filter(|&i| i >= 16).collect();
+    assert_eq!(small.len(), 120);
+    sched.return_comparison_peers(&small);
+    sched.complete_fast_batch(8);
+    let g = sched.inner.lock().unwrap();
+    assert_eq!(g.fast_batches, 0);
+    assert_eq!(g.probing, 0);
+    assert_eq!(g.fast_probing, 0);
+    assert_eq!(g.files.len(), 128);
+    assert_eq!(g.files.bytes, 128 * 4096);
+}
+
+#[test]
+fn fresh_batch_leaves_payload_for_workers_still_connecting() {
+    // All the large files are siblings. Splitting only by file count
+    // would let the first worker take all of them.
+    let sched = Sched::new(4096, 8192);
+    let large = 8 << 20;
+    {
+        let mut inner = sched.inner.lock().unwrap();
+        inner.scan_done = true;
+        for i in 0..256 {
+            let size = if i < 16 { large } else { 4096 };
+            inner.files.push_test((size, Reverse(FileOrder::new(i))));
+        }
+    }
+    for _ in 0..8 {
+        let Item::File(idx) = sched.next() else {
+            panic!("expected large file")
+        };
+        assert!(idx < 16);
+        let peers = sched.take_comparison_peers((idx, large), 8, 128, large, 128 << 20, true);
+        assert_eq!(peers.iter().filter(|&&i| i < 16).count(), 1);
+    }
+}
+
+#[test]
+fn fresh_batch_includes_first_files_already_taken_by_peers() {
+    // All workers wake together. Each removes its first file before
+    // anyone measures the remaining queue.
+    let size = 5 << 20;
+    for active in [4, 8, 16] {
+        let sched = Sched::new(4096, 8192);
+        {
+            let mut inner = sched.inner.lock().unwrap();
+            inner.scan_done = true;
+            for i in 0..2 * active {
+                inner.files.push_test((size, Reverse(FileOrder::new(i))));
+            }
+        }
+        let first = (0..active)
+            .map(|_| {
+                let Item::File(idx) = sched.next() else {
+                    panic!("expected first file")
+                };
+                idx
+            })
+            .collect::<Vec<_>>();
+        // Have the workers return to the queue in reverse order.
+        // Keep all the batches open until every worker has claimed its share.
+        let mut batches = Vec::new();
+        for idx in first.into_iter().rev() {
+            let peers =
+                sched.take_comparison_peers((idx, size), active, 128, size, 128 << 20, true);
+            batches.push(1 + peers.len());
+        }
+        for &n in &batches {
+            sched.complete_fast_batch(n);
+        }
+        assert_eq!(batches, vec![2; active]);
+    }
+}
+
+#[test]
+fn fresh_batch_gives_early_workers_the_extra_equal_files() {
+    // When workers reach the queue one at a time, leaving a third
+    // file to the last worker can cost a round trip on a download.
+    let size = 5 << 20;
+    for active in [4usize, 8, 16] {
+        for files in (2 * active - 1)..=(2 * active + 2) {
+            let sched = Sched::new(4096, 8192);
+            {
+                let mut inner = sched.inner.lock().unwrap();
+                inner.scan_done = true;
+                for i in 0..files {
+                    inner.files.push_test((size, Reverse(FileOrder::new(i))));
+                }
+            }
+            for i in 0..active {
+                let Item::File(idx) = sched.next() else {
+                    panic!("expected first file")
+                };
+                let peers =
+                    sched.take_comparison_peers((idx, size), active, 128, size, 128 << 20, true);
+                let expected = files / active + usize::from(i < files % active);
+                assert_eq!(
+                    1 + peers.len(),
+                    expected,
+                    "worker {i} of {active}, {files} files"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fresh_batch_preserves_single_worker_and_streaming_windows() {
+    for (workers, trickle) in [(1, false), (8, true)] {
+        let sched = Sched::new(4096, 8192);
+        if trickle {
+            sched.trickling_files(Some(8));
+        }
+        {
+            let mut inner = sched.inner.lock().unwrap();
+            inner.work_released = true;
+            for i in 0..4 {
+                inner.files.push_test((8 << 20, Reverse(FileOrder::new(i))));
+            }
+        }
+        let Some(Item::File(idx)) = sched.try_next() else {
+            panic!("expected first file")
+        };
+        let peers =
+            sched.take_comparison_peers((idx, 8 << 20), workers, 128, 8 << 20, 128 << 20, true);
+        assert_eq!(peers.len(), 3);
+    }
+}
+
+#[test]
+fn fresh_batch_rounds_near_an_even_share_of_large_files() {
+    // When the share is just under two full files, a strict byte limit
+    // would give the first worker a single file and leave two for a
+    // worker still connecting. Include smaller siblings in the count.
+    let large = (8 << 20) - 1;
+    for active in [8, 16] {
+        for count in [2 * active - 1, 2 * active, 2 * active + 1] {
+            let sched = Sched::new(4096, 8192);
+            {
+                let mut inner = sched.inner.lock().unwrap();
+                inner.scan_done = true;
+                for i in 0..(count * 7) {
+                    let bytes = if i < count { large } else { 4096 };
+                    inner.files.push_test((bytes, Reverse(FileOrder::new(i))));
+                }
+            }
+            let mut claimed = 0;
+            for _ in 0..active {
+                let Item::File(idx) = sched.next() else {
+                    panic!("expected large file")
+                };
+                assert!(idx < count);
+                let peers =
+                    sched.take_comparison_peers((idx, large), active, 128, large, 128 << 20, true);
+                let n = 1 + peers.iter().filter(|&&i| i < count).count();
+                if claimed == 0 {
+                    assert_eq!(n, 2);
+                }
+                assert!((count / active..=count.div_ceil(active)).contains(&n));
+                claimed += n;
+            }
+            assert_eq!(claimed, count);
+        }
+    }
+}
+
+#[test]
 fn fast_batches_share_the_queue_across_active_workers() {
     let sched = Sched::new(4096, 8192);
     {

@@ -1671,8 +1671,92 @@ impl Sched {
     /// WAN ceiling remains useful without letting early local workers drain it.
     pub fn begin_fast_batch(&self, active: usize, max_n: usize) -> usize {
         let mut g = self.inner.lock().unwrap();
+        Self::begin_sized_batch(&mut g, active, max_n, None).0
+    }
+
+    /// Size the batch and remove its siblings under the same queue lock.
+    /// Otherwise a second worker can divide the same files among fewer
+    /// workers before the first has taken its share.
+    pub fn take_comparison_peers(
+        &self,
+        (first, size): (usize, u64),
+        active: usize,
+        max_n: usize,
+        max_size: u64,
+        max_bytes: u64,
+        share_bytes: bool,
+    ) -> Vec<usize> {
+        let mut g = self.inner.lock().unwrap();
+        let (target, share) =
+            Self::begin_sized_batch(&mut g, active, max_n, share_bytes.then_some(size));
+        let siblings = Self::take_small_group(
+            &mut g,
+            Some(first),
+            max_size,
+            target - 1,
+            max_bytes.min(share).saturating_sub(size),
+            1,
+        );
+        // Other workers sizing their batches must not count these
+        // siblings as first files while we check their eligibility.
+        g.fast_probing += siblings.len();
+        siblings
+    }
+
+    /// Return ineligible siblings together, preserving their queue order.
+    pub fn return_comparison_peers(&self, files: &[usize]) {
+        if files.is_empty() {
+            return;
+        }
+        let queued: Vec<_> = {
+            let jobs = self.jobs.lock().unwrap();
+            files
+                .iter()
+                .map(|&idx| (jobs[idx].entry.size, Reverse(FileOrder::new(idx))))
+                .collect()
+        };
+        let mut g = self.inner.lock().unwrap();
+        g.probing -= files.len();
+        g.fast_probing -= files.len();
+        for file in queued {
+            g.files.push(file);
+        }
+        self.wake_takers(g, files.len());
+    }
+
+    /// With a first file size, also return a target for total batch bytes,
+    /// including that file. Otherwise only the file count is bounded.
+    /// Divide the queued bytes and the first files already claimed
+    /// among workers that have not taken a batch yet.
+    /// While directories are being created, arrivals are too irregular
+    /// to use the size of the queue as a measure of the work left.
+    fn begin_sized_batch(
+        g: &mut Inner,
+        active: usize,
+        max_n: usize,
+        first_bytes: Option<u64>,
+    ) -> (usize, u64) {
         debug_assert!(g.probing > g.fast_probing);
         let available_files = g.files.len() + 1;
+        let peers = active.saturating_sub(g.fast_batches).max(1);
+        let bytes = match first_bytes {
+            // Give earlier workers the extra file when sizes are alike. Round
+            // by half a file when the leader is large compared to the rest.
+            Some(size) if g.trickle_batch.is_none() && peers > 1 => {
+                // Other workers may have taken their first file too.
+                // Estimate those files at this one's size. Ordinary probes
+                // also count here, so allow at most one per worker.
+                let first = (g.probing - g.fast_probing).min(peers);
+                let bytes = g
+                    .files
+                    .bytes
+                    .saturating_add(size.saturating_mul(first as u64));
+                let average = bytes / (g.files.len() + first).max(1) as u64;
+                let rounding = (size / 2).max(average.min(size).saturating_sub(1));
+                bytes.div_ceil(peers as u64).saturating_add(rounding)
+            }
+            _ => u64::MAX,
+        };
         let target = match g.trickle_batch {
             // Files queued a few at a time leave busy workers holding few,
             // soon finished: this one takes its share against every worker,
@@ -1681,12 +1765,12 @@ impl Sched {
             // a few files would be split one per worker, each costing a
             // request of its own.
             Some(least) => available_files.div_ceil(active.max(1)).max(least),
-            None => available_files.div_ceil(active.saturating_sub(g.fast_batches).max(1)),
+            None => available_files.div_ceil(peers),
         }
         .clamp(1, max_n);
         g.fast_probing += 1;
         g.fast_batches += 1;
-        target
+        (target, bytes)
     }
 
     /// Further files claimed by a worker may include slow-path entries; mark
@@ -2036,7 +2120,8 @@ impl Sched {
     /// being probed, like `Item::File`.
     #[cfg(test)]
     pub fn take_small(&self, max_size: u64, max_n: usize, max_bytes: u64) -> Vec<usize> {
-        self.take_small_group(None, max_size, max_n, max_bytes, 1)
+        let mut g = self.inner.lock().unwrap();
+        Self::take_small_group(&mut g, None, max_size, max_n, max_bytes, 1)
     }
 
     pub fn take_small_near(
@@ -2046,7 +2131,8 @@ impl Sched {
         max_n: usize,
         max_bytes: u64,
     ) -> Vec<usize> {
-        self.take_small_group(Some(first), max_size, max_n, max_bytes, 1)
+        let mut g = self.inner.lock().unwrap();
+        Self::take_small_group(&mut g, Some(first), max_size, max_n, max_bytes, 1)
     }
 
     /// Take additional files for this worker to hash. Bound both the
@@ -2058,18 +2144,18 @@ impl Sched {
         max_n: usize,
         max_bytes: u64,
     ) -> Vec<usize> {
-        self.take_small_group(Some(first), max_bytes, max_n, max_bytes, active)
+        let mut g = self.inner.lock().unwrap();
+        Self::take_small_group(&mut g, Some(first), max_bytes, max_n, max_bytes, active)
     }
 
     fn take_small_group(
-        &self,
+        g: &mut Inner,
         first: Option<usize>,
         max_size: u64,
         max_n: usize,
         max_bytes: u64,
         active: usize,
     ) -> Vec<usize> {
-        let mut g = self.inner.lock().unwrap();
         let files = &mut g.files;
         // For hash look-ahead, leave each active worker an equal share.
         // Count the file already claimed and choose under the queue lock.

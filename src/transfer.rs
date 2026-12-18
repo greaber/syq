@@ -205,12 +205,14 @@ struct SshChannels {
     // The tuner can retire a worker and start its ID again. Only the
     // initial SSH workers can be assigned a shared position.
     slots: [std::sync::OnceLock<usize>; tune::START_SSH],
+    files: AtomicU64,
     bytes: AtomicU64,
 }
 
 impl SshChannels {
-    fn plan(&self, workers: usize, bytes: u64, step: impl FnOnce() -> u64) {
+    fn plan(&self, workers: usize, files: usize, bytes: u64, step: impl FnOnce() -> u64) {
         self.initial.store(workers, Relaxed);
+        self.files.store(files as u64, Relaxed);
         self.bytes.store(bytes, Relaxed);
         self.step.get_or_init(step);
     }
@@ -227,7 +229,7 @@ impl SshChannels {
         let slots = (step / (8 << 20)) as usize;
         // On a nearby link a new login is ready sooner. Four slots
         // suffice at very short delays. Allow one more per millisecond,
-        // up to eight, without moving the planned login thresholds.
+        // up to eight. Use the original buffer estimate for these slots.
         let slots = if let Some(time) = self.setup.get() {
             slots.min(time.as_millis().clamp(4, 8) as usize)
         } else {
@@ -282,13 +284,30 @@ impl SshChannels {
         let Some(&step) = self.step.get() else {
             return 0;
         };
-        // Whichever count is larger is a better lower bound. The planner
-        // includes each file in bytes_total before queuing it.
+        // The plan includes files still waiting for their directories.
+        // Live counts can advance before the next plan. They overlap,
+        // so take the larger value for both files and bytes.
         let bytes = self
             .bytes
             .load(Relaxed)
             .max(progress.bytes_total.load(Relaxed));
-        planned_ssh_channels(self.initial.load(Relaxed), bytes, step).max(1)
+        let workers = self.initial.load(Relaxed).min(tune::START_SSH);
+        // With many short jobs the first login can carry several windows
+        // of data while another login opens. Count up to 16 jobs per
+        // starter, including those waiting for directory creation.
+        // A few large files still benefit from independent connections.
+        let step = self.setup.get().map_or(step, |setup| {
+            let micros = setup.as_micros().clamp(1_000, 16_000) as u64;
+            let slots = workers.max(1) as u64;
+            let files = self
+                .files
+                .load(Relaxed)
+                .max(progress.files_total.load(Relaxed))
+                .min(16 * slots);
+            let nearby = step.min(8 << 20) * files * 1_000 / (slots * micros);
+            step.max(nearby.min(32 << 20))
+        });
+        planned_ssh_channels(workers, bytes, step).max(1)
     }
 }
 
@@ -5288,7 +5307,7 @@ fn run_transfer(
     let plan_channels = |initial, files, bytes, all_tcp: bool| {
         if plan_ssh_logins && files > 1 && !all_tcp {
             opts.ssh_channels
-                .plan(initial, bytes, || endpoints.ssh_login_step());
+                .plan(initial, files, bytes, || endpoints.ssh_login_step());
             true
         } else {
             false
