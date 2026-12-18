@@ -294,8 +294,8 @@ impl SshChannels {
         let workers = self.initial.load(Relaxed).min(tune::START_SSH);
         // With many short jobs the first login can carry several windows
         // of data while another login opens. Count up to 16 jobs per
-        // starter, using only files seen so far. A few large files
-        // still benefit from independent connections.
+        // starter, including those waiting for directory creation.
+        // A few large files still benefit from independent connections.
         let step = self.setup.get().map_or(step, |setup| {
             let micros = setup.as_micros().clamp(1_000, 16_000) as u64;
             let slots = workers.max(1) as u64;

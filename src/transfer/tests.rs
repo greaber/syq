@@ -3821,6 +3821,31 @@ fn short_ssh_copies_count_files_awaiting_directory_creation() {
 }
 
 #[test]
+fn short_ssh_floors_setup_time_and_caps_files_per_starter() {
+    // At 16 MiB per independent login, neither the original 8 MiB
+    // step nor the 32 MiB cap hides the effect of the boundary.
+    const STEP: u64 = 16 << 20;
+    for (micros, files, step) in [
+        (999, 16, STEP),
+        (1_000, 16, STEP),
+        (1_001, 16, STEP * 1_000 / 1_001),
+        (8_000, 127, STEP * 127 / 128),
+        (8_000, 128, STEP),
+        (8_000, 129, STEP),
+    ] {
+        let plan = SshChannels::default();
+        plan.setup
+            .set(std::time::Duration::from_micros(micros))
+            .unwrap();
+        let progress = Progress::new(false, false, None);
+        plan.plan(8, files, 6 * step - 1, || 8 << 20);
+        assert_eq!(plan.shared(&progress), 8);
+        progress.bytes_total.store(6 * step, Relaxed);
+        assert_eq!(plan.shared(&progress), 7);
+    }
+}
+
+#[test]
 fn short_ssh_setup_adjusts_only_the_volume_per_login() {
     use std::time::Duration;
     const MIB: u64 = 1 << 20;

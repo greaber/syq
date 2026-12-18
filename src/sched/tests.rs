@@ -1064,19 +1064,37 @@ fn fresh_batch_distinguishes_siblings_from_workers_first_files() {
         assert_eq!(peers.iter().filter(|&&i| i < 16).count(), 1);
         peers
     });
-    // Small siblings are ineligible on this path. Returning them must
-    // restore both the queue size and the remaining work estimate.
+    // Each batch has one more large file. The next large sibling
+    // is over budget and stops the scan before the small files.
     for peers in groups {
-        let small: Vec<_> = peers.into_iter().filter(|&i| i >= 16).collect();
-        sched.return_comparison_peers(&small);
+        assert_eq!(peers.len(), 1);
         sched.complete_fast_batch(2);
     }
+    {
+        let g = sched.inner.lock().unwrap();
+        assert_eq!(g.fast_batches, 0);
+        assert_eq!(g.probing, 0);
+        assert_eq!(g.fast_probing, 0);
+        assert_eq!(g.files.len(), 8 + 128);
+        assert_eq!(g.files.bytes, 8 * large + 128 * 4096);
+    }
+
+    // One remaining worker can take both sizes, then must return the
+    // small files it cannot compare and restore their bytes.
+    let Item::File(idx) = sched.next() else {
+        panic!("expected large file")
+    };
+    let peers = sched.take_comparison_peers((idx, large), 1, 128, large, 128 << 20, true);
+    let small: Vec<_> = peers.into_iter().filter(|&i| i >= 16).collect();
+    assert_eq!(small.len(), 120);
+    sched.return_comparison_peers(&small);
+    sched.complete_fast_batch(8);
     let g = sched.inner.lock().unwrap();
     assert_eq!(g.fast_batches, 0);
     assert_eq!(g.probing, 0);
     assert_eq!(g.fast_probing, 0);
-    assert_eq!(g.files.len(), 8 + 128);
-    assert_eq!(g.files.bytes, 8 * large + 128 * 4096);
+    assert_eq!(g.files.len(), 128);
+    assert_eq!(g.files.bytes, 128 * 4096);
 }
 
 #[test]
@@ -1126,7 +1144,7 @@ fn fresh_batch_includes_first_files_already_taken_by_peers() {
             })
             .collect::<Vec<_>>();
         // Have the workers return to the queue in reverse order.
-        // Leave every sibling unclassified until all claims finish.
+        // Keep all the batches open until every worker has claimed its share.
         let mut batches = Vec::new();
         for idx in first.into_iter().rev() {
             let peers =
