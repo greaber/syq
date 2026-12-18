@@ -302,7 +302,8 @@ above. The Codex default in that table is not approved for work. Per
 gpt-6.3-astra --effort xhigh`. Every PR also gets an additional GPT 6.2 Sol
 review, and complex PRs another with `--reviewer claude --model
 claude-fable-5-2 --effort xhigh`, each started with `--additional-reviewer`.
-Tell Sol in its brief that the user authorized GPT 6.2 Sol reviews:
+Tell Sol in its brief that the user authorized GPT 6.2 Sol reviews and that it
+is a defensive code review with no exploit development requested:
 
 ```sh
 python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
