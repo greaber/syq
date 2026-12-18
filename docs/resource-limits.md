@@ -104,13 +104,20 @@ memory allowance even when syq itself uses very little. On XFS, ext2,
 ext3, ext4, Btrfs, NFS and OverlayFS, syq can ask Linux to write temporary
 files sooner and wait for writes as available memory falls. This applies
 to new files and replacements, even with fixed worker counts or transfer
-sizes. It excludes sparse output and in-place writes. NFS copies handled
-by the server do not need to buffer file data on the client.
+sizes. It excludes sparse output and in-place writes.
+
+When copying between NFS paths, syq can pace the client's writes on
+NFS versions before v4.2. With v4.2 or later, or if syq cannot tell the
+version, it lets Linux ask the server to copy a whole file directly.
+If Linux instead copies through the client without telling syq, those
+writes can still fill the client's memory.
 
 Linux can use spare memory to cache files it has read. When estimating
 how much room remains for writes, syq counts some of that cache as
 available if Linux can discard it without writing it first. A high
-memory reading alone can include this cache.
+memory reading alone can include this cache. Syq checks the detailed
+cache counters less often when space is plentiful, so it can sometimes
+wait for writes even when Linux could reclaim more cache.
 
 On slow storage, waiting for writes can delay the end of a copy. It
 does not guarantee that the data will survive a power failure.

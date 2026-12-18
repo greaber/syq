@@ -2007,7 +2007,9 @@ impl FsOps {
             || self.sparse
             || cloned
             || destination_fs.synchronous
-            || (source_fs.network && destination_fs.network)
+            || (source_fs.network
+                && destination_fs.network
+                && !(destination_fs.is_nfs && writeback::nfs_client_copy(&d)))
         {
             None
         } else {
@@ -2028,7 +2030,9 @@ impl FsOps {
                     &mut source_offset,
                     d.as_raw_fd(),
                     &mut destination_offset,
-                    if read_ahead.is_some() || pace.is_some() {
+                    if pace.is_some() && source_fs.is_nfs && destination_fs.is_nfs {
+                        remaining.min(writeback::LOCAL_STEP) as usize
+                    } else if read_ahead.is_some() || pace.is_some() {
                         remaining.min(crate::read_ahead::BLOCK) as usize
                     } else {
                         // Preserve server-side copy offload as one operation.

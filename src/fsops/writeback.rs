@@ -14,6 +14,7 @@ use std::sync::{Mutex, OnceLock};
 
 const MIB: u64 = 1 << 20;
 pub(super) const INTERVAL: u64 = 8 * MIB;
+pub(super) const LOCAL_STEP: u64 = INTERVAL / 2;
 const SMALL: u64 = MIB / 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +40,14 @@ impl Target {
         Self::new(super::file_system_traits(file, key).file_system_type)
     }
 
+    // Only the buffered fallback needs pacing on a mount that may offload.
+    pub(super) fn kernel_copy_step(self, nfs_client: impl FnOnce() -> bool) -> Option<u64> {
+        match self {
+            Self::Nfs => nfs_client().then_some(LOCAL_STEP),
+            _ => Some(INTERVAL),
+        }
+    }
+
     pub(super) fn stream(self) -> Stream {
         Stream {
             target: self,
@@ -53,6 +62,42 @@ enum Pace {
     Off,
     Submit,
     Wait,
+}
+
+// On NFS versions before 4.2 a successful copy_file_range can be a
+// buffered client copy. Leave potential server copies in a single request.
+// The version is fixed for the mount. Cache only the last mount per writer.
+pub(super) fn nfs_client_copy(file: &File) -> bool {
+    thread_local! {
+        static LAST: Cell<Option<(u64, bool)>> = const { Cell::new(None) };
+    }
+    let Some(id) = super::mount_id(file) else {
+        return false;
+    };
+    if let Some((_, client)) = LAST.get().filter(|(mount, _)| *mount == id) {
+        return client;
+    }
+    let Ok(mounts) = std::fs::read("/proc/self/mountinfo") else {
+        return false;
+    };
+    let client = nfs_client_mount(&mounts, id);
+    LAST.set(Some((id, client)));
+    client
+}
+
+fn nfs_client_mount(mounts: &[u8], id: u64) -> bool {
+    let want = id.to_string();
+    mounts.split(|b| *b == b'\n').any(|line| {
+        let mut fields = line.split(|b| *b == b' ');
+        fields.next() == Some(want.as_bytes())
+            && fields.any(|f| f == b"-")
+            && matches!(fields.next(), Some(b"nfs" | b"nfs4"))
+            && fields.nth(1).is_some_and(|options| {
+                options.split(|b| *b == b',').any(|option| {
+                    matches!(option, b"vers=2" | b"vers=3" | b"vers=4.0" | b"vers=4.1")
+                })
+            })
+    })
 }
 
 struct Budget {
@@ -306,10 +351,6 @@ impl Stream {
         self.pending
     }
 
-    pub(super) fn can_offload(&self) -> bool {
-        self.target == Target::Nfs
-    }
-
     pub(super) fn new(fs: u32) -> Option<Self> {
         Target::new(fs).map(Target::stream)
     }
@@ -360,7 +401,7 @@ impl Local {
 
     pub(super) fn advance(&mut self, file: &File, bytes: u64, last: bool) -> io::Result<()> {
         self.pending += bytes;
-        if !last && self.pending >= INTERVAL / 2 {
+        if !last && self.pending >= LOCAL_STEP {
             let n = std::mem::take(&mut self.pending);
             self.pace = self.pace.max(account(n, Piece::Local));
             // Start the server's work before the file closes.
@@ -527,13 +568,30 @@ mod tests {
     }
 
     #[test]
+    fn only_known_older_nfs_mounts_take_the_client_copy_path() {
+        let table = b"11 5 0:25 / /old rw shared:3 - nfs src rw,vers=3,proto=tcp\n\
+                      12 5 0:26 / /a rw - nfs4 src rw,vers=4.0\n\
+                      13 5 0:27 / /b rw - nfs4 src rw,vers=4.1,rsize=4096\n\
+                      14 5 0:28 / /c rw - nfs4 src rw,vers=4.2\n\
+                      15 5 0:29 / /d rw - nfs4 src rw,vers=4.10\n\
+                      16 5 0:30 / /e rw - nfs4 src rw\n\
+                      17 5 0:31 / /f rw - cifs src rw,vers=3\n\
+                      18 5 0:32 / /g rw,vers=3 - nfs4 vers=4.1 rw,vers=4.2\n";
+        for id in 10..=18 {
+            assert_eq!(nfs_client_mount(table, id), (11..=13).contains(&id));
+        }
+        assert!(!nfs_client_mount(b"11 5 0: er - nfs src", 11));
+    }
+
+    #[test]
     fn offloaded_copies_do_not_request_client_writeback() {
         let nfs = Target::new(fs_caps::NFS_SUPER_MAGIC).unwrap();
-        assert!(nfs.stream().can_offload());
+        assert_eq!(nfs.kernel_copy_step(|| false), None);
+        assert_eq!(nfs.kernel_copy_step(|| true), Some(4 * MIB));
         assert_eq!(nfs.stream().target, Target::Nfs);
         for fs in [libc::OVERLAYFS_SUPER_MAGIC as u32, fs_caps::XFS_SUPER_MAGIC] {
             let target = Target::new(fs).unwrap();
-            assert!(!target.stream().can_offload());
+            assert_eq!(target.kernel_copy_step(|| unreachable!()), Some(INTERVAL));
             assert_eq!(target.stream().target, target);
         }
     }

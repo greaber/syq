@@ -81,6 +81,8 @@ pub(super) struct DonorCopy<'a> {
     #[cfg(target_os = "linux")]
     pending: Option<super::writeback::Stream>,
     #[cfg(target_os = "linux")]
+    kernel_step: Option<u64>,
+    #[cfg(target_os = "linux")]
     defer_until_checked: bool,
 }
 
@@ -92,12 +94,16 @@ impl<'a> DonorCopy<'a> {
             #[cfg(target_os = "linux")]
             pending: None,
             #[cfg(target_os = "linux")]
+            kernel_step: None,
+            #[cfg(target_os = "linux")]
             defer_until_checked: false,
         }
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn pace(&mut self, target: Option<super::writeback::Target>) {
+        self.kernel_step = target
+            .and_then(|t| t.kernel_copy_step(|| super::writeback::nfs_client_copy(self.output)));
         self.pending = target.map(super::writeback::Target::stream);
     }
 
@@ -167,12 +173,7 @@ impl<'a> DonorCopy<'a> {
         {
             let input = self.input;
             let output = self.output;
-            let account = self.pending.as_ref().is_some_and(|s| !s.can_offload());
-            let limit = if account {
-                super::writeback::INTERVAL
-            } else {
-                16 << 20
-            };
+            let limit = self.kernel_step.unwrap_or(16 << 20);
             let mut pos = start;
             while pos < end {
                 let mut src = pos as libc::loff_t;
@@ -190,7 +191,7 @@ impl<'a> DonorCopy<'a> {
                     )
                 };
                 if n > 0 {
-                    if let Some(p) = self.pending.as_mut().filter(|_| account) {
+                    if let Some(p) = self.pending.as_mut().filter(|_| self.kernel_step.is_some()) {
                         p.piece(output, n as u64, self.defer_until_checked)?;
                     }
                     pos += n as u64;
