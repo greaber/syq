@@ -2613,6 +2613,31 @@ impl SizeHint for Request {
     }
 }
 
+impl Response {
+    /// An extra lookup or scan batch costs a round trip. Above the usual
+    /// estimate, check the encoded length without allocating a frame.
+    pub(crate) fn oversized_metadata(&self) -> io::Result<bool> {
+        let estimate: usize = match self {
+            Self::ScanBatch(entries) => entries.iter().map(Entry::size_hint).sum(),
+            Self::BatchPlan {
+                directories,
+                others,
+            } => directories
+                .iter()
+                .chain(others.iter().flatten())
+                .map(|entry| entry.as_ref().map_or(1, Entry::size_hint))
+                .sum(),
+            _ => return Ok(false),
+        };
+        if estimate <= METADATA_BATCH_BYTES {
+            return Ok(false);
+        }
+        let bytes = postcard::experimental::serialized_size(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(bytes >= MAX_METADATA_FRAME)
+    }
+}
+
 impl SizeHint for Response {
     fn recycle_frames() -> bool {
         true

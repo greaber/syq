@@ -3851,7 +3851,9 @@ impl FsOps {
                     self.stat_many(directories, false)
                 };
                 let mut bytes = 0;
-                if !self.capture_plan_entries(directories, &mut dir_entries, &mut bytes) {
+                if self.preserving_inode_metadata()
+                    && !self.capture_plan_entries(directories, &mut dir_entries, &mut bytes)
+                {
                     return Ok(Response::BatchPlanDeferred);
                 }
                 let safe_to_stat_others = dir_entries.iter().all(|entry| {
@@ -3865,7 +3867,9 @@ impl FsOps {
                     } else {
                         self.stat_many(others, false)
                     };
-                    if !self.capture_plan_entries(others, &mut entries, &mut bytes) {
+                    if self.preserving_inode_metadata()
+                        && !self.capture_plan_entries(others, &mut entries, &mut bytes)
+                    {
                         return Ok(Response::BatchPlanDeferred);
                     }
                     Some(entries)

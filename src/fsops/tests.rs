@@ -2294,27 +2294,6 @@ fn plan_batch_keeps_requested_inode_metadata_and_bounds_its_reply() {
 }
 
 #[test]
-fn ordinary_plan_reply_counts_link_targets_and_missing_entries() {
-    let dir = crate::test_support::tempdir().unwrap();
-    let link = dir.path().join("link");
-    symlink("destination", &link).unwrap();
-    let paths = vec![path_bytes(&link), path_bytes(&dir.path().join("missing"))];
-    let mut ops = FsOps::new();
-    let mut entries = ops.stat_many(&paths, false);
-    let entry = entries[0].as_ref().unwrap();
-    assert_eq!(entry.link.as_deref(), Some(b"destination".as_slice()));
-    assert!(entries[1].is_none());
-    let start = crate::proto::METADATA_BATCH_BYTES - entry.size_hint() - 1;
-    let mut bytes = start;
-    assert!(ops.capture_plan_entries(&paths, &mut entries, &mut bytes));
-    bytes = start + 1;
-    assert_eq!(
-        ops.capture_plan_entries(&paths, &mut entries, &mut bytes),
-        !crate::identity::supports_capacity()
-    );
-}
-
-#[test]
 fn plan_batch_only_stats_leaves_below_ready_directories() {
     let root = test_dir();
     let ready = root.join("ready");

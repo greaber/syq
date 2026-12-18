@@ -1996,18 +1996,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 if drop_after_handling_for_test(&other) {
                     return Ok(());
                 }
-                if let Response::Stats(entries) = resp {
-                    write_metadata_batches(
-                        &mut w,
-                        entries,
-                        crate::proto::METADATA_BATCH_BYTES,
-                        |e| e.as_ref().map_or(1, crate::proto::Entry::size_hint),
-                        Response::StatsMore,
-                        Response::Stats,
-                    )?;
-                } else {
-                    w.write_owned(resp)?;
-                }
+                w.write_reply(resp)?;
             }
         }
     }
@@ -2525,26 +2514,53 @@ impl<W: Write> ObservedWriter<W> {
         self.inner.write_owned(response)
     }
 
+    fn write_reply(&mut self, response: Response) -> io::Result<()> {
+        match response {
+            Response::Stats(entries) => write_metadata_batches(
+                self,
+                entries,
+                METADATA_BATCH_BYTES,
+                |e| e.as_ref().map_or(1, Entry::size_hint),
+                Response::StatsMore,
+                Response::Stats,
+            ),
+            // v0.12.0 accepts deferral only for rich lookups, which the
+            // receiver already handles during metadata capture.
+            Response::BatchPlan { .. }
+                if crate::identity::supports_capacity() && response.oversized_metadata()? =>
+            {
+                self.write_owned(Response::BatchPlanDeferred)
+            }
+            _ => self.write_owned(response),
+        }
+    }
+
     fn write_scan_batch(
         &mut self,
-        batch: Vec<crate::proto::Entry>,
+        batch: Vec<Entry>,
         batches: crate::scan::Batching,
     ) -> io::Result<()> {
-        // Even ordinary paths and symlink targets can fill a message.
         // Leave room for two compact batches in a relay's lookup window.
-        let limit = if batches == crate::scan::Batching::Compact {
-            crate::proto::METADATA_BATCH_BYTES.min(crate::scan::RELAY_LOOKUP_BYTES / 2)
-        } else {
-            crate::proto::METADATA_BATCH_BYTES
-        };
-        write_metadata_batches(
-            self,
-            batch,
-            limit,
-            crate::proto::Entry::size_hint,
-            Response::ScanBatch,
-            Response::ScanBatch,
-        )
+        let compact = batches == crate::scan::Batching::Compact;
+        let reply = Response::ScanBatch(batch);
+        match reply {
+            Response::ScanBatch(entries) if compact || reply.oversized_metadata()? => {
+                let limit = if compact {
+                    METADATA_BATCH_BYTES.min(crate::scan::RELAY_LOOKUP_BYTES / 2)
+                } else {
+                    METADATA_BATCH_BYTES
+                };
+                write_metadata_batches(
+                    self,
+                    entries,
+                    limit,
+                    Entry::size_hint,
+                    Response::ScanBatch,
+                    Response::ScanBatch,
+                )
+            }
+            _ => self.write_owned(reply),
+        }
     }
 
     /// Check a response the source authority must allow, and send the

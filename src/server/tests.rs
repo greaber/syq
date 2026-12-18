@@ -1,10 +1,21 @@
 use crate::fsops;
 
-#[test]
-fn ordinary_scans_split_long_names_and_link_targets_in_order() {
-    use crate::proto::{FrameReader, FrameWriter, Response};
-    use crate::scan::Batching;
+fn metadata_writer() -> super::ObservedWriter<Vec<u8>> {
+    use crate::proto::FrameWriter;
+    let registry = std::sync::Arc::new(crate::transfer_observations::Registry::default());
+    super::ObservedWriter {
+        inner: FrameWriter::new(Vec::new(), false),
+        actor: registry.actor("server"),
+        registry,
+        last: std::time::Instant::now(),
+        enabled: false,
+        socket: None,
+        source_authority: None,
+        destination_results: None,
+    }
+}
 
+fn long_link_entries(count: usize) -> Vec<crate::proto::Entry> {
     // Make the long names in memory so the temporary filesystem's path
     // and symlink limits do not determine the size of the test messages.
     let tree = crate::test_support::tempdir().unwrap();
@@ -14,7 +25,7 @@ fn ordinary_scans_split_long_names_and_link_targets_in_order() {
     entry.link = Some(b"dir/".repeat(464));
     let prefix = "dir/".repeat(511);
     let path = |i| format!("{prefix}{i:04}").into_bytes();
-    let entries = (0..2304)
+    let entries = (0..count)
         .map(|i| crate::proto::Entry {
             path: path(i),
             ..entry.clone()
@@ -22,18 +33,17 @@ fn ordinary_scans_split_long_names_and_link_targets_in_order() {
         .collect::<Vec<_>>();
     assert_eq!(entries[0].size_hint(), 4096);
 
+    entries
+}
+
+#[test]
+fn ordinary_scans_split_long_names_and_link_targets_in_order() {
+    use crate::proto::{FrameReader, Response};
+    use crate::scan::Batching;
+
+    let entries = long_link_entries(2304);
     for (mode, per_batch) in [(Batching::Normal, 1536), (Batching::Compact, 512)] {
-        let registry = std::sync::Arc::new(crate::transfer_observations::Registry::default());
-        let mut writer = super::ObservedWriter {
-            inner: FrameWriter::new(Vec::new(), false),
-            actor: registry.actor("server"),
-            registry,
-            last: std::time::Instant::now(),
-            enabled: false,
-            socket: None,
-            source_authority: None,
-            destination_results: None,
-        };
+        let mut writer = metadata_writer();
         writer.write_scan_batch(entries.clone(), mode).unwrap();
         let data = writer.inner.into_inner().unwrap();
         let mut reader = FrameReader::new(data.as_slice());
@@ -51,6 +61,51 @@ fn ordinary_scans_split_long_names_and_link_targets_in_order() {
             reader.read_msg::<Response>().unwrap_err().kind(),
             std::io::ErrorKind::UnexpectedEof
         );
+    }
+}
+
+#[test]
+fn ordinary_destination_replies_defer_only_when_the_encoded_list_will_not_fit() {
+    use crate::proto::{FrameReader, Response};
+
+    let mut writer = metadata_writer();
+    // Above the 6 MiB estimate, but still small enough for a single reply.
+    let plan = |entries: Vec<crate::proto::Entry>| Response::BatchPlan {
+        directories: Vec::new(),
+        others: Some(entries.into_iter().map(Some).collect()),
+    };
+    writer.write_reply(plan(long_link_entries(1800))).unwrap();
+    let entries = long_link_entries(2304);
+    if crate::identity::supports_capacity() {
+        writer.write_reply(plan(entries.clone())).unwrap();
+    }
+    // A reply to another request can be ahead of the follow-up stats.
+    writer.write_reply(Response::Stats(vec![None])).unwrap();
+    let mut stats = entries.iter().cloned().map(Some).collect::<Vec<_>>();
+    stats.push(None);
+    writer.write_reply(Response::Stats(stats)).unwrap();
+
+    let data = writer.inner.into_inner().unwrap();
+    let mut reader = FrameReader::new(data.as_slice());
+    let mut read = || reader.read_msg::<Response>().unwrap();
+    assert!(matches!(read(), Response::BatchPlan { others: Some(v), .. } if v.len() == 1800));
+    if crate::identity::supports_capacity() {
+        assert!(matches!(read(), Response::BatchPlanDeferred));
+    }
+    assert!(matches!(read(), Response::Stats(v) if matches!(v.as_slice(), [None])));
+    let Response::StatsMore(mut first) = read() else {
+        panic!("expected first stats")
+    };
+    let Response::Stats(last) = read() else {
+        panic!("expected final stats")
+    };
+    first.extend(last);
+    assert_eq!(first.len(), entries.len() + 1);
+    assert!(first.pop().unwrap().is_none());
+    for (item, expected) in first.into_iter().zip(&entries) {
+        let got = item.unwrap();
+        assert_eq!(got.path, expected.path);
+        assert_eq!(got.link, expected.link);
     }
 }
 

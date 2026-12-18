@@ -638,3 +638,58 @@ fn files_from_across_chunks_handles_duplicates_bad_chains_and_late_parents() {
     assert_eq!(read(&t.path("dst/bad/ok")), b"valid");
     assert!(!t.path("dst/bad/missing").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn oversized_link_lookup_allows_later_ordinary_batches() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    // The full second batch needs more than one reply. The earlier and
+    // later batches contain only matching regular files. Keep the fixture
+    // small by giving each side a single inode for each kind of entry.
+    let mut target = "segment/".repeat(if env!("SYQ_BUILD_IDENTITY") == "v0.12.0" {
+        10
+    } else {
+        300
+    });
+    for side in ["src", "dst"] {
+        let dir = t.path(side);
+        fs::create_dir(&dir).unwrap();
+        let file = t.path(&format!("{side}-file"));
+        let link = t.path(&format!("{side}-link"));
+        fs::write(&file, b"data").unwrap();
+        if let Err(e) = std::os::unix::fs::symlink(&target, &link) {
+            // Some filesystems permit only short targets.
+            assert_eq!(e.raw_os_error(), Some(libc::ENAMETOOLONG));
+            target.truncate(80);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+        }
+        set_mtime(&file, 1_600_000_000);
+        set_mtime(&link, 1_600_000_000);
+        for (prefix, seed, count) in [('a', &file, 5000), ('b', &link, 5000), ('c', &file, 12000)] {
+            for i in 0..count {
+                fs::hard_link(seed, dir.join(format!("{prefix}{i:05}"))).unwrap();
+            }
+        }
+    }
+
+    let output = copy(&t, &rsh, &["--copy-metadata=mtime"]);
+    assert_output_ok(&output);
+    let out = stdout(&output);
+    assert!(out.contains("unchanged (17,000 files)"), "{out}");
+    assert_eq!(
+        fs::read_link(t.path("dst/b04999")).unwrap(),
+        Path::new(&target)
+    );
+    let log = fs::read_to_string(t.path("lookups")).unwrap();
+    let mut lines = log.lines();
+    if target.len() > 80 {
+        assert!(lines.any(|l| l == "deferred"), "{log}");
+        assert!(lines.any(|l| l.starts_with("stat ")), "{log}");
+    } else {
+        assert!(!log.lines().any(|l| l == "deferred"), "{log}");
+    }
+    assert!(lines.any(|l| l.starts_with("batch ")), "{log}");
+    let early = fs::read_to_string(t.path("early")).unwrap();
+    assert!(early.lines().any(|l| l == "used"), "{early}");
+}

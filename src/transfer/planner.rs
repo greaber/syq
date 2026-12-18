@@ -1228,7 +1228,7 @@ impl Planner<'_> {
                             break;
                         }
                     };
-                    if !self.early_lookups.batch_deferred {
+                    if !self.early_lookups.rich_batch_deferred {
                         self.show_upcoming(&next.batch, src_root, b"", dst_root);
                         next.shown = true;
                     }
@@ -1274,7 +1274,7 @@ impl Planner<'_> {
                         let warned = std::cell::Cell::new(false);
                         let source = state.source_base.clone();
                         let look_ahead =
-                            self.looks_up_early() && !self.early_lookups.batch_deferred;
+                            self.looks_up_early() && !self.early_lookups.rich_batch_deferred;
                         let track_emitted = current.has_more_lines;
                         let scanned = {
                             let scan_state =
@@ -4413,8 +4413,8 @@ impl Planner<'_> {
     pub(super) fn batch_lookups_configured(&self) -> bool {
         // With both options stat_many compares the strict observation's
         // identity and ctime against a second, rich snapshot.
-        if self.early_lookups.batch_deferred
-            || (self.opts.inode_preservation.any() && self.opts.expressions.update.is_some())
+        if self.opts.inode_preservation.any()
+            && (self.opts.expressions.update.is_some() || self.early_lookups.rich_batch_deferred)
         {
             return false;
         }
@@ -4497,7 +4497,9 @@ impl Planner<'_> {
                 Ok(())
             }
             Response::BatchPlanDeferred => {
-                self.early_lookups.batch_deferred = true;
+                // A long link target can fill an ordinary reply. The next
+                // batch can still use early lookups.
+                self.early_lookups.rich_batch_deferred = self.opts.inode_preservation.any();
                 #[cfg(debug_assertions)]
                 let _ = crate::fsops::record_test_event(
                     "SYQ_TEST_DESTINATION_LOOKUPS",
