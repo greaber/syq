@@ -42,25 +42,132 @@ fn ordinary_scans_split_long_names_and_link_targets_in_order() {
     use crate::scan::Batching;
 
     let entries = long_link_entries(2304);
-    for (mode, per_batch) in [(Batching::Normal, 1536), (Batching::Compact, 512)] {
+    let mut writer = metadata_writer();
+    writer
+        .write_scan_batch(entries.clone(), Batching::Normal, &mut Vec::new())
+        .unwrap();
+    let data = writer.inner.into_inner().unwrap();
+    let mut reader = FrameReader::new(data.as_slice());
+    for expected in entries.chunks(1536) {
+        let Response::ScanBatch(actual) = reader.read_msg::<Response>().unwrap() else {
+            panic!("expected scan batch");
+        };
+        assert_eq!(actual.len(), expected.len());
+        for (got, want) in actual.iter().zip(expected) {
+            assert_eq!(got.path, want.path);
+            assert_eq!(got.link, want.link);
+        }
+    }
+    assert_eq!(
+        reader.read_msg::<Response>().unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[test]
+fn compact_scans_fill_short_parts_across_batch_boundaries() {
+    use crate::proto::{FrameReader, Response};
+    use crate::scan::{Batching, FIRST_BATCH};
+
+    // A one-byte difference can push one or two original batches over
+    // the relay allowance. The split must carry across the 1,000th entry.
+    let mut entries = long_link_entries(2 * FIRST_BATCH);
+    for (bytes, count) in [
+        (2097, 1000),
+        (2098, 999),
+        (2099, 999),
+        (4194, 500),
+        (4195, 499),
+    ] {
+        for (i, entry) in entries.iter_mut().enumerate() {
+            entry.path = format!("f{i:06}").into_bytes();
+            entry.link = Some(vec![b'x'; bytes - entry.path.len() - 192]);
+            assert_eq!(entry.size_hint(), bytes);
+        }
         let mut writer = metadata_writer();
-        writer.write_scan_batch(entries.clone(), mode).unwrap();
+        let mut tail = Vec::new();
+        for batch in entries.chunks(FIRST_BATCH) {
+            writer
+                .write_scan_batch(batch.to_vec(), Batching::Compact, &mut tail)
+                .unwrap();
+        }
+        assert!(tail.len() <= count);
+        writer.flush_scan_tail(&mut tail).unwrap();
         let data = writer.inner.into_inner().unwrap();
         let mut reader = FrameReader::new(data.as_slice());
-        for expected in entries.chunks(per_batch) {
-            let Response::ScanBatch(actual) = reader.read_msg::<Response>().unwrap() else {
+        for expected in entries.chunks(count) {
+            let Response::ScanBatch(got) = reader.read_msg::<Response>().unwrap() else {
                 panic!("expected scan batch");
             };
-            assert_eq!(actual.len(), expected.len());
-            for (got, want) in actual.iter().zip(expected) {
-                assert_eq!(got.path, want.path);
-                assert_eq!(got.link, want.link);
-            }
+            assert!(got
+                .iter()
+                .map(|e| (&e.path, &e.link))
+                .eq(expected.iter().map(|e| (&e.path, &e.link))));
         }
         assert_eq!(
             reader.read_msg::<Response>().unwrap_err().kind(),
             std::io::ErrorKind::UnexpectedEof
         );
+    }
+}
+
+#[test]
+fn long_ignored_names_arrive_in_order_before_the_count() {
+    use crate::proto::{FrameReader, Response};
+    let names = long_link_entries(3200)
+        .into_iter()
+        .map(|e| e.path)
+        .collect::<Vec<_>>();
+    let mut writer = metadata_writer();
+    writer.write_ignored_paths(names.clone()).unwrap();
+    writer
+        .write_owned(Response::ScanIgnoredCount(names.len() as u64))
+        .unwrap();
+    let data = writer.inner.into_inner().unwrap();
+    let mut reader = FrameReader::new(data.as_slice());
+    let mut received = Vec::new();
+    let mut parts = 0;
+    let count = loop {
+        match reader.read_msg::<Response>().unwrap() {
+            Response::ScanIgnored(paths) => {
+                parts += 1;
+                received.extend(paths);
+            }
+            Response::ScanIgnoredCount(count) => break count,
+            _ => panic!("expected ignored paths followed by the count"),
+        }
+    };
+    assert_eq!(count, names.len() as u64);
+    assert_eq!(parts, 2);
+    assert_eq!(received, names);
+}
+
+#[test]
+fn metadata_fit_uses_the_encoded_frame_boundary() {
+    use crate::proto::{Response, SizeHint};
+    let mut reply = Response::ScanBatch(long_link_entries(2048));
+    let limit = reply.frame_limit();
+    // Extend existing targets evenly. They already use two length bytes,
+    // so each extra target byte adds exactly one byte to the frame.
+    let extra = limit - 1 - postcard::to_allocvec(&reply).unwrap().len();
+    for size in [limit - 1, limit, limit + 1] {
+        let Response::ScanBatch(entries) = &mut reply else {
+            unreachable!()
+        };
+        let count = entries.len();
+        if size < limit {
+            for (i, entry) in entries.iter_mut().enumerate() {
+                let target = entry.link.as_mut().unwrap();
+                target.resize(
+                    target.len() + extra / count + usize::from(i < extra % count),
+                    b'x',
+                );
+            }
+        } else {
+            entries[0].link.as_mut().unwrap().push(b'x');
+        }
+        assert_eq!(postcard::to_allocvec(&reply).unwrap().len(), size);
+        assert_eq!(reply.oversized_metadata().unwrap(), size >= limit);
     }
 }
 
