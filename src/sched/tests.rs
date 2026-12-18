@@ -3055,7 +3055,15 @@ fn remote_scans_check_space_again_before_retaining_another_group() {
     assert!(!sched.extend_remote_scan(&next, || step));
     assert_eq!(next.get(), 0);
     assert!(sched.extend_remote_scan(&next, || step + 1));
-    fill(step);
+    assert_eq!(next.get(), 2 * step + 1);
+    fill(1);
+    assert!(!sched.extend_remote_scan(&next, || step + 1));
+
+    // If only part of a group fits, stop at that allowance.
+    assert!(sched.extend_remote_scan(&next, || step + 1 + step / 2));
+    fill(step / 2 - 1);
+    assert!(sched.extend_remote_scan(&next, no_sample));
+    fill(1);
     assert!(!sched.extend_remote_scan(&next, || 0));
 }
 

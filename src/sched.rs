@@ -1156,7 +1156,7 @@ impl Sched {
 
     /// Keep scanning while the current group fits. Only the planner
     /// adds jobs. It samples memory without holding either scheduler lock,
-    /// at most once per group of new records.
+    /// then checks again after at most one more group.
     pub fn extend_remote_scan(
         &self,
         next: &std::cell::Cell<usize>,
@@ -1173,8 +1173,11 @@ impl Sched {
         if count < step.max(next.get()) {
             return true;
         }
-        if count - step < extra() {
-            next.set(count.saturating_add(step));
+        // The current estimate may cover only part of a group, especially
+        // if available memory has fallen since the scan started.
+        let remaining = extra().saturating_sub(count - step);
+        if remaining > 0 {
+            next.set(count.saturating_add(step.min(remaining)));
             return true;
         }
         next.set(0);

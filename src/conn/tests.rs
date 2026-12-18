@@ -2073,8 +2073,16 @@ fn relay_scan_overlaps_ready_batches_in_order_with_bounded_storage() {
         batch(i, FIRST_BATCH, 0);
     }
     batch(AHEAD + 1, FIRST_BATCH + 1, 0);
-    batch(AHEAD + 2, FIRST_BATCH, (1 << 20) + 1);
-    batch(AHEAD + 3, FIRST_BATCH, 1 << 20);
+    // Four batches fit exactly in the shared byte allowance. Once
+    // the first goes to the planner, the fifth needs one more byte
+    // than is free. Deliver the second before showing the fifth.
+    let mib = 1 << 20;
+    batch(AHEAD + 2, FIRST_BATCH, mib + 1);
+    batch(AHEAD + 3, FIRST_BATCH, mib - 1);
+    for i in 2..AHEAD {
+        batch(AHEAD + 2 + i, FIRST_BATCH, mib);
+    }
+    batch(2 * AHEAD + 2, FIRST_BATCH, mib + 2);
     let queued = budget.used() - before;
     let shown = std::cell::Cell::new(0);
     let mut delivered = 0;
@@ -2096,11 +2104,12 @@ fn relay_scan_overlaps_ready_batches_in_order_with_bounded_storage() {
                         shown.get(),
                         match i {
                             0 => AHEAD,
-                            j if j <= AHEAD + 2 => AHEAD + 1,
-                            _ => AHEAD + 2,
+                            j if j <= AHEAD + 1 => AHEAD + 1,
+                            j if j <= AHEAD + 3 => 2 * AHEAD + 1,
+                            _ => 2 * AHEAD + 2,
                         }
                     );
-                    if i == AHEAD + 3 {
+                    if i == 2 * AHEAD + 2 {
                         // A quiet source need not send another reply for the last
                         // ready batch to reach the planner.
                         send(Response::ScanIgnoredCount(17));
@@ -2116,7 +2125,7 @@ fn relay_scan_overlaps_ready_batches_in_order_with_bounded_storage() {
             },
             Some(&mut |entries| {
                 let i = shown.get();
-                let k = if i <= AHEAD { i } else { AHEAD + 3 };
+                let k = if i <= AHEAD { i } else { i + 1 };
                 assert_eq!(entries[0].path, format!("{k}/0").as_bytes());
                 shown.set(i + 1);
             }),
@@ -2124,7 +2133,10 @@ fn relay_scan_overlaps_ready_batches_in_order_with_bounded_storage() {
             &mut |_| unreachable!(),
         )
         .unwrap();
-    assert_eq!((delivered, shown.get(), count), (AHEAD + 5, AHEAD + 2, 17));
+    assert_eq!(
+        (delivered, shown.get(), count),
+        (2 * AHEAD + 4, 2 * AHEAD + 2, 17)
+    );
     assert_eq!(budget.used(), 0);
 }
 

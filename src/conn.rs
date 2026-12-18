@@ -1811,7 +1811,9 @@ impl Conn for RemoteConn {
         // destination answers lookups. Start those lookups together, without
         // waiting for another batch or holding back the root. Keep the
         // decoded storage charged until each batch goes to the planner.
+        const LOOKUP_BYTES: usize = crate::scan::AHEAD * 1024 * 1024;
         let mut held = VecDeque::new();
+        let mut held_bytes = 0;
         loop {
             let frame = if held.is_empty() {
                 Some(self.receive_response())
@@ -1822,33 +1824,46 @@ impl Conn for RemoteConn {
                 None
             };
             let Some(frame) = frame else {
-                let (batch, _) = held.pop_front().unwrap();
+                let (batch, _, bytes) = held.pop_front().unwrap();
+                held_bytes -= bytes;
                 sink(batch)?;
                 continue;
             };
-            // Larger batches already combine many lookups. Use the same
-            // size estimate as the sender. The decoder's reservation
-            // includes room for vector growth, even for short names.
-            let show = upcoming.as_mut().filter(|_| {
-                saw_root
-                    && matches!(&frame,
-                    Ok(ReceivedResponse { value: Response::ScanBatch(b), .. })
-                    if b.len() <= crate::scan::FIRST_BATCH
-                        && b.iter().map(Entry::size_hint).sum::<usize>() <= 1024 * 1024)
-            });
-            if show.is_none() {
-                for (batch, _) in held.drain(..) {
-                    sink(batch)?;
+            // Share the byte allowance across ready batches. Long names
+            // can reduce the depth without serializing every lookup.
+            // Use the sender's estimate, since the decoder also reserves
+            // space for collection growth.
+            let show = match (&frame, upcoming.as_mut()) {
+                (
+                    Ok(ReceivedResponse {
+                        value: Response::ScanBatch(b),
+                        ..
+                    }),
+                    Some(show),
+                ) if saw_root && b.len() <= crate::scan::FIRST_BATCH => {
+                    let bytes = b.iter().map(Entry::size_hint).sum::<usize>();
+                    (bytes <= LOOKUP_BYTES).then_some((show, bytes))
                 }
+                _ => None,
+            };
+            while !held.is_empty()
+                && show
+                    .as_ref()
+                    .is_none_or(|(_, bytes)| held_bytes + bytes > LOOKUP_BYTES)
+            {
+                let (batch, _, bytes) = held.pop_front().unwrap();
+                held_bytes -= bytes;
+                sink(batch)?;
             }
             let frame = frame?;
             match frame.value {
                 Response::ScanBatch(b) => {
                     validate_remote_scan_batch(&b, &mut saw_root, matcher.as_ref())
                         .with_context(|| format!("{}: unsafe remote scan", self.label))?;
-                    if let Some(show) = show {
+                    if let Some((show, bytes)) = show {
                         show(&b);
-                        held.push_back((b, frame._hold));
+                        held_bytes += bytes;
+                        held.push_back((b, frame._hold, bytes));
                     } else {
                         drop(frame._hold);
                         sink(b)?;
