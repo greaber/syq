@@ -1,6 +1,6 @@
 ---
 name: syq-benchmark
-description: How to measure syq performance and support a performance claim - benchmark duration, which resources to record, exact peak-memory measurement, and what to check when new code replaces an existing path. Use when benchmarking, comparing performance, writing a performance claim, or replacing or bypassing an existing copy or I/O path.
+description: How to measure syq performance and support a performance claim - benchmark duration, long campaign handoffs, which resources to record, exact peak-memory measurement, and what to check when new code replaces an existing path. Use when benchmarking, comparing performance, writing a performance claim, or replacing or bypassing an existing copy or I/O path.
 ---
 
 # Performance evidence
@@ -8,9 +8,10 @@ description: How to measure syq performance and support a performance claim - be
 ## Long campaigns
 
 Give each batch one question, a baseline and a stopping condition. Keep long
-jobs independent of the conversation when the runner supports it. Capture
-output under ignored `target/`, use completion notifications or bounded
-readiness checks, and inspect summaries before pulling in raw logs.
+jobs independent of the conversation when the runner supports it. Keep
+local logs under ignored `target/` and follow each host's storage rules.
+Use completion notifications or bounded readiness checks, and inspect
+summaries before pulling in raw logs.
 
 At a batch boundary, carry only the following into the next fresh context.
 Keep a short task-specific note in the shared `current-plans/` while needed.

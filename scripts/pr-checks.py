@@ -50,7 +50,7 @@ def report(number, json_report):
     print(f"Pull request #{pr.get('number')} {pr.get('url')} ({(pr.get('state') or '').lower()})")
     print(f"  branch {branch}, GitHub head {(pr.get('headRefOid') or '')[:7]}")
     print("Dispatched checks (latest result of each, then unfinished runs):")
-    print("\n".join(result_lines(results, active)))
+    print("\n".join(result_lines(results, active, pr=pr)))
     return exit_status
 
 

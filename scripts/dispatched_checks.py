@@ -216,7 +216,7 @@ def running(runs):
                   key=lambda run: run.get("createdAt") or "")
 
 
-def result_lines(results, active):
+def result_lines(results, active, *, pr=None):
     """Report lines for check results and unfinished runs, failures first."""
     labels = {"success": "passed", "failure": "failed", "timed_out": "timed out",
               "in_progress": "running"}
@@ -235,7 +235,7 @@ def result_lines(results, active):
     lines += [f"  {labels.get(run.get('status'), run.get('status') or 'unknown'):<8} "
               f"{run['workflow']} at {(run.get('headSha') or '')[:7]}  {run.get('url')}"
               for run in active]
-    if active and not any(unresolved(entry) for entry in ordered):
+    if active and pr and pr.get("state") == "OPEN" and not any(unresolved(entry) for entry in ordered):
         lines.append("  Pending runs alone do not block dispatched-checks. "
                      "Verify the required status on the reviewed head. "
                      "Check known failures for a later pass or resolution.")

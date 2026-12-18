@@ -471,10 +471,14 @@ class BranchStatusTests(unittest.TestCase):
 
     def test_pending_dispatch_advice_only_without_unresolved_failures(self):
         hint = "Pending runs alone do not block dispatched-checks."
-        self.assertNotIn(hint, self.status())
+        self.assertNotIn(hint, self.status(pr=self.pr))
         self.dispatch("ci.yml", 13, "2026-02-03T00:00:00Z", {"s3": None}, status="in_progress")
         self.assertIn(hint, self.status(pr=self.pr))
         self.assertIn(hint, self.pr_checks())
+        self.assertNotIn(hint, self.status())
+        self.assertNotIn(hint, self.pr_checks(state="CLOSED"))
+        self.assertNotIn(hint, self.pr_checks(state="MERGED", mergedAt="2026-02-04T00:00:00Z"))
+        self.assertNotIn(hint, self.status("--json", pr=self.pr))
         self.assertNotIn(hint, self.pr_checks("--json"))
         self.dispatch("ci.yml", 11, "2026-02-01T00:00:00Z", {"s3": "failure"}, head=self.previous)
         self.assertNotIn(hint, self.status(pr=self.pr, expected=1))
