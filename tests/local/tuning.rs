@@ -3058,6 +3058,79 @@ fn network_destinations_start_larger_small_file_trees_while_planning() {
 
 #[cfg(all(target_os = "linux", debug_assertions))]
 #[test]
+fn remote_copies_retire_completed_file_jobs_during_the_scan() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    t.expose_remote_syq();
+    let count = 2_149usize;
+    for i in 0..count {
+        write(&t.path(&format!("src/entry-{i}")), &i.to_le_bytes());
+    }
+    let mount = syq_rooted::fs_caps::file_system_of(&fs::File::open(&t.0).unwrap()).unwrap();
+    let local = mount.fsid().iter().any(|b| *b != 0)
+        && matches!(
+            mount.facts().kind,
+            "ext" | "xfs" | "btrfs" | "zfs" | "tmpfs" | "overlay"
+        );
+    for (name, pull, fixed) in [
+        ("upload", false, false),
+        ("download", true, false),
+        ("ceiling", true, false),
+        ("fixed", true, true),
+    ] {
+        let log = t.path(&format!("retired-{name}"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--no-tcp", "--no-progress", "--no-bootstrap", "--rsh"])
+            .arg(&rsh);
+        if fixed {
+            command.args(["--performance-tuning", "workers=2"]);
+        } else if name == "ceiling" {
+            command.args(["--resource-limits", "workers=2"]);
+        }
+        if pull {
+            command.args(["--from", "fake"]);
+        }
+        command.arg("--srcs-in").arg(t.path("src"));
+        if !pull {
+            command.args(["--to", "fake"]);
+        }
+        let output = command
+            .arg("--into")
+            .arg(t.path(name))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_RETIRED_FILE_BATCHES", &log)
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert_same_tree(&t.path("src"), &t.path(name));
+        if fixed || !local {
+            assert!(!log.exists(), "{name}");
+            continue;
+        }
+        let groups: Vec<usize> = fs::read_to_string(&log)
+            .unwrap_or_else(|e| panic!("{name} did not record retired files: {e}"))
+            .lines()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        assert!(groups.iter().all(|n| *n >= 256), "{name}: {groups:?}");
+        assert!(
+            (count - 255..=count).contains(&groups.iter().sum()),
+            "{name}: {groups:?}"
+        );
+        if !pull {
+            // The local scanner also observes the reduced batch size.
+            assert!(groups.len() >= 4, "{groups:?}");
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
 fn matching_files_release_local_planning_records_between_small_batches() {
     let t = Tmp::new();
     let count = 2_149usize;

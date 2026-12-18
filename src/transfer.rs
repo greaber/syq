@@ -3268,15 +3268,15 @@ fn run_transfer(
     };
     let defer_destination_mutations =
         args.hardlinks || multiple_distinct_sources || args.copy_policy.prune_before;
-    let automatic_local_scan = cfg!(target_os = "linux")
+    let automatic_scan = cfg!(target_os = "linux")
         && autotune
-        && opts.same_host
         && !opts.block_explicit
         && opts.tuning == Default::default()
         && !opts.restricted_source
         && !opts.restricted_receiver
         && !defer_destination_mutations
         && !opts.dry_run;
+    let automatic_local_scan = automatic_scan && opts.same_host;
     let small_copy_candidate = small_copy_eligible(&args, srcs, dst, &src_ep, &dst_ep);
     if !small_copy_candidate {
         start_tuning_history(&progress, history_details);
@@ -5059,24 +5059,29 @@ fn run_transfer(
             let mut workers = resources.workers();
             if !opts.block_explicit && opts.tuning == Default::default() {
                 let _ = opts.capacity.set(resources);
-                // Only an ordinary local scan can release a group of file
-                // jobs here. Preflight and hard links keep indices across
-                // the whole plan, and a remote receiver can retain claims.
-                if automatic_local_scan
+                // Preflight and hard links keep indices across the whole plan.
+                // A receiver that reports failures can also retain file claims.
+                if automatic_scan
+                    && !progress.receiver_lists_failures()
                     && !network_destination
                     && local_planning_filesystems(
                         source_filesystem.as_ref(),
                         destination_filesystem.as_ref(),
                     )
                 {
-                    let n = resources.job_limit(
-                        destination_filesystem
-                            .as_ref()
-                            .is_some_and(|fs| fs.kind == "tmpfs"),
-                        local_room,
-                    );
+                    let n = if !opts.same_host {
+                        estimate.job_limit(false, local_room)
+                    } else {
+                        resources.job_limit(
+                            destination_filesystem
+                                .as_ref()
+                                .is_some_and(|fs| fs.kind == "tmpfs"),
+                            local_room,
+                        )
+                    };
                     sched.limit_jobs(n);
-                    if !opts.inplace
+                    if opts.same_host
+                        && !opts.inplace
                         && !opts.sparse
                         && !opts.checksum
                         && !opts.reuses_blocks()
@@ -5445,7 +5450,9 @@ fn run_transfer(
             || multiple_distinct_sources
             || opts.src_remote
             || args.mapping.path.is_some(),
-        dst_seen: std::collections::HashMap::new(),
+        dst_seen: DestinationClaims::new(
+            automatic_scan && opts.src_remote && !opts.delete && args.mapping.path.is_none(),
+        ),
         missing_dirs: std::collections::HashSet::new(),
         blocked_directory_paths: std::collections::HashSet::new(),
         start_streaming: &start_streaming,

@@ -154,6 +154,10 @@ impl Capacity {
         self.memory == 0
     }
 
+    pub fn compact_scan(self) -> bool {
+        self.memory <= 1
+    }
+
     pub fn job_limit(self, tmpfs: bool, available: u64) -> usize {
         let limit = crate::scan::BATCH * usize::from(self.memory).max(1);
         if !tmpfs {
@@ -497,6 +501,21 @@ mod linux {
 mod tests {
     use super::*;
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn remote_scan_batches_depend_on_memory_even_when_processes_are_limited() {
+        for tasks in [1, u64::MAX] {
+            for (bytes, compact) in [
+                (0, true),
+                (256 * MIB - 1, true),
+                (256 * MIB, false),
+                (256 * MIB + 1, false),
+            ] {
+                assert_eq!(Capacity::estimate(bytes, tasks).compact_scan(), compact);
+            }
+        }
+        assert!(!Capacity::default().compact_scan());
+    }
 
     #[test]
     fn local_queues_fit_the_available_memory() {

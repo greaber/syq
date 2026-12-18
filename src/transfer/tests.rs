@@ -11636,3 +11636,41 @@ fn local_whole_file_batches_keep_the_size_limit_of_the_selected_copy_path() {
         assert_eq!(fast_file_size_limit(opts, None), 32 << 10);
     }
 }
+
+#[test]
+fn streaming_downloads_keep_exact_claims_without_buffered_file_ids() {
+    // All four claim types may recur across scan batches. A real claim
+    // supersedes a weak one. A second file must remain contested.
+    let first = Claim::File { dev: 1, ino: 11 };
+    let next = Claim::File { dev: 2, ino: 22 };
+    let name = b"dir/f\xff";
+    use ClaimResult::{Conflict, Contested, Existing, First};
+    for names_only in [false, true] {
+        for (prior, expected) in [
+            (Claim::Weak, [Existing, First, First, First]),
+            (Claim::Dir, [Existing, Existing, Conflict, Conflict]),
+            (Claim::Leaf, [Existing, Conflict, Conflict, Conflict]),
+            (first, [Existing, Conflict, Conflict, Contested]),
+        ] {
+            for (incoming, outcome) in [Claim::Weak, Claim::Dir, Claim::Leaf, next]
+                .into_iter()
+                .zip(expected)
+            {
+                let mut seen = DestinationClaims::new(names_only);
+                assert_eq!(seen.record(name, prior), First);
+                assert_eq!(seen.record(b"dir/f\xfe", first), First);
+                assert_eq!(seen.record(name, incoming), outcome);
+                assert_eq!(seen.record(b"dir/f\xfe", next), Contested);
+                if let DestinationClaims::Full(map) = &seen {
+                    let stored = if outcome == First { incoming } else { prior };
+                    assert_eq!(map[name.as_slice()], stored);
+                }
+                // A source that turned out to be the destination is skipped.
+                // A later regular file can then take its place.
+                seen.store(name.to_vec(), Claim::Weak);
+                assert_eq!(seen.record(name, next), First);
+                assert_eq!(seen.record(name, first), Contested);
+            }
+        }
+    }
+}
