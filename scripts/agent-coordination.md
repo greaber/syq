@@ -138,6 +138,7 @@ wake an agent that has stopped checking updates.
 Run the project’s required validation and `scripts/branch-status.py` before each
 review handoff and report what it shows that needs attention, including
 unrelated red master checks.
+Set `REVIEW_MODEL` and `REVIEW_EFFORT` to approved values for the reviewer in the example below.
 From a clean, pushed task branch with an open PR, provide a short task brief
 under `target/` or `current-plans/`. Include the user's actual requirements,
 constraints, exclusions, and unresolved questions. Label your own assumptions.
@@ -145,13 +146,13 @@ The PR description by itself is not evidence of what the user requested.
 
 ```sh
 python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
-  --reviewer codex --model gpt-6.3-astra --effort xhigh \
+  --reviewer codex --model "${REVIEW_MODEL:?}" --effort "${REVIEW_EFFORT:?}" \
   --brief target/task-brief.md
 ```
 
 Without `--reviewer`, the script defaults to Claude; without `--model`, it uses
 the selected reviewer's built-in model. Pass `--reviewer`, `--model`, and
-`--effort xhigh` explicitly per `AGENTS.md`. [Reviewer settings](#reviewer-settings)
+`--effort` explicitly with values approved for the current operator and task. [Reviewer settings](#reviewer-settings)
 lists the built-in defaults and the model, effort, and permission flags each
 reviewer uses. The tool resolves the GitHub PR head and repository
 identity, checks that your clean task branch matches it, fetches the head/base
@@ -205,9 +206,8 @@ with `review stop-loop` and start a new request. Use the same tool version for
 all participants in a review request.
 
 To request an independent second reviewer, run another `review start` with
-`--additional-reviewer` and explicit `--reviewer`, `--model`, and `--effort
-xhigh` flags (per `AGENTS.md`, e.g. Codex Astra plus Claude Fable 5.2 on
-complex PRs). It gets its own session, process, worktree, reports, round limit,
+`--additional-reviewer` and explicit `--reviewer`, `--model`, and `--effort`
+flags. It gets its own session, process, worktree, reports, round limit,
 and reviewer settings, all reused across its own rounds. Each request is triaged
 separately; there is no automatic agreement rule between reviewers. Use collect
 or triage mode when you want to compare their reports before deciding on fixes.
@@ -297,32 +297,11 @@ Codex, without a sandbox. Start reviews only where you would run that tool the
 same way yourself.
 
 `--model MODEL` and `--effort LEVEL` override the script's built-in defaults
-above. The Codex default in that table is not approved for work. Per
-`AGENTS.md`, the primary Codex review always passes `--reviewer codex --model
-gpt-6.3-astra --effort xhigh`. Every PR also gets a best-effort GPT 6.2 Sol
-review attempt, and complex PRs another with `--reviewer claude --model
-claude-fable-5-2 --effort xhigh`, each started with `--additional-reviewer`.
-Tell Sol in its brief that the user authorized GPT 6.2 Sol reviews and that it
-is a defensive code review of the user's own code with no exploit development
-requested:
-
-```sh
-python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
-  --reviewer codex --model gpt-6.3-astra --effort xhigh \
-  --brief target/task-brief.md
-python3 scripts/agent-coordination.py review start --pr 123 --agent implementation \
-  --additional-reviewer --mode collect --reviewer codex --model gpt-6.2-sol --effort xhigh \
-  --brief target/task-brief.md
-```
-
-Start the Sol review in collect mode. If it declines or returns no real review,
-retry once; if the retry also fails, proceed without it and say so in your
-report. A missing, declined or blocked Sol review never blocks merging; real
-findings in a Sol report are triaged like any other.
-
-This script cannot run Neon, which `AGENTS.md` requires on every PR. Run the
-Neon review through T3 `delegate_task`; outside T3 Code, report the missing Neon
-review as a blocker instead of substituting another model.
+above. Check the operator’s model, effort and review requirements before
+launching. The defaults describe the script’s behavior and grant no permission.
+Use `--additional-reviewer --mode collect` to gather another independent
+report for triage. If a required reviewer is unsupported here, use an approved
+review tool or report the gap. A missing review cannot count as completed.
 
 To add any other argument, repeat `--reviewer-option` once per argument; for
 example, `--reviewer-option=--append-system-prompt --reviewer-option='Focus on
