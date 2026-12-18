@@ -2033,37 +2033,49 @@ fn relay_scan_overlaps_ready_batches_in_order_with_bounded_storage() {
     let mut conn = connection_replaying(&[]);
     let (tx, rx) = std::sync::mpsc::channel();
     conn.rx = Some(Replies::new(rx, None));
-    let budget = crate::wire_budget::Budget::with_limit(16 << 20);
-    let send = |value, bytes| {
-        let mut hold = crate::wire_budget::Hold::with_budget(budget.clone());
-        hold.grow(bytes).unwrap();
-        tx.send(Ok(ReceivedResponse {
-            value,
-            _hold: hold,
-            started_at: std::time::Instant::now(),
-            bytes: 0,
-        }))
+    let budget = crate::wire_budget::Budget::with_limit(64 << 20);
+    let send = |value: Response| {
+        let wire = postcard::to_allocvec(&value).unwrap();
+        let hold = crate::wire_budget::Hold::with_budget(budget.clone());
+        let reply = crate::wire_budget::decode_with_hold(&wire, hold).unwrap();
+        tx.send(Ok(ReceivedResponse::from_frame((
+            reply,
+            std::time::Instant::now(),
+        ))))
         .unwrap();
     };
-    let batch = |i: usize, n, bytes| {
-        let entries = (0..n)
+    let batch = |i: usize, n: usize, target: usize| {
+        let mut entries: Vec<_> = (0..n)
             .map(|j| entry(format!("{i}/{j}").as_bytes()))
             .collect();
-        send(Response::ScanBatch(entries), bytes);
+        if target > 0 {
+            // A tree with deep directory names. Pad all but the first path
+            // so their combined size estimate lands on either side of 1 MiB.
+            let extra = target - entries.iter().map(Entry::size_hint).sum::<usize>();
+            let pad = b"/prefix".repeat(150);
+            for (j, e) in entries[1..].iter_mut().enumerate() {
+                let len = extra / (n - 1) + usize::from(j < extra % (n - 1));
+                e.path.extend_from_slice(&pad[pad.len() - len..]);
+            }
+            assert_eq!(entries.iter().map(Entry::size_hint).sum::<usize>(), target);
+        }
+        send(Response::ScanBatch(entries));
     };
     let mut root = entry(b"");
     root.kind = Kind::Dir;
-    send(Response::ScanBatch(vec![root]), 0);
-    // One batch past the look-ahead limit, then one entry and one
-    // byte over the two limits, followed by another small batch.
-    for i in 0..=AHEAD {
-        batch(i, FIRST_BATCH, 1 << 20);
+    send(Response::ScanBatch(vec![root]));
+    // A real, full compact frame must fit even with ordinary decoded
+    // collection accounting. Fill the window and leave one more ready.
+    let before = budget.used();
+    batch(0, FIRST_BATCH, 0);
+    let first = budget.used() - before;
+    for i in 1..=AHEAD {
+        batch(i, FIRST_BATCH, 0);
     }
-    batch(AHEAD + 1, FIRST_BATCH + 1, 1 << 20);
-    batch(AHEAD + 2, 1, (1 << 20) + 1);
-    batch(AHEAD + 3, 1, 1);
-
-    let queued = budget.used();
+    batch(AHEAD + 1, FIRST_BATCH + 1, 0);
+    batch(AHEAD + 2, FIRST_BATCH, (1 << 20) + 1);
+    batch(AHEAD + 3, FIRST_BATCH, 1 << 20);
+    let queued = budget.used() - before;
     let shown = std::cell::Cell::new(0);
     let mut delivered = 0;
     let count = conn
@@ -2091,12 +2103,12 @@ fn relay_scan_overlaps_ready_batches_in_order_with_bounded_storage() {
                     if i == AHEAD + 3 {
                         // A quiet source need not send another reply for the last
                         // ready batch to reach the planner.
-                        send(Response::ScanIgnoredCount(17), 0);
-                        send(Response::ScanDone, 0);
+                        send(Response::ScanIgnoredCount(17));
+                        send(Response::ScanDone);
                     }
                     if i == 0 {
                         // The remaining batches still hold their decoded memory.
-                        assert_eq!(budget.used(), queued - (1 << 20));
+                        assert_eq!(budget.used(), queued - first);
                     }
                 }
                 delivered += 1;

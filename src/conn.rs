@@ -1826,13 +1826,15 @@ impl Conn for RemoteConn {
                 sink(batch)?;
                 continue;
             };
-            // Larger batches already combine many lookups. Keep the
-            // additional window to at most one MiB per queued batch.
+            // Larger batches already combine many lookups. Use the same
+            // size estimate as the sender. The decoder's reservation
+            // includes room for vector growth, even for short names.
             let show = upcoming.as_mut().filter(|_| {
-                saw_root && frame.as_ref().is_ok_and(|f| {
-                    matches!(&f.value, Response::ScanBatch(b) if b.len() <= crate::scan::FIRST_BATCH)
-                        && f._hold.used() <= 1024 * 1024
-                })
+                saw_root
+                    && matches!(&frame,
+                    Ok(ReceivedResponse { value: Response::ScanBatch(b), .. })
+                    if b.len() <= crate::scan::FIRST_BATCH
+                        && b.iter().map(Entry::size_hint).sum::<usize>() <= 1024 * 1024)
             });
             if show.is_none() {
                 for (batch, _) in held.drain(..) {
