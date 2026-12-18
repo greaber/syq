@@ -8,7 +8,7 @@
 ## Worktrees, branches, and PRs
 
 - **Coordination-only primary checkout:** Never edit tracked files, commit, or switch branches in the primary `master` checkout. Preserve and report inherited dirtiness; only gitignored writes and branch/worktree admin belong there.
-- **`master` means `origin/master`:** Local `master` may be stale. Fetch first (`git fetch origin master`) and read/branch from `origin/master`, leaving pulling to the user.
+- **`master` means `origin/master`:** Local `master` may be stale. Fetch first (`git fetch origin master`) and read/branch from `origin/master`.
 - **1:1 task worktree:** Check `git status`, `git worktree list`, and `current-plans/` first, then start any repo-changing task in a dedicated worktree:
   ```bash
   git fetch origin master
