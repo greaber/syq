@@ -101,14 +101,22 @@ impl Budget {
     // detailed memory counters on every step can itself affect writeback. Give
     // the first direct writes a share of the initial budget before sampling.
     // Other writers, including remote senders, start sampling immediately.
-    fn should_sample(&self, before: u64, total: u64, piece: Piece) -> bool {
-        if before / self.stride == total / self.stride {
+    fn should_sample(
+        &self,
+        before: u64,
+        total: u64,
+        piece: Piece,
+        can_defer: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        if before / self.stride == total / self.stride
+            && !(before == 0 && matches!(piece, Piece::Local))
+        {
             return false;
         }
         let first = (self.initial - self.submit_at)
             .max(self.initial / 4)
             .min(512 * MIB);
-        !matches!(piece, Piece::Local) || total >= first
+        !matches!(piece, Piece::Local) || total >= first || !can_defer(self.initial)
     }
 
     // A full cache of clean input can leave the estimate permanently below
@@ -188,9 +196,9 @@ fn sample(bytes: u64, piece: Piece) -> Pace {
     let b = budget();
     let before = WRITTEN.fetch_add(bytes, Relaxed);
     let total = before.saturating_add(bytes);
-    if b.should_sample(before, total, piece) {
+    if b.should_sample(before, total, piece, Capacity::can_defer_write_sample) {
         if let Ok(_guard) = SAMPLING.try_lock() {
-            let (remaining, pending) = Capacity::write_memory(b.cache_allowance());
+            let (remaining, pending) = Capacity::write_memory(b.cache_allowance(), b.initial);
             LOW_ROOM.store(
                 remaining.is_none_or(|left| {
                     left <= b.initial / 2 || pending.is_some_and(|dirty| dirty >= left)
@@ -542,9 +550,11 @@ mod tests {
         ] {
             let b = Budget::new(room * MIB);
             let first = first * MIB;
-            assert!(b.should_sample(first - b.stride, first, Piece::Local));
-            assert!(!b.should_sample(0, first - 1, Piece::Local));
-            assert!(!b.should_sample(first, first + 1, Piece::Local));
+            assert!(b.should_sample(first - b.stride, first, Piece::Local, |_| true));
+            assert!(!b.should_sample(0, first - 1, Piece::Local, |_| true));
+            assert!(!b.should_sample(first, first + 1, Piece::Local, |_| true));
+            assert!(b.should_sample(0, 1, Piece::Local, |_| false));
+            assert!(b.should_sample(0, b.stride, Piece::Local, |_| false));
             for piece in [
                 Piece::Stream,
                 Piece::End,
@@ -552,8 +562,8 @@ mod tests {
                 Piece::Whole,
                 Piece::Range,
             ] {
-                assert!(b.should_sample(0, b.stride, piece));
-                assert!(!b.should_sample(0, b.stride - 1, piece));
+                assert!(b.should_sample(0, b.stride, piece, |_| true));
+                assert!(!b.should_sample(0, b.stride - 1, piece, |_| true));
             }
         }
     }

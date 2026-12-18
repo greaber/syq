@@ -113,8 +113,13 @@ impl Capacity {
     /// Remaining space, and the dirty backlog when space is running low.
     /// Keep a reserve before Linux has to reclaim cache just to accept a write.
     #[cfg(target_os = "linux")]
-    pub(crate) fn write_memory(max_cache: u64) -> (Option<u64>, Option<u64>) {
-        linux::write_memory(max_cache)
+    pub(crate) fn write_memory(max_cache: u64, initial: u64) -> (Option<u64>, Option<u64>) {
+        linux::write_memory(max_cache, initial)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn can_defer_write_sample(initial: u64) -> bool {
+        linux::can_defer_write_sample(initial)
     }
 
     pub fn current() -> Self {
@@ -548,7 +553,12 @@ mod linux {
         files
     }
 
-    fn sample(files: &[PathBuf], meminfo: &str, max_cache: u64) -> (Option<u64>, Option<u64>) {
+    fn write_sample(
+        files: &[PathBuf],
+        meminfo: &str,
+        max_cache: u64,
+        initial: u64,
+    ) -> (Option<u64>, Option<u64>) {
         // A parent or the host can have less room than a narrower limit.
         // Use the backlog from the same counter set as the free space.
         let groups = files.iter().filter_map(|dir| {
@@ -556,9 +566,16 @@ mod linux {
             let used = number(&dir.join("memory.current"))?;
             let raw = limit.saturating_sub(used);
             // Reading memory.stat can make the kernel refresh its own
-            // writeback counters. Use the raw space until the last quarter
-            // of the limit, then distinguish clean cache from pending writes.
-            if raw > limit / 4 {
+            // writeback counters. Usually wait until the last quarter.
+            // A writer that joined a busy group may have started with
+            // very little room. Check sooner if the backlog could already
+            // exceed the space left, even after the limit was raised.
+            let check_at = if initial < limit / 2 {
+                limit / 2
+            } else {
+                limit / 4
+            };
+            if raw > check_at {
                 return Some((raw, None));
             }
             let stat = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
@@ -586,11 +603,68 @@ mod linux {
         }
     }
 
-    pub(super) fn write_memory(max_cache: u64) -> (Option<u64>, Option<u64>) {
+    fn write_controllers() -> &'static [PathBuf] {
         static DIRS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-        let files = DIRS.get_or_init(|| controllers(resources().1));
+        DIRS.get_or_init(|| controllers(resources().1))
+    }
+
+    fn can_defer(files: &[PathBuf], host: Option<u64>, initial: u64) -> bool {
+        // The first local writes use at most half the initial allowance.
+        // Recheck the ceiling even before that point. Avoid memory.stat
+        // while the estimate is still plausible.
+        host.is_none_or(|free| free >= initial / 2)
+            && files
+                .iter()
+                .all(|dir| memory_ceiling(dir).is_none_or(|limit| limit >= initial))
+    }
+
+    pub(super) fn can_defer_write_sample(initial: u64) -> bool {
+        let host = fs::read_to_string("/proc/meminfo").ok();
+        can_defer(
+            write_controllers(),
+            host.as_deref().and_then(available),
+            initial,
+        )
+    }
+
+    pub(super) fn write_memory(max_cache: u64, initial: u64) -> (Option<u64>, Option<u64>) {
         let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        sample(files, &meminfo, max_cache)
+        write_sample(write_controllers(), &meminfo, max_cache, initial)
+    }
+
+    #[cfg(test)]
+    fn sample(files: &[PathBuf], meminfo: &str, max_cache: u64) -> (Option<u64>, Option<u64>) {
+        write_sample(files, meminfo, max_cache, u64::MAX)
+    }
+
+    #[test]
+    fn local_writes_recheck_host_and_parent_limits_before_the_first_sample() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let parent = tree.path();
+        let child = parent.join("child");
+        fs::create_dir(&child).unwrap();
+        let files = controllers(Some((child.clone(), parent.to_owned())));
+        fs::write(child.join("memory.max"), "4096").unwrap();
+        assert!(can_defer(&files, None, 4096));
+        assert!(can_defer(&files, Some(2048), 4096));
+        assert!(!can_defer(&files, Some(2047), 4096));
+        fs::write(parent.join("memory.high"), "128").unwrap();
+        assert!(!can_defer(&files, Some(4096), 4096));
+        fs::write(parent.join("memory.high"), "max").unwrap();
+        assert!(can_defer(&files, Some(4096), 4096));
+    }
+
+    #[test]
+    fn a_late_writer_sees_a_backlog_larger_than_its_starting_space() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let dir = tree.path();
+        fs::write(dir.join("memory.max"), "320").unwrap();
+        fs::write(dir.join("memory.current"), "224").unwrap();
+        fs::write(dir.join("memory.stat"), "file_dirty 192\nfile_writeback 32").unwrap();
+        let files = [dir.to_owned()];
+        assert_eq!(write_sample(&files, "", 30, 64), (Some(96), Some(224)));
+        fs::write(dir.join("memory.current"), "159").unwrap();
+        assert_eq!(write_sample(&files, "", 30, 64), (Some(161), None));
     }
 
     #[test]
