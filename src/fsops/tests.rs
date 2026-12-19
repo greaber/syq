@@ -1222,15 +1222,17 @@ fn mounted_nfs_reads_use_one_reader_per_eligible_file() {
     let limit = 144 << 20;
     let ample = || 8 << 30;
     let tight = || 160 << 20;
-    assert!(eligible(nfs, disk, limit + 1, true, true, tight));
-    assert!(!eligible(nfs, disk, limit + 1, false, true, tight));
-    assert!(!eligible(nfs, disk, limit + 1, true, false, tight));
-    assert!(eligible(nfs, disk, limit, true, true, ample));
-    assert!(!eligible(nfs, disk, limit + 1, true, true, ample));
-    assert!(!eligible(nfs, disk, 1 << 20, false, true, ample));
-    assert!(!eligible(nfs, disk, 1 << 20, true, false, ample));
-    assert!(!eligible(disk, disk, 1 << 20, true, true, ample));
-    for destination in [
+    let fresh = || true;
+    assert!(eligible(nfs, disk, limit + 1, true, true, fresh, tight));
+    assert!(!eligible(nfs, disk, limit + 1, false, true, fresh, tight));
+    assert!(!eligible(nfs, disk, limit + 1, true, false, fresh, tight));
+    assert!(eligible(nfs, disk, limit, true, true, fresh, ample));
+    assert!(!eligible(nfs, disk, limit + 1, true, true, fresh, ample));
+    assert!(!eligible(nfs, disk, 1 << 20, false, true, fresh, ample));
+    assert!(!eligible(nfs, disk, 1 << 20, true, false, fresh, ample));
+    assert!(!eligible(disk, disk, 1 << 20, true, true, fresh, ample));
+    assert!(!eligible(nfs, disk, limit, true, true, || false, ample));
+    for dest in [
         FileSystemTraits::default(),
         nfs,
         FileSystemTraits {
@@ -1242,7 +1244,22 @@ fn mounted_nfs_reads_use_one_reader_per_eligible_file() {
             ..disk
         },
     ] {
-        assert!(!eligible(nfs, destination, 1 << 20, true, true, ample));
+        assert!(!eligible(nfs, dest, 1 << 20, true, true, fresh, ample));
+    }
+
+    // Both sides of the memory boundary must check for partials before
+    // the kernel copy can create a temporary name in this directory.
+    for (available, single) in [((256 << 20) - 1, true), (256 << 20, false)] {
+        let mut listed = false;
+        let scan = || {
+            listed = true;
+            true
+        };
+        assert_eq!(
+            eligible(nfs, disk, limit + 1, true, true, scan, || available),
+            single
+        );
+        assert!(listed);
     }
 }
 

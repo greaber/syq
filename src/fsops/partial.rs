@@ -44,6 +44,7 @@ pub(super) fn nfs_read_copy(
     size: u64,
     multiple: bool,
     staged_auto_or_one: bool,
+    fresh: impl FnOnce() -> bool,
     initial_memory: impl FnOnce() -> u64,
 ) -> bool {
     source.is_nfs
@@ -52,6 +53,10 @@ pub(super) fn nfs_read_copy(
         && destination.local_userspace_copy
         && multiple
         && staged_auto_or_one
+        // Fill the shared directory listing before even a large file
+        // tries kernel copying. Otherwise another worker can record
+        // the transient stage as a candidate for resuming that file.
+        && fresh()
         && (size <= crate::read_ahead::NFS_PARALLEL_THRESHOLD
             || crate::resources::Capacity::estimate(initial_memory(), u64::MAX).workers() == 1)
 }
@@ -1887,20 +1892,28 @@ impl FsOps {
             && destination_fs.is_nfs
             && !destination_fs.synchronous;
         let staged_auto_or_one = !inplace && allow_sequential_nfs_fallback;
-        let nfs_read = nfs_read_copy(
-            source_fs,
-            destination_fs,
-            size,
-            allow_sequential_local_fallback,
-            staged_auto_or_one,
-            crate::resources::Capacity::initial_memory,
-        );
+        // An unlistable parent cannot rule out a resumable partial.
+        let fresh = || {
+            inplace
+                || replace_partial
+                || self.descriptor_session.partials.contains(&target) == Some(false)
+        };
+        let can_stream = !self.sparse && !destination_fs.synchronous;
+        let nfs_read = can_stream
+            && nfs_read_copy(
+                source_fs,
+                destination_fs,
+                size,
+                allow_sequential_local_fallback,
+                staged_auto_or_one,
+                fresh,
+                crate::resources::Capacity::initial_memory,
+            );
         // Keep the range path's space reservation and hole detection
         // outside the original small XFS/ZFS fallback.
         let previously_ranged =
             nfs_read || !allow_sequential_local_fallback || size > CROSS_FS_SMALL_FILE;
-        let cross_fs = !self.sparse
-            && !destination_fs.synchronous
+        let cross_fs = can_stream
             && (nfs_read || cross_fs_userspace_copy(
                 source_fs.file_system_type,
                 destination_fs.file_system_type,
@@ -1915,8 +1928,7 @@ impl FsOps {
                 || source_metadata.blocks().saturating_mul(512) >= source_metadata.len()
                 || crate::sparse::seek_extent(&s, 0, libc::SEEK_HOLE)
                     .is_ok_and(|off| off >= source_metadata.len()))
-            // An unlistable parent cannot rule out a resumable partial.
-            && (inplace || replace_partial || self.descriptor_session.partials.contains(&target)==Some(false));
+            && (nfs_read || fresh());
         let use_userspace_fallback = cross_fs
             || self.sparse
             || use_sequential_nfs_fallback
