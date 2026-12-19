@@ -1208,6 +1208,41 @@ fn staging_on_fat_requires_the_matching_filesystem_even_after_a_link_refusal() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn mounted_nfs_reads_use_one_reader_per_eligible_file() {
+    use super::partial::nfs_read_copy as eligible;
+    let nfs = FileSystemTraits {
+        is_nfs: true,
+        network: true,
+        ..FileSystemTraits::default()
+    };
+    let disk = FileSystemTraits {
+        local_userspace_copy: true,
+        ..FileSystemTraits::default()
+    };
+    let limit = 144 << 20;
+    assert!(eligible(nfs, disk, limit, true, true));
+    assert!(!eligible(nfs, disk, limit + 1, true, true));
+    assert!(!eligible(nfs, disk, 1 << 20, false, true));
+    assert!(!eligible(nfs, disk, 1 << 20, true, false));
+    assert!(!eligible(disk, disk, 1 << 20, true, true));
+    for destination in [
+        FileSystemTraits::default(),
+        nfs,
+        FileSystemTraits {
+            network: true,
+            ..disk
+        },
+        FileSystemTraits {
+            is_nfs: true,
+            ..disk
+        },
+    ] {
+        assert!(!eligible(nfs, destination, 1 << 20, true, true));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn cross_fs_userspace_copy_is_limited_to_measured_pairs_and_sizes() {
     use super::partial::cross_fs_userspace_copy as eligible;
     use fs_caps::{BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC};

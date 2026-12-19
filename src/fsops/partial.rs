@@ -33,6 +33,25 @@ pub(super) fn fat_directory(root: &Root, name: &RelativePath) -> Option<fs::Meta
 #[cfg(target_os = "linux")]
 const CROSS_FS_SMALL_FILE: u64 = 2 << 20;
 
+/// Let different files supply the parallelism on an NFS read. A lone
+/// file or a large one in a mixed tree can use several range readers.
+#[cfg(target_os = "linux")]
+pub(super) fn nfs_read_copy(
+    source: FileSystemTraits,
+    destination: FileSystemTraits,
+    size: u64,
+    multiple: bool,
+    staged_auto_or_one: bool,
+) -> bool {
+    source.is_nfs
+        && !destination.network
+        && !destination.is_nfs
+        && destination.local_userspace_copy
+        && multiple
+        && staged_auto_or_one
+        && size <= 144 << 20
+}
+
 /// Workers can split a cold file across several readers. Between XFS and
 /// ZFS use one reader per file only when there are other files to work on.
 /// A tmpfs source doesn't need parallel disk reads.
@@ -1856,28 +1875,34 @@ impl FsOps {
                 || std::env::var_os("SYQ_TEST_COPY_LOCAL_NFS_SYNC").is_some(),
             ..destination_fs
         };
-        // The measured fast path is a local filesystem feeding an ordinary
-        // asynchronous NFS mount. NFS reads can benefit from parallelism, and
-        // a synchronous destination makes every write syscall wait for the
-        // server, so let the normal adaptive range path handle either case.
+        // A synchronous NFS mount makes every write wait for the server.
+        // Leave those writes and NFS-to-NFS copies on the existing path.
         let use_sequential_nfs_fallback = allow_sequential_nfs_fallback
             && !source_fs.is_nfs
             && source_fs.measured_local_source
             && destination_fs.is_nfs
             && !destination_fs.synchronous;
-        // Previously only small files in multi-file XFS/ZFS copies could
-        // use this fallback. Preserve the range path's space reservation
-        // and hole detection for the additional files.
-        let previously_ranged = !allow_sequential_local_fallback || size > CROSS_FS_SMALL_FILE;
+        let staged_auto_or_one = !inplace && allow_sequential_nfs_fallback;
+        let nfs_read = nfs_read_copy(
+            source_fs,
+            destination_fs,
+            size,
+            allow_sequential_local_fallback,
+            staged_auto_or_one,
+        );
+        // Keep the range path's space reservation and hole detection
+        // outside the original small XFS/ZFS fallback.
+        let previously_ranged =
+            nfs_read || !allow_sequential_local_fallback || size > CROSS_FS_SMALL_FILE;
         let cross_fs = !self.sparse
             && !destination_fs.synchronous
-            && cross_fs_userspace_copy(
+            && (nfs_read || cross_fs_userspace_copy(
                 source_fs.file_system_type,
                 destination_fs.file_system_type,
                 size,
                 allow_sequential_local_fallback,
-                !inplace && allow_sequential_nfs_fallback,
-            )
+                staged_auto_or_one,
+            ))
             // Even dense files can report few blocks on ZFS before the
             // transaction commits or when compressed. Check the first hole
             // on this private descriptor when the block count is ambiguous.
@@ -2168,8 +2193,7 @@ impl FsOps {
         drop(read_ahead);
 
         if userspace_fallback {
-            // Keep the early space check of the range path for single
-            // tmpfs files and for larger files between XFS and ZFS.
+            // Reserve before writing as the range path would.
             if cross_fs && previously_ranged {
                 reserve_stream_space(&d, destination_fs, size)?;
             }
@@ -2189,7 +2213,13 @@ impl FsOps {
             let mut destination = &d;
             source.seek(SeekFrom::Start(0))?;
             destination.seek(SeekFrom::Start(0))?;
-            let mut buffer = vec![0u8; 1 << 20];
+            let nfs_read = cross_fs && nfs_read;
+            let block = if nfs_read {
+                size.min(1 << 20) as usize
+            } else {
+                1 << 20
+            };
+            let mut buffer = vec![0u8; block];
             let mut remaining = size;
             while remaining > 0 {
                 let want = remaining.min(buffer.len() as u64) as usize;
@@ -2230,7 +2260,7 @@ impl FsOps {
                     }
                 }
                 remaining -= n as u64;
-                prepared.advance(size - remaining, prepare);
+                prepared.advance_copy(size - remaining, prepare, nfs_read);
             }
             drop(prepared);
             ensure_copy_length(&d, size)?;

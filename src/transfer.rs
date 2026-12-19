@@ -375,6 +375,35 @@ fn local_direct_workers(
     })
 }
 
+// A mounted NFS tree can also keep several direct copies busy. This
+// doesn't enable planning windows, which require local storage at both ends.
+fn direct_nfs_reads(
+    source: Option<&FilesystemHint>,
+    destination: Option<&FilesystemHint>,
+    inspect_source: impl FnOnce() -> bool,
+) -> bool {
+    destination.is_some_and(|fs| matches!(fs.kind.as_str(), "ext" | "xfs" | "tmpfs"))
+        && source.map_or_else(inspect_source, |fs| fs.kind == "nfs")
+}
+
+// An NFS export with fsid=0 can have no filesystem hint. Read the
+// type from the registered directory in that case, without reopening
+// the path or manufacturing a storage identity for other decisions.
+fn mounted_nfs_directory(source: &Endpoint, roots: &[RegisteredSourceRoot]) -> bool {
+    #[cfg(target_os = "linux")]
+    if let (Endpoint::Local { descriptor_session }, [root]) = (source, roots) {
+        return root.directory_mode.is_some()
+            && descriptor_session
+                .acquire(&root.ticket)
+                .ok()
+                .and_then(|f| crate::fsops::file_system_of(&f).ok())
+                .is_some_and(|f| f.facts().kind == "nfs");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (source, roots);
+    false
+}
+
 fn fast_file_size_limit(opts: &Opts, bwlimit: Option<&BandwidthLimit>) -> u64 {
     // New files have no comparison basis. Their batching ceiling follows
     // transfer payload and batch limits, independently of hash granularity.
@@ -5090,9 +5119,9 @@ fn run_transfer(
                 let _ = opts.capacity.set(resources);
                 // Preflight and hard links keep indices across the whole plan.
                 // A receiver that reports failures can also retain file claims.
-                if automatic_scan
-                    && !progress.receiver_lists_failures()
-                    && !network_destination
+                let automatic =
+                    automatic_scan && !progress.receiver_lists_failures() && !network_destination;
+                if automatic
                     && local_planning_filesystems(
                         source_filesystem.as_ref(),
                         destination_filesystem.as_ref(),
@@ -5109,23 +5138,33 @@ fn run_transfer(
                         )
                     };
                     sched.limit_jobs(n);
-                    if opts.same_host
-                        && !opts.inplace
-                        && !opts.sparse
-                        && !opts.checksum
-                        && !opts.reuses_blocks()
-                        && !opts.protects_existing_contents()
-                        && !opts.snapshots.enabled()
-                        && opts.copy_policy(bwlimit.is_some()).prefer_whole_files()
-                        && local_direct_workers(
-                            source_filesystem.as_ref(),
-                            destination_filesystem.as_ref(),
-                        )
+                }
+                if automatic
+                    && opts.same_host
+                    && !opts.inplace
+                    && !opts.sparse
+                    && !opts.checksum
+                    && !opts.reuses_blocks()
+                    && !opts.protects_existing_contents()
+                    && !opts.snapshots.enabled()
+                    && opts.copy_policy(bwlimit.is_some()).prefer_whole_files()
+                {
+                    let direct = resources.direct_workers(local_room);
+                    let source = source_filesystem.as_ref();
+                    let destination = destination_filesystem.as_ref();
+                    if local_direct_workers(source, destination)
+                        || (direct > workers
+                            && direct_nfs_reads(source, destination, || {
+                                mounted_nfs_directory(
+                                    &src_ep,
+                                    source_roots.get().expect("source roots registered"),
+                                )
+                            }))
                     {
                         opts.local_range_workers
                             .set(workers)
                             .expect("one local copy plan");
-                        workers = resources.direct_workers(local_room);
+                        workers = direct;
                     }
                 }
             }
