@@ -6381,7 +6381,7 @@ fn block_comparisons_reuse_bounded_reads_across_short_and_full_blocks() {
         // exists. Follow it with other files on the same connection.
         let block = crate::proto::MAX_HASH_BLOCK_BYTES;
         let hashes = ops
-            .hash_reader(&mut ShortReads(&data), block, 2 * block)
+            .hash_reader(&mut ShortReads(&data), block, 2 * block, HASH_READ_BYTES)
             .unwrap();
         assert_eq!(hashes, [algorithm.hash(&data), algorithm.hash(&[])]);
         let scratch = ops.read_buffer.as_ref().unwrap();
@@ -6391,7 +6391,7 @@ fn block_comparisons_reuse_bounded_reads_across_short_and_full_blocks() {
             let mut reader = ShortReads(&data);
             let len = data.len() - 13;
             let hashes = ops
-                .hash_reader(&mut reader, block as u64, len as u64)
+                .hash_reader(&mut reader, block as u64, len as u64, HASH_READ_BYTES)
                 .unwrap();
             let expected: Vec<_> = data[..len]
                 .chunks(block)
@@ -6418,7 +6418,8 @@ fn block_comparisons_bound_reads_even_when_a_larger_range_buffer_is_available() 
     let block = data.len() as u64;
     let mut reader = &data[..];
     assert_eq!(
-        ops.hash_reader(&mut reader, block, block).unwrap(),
+        ops.hash_reader(&mut reader, block, block, HASH_READ_BYTES)
+            .unwrap(),
         [content_digest(&data)]
     );
     assert_eq!(ops.read_buffer.as_ref().unwrap().as_ptr(), address);
@@ -6430,6 +6431,46 @@ fn block_comparisons_bound_reads_even_when_a_larger_range_buffer_is_available() 
 }
 
 #[test]
+fn block_comparisons_start_at_the_requested_file_offset() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let path = dir.path().join("source");
+    let block = 2 * NETWORK_HASH_READ_BYTES;
+    let data: Vec<_> = (0..2 * block + 123).map(|i| (i % 251) as u8).collect();
+    fs::write(&path, &data).unwrap();
+    let mut ops = FsOps::new();
+    let expected = [
+        content_digest(&data[block..2 * block]),
+        content_digest(&data[2 * block..]),
+        content_digest(&[]),
+    ];
+    let hashes = ops
+        .hash_blocks(
+            HashTarget {
+                path: path.as_os_str().as_bytes(),
+                source: None,
+            },
+            HashOptions {
+                off: block as u64,
+                which: Which::Final,
+                block: block as u64,
+                len: 3 * block as u64,
+                attempt: 0,
+            },
+            &[1; 16],
+        )
+        .unwrap();
+    assert_eq!(hashes, expected);
+    // The test directory may be on either kind of mount.
+    for limit in [HASH_READ_BYTES, NETWORK_HASH_READ_BYTES] {
+        let hashes = ops
+            .hash_reader(&mut &data[block..], block as u64, 3 * block as u64, limit)
+            .unwrap();
+        assert_eq!(hashes, expected);
+        assert!(ops.read_buffer.as_ref().unwrap().len() >= limit);
+    }
+}
+
+#[test]
 fn compression_can_borrow_a_range_buffer_after_comparison() {
     let dir = crate::test_support::tempdir().unwrap();
     let path = dir.path().join("source");
@@ -6438,7 +6479,8 @@ fn compression_can_borrow_a_range_buffer_after_comparison() {
     let mut ops = FsOps::new();
     ops.compress_ranges = true;
     let len = bytes.len() as u64;
-    ops.hash_reader(&mut &bytes[..], len, len).unwrap();
+    ops.hash_reader(&mut &bytes[..], len, len, HASH_READ_BYTES)
+        .unwrap();
 
     let Response::Block { data, hash, .. } = ops
         .read_range(path.as_os_str().as_bytes(), None, 0, 0, len as u32)

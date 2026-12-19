@@ -3907,7 +3907,7 @@ fn parallel_map_init_in<T: Sync, R: Send, S>(
 
 #[cfg(test)]
 fn hash_reader(reader: &mut impl Read, block: u64, len: u64) -> Result<Vec<ContentDigest>> {
-    FsOps::new().hash_reader(reader, block, len)
+    FsOps::new().hash_reader(reader, block, len, HASH_READ_BYTES)
 }
 fn observed_write(
     actor: &Arc<crate::transfer_observations::Actor>,
@@ -3935,6 +3935,7 @@ fn write_data(file: &File, data: &[u8], off: u64, sparse: bool) -> std::io::Resu
 // Keep this independent of the comparison block size. Each connection can
 // compare many files, and a single block can be as large as 64 MiB.
 const HASH_READ_BYTES: usize = 256 << 10;
+const NETWORK_HASH_READ_BYTES: usize = 1 << 20;
 
 impl FsOps {
     /// Hash the requested blocks on either end of a copy. A short reader
@@ -3944,6 +3945,7 @@ impl FsOps {
         reader: &mut impl Read,
         block: u64,
         len: u64,
+        read_limit: usize,
     ) -> Result<Vec<ContentDigest>> {
         use crate::transfer_observations::Stage;
 
@@ -3952,7 +3954,7 @@ impl FsOps {
         }
         let n = usize::try_from(len.div_ceil(block)).context("hash count exceeds this platform")?;
         let mut hashes = Vec::with_capacity(n);
-        let size = (block.min(len) as usize).min(HASH_READ_BYTES);
+        let size = (block.min(len) as usize).min(read_limit);
         let buf = self.read_buffer.get_or_insert_with(Vec::new);
         if buf.len() < size {
             buf.reserve_exact(size - buf.len());
