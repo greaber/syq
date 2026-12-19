@@ -9,16 +9,37 @@ const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 /// (`vouch::replace_required`).
 const UPDATE_IN_PLACE: &str = "update it in place";
 
-/// A cold, large file can use several range readers. Between ZFS and XFS,
-/// reserve the sequential fallback for the measured multi-file workload.
+/// Keep the existing small-file policy even for in-place copies and when
+/// the user requests several workers.
 #[cfg(target_os = "linux")]
-pub(super) fn cross_fs_userspace_copy(source: u32, destination: u32, size: u64) -> bool {
+const CROSS_FS_SMALL_FILE: u64 = 2 << 20;
+
+/// Workers can split a cold file across several readers. Between XFS and
+/// ZFS use one reader per file only when there are other files to work on.
+/// A tmpfs source doesn't need parallel disk reads.
+#[cfg(target_os = "linux")]
+pub(super) fn cross_fs_userspace_copy(
+    source: u32,
+    destination: u32,
+    size: u64,
+    multiple_files: bool,
+    staged_auto_or_one: bool,
+) -> bool {
     use fs_caps::{XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC};
-    size <= 2 << 20
-        && matches!(
-            (source, destination),
-            (XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC) | (ZFS_SUPER_MAGIC, XFS_SUPER_MAGIC)
-        )
+    const TMPFS: u32 = libc::TMPFS_MAGIC as u32;
+    match (source, destination) {
+        (XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC) | (ZFS_SUPER_MAGIC, XFS_SUPER_MAGIC) => {
+            let limit = if staged_auto_or_one {
+                64 << 20
+            } else {
+                CROSS_FS_SMALL_FILE
+            };
+            multiple_files && size <= limit
+        }
+        // Multi-file tmpfs copies already have their own local fallback.
+        (TMPFS, XFS_SUPER_MAGIC) => !multiple_files && staged_auto_or_one,
+        _ => false,
+    }
 }
 
 /// A single resolved source and this worker's reusable read state.
@@ -1777,9 +1798,14 @@ impl FsOps {
                 };
                 (local, local)
             }
-            Ok("zfs-xfs") => (
+            Ok(pair @ ("zfs-xfs" | "tmpfs-xfs")) => (
                 FileSystemTraits {
-                    file_system_type: fs_caps::ZFS_SUPER_MAGIC,
+                    file_system_type: if pair == "tmpfs-xfs" {
+                        libc::TMPFS_MAGIC as u32
+                    } else {
+                        fs_caps::ZFS_SUPER_MAGIC
+                    },
+                    local_userspace_copy: pair == "tmpfs-xfs",
                     ..FileSystemTraits::default()
                 },
                 FileSystemTraits {
@@ -1819,13 +1845,15 @@ impl FsOps {
         // Local files keep parallelism across files without paying transport
         // and per-range hashing costs. Explicit sparse mode also needs a buffered
         // writer when cloning cannot preserve its allocation.
-        let cross_fs = allow_sequential_local_fallback
-            && !self.sparse
+        let staged_auto_or_one = !inplace && allow_sequential_nfs_fallback;
+        let cross_fs = !self.sparse
             && !destination_fs.synchronous
             && cross_fs_userspace_copy(
                 source_fs.file_system_type,
                 destination_fs.file_system_type,
                 size,
+                allow_sequential_local_fallback,
+                staged_auto_or_one,
             )
             // An unlistable parent cannot rule out a resumable partial.
             && (inplace || replace_partial || self.descriptor_session.partials.contains(&target)==Some(false));
@@ -2110,6 +2138,12 @@ impl FsOps {
         drop(read_ahead);
 
         if userspace_fallback {
+            // Larger cross-filesystem copies used to reserve the stage
+            // before transferring ranges. Keep that early space check, but
+            // leave the length at the prefix the writer has reached.
+            if cross_fs && !inplace && size > CROSS_FS_SMALL_FILE {
+                reserve_stream_space(&d, destination_fs, size)?;
+            }
             // The fallback copies from the beginning even if the kernel
             // already copied a prefix.
             if let Some(p) = pace.take() {

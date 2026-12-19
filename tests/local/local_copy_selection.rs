@@ -60,7 +60,9 @@ fn cross_fs_copy_selects_medium_files_in_mixed_trees() {
         write(&t.path(&format!("src/{i}")), &prng(size, i as u64));
     }
     let modes: &[(&str, &[&str], u64)] = &[
-        ("auto", &[], 1),
+        ("auto", &[], 2),
+        ("one", &["--performance-tuning=workers=1"], 2),
+        ("several", &["--performance-tuning=workers=2"], 1),
         ("ranges", &["--performance-tuning=copy-path=ranges"], 0),
         ("paced", &["--resource-limits=bandwidth=1G"], 0),
         ("inplace", &["--in-place=new"], 1),
@@ -85,9 +87,12 @@ fn cross_fs_copy_selects_medium_files_in_mixed_trees() {
         assert_output_ok(&out);
         let observed = tuning_observed(&out);
         assert_eq!(observed["local_whole_files"], whole, "{dst}: {observed}");
-        if dst == "auto" {
+        if matches!(dst, "auto" | "several") {
             assert!(observed["small_batches"].as_u64().unwrap() > 0);
-            assert!(observed["range_requests"].as_u64().unwrap() > 0);
+            assert_eq!(
+                observed["range_requests"].as_u64().unwrap() > 0,
+                dst == "several"
+            );
         }
         for i in 0..3 {
             assert_eq!(
@@ -95,6 +100,45 @@ fn cross_fs_copy_selects_medium_files_in_mixed_trees() {
                 read(&t.path(&format!("src/{i}")))
             );
         }
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn single_tmpfs_source_uses_one_writer_only_for_eligible_xfs_copies() {
+    let t = Tmp::new();
+    let data = prng((4 << 20) + 1, 21);
+    write(&t.path("src/file"), &data);
+    let modes: &[(&str, &[&str], u64)] = &[
+        ("auto", &[], 1),
+        ("one", &["--performance-tuning=workers=1"], 1),
+        ("several", &["--performance-tuning=workers=2"], 0),
+        ("inplace", &["--in-place=new"], 0),
+        ("sync", &[], 0),
+    ];
+    for &(dst, args, whole) in modes {
+        let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+        copy.args([
+            "cp",
+            "--no-progress",
+            "--srcs-in",
+            &t.s("src"),
+            "--into",
+            &t.s(dst),
+        ])
+        .args(args)
+        .env("SYQ_DEBUG", "1")
+        .env("SYQ_TEST_COPY_LOCAL_EXDEV", "1")
+        .env("SYQ_TEST_COPY_LOCAL_FS", "tmpfs-xfs");
+        if dst == "sync" {
+            copy.env("SYQ_TEST_COPY_LOCAL_NFS_SYNC", "1");
+        }
+        let out = copy.run().unwrap();
+        assert_output_ok(&out);
+        let observed = tuning_observed(&out);
+        assert_eq!(observed["local_whole_files"], whole, "{dst}: {observed}");
+        assert_eq!(observed["range_requests"].as_u64().unwrap() > 0, whole == 0);
+        assert_eq!(read(&t.path(&format!("{dst}/file"))), data);
     }
 }
 

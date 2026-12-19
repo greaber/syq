@@ -1185,22 +1185,37 @@ fn macos_receiver_refuses_inplace_copy_without_touching_files() {
 #[cfg(target_os = "linux")]
 #[test]
 fn cross_fs_userspace_copy_is_limited_to_measured_pairs_and_sizes() {
-    use super::partial::cross_fs_userspace_copy;
+    use super::partial::cross_fs_userspace_copy as eligible;
     use fs_caps::{BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC};
     for (source, destination) in [
         (ZFS_SUPER_MAGIC, XFS_SUPER_MAGIC),
         (XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC),
     ] {
-        assert!(cross_fs_userspace_copy(source, destination, 2 << 20));
-        assert!(!cross_fs_userspace_copy(source, destination, (2 << 20) + 1));
+        let multiple = |size, staged_auto_or_one| {
+            eligible(source, destination, size, true, staged_auto_or_one)
+        };
+        assert!(multiple(2 << 20, false));
+        assert!(!multiple((2 << 20) + 1, false));
+        assert!(multiple((2 << 20) + 1, true));
+        assert!(multiple(64 << 20, true));
+        assert!(!multiple((64 << 20) + 1, true));
+        assert!(!eligible(source, destination, 2 << 20, false, true));
     }
+    let tmpfs = libc::TMPFS_MAGIC as u32;
+    assert!(eligible(tmpfs, XFS_SUPER_MAGIC, 2 << 30, false, true));
+    assert!(!eligible(tmpfs, XFS_SUPER_MAGIC, 2 << 20, true, true));
+    assert!(!eligible(tmpfs, XFS_SUPER_MAGIC, 2 << 20, false, false));
     for pair in [
         (XFS_SUPER_MAGIC, XFS_SUPER_MAGIC),
         (ZFS_SUPER_MAGIC, ZFS_SUPER_MAGIC),
         (ZFS_SUPER_MAGIC, BTRFS_SUPER_MAGIC),
+        (tmpfs, ZFS_SUPER_MAGIC),
+        (XFS_SUPER_MAGIC, tmpfs),
         (0, XFS_SUPER_MAGIC),
     ] {
-        assert!(!cross_fs_userspace_copy(pair.0, pair.1, 2 << 20));
+        assert!(!eligible(pair.0, pair.1, 2 << 20, true, false));
+        assert!(!eligible(pair.0, pair.1, 2 << 20, true, true));
+        assert!(!eligible(pair.0, pair.1, 2 << 20, false, true));
     }
 }
 
