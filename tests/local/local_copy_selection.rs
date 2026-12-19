@@ -108,6 +108,7 @@ fn cross_fs_copy_selects_medium_files_in_mixed_trees() {
 fn nfs_tree_reads_keep_ranges_for_single_files_and_explicit_parallelism() {
     let t = Tmp::new();
     let data = prng((4 << 20) + 1, 23);
+    let other = prng((4 << 20) + 1, 29);
     write(&t.path("src/file"), &data);
     let modes: &[(&str, &[&str], u64)] = &[
         ("single", &[], 0),
@@ -119,7 +120,7 @@ fn nfs_tree_reads_keep_ranges_for_single_files_and_explicit_parallelism() {
     ];
     for &(dst, args, whole) in modes {
         if dst == "auto" {
-            write(&t.path("src/other"), &data);
+            write(&t.path("src/other"), &other);
         }
         let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
         copy.args([
@@ -150,7 +151,7 @@ fn nfs_tree_reads_keep_ranges_for_single_files_and_explicit_parallelism() {
         );
         assert_eq!(read(&t.path(&format!("{dst}/file"))), data);
         if dst != "single" {
-            assert_eq!(read(&t.path(&format!("{dst}/other"))), data);
+            assert_eq!(read(&t.path(&format!("{dst}/other"))), other);
         }
     }
 }

@@ -5154,6 +5154,7 @@ fn run_transfer(
                     let destination = destination_filesystem.as_ref();
                     if local_direct_workers(source, destination)
                         || (direct > workers
+                            && workers < capacity.min(maximum_workers)
                             && direct_nfs_reads(source, destination, || {
                                 mounted_nfs_directory(
                                     &src_ep,
