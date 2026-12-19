@@ -18,7 +18,11 @@ pub(super) type SmallOutcome = std::result::Result<Option<(u64, u64)>, WireError
 // the temporary names in each directory by staging and publishing
 // one small file at a time. Other directories can still make progress.
 #[cfg(target_os = "linux")]
-fn fat_batch(target: &RootedTarget) -> Option<Arc<Mutex<()>>> {
+fn fat_batch(built: bool, run: &[(usize, RootedTarget)]) -> Option<Arc<Mutex<()>>> {
+    if built {
+        return None;
+    }
+    let (_, target) = run.first()?;
     let info = super::partial::fat_directory(&target.root, &target.relative)?;
     Some(crate::write_gate::directory_batch(info.dev(), info.ino()))
 }
@@ -1865,6 +1869,21 @@ impl FsOps {
                 }
                 run.push((index, target));
             }
+            #[cfg(target_os = "linux")]
+            if let Some(directory) = fat_batch(built, &run) {
+                // A single writer needs no extra descriptors. Honor any wait
+                // for bursts to drain without holding admission or the lock.
+                drop(reserved);
+                drop(STAGING_ADMISSION.enter());
+                let _writer = directory.lock().unwrap();
+                for (index, target) in run {
+                    let old = replaced.get(index).copied().flatten();
+                    results[index] = self
+                        .put_resolved_small(&puts[index], None, target, old)
+                        .map_err(|error| wire_error(&error));
+                }
+                continue;
+            }
             self.put_small_run(&*puts, (sources, &replaced), built, run, &mut results);
         }
         results
@@ -1889,14 +1908,7 @@ impl FsOps {
             return;
         };
         let replaced = |index: usize| replaced.get(index).copied().flatten();
-        #[cfg(target_os = "linux")]
-        let directory = if built { None } else { fat_batch(first) };
-        #[cfg(not(target_os = "linux"))]
-        let directory: Option<Arc<Mutex<()>>> = None;
-        // Honor any wait for open stages to drain before taking the
-        // directory lock. A waiting writer must not hold an admitted burst.
-        let Some(burst) = STAGING_ADMISSION.enter().filter(|_| directory.is_none()) else {
-            let _writer = directory.as_ref().map(|gate| gate.lock().unwrap());
+        let Some(burst) = STAGING_ADMISSION.enter() else {
             for (index, _) in run {
                 results[index] = self
                     .put_small_with_source(
@@ -2131,6 +2143,17 @@ impl FsOps {
         } else {
             self.small_target(put)?
         };
+        self.put_resolved_small(put, source, target, replaced)
+    }
+
+    // The caller has already checked the payload and resolved the target.
+    fn put_resolved_small(
+        &mut self,
+        put: &SmallPut,
+        source: Option<&PatchSource<'_>>,
+        target: RootedTarget,
+        replaced: Option<Replaced>,
+    ) -> Result<Option<(u64, u64)>> {
         let mode = staged_file_mode(&put.meta, put.flags);
         let mut stage = self.create_stage(put, source, target, mode, false, false)?;
         stage.replaced = replaced;
