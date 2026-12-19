@@ -35,6 +35,8 @@ const CROSS_FS_SMALL_FILE: u64 = 2 << 20;
 
 /// Let different files supply the parallelism on an NFS read. A lone
 /// file or a large one in a mixed tree can use several range readers.
+/// If memory only allows one, splitting a large file would just retire
+/// the other workers for the rest of the tree.
 #[cfg(target_os = "linux")]
 pub(super) fn nfs_read_copy(
     source: FileSystemTraits,
@@ -42,6 +44,7 @@ pub(super) fn nfs_read_copy(
     size: u64,
     multiple: bool,
     staged_auto_or_one: bool,
+    initial_memory: impl FnOnce() -> u64,
 ) -> bool {
     source.is_nfs
         && !destination.network
@@ -49,7 +52,8 @@ pub(super) fn nfs_read_copy(
         && destination.local_userspace_copy
         && multiple
         && staged_auto_or_one
-        && size <= 144 << 20
+        && (size <= crate::read_ahead::NFS_PARALLEL_THRESHOLD
+            || crate::resources::Capacity::estimate(initial_memory(), u64::MAX).workers() == 1)
 }
 
 /// Workers can split a cold file across several readers. Between XFS and
@@ -1889,6 +1893,7 @@ impl FsOps {
             size,
             allow_sequential_local_fallback,
             staged_auto_or_one,
+            crate::resources::Capacity::initial_memory,
         );
         // Keep the range path's space reservation and hole detection
         // outside the original small XFS/ZFS fallback.

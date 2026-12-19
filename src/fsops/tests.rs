@@ -1220,11 +1220,16 @@ fn mounted_nfs_reads_use_one_reader_per_eligible_file() {
         ..FileSystemTraits::default()
     };
     let limit = 144 << 20;
-    assert!(eligible(nfs, disk, limit, true, true));
-    assert!(!eligible(nfs, disk, limit + 1, true, true));
-    assert!(!eligible(nfs, disk, 1 << 20, false, true));
-    assert!(!eligible(nfs, disk, 1 << 20, true, false));
-    assert!(!eligible(disk, disk, 1 << 20, true, true));
+    let ample = || 8 << 30;
+    let tight = || 160 << 20;
+    assert!(eligible(nfs, disk, limit + 1, true, true, tight));
+    assert!(!eligible(nfs, disk, limit + 1, false, true, tight));
+    assert!(!eligible(nfs, disk, limit + 1, true, false, tight));
+    assert!(eligible(nfs, disk, limit, true, true, ample));
+    assert!(!eligible(nfs, disk, limit + 1, true, true, ample));
+    assert!(!eligible(nfs, disk, 1 << 20, false, true, ample));
+    assert!(!eligible(nfs, disk, 1 << 20, true, false, ample));
+    assert!(!eligible(disk, disk, 1 << 20, true, true, ample));
     for destination in [
         FileSystemTraits::default(),
         nfs,
@@ -1237,7 +1242,7 @@ fn mounted_nfs_reads_use_one_reader_per_eligible_file() {
             ..disk
         },
     ] {
-        assert!(!eligible(nfs, destination, 1 << 20, true, true));
+        assert!(!eligible(nfs, destination, 1 << 20, true, true, ample));
     }
 }
 

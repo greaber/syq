@@ -10,6 +10,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 pub(crate) const BLOCK: u64 = 1 << 20;
+// Above this size, prefer parallel ranges on NFS when memory permits.
+// With only one reader, use larger aligned requests on these long files.
+pub(crate) const NFS_PARALLEL_THRESHOLD: u64 = 144 << 20;
 const LOOKAHEAD: u64 = 4 * BLOCK;
 const ADVICE_BYTES: u64 = 128 << 10;
 // Recheck long cached reads occasionally in case the next region needs I/O.
@@ -60,8 +63,10 @@ struct Window {
 
 // An aligned request lets NFS combine pages in a larger READ. Still step
 // by 128 KiB so a smaller mount or kernel limit leaves no gaps.
-fn advice_len(nfs: bool, offset: u64, remaining: u64) -> u64 {
-    let len = if nfs && offset.is_multiple_of(4 * ADVICE_BYTES) {
+fn advice_len(nfs: bool, end: u64, offset: u64, remaining: u64) -> u64 {
+    let len = if nfs && end > NFS_PARALLEL_THRESHOLD && offset.is_multiple_of(BLOCK) {
+        BLOCK
+    } else if nfs && offset.is_multiple_of(4 * ADVICE_BYTES) {
         4 * ADVICE_BYTES
     } else if nfs && offset.is_multiple_of(2 * ADVICE_BYTES) {
         2 * ADVICE_BYTES
@@ -146,7 +151,7 @@ impl Worker {
                         if remaining == 0 || (remaining < ADVICE_BYTES && end < window.end) {
                             return None;
                         }
-                        let ask = advice_len(window.nfs, window.offset, remaining);
+                        let ask = advice_len(window.nfs, window.end, window.offset, remaining);
                         let request = (window.source.clone(), window.offset, ask);
                         window.offset += ADVICE_BYTES.min(remaining);
                         Some(request)
@@ -740,14 +745,17 @@ mod tests {
     #[test]
     fn nfs_advice_follows_alignment_and_stays_within_the_window() {
         let step = ADVICE_BYTES;
-        for (i, units) in [4, 1, 2, 1, 4, 1, 2, 1].into_iter().enumerate() {
-            let offset = BLOCK + i as u64 * step;
-            assert_eq!(advice_len(true, offset, LOOKAHEAD), units * step);
-            assert_eq!(advice_len(false, offset, LOOKAHEAD), step);
-            assert_eq!(advice_len(true, offset, step - 1), step - 1);
+        let limit = NFS_PARALLEL_THRESHOLD;
+        for (end, first) in [(limit, 4), (limit + 1, 8)] {
+            for (i, units) in [first, 1, 2, 1, 4, 1, 2, 1].into_iter().enumerate() {
+                let offset = BLOCK + i as u64 * step;
+                assert_eq!(advice_len(true, end, offset, LOOKAHEAD), units * step);
+                assert_eq!(advice_len(false, end, offset, LOOKAHEAD), step);
+                assert_eq!(advice_len(true, end, offset, step - 1), step - 1);
+            }
+            assert_eq!(advice_len(true, end, BLOCK + 1, LOOKAHEAD), step);
+            assert_eq!(advice_len(true, end, BLOCK, step + 1), step + 1);
         }
-        assert_eq!(advice_len(true, BLOCK + 1, LOOKAHEAD), step);
-        assert_eq!(advice_len(true, BLOCK, step + 1), step + 1);
     }
 
     #[test]
