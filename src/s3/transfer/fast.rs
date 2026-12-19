@@ -52,6 +52,46 @@ impl DownloadSink<'_> {
     }
 }
 
+/// One GET can cover two independently reusable parts. Split the recovery
+/// hash even when a response fragment crosses their boundary. The whole-file
+/// integrity check still sees the original stream.
+struct RangeHasher {
+    algorithm: HashAlgorithm,
+    part_size: u64,
+    current: crate::hashing::Hasher,
+    first: Option<String>,
+}
+
+impl RangeHasher {
+    fn new((algorithm, part_size): (HashAlgorithm, u64)) -> Self {
+        Self {
+            algorithm,
+            part_size,
+            current: algorithm.hasher(),
+            first: None,
+        }
+    }
+
+    fn update(&mut self, done: u64, mut bytes: &[u8]) {
+        if self.first.is_none() && done + bytes.len() as u64 > self.part_size {
+            let (end, rest) = bytes.split_at((self.part_size - done) as usize);
+            self.current.update(end);
+            let first = std::mem::replace(&mut self.current, self.algorithm.hasher());
+            self.first = Some(Digest::from_hash(self.algorithm, &first.finalize()).value);
+            bytes = rest;
+        }
+        self.current.update(bytes);
+    }
+
+    fn finish(self) -> (String, Option<String>) {
+        let last = Digest::from_hash(self.algorithm, &self.current.finalize()).value;
+        match self.first {
+            Some(first) => (first, Some(last)),
+            None => (last, None),
+        }
+    }
+}
+
 impl Engine {
     pub(super) fn object_workers(&self, sizes: impl Iterator<Item = u64>) -> Result<Concurrency> {
         let mut count = 0u64;
@@ -222,6 +262,22 @@ impl Engine {
         };
         seed.max(size.div_ceil(10_000).next_multiple_of(1024 * 1024))
     }
+
+    // On a distant path, halve the round trips for large downloads, leaving
+    // at least four rounds of requests at the usual multipart concurrency.
+    // Keep recovery parts at their original size across clients and reruns.
+    pub(super) fn download_range_size(&self, size: u64, part_size: u64) -> u64 {
+        if self.options.automatic_part_size
+            && part_size == 8 << 20
+            && size >= 4 * MULTIPART_REQUESTS.max(self.part_workers()) as u64 * (2 * part_size)
+            && self.tuning.far()
+        {
+            2 * part_size
+        } else {
+            part_size
+        }
+    }
+
     pub(super) fn part_workers(&self) -> usize {
         let workers = if !self.options.automatic_concurrency {
             self.options.concurrency
@@ -276,10 +332,11 @@ impl Engine {
             length,
             initial,
             initial_slot,
-            algorithm,
+            algorithm.map(|algorithm| (algorithm, length)),
             tree,
         )
         .await
+        .map(|(hash, _)| hash)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn download_fast_range_into(
@@ -290,9 +347,9 @@ impl Engine {
         length: u64,
         mut initial: Option<ByteStream>,
         initial_slot: Option<crate::s3::tuning::Permit>,
-        algorithm: Option<HashAlgorithm>,
+        hashing: Option<(HashAlgorithm, u64)>,
         mut tree: Option<&mut subtrees::Part>,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<String>)> {
         let mut slot = match initial_slot {
             Some(slot) => slot,
             None => self.tuning.requests.acquire().await,
@@ -301,7 +358,7 @@ impl Engine {
         // Hold the process-local recovery slot until the retried range finishes.
         let mut recovery = None;
         let mut done = 0;
-        let mut hash = algorithm.map(HashAlgorithm::hasher);
+        let mut hash = hashing.map(RangeHasher::new);
         let mut batch = Vec::new();
         let mut batch_size = 0;
         let batch_limit = match &output {
@@ -412,7 +469,7 @@ impl Engine {
                             return Err(Permanent("S3 body exceeded length".into()).into());
                         }
                         if let Some(h) = &mut hash {
-                            h.update(&bytes);
+                            h.update(done, &bytes);
                         }
                         if let Some(tree) = &mut tree {
                             tree.update(&bytes);
@@ -468,10 +525,7 @@ impl Engine {
                             )
                             .await?;
                     }
-                    return Ok(hash
-                        .take()
-                        .map(|h| Digest::from_hash(algorithm.unwrap(), &h.finalize()).value)
-                        .unwrap_or_default());
+                    return Ok(());
                 }
                 let writer = match &output {
                     DownloadSink::Writer(writer) => *writer,
@@ -495,7 +549,7 @@ impl Engine {
                         "unaligned S3 direct range"
                     );
                     if let Some(h) = &mut hash {
-                        h.update(&buffer.bytes()[..want]);
+                        h.update(done, &buffer.bytes()[..want]);
                     }
                     if let Some(tree) = &mut tree {
                         tree.update(&buffer.bytes()[..want]);
@@ -514,15 +568,11 @@ impl Engine {
                 if read_body(body.read(&mut extra), &mut waited, |_| false).await?? != 0 {
                     return Err(Permanent("S3 body exceeded length".into()).into());
                 }
-                Ok::<String, anyhow::Error>(
-                    hash.take()
-                        .map(|h| Digest::from_hash(algorithm.unwrap(), &h.finalize()).value)
-                        .unwrap_or_default(),
-                )
+                Ok::<(), anyhow::Error>(())
             }
             .await;
             match result {
-                Ok(hash) => {
+                Ok(()) => {
                     self.tuning.reads.completed(
                         attempt_length,
                         waited,
@@ -532,7 +582,7 @@ impl Engine {
                     slot.completed(length);
                     self.progress.add_bytes(length);
                     self.outage.responded();
-                    return Ok(hash);
+                    return Ok(hash.map(RangeHasher::finish).unwrap_or_default());
                 }
                 Err(e) if attempt < self.options.retries && !unanswerable && !permanent(&e) => {
                     output.flush().await?;
@@ -541,7 +591,7 @@ impl Engine {
                         // Only our own slow-read decision trusts the prefix.
                         // Errors from the response/transport restart the range.
                         done = 0;
-                        hash = algorithm.map(HashAlgorithm::hasher);
+                        hash = hashing.map(RangeHasher::new);
                         if let Some(tree) = &mut tree {
                             **tree = subtrees::Part::new(offset, length);
                         }

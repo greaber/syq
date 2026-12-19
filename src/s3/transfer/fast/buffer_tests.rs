@@ -276,6 +276,65 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
 }
 
 #[test]
+fn distant_downloads_pair_only_automatic_ranges_with_room_for_parallel_requests() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let sizes = |engine: &Engine, size| {
+        let part = engine.part_size(size);
+        (part / MIB, engine.download_range_size(size, part) / MIB)
+    };
+    let engine = planning_engine(&[]);
+    assert_eq!(sizes(&engine, 8 * GIB), (8, 8));
+    engine.tuning.observe_control(Duration::from_millis(100));
+    assert_eq!(sizes(&engine, MIB), (8, 8));
+    assert_eq!(sizes(&engine, 4 * GIB - 1), (8, 8));
+    assert_eq!(sizes(&engine, 4 * GIB), (8, 16));
+    assert_eq!(sizes(&engine, 32 * GIB), (8, 16));
+    assert_eq!(sizes(&engine, 100 * GIB), (11, 11));
+    engine.tuning.observe_control(Duration::from_millis(8));
+    assert_eq!(sizes(&engine, 8 * GIB), (8, 8));
+    engine.tuning.observe_control(Duration::from_millis(1));
+    assert_eq!(sizes(&engine, 8 * GIB), (64, 64));
+
+    let wide = planning_engine(&["--performance-tuning=s3-parts-per-object=512,s3-requests=512"]);
+    wide.tuning.observe_control(Duration::from_millis(100));
+    assert_eq!(sizes(&wide, 4 * GIB), (8, 8));
+    assert_eq!(sizes(&wide, 32 * GIB), (8, 16));
+
+    for (flag, expected) in [
+        ("--performance-tuning=s3-part-size=8M", 8),
+        ("--performance-tuning=s3-part-size=12M", 12),
+        ("--s3-endpoint=https://t3.storage.dev", 16),
+    ] {
+        let engine = planning_engine(&[flag]);
+        engine.tuning.observe_control(Duration::from_millis(100));
+        assert_eq!(sizes(&engine, 8 * GIB), (expected, expected), "{flag}");
+    }
+}
+
+#[test]
+fn recovery_hashes_follow_part_boundaries_independent_of_response_fragments() {
+    let bytes: Vec<_> = (0..4096).map(|i| (i % 251) as u8).collect();
+    for algorithm in [HashAlgorithm::Blake3, HashAlgorithm::Sha256] {
+        for size in [1, 2047, 2048, 2049, 3007, 4096] {
+            let data = &bytes[..size];
+            for chunk in [257, 1024, 4096] {
+                let mut hash = RangeHasher::new((algorithm, 2048));
+                for (i, fragment) in data.chunks(chunk).enumerate() {
+                    hash.update((i * chunk) as u64, fragment);
+                }
+                let (first, second) = hash.finish();
+                let mut expected = data
+                    .chunks(2048)
+                    .map(|part| Digest::hash_bytes(algorithm, part).value);
+                assert_eq!(first, expected.next().unwrap());
+                assert_eq!(second, expected.next());
+            }
+        }
+    }
+}
+
+#[test]
 fn parallel_buffered_ranges_need_a_nearby_endpoint_and_room_for_multiple_requests() {
     let mut engine = planning_engine(&[]);
     assert!(!engine.parallel_buffered_ranges(4));
