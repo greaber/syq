@@ -6430,6 +6430,44 @@ fn block_comparisons_bound_reads_even_when_a_larger_range_buffer_is_available() 
 }
 
 #[test]
+fn compression_can_borrow_a_range_buffer_after_comparison() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let path = dir.path().join("source");
+    let bytes = vec![7; 256 << 10];
+    fs::write(&path, &bytes).unwrap();
+    let mut ops = FsOps::new();
+    ops.compress_ranges = true;
+    let len = bytes.len() as u64;
+    ops.hash_reader(&mut &bytes[..], len, len).unwrap();
+
+    let Response::Block { data, hash, .. } = ops
+        .read_range(path.as_os_str().as_bytes(), None, 0, 0, len as u32)
+        .unwrap()
+    else {
+        panic!("expected a dense read")
+    };
+    assert_eq!(&*data, &bytes[..]);
+    let request = Request::WriteRange {
+        path: b"file".to_vec(),
+        inplace: false,
+        copy_id: [1; 16],
+        attempt: 0,
+        off: 0,
+        hash,
+        data,
+    };
+    let mut wire = Vec::new();
+    let buffer = crate::proto::FrameWriter::with_preamble_written(&mut wire, true)
+        .write_request(request)
+        .unwrap()
+        .unwrap();
+    // The compressed payload, after the frame length and codec, must have
+    // been written into the allocation returned to the next range read.
+    assert_ne!(wire[4], 0);
+    assert!(buffer.starts_with(&wire[5..]));
+}
+
+#[test]
 fn content_digest_is_full_blake3() {
     assert_eq!(
         content_digest(b""),

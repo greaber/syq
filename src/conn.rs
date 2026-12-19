@@ -84,10 +84,9 @@ pub trait Conn: Send {
         self.send(req)?;
         Ok(None)
     }
-    /// Give back a range read's buffer once its bytes were sent, for a
-    /// source that reads ranges in this process to reuse.
+    /// Give back a sent range's buffer for local reads or block comparisons.
     fn reuse_read_buffer(&mut self, _buffer: Vec<u8>) {}
-    /// Free a buffer kept by `reuse_read_buffer` once range reads pause.
+    /// Release the shared read buffer once range reads pause.
     fn release_read_buffer(&mut self) {}
     fn recv(&mut self) -> Result<Response>;
     /// Arrival timestamp excludes time a reply spent queued behind other

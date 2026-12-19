@@ -79,7 +79,7 @@ impl SourceReader<'_> {
         };
         let mut data = match self.buffer.take() {
             Some(mut data) => {
-                if data.capacity() < len {
+                if data.capacity() < capacity {
                     data.reserve_exact(capacity - data.len());
                 }
                 data.resize(len, 0);
@@ -3005,15 +3005,15 @@ impl FsOps {
         Ok((data, hash))
     }
 
-    /// Keep a `read_range` buffer whose bytes were sent, so the next range
-    /// read reuses its allocation. One is kept, no larger than a read may be.
+    /// Keep a sent range's allocation for another range or block comparison.
+    /// Keep at most one, no larger than a read may be.
     pub(crate) fn reuse_read_buffer(&mut self, buffer: Vec<u8>) {
         if self.read_buffer.is_none() && buffer.capacity() as u64 <= MAX_READ_BYTES {
             self.read_buffer = Some(buffer);
         }
     }
 
-    /// Free the kept buffer while this connection reads no ranges.
+    /// Release the shared read buffer when this connection pauses range reads.
     pub(crate) fn release_read_buffer(&mut self) {
         self.read_buffer = None;
     }
