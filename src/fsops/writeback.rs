@@ -403,10 +403,11 @@ impl Local {
 
     pub(super) fn tmpfs_input(&mut self, size: u64) {
         let b = budget();
-        if size >= b.initial {
-            // These inputs can fill the space left for output. Start the
-            // disk at the first opportunity. After waiting, leave the first
-            // write allowance in cache for a subsequent sequential read.
+        if size >= b.initial - b.wait_at {
+            // The input stays in memory. If the output alone can reach
+            // the wait threshold, start the disk at the first opportunity.
+            // After waiting, leave the first write allowance in cache for
+            // a subsequent sequential read.
             // It is clean, so Linux can still reclaim it under pressure.
             self.pace = Pace::Submit;
             self.keep = b.initial - b.submit_at;
@@ -480,8 +481,8 @@ impl Target {
         }
     }
 
-    // None only submits. Some(n) also waits for the full range, then
-    // releases clean pages past the first n bytes on disk.
+    // On disk, None only submits. Some(n) also waits for the full range,
+    // then releases clean pages past the first n bytes.
     fn writeback(self, file: &File, offset: u64, len: u64, wait: Option<u64>) -> io::Result<()> {
         // A range request on the overlay can succeed without submitting
         // the upper file's dirty pages. OverlayFS forwards file advice and
@@ -502,13 +503,17 @@ impl Target {
         if unsafe { libc::sync_file_range(file.as_raw_fd(), offset as _, len as _, flags) } != 0 {
             return optional(Err(io::Error::last_os_error()));
         }
-        // A zero length means through EOF. Never turn a fully retained
-        // finite range into a zero-length discard.
-        if let Some(keep) = wait.filter(|&n| len == 0 || n < len) {
-            release_pages(file, offset + keep, len.saturating_sub(keep));
+        if let Some((start, bytes)) = wait.and_then(|keep| release_range(offset, len, keep)) {
+            release_pages(file, start, bytes);
         }
         Ok(())
     }
+}
+
+// A zero length means through EOF. Never turn a fully retained
+// finite range into a zero-length discard.
+fn release_range(offset: u64, len: u64, keep: u64) -> Option<(u64, u64)> {
+    (len == 0 || keep < len).then(|| (offset + keep, len.saturating_sub(keep)))
 }
 
 // Pacing can be unavailable in a container or on the backing filesystem.
@@ -566,13 +571,23 @@ mod tests {
     fn large_tmpfs_inputs_submit_early_and_keep_a_clean_prefix() {
         let b = budget();
         let mut local = Local::new(fs_caps::XFS_SUPER_MAGIC).unwrap();
-        local.tmpfs_input(b.initial - 1);
+        let wait_after = b.initial - b.wait_at;
+        local.tmpfs_input(wait_after - 1);
         assert_eq!((local.pace, local.keep), (Pace::Off, 0));
-        local.tmpfs_input(b.initial);
+        local.tmpfs_input(wait_after);
         assert_eq!(
             (local.pace, local.keep),
             (Pace::Submit, b.initial - b.submit_at)
         );
+    }
+
+    #[test]
+    fn cache_release_distinguishes_complete_windows_from_eof() {
+        assert_eq!(release_range(0, 4096, 4096), None);
+        assert_eq!(release_range(0, 4096, 8192), None);
+        assert_eq!(release_range(0, 8192, 4096), Some((4096, 4096)));
+        assert_eq!(release_range(0, 0, 4096), Some((4096, 0)));
+        assert_eq!(release_range(4096, 8192, 0), Some((4096, 8192)));
     }
 
     #[test]
