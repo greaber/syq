@@ -144,6 +144,46 @@ fn single_tmpfs_source_uses_one_writer_only_for_eligible_xfs_copies() {
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
+fn local_files_with_holes_keep_range_reads_without_sparse_output() {
+    let t = Tmp::new();
+    let path = t.path("src/file");
+    write(&path, b"start");
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len((4 << 20) + 1).unwrap();
+    let meta = file.metadata().unwrap();
+    drop(file);
+    for pair in ["tmpfs-xfs", "zfs-xfs"] {
+        if pair == "zfs-xfs" {
+            // The XFS/ZFS policy only applies with several files.
+            write(&t.path("src/tiny"), b"small");
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([
+                "cp",
+                "--no-progress",
+                "--srcs-in",
+                &t.s("src"),
+                "--into",
+                &t.s(pair),
+            ])
+            .env("SYQ_DEBUG", "1")
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_COPY_LOCAL_EXDEV", "1")
+            .env("SYQ_TEST_COPY_LOCAL_FS", pair)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(read(&t.path(&format!("{pair}/file"))), read(&path));
+        if meta.blocks() * 512 < meta.len() {
+            let observed = tuning_observed(&out);
+            assert_eq!(observed["local_whole_files"], 0, "{pair}: {observed}");
+            assert!(observed["range_requests"].as_u64().unwrap() > 0);
+        }
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
 fn small_existing_files_are_replaced_in_batches() {
     let t = Tmp::new();
     for i in 0..8 {
