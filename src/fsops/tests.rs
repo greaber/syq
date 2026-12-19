@@ -6359,6 +6359,77 @@ fn shared_block_hasher_handles_short_readers_consistently() {
 }
 
 #[test]
+fn block_comparisons_reuse_bounded_reads_across_short_and_full_blocks() {
+    use crate::hashing::HashAlgorithm::{Blake3, Md5, Sha256, Xxh3};
+
+    struct ShortReads<'a>(&'a [u8]);
+    impl Read for ShortReads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(buf.len() <= HASH_READ_BYTES);
+            let n = buf.len().min(17_003);
+            self.0.read(&mut buf[..n])
+        }
+    }
+
+    let data: Vec<_> = (0..3 * HASH_READ_BYTES + 47)
+        .map(|n| (n % 251) as u8)
+        .collect();
+    for algorithm in [Blake3, Sha256, Md5, Xxh3] {
+        let mut ops = FsOps::new();
+        ops.hash_policy.algorithm = algorithm;
+        // The largest permitted block must work even when only part of it
+        // exists. Follow it with other files on the same connection.
+        let block = crate::proto::MAX_HASH_BLOCK_BYTES;
+        let hashes = ops
+            .hash_reader(&mut ShortReads(&data), block, 2 * block)
+            .unwrap();
+        assert_eq!(hashes, [algorithm.hash(&data), algorithm.hash(&[])]);
+        let scratch = ops.read_buffer.as_ref().unwrap();
+        assert!(scratch.capacity() <= HASH_READ_BYTES);
+        let address = scratch.as_ptr();
+        for block in [HASH_READ_BYTES - 1, HASH_READ_BYTES, HASH_READ_BYTES + 1] {
+            let mut reader = ShortReads(&data);
+            let len = data.len() - 13;
+            let hashes = ops
+                .hash_reader(&mut reader, block as u64, len as u64)
+                .unwrap();
+            let expected: Vec<_> = data[..len]
+                .chunks(block)
+                .map(|p| algorithm.hash(p))
+                .collect();
+            assert_eq!(
+                hashes, expected,
+                "{algorithm:?} with {block} bytes per block"
+            );
+            assert_eq!(reader.0, &data[len..]);
+            assert_eq!(ops.read_buffer.as_ref().unwrap().as_ptr(), address);
+        }
+    }
+}
+
+#[test]
+fn block_comparisons_bound_reads_even_when_a_larger_range_buffer_is_available() {
+    let mut ops = FsOps::new();
+    let range = vec![37; 4 * HASH_READ_BYTES];
+    let address = range.as_ptr();
+    ops.reuse_read_buffer(range);
+
+    let data = vec![91; 2 * HASH_READ_BYTES + 1];
+    let block = data.len() as u64;
+    let mut reader = &data[..];
+    assert_eq!(
+        ops.hash_reader(&mut reader, block, block).unwrap(),
+        [content_digest(&data)]
+    );
+    assert_eq!(ops.read_buffer.as_ref().unwrap().as_ptr(), address);
+    assert!(ops.read_buffer.as_ref().unwrap()[HASH_READ_BYTES..]
+        .iter()
+        .all(|&b| b == 37));
+    ops.release_read_buffer();
+    assert!(ops.read_buffer.is_none());
+}
+
+#[test]
 fn content_digest_is_full_blake3() {
     assert_eq!(
         content_digest(b""),

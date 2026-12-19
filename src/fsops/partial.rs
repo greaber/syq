@@ -1093,13 +1093,7 @@ impl FsOps {
             format_args!("hash {off} {len}"),
         )?;
         file.seek(SeekFrom::Start(off))?;
-        let hashes = hash_reader_observed(
-            &mut file,
-            block,
-            len,
-            Some(&self.operation),
-            self.hash_policy.algorithm,
-        )?;
+        let hashes = self.hash_reader(&mut file, block, len)?;
         self.held_basis = Some(HeldBasis {
             location,
             label,
@@ -2719,13 +2713,7 @@ impl FsOps {
                     "short source hash block must end at the file's current EOF"
                 );
                 file.seek(SeekFrom::Start(off))?;
-                return hash_reader_observed(
-                    &mut file,
-                    block,
-                    len,
-                    Some(&self.operation),
-                    self.hash_policy.algorithm,
-                );
+                return self.hash_reader(&mut file, block, len);
             }
             // Only an explicitly unconfined rsync source session can reach
             // this legacy branch after source roots have been initialized.
@@ -2747,15 +2735,13 @@ impl FsOps {
                     .map(Ok)
                     .unwrap_or_else(|| target.root.open_regular_read(&target.relative))?
             };
-            return hash_reader_observed(
+            return self.hash_reader(
                 &mut ReadAt {
                     file: &file,
                     pos: off,
                 },
                 block,
                 len,
-                Some(&self.operation),
-                self.hash_policy.algorithm,
             );
         }
         // A sidecar is only ever read beneath a destination root.
@@ -2769,13 +2755,7 @@ impl FsOps {
             .unwrap_or_else(|| open_existing_regular(&p, false))?;
         crate::inode_metadata::prepare_read(&f, self.inode_preservation.open_noatime);
         f.seek(SeekFrom::Start(off))?;
-        hash_reader_observed(
-            &mut f,
-            block,
-            len,
-            Some(&self.operation),
-            self.hash_policy.algorithm,
-        )
+        self.hash_reader(&mut f, block, len)
     }
 
     fn hash_window(

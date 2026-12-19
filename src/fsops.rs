@@ -684,8 +684,8 @@ pub struct FsOps {
     /// since `take_finalize_repeated`.
     finalize_repeated: bool,
     comparison_window: Option<ComparisonWindow>,
-    /// A served range's allocation, given back once its bytes were sent, for
-    /// the next `read_range` on this connection (`reuse_read_buffer`).
+    /// Scratch space for range reads and block comparisons on this connection.
+    /// A served range can give its allocation back once sent (`reuse_read_buffer`).
     read_buffer: Option<Vec<u8>>,
     /// A local source can lend its range buffer to the outgoing compressor.
     pub(crate) compress_ranges: bool,
@@ -3905,18 +3905,9 @@ fn parallel_map_init_in<T: Sync, R: Send, S>(
     })
 }
 
-/// Hash exactly `len` bytes in fixed blocks. A short reader contributes the
-/// bytes it has and empty hashes for the missing blocks, matching both source
-/// and destination behavior through one implementation.
 #[cfg(test)]
 fn hash_reader(reader: &mut impl Read, block: u64, len: u64) -> Result<Vec<ContentDigest>> {
-    hash_reader_observed(
-        reader,
-        block,
-        len,
-        None,
-        crate::hashing::HashAlgorithm::Blake3,
-    )
+    FsOps::new().hash_reader(reader, block, len)
 }
 fn observed_write(
     actor: &Arc<crate::transfer_observations::Actor>,
@@ -3940,51 +3931,78 @@ fn write_data(file: &File, data: &[u8], off: u64, sparse: bool) -> std::io::Resu
         file.write_all_at(data, off)
     }
 }
-fn hash_reader_observed(
-    reader: &mut impl Read,
-    block: u64,
-    len: u64,
-    actor: Option<&Arc<crate::transfer_observations::Actor>>,
-    algorithm: crate::hashing::HashAlgorithm,
-) -> Result<Vec<ContentDigest>> {
-    if !hash_response_fits(block, len) {
-        bail!("hash block size or response count is outside protocol limits");
-    }
-    let n = usize::try_from(len.div_ceil(block)).context("hash count exceeds this platform")?;
-    let mut hashes = Vec::with_capacity(n);
-    let mut buf = vec![0u8; block.min(len) as usize];
-    let mut remaining = len;
-    while remaining > 0 {
-        let want = remaining.min(block) as usize;
-        let mut got = 0;
-        while got < want {
-            let read = {
-                let reading =
-                    actor.map(|a| a.span(crate::transfer_observations::Stage::SourceRead));
-                let n = reader.read(&mut buf[got..want])?;
-                if let Some(reading) = reading {
-                    reading.bytes(n as u64);
+
+// Keep this independent of the comparison block size. Each connection can
+// compare many files, and a single block can be as large as 64 MiB.
+const HASH_READ_BYTES: usize = 256 << 10;
+
+impl FsOps {
+    /// Hash the requested blocks on either end of a copy. A short reader
+    /// contributes the bytes it has and empty hashes for missing blocks.
+    fn hash_reader(
+        &mut self,
+        reader: &mut impl Read,
+        block: u64,
+        len: u64,
+    ) -> Result<Vec<ContentDigest>> {
+        use crate::transfer_observations::Stage;
+
+        if !hash_response_fits(block, len) {
+            bail!("hash block size or response count is outside protocol limits");
+        }
+        let n = usize::try_from(len.div_ceil(block)).context("hash count exceeds this platform")?;
+        let mut hashes = Vec::with_capacity(n);
+        let size = (block.min(len) as usize).min(HASH_READ_BYTES);
+        let buf = self.read_buffer.get_or_insert_with(Vec::new);
+        if buf.len() < size {
+            buf.reserve_exact(size - buf.len());
+            buf.resize(size, 0);
+        }
+
+        let algorithm = self.hash_policy.algorithm;
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = remaining.min(block) as usize;
+            // Small blocks can use the single-call digest. Feed larger blocks
+            // to one incremental hasher without retaining the previous piece.
+            let mut digest = (want > size).then(|| algorithm.hasher());
+            let mut got = 0;
+            while got < want {
+                let part = if digest.is_some() {
+                    &mut buf[..size.min(want - got)]
+                } else {
+                    &mut buf[got..want]
+                };
+                let read = {
+                    let reading = self.operation.span(Stage::SourceRead);
+                    let read = reader.read(part)?;
+                    reading.bytes(read as u64);
+                    read
+                };
+                if read == 0 {
+                    break;
                 }
-                n
-            };
-            if read == 0 {
+                if let Some(h) = &mut digest {
+                    let _hash = self.operation.span(Stage::Hashing);
+                    h.update(&part[..read]);
+                }
+                got += read;
+            }
+            {
+                let _hash = self.operation.span(Stage::Hashing);
+                hashes.push(match digest {
+                    Some(h) => h.finalize(),
+                    None => algorithm.hash(&buf[..got]),
+                });
+            }
+            if got < want {
+                hashes.resize(n, algorithm.hash(&[]));
                 break;
             }
-            got += read;
+            remaining -= want as u64;
         }
-        {
-            let _hash = actor.map(|a| a.span(crate::transfer_observations::Stage::Hashing));
-            hashes.push(algorithm.hash(&buf[..got]));
-        }
-        if got < want {
-            while hashes.len() < n {
-                hashes.push(algorithm.hash(&[]));
-            }
-            break;
-        }
-        remaining -= want as u64;
+        Ok(hashes)
     }
-    Ok(hashes)
 }
 
 #[cfg(test)]
