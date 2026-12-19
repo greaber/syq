@@ -132,11 +132,24 @@ fn initial_range_workers(
     limit.min((capacity.min(usize::MAX as u64) as usize).max(1))
 }
 
+// Even a single CPU needs outstanding reads to cover cache misses on disk.
+// Network or unmeasured mounts retain the ordinary start.
+fn local_tree_floor(kind: Option<&str>) -> usize {
+    match kind {
+        Some("tmpfs") => 2,
+        Some("xfs" | "zfs") => 4,
+        _ => usize::MAX,
+    }
+}
+
 /// How many workers a copy starts with, from what is known when they start.
 #[derive(Clone, Copy, Debug)]
 struct StartRule {
     /// The explicit, remembered or default count, within resource limits.
     workers: usize,
+    /// Only while the tree consists of batch-sized files. Discovering larger
+    /// files restores the ordinary start without waiting for a tuning window.
+    small_file_limit: usize,
     /// The count is the tuner's starting point, not an explicit `workers=N`.
     automatic: bool,
     /// The destination lies on a network filesystem.
@@ -176,8 +189,13 @@ impl StartRule {
         if !self.automatic {
             return self.workers;
         }
+        let workers = if all_small {
+            self.workers.min(self.small_file_limit)
+        } else {
+            self.workers
+        };
         initial_fast_workers(
-            self.workers,
+            workers,
             files,
             bytes,
             self.files_per_worker(all_small),
@@ -4976,6 +4994,7 @@ fn run_transfer(
         && !pending_tcp_setups.is_empty();
     drop(planning);
     let history_context = std::cell::RefCell::new(None);
+    let tree_start_limit = std::cell::Cell::new(usize::MAX);
     let mut finish_transport_setup = |args: &mut Args| -> Result<_> {
         let _setup = progress.clock.setup.begin();
         for (spec, pending) in std::mem::take(&mut pending_tcp_setups) {
@@ -5204,6 +5223,21 @@ fn run_transfer(
             selected_history = hint;
             *history_context.borrow_mut() = Some(key);
         }
+        if autotune
+            && opts.copy_policy(bwlimit.is_some()).prefer_whole_files()
+            && selected_history.is_none()
+            && !network_destination
+        {
+            let floor = local_tree_floor(source_filesystem.as_ref().map(|fs| fs.kind.as_str()))
+                .max(local_tree_floor(
+                    destination_filesystem.as_ref().map(|fs| fs.kind.as_str()),
+                ));
+            if floor < args.transfer.connections {
+                if let Ok(cpus) = std::thread::available_parallelism() {
+                    tree_start_limit.set(floor.max(cpus.get().saturating_mul(2)));
+                }
+            }
+        }
         if let Some(history) = progress.tuning_history.get() {
             for (role, endpoint) in [("source", &src_ep), ("destination", &dst_ep)] {
                 if let Some(spec) = real_remote_spec(endpoint) {
@@ -5296,13 +5330,14 @@ fn run_transfer(
     let streaming_worker_hint = std::cell::Cell::new(0);
     let start_rule = |workers: usize| StartRule {
         workers,
+        small_file_limit: tree_start_limit.get(),
         automatic: autotune,
         network_destination,
         batch_files: opts.tuning.batch_files,
         batch_bytes: opts.tuning.batch_bytes(),
     };
     // Whether every file queued so far fits a small-file batch, checking each
-    // queued job once as planning proceeds. Only network destinations ask.
+    // queued job once as planning proceeds.
     let streaming_batch_limit = fast_file_size_limit(&opts, bwlimit.as_deref());
     let retired_mixed = std::cell::Cell::new(false);
     let earlier_in_retired = std::cell::Cell::new(0usize);
@@ -5379,7 +5414,10 @@ fn run_transfer(
             .bytes_total
             .load(Relaxed)
             .saturating_add(anticipated.bytes);
-        if autotune && network_destination && streaming_all_batched.get() {
+        if autotune
+            && (network_destination || tree_start_limit.get() < streaming_connections)
+            && streaming_all_batched.get()
+        {
             let jobs = sched.jobs.lock().unwrap();
             let checked = streaming_checked_jobs.get();
             // Only the jobs queued since: every directory request can call this.

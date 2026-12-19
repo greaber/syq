@@ -10487,11 +10487,51 @@ fn a_restricted_receiver_replaces_a_linked_destination_that_keeps_changing() {
 fn start_rule(workers: usize, network_destination: bool) -> StartRule {
     StartRule {
         workers,
+        small_file_limit: usize::MAX,
         automatic: true,
         network_destination,
         batch_files: None,
         batch_bytes: crate::transfer_tuning::DEFAULT_BATCH_BYTES,
     }
+}
+
+#[test]
+fn only_known_local_storage_qualifies_for_cpu_based_tree_startup() {
+    assert_eq!(local_tree_floor(Some("tmpfs")), 2);
+    assert_eq!(local_tree_floor(Some("xfs")), 4);
+    assert_eq!(local_tree_floor(Some("zfs")), 4);
+    for kind in [
+        None,
+        Some("nfs"),
+        Some("smbfs"),
+        Some("ceph"),
+        Some("other"),
+        Some("overlay"),
+        Some("apfs"),
+    ] {
+        assert_eq!(local_tree_floor(kind), usize::MAX, "{kind:?}");
+    }
+}
+
+#[test]
+fn local_small_tree_limit_only_bounds_automatic_startup_while_files_fit_batches() {
+    let rule = StartRule {
+        small_file_limit: 4,
+        ..start_rule(32, false)
+    };
+    assert_eq!(rule.batched(128, 128 * 4096), 1);
+    assert_eq!(rule.batched(20_000, 20_000 * 4096), 4);
+    assert_eq!(rule.streaming(4096, 4096 * 4096, true), 4);
+    assert_eq!(rule.streaming(4096, 4096 * 4096, false), 32);
+    assert_eq!(StartRule { workers: 2, ..rule }.batched(4096, 0), 2);
+    assert_eq!(
+        StartRule {
+            automatic: false,
+            ..rule
+        }
+        .batched(4096, 0),
+        32
+    );
 }
 
 #[test]
