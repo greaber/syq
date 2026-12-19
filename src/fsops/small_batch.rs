@@ -3,6 +3,8 @@
 //! kernel for each directory, so a batch takes the directory once for each
 //! burst of changes instead of competing for it once per file. File data and
 //! inode metadata are written between the two bursts, outside any turn.
+//! On Linux FAT and exFAT, small puts instead finish one file before
+//! staging the next to limit temporary directory entries.
 use super::*;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -11,6 +13,15 @@ mod stream;
 pub(super) use stream::PatchStream;
 
 pub(super) type SmallOutcome = std::result::Result<Option<(u64, u64)>, WireError>;
+
+// FAT and exFAT look up a name by walking directory entries. Limit
+// the temporary names in each directory by staging and publishing
+// one small file at a time. Other directories can still make progress.
+#[cfg(target_os = "linux")]
+fn fat_batch(target: &RootedTarget) -> Option<Arc<Mutex<()>>> {
+    let info = super::partial::fat_directory(&target.root, &target.relative)?;
+    Some(crate::write_gate::directory_batch(info.dev(), info.ino()))
+}
 
 /// Files one burst stages before it publishes any of them.
 const BURST: usize = 64;
@@ -1878,7 +1889,14 @@ impl FsOps {
             return;
         };
         let replaced = |index: usize| replaced.get(index).copied().flatten();
-        let Some(burst) = STAGING_ADMISSION.enter() else {
+        #[cfg(target_os = "linux")]
+        let directory = if built { None } else { fat_batch(first) };
+        #[cfg(not(target_os = "linux"))]
+        let directory: Option<Arc<Mutex<()>>> = None;
+        // Honor any wait for open stages to drain before taking the
+        // directory lock. A waiting writer must not hold an admitted burst.
+        let Some(burst) = STAGING_ADMISSION.enter().filter(|_| directory.is_none()) else {
+            let _writer = directory.as_ref().map(|gate| gate.lock().unwrap());
             for (index, _) in run {
                 results[index] = self
                     .put_small_with_source(

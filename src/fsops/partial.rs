@@ -9,6 +9,24 @@ const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 /// (`vouch::replace_required`).
 const UPDATE_IN_PLACE: &str = "update it in place";
 
+// The root profile is cached. Only inspect the directory for a
+// filesystem without hard links. A refused operation can also change the
+// profile, and another volume may be mounted under the root.
+#[cfg(target_os = "linux")]
+pub(super) fn fat_directory(root: &Root, name: &RelativePath) -> Option<fs::Metadata> {
+    if root.profile().hard_links {
+        return None;
+    }
+    let dir = root.parent_directory(name).ok()?;
+    let info = dir.metadata().ok()?;
+    if info.dev() != root.identity().dev {
+        return None;
+    }
+    let (_, mount) = opened_file_system(&dir).ok()?;
+    let kind = fs_caps::type_facts(mount.file_system_type).kind;
+    matches!(kind, fs_caps::FAT_KIND | "exfat").then_some(info)
+}
+
 /// Keep the existing small-file policy even for in-place copies and when
 /// the user requests several workers.
 #[cfg(target_os = "linux")]
@@ -715,10 +733,14 @@ impl FsOps {
         // is used as created; a count of one shows that no other name leads
         // to it. Anything else, or an open the kernel refused, is replaced
         // by an exclusive creation, as everywhere else.
-        if policy.new_contents_only
-            && root.link_counts_trusted()
-            && !creates_foreign_owners(root.identity().dev)
-        {
+        // Fresh files on Linux FAT and exFAT can have fixed permissions.
+        // Go straight to exclusive creation to avoid creating a stage only
+        // to replace it when its mode differs from the requested one.
+        #[cfg(target_os = "linux")]
+        let try_open = || root.link_counts_trusted() && fat_directory(root, relative).is_none();
+        #[cfg(not(target_os = "linux"))]
+        let try_open = || root.link_counts_trusted();
+        if policy.new_contents_only && try_open() && !creates_foreign_owners(root.identity().dev) {
             match self.open_or_create_partial(root, relative, mode, write_only) {
                 Ok((file, created))
                     if as_asked(&created) && root.link_counts_trusted_on(created.dev(), &file) =>
