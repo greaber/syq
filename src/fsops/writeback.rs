@@ -387,6 +387,7 @@ pub(super) struct Local {
     submitted: u64,
     pending: u64,
     pace: Pace,
+    keep: u64,
 }
 
 impl Local {
@@ -396,7 +397,20 @@ impl Local {
             submitted: 0,
             pending: 0,
             pace: Pace::Off,
+            keep: 0,
         })
+    }
+
+    pub(super) fn tmpfs_input(&mut self, size: u64) {
+        let b = budget();
+        if size >= b.initial {
+            // These inputs can fill the space left for output. Start the
+            // disk at the first opportunity. After waiting, leave the first
+            // write allowance in cache for a subsequent sequential read.
+            // It is clean, so Linux can still reclaim it under pressure.
+            self.pace = Pace::Submit;
+            self.keep = b.initial - b.submit_at;
+        }
     }
 
     pub(super) fn advance(&mut self, file: &File, bytes: u64, last: bool) -> io::Result<()> {
@@ -409,9 +423,10 @@ impl Local {
                 self.pace = self.pace.max(Pace::Submit);
             }
             if self.pace != Pace::Off {
-                self.target.writeback(file, self.submitted, 0, false)?;
+                self.target.writeback(file, self.submitted, 0, None)?;
                 if self.pace == Pace::Wait && self.submitted != 0 {
-                    self.target.writeback(file, 0, self.submitted, true)?;
+                    self.target
+                        .writeback(file, 0, self.submitted, Some(self.keep))?;
                 }
             }
             self.submitted += n;
@@ -423,8 +438,11 @@ impl Local {
         if self.submitted == 0 && self.target.buffered(self.pending) {
             return self.target.whole(file, self.pending);
         }
-        self.target
-            .flush(file, self.pace.max(account(self.pending, Piece::Local)))
+        self.target.flush_retaining(
+            file,
+            self.pace.max(account(self.pending, Piece::Local)),
+            self.keep,
+        )
     }
 }
 
@@ -451,26 +469,32 @@ impl Target {
     }
 
     fn flush(self, file: &File, pace: Pace) -> io::Result<()> {
+        self.flush_retaining(file, pace, 0)
+    }
+
+    fn flush_retaining(self, file: &File, pace: Pace, keep: u64) -> io::Result<()> {
         match pace {
             Pace::Off => Ok(()),
-            Pace::Submit => self.writeback(file, 0, 0, false),
-            Pace::Wait => self.writeback(file, 0, 0, true),
+            Pace::Submit => self.writeback(file, 0, 0, None),
+            Pace::Wait => self.writeback(file, 0, 0, Some(keep)),
         }
     }
 
-    fn writeback(self, file: &File, offset: u64, len: u64, wait: bool) -> io::Result<()> {
+    // None only submits. Some(n) also waits for the full range, then
+    // releases clean pages past the first n bytes on disk.
+    fn writeback(self, file: &File, offset: u64, len: u64, wait: Option<u64>) -> io::Result<()> {
         // A range request on the overlay can succeed without submitting
         // the upper file's dirty pages. OverlayFS forwards file advice and
         // fdatasync to the underlying file. Start with advice alone.
         if self == Self::Overlay {
-            if wait && LOW_ROOM.load(Relaxed) {
+            if wait.is_some() && LOW_ROOM.load(Relaxed) {
                 optional(file.sync_data())?;
             }
             release_pages(file, offset, len);
             return Ok(());
         }
         let mut flags = libc::SYNC_FILE_RANGE_WRITE;
-        if wait {
+        if wait.is_some() {
             flags |= libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
         }
         // SAFETY: the file stays open across both calls. A zero length
@@ -478,8 +502,10 @@ impl Target {
         if unsafe { libc::sync_file_range(file.as_raw_fd(), offset as _, len as _, flags) } != 0 {
             return optional(Err(io::Error::last_os_error()));
         }
-        if wait {
-            release_pages(file, offset, len);
+        // A zero length means through EOF. Never turn a fully retained
+        // finite range into a zero-length discard.
+        if let Some(keep) = wait.filter(|&n| len == 0 || n < len) {
+            release_pages(file, offset + keep, len.saturating_sub(keep));
         }
         Ok(())
     }
@@ -534,6 +560,19 @@ mod tests {
         for fs in [0, libc::TMPFS_MAGIC as u32, 0x2fc12fc1] {
             assert!(Stream::new(fs).is_none());
         }
+    }
+
+    #[test]
+    fn large_tmpfs_inputs_submit_early_and_keep_a_clean_prefix() {
+        let b = budget();
+        let mut local = Local::new(fs_caps::XFS_SUPER_MAGIC).unwrap();
+        local.tmpfs_input(b.initial - 1);
+        assert_eq!((local.pace, local.keep), (Pace::Off, 0));
+        local.tmpfs_input(b.initial);
+        assert_eq!(
+            (local.pace, local.keep),
+            (Pace::Submit, b.initial - b.submit_at)
+        );
     }
 
     #[test]
@@ -856,7 +895,7 @@ mod tests {
         let position = file.stream_position().unwrap();
         let (_reader, writer) = std::io::pipe().unwrap();
         let pipe = File::from(OwnedFd::from(writer));
-        for wait in [false, true] {
+        for wait in [None, Some(0), Some(4096)] {
             Target::Disk.writeback(&file, 0, 0, wait).unwrap();
             Target::Overlay.writeback(&file, 0, 0, wait).unwrap();
             assert_eq!(file.stream_position().unwrap(), position);

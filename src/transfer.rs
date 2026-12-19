@@ -473,8 +473,8 @@ pub struct Opts {
     /// The placement requires a new destination (`--as-new`, `--into-new`).
     pub new_target: bool,
     pub same_host: bool,
-    /// Automatic copies and explicit -j1 may use one direct userspace writer
-    /// for the proven local-filesystem -> asynchronous-NFS topology.
+    /// Automatic copies and explicit -j1 may use one direct writer for
+    /// asynchronous NFS and selected cross-filesystem copies.
     pub allow_sequential_nfs_fallback: bool,
     pub src_remote: bool,
     pub dst_remote: bool,

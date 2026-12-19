@@ -1411,8 +1411,7 @@ pub enum WireRequest<Data> {
     },
     /// Receiver-side copy of a same-machine file (Linux copy_file_range,
     /// macOS cloning, or an eligible sequential userspace fallback).
-    /// Local and NFS fallback policies are independent. `CopyLocalUnsupported`
-    /// tells the caller to use the normal streaming path.
+    /// `CopyLocalUnsupported` tells the caller to use the normal streaming path.
     CopyLocal {
         source: RegisteredPath,
         dst: PathBytes,
@@ -1420,9 +1419,11 @@ pub enum WireRequest<Data> {
         /// A source-change retry with block reuse disabled may replace its
         /// completed partial instead of falling back to streamed resumption.
         replace_partial: bool,
+        /// Automatic worker count or one requested worker. Also used for
+        /// staged cross-filesystem copies that can use a single writer.
         allow_sequential_nfs_fallback: bool,
         /// The planner has multiple files, so whole-file writers can run in
-        /// parallel. A single local file retains adaptive range copying.
+        /// parallel.
         allow_sequential_local_fallback: bool,
         copy_id: CopyId,
         size: u64,
