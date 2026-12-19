@@ -2614,8 +2614,8 @@ impl Worker {
             self.publication_flags(job),
             crate::fsops::has_acl(job.entry.inode_metadata.as_deref()),
         );
-        // Keep range parallelism for a single-file copy. Read the planned
-        // file count before the RPC so no scheduler lock spans the copy.
+        // Workers can split one file into ranges or work on separate files.
+        // Read the planned count before the RPC so no lock spans the copy.
         let allow_sequential_local_fallback = self.sched.jobs.lock().unwrap().multiple_files();
         let mut credited = 0;
         let resp = self.dst.copy_local(
