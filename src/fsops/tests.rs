@@ -6359,6 +6359,170 @@ fn shared_block_hasher_handles_short_readers_consistently() {
 }
 
 #[test]
+fn block_comparisons_reuse_bounded_reads_across_short_and_full_blocks() {
+    use crate::hashing::HashAlgorithm::{Blake3, Md5, Sha256, Xxh3};
+
+    struct ShortReads<'a>(&'a [u8]);
+    impl Read for ShortReads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(buf.len() <= HASH_READ_BYTES);
+            let n = buf.len().min(17_003);
+            self.0.read(&mut buf[..n])
+        }
+    }
+
+    let data: Vec<_> = (0..3 * HASH_READ_BYTES + 47)
+        .map(|n| (n % 251) as u8)
+        .collect();
+    for algorithm in [Blake3, Sha256, Md5, Xxh3] {
+        let mut ops = FsOps::new();
+        ops.hash_policy.algorithm = algorithm;
+        // The largest permitted block must work even when only part of it
+        // exists. Follow it with other files on the same connection.
+        let block = crate::proto::MAX_HASH_BLOCK_BYTES;
+        let hashes = ops
+            .hash_reader(&mut ShortReads(&data), block, 2 * block, HASH_READ_BYTES)
+            .unwrap();
+        assert_eq!(hashes, [algorithm.hash(&data), algorithm.hash(&[])]);
+        let scratch = ops.read_buffer.as_ref().unwrap();
+        assert!(scratch.capacity() <= HASH_READ_BYTES);
+        let address = scratch.as_ptr();
+        for block in [HASH_READ_BYTES - 1, HASH_READ_BYTES, HASH_READ_BYTES + 1] {
+            let mut reader = ShortReads(&data);
+            let len = data.len() - 13;
+            let hashes = ops
+                .hash_reader(&mut reader, block as u64, len as u64, HASH_READ_BYTES)
+                .unwrap();
+            let expected: Vec<_> = data[..len]
+                .chunks(block)
+                .map(|p| algorithm.hash(p))
+                .collect();
+            assert_eq!(
+                hashes, expected,
+                "{algorithm:?} with {block} bytes per block"
+            );
+            assert_eq!(reader.0, &data[len..]);
+            assert_eq!(ops.read_buffer.as_ref().unwrap().as_ptr(), address);
+        }
+    }
+}
+
+#[test]
+fn block_comparisons_bound_reads_even_when_a_larger_range_buffer_is_available() {
+    let mut ops = FsOps::new();
+    let range = vec![37; 4 * HASH_READ_BYTES];
+    let address = range.as_ptr();
+    ops.reuse_read_buffer(range);
+
+    let data = vec![91; 2 * HASH_READ_BYTES + 1];
+    let block = data.len() as u64;
+    let mut reader = &data[..];
+    assert_eq!(
+        ops.hash_reader(&mut reader, block, block, HASH_READ_BYTES)
+            .unwrap(),
+        [content_digest(&data)]
+    );
+    assert_eq!(ops.read_buffer.as_ref().unwrap().as_ptr(), address);
+    assert!(ops.read_buffer.as_ref().unwrap()[HASH_READ_BYTES..]
+        .iter()
+        .all(|&b| b == 37));
+    ops.release_read_buffer();
+    assert!(ops.read_buffer.is_none());
+}
+
+#[test]
+fn block_comparisons_start_at_the_requested_file_offset() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let path = dir.path().join("source");
+    let block = 2 * NETWORK_HASH_READ_BYTES;
+    let data: Vec<_> = (0..2 * block + 123).map(|i| (i % 251) as u8).collect();
+    fs::write(&path, &data).unwrap();
+    let mut ops = FsOps::new();
+    // A clone of the cached file shares its cursor with the comparison.
+    let key = ops.cache_source_path(&path, 0).unwrap();
+    let mut cached = ops.cached_clone(key.location, 0, false).unwrap().unwrap();
+    cached.seek(SeekFrom::Start(17)).unwrap();
+    let expected = [
+        content_digest(&data[block..2 * block]),
+        content_digest(&data[2 * block..]),
+        content_digest(&[]),
+    ];
+    let hashes = ops
+        .hash_blocks(
+            HashTarget {
+                path: path.as_os_str().as_bytes(),
+                source: None,
+            },
+            HashOptions {
+                off: block as u64,
+                which: Which::Final,
+                block: block as u64,
+                len: 3 * block as u64,
+                attempt: 0,
+            },
+            &[1; 16],
+        )
+        .unwrap();
+    assert_eq!(hashes, expected);
+    assert_eq!(cached.stream_position().unwrap(), 17);
+    // Check the limit selected for the actual mount, then exercise both sizes.
+    #[cfg(target_os = "linux")]
+    let expected_limit = match opened_file_system(&cached) {
+        Ok((_, fs)) if fs.network => NETWORK_HASH_READ_BYTES,
+        _ => HASH_READ_BYTES,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let expected_limit = NETWORK_HASH_READ_BYTES;
+    assert_eq!(ops.read_buffer.as_ref().unwrap().len(), expected_limit);
+    for limit in [HASH_READ_BYTES, NETWORK_HASH_READ_BYTES] {
+        let hashes = ops
+            .hash_reader(&mut &data[block..], block as u64, 3 * block as u64, limit)
+            .unwrap();
+        assert_eq!(hashes, expected);
+        assert!(ops.read_buffer.as_ref().unwrap().len() >= limit);
+    }
+}
+
+#[test]
+fn compression_can_borrow_a_range_buffer_after_comparison() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let path = dir.path().join("source");
+    let bytes = vec![7; 256 << 10];
+    fs::write(&path, &bytes).unwrap();
+    let mut ops = FsOps::new();
+    ops.compress_ranges = true;
+    let len = bytes.len() as u64;
+    ops.hash_reader(&mut &bytes[..], len, len, HASH_READ_BYTES)
+        .unwrap();
+
+    let Response::Block { data, hash, .. } = ops
+        .read_range(path.as_os_str().as_bytes(), None, 0, 0, len as u32)
+        .unwrap()
+    else {
+        panic!("expected a dense read")
+    };
+    assert_eq!(&*data, &bytes[..]);
+    let request = Request::WriteRange {
+        path: b"file".to_vec(),
+        inplace: false,
+        copy_id: [1; 16],
+        attempt: 0,
+        off: 0,
+        hash,
+        data,
+    };
+    let mut wire = Vec::new();
+    let buffer = crate::proto::FrameWriter::with_preamble_written(&mut wire, true)
+        .write_request(request)
+        .unwrap()
+        .unwrap();
+    // The compressed payload, after the frame length and codec, must have
+    // been written into the allocation returned to the next range read.
+    assert_ne!(wire[4], 0);
+    assert!(buffer.starts_with(&wire[5..]));
+}
+
+#[test]
 fn content_digest_is_full_blake3() {
     assert_eq!(
         content_digest(b""),

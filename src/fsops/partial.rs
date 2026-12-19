@@ -79,7 +79,7 @@ impl SourceReader<'_> {
         };
         let mut data = match self.buffer.take() {
             Some(mut data) => {
-                if data.capacity() < len {
+                if data.capacity() < capacity {
                     data.reserve_exact(capacity - data.len());
                 }
                 data.resize(len, 0);
@@ -1051,7 +1051,7 @@ impl FsOps {
         );
         let target = self.destination_mutation_target(path)?;
         let location = target.location();
-        let (mut file, location, label, mut update_check) = if off > 0 {
+        let (file, location, label, mut update_check) = if off > 0 {
             let held = self
                 .held_basis
                 .take()
@@ -1092,14 +1092,7 @@ impl FsOps {
             "SYQ_TEST_BASIS_HASH_EVENTS",
             format_args!("hash {off} {len}"),
         )?;
-        file.seek(SeekFrom::Start(off))?;
-        let hashes = hash_reader_observed(
-            &mut file,
-            block,
-            len,
-            Some(&self.operation),
-            self.hash_policy.algorithm,
-        )?;
+        let hashes = self.hash_file_blocks(&file, off, block, len)?;
         self.held_basis = Some(HeldBasis {
             location,
             label,
@@ -2709,7 +2702,7 @@ impl FsOps {
                 bail!("source block hash is only valid for the final source file");
             }
             if let Some((_, source_target)) = self.source_content_target(target.source)? {
-                let mut file =
+                let file =
                     open_registered_source(&source_target, self.inode_preservation.open_noatime)?;
                 // A partial block describes only the source's actual EOF
                 // tail, not an arbitrary prefix that could be queried byte
@@ -2718,14 +2711,7 @@ impl FsOps {
                     len.is_multiple_of(block) || off + len == file.metadata()?.len(),
                     "short source hash block must end at the file's current EOF"
                 );
-                file.seek(SeekFrom::Start(off))?;
-                return hash_reader_observed(
-                    &mut file,
-                    block,
-                    len,
-                    Some(&self.operation),
-                    self.hash_policy.algorithm,
-                );
+                return self.hash_file_blocks(&file, off, block, len);
             }
             // Only an explicitly unconfined rsync source session can reach
             // this legacy branch after source roots have been initialized.
@@ -2747,35 +2733,40 @@ impl FsOps {
                     .map(Ok)
                     .unwrap_or_else(|| target.root.open_regular_read(&target.relative))?
             };
-            return hash_reader_observed(
-                &mut ReadAt {
-                    file: &file,
-                    pos: off,
-                },
-                block,
-                len,
-                Some(&self.operation),
-                self.hash_policy.algorithm,
-            );
+            return self.hash_file_blocks(&file, off, block, len);
         }
         // A sidecar is only ever read beneath a destination root.
         if which == Which::Partial {
             bail!("{UNROOTED_MUTATION}");
         }
         let p = resolve(target.path);
-        let mut f = self
+        let f = self
             .cached_clone(FileLocation::Path(p.clone()), attempt, false)?
             .map(Ok)
             .unwrap_or_else(|| open_existing_regular(&p, false))?;
         crate::inode_metadata::prepare_read(&f, self.inode_preservation.open_noatime);
-        f.seek(SeekFrom::Start(off))?;
-        hash_reader_observed(
-            &mut f,
-            block,
-            len,
-            Some(&self.operation),
-            self.hash_policy.algorithm,
-        )
+        self.hash_file_blocks(&f, off, block, len)
+    }
+
+    fn hash_file_blocks(
+        &mut self,
+        file: &File,
+        off: u64,
+        block: u64,
+        len: u64,
+    ) -> Result<Vec<ContentDigest>> {
+        // Reading a MiB at a time lets NFS use a full read request. Linux
+        // caches mount traits, so we can use smaller buffers on local disks
+        // without asking a network server about the mount for every file.
+        let wide = block.min(len) > HASH_READ_BYTES as u64;
+        #[cfg(target_os = "linux")]
+        let wide = wide && opened_file_system(file).is_ok_and(|(_, fs)| fs.network);
+        let limit = if wide {
+            NETWORK_HASH_READ_BYTES
+        } else {
+            HASH_READ_BYTES
+        };
+        self.hash_reader(&mut ReadAt { file, pos: off }, block, len, limit)
     }
 
     fn hash_window(
@@ -3025,15 +3016,15 @@ impl FsOps {
         Ok((data, hash))
     }
 
-    /// Keep a `read_range` buffer whose bytes were sent, so the next range
-    /// read reuses its allocation. One is kept, no larger than a read may be.
+    /// Keep a sent range's allocation for another range or block comparison.
+    /// Keep at most one, no larger than a read may be.
     pub(crate) fn reuse_read_buffer(&mut self, buffer: Vec<u8>) {
         if self.read_buffer.is_none() && buffer.capacity() as u64 <= MAX_READ_BYTES {
             self.read_buffer = Some(buffer);
         }
     }
 
-    /// Free the kept buffer while this connection reads no ranges.
+    /// Release the shared read buffer when this connection pauses range reads.
     pub(crate) fn release_read_buffer(&mut self) {
         self.read_buffer = None;
     }
