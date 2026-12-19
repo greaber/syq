@@ -1184,6 +1184,30 @@ fn macos_receiver_refuses_inplace_copy_without_touching_files() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn staging_on_fat_requires_the_matching_filesystem_even_after_a_link_refusal() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let root = Root::open(dir.path()).unwrap();
+    let name = RelativePath::new(b"pending").unwrap();
+    root.assume_profile_for_test(Profile::LOCAL);
+    assert!(partial::fat_directory(&root, &name).is_none());
+    root.assume_profile_for_test(Profile {
+        hard_links: false,
+        ..Profile::LOCAL
+    });
+    let parent = File::open(dir.path()).unwrap();
+    let kind = file_system_of(&parent).unwrap().facts().kind;
+    let selected = partial::fat_directory(&root, &name);
+    if matches!(kind, fs_caps::FAT_KIND | "exfat") {
+        let found = selected.unwrap();
+        let wanted = parent.metadata().unwrap();
+        assert_eq!((found.dev(), found.ino()), (wanted.dev(), wanted.ino()));
+    } else {
+        assert!(selected.is_none());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn cross_fs_userspace_copy_is_limited_to_measured_pairs_and_sizes() {
     use super::partial::cross_fs_userspace_copy as eligible;
     use fs_caps::{BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC};

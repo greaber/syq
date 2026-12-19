@@ -1,6 +1,8 @@
 //! Serialize Linux range writes while keeping reception, hashing and zero
-//! scanning parallel. Every worker of a copy runs in its receiver process, so
-//! the registry covers them all. Writes are serialized only on filesystems
+//! scanning parallel. A separate registry lets small files on Linux FAT
+//! and exFAT take turns in each directory. All workers of one copy run in
+//! the receiver process, so both registries cover the whole copy.
+//! Range writes are serialized only on filesystems
 //! where that helps (`Profile::serialized_writes`), and the gate is held only
 //! while the write's requests are made: a sparse write is scanned for zero
 //! blocks before it is taken (`sparse::plan`).
@@ -47,6 +49,18 @@ impl Registry {
                 gate
             })
     }
+}
+
+/// A distinct queue for small files in one directory. A writer can
+/// still take its ordinary per-file gates while holding this one.
+#[cfg(target_os = "linux")]
+pub(crate) fn directory_batch(dev: u64, ino: u64) -> Arc<Mutex<()>> {
+    static DIRECTORIES: OnceLock<Mutex<Registry>> = OnceLock::new();
+    DIRECTORIES
+        .get_or_init(|| Mutex::new(Registry::new()))
+        .lock()
+        .unwrap()
+        .gate((dev, ino))
 }
 
 /// Whether writes to one file on the device of `file` are serialized, as
@@ -371,6 +385,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_batches_share_only_the_same_directory_and_release_idle_gates() {
+        let first = directory_batch(43, 82);
+        let other_writer = directory_batch(43, 82);
+        let nested = directory_batch(43, 83);
+        let another_device = directory_batch(44, 82);
+        let idle = Arc::downgrade(&first);
+        {
+            let _writing = first.lock().unwrap();
+            assert!(matches!(
+                other_writer.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            assert!(nested.try_lock().is_ok());
+            assert!(another_device.try_lock().is_ok());
+        }
+        assert!(other_writer.try_lock().is_ok());
+        drop((first, other_writer));
+        assert!(idle.upgrade().is_none());
     }
 
     #[test]
