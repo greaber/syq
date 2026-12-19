@@ -1,9 +1,32 @@
 ---
 name: syq-benchmark
-description: How to measure syq performance and support a performance claim - benchmark duration, which resources to record, exact peak-memory measurement, and what to check when new code replaces an existing path. Use when benchmarking, comparing performance, writing a performance claim, or replacing or bypassing an existing copy or I/O path.
+description: How to measure syq performance and support a performance claim - benchmark duration, long campaign handoffs, which resources to record, exact peak-memory measurement, and what to check when new code replaces an existing path. Use when benchmarking, comparing performance, writing a performance claim, or replacing or bypassing an existing copy or I/O path.
 ---
 
 # Performance evidence
+
+## Long campaigns
+
+Give each batch one question, a baseline and a stopping condition. Keep long
+jobs independent of the conversation when the runner supports it. Keep
+local logs under ignored `target/` and follow each host's storage rules.
+Use completion notifications or bounded readiness checks, and inspect
+summaries before pulling in raw logs.
+
+At a batch boundary, carry only the following into the next fresh context.
+Keep a short task-specific note in the shared `current-plans/` while needed.
+
+- Record the question, comparison commits, worktree, inputs and result so far.
+- For live jobs, include the host, original handle, log and result locations,
+  how to check completion, who is watching and who owns cleanup.
+- State the next decision, remaining evidence and limits on time or resources.
+
+Keep the coordinator responsible until the next worker can observe the job.
+Verify the original job before starting another run. If a handle only works
+in the current session, keep its owner active through completion. Preserve
+unfinished work and all measurement requirements across handoffs.
+
+## Measurements
 
 Choose benchmark duration to suit the behavior being measured; there is no
 fixed minimum. Short tests can measure startup or small operations, but do not

@@ -10,16 +10,32 @@ skill holds the commands and their details.
 
 ## Dispatching suites
 
+Push useful checkpoints and run fast checks early. Review can overlap
+longer checks. An ordinary PR push refreshes the `dispatched-checks`
+status. It does not launch the expensive suites.
+
+1. Select coverage from the whole change using `AGENTS.md`. When the relevant
+   code settles, dispatch each needed suite once on the pushed branch. If
+   review fixes are already in flight, finish those first.
+2. Before another dispatch, check `scripts/branch-status.py`. Confirm the
+   selected suites from the dispatch inputs or jobs and compare the tested
+   revision with the new head. Reuse a pass or in-flight run for unchanged
+   behavior. Repeat affected coverage for changes to code, fixtures or build
+   inputs, and cover new scenarios.
+3. Before merging, recheck branch status and the required GitHub gate at
+   the reviewed head. Once all required checks, reviews and approvals are
+   satisfied, report any pending suites and proceed. Avoid waiting on the
+   entire check list or setting a watcher solely for those suites. Honor
+   explicit requests to wait and separate release certification rules.
+
 ```bash
 gh workflow run ci.yml --ref <task-branch> -f suites='real-ssh s3'
 ```
 
-`suites` takes the names listed in `SUITES` in `scripts/ci-scope.py`. Report
-such checks as running in your reply; GitHub keeps their results, so the pull
-request needs no update when they finish. They keep running if the pull
-request merges. A later run with the same `suites` value on the branch cancels
-the earlier run of those jobs, so dispatch once the change has settled rather
-than after every commit. A check is a job name, and a combined selection names
+`suites` takes the names listed in `SUITES` in `scripts/ci-scope.py`. Runs
+continue after merge and GitHub keeps the results. A later run with the
+same `suites` value on the branch cancels the earlier run of those jobs.
+A check is a job name, and a combined selection names
 the `rust` job after all its parts, so to clear a failed check, dispatch the
 same `suites` value again or rerun the failed run.
 
@@ -49,13 +65,15 @@ nightly and full manual `ci.yml` runs include both.
 
 ## The `dispatched-checks` merge gate
 
-Pull requests do not start automated test workflows. Failed checks dispatched
-on the branch fail the pull request's `dispatched-checks` status, which branch
-protection requires, so GitHub refuses the merge until a later run of each
-failed check passes or its failure is explicitly resolved. Checks still running
-do not block. The `merge-despite-failures` label overrides all failures. The
-gate cannot tell who caused a failure, so it also blocks on failures that
-already happen on `master`. Adding the label is the user's decision.
+Branch protection requires `dispatched-checks`. Failed checks dispatched on
+the branch block merge even if the same checks fail on `master`. Pending
+checks alone do not block.
+
+An in-place rerun can hide the previous attempt from status reports. Treat a
+known failure as blocking even if the status turns green during a retry.
+Confirm a later pass of that check or an authorized resolution before
+merging. Only the user decides to override all failures with the
+`merge-despite-failures` label.
 
 ## Resolving a failed dispatched check
 

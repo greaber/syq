@@ -404,7 +404,7 @@ def report(json_report, check):
             lines.append("  checks: all completed successfully")
     if branch != "HEAD":
         lines += ["", f"Dispatched checks on {branch} (latest result of each, then unfinished runs):"]
-        lines += result_lines(branch_results, branch_running)
+        lines += result_lines(branch_results, branch_running, pr=pr)
     if merged_failed:
         lines += ["", "Failures left by merged pull requests (until a full run on master passes):"]
         lines += [f"  #{entry['number']} {entry['workflow']} {entry['job']} at {entry['head'][:7]}  "
