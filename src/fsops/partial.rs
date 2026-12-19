@@ -23,13 +23,13 @@ pub(super) fn cross_fs_userspace_copy(
     destination: u32,
     size: u64,
     multiple_files: bool,
-    staged_dense: bool,
+    staged_auto_or_one: bool,
 ) -> bool {
     use fs_caps::{XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC};
     const TMPFS: u32 = libc::TMPFS_MAGIC as u32;
     match (source, destination) {
         (XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC) | (ZFS_SUPER_MAGIC, XFS_SUPER_MAGIC) => {
-            let limit = if staged_dense {
+            let limit = if staged_auto_or_one {
                 64 << 20
             } else {
                 CROSS_FS_SMALL_FILE
@@ -37,7 +37,7 @@ pub(super) fn cross_fs_userspace_copy(
             multiple_files && size <= limit
         }
         // Multi-file tmpfs copies already have their own local fallback.
-        (TMPFS, XFS_SUPER_MAGIC) => !multiple_files && staged_dense,
+        (TMPFS, XFS_SUPER_MAGIC) => !multiple_files && staged_auto_or_one,
         _ => false,
     }
 }
@@ -1842,12 +1842,10 @@ impl FsOps {
             && source_fs.measured_local_source
             && destination_fs.is_nfs
             && !destination_fs.synchronous;
-        // Even without --sparse, range reads can skip large holes. Use the
-        // same block-count hint as SourceExtents before expanding the set of
-        // files we read from start to finish.
-        let staged_dense = !inplace
-            && allow_sequential_nfs_fallback
-            && source_metadata.blocks().saturating_mul(512) >= source_metadata.len();
+        // Previously only small files in multi-file XFS/ZFS copies could
+        // use this fallback. Preserve the range path's space reservation
+        // and hole detection for the additional files.
+        let previously_ranged = !allow_sequential_local_fallback || size > CROSS_FS_SMALL_FILE;
         let cross_fs = !self.sparse
             && !destination_fs.synchronous
             && cross_fs_userspace_copy(
@@ -1855,8 +1853,15 @@ impl FsOps {
                 destination_fs.file_system_type,
                 size,
                 allow_sequential_local_fallback,
-                staged_dense,
+                !inplace && allow_sequential_nfs_fallback,
             )
+            // Even dense files can report few blocks on ZFS before the
+            // transaction commits or when compressed. Check the first hole
+            // on this private descriptor when the block count is ambiguous.
+            && (!previously_ranged
+                || source_metadata.blocks().saturating_mul(512) >= source_metadata.len()
+                || crate::sparse::seek_extent(&s, 0, libc::SEEK_HOLE)
+                    .is_ok_and(|off| off >= source_metadata.len()))
             // An unlistable parent cannot rule out a resumable partial.
             && (inplace || replace_partial || self.descriptor_session.partials.contains(&target)==Some(false));
         let use_userspace_fallback = cross_fs
@@ -2142,10 +2147,7 @@ impl FsOps {
         if userspace_fallback {
             // Keep the early space check of the range path for single
             // tmpfs files and for larger files between XFS and ZFS.
-            if cross_fs
-                && !inplace
-                && (!allow_sequential_local_fallback || size > CROSS_FS_SMALL_FILE)
-            {
+            if cross_fs && previously_ranged {
                 reserve_stream_space(&d, destination_fs, size)?;
             }
             // The fallback copies from the beginning even if the kernel
