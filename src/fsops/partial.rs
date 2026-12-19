@@ -2155,6 +2155,11 @@ impl FsOps {
             if let Some(p) = pace.take() {
                 p.finish(&d)?;
                 pace = writeback::Local::new(destination_fs.file_system_type);
+                if cross_fs && source_fs.file_system_type == libc::TMPFS_MAGIC as u32 {
+                    if let Some(local) = &mut pace {
+                        local.tmpfs_input(size);
+                    }
+                }
             }
             let mut prepared = preparation.range(&s, 0..size);
             let mut source = &s;
