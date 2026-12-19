@@ -6438,6 +6438,10 @@ fn block_comparisons_start_at_the_requested_file_offset() {
     let data: Vec<_> = (0..2 * block + 123).map(|i| (i % 251) as u8).collect();
     fs::write(&path, &data).unwrap();
     let mut ops = FsOps::new();
+    // A clone of the cached file shares its cursor with the comparison.
+    let key = ops.cache_source_path(&path, 0).unwrap();
+    let mut cached = ops.cached_clone(key.location, 0, false).unwrap().unwrap();
+    cached.seek(SeekFrom::Start(17)).unwrap();
     let expected = [
         content_digest(&data[block..2 * block]),
         content_digest(&data[2 * block..]),
@@ -6460,7 +6464,16 @@ fn block_comparisons_start_at_the_requested_file_offset() {
         )
         .unwrap();
     assert_eq!(hashes, expected);
-    // The test directory may be on either kind of mount.
+    assert_eq!(cached.stream_position().unwrap(), 17);
+    // Check the limit selected for the actual mount, then exercise both sizes.
+    #[cfg(target_os = "linux")]
+    let expected_limit = match opened_file_system(&cached) {
+        Ok((_, fs)) if fs.network => NETWORK_HASH_READ_BYTES,
+        _ => HASH_READ_BYTES,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let expected_limit = NETWORK_HASH_READ_BYTES;
+    assert_eq!(ops.read_buffer.as_ref().unwrap().len(), expected_limit);
     for limit in [HASH_READ_BYTES, NETWORK_HASH_READ_BYTES] {
         let hashes = ops
             .hash_reader(&mut &data[block..], block as u64, 3 * block as u64, limit)
