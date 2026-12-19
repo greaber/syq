@@ -1875,11 +1875,14 @@ impl FsOps {
                 // for bursts to drain without holding admission or the lock.
                 drop(reserved);
                 drop(STAGING_ADMISSION.enter());
-                let _writer = directory.lock().unwrap();
                 for (index, target) in run {
                     let old = replaced.get(index).copied().flatten();
+                    let put = &puts[index];
                     results[index] = self
-                        .put_resolved_small(&puts[index], None, target, old)
+                        .publish_fat_small(put, target, old, &directory)
+                        .and_then(|(stage, published)| {
+                            self.finish_small_stage(put, stage, published)
+                        })
                         .map_err(|error| wire_error(&error));
                 }
                 continue;
@@ -1892,6 +1895,28 @@ impl FsOps {
     fn small_target(&mut self, put: &SmallPut) -> Result<RootedTarget> {
         self.check_payload(&put.data, put.hash)?;
         self.destination_mutation_target(&put.path)
+    }
+
+    // The batch already checked the payload and the directory. Request
+    // exclusive creation directly, without looking up the mount per file.
+    #[cfg(target_os = "linux")]
+    fn publish_fat_small(
+        &mut self,
+        put: &SmallPut,
+        target: RootedTarget,
+        replaced: Option<Replaced>,
+        directory: &Mutex<()>,
+    ) -> Result<(SmallStage, PublishedStage)> {
+        let mode = staged_file_mode(&put.meta, put.flags);
+        let policy = StagePolicy::new(Sidecar::Stage).mode(mode).write_only();
+        let _writer = directory.lock().unwrap();
+        let mut stage = self.open_small_stage(target, &put.copy_id, policy)?;
+        stage.replaced = replaced;
+        self.write_small_stage(put, None, &stage, None)?;
+        let published = self.publish_small_stage(put, &stage)?;
+        // A FAT mount with the flush option can wait 100 ms on close.
+        // Another writer may start as soon as the name has been published.
+        Ok((stage, published))
     }
 
     /// Publish the puts of `run`, with, by put, their patch sources and the
@@ -2143,17 +2168,6 @@ impl FsOps {
         } else {
             self.small_target(put)?
         };
-        self.put_resolved_small(put, source, target, replaced)
-    }
-
-    // The caller has already checked the payload and resolved the target.
-    fn put_resolved_small(
-        &mut self,
-        put: &SmallPut,
-        source: Option<&PatchSource<'_>>,
-        target: RootedTarget,
-        replaced: Option<Replaced>,
-    ) -> Result<Option<(u64, u64)>> {
         let mode = staged_file_mode(&put.meta, put.flags);
         let mut stage = self.create_stage(put, source, target, mode, false, false)?;
         stage.replaced = replaced;
@@ -2470,6 +2484,26 @@ mod tests {
         ops.install_destination(File::open(directory).unwrap(), b"logical")
             .unwrap();
         ops
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fat_writers_publish_checked_files_and_release_the_directory_before_close() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let mut ops = receiver(tree.path());
+        ops.hash_policy.transfer_integrity = true;
+        let gate = Mutex::new(());
+        let file = tree.path().join("photo");
+        for bytes in [b"new contents".as_slice(), b"short"] {
+            let item = put("photo", bytes);
+            let target = ops.small_target(&item).unwrap();
+            let (stage, published) = ops.publish_fat_small(&item, target, None, &gate).unwrap();
+            assert!(gate.try_lock().is_ok());
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+            ops.finish_small_stage(&item, stage, published).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+            assert_eq!(fs::read_dir(tree.path()).unwrap().count(), 1);
+        }
     }
 
     #[cfg(target_os = "macos")]

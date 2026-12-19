@@ -10,11 +10,12 @@ const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 const UPDATE_IN_PLACE: &str = "update it in place";
 
 // The root profile is cached. Only inspect the directory for a
-// filesystem without hard links. A refused operation can also change the
-// profile, and another volume may be mounted under the root.
+// local filesystem without hard links. A refused operation can also
+// change the profile. Do not query a network server in that case.
+// Another volume may be mounted under the root.
 #[cfg(target_os = "linux")]
 pub(super) fn fat_directory(root: &Root, name: &RelativePath) -> Option<fs::Metadata> {
-    if root.profile().hard_links {
+    if root.profile().hard_links || root.on_network_file_system() {
         return None;
     }
     let dir = root.parent_directory(name).ok()?;
