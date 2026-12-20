@@ -8,7 +8,7 @@ pub(super) struct Score {
 }
 
 /// Consecutive usable intervals at a single active count. Live decisions
-/// consume a whole window unless throughput collapses.
+/// consume the requested window unless throughput collapses.
 #[derive(Default)]
 pub(super) struct Evidence {
     intervals: std::collections::VecDeque<(f64, f64)>,
@@ -24,6 +24,32 @@ impl Evidence {
         window
             .saturating_sub(Duration::from_secs_f64(collected))
             .saturating_sub(partial)
+    }
+
+    pub fn activity(&self) -> f64 {
+        self.intervals
+            .iter()
+            .map(|(rate, seconds)| rate * seconds)
+            .sum()
+    }
+
+    /// The two latest usable readings, weighted exactly as for a full window.
+    pub fn steady_pair(&self) -> Option<Score> {
+        let mut recent = self.intervals.iter().rev();
+        let &(rate, elapsed) = recent.next()?;
+        let &(previous, before) = recent.next()?;
+        let seconds = elapsed + before;
+        if seconds < 1.0
+            || rate == 0.0
+            || (rate - previous).abs() > super::STABLE_WITHIN * rate.max(previous)
+        {
+            return None;
+        }
+        Some(Score {
+            rate: (rate * elapsed + previous * before) / seconds,
+            seconds,
+            intervals: 2,
+        })
     }
 
     #[cfg(test)]

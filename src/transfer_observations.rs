@@ -727,10 +727,14 @@ impl Observations {
             .store(!state.sockets.is_empty(), Ordering::Release);
     }
 
+    pub(crate) fn tracks_tcp_sockets(&self) -> bool {
+        self.tcp_congestion.has_sockets.load(Ordering::Acquire)
+    }
+
     /// Advance per-socket counter baselines so the next congestion snapshot
     /// covers only the newly opened measurement window.
     pub(crate) fn reset_congestion_window(&self) {
-        if !self.tcp_congestion.has_sockets.load(Ordering::Acquire) {
+        if !self.tracks_tcp_sockets() {
             return;
         }
         let mut state = self.tcp_congestion.state.lock().unwrap();
@@ -757,7 +761,7 @@ impl Observations {
         &self,
         active_workers: usize,
     ) -> Option<crate::tune::CongestionSignal> {
-        if !self.tcp_congestion.has_sockets.load(Ordering::Acquire) {
+        if !self.tracks_tcp_sockets() {
             return None;
         }
         let mut state = self.tcp_congestion.state.lock().unwrap();

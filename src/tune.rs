@@ -244,6 +244,97 @@ mod integration_tests {
     }
 
     #[test]
+    fn only_a_prepared_ssh_copy_can_double_before_a_full_measurement() {
+        use crate::progress::Progress;
+        use std::net::{TcpListener, TcpStream};
+
+        struct Copy {
+            sched: Arc<Sched>,
+            gate: Arc<Gate>,
+            progress: Arc<Progress>,
+            start: Instant,
+            scores: Mutex<Vec<usize>>,
+        }
+        impl Meter for Copy {
+            fn bytes(&self) -> u64 {
+                let elapsed = self.start.elapsed().as_secs_f64();
+                if elapsed > 10.0 {
+                    self.sched.abort();
+                }
+                if self.gate.active() == 4 {
+                    // With ample queued work at the new, lower rate, the
+                    // forecast would otherwise open another four connections.
+                    64 << 20
+                } else {
+                    (elapsed * (8 << 20) as f64) as u64
+                }
+            }
+            fn files(&self) -> u64 {
+                0
+            }
+            fn set_active(&self, _: usize) {}
+            fn allows_short_ssh_sample(&self) -> bool {
+                self.progress.allows_short_ssh_sample()
+            }
+            fn sample_congestion(&self, n: usize) -> Option<CongestionSignal> {
+                self.scores.lock().unwrap().push(n);
+                if n == 4 || self.start.elapsed() >= SAMPLE {
+                    self.sched.abort();
+                }
+                self.progress.sample_congestion(n)
+            }
+        }
+
+        // At the initial rate six seconds are left. That admits an
+        // immediate doubling, but excludes an ordinary 7.5-second probe.
+        for (files, tcp, double) in [(16, false, true), (16, true, false), (2, false, false)] {
+            let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+            for i in 0..files {
+                sched.push_file(crate::sched::tests::test_job(
+                    format!("file{i}").as_bytes(),
+                    (48 << 20) / files - FILE_CREDIT,
+                ));
+            }
+            sched.scan_done();
+            assert_eq!(sched.work_left_for(4, 48 << 20, FILE_CREDIT), files == 16);
+            let progress = Progress::new(false, false, None);
+            let _receiver = tcp.then(|| {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let socket = Arc::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+                progress
+                    .observations
+                    .register_tcp_socket(0, Arc::downgrade(&socket));
+                (socket, listener.accept().unwrap())
+            });
+            assert_eq!(progress.allows_short_ssh_sample(), !tcp);
+            let gate = Gate::new(2);
+            for id in 0..4 {
+                gate.mark_ready(id);
+            }
+            let copy = Arc::new(Copy {
+                sched: sched.clone(),
+                gate: gate.clone(),
+                progress,
+                start: Instant::now(),
+                scores: Mutex::new(Vec::new()),
+            });
+            let policy = run_with_interval(
+                Policy::new(2, 1, 8).with_transport(TransportProfile::Ssh),
+                gate,
+                sched,
+                copy.clone(),
+                |_| panic!("opening another connection before evaluating the probe"),
+                SAMPLE,
+            );
+            assert_eq!(policy.peak, if double { 4 } else { 2 });
+            assert_eq!(
+                *copy.scores.lock().unwrap(),
+                if double { vec![2, 4] } else { vec![2] }
+            );
+        }
+    }
+
+    #[test]
     fn driver_explores_while_all_queued_files_belong_to_shareable_batches() {
         struct ActiveCopy {
             sched: Arc<Sched>,
