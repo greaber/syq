@@ -331,37 +331,76 @@ fn first_ssh_doubling_needs_ready_workers_and_two_steady_readings() {
     let mut work = TestSched::default().tuning_work(8, 0, FILE_CREDIT);
     work.scan_done = true;
     work.activity = 600;
-    let window = |p: &Policy, last, rate, available: TuningWork| {
-        p.measurement_window(SAMPLE, last, rate, &available, |n, required| {
-            assert_eq!((n, required), (16, 500));
+    let score = |rates: &[f64], available: TuningWork| {
+        let mut evidence = evidence::Evidence::default();
+        for &rate in rates {
+            assert!(evidence.push(rate, 0.5, 0.0).is_none());
+        }
+        policy.prepared_ssh_score(&evidence, SAMPLE, &available, |n, required| {
+            assert_eq!(n, 16);
             gate.ready_through(n) && available.activity >= required
         })
     };
     for id in 0..15 {
         gate.mark_ready(id);
     }
-    assert_eq!(window(&policy, Some(100.0), 100.0, work), SAMPLE);
+    assert!(score(&[100.0, 100.0], work).is_none());
     gate.mark_ready(15);
-    assert_eq!(window(&policy, None, 100.0, work), SAMPLE);
-    assert_eq!(window(&policy, Some(0.0), 0.0, work), SAMPLE);
-    assert_eq!(window(&policy, Some(89.0), 100.0, work), SAMPLE);
-    assert_eq!(window(&policy, Some(112.0), 100.0, work), SAMPLE);
-    let early = window(&policy, Some(90.0), 100.0, work);
-    assert_eq!(early, Duration::from_secs(1));
-    let mut readings = evidence::Evidence::default();
-    assert!(readings.observe(90.0, 0.5, 0.0, SAMPLE).is_none());
-    let score = readings.observe(100.0, 0.5, 0.0, early).unwrap();
-    assert_eq!((score.rate, score.intervals), (95.0, 2));
+    assert!(score(&[100.0], work).is_none());
+    assert!(score(&[0.0, 0.0], work).is_none());
+    assert!(score(&[89.0, 100.0], work).is_none());
+    assert!(score(&[112.0, 100.0], work).is_none());
+    let early = score(&[90.0, 100.0], work).unwrap();
+    assert_eq!((early.rate, early.intervals, early.seconds), (95.0, 2, 1.0));
+    // Both checks budget for the same score, even when the last rate fell.
+    work.activity = 477;
+    assert!(score(&[100.0, 91.0], work).is_none());
+    work.activity = 478;
+    assert_eq!(score(&[100.0, 91.0], work).unwrap().rate, 95.5);
     work.activity = 499;
-    assert_eq!(window(&policy, Some(100.0), 100.0, work), SAMPLE);
+    assert!(score(&[100.0, 100.0], work).is_none());
     work.activity = 500;
-    assert_eq!(window(&policy, Some(100.0), 100.0, work), early);
-    work.activity = 1000;
-    assert_eq!(window(&policy, Some(100.0), 100.0, work), SAMPLE);
-    work.activity = 999;
-    assert_eq!(window(&policy, Some(100.0), 100.0, work), early);
+    assert!(score(&[100.0, 100.0], work).is_some());
     work.scan_done = false;
-    assert_eq!(window(&policy, Some(100.0), 100.0, work), SAMPLE);
+    assert!(score(&[100.0, 100.0], work).is_none());
+}
+
+#[test]
+fn a_prepared_ssh_probe_preserves_a_baseline_that_can_finish() {
+    let policy = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
+    let mut work = TestSched::default().tuning_work(8, 0, FILE_CREDIT);
+    work.scan_done = true;
+    let mut evidence = evidence::Evidence::default();
+    let early = |evidence: &evidence::Evidence, mut work: TuningWork, left| {
+        work.activity = left;
+        policy.prepared_ssh_score(evidence, SAMPLE, &work, |_, _| true)
+    };
+    assert!(evidence.push(100.0, 0.5, 0.0).is_none());
+    for threshold in [900, 850, 800] {
+        assert!(evidence.push(100.0, 0.5, 0.0).is_none());
+        assert!(early(&evidence, work, threshold).is_none());
+        assert!(early(&evidence, work, threshold - 1).is_some());
+    }
+    let full = evidence.push(100.0, 0.5, 0.0).unwrap();
+    assert_eq!(full.intervals, 5);
+    assert!(early(&evidence, work, 600).is_none());
+
+    evidence.clear();
+    assert!(evidence.push(91.0, 0.75, 0.0).is_none());
+    assert!(evidence.push(101.0, 0.5, 0.0).is_none());
+    assert_eq!(early(&evidence, work, 600).unwrap().rate, 95.0);
+
+    // One slow reading followed by two steady ones. Finishing the
+    // baseline needs another 100 units. It then contains 230, so up
+    // to 25 for the poll and 3 x 230 for admission still fit at 815.
+    for (first, threshold) in [(60.0, 815), (200.0, 850)] {
+        evidence.clear();
+        for rate in [first, 100.0, 100.0] {
+            assert!(evidence.push(rate, 0.5, 0.0).is_none());
+        }
+        assert!(early(&evidence, work, threshold).is_none());
+        assert!(early(&evidence, work, threshold - 1).is_some());
+    }
 }
 
 #[test]
@@ -369,9 +408,14 @@ fn short_measurements_are_only_for_the_first_prepared_ssh_doubling() {
     let mut work = TestSched::default().tuning_work(8, 0, FILE_CREDIT);
     work.scan_done = true;
     work.activity = 600;
+    let mut evidence = evidence::Evidence::default();
+    for _ in 0..2 {
+        assert!(evidence.push(100.0, 0.5, 0.0).is_none());
+    }
     let mut probing = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
     measure(&mut probing, 100.0);
     for policy in [
+        Policy::new(8, MIN, MAX),
         Policy::new(8, MIN, MAX).with_transport(TransportProfile::Local),
         Policy::new(8, MIN, MAX).with_transport(TransportProfile::Tcp),
         Policy::refine(8, MIN, MAX).with_transport(TransportProfile::Ssh),
@@ -380,10 +424,17 @@ fn short_measurements_are_only_for_the_first_prepared_ssh_doubling() {
         Policy::new(17, MIN, MAX).with_transport(TransportProfile::Ssh),
         probing,
     ] {
-        assert_eq!(
-            policy.measurement_window(SAMPLE, Some(100.0), 100.0, &work, |_, _| unreachable!()),
-            SAMPLE
-        );
+        assert!(policy
+            .prepared_ssh_score(&evidence, SAMPLE, &work, |_, _| unreachable!())
+            .is_none());
+    }
+    for start in [2, 16] {
+        let policy = Policy::new(start, MIN, MAX).with_transport(TransportProfile::Ssh);
+        assert!(policy
+            .prepared_ssh_score(&evidence, SAMPLE, &work, |n, required| {
+                (n, required) == (2 * start, 500)
+            })
+            .is_some());
     }
 }
 

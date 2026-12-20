@@ -26,6 +26,32 @@ impl Evidence {
             .saturating_sub(partial)
     }
 
+    pub fn activity(&self) -> f64 {
+        self.intervals
+            .iter()
+            .map(|(rate, seconds)| rate * seconds)
+            .sum()
+    }
+
+    /// The two latest usable readings, weighted exactly as for a full window.
+    pub fn steady_pair(&self) -> Option<Score> {
+        let mut recent = self.intervals.iter().rev();
+        let &(rate, elapsed) = recent.next()?;
+        let &(previous, before) = recent.next()?;
+        let seconds = elapsed + before;
+        if seconds < 1.0
+            || rate == 0.0
+            || (rate - previous).abs() > super::STABLE_WITHIN * rate.max(previous)
+        {
+            return None;
+        }
+        Some(Score {
+            rate: (rate * elapsed + previous * before) / seconds,
+            seconds,
+            intervals: 2,
+        })
+    }
+
     #[cfg(test)]
     pub fn push(&mut self, rate: f64, seconds: f64, base: f64) -> Option<Score> {
         self.observe(rate, seconds, base, super::SAMPLE)
