@@ -973,7 +973,7 @@ pub fn connect_ctl(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> {
 }
 
 fn transfer_hashing(ep: &Endpoint, args: &Args) -> Request {
-    if args.transfer.connections_default && ep.is_remote() && crate::identity::supports_capacity() {
+    if args.transfer.connections_default && ep.is_remote() {
         Request::ConfigureTransferHashing(args.hashing)
     } else {
         Request::ConfigureHashing(args.hashing)
@@ -3349,7 +3349,7 @@ fn run_transfer(
         let destination_setup = progress.clock.setup.begin();
         let dst_ctl = if small_copy_candidate {
             open_control_connection(&dst_ep, &args)
-        } else if automatic_local_scan && crate::identity::supports_capacity() {
+        } else if automatic_local_scan {
             // The local receiver shares our limits. Mark this control as an
             // automatic copy so it can also size metadata work for tmpfs.
             configured_control(

@@ -147,14 +147,10 @@ fn restricted_controls_report_only_requested_capacity_after_authorization() {
             Response::Ok
         ));
         let capacity = channel.request(Request::ConfigureTransferHashing(policy));
-        if crate::identity::supports_capacity() {
-            assert!(
-                matches!(capacity, Response::Configured(value) if value == limit),
-                "{capacity:?}"
-            );
-        } else {
-            assert!(matches!(capacity, Response::Ok));
-        }
+        assert!(
+            matches!(capacity, Response::Configured(value) if value == limit),
+            "{capacity:?}"
+        );
         let mut unauthorized = policy;
         unauthorized.transfer_integrity = !policy.transfer_integrity;
         let error = channel.request(Request::ConfigureTransferHashing(unauthorized));

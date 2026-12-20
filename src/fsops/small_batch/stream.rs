@@ -288,8 +288,7 @@ impl FsOps {
             && patch.len >= RESUMABLE_PARTIAL_MIN
             && patch.basis.is_none()
             && patch.condition == TargetCondition::Any
-            && !self.restricted_destination()
-            && crate::identity::supports_capacity();
+            && !self.restricted_destination();
         let changing = resumable.then(|| {
             stages::changing(stages::of(
                 self.stage_scope,

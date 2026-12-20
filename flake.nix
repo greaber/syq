@@ -127,19 +127,30 @@
             # Only release dependencies are needed, not cargo-check metadata.
             buildPhaseCargoCommand = "cargoWithProfile build --locked --bin syq";
           });
+          # A workspace version bump during release preparation restores
+          # the tagged identity. Until then these optimized binaries need
+          # helpers from the same source, just like local Cargo builds.
+          sourceOnly = "v${syqVersion}" == lib.strings.trim (builtins.readFile ./src/incompatible-release.txt);
+          revision =
+            if self ? rev then builtins.substring 0 12 self.rev
+            else "source." + builtins.substring 0 12 (builtins.hashString "sha256" (toString releaseArgs.src));
+          binaryVersion = syqVersion + lib.optionalString sourceOnly "+dev.${revision}";
           release = craneLib.buildPackage (releaseArgs // {
             cargoArtifacts = release-deps;
             allowSubstitutes = false;
             env = releaseArgs.env // {
-              SYQ_RELEASE_BUILD = "1";
               SYQ_RELEASE_PUBLIC_KEY = lib.strings.trim (builtins.readFile ./src/release-public-key.txt);
-            };
+            } // (if sourceOnly then {
+              SYQ_NIX_REVISION = revision;
+            } else {
+              SYQ_RELEASE_BUILD = "1";
+            });
             # Nix strips the standalone binary with its pinned tools.
             # Compress only after final stripping and Darwin signing fixups.
             dontPatchELF = true;
             postFixup = ''
-              test "$("$out/bin/syq" --version)" = "syq ${syqVersion}"
-              test "$("$out/bin/syq" --build-identity)" = "v${syqVersion}"
+              test "$("$out/bin/syq" --version)" = "syq ${binaryVersion}"
+              test "$("$out/bin/syq" --build-identity)" = "v${binaryVersion}"
               ${pkgs.gzip}/bin/gzip -9 -n -c "$out/bin/syq" > "$out/bin/syq.gz"
               # Single-threaded, so the archive does not depend on the zstd
               # command's default threading or ZSTD_NBTHREADS.

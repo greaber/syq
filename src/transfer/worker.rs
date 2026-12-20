@@ -810,7 +810,6 @@ impl Worker {
             && matches!(job.target_condition, TargetCondition::Any)
             && !self.inspects_destination(job)
             && self.automatic_remote_batches()
-            && crate::identity::supports_capacity()
     }
 
     /// These uploads have a synchronous local reader, so waiting for
@@ -819,7 +818,6 @@ impl Worker {
         self.opts.dst_remote
             && !self.src.supports_request_pipelining()
             && self.automatic_remote_batches()
-            && crate::identity::supports_capacity()
     }
 
     pub(super) fn upload_window(&self) -> Option<crate::sched::Upload> {

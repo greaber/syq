@@ -404,12 +404,11 @@ impl Worker {
 
     /// An approved source charges the entire comparison. An approved
     /// receiver accepts in-place updates only in the original group.
-    /// Keep a full patch in one reply for either, and for older helpers.
+    /// Keep a full patch in one reply for either.
     /// Compact whole-file downloads bound these replies separately from
     /// the hash requests (see `compare_small_files`).
     fn compact_reads(&self) -> bool {
         (self.compact_windows || self.automatic_upload())
-            && crate::identity::supports_capacity()
             && !self.opts.restricted_source
             && !(self.opts.restricted_receiver && self.opts.inplace)
     }
@@ -1633,9 +1632,7 @@ impl Worker {
                     }
                     if streamed
                         && job.inplace
-                        && (self.opts.restricted_receiver
-                            || !self.compact_windows
-                            || !crate::identity::supports_capacity())
+                        && (self.opts.restricted_receiver || !self.compact_windows)
                     {
                         outcomes[i] = Some(Compared::ComparePerFile);
                         continue;

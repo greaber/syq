@@ -48,6 +48,7 @@ pub(crate) fn main() {
     }
     println!("cargo::rerun-if-env-changed=SYQ_RELEASE_BUILD");
     println!("cargo::rerun-if-env-changed=SYQ_HELPER_RELEASE");
+    println!("cargo::rerun-if-env-changed=SYQ_NIX_REVISION");
     let packaged = packaged_revision();
     register_inputs(packaged.is_some());
 
@@ -60,6 +61,16 @@ pub(crate) fn main() {
             "SYQ_HELPER_RELEASE must match the source package version ({release_identity}); choosing it asserts compatibility with that release");
     }
     let release_helpers = release_build || helper_release.is_some();
+    // Cargo still names the previous release between a wire change and
+    // release preparation. Neither packaging switch may claim that tag.
+    if release_helpers {
+        let incompatible = fs::read_to_string("src/incompatible-release.txt")
+            .expect("read the release that requires its original sources");
+        assert!(
+            release_identity != incompatible.trim(),
+            "these sources cannot use {release_identity} helpers. Build the same source on both machines with SYQ_HELPER_RELEASE and SYQ_RELEASE_BUILD unset, or use the published release on both."
+        );
+    }
     println!(
         "cargo::rustc-env=SYQ_RELEASE_HELPERS={}",
         if release_helpers { "1" } else { "0" }
@@ -138,6 +149,7 @@ fn development_identity(release_identity: &str, packaged: Option<String>) -> Str
     let is_packaged = packaged.is_some();
     let revision = packaged
         .or_else(git_revision)
+        .or_else(nix_revision)
         .unwrap_or_else(|| format!("source.{}", build_nonce()));
     let dirty = (!is_packaged)
         .then(working_tree_hash)
@@ -145,6 +157,19 @@ fn development_identity(release_identity: &str, packaged: Option<String>) -> Str
         .map(|hash| format!(".dirty.{hash}"))
         .unwrap_or_default();
     format!("{release_identity}+dev.{revision}{dirty}")
+}
+
+/// Nix builds a filtered source tree without Git metadata. Only accept
+/// a short revision or a fingerprint of a tree without a clean commit.
+/// This supplies the suffix of a development identity, never a release.
+fn nix_revision() -> Option<String> {
+    let revision = env::var("SYQ_NIX_REVISION").ok()?;
+    let hex = revision.strip_prefix("source.").unwrap_or(&revision);
+    assert!(
+        hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid Nix source revision"
+    );
+    Some(revision)
 }
 
 /// Cargo puts the source commit in every registry package. Prefer that value

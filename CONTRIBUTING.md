@@ -48,7 +48,15 @@ delete old ones when you are done. Source builds do not support self-update.
 
 ## Choose official helpers
 
-To use released helpers on other supported platforms, compile with
+The current development protocol differs from v0.12.0. While the package
+version is still 0.12.0, this tree rejects both build settings that would
+claim the v0.12.0 identity. Use the published release on both machines or
+[build matching source helpers](#another-platform-with-your-own-helpers).
+The optimized Nix build from a clean Git checkout has the same development
+identity as a Cargo build of that commit. Without a clean revision, Nix
+identifies the source snapshot instead.
+
+From compatible release source, compile with
 `SYQ_HELPER_RELEASE` set to `v` plus the version in `Cargo.toml`:
 
 ```sh
