@@ -515,7 +515,9 @@ impl Engine {
                 source.key.as_str().into()
             })
             .await?;
-            let workers = self.object_workers(plan.iter().map(|s| s.meta.len))?;
+            let workers = self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
+                self.known(i, &plan[i].key)
+            })?;
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress.bytes_total.store(
                 plan.iter()

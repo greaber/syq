@@ -152,6 +152,54 @@ fn tight_uploads_budget_the_chunks_held_from_hashing_to_sending() {
 }
 
 #[test]
+fn tight_batches_start_requests_at_the_buffer_limit_and_back_off_from_it() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let (mut engine, _temp) = route_engine("upload", &[]);
+    engine.tuning = tuning::Tuning::with_memory(
+        &engine.options,
+        &engine.args,
+        Arc::default(),
+        Arc::default(),
+        || 224 * MIB,
+    );
+    let files = || std::iter::repeat_n(8 * MIB, 128);
+    let all_new = engine
+        .batch_workers(files(), |_| Some(Listed::Absent))
+        .unwrap();
+    assert_eq!(all_new.limit(), 8);
+    assert_eq!(engine.tuning.request_capacity(), 8);
+    assert_eq!(engine.tuning.request_limit(), 8);
+    engine.tuning.requests.throttled();
+    assert_eq!(engine.tuning.request_limit(), 4);
+
+    // Rechecking a listing of matching sizes takes no upload slots.
+    let checks = engine
+        .batch_workers(files(), |_| Some(Listed::Present(8 * MIB)))
+        .unwrap();
+    assert_eq!(checks.limit(), 32);
+    assert_eq!(engine.tuning.request_limit(), 32);
+    let mixed = engine
+        .batch_workers(files(), |i| {
+            Some(Listed::Present(if i < 64 { 8 * MIB } else { MIB }))
+        })
+        .unwrap();
+    assert_eq!(mixed.limit(), 16);
+    assert_eq!(engine.tuning.request_limit(), 16);
+
+    // A larger file streams, but its neighbors still fill the pool.
+    for extra in [9 * MIB, 17 * MIB] {
+        let work = engine.object_workers(files().chain([extra])).unwrap();
+        assert_eq!(work.limit(), 8);
+        if extra <= engine.part_size(extra) {
+            assert_eq!(engine.tuning.request_capacity(), 8);
+        } else {
+            assert!(engine.tuning.request_limit() > 8);
+        }
+    }
+}
+
+#[test]
 fn fixed_counts_and_other_routes_skip_the_upload_memory_sample() {
     for (route, flags) in [
         ("upload", &["--performance-tuning=s3-requests=16"][..]),

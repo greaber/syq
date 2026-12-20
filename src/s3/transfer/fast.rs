@@ -54,15 +54,37 @@ impl DownloadSink<'_> {
 
 impl Engine {
     pub(super) fn object_workers(&self, sizes: impl Iterator<Item = u64>) -> Result<Concurrency> {
+        self.batch_workers(sizes, |_| Some(Listed::Unknown))
+    }
+
+    pub(super) fn batch_workers(
+        &self,
+        sizes: impl Iterator<Item = u64>,
+        listed: impl Fn(usize) -> Option<Listed>,
+    ) -> Result<Concurrency> {
         let mut count = 0u64;
         let mut bytes = 0u64;
         let mut largest = 0u64;
         let budget = self.tuning.upload_buffer_bytes;
-        let limited = budget < tuning::UPLOAD_BUFFER_BYTES && self.authorization.is_none();
+        let limited = budget < tuning::UPLOAD_BUFFER_BYTES
+            && self.authorization.is_none()
+            && !self.args.dry_run;
+        let hold_limit = limited.then(|| HELD_UPLOAD_LIMIT.min(self.part_size(HELD_UPLOAD_LIMIT)));
         let mut held = 0u64;
-        for size in sizes {
-            if limited && size <= HELD_UPLOAD_LIMIT {
-                held = held.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
+        for (i, size) in sizes.enumerate() {
+            if hold_limit.is_some_and(|max| size <= max) {
+                // A matching size often needs just a HEAD. Use the listing
+                // already available to estimate buffer demand without waiting
+                // for more pages. The upload still checks each object as usual.
+                let upload = match listed(i) {
+                    Some(Listed::Present(n)) => n != size && !self.args.ignore_existing,
+                    Some(Listed::Absent) => !self.args.existing,
+                    Some(Listed::Unknown) => true,
+                    None => false,
+                };
+                if upload {
+                    held = held.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
+                }
             }
             count += 1;
             largest = largest.max(size);
@@ -129,18 +151,25 @@ impl Engine {
         if small_upload && fixed_workers.is_some_and(|n| n > capacity) {
             bail!("s3-objects exceeds the available small-upload capacity ({capacity}); lower it or increase the open-file limit");
         }
+        // Count whole chunks, including a short last one. A streamed file
+        // uses no buffer here, but the other files in its batch still do.
+        let buffered = if held == 0 {
+            usize::MAX
+        } else {
+            (budget / held.div_ceil(count)).max(1) as usize
+        };
+        // One request per object can use at most this many slots. Start
+        // there so the first throttle cuts actual request concurrency.
+        // Multipart uploads can still run several requests per object.
+        let capacity = if single_request {
+            capacity.min(buffered)
+        } else {
+            capacity
+        };
         let (initial, gradual) =
             self.initial_requests(tiny, small_upload, single_request, capacity);
         self.tuning.configure(initial, capacity, gradual);
         self.configure_source(initial, capacity, gradual);
-        // A high request limit can keep more files in progress than the
-        // buffers hold. Under pressure those extra files can need a second
-        // read from storage. Count whole chunks, including a short last one.
-        let capacity = if limited && single_request && largest <= HELD_UPLOAD_LIMIT {
-            capacity.min((budget / held.div_ceil(count).max(1)).max(1) as usize)
-        } else {
-            capacity
-        };
         let objects = fixed_workers.unwrap_or(if single_request {
             capacity
         } else if tiny {
@@ -149,8 +178,8 @@ impl Engine {
         } else {
             MULTIPART_OBJECTS
         });
-        // Files to upload get ready ahead of their requests only as far as
-        // the upload buffers can hold them; others would be read twice.
+        // Bound preparation by the usual pool. The smaller memory budget
+        // above limits active objects separately, including preparation.
         // Larger files, and storage-authorized uploads, keep nothing there
         // and are read again to send anyway.
         let ready = if *route == Route::Upload
@@ -158,12 +187,12 @@ impl Engine {
             && self.authorization.is_none()
             && average <= HELD_UPLOAD_LIMIT
         {
-            (budget / average.max(1)) as usize
+            (tuning::UPLOAD_BUFFER_BYTES / average.max(1)) as usize
         } else {
             usize::MAX
         };
         let concurrency = Concurrency {
-            objects: objects.min(object_limit),
+            objects: objects.min(object_limit).min(buffered),
             ready,
             requests: fixed_workers
                 .is_none()
