@@ -11,7 +11,6 @@ use std::thread::JoinHandle;
 
 pub(crate) const BLOCK: u64 = 1 << 20;
 // Above this size, prefer parallel ranges on NFS when memory permits.
-// With only one reader, use larger aligned requests on these long files.
 pub(crate) const NFS_PARALLEL_THRESHOLD: u64 = 144 << 20;
 const LOOKAHEAD: u64 = 4 * BLOCK;
 const ADVICE_BYTES: u64 = 128 << 10;
@@ -47,7 +46,7 @@ fn budget() -> &'static Arc<Budget> {
         Arc::new(Budget {
             active: AtomicUsize::new(0),
             // Scale helpers with available CPUs, with at least one for I/O
-            // overlap. Cap explicit prefetch at eight helpers / 32 MiB ahead.
+            // overlap. Eight helpers can advise up to 64 MiB on NFS.
             limit: (std::thread::available_parallelism().map_or(1, usize::from) / 2).clamp(1, 8),
         })
     })
@@ -61,10 +60,33 @@ struct Window {
     end: u64,
 }
 
+impl Window {
+    fn next_advice(&mut self) -> Option<(Arc<File>, u64, u64)> {
+        self.offset = self.offset.max(self.copied);
+        // One reader can leave a fast, distant NFS mount idle. Keep a
+        // second window in flight. Larger files use this reader only
+        // when there is too little memory for parallel ranges.
+        let ahead = if self.nfs && self.end <= NFS_PARALLEL_THRESHOLD {
+            2 * LOOKAHEAD
+        } else {
+            LOOKAHEAD
+        };
+        let end = self.end.min(self.copied.saturating_add(ahead));
+        let remaining = end.saturating_sub(self.offset);
+        if remaining == 0 || (remaining < ADVICE_BYTES && end < self.end) {
+            return None;
+        }
+        let ask = advice_len(self.nfs, self.offset, remaining);
+        let request = (self.source.clone(), self.offset, ask);
+        self.offset += ADVICE_BYTES.min(remaining);
+        Some(request)
+    }
+}
+
 // An aligned request lets NFS combine pages in a larger READ. Still step
 // by 128 KiB so a smaller mount or kernel limit leaves no gaps.
-fn advice_len(nfs: bool, end: u64, offset: u64, remaining: u64) -> u64 {
-    let len = if nfs && end > NFS_PARALLEL_THRESHOLD && offset.is_multiple_of(BLOCK) {
+fn advice_len(nfs: bool, offset: u64, remaining: u64) -> u64 {
+    let len = if nfs && offset.is_multiple_of(BLOCK) {
         BLOCK
     } else if nfs && offset.is_multiple_of(4 * ADVICE_BYTES) {
         4 * ADVICE_BYTES
@@ -142,20 +164,7 @@ impl Worker {
                     if state.stopped {
                         break;
                     }
-                    let request = state.window.as_mut().and_then(|window| {
-                        window.offset = window.offset.max(window.copied);
-                        let end = window.end.min(window.copied.saturating_add(LOOKAHEAD));
-                        // Linux can cap WILLNEED at 128 KiB on some devices.
-                        // Step by that size to cover the whole lookahead window.
-                        let remaining = end.saturating_sub(window.offset);
-                        if remaining == 0 || (remaining < ADVICE_BYTES && end < window.end) {
-                            return None;
-                        }
-                        let ask = advice_len(window.nfs, window.end, window.offset, remaining);
-                        let request = (window.source.clone(), window.offset, ask);
-                        window.offset += ADVICE_BYTES.min(remaining);
-                        Some(request)
-                    });
+                    let request = state.window.as_mut().and_then(Window::next_advice);
                     let Some((source, offset, len)) = request else {
                         state.waiting = true;
                         state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -745,16 +754,51 @@ mod tests {
     #[test]
     fn nfs_advice_follows_alignment_and_stays_within_the_window() {
         let step = ADVICE_BYTES;
-        let limit = NFS_PARALLEL_THRESHOLD;
-        for (end, first) in [(limit, 4), (limit + 1, 8)] {
-            for (i, units) in [first, 1, 2, 1, 4, 1, 2, 1].into_iter().enumerate() {
-                let offset = BLOCK + i as u64 * step;
-                assert_eq!(advice_len(true, end, offset, LOOKAHEAD), units * step);
-                assert_eq!(advice_len(false, end, offset, LOOKAHEAD), step);
-                assert_eq!(advice_len(true, end, offset, step - 1), step - 1);
+        for (i, units) in [8, 1, 2, 1, 4, 1, 2, 1].into_iter().enumerate() {
+            let offset = BLOCK + i as u64 * step;
+            assert_eq!(advice_len(true, offset, LOOKAHEAD), units * step);
+            assert_eq!(advice_len(false, offset, LOOKAHEAD), step);
+            assert_eq!(advice_len(true, offset, step - 1), step - 1);
+        }
+        assert_eq!(advice_len(true, BLOCK + 1, LOOKAHEAD), step);
+        assert_eq!(advice_len(true, BLOCK, step + 1), step + 1);
+    }
+
+    #[test]
+    fn nfs_read_ahead_stops_at_the_window_and_file_end() {
+        let start = BLOCK;
+        let size = NFS_PARALLEL_THRESHOLD;
+        let step = ADVICE_BYTES;
+        let source = Arc::new(tempfile::tempfile().unwrap());
+        for (nfs, end, ahead) in [
+            (false, size, LOOKAHEAD),
+            (true, size, 2 * LOOKAHEAD),
+            (true, size + 1, LOOKAHEAD),
+        ] {
+            let mut window = Window {
+                nfs,
+                source: source.clone(),
+                copied: start,
+                offset: 0,
+                end,
+            };
+            for expected in (start..start + ahead).step_by(step as usize) {
+                let (_, offset, len) = window.next_advice().unwrap();
+                assert_eq!(offset, expected);
+                assert!(len >= step && offset + len <= start + ahead);
+                if offset == start {
+                    assert_eq!(len, if nfs { BLOCK } else { step });
+                }
             }
-            assert_eq!(advice_len(true, end, BLOCK + 1, LOOKAHEAD), step);
-            assert_eq!(advice_len(true, end, BLOCK, step + 1), step + 1);
+            window.copied += step / 2;
+            assert!(window.next_advice().is_none());
+            window.copied += step / 2;
+            let (_, offset, len) = window.next_advice().unwrap();
+            assert_eq!((offset, len), (start + ahead, step));
+            window.copied = end - step / 2;
+            let (_, offset, len) = window.next_advice().unwrap();
+            assert_eq!((offset, len), (end - step / 2, step / 2));
+            assert!(window.next_advice().is_none());
         }
     }
 

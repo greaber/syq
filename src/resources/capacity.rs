@@ -139,7 +139,7 @@ impl Capacity {
         }
     }
 
-    /// A receiver-side local copy needs no read-ahead or range buffers.
+    /// A direct local copy avoids the coordinator's range buffers.
     /// Allow 16 MiB per worker for control, small files and local I/O.
     /// Keep a reserve and never exceed the process and thread limit.
     pub fn direct_workers(self, bytes: u64) -> usize {
