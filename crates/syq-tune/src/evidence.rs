@@ -8,7 +8,7 @@ pub(super) struct Score {
 }
 
 /// Consecutive usable intervals at a single active count. Live decisions
-/// consume a whole window unless throughput collapses.
+/// consume the requested window unless throughput collapses.
 #[derive(Default)]
 pub(super) struct Evidence {
     intervals: std::collections::VecDeque<(f64, f64)>,

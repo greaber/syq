@@ -325,6 +325,69 @@ fn faster_ssh_growth_requires_a_strong_gain_on_a_full_doubling() {
 }
 
 #[test]
+fn first_ssh_doubling_needs_ready_workers_and_two_steady_readings() {
+    let policy = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
+    let gate = Gate::new(8);
+    let mut work = TestSched::default().tuning_work(8, 0, FILE_CREDIT);
+    work.scan_done = true;
+    work.activity = 600;
+    let window = |p: &Policy, last, rate, available: TuningWork| {
+        p.measurement_window(SAMPLE, last, rate, &available, |n, required| {
+            assert_eq!((n, required), (16, 500));
+            gate.ready_through(n) && available.activity >= required
+        })
+    };
+    for id in 0..15 {
+        gate.mark_ready(id);
+    }
+    assert_eq!(window(&policy, Some(100.0), 100.0, work), SAMPLE);
+    gate.mark_ready(15);
+    assert_eq!(window(&policy, None, 100.0, work), SAMPLE);
+    assert_eq!(window(&policy, Some(0.0), 0.0, work), SAMPLE);
+    assert_eq!(window(&policy, Some(89.0), 100.0, work), SAMPLE);
+    assert_eq!(window(&policy, Some(112.0), 100.0, work), SAMPLE);
+    let early = window(&policy, Some(90.0), 100.0, work);
+    assert_eq!(early, Duration::from_secs(1));
+    let mut readings = evidence::Evidence::default();
+    assert!(readings.observe(90.0, 0.5, 0.0, SAMPLE).is_none());
+    let score = readings.observe(100.0, 0.5, 0.0, early).unwrap();
+    assert_eq!((score.rate, score.intervals), (95.0, 2));
+    work.activity = 499;
+    assert_eq!(window(&policy, Some(100.0), 100.0, work), SAMPLE);
+    work.activity = 500;
+    assert_eq!(window(&policy, Some(100.0), 100.0, work), early);
+    work.activity = 1000;
+    assert_eq!(window(&policy, Some(100.0), 100.0, work), SAMPLE);
+    work.activity = 999;
+    assert_eq!(window(&policy, Some(100.0), 100.0, work), early);
+    work.scan_done = false;
+    assert_eq!(window(&policy, Some(100.0), 100.0, work), SAMPLE);
+}
+
+#[test]
+fn short_measurements_are_only_for_the_first_prepared_ssh_doubling() {
+    let mut work = TestSched::default().tuning_work(8, 0, FILE_CREDIT);
+    work.scan_done = true;
+    work.activity = 600;
+    let mut probing = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
+    measure(&mut probing, 100.0);
+    for policy in [
+        Policy::new(8, MIN, MAX).with_transport(TransportProfile::Local),
+        Policy::new(8, MIN, MAX).with_transport(TransportProfile::Tcp),
+        Policy::refine(8, MIN, MAX).with_transport(TransportProfile::Ssh),
+        Policy::new(1, MIN, MAX).with_transport(TransportProfile::Ssh),
+        Policy::new(8, MIN, 15).with_transport(TransportProfile::Ssh),
+        Policy::new(17, MIN, MAX).with_transport(TransportProfile::Ssh),
+        probing,
+    ] {
+        assert_eq!(
+            policy.measurement_window(SAMPLE, Some(100.0), 100.0, &work, |_, _| unreachable!()),
+            SAMPLE
+        );
+    }
+}
+
+#[test]
 fn prepared_ssh_growth_still_budgets_for_measurement_and_large_counts() {
     let mut policy = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
     measure(&mut policy, 100.0);

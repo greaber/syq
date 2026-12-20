@@ -13,9 +13,10 @@
 //! increases stay active while uncertain reductions restore the higher count.
 //!
 //! Candidate workers are connected while the current count remains active.
-//! They become active only when the whole candidate set is ready. After a
-//! strong SSH gain, prepared workers can start immediately. Up to 32 workers,
-//! the tuner can then omit setup time from its remaining-work check. Connected
+//! They become active only when the whole candidate set is ready. On SSH,
+//! two steady readings can start a prepared doubling near the end of a copy.
+//! After a strong gain, the next prepared doubling can start immediately too.
+//! Both omit setup time from the work estimate up to 32 workers. Connected
 //! workers park when no longer active. The driver prepares likely upward
 //! candidates ahead of decisions and retains rollback capacity during probes.
 //! Between probes, surplus connections can close when there is enough time
@@ -193,7 +194,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 13;
+pub const POLICY_VERSION: u32 = 14;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -827,7 +828,43 @@ impl Policy {
         self.comparisons > 0
     }
 
-    /// Only a measured doubling can justify accelerating the next SSH probe.
+    /// With a short transfer the first full measurement can itself consume
+    /// the work needed for a probe. Use two steady readings to try a complete
+    /// SSH doubling only when the extra workers are already connected.
+    fn measurement_window(
+        &self,
+        sample: Duration,
+        previous: Option<f64>,
+        rate: f64,
+        work: &TuningWork,
+        prepared: impl FnOnce(usize, u64) -> bool,
+    ) -> Duration {
+        if !self.ssh_discovery
+            || !self.startup_doubling
+            || !matches!(self.state, State::Initial)
+            || self.n < 2
+            || !work.scan_done
+        {
+            return sample;
+        }
+        let next = self.upward_step();
+        if next > SSH_TAIL_PROBE_LIMIT || self.n.checked_mul(STARTUP_STEP) != Some(next) {
+            return sample;
+        }
+        // On longer copies we can take a full sample and still have
+        // the usual three windows left to try more workers.
+        let long = activity_for_samples(Some(rate), next, sample, MEASUREMENT_SAMPLES + 1.0);
+        if rate > 0.0
+            && previous.is_some_and(|last| (last - rate).abs() <= STABLE_WITHIN * rate.max(last))
+            && work.activity < long
+            && prepared(next, self.probe_activity(Some(rate), sample, true))
+        {
+            return sample.min(Duration::from_secs(1));
+        }
+        sample
+    }
+
+    /// After startup, accelerate only after a measured doubling.
     fn strong_ssh_gain(&self, score: f64) -> bool {
         self.ssh_discovery
             && self.startup_doubling
@@ -1756,6 +1793,10 @@ impl Observations {
         let base = (active == policy.n).then(|| policy.probe_base()).flatten();
         let score = if let Some(rate) = rate.filter(|_| usable) {
             // Preparation needs a work estimate before the window can select a count.
+            let sample =
+                policy.measurement_window(sample, self.last_rate, rate, &work, |n, required| {
+                    gate.ready_through(n) && sched.work_left_for(n, required, FILE_CREDIT)
+                });
             self.last_rate = Some(rate);
             self.evidence
                 .observe(rate, elapsed.as_secs_f64(), base.unwrap_or(0.0), sample)
@@ -1827,8 +1868,11 @@ pub fn run_with_interval<S: WorkSource>(
     let mut observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
     meter.set_active(active);
     let mut ready_growth = false;
+    // A shortened baseline can use ready workers but cannot justify
+    // opening the next set of connections before measuring the gain.
+    let mut short_ssh_probe = false;
     loop {
-        // A successful doubling can leave the next workers parked for a
+        // A decision to grow can leave the next workers parked for a
         // whole poll. Recheck admission immediately, once per decision.
         let immediate = std::mem::take(&mut ready_growth);
         if !immediate {
@@ -1839,6 +1883,7 @@ pub fn run_with_interval<S: WorkSource>(
             break;
         }
         if gate.resource_limit() < policy.max {
+            short_ssh_probe = false;
             active = gate.active().min(gate.resource_limit());
             policy = Policy {
                 upward_max_backoff_ticks: policy.upward_max_backoff_ticks,
@@ -1856,6 +1901,7 @@ pub fn run_with_interval<S: WorkSource>(
         // starting count before userspace ranges become the bottleneck.
         let requested = sched.take_worker_count_request().min(policy.max);
         if requested > active {
+            short_ssh_probe = false;
             policy = Policy {
                 // Resumable SSH data also requests this reset after a limited
                 // start. Keep cached/fine search fine, rather than restarting
@@ -1918,7 +1964,8 @@ pub fn run_with_interval<S: WorkSource>(
             sample,
             observations.start.elapsed(),
             lead,
-            gate.ready_through(active)
+            !short_ssh_probe
+                && gate.ready_through(active)
                 && sched.work_left_for(preparation_count, preparation_activity, FILE_CREDIT),
         );
         gate.prepare(plan);
@@ -1997,14 +2044,18 @@ pub fn run_with_interval<S: WorkSource>(
             sample,
         ) {
             if active == policy.n {
-                let strong_gain = congestion.is_none() && policy.strong_ssh_gain(score.rate);
+                short_ssh_probe = policy.ssh_discovery
+                    && matches!(policy.state, State::Initial)
+                    && score.seconds < sample.as_secs_f64();
+                let accelerate =
+                    congestion.is_none() && (short_ssh_probe || policy.strong_ssh_gain(score.rate));
                 trace.observe_with_congestion(
                     &mut policy,
                     score.rate,
                     congestion,
                     "sequential_evidence",
                 );
-                ready_growth = strong_gain && policy.n > active && gate.ready_through(policy.n);
+                ready_growth = accelerate && policy.n > active && gate.ready_through(policy.n);
                 if policy.n != active && crate::output::debug() {
                     if let Some(assessment) = policy.last_congestion_rejection() {
                         crate::output::diagnostic!(
