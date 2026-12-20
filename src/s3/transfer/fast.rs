@@ -71,6 +71,7 @@ impl Engine {
             && !self.args.dry_run;
         let hold_limit = limited.then(|| HELD_UPLOAD_LIMIT.min(self.part_size(HELD_UPLOAD_LIMIT)));
         let mut held = 0u64;
+        let mut extra_parts = 0usize;
         for (i, size) in sizes.enumerate() {
             if hold_limit.is_some_and(|max| size <= max) {
                 // A matching size often needs just a HEAD. Use the listing
@@ -80,11 +81,17 @@ impl Engine {
                     Some(Listed::Present(n)) => n != size && !self.args.ignore_existing,
                     Some(Listed::Absent) => !self.args.existing,
                     Some(Listed::Unknown) => true,
+                    // Keep checks concurrent while the listing arrives.
+                    // Actual uploads wait for space before reading.
                     None => false,
                 };
                 if upload {
                     held = held.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
                 }
+            } else if limited {
+                let parts = size.div_ceil(self.part_size(size)) as usize;
+                extra_parts =
+                    extra_parts.saturating_add(parts.min(self.part_workers()).saturating_sub(1));
             }
             count += 1;
             largest = largest.max(size);
@@ -136,7 +143,7 @@ impl Engine {
             256
         } else if *route == Route::Upload {
             // Keep the measured Tigris ceiling for files of 1 to 8 MiB. The
-            // nonblocking upload buffer budget bounds memory separately.
+            // upload buffer budget bounds memory separately.
             let buffer_size = if self.tuning.tigris() {
                 8 << 20
             } else {
@@ -158,14 +165,9 @@ impl Engine {
         } else {
             (budget / held.div_ceil(count)).max(1) as usize
         };
-        // One request per object can use at most this many slots. Start
-        // there so the first throttle cuts actual request concurrency.
-        // Multipart uploads can still run several requests per object.
-        let capacity = if single_request {
-            capacity.min(buffered)
-        } else {
-            capacity
-        };
+        // Start within what the buffered files and any concurrent parts
+        // can use, so a first throttle can reduce actual concurrency.
+        let capacity = capacity.min(buffered.saturating_add(extra_parts));
         let (initial, gradual) =
             self.initial_requests(tiny, small_upload, single_request, capacity);
         self.tuning.configure(initial, capacity, gradual);

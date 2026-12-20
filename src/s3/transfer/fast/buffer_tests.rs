@@ -188,15 +188,49 @@ fn tight_batches_start_requests_at_the_buffer_limit_and_back_off_from_it() {
     assert_eq!(engine.tuning.request_limit(), 16);
 
     // A larger file streams, but its neighbors still fill the pool.
-    for extra in [9 * MIB, 17 * MIB] {
+    for (extra, requests) in [(9 * MIB, 8), (17 * MIB, 9), (161 * MIB, 18)] {
         let work = engine.object_workers(files().chain([extra])).unwrap();
         assert_eq!(work.limit(), 8);
-        if extra <= engine.part_size(extra) {
-            assert_eq!(engine.tuning.request_capacity(), 8);
-        } else {
-            assert!(engine.tuning.request_limit() > 8);
-        }
+        assert_eq!(engine.tuning.request_capacity(), requests);
+        assert_eq!(engine.tuning.request_limit(), requests);
+        engine.tuning.requests.throttled();
+        assert_eq!(engine.tuning.request_limit(), requests / 2);
     }
+}
+
+#[tokio::test]
+async fn pending_listings_leave_room_for_checks_and_uploads_wait_before_reading() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let (mut engine, _temp) = route_engine("upload", &[]);
+    engine.tuning = tuning::Tuning::with_memory(
+        &engine.options,
+        &engine.args,
+        Arc::default(),
+        Arc::default(),
+        || 224 * MIB,
+    );
+    let checks = engine
+        .batch_workers(std::iter::repeat_n(8 * MIB, 128), |_| None)
+        .unwrap();
+    assert_eq!(checks.limit(), 32);
+    let mut uploads = Vec::new();
+    for _ in 0..8 {
+        uploads.push(
+            engine
+                .reserve_upload_buffer(8 * MIB)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let next = engine.reserve_upload_buffer(8 * MIB);
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(uploads.pop().unwrap());
+    let last = next.await.unwrap().unwrap();
+    assert_eq!(last.num_permits(), (8 * MIB) as usize);
+    assert_eq!(engine.tuning.upload_buffers.available_permits(), 0);
 }
 
 #[test]

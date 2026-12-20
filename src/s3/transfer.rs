@@ -1512,6 +1512,22 @@ impl Engine {
         head().await
     }
 
+    async fn reserve_upload_buffer(
+        &self,
+        size: u64,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let n = super::file_body::held_size(size);
+        let pool = self.tuning.upload_buffers.clone();
+        if self.tuning.upload_buffer_bytes < super::tuning::UPLOAD_BUFFER_BYTES {
+            // A listing still in progress or a run of larger files can
+            // exceed the estimate. Wait before reading, with no request
+            // permit held. Each file fits and can be sent independently.
+            Ok(Some(pool.acquire_many_owned(n).await?))
+        } else {
+            Ok(pool.try_acquire_many_owned(n).ok())
+        }
+    }
+
     async fn prepare_upload(
         self: &Arc<Self>,
         source: Source,
@@ -1657,23 +1673,17 @@ impl Engine {
             algorithm
         };
         let whole_algorithm = requested_algorithm.unwrap_or(HashAlgorithm::Blake3);
-        // Keep the bytes from the hashing read if there's room now. Even
-        // with fewer files in progress, a run of larger files can fill the
-        // budget. Read the file again to send it in that case. Uploads
-        // with storage authorization prepare every file before sending
-        // any, so they keep nothing.
-        let reservation = (self.authorization.is_none()
+        // Storage-authorized uploads prepare all files before sending
+        // any, so they must never reserve or wait for these buffers.
+        let reservation = if self.authorization.is_none()
             && source.kind() == ObjectKind::File
             && size <= part_size
-            && size <= HELD_UPLOAD_LIMIT)
-            .then(|| {
-                self.tuning
-                    .upload_buffers
-                    .clone()
-                    .try_acquire_many_owned(super::file_body::held_size(size))
-                    .ok()
-            })
-            .flatten();
+            && size <= HELD_UPLOAD_LIMIT
+        {
+            self.reserve_upload_buffer(size).await?
+        } else {
+            None
+        };
         // A streamed single PUT opens the pathname for each attempt anyway.
         // Only multipart files benefit from keeping the hashing descriptor.
         let retain_file = (size > part_size && self.authorization.is_none())
