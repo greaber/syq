@@ -87,6 +87,216 @@ fn request_and_object_ceilings_apply_to_checks_and_transfers_alike() {
 }
 
 #[test]
+fn tight_uploads_budget_the_chunks_held_from_hashing_to_sending() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let plan = |available: u64, sizes: &[u64], extra: &[&str]| {
+        let (mut engine, _temp) = route_engine("upload", extra);
+        engine.tuning = tuning::Tuning::with_memory(
+            &engine.options,
+            &engine.args,
+            Arc::default(),
+            Arc::default(),
+            || available,
+        );
+        let workers = engine.object_workers(sizes.iter().copied()).unwrap();
+        let budget = engine.tuning.upload_buffer_bytes;
+        assert_eq!(
+            engine.tuning.upload_buffers.available_permits() as u64,
+            budget
+        );
+        if extra.is_empty() && !sizes.is_empty() {
+            workers.requests.as_ref().unwrap().set_limit(256);
+        }
+        (budget / MIB, workers.limit())
+    };
+    let whole = &[8 * MIB];
+    for (available, mib, objects) in [
+        (0, 8, 1),
+        (224 * MIB, 64, 8),
+        (256 * MIB, 128, 16),
+        (384 * MIB, 128, 16),
+        (512 * MIB - 1, 128, 16),
+        (512 * MIB, 256, 256),
+        (u64::MAX, 256, 256),
+    ] {
+        assert_eq!(plan(available, whole, &[]), (mib, objects));
+    }
+
+    let low = 384 * MIB;
+    assert_eq!(plan(low, &[MIB], &[]), (128, 128));
+    // Rounding applies to each file. A one-byte tail takes another chunk.
+    assert_eq!(plan(low, &[4 * MIB + 1], &[]), (128, 25));
+    assert_eq!(plan(low, &[MIB + 1, 6 * MIB + 1], &[]), (128, 28));
+    assert_eq!(plan(low, &[12 * MIB], &[]), (128, 256));
+    assert_eq!(plan(low, &[u64::MAX - 1], &[]), (128, MULTIPART_OBJECTS));
+    // Even an empty file occupies one permit.
+    assert_eq!(plan(low, &[0, 8 * MIB], &[]), (128, 31));
+    assert_eq!(plan(low, &[], &[]), (128, 1));
+    assert_eq!(
+        plan(low, whole, &["--resource-limits=s3-objects=7"]),
+        (128, 7)
+    );
+    assert_eq!(
+        plan(low, whole, &["--resource-limits=s3-requests=3"]),
+        (128, 6)
+    );
+    assert_eq!(
+        plan(low, whole, &["--performance-tuning=s3-objects=40"]),
+        (256, 40)
+    );
+    assert_eq!(
+        plan(low, whole, &["--performance-tuning=s3-requests=40"]),
+        (256, 40)
+    );
+}
+
+#[test]
+fn tight_batches_start_requests_at_the_buffer_limit_and_back_off_from_it() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let (mut engine, _temp) = route_engine("upload", &[]);
+    engine.tuning = tuning::Tuning::with_memory(
+        &engine.options,
+        &engine.args,
+        Arc::default(),
+        Arc::default(),
+        || 224 * MIB,
+    );
+    let files = || std::iter::repeat_n(8 * MIB, 128);
+    let all_new = engine
+        .batch_workers(files(), |_| Some(Listed::Absent))
+        .unwrap();
+    assert_eq!(all_new.limit(), 8);
+    assert_eq!(engine.tuning.request_capacity(), 8);
+    assert_eq!(engine.tuning.request_limit(), 8);
+    engine.tuning.requests.throttled();
+    assert_eq!(engine.tuning.request_limit(), 4);
+
+    // Rechecking a listing of matching sizes takes no upload slots.
+    let checks = engine
+        .batch_workers(files(), |_| Some(Listed::Present(8 * MIB)))
+        .unwrap();
+    assert_eq!(checks.limit(), 32);
+    assert_eq!(engine.tuning.request_limit(), 32);
+    let mixed = engine
+        .batch_workers(files(), |i| {
+            Some(Listed::Present(if i < 64 { 8 * MIB } else { MIB }))
+        })
+        .unwrap();
+    assert_eq!(mixed.limit(), 16);
+    assert_eq!(engine.tuning.request_limit(), 16);
+
+    // A larger file streams, but its neighbors still fill the pool.
+    for (extra, requests) in [(9 * MIB, 8), (17 * MIB, 9), (161 * MIB, 18)] {
+        let work = engine.object_workers(files().chain([extra])).unwrap();
+        assert_eq!(work.limit(), 8);
+        assert_eq!(engine.tuning.request_capacity(), requests);
+        assert_eq!(engine.tuning.request_limit(), requests);
+        engine.tuning.requests.throttled();
+        assert_eq!(engine.tuning.request_limit(), requests / 2);
+    }
+}
+
+#[test]
+fn mixed_uploads_count_only_parts_that_can_run_together() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let defaults: &[&str] = &[];
+    let absent = Some(Listed::Absent);
+    for (flags, last, listed, objects, requests) in [
+        (defaults, 17u64, absent, 10, 20),
+        // The last file can use eleven requests alongside nine two-part files.
+        (defaults, 161, absent, 10, 29),
+        (defaults, 17, Some(Listed::Present(17 * MIB)), 10, 10),
+        (defaults, 17, None, 10, 20),
+        (
+            &["--resource-limits=s3-objects=3,s3-parts-per-object=2"][..],
+            161,
+            absent,
+            3,
+            6,
+        ),
+        (&["--resource-limits=s3-objects=3"][..], 9, absent, 3, 3),
+    ] {
+        let (mut engine, _temp) = route_engine("upload", flags);
+        engine.tuning = tuning::Tuning::with_memory(
+            &engine.options,
+            &engine.args,
+            Arc::default(),
+            Arc::default(),
+            || 224 * MIB,
+        );
+        let sizes = std::iter::repeat_n(8 * MIB, 192)
+            .chain(std::iter::repeat_n(last.min(17) * MIB, 63))
+            .chain([last * MIB]);
+        let work = engine
+            .batch_workers(sizes, |i| if i < 192 { absent } else { listed })
+            .unwrap();
+        assert_eq!(work.limit(), objects);
+        assert_eq!(engine.tuning.request_capacity(), requests);
+        assert_eq!(engine.tuning.request_limit(), requests);
+        engine.tuning.requests.throttled();
+        assert_eq!(engine.tuning.request_limit(), requests / 2);
+    }
+}
+
+#[tokio::test]
+async fn pending_listings_leave_room_for_checks_and_uploads_wait_before_reading() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let (mut engine, _temp) = route_engine("upload", &[]);
+    engine.tuning = tuning::Tuning::with_memory(
+        &engine.options,
+        &engine.args,
+        Arc::default(),
+        Arc::default(),
+        || 224 * MIB,
+    );
+    let checks = engine
+        .batch_workers(std::iter::repeat_n(8 * MIB, 128), |_| None)
+        .unwrap();
+    assert_eq!(checks.limit(), 32);
+    let mut uploads = Vec::new();
+    for _ in 0..8 {
+        uploads.push(
+            engine
+                .reserve_upload_buffer(8 * MIB)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let next = engine.reserve_upload_buffer(8 * MIB);
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(uploads.pop().unwrap());
+    let last = next.await.unwrap().unwrap();
+    assert_eq!(last.num_permits(), (8 * MIB) as usize);
+    assert_eq!(engine.tuning.upload_buffers.available_permits(), 0);
+}
+
+#[test]
+fn fixed_counts_and_other_routes_skip_the_upload_memory_sample() {
+    for (route, flags) in [
+        ("upload", &["--performance-tuning=s3-requests=16"][..]),
+        ("upload", &["--performance-tuning=s3-objects=4"][..]),
+        ("download", &[][..]),
+        ("copy", &[][..]),
+    ] {
+        let (engine, _temp) = route_engine(route, flags);
+        let budget = tuning::Tuning::with_memory(
+            &engine.options,
+            &engine.args,
+            Arc::default(),
+            Arc::default(),
+            || unreachable!(),
+        );
+        assert_eq!(budget.upload_buffer_bytes, tuning::UPLOAD_BUFFER_BYTES);
+    }
+}
+
+#[test]
 fn only_files_the_upload_buffers_hold_wait_for_room_in_them() {
     // So that uploads' descriptor budget allows 256 objects.
     crate::raise_nofile();

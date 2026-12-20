@@ -54,10 +54,47 @@ impl DownloadSink<'_> {
 
 impl Engine {
     pub(super) fn object_workers(&self, sizes: impl Iterator<Item = u64>) -> Result<Concurrency> {
+        self.batch_workers(sizes, |_| Some(Listed::Unknown))
+    }
+
+    pub(super) fn batch_workers(
+        &self,
+        sizes: impl Iterator<Item = u64>,
+        listed: impl Fn(usize) -> Option<Listed>,
+    ) -> Result<Concurrency> {
         let mut count = 0u64;
         let mut bytes = 0u64;
         let mut largest = 0u64;
-        for size in sizes {
+        let budget = self.tuning.upload_buffer_bytes;
+        let limited = budget < tuning::UPLOAD_BUFFER_BYTES
+            && self.authorization.is_none()
+            && !self.args.dry_run;
+        let hold_limit = limited.then(|| HELD_UPLOAD_LIMIT.min(self.part_size(HELD_UPLOAD_LIMIT)));
+        let mut held = 0u64;
+        let mut multipart = BTreeMap::<usize, usize>::new();
+        for (i, size) in sizes.enumerate() {
+            if let Some(max) = hold_limit {
+                // A matching size often needs just a HEAD. Use the listing
+                // already available to estimate buffer demand without waiting
+                // for more pages. The upload still checks each object as usual.
+                let upload = match listed(i) {
+                    Some(Listed::Present(n)) => n != size && !self.args.ignore_existing,
+                    Some(Listed::Absent) => !self.args.existing,
+                    Some(Listed::Unknown) => true,
+                    // Pending checks do not need buffer space yet. Leave
+                    // room for parts if a large file turns out to need them.
+                    None => size > max,
+                };
+                if upload && size <= max {
+                    held = held.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
+                } else if upload {
+                    let parts = size.div_ceil(self.part_size(size)) as usize;
+                    let parallel = parts.min(self.part_workers());
+                    if parallel > 1 {
+                        *multipart.entry(parallel).or_default() += 1;
+                    }
+                }
+            }
             count += 1;
             largest = largest.max(size);
             bytes = bytes.saturating_add(size);
@@ -108,7 +145,7 @@ impl Engine {
             256
         } else if *route == Route::Upload {
             // Keep the measured Tigris ceiling for files of 1 to 8 MiB. The
-            // nonblocking upload buffer budget bounds memory separately.
+            // upload buffer budget bounds memory separately.
             let buffer_size = if self.tuning.tigris() {
                 8 << 20
             } else {
@@ -123,10 +160,13 @@ impl Engine {
         if small_upload && fixed_workers.is_some_and(|n| n > capacity) {
             bail!("s3-objects exceeds the available small-upload capacity ({capacity}); lower it or increase the open-file limit");
         }
-        let (initial, gradual) =
-            self.initial_requests(tiny, small_upload, single_request, capacity);
-        self.tuning.configure(initial, capacity, gradual);
-        self.configure_source(initial, capacity, gradual);
+        // Count whole chunks, including a short last one. A streamed file
+        // uses no buffer here, but the other files in its batch still do.
+        let buffered = if held == 0 {
+            usize::MAX
+        } else {
+            (budget / held.div_ceil(count)).max(1) as usize
+        };
         let objects = fixed_workers.unwrap_or(if single_request {
             capacity
         } else if tiny {
@@ -135,8 +175,34 @@ impl Engine {
         } else {
             MULTIPART_OBJECTS
         });
-        // Files to upload get ready ahead of their requests only as far as
-        // the upload buffers can hold them; others would be read twice.
+        let objects = objects.min(object_limit).min(buffered);
+        let capacity = if held == 0 {
+            capacity
+        } else if single_request {
+            // A tighter object ceiling also limits single requests.
+            objects
+        } else {
+            // Every active file can use one request. Only the busiest
+            // files that fit together can add concurrent parts. Counting
+            // queued files too can make the first backoff ineffective.
+            let mut slots = objects.min(count as usize);
+            let mut requests = slots;
+            for (parallel, files) in multipart.into_iter().rev() {
+                let active = slots.min(files);
+                requests += active * (parallel - 1);
+                slots -= active;
+                if slots == 0 || requests >= capacity {
+                    break;
+                }
+            }
+            capacity.min(requests)
+        };
+        let (initial, gradual) =
+            self.initial_requests(tiny, small_upload, single_request, capacity);
+        self.tuning.configure(initial, capacity, gradual);
+        self.configure_source(initial, capacity, gradual);
+        // Bound preparation by the usual pool. The smaller memory budget
+        // above limits active objects separately, including preparation.
         // Larger files, and storage-authorized uploads, keep nothing there
         // and are read again to send anyway.
         let ready = if *route == Route::Upload
@@ -149,7 +215,7 @@ impl Engine {
             usize::MAX
         };
         let concurrency = Concurrency {
-            objects: objects.min(object_limit),
+            objects,
             ready,
             requests: fixed_workers
                 .is_none()

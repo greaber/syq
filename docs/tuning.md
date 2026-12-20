@@ -80,6 +80,11 @@ backing off when the service throttles requests (HTTP 429 or 503). Checking
 whether an object needs copying takes a request alongside transfers, so
 `s3-requests` bounds checks and transfers together.
 
+On Linux with less than 512 MiB available at startup, syq uses a smaller
+buffer for files it hashes before uploading. It can upload fewer files at
+once to avoid reading them twice. Fixing `s3-objects` or `s3-requests` with
+`--performance-tuning` disables this adjustment.
+
 <a id="s3-streams"></a>
 
 For S3 streams, see [Descriptor copies](object-storage.md#descriptor-copies).
