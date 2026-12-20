@@ -721,6 +721,7 @@ fn new_tuning(tigris: bool, upload: bool) -> Tuning {
         requests: new_budget(None, None).0,
         reads: crate::s3::read_recovery::Recovery::default(),
         retained_upload_files: Default::default(),
+        upload_buffer_bytes: 1,
         upload_buffers: Arc::new(tokio::sync::Semaphore::new(1)),
     }
 }

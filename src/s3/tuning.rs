@@ -95,7 +95,9 @@ pub(super) const NEAR_FAR_LATENCY: Duration = Duration::from_millis(32);
 /// many and hold far less memory in flight.
 pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 
-/// The upload bytes held in memory across files at once, from the read
+/// The largest file kept in memory between hashing and a single PUT.
+pub(super) const HELD_UPLOAD_LIMIT: u64 = 8 << 20;
+/// The most upload bytes held across files at once, from the read
 /// that hashes each file to the request that sends it.
 pub(super) const UPLOAD_BUFFER_BYTES: u64 = 256 << 20;
 
@@ -106,6 +108,7 @@ pub(super) struct Tuning {
     pub requests: Arc<Budget>,
     pub reads: crate::s3::read_recovery::Recovery,
     retained_upload_files: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    pub upload_buffer_bytes: u64,
     pub upload_buffers: Arc<tokio::sync::Semaphore>,
 }
 impl Tuning {
@@ -117,6 +120,38 @@ impl Tuning {
         control: Arc<ControlSamples>,
         outage: Arc<Outage>,
     ) -> Self {
+        Self::with_memory(options, args, control, outage, || {
+            #[cfg(target_os = "linux")]
+            {
+                crate::resources::Capacity::initial_memory()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                u64::MAX
+            }
+        })
+    }
+
+    pub(super) fn with_memory(
+        options: &Options,
+        args: &crate::cli::Args,
+        control: Arc<ControlSamples>,
+        outage: Arc<Outage>,
+        available: impl FnOnce() -> u64,
+    ) -> Self {
+        let fixed = args
+            .transfer
+            .tuning_options
+            .is_some_and(|t| t.s3_requests.is_some() || t.s3_object_workers.is_some());
+        let upload_buffer_bytes = if options.route == Route::Upload && !fixed {
+            // Leave room for connections, the plan and the rest of the
+            // process. Round down to a power of two, with space for at
+            // least one file. For example, 384 MiB gives 128 MiB.
+            let room = (available() / 2).clamp(HELD_UPLOAD_LIMIT, UPLOAD_BUFFER_BYTES);
+            1u64 << room.ilog2()
+        } else {
+            UPLOAD_BUFFER_BYTES
+        };
         let requests = Arc::new(Budget::new(
             args.transfer.tuning_options.and_then(|t| t.s3_requests),
             args.transfer
@@ -130,7 +165,8 @@ impl Tuning {
             reads: crate::s3::read_recovery::Recovery::default(),
             upload: options.route == Route::Upload,
             retained_upload_files: Default::default(),
-            upload_buffers: Arc::new(tokio::sync::Semaphore::new(UPLOAD_BUFFER_BYTES as usize)),
+            upload_buffer_bytes,
+            upload_buffers: Arc::new(tokio::sync::Semaphore::new(upload_buffer_bytes as usize)),
             // Provider-specific transfer starts do not change the data route,
             // integrity policy, or explicit overrides. Server copies use the
             // same starts for all providers.

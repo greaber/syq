@@ -57,7 +57,13 @@ impl Engine {
         let mut count = 0u64;
         let mut bytes = 0u64;
         let mut largest = 0u64;
+        let budget = self.tuning.upload_buffer_bytes;
+        let limited = budget < tuning::UPLOAD_BUFFER_BYTES && self.authorization.is_none();
+        let mut held = 0u64;
         for size in sizes {
+            if limited && size <= HELD_UPLOAD_LIMIT {
+                held = held.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
+            }
             count += 1;
             largest = largest.max(size);
             bytes = bytes.saturating_add(size);
@@ -127,6 +133,14 @@ impl Engine {
             self.initial_requests(tiny, small_upload, single_request, capacity);
         self.tuning.configure(initial, capacity, gradual);
         self.configure_source(initial, capacity, gradual);
+        // A high request limit can keep more files in progress than the
+        // buffers hold. Under pressure those extra files can need a second
+        // read from storage. Count whole chunks, including a short last one.
+        let capacity = if limited && single_request && largest <= HELD_UPLOAD_LIMIT {
+            capacity.min((budget / held.div_ceil(count).max(1)).max(1) as usize)
+        } else {
+            capacity
+        };
         let objects = fixed_workers.unwrap_or(if single_request {
             capacity
         } else if tiny {
@@ -144,7 +158,7 @@ impl Engine {
             && self.authorization.is_none()
             && average <= HELD_UPLOAD_LIMIT
         {
-            (tuning::UPLOAD_BUFFER_BYTES / average.max(1)) as usize
+            (budget / average.max(1)) as usize
         } else {
             usize::MAX
         };

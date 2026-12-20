@@ -18,6 +18,7 @@ use super::{
     client::{self, Metadata, Object, ObjectKind},
     local::{self, Destination, Source},
     state::State,
+    tuning::HELD_UPLOAD_LIMIT,
     Options,
 };
 use crate::{
@@ -256,10 +257,6 @@ enum Payload {
     /// it, when preparation kept that open.
     File(Arc<super::file_body::Opened>),
 }
-/// The largest single-request file kept in memory from hashing it to sending
-/// it: a 32nd of the 256 MiB upload buffer budget, so at least 32 uploads can
-/// hold their contents at once.
-const HELD_UPLOAD_LIMIT: u64 = 8 << 20;
 struct PreparedMultipart {
     recorded: bool,
     upload: UploadState,
@@ -1658,11 +1655,11 @@ impl Engine {
             algorithm
         };
         let whole_algorithm = requested_algorithm.unwrap_or(HashAlgorithm::Blake3);
-        // Keep a single-request file's bytes from the hashing read to send
-        // them, when the shared budget has room for them now. Otherwise the
-        // file is read again to send it, rather than wait: the budget bounds
-        // memory, not how many uploads run. Storage-authorized uploads prepare
-        // every file before sending any, so they keep nothing.
+        // Keep the bytes from the hashing read if there's room now. Even
+        // with fewer files in progress, a run of larger files can fill the
+        // budget. Read the file again to send it in that case. Uploads
+        // with storage authorization prepare every file before sending
+        // any, so they keep nothing.
         let reservation = (self.authorization.is_none()
             && source.kind() == ObjectKind::File
             && size <= part_size
@@ -4717,8 +4714,14 @@ mod tests {
         );
         let options = args.storage.options.clone().unwrap();
         let outage = Arc::new(crate::s3::outage::Outage::default());
-        let tuning =
-            crate::s3::tuning::Tuning::new(&options, &args, Arc::default(), outage.clone());
+        // Hold the memory budget constant across test hosts.
+        let tuning = crate::s3::tuning::Tuning::with_memory(
+            &options,
+            &args,
+            Arc::default(),
+            outage.clone(),
+            || u64::MAX,
+        );
         let config = aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
             .region(aws_sdk_s3::config::Region::new("us-east-1"))
