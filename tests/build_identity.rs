@@ -104,6 +104,7 @@ fn packaged_provenance_and_helper_selection() {
     assert!(text.contains("SYQ_BUILD_IDENTITY=v0.6.0\n"));
     assert!(text.contains("SYQ_IS_RELEASE_BUILD=1\n"));
     let previous = include_str!("../src/incompatible-release.txt").trim();
+    assert_eq!(previous, "v0.12.0");
     let version = previous.strip_prefix('v').unwrap();
     let source = run(version, None, false);
     assert!(source.status.success());

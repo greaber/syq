@@ -2345,7 +2345,6 @@ fn automatic_new_files_resume_earlier_partials_on_ssh_and_tcp() {
         (true, true, (4 << 20) - 1),
     ] {
         let t = Tmp::new();
-        let len = len;
         let data = prng(len, 6752);
         write(&t.path("src/file"), &data);
         let partial = interrupted_partial(
