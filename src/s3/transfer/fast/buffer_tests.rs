@@ -198,6 +198,49 @@ fn tight_batches_start_requests_at_the_buffer_limit_and_back_off_from_it() {
     }
 }
 
+#[test]
+fn mixed_uploads_count_only_parts_that_can_run_together() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let defaults: &[&str] = &[];
+    let absent = Some(Listed::Absent);
+    for (flags, last, listed, objects, requests) in [
+        (defaults, 17u64, absent, 10, 20),
+        // The last file can use eleven requests alongside nine two-part files.
+        (defaults, 161, absent, 10, 29),
+        (defaults, 17, Some(Listed::Present(17 * MIB)), 10, 10),
+        (defaults, 17, None, 10, 20),
+        (
+            &["--resource-limits=s3-objects=3,s3-parts-per-object=2"][..],
+            161,
+            absent,
+            3,
+            6,
+        ),
+        (&["--resource-limits=s3-objects=3"][..], 9, absent, 3, 3),
+    ] {
+        let (mut engine, _temp) = route_engine("upload", flags);
+        engine.tuning = tuning::Tuning::with_memory(
+            &engine.options,
+            &engine.args,
+            Arc::default(),
+            Arc::default(),
+            || 224 * MIB,
+        );
+        let sizes = std::iter::repeat_n(8 * MIB, 192)
+            .chain(std::iter::repeat_n(last.min(17) * MIB, 63))
+            .chain([last * MIB]);
+        let work = engine
+            .batch_workers(sizes, |i| if i < 192 { absent } else { listed })
+            .unwrap();
+        assert_eq!(work.limit(), objects);
+        assert_eq!(engine.tuning.request_capacity(), requests);
+        assert_eq!(engine.tuning.request_limit(), requests);
+        engine.tuning.requests.throttled();
+        assert_eq!(engine.tuning.request_limit(), requests / 2);
+    }
+}
+
 #[tokio::test]
 async fn pending_listings_leave_room_for_checks_and_uploads_wait_before_reading() {
     crate::raise_nofile();

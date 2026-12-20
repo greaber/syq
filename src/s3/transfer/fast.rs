@@ -71,9 +71,9 @@ impl Engine {
             && !self.args.dry_run;
         let hold_limit = limited.then(|| HELD_UPLOAD_LIMIT.min(self.part_size(HELD_UPLOAD_LIMIT)));
         let mut held = 0u64;
-        let mut extra_parts = 0usize;
+        let mut multipart = BTreeMap::<usize, usize>::new();
         for (i, size) in sizes.enumerate() {
-            if hold_limit.is_some_and(|max| size <= max) {
+            if let Some(max) = hold_limit {
                 // A matching size often needs just a HEAD. Use the listing
                 // already available to estimate buffer demand without waiting
                 // for more pages. The upload still checks each object as usual.
@@ -81,17 +81,19 @@ impl Engine {
                     Some(Listed::Present(n)) => n != size && !self.args.ignore_existing,
                     Some(Listed::Absent) => !self.args.existing,
                     Some(Listed::Unknown) => true,
-                    // Keep checks concurrent while the listing arrives.
-                    // Actual uploads wait for space before reading.
-                    None => false,
+                    // Pending checks do not need buffer space yet. Leave
+                    // room for parts if a large file turns out to need them.
+                    None => size > max,
                 };
-                if upload {
+                if upload && size <= max {
                     held = held.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
+                } else if upload {
+                    let parts = size.div_ceil(self.part_size(size)) as usize;
+                    let parallel = parts.min(self.part_workers());
+                    if parallel > 1 {
+                        *multipart.entry(parallel).or_default() += 1;
+                    }
                 }
-            } else if limited {
-                let parts = size.div_ceil(self.part_size(size)) as usize;
-                extra_parts =
-                    extra_parts.saturating_add(parts.min(self.part_workers()).saturating_sub(1));
             }
             count += 1;
             largest = largest.max(size);
@@ -165,13 +167,6 @@ impl Engine {
         } else {
             (budget / held.div_ceil(count)).max(1) as usize
         };
-        // Start within what the buffered files and any concurrent parts
-        // can use, so a first throttle can reduce actual concurrency.
-        let capacity = capacity.min(buffered.saturating_add(extra_parts));
-        let (initial, gradual) =
-            self.initial_requests(tiny, small_upload, single_request, capacity);
-        self.tuning.configure(initial, capacity, gradual);
-        self.configure_source(initial, capacity, gradual);
         let objects = fixed_workers.unwrap_or(if single_request {
             capacity
         } else if tiny {
@@ -180,6 +175,32 @@ impl Engine {
         } else {
             MULTIPART_OBJECTS
         });
+        let objects = objects.min(object_limit).min(buffered);
+        let capacity = if held == 0 {
+            capacity
+        } else if single_request {
+            // A tighter object ceiling also limits single requests.
+            objects
+        } else {
+            // Every active file can use one request. Only the busiest
+            // files that fit together can add concurrent parts. Counting
+            // queued files too can make the first backoff ineffective.
+            let mut slots = objects.min(count as usize);
+            let mut requests = slots;
+            for (parallel, files) in multipart.into_iter().rev() {
+                let active = slots.min(files);
+                requests += active * (parallel - 1);
+                slots -= active;
+                if slots == 0 || requests >= capacity {
+                    break;
+                }
+            }
+            capacity.min(requests)
+        };
+        let (initial, gradual) =
+            self.initial_requests(tiny, small_upload, single_request, capacity);
+        self.tuning.configure(initial, capacity, gradual);
+        self.configure_source(initial, capacity, gradual);
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.
         // Larger files, and storage-authorized uploads, keep nothing there
@@ -194,7 +215,7 @@ impl Engine {
             usize::MAX
         };
         let concurrency = Concurrency {
-            objects: objects.min(object_limit).min(buffered),
+            objects,
             ready,
             requests: fixed_workers
                 .is_none()
