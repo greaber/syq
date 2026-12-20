@@ -11642,6 +11642,42 @@ fn direct_copy_decline_returns_work_before_allocating_range_buffers() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn direct_nfs_workers_use_the_registered_directory_only_without_a_hint() {
+    let volume = |kind: &str| FilesystemHint {
+        identity: String::new(),
+        kind: kind.into(),
+        device: 1,
+    };
+    let nfs = volume("nfs");
+    for kind in ["ext", "xfs", "tmpfs"] {
+        let local = volume(kind);
+        assert!(direct_nfs_reads(
+            Some(&nfs),
+            Some(&local),
+            || unreachable!()
+        ));
+        assert!(!direct_nfs_reads(
+            Some(&local),
+            Some(&local),
+            || unreachable!()
+        ));
+        assert!(direct_nfs_reads(None, Some(&local), || true));
+        assert!(!direct_nfs_reads(None, Some(&local), || false));
+    }
+    for kind in ["other", "overlay", "nfs", "zfs", "btrfs"] {
+        let other = volume(kind);
+        assert!(!direct_nfs_reads(
+            Some(&nfs),
+            Some(&other),
+            || unreachable!()
+        ));
+        assert!(!direct_nfs_reads(None, Some(&other), || unreachable!()));
+    }
+    assert!(!direct_nfs_reads(None, None, || unreachable!()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn direct_workers_only_on_the_same_zfs_or_overlay_filesystem() {
     let volume = |kind: &str, device| FilesystemHint {
         identity: String::new(),

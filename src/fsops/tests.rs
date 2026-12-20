@@ -1208,6 +1208,63 @@ fn staging_on_fat_requires_the_matching_filesystem_even_after_a_link_refusal() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn mounted_nfs_reads_use_one_reader_per_eligible_file() {
+    use super::partial::nfs_read_copy as eligible;
+    let nfs = FileSystemTraits {
+        is_nfs: true,
+        network: true,
+        ..FileSystemTraits::default()
+    };
+    let disk = FileSystemTraits {
+        local_userspace_copy: true,
+        ..FileSystemTraits::default()
+    };
+    let limit = 144 << 20;
+    let ample = || 8 << 30;
+    let tight = || 160 << 20;
+    let fresh = || true;
+    assert!(eligible(nfs, disk, limit + 1, true, true, fresh, tight));
+    assert!(!eligible(nfs, disk, limit + 1, false, true, fresh, tight));
+    assert!(!eligible(nfs, disk, limit + 1, true, false, fresh, tight));
+    assert!(eligible(nfs, disk, limit, true, true, fresh, ample));
+    assert!(!eligible(nfs, disk, limit + 1, true, true, fresh, ample));
+    assert!(!eligible(nfs, disk, 1 << 20, false, true, fresh, ample));
+    assert!(!eligible(nfs, disk, 1 << 20, true, false, fresh, ample));
+    assert!(!eligible(disk, disk, 1 << 20, true, true, fresh, ample));
+    assert!(!eligible(nfs, disk, limit, true, true, || false, ample));
+    for dest in [
+        FileSystemTraits::default(),
+        nfs,
+        FileSystemTraits {
+            network: true,
+            ..disk
+        },
+        FileSystemTraits {
+            is_nfs: true,
+            ..disk
+        },
+    ] {
+        assert!(!eligible(nfs, dest, 1 << 20, true, true, fresh, ample));
+    }
+
+    // Both sides of the memory boundary must check for partials before
+    // the kernel copy can create a temporary name in this directory.
+    for (available, single) in [((256 << 20) - 1, true), (256 << 20, false)] {
+        let mut listed = false;
+        let scan = || {
+            listed = true;
+            true
+        };
+        assert_eq!(
+            eligible(nfs, disk, limit + 1, true, true, scan, || available),
+            single
+        );
+        assert!(listed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn cross_fs_userspace_copy_is_limited_to_measured_pairs_and_sizes() {
     use super::partial::cross_fs_userspace_copy as eligible;
     use fs_caps::{BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC};

@@ -88,9 +88,14 @@ and the filesystem's own records can use substantial memory on large
 trees. Some options, including preserving hard links, require keeping
 the full plan.
 
-When copying within one ZFS or Linux OverlayFS filesystem, syq can
-automatically use more workers for direct copies than for transfers that
-need data buffers. A worker count or ceiling you set still applies.
+On Linux, syq can use more workers to copy whole files than to copy
+parts of a file in parallel. This applies when copying within one ZFS
+or OverlayFS filesystem, or from an NFS mount to ext2, ext3, ext4, XFS
+or tmpfs. For example, even with limited memory, syq can read several
+files from an NFS server at once, each with a small buffer. If a file
+needs range copies, for example to resume a partial transfer, the lower
+worker limit applies to the rest of the copy too. A worker count or
+ceiling you set still applies.
 
 On Linux with glibc, syq can also share allocation arenas between threads
 and return large buffers to the system sooner. This can save memory even

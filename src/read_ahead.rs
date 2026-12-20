@@ -10,6 +10,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 pub(crate) const BLOCK: u64 = 1 << 20;
+// Above this size, prefer parallel ranges on NFS when memory permits.
+pub(crate) const NFS_PARALLEL_THRESHOLD: u64 = 144 << 20;
 const LOOKAHEAD: u64 = 4 * BLOCK;
 const ADVICE_BYTES: u64 = 128 << 10;
 // Recheck long cached reads occasionally in case the next region needs I/O.
@@ -44,17 +46,56 @@ fn budget() -> &'static Arc<Budget> {
         Arc::new(Budget {
             active: AtomicUsize::new(0),
             // Scale helpers with available CPUs, with at least one for I/O
-            // overlap. Cap explicit prefetch at eight helpers / 32 MiB ahead.
+            // overlap. Eight helpers can advise up to 64 MiB on NFS.
             limit: (std::thread::available_parallelism().map_or(1, usize::from) / 2).clamp(1, 8),
         })
     })
 }
 
 struct Window {
+    nfs: bool,
     source: Arc<File>,
     copied: u64,
     offset: u64,
     end: u64,
+}
+
+impl Window {
+    fn next_advice(&mut self) -> Option<(Arc<File>, u64, u64)> {
+        self.offset = self.offset.max(self.copied);
+        // One reader can leave a fast, distant NFS mount idle. Keep a
+        // second window in flight. Larger files use this reader only
+        // when there is too little memory for parallel ranges.
+        let ahead = if self.nfs && self.end <= NFS_PARALLEL_THRESHOLD {
+            2 * LOOKAHEAD
+        } else {
+            LOOKAHEAD
+        };
+        let end = self.end.min(self.copied.saturating_add(ahead));
+        let remaining = end.saturating_sub(self.offset);
+        if remaining == 0 || (remaining < ADVICE_BYTES && end < self.end) {
+            return None;
+        }
+        let ask = advice_len(self.nfs, self.offset, remaining);
+        let request = (self.source.clone(), self.offset, ask);
+        self.offset += ADVICE_BYTES.min(remaining);
+        Some(request)
+    }
+}
+
+// An aligned request lets NFS combine pages in a larger READ. Still step
+// by 128 KiB so a smaller mount or kernel limit leaves no gaps.
+fn advice_len(nfs: bool, offset: u64, remaining: u64) -> u64 {
+    let len = if nfs && offset.is_multiple_of(BLOCK) {
+        BLOCK
+    } else if nfs && offset.is_multiple_of(4 * ADVICE_BYTES) {
+        4 * ADVICE_BYTES
+    } else if nfs && offset.is_multiple_of(2 * ADVICE_BYTES) {
+        2 * ADVICE_BYTES
+    } else {
+        ADVICE_BYTES
+    };
+    remaining.min(len)
 }
 
 #[derive(Default)]
@@ -123,19 +164,7 @@ impl Worker {
                     if state.stopped {
                         break;
                     }
-                    let request = state.window.as_mut().and_then(|window| {
-                        window.offset = window.offset.max(window.copied);
-                        let end = window.end.min(window.copied.saturating_add(LOOKAHEAD));
-                        // Linux can cap WILLNEED at 128 KiB on some devices.
-                        // Step by that size to cover the whole lookahead window.
-                        let len = ADVICE_BYTES.min(end.saturating_sub(window.offset));
-                        if len == 0 || (len < ADVICE_BYTES && end < window.end) {
-                            return None;
-                        }
-                        let request = (window.source.clone(), window.offset, len);
-                        window.offset += len;
-                        Some(request)
-                    });
+                    let request = state.window.as_mut().and_then(Window::next_advice);
                     let Some((source, offset, len)) = request else {
                         state.waiting = true;
                         state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -167,12 +196,13 @@ impl Worker {
         })
     }
 
-    fn begin(&self, source: File, copied: u64, end: u64) {
+    fn begin(&self, source: File, copied: u64, end: u64, nfs: bool) {
         let (lock, wake) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(debug_assertions)]
         debug_assert!(state.window.is_none() && !state.in_flight);
         state.window = Some(Window {
+            nfs,
             source: Arc::new(source),
             copied,
             offset: copied,
@@ -442,6 +472,10 @@ impl PreparedRange<'_> {
         !self.active && !self.attempted
     }
     pub(crate) fn advance(&mut self, copied: u64, should_prepare: bool) {
+        self.advance_copy(copied, should_prepare, false);
+    }
+
+    pub(crate) fn advance_copy(&mut self, copied: u64, should_prepare: bool, nfs: bool) {
         if copied < self.range.start || copied >= self.range.end || self.range.end > i64::MAX as u64
         {
             return;
@@ -473,7 +507,7 @@ impl PreparedRange<'_> {
         let Ok(worker) = Worker::start(permit, self.preparation.helper_observation.clone()) else {
             return;
         };
-        worker.begin(source, copied, self.range.end);
+        worker.begin(source, copied, self.range.end, nfs);
         #[cfg(debug_assertions)]
         if std::env::var_os("SYQ_TEST_READ_AHEAD_FIRST_ADVICE").is_some() {
             worker.wait_for_first_advice(copied);
@@ -718,6 +752,57 @@ mod tests {
     }
 
     #[test]
+    fn nfs_advice_follows_alignment_and_stays_within_the_window() {
+        let step = ADVICE_BYTES;
+        for (i, units) in [8, 1, 2, 1, 4, 1, 2, 1].into_iter().enumerate() {
+            let offset = BLOCK + i as u64 * step;
+            assert_eq!(advice_len(true, offset, LOOKAHEAD), units * step);
+            assert_eq!(advice_len(false, offset, LOOKAHEAD), step);
+            assert_eq!(advice_len(true, offset, step - 1), step - 1);
+        }
+        assert_eq!(advice_len(true, BLOCK + 1, LOOKAHEAD), step);
+        assert_eq!(advice_len(true, BLOCK, step + 1), step + 1);
+    }
+
+    #[test]
+    fn nfs_read_ahead_stops_at_the_window_and_file_end() {
+        let start = BLOCK;
+        let size = NFS_PARALLEL_THRESHOLD;
+        let step = ADVICE_BYTES;
+        let source = Arc::new(tempfile::tempfile().unwrap());
+        for (nfs, end, ahead) in [
+            (false, size, LOOKAHEAD),
+            (true, size, 2 * LOOKAHEAD),
+            (true, size + 1, LOOKAHEAD),
+        ] {
+            let mut window = Window {
+                nfs,
+                source: source.clone(),
+                copied: start,
+                offset: 0,
+                end,
+            };
+            for expected in (start..start + ahead).step_by(step as usize) {
+                let (_, offset, len) = window.next_advice().unwrap();
+                assert_eq!(offset, expected);
+                assert!(len >= step && offset + len <= start + ahead);
+                if offset == start {
+                    assert_eq!(len, if nfs { BLOCK } else { step });
+                }
+            }
+            window.copied += step / 2;
+            assert!(window.next_advice().is_none());
+            window.copied += step / 2;
+            let (_, offset, len) = window.next_advice().unwrap();
+            assert_eq!((offset, len), (start + ahead, step));
+            window.copied = end - step / 2;
+            let (_, offset, len) = window.next_advice().unwrap();
+            assert_eq!((offset, len), (end - step / 2, step / 2));
+            assert!(window.next_advice().is_none());
+        }
+    }
+
+    #[test]
     fn advice_covers_the_window_and_stream_end_fences_work_and_releases_the_permit() {
         use std::sync::mpsc;
         use std::time::Duration;
@@ -736,7 +821,7 @@ mod tests {
         let start = 4096;
         let tail = ADVICE_BYTES / 2;
         let end = start + LOOKAHEAD + tail;
-        worker.begin(tempfile::tempfile().unwrap(), start, end);
+        worker.begin(tempfile::tempfile().unwrap(), start, end, false);
         for off in (start..start + LOOKAHEAD).step_by(ADVICE_BYTES as usize) {
             assert_eq!(
                 requests.recv_timeout(Duration::from_secs(5)).unwrap(),

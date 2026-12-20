@@ -105,6 +105,59 @@ fn cross_fs_copy_selects_medium_files_in_mixed_trees() {
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
+fn nfs_tree_reads_keep_ranges_for_single_files_and_explicit_parallelism() {
+    let t = Tmp::new();
+    let data = prng((4 << 20) + 1, 23);
+    let other = prng((4 << 20) + 1, 29);
+    write(&t.path("src/file"), &data);
+    let modes: &[(&str, &[&str], u64)] = &[
+        ("single", &[], 0),
+        ("auto", &[], 2),
+        ("one", &["--performance-tuning=workers=1"], 2),
+        ("several", &["--performance-tuning=workers=2"], 0),
+        ("inplace", &["--in-place=new"], 0),
+        ("sync", &[], 0),
+    ];
+    for &(dst, args, whole) in modes {
+        if dst == "auto" {
+            write(&t.path("src/other"), &other);
+        }
+        let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+        copy.args([
+            "cp",
+            "--no-progress",
+            "--srcs-in",
+            &t.s("src"),
+            "--into",
+            &t.s(dst),
+        ])
+        .args(args)
+        .env("SYQ_DEBUG", "1")
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+        .env("SYQ_TEST_COPY_LOCAL_EXDEV", "1")
+        .env("SYQ_TEST_COPY_LOCAL_FS", "local")
+        .env("SYQ_TEST_COPY_LOCAL_SOURCE_NFS", "1");
+        if dst == "sync" {
+            copy.env("SYQ_TEST_COPY_LOCAL_NFS_SYNC", "1");
+        }
+        let out = copy.run().unwrap();
+        assert_output_ok(&out);
+        let observed = tuning_observed(&out);
+        assert_eq!(observed["local_whole_files"], whole, "{dst}: {observed}");
+        assert_eq!(
+            observed["range_requests"].as_u64().unwrap() > 0,
+            whole == 0,
+            "{dst}: {observed}"
+        );
+        assert_eq!(read(&t.path(&format!("{dst}/file"))), data);
+        if dst != "single" {
+            assert_eq!(read(&t.path(&format!("{dst}/other"))), other);
+        }
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
 fn single_tmpfs_source_uses_one_writer_only_for_eligible_xfs_copies() {
     let t = Tmp::new();
     let data = prng((4 << 20) + 1, 21);
