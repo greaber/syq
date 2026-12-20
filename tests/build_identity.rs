@@ -103,8 +103,8 @@ fn packaged_provenance_and_helper_selection() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("SYQ_BUILD_IDENTITY=v0.6.0\n"));
     assert!(text.contains("SYQ_IS_RELEASE_BUILD=1\n"));
-    let previous = "v0.12.0";
-    let version = "0.12.0";
+    let previous = include_str!("../src/incompatible-release.txt").trim();
+    let version = previous.strip_prefix('v').unwrap();
     let source = run(version, None, false);
     assert!(source.status.success());
     let text = String::from_utf8(source.stdout).unwrap();
@@ -131,6 +131,12 @@ fn packaged_provenance_and_helper_selection() {
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("must match the source package version")
     );
+    for bad_tag in [version, "v", "v0.12.0 extra", "v0.12.00"] {
+        fs::write(package.join("src/incompatible-release.txt"), bad_tag).unwrap();
+        let output = run(version, None, true);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("expected one vX.Y.Z tag"));
+    }
 }
 
 #[test]
@@ -152,11 +158,14 @@ fn optimized_source_builds_keep_their_own_helper_identity() {
         .capture_output()
         .unwrap()
     };
-    for revision in ["8f63efabc456", "source.1289ed012345"] {
+    for revision in ["8f63efabc456", "8F63EFABC456", "source.1289ed012345"] {
         let output = run(revision);
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
-        assert!(text.contains(&format!("SYQ_BUILD_IDENTITY=v0.12.0+dev.{revision}\n")));
+        assert!(text.contains(&format!(
+            "SYQ_BUILD_IDENTITY=v0.12.0+dev.{}\n",
+            revision.to_ascii_lowercase()
+        )));
         assert!(text.contains("SYQ_RELEASE_HELPERS=0\n"));
         assert!(text.contains("SYQ_IS_RELEASE_BUILD=0\n"));
     }

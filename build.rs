@@ -66,8 +66,18 @@ pub(crate) fn main() {
     if release_helpers {
         let incompatible = fs::read_to_string("src/incompatible-release.txt")
             .expect("read the release that requires its original sources");
+        let incompatible = incompatible.trim();
         assert!(
-            release_identity != incompatible.trim(),
+            incompatible.strip_prefix('v').is_some_and(|tag| {
+                tag.split('.').count() == 3
+                    && tag
+                        .split('.')
+                        .all(|part| part.parse::<u64>().is_ok_and(|n| n.to_string() == part))
+            }),
+            "expected one vX.Y.Z tag in src/incompatible-release.txt"
+        );
+        assert!(
+            release_identity != incompatible,
             "these sources cannot use {release_identity} helpers. Build the same source on both machines with SYQ_HELPER_RELEASE and SYQ_RELEASE_BUILD unset, or use the published release on both."
         );
     }
@@ -169,7 +179,7 @@ fn nix_revision() -> Option<String> {
         hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid Nix source revision"
     );
-    Some(revision)
+    Some(revision.to_ascii_lowercase())
 }
 
 /// Cargo puts the source commit in every registry package. Prefer that value
