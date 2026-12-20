@@ -9,13 +9,6 @@ pub const fn build() -> &'static str {
     env!("SYQ_BUILD_IDENTITY")
 }
 
-/// A build explicitly claiming the v0.12.0 wire identity must still speak
-/// its protocol, without capacity replies, compact batch reads or
-/// resumable streams for new files, or deferral of ordinary plan lookups.
-pub(crate) fn supports_capacity() -> bool {
-    build() != "v0.12.0"
-}
-
 /// The version `--version` and the results stream report: a release's
 /// package version, and otherwise the build identity without its `v`, so
 /// that a development build, say `0.7.1+dev.0123456789ab`, is not mistaken
@@ -54,8 +47,8 @@ pub fn require_release_helpers() -> Result<()> {
         return Ok(());
     }
     bail!(
-        "official helper downloads require a release-compatible build (this build is {}); rebuild with SYQ_HELPER_RELEASE=v{}",
-        build(), env!("CARGO_PKG_VERSION")
+        "official helper downloads require a release-compatible build (this build is {}). Use matching source builds or install the same release on both machines.",
+        build()
     )
 }
 

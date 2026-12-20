@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Check Nix dependency reuse and invalidation without compiling the product."""
+"""Check Nix dependency reuse and build identities without compiling the product."""
+import json
 import pathlib
 import shutil
 import subprocess
@@ -9,11 +10,16 @@ import tomllib
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
-def output(tree, package):
-    return subprocess.check_output([
+def output(tree, package, expression="p: p.outPath"):
+    return json.loads(subprocess.check_output([
         "nix", "--extra-experimental-features", "nix-command flakes", "eval",
-        "--no-update-lock-file", "--raw", f"path:{tree}#{package}.outPath",
-    ], text=True).strip()
+        "--no-update-lock-file", "--json", "--apply", expression, f"path:{tree}#{package}",
+    ]))
+
+
+def binary(tree):
+    return output(tree, "release",
+                  "p: [ p.outPath (p.SYQ_NIX_REVISION or null) (p.SYQ_RELEASE_BUILD or null) ]")
 
 
 with tempfile.TemporaryDirectory(prefix="syq-release-cache-") as tmp:
@@ -26,17 +32,24 @@ with tempfile.TemporaryDirectory(prefix="syq-release-cache-") as tmp:
         else:
             shutil.copyfile(source, tree / name)
     deps = output(tree, "release-deps")
-    release = output(tree, "release")
+    release, revision, official = binary(tree)
     source = tree / "src/main.rs"
     source.write_text(source.read_text() + "\n// Dependency-cache fixture.\n")
     assert output(tree, "release-deps") == deps, "source edit invalidated dependencies"
-    source_release = output(tree, "release")
+    source_release, edited_revision, edited_official = binary(tree)
     assert source_release != release, "source edit reused the final binary"
 
     manifest = tree / "Cargo.toml"
     parsed = tomllib.loads(manifest.read_text())
     pkg_version = parsed["package"]["version"]
     old = pkg_version if isinstance(pkg_version, str) else parsed["workspace"]["package"]["version"]
+    if f"v{old}" == (tree / "src/incompatible-release.txt").read_text().strip():
+        assert official is None and edited_official is None
+        assert revision.startswith("source.") and edited_revision.startswith("source.")
+        assert revision != edited_revision, "source edit reused the snapshot identity"
+    else:
+        assert official == edited_official == "1"
+        assert revision is None and edited_revision is None
     manifest_text = manifest.read_text()
     ws_before = f'[workspace.package]\nversion = "{old}"'
     assert manifest_text.count(ws_before) == 1
@@ -56,8 +69,9 @@ with tempfile.TemporaryDirectory(prefix="syq-release-cache-") as tmp:
         lock_text = lock_text.replace(before, f'name = "{crate}"\nversion = "99.0.0"')
     lock_path.write_text(lock_text)
     assert output(tree, "release-deps") == deps, "version bump invalidated dependencies"
-    changed_release = output(tree, "release")
+    changed_release, changed_revision, changed_official = binary(tree)
     assert changed_release != source_release, "version bump reused the final binary"
+    assert changed_revision is None and changed_official == "1"
 
     manifest.write_text(manifest.read_text().replace('bytes = "1"',
                         'bytes = { version = "1", features = ["serde"] }'))

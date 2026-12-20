@@ -376,11 +376,12 @@ version. Record the exact tag object, target commit, failed workflow, and every
 destination checked whenever deciding which side of this boundary an attempt
 is on.
 
-The release workflow sets `SYQ_RELEASE_BUILD=1`, which makes each platform
-binary report the tag (for example `v0.2.0`) as its build identity. Ordinary
-source builds instead include their Git revision and cannot populate the
-managed remote-helper cache. Release manifests and binaries use the release tag
-as their sole release identity.
+Once the workspace version advances beyond the incompatible release named in
+`src/incompatible-release.txt`, the Nix release build sets
+`SYQ_RELEASE_BUILD=1` and each platform reports the new tag as its build
+identity. Until then the same recipe builds an optimized source binary for
+use with matching helpers. Release manifests and published binaries continue
+to use the release tag as their sole release identity.
 
 Release builds cache compiled Rust dependencies separately from the executable.
 The cache key is the Nix dependency output identity, including the platform,

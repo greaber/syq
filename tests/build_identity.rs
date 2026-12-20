@@ -36,14 +36,20 @@ fn packaged_provenance_and_helper_selection() {
         r#"{"git":{"sha1":"4555debc2350354450596cdeeb156bf01936b94f"}}"#,
     )
     .unwrap();
-    let run = |release: Option<&str>, official: bool| {
+    fs::create_dir(package.join("src")).unwrap();
+    fs::write(
+        package.join("src/incompatible-release.txt"),
+        include_str!("../src/incompatible-release.txt"),
+    )
+    .unwrap();
+    let run = |version: &str, release: Option<&str>, official: bool| {
         let mut command = Command::new(std::env::current_exe().unwrap());
         isolated_git_config(&mut command)
             .args(["--exact", "emit_build_script", "--nocapture"])
             .current_dir(&package)
             .env("SYQ_BUILD_SCRIPT_TEST", "1")
             .env("CARGO_MANIFEST_DIR", &package)
-            .env("CARGO_PKG_VERSION", "0.6.0")
+            .env("CARGO_PKG_VERSION", version)
             .env_remove("SYQ_HELPER_RELEASE")
             .env("SYQ_RELEASE_BUILD", if official { "1" } else { "0" });
         if let Some(release) = release {
@@ -76,7 +82,7 @@ fn packaged_provenance_and_helper_selection() {
                 .success());
             fs::write(root.path().join("unrelated"), "unrelated edits").unwrap();
         }
-        let output = run(None, false);
+        let output = run("0.6.0", None, false);
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(
@@ -86,22 +92,85 @@ fn packaged_provenance_and_helper_selection() {
         assert!(!text.contains(".dirty."), "{text}");
         assert!(text.contains("SYQ_RELEASE_HELPERS=0\n"));
     }
-    let output = run(Some("v0.6.0"), false);
+    let output = run("0.6.0", Some("v0.6.0"), false);
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("SYQ_BUILD_IDENTITY=v0.6.0\n"), "{text}");
     assert!(text.contains("SYQ_RELEASE_HELPERS=1\n"));
     assert!(text.contains("SYQ_IS_RELEASE_BUILD=0\n"));
-    let output = run(None, true);
+    let output = run("0.6.0", None, true);
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("SYQ_BUILD_IDENTITY=v0.6.0\n"));
     assert!(text.contains("SYQ_IS_RELEASE_BUILD=1\n"));
-    let output = run(Some("v0.5.2"), false);
+    let previous = include_str!("../src/incompatible-release.txt").trim();
+    assert_eq!(previous, "v0.12.0");
+    let version = previous.strip_prefix('v').unwrap();
+    let source = run(version, None, false);
+    assert!(source.status.success());
+    let text = String::from_utf8(source.stdout).unwrap();
+    assert!(text.contains(&format!("SYQ_BUILD_IDENTITY={previous}+dev.4555debc2350\n")));
+    assert!(text.contains("SYQ_RELEASE_HELPERS=0\n"));
+    assert!(text.contains("SYQ_IS_RELEASE_BUILD=0\n"));
+    for (release, official) in [
+        (Some(previous), false),
+        (None, true),
+        (Some(previous), true),
+    ] {
+        let output = run(version, release, official);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("these sources cannot use {previous} helpers")));
+    }
+    let next = run("99.0.0", None, true);
+    assert!(next.status.success());
+    let text = String::from_utf8(next.stdout).unwrap();
+    assert!(text.contains("SYQ_BUILD_IDENTITY=v99.0.0\n"));
+    assert!(text.contains("SYQ_IS_RELEASE_BUILD=1\n"));
+    let output = run("0.6.0", Some("v0.5.2"), false);
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("must match the source package version")
     );
+    for bad_tag in [version, "v", "v0.12.0 extra", "v0.12.00"] {
+        fs::write(package.join("src/incompatible-release.txt"), bad_tag).unwrap();
+        let output = run(version, None, true);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("expected one vX.Y.Z tag"));
+    }
+}
+
+#[test]
+fn optimized_source_builds_keep_their_own_helper_identity() {
+    let source = test_support::tempdir().unwrap();
+    let run = |revision: &str| {
+        isolated_git_config(&mut std::process::Command::new(
+            std::env::current_exe().unwrap(),
+        ))
+        .args(["--exact", "emit_build_script", "--nocapture"])
+        .current_dir(source.path())
+        .env("SYQ_BUILD_SCRIPT_TEST", "1")
+        .env("CARGO_MANIFEST_DIR", source.path())
+        .env("CARGO_PKG_VERSION", "0.12.0")
+        .env("GIT_CEILING_DIRECTORIES", source.path().parent().unwrap())
+        .env_remove("SYQ_HELPER_RELEASE")
+        .env_remove("SYQ_RELEASE_BUILD")
+        .env("SYQ_NIX_REVISION", revision)
+        .capture_output()
+        .unwrap()
+    };
+    for revision in ["8f63efabc456", "8F63EFABC456", "source.1289ed012345"] {
+        let output = run(revision);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(&format!(
+            "SYQ_BUILD_IDENTITY=v0.12.0+dev.{}\n",
+            revision.to_ascii_lowercase()
+        )));
+        assert!(text.contains("SYQ_RELEASE_HELPERS=0\n"));
+        assert!(text.contains("SYQ_IS_RELEASE_BUILD=0\n"));
+    }
+    assert!(!run("v0.12.0").status.success());
 }
 
 #[test]
@@ -119,6 +188,7 @@ fn watched_inputs_exist_outside_packages_and_nonce_builds() {
             .env("CARGO_MANIFEST_DIR", &package)
             .env("CARGO_PKG_VERSION", "0.6.0")
             .env("GIT_CEILING_DIRECTORIES", root.path())
+            .env_remove("SYQ_NIX_REVISION")
             .env_remove("SYQ_HELPER_RELEASE")
             .env_remove("SYQ_RELEASE_BUILD")
             .capture_output()
@@ -265,6 +335,7 @@ fn binary_inputs_are_watched_and_hashed_while_non_binary_edits_are_ignored() {
             .env("CARGO_MANIFEST_DIR", &package)
             .env("CARGO_PKG_VERSION", "0.6.0")
             .env("GIT_CEILING_DIRECTORIES", root.path())
+            .env_remove("SYQ_NIX_REVISION")
             .env_remove("SYQ_HELPER_RELEASE")
             .env_remove("SYQ_RELEASE_BUILD")
             .capture_output()

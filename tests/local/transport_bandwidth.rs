@@ -90,7 +90,7 @@ fn the_transport_charges_new_file_streams_in_both_directions() {
             assert!(paced_bytes(&t) >= data.len(), "mode={mode} pull={pull}");
             assert_eq!(
                 tuning_observed(&out)["streamed_patches"],
-                u64::from(env!("SYQ_BUILD_IDENTITY") != "v0.12.0"),
+                1,
                 "mode={mode} pull={pull}: {out:?}"
             );
         }

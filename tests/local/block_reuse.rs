@@ -2256,12 +2256,6 @@ fn fresh_leader_does_not_force_individual_comparisons_of_neighbours() {
     }
 }
 
-// Source builds may deliberately speak the released helper protocol.
-// It sends new files up to 4 MiB whole, and larger ones in ranges.
-fn new_file_streams_supported() -> bool {
-    env!("SYQ_BUILD_IDENTITY") != "v0.12.0"
-}
-
 /// A remote copy with automatic request and worker settings. Limit the
 /// number of workers so the same connection can take several files.
 fn automatic_new_files(t: &Tmp, pull: bool, tcp: bool) -> Command {
@@ -2325,19 +2319,11 @@ fn automatic_new_files_use_one_pipeline_across_the_request_boundary() {
         let out = automatic_new_files(&t, pull, tcp).run().unwrap();
         assert_output_ok(&out);
         let observed = tuning_observed(&out);
-        if new_file_streams_supported() {
-            assert_eq!(
-                observed["streamed_patches"], 5,
-                "pull={pull} tcp={tcp} {observed}"
-            );
-            assert_eq!(observed["range_requests"], 0, "{observed}");
-        } else {
-            assert_eq!(observed["streamed_patches"], 0, "{observed}");
-            assert!(
-                observed["range_requests"].as_u64().unwrap() > 0,
-                "{observed}"
-            );
-        }
+        assert_eq!(
+            observed["streamed_patches"], 5,
+            "pull={pull} tcp={tcp} {observed}"
+        );
+        assert_eq!(observed["range_requests"], 0, "{observed}");
         assert_eq!(stats_bytes(&out, "bytes transferred"), bytes);
         for name in listing(&t.path("src")) {
             assert_eq!(
@@ -2359,12 +2345,6 @@ fn automatic_new_files_resume_earlier_partials_on_ssh_and_tcp() {
         (true, true, (4 << 20) - 1),
     ] {
         let t = Tmp::new();
-        let len = if new_file_streams_supported() {
-            len
-        } else {
-            // The legacy path discovers partials above its whole-file limit.
-            len.max((4 << 20) + 1)
-        };
         let data = prng(len, 6752);
         write(&t.path("src/file"), &data);
         let partial = interrupted_partial(
@@ -2404,11 +2384,9 @@ fn a_new_file_disconnect_reuses_the_received_prefix() {
     let data = prng((8 << 20) + 17, 6753);
     write(&t.path("src/file"), &data);
     let marker = t.path("dropped");
-    let (request, count) = if new_file_streams_supported() {
+    let (request, count) = {
         // Four pieces leave the first default block available for reuse.
         ("patch-data", "4")
-    } else {
-        ("write", "1")
     };
     let out = automatic_new_files(&t, false, true)
         .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
@@ -2419,17 +2397,11 @@ fn a_new_file_disconnect_reuses_the_received_prefix() {
     assert_output_ok(&out);
     assert!(marker.exists(), "{}", stderr_of(&out));
     assert_eq!(read(&t.path("dst/file")), data);
-    if new_file_streams_supported() {
-        assert!(
-            stats_bytes(&out, "bytes unchanged or reused") >= 4 << 20,
-            "{}",
-            stderr_of(&out)
-        );
-    } else {
-        // v0.12.0 retries the outstanding range, without a new comparison.
-        assert_eq!(stats_bytes(&out, "bytes unchanged or reused"), 0);
-        assert_eq!(stats_bytes(&out, "bytes transferred"), data.len() as u64);
-    }
+    assert!(
+        stats_bytes(&out, "bytes unchanged or reused") >= 4 << 20,
+        "{}",
+        stderr_of(&out)
+    );
     assert!(partial_files(&t.path("dst")).is_empty());
 }
 
@@ -2443,14 +2415,7 @@ fn a_new_file_download_recovers_when_its_source_connection_drops() {
         let marker = t.path("dropped");
         let out = automatic_new_files(&t, true, tcp)
             .env("SYQ_TEST_DROP_AFTER_REQUEST", "read")
-            .env(
-                "SYQ_TEST_DROP_AFTER_N_REQUESTS",
-                if new_file_streams_supported() {
-                    "6"
-                } else {
-                    "1"
-                },
-            )
+            .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "6")
             .env("SYQ_TEST_DROP_MARKER", &marker)
             .run()
             .unwrap();
@@ -2469,11 +2434,7 @@ fn a_new_file_abandons_a_changed_source_before_publication() {
     write(&t.path("src/file"), &original);
     let ready = t.path("checked");
     let continuation = t.path("continue");
-    let barrier = if new_file_streams_supported() {
-        "SYQ_TEST_PATCH_STREAM_RECHECK"
-    } else {
-        "SYQ_TEST_SOURCE_RECHECK"
-    };
+    let barrier = "SYQ_TEST_PATCH_STREAM_RECHECK";
     let mut child = automatic_new_files(&t, false, true)
         .env(format!("{barrier}_READY_FILE"), &ready)
         .env(format!("{barrier}_CONTINUE_FILE"), &continuation)
@@ -2504,11 +2465,7 @@ fn a_new_file_keeps_its_creation_mode_when_a_destination_appears() {
     fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
     let ready = t.path("ready");
     let continuation = t.path("continue");
-    let barrier = if new_file_streams_supported() {
-        "SYQ_TEST_PATCH_STREAM_END"
-    } else {
-        "SYQ_TEST_SOURCE_RECHECK"
-    };
+    let barrier = "SYQ_TEST_PATCH_STREAM_END";
     // Without -p, the planner's scan decides between creation and replacement.
     let mut child = remote_new_files(&t, false, true, "-r")
         .env(format!("{barrier}_READY_FILE"), &ready)

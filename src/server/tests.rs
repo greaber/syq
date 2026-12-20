@@ -183,9 +183,7 @@ fn ordinary_destination_replies_defer_only_when_the_encoded_list_will_not_fit() 
     };
     writer.write_reply(plan(long_link_entries(1800))).unwrap();
     let entries = long_link_entries(2304);
-    if crate::identity::supports_capacity() {
-        writer.write_reply(plan(entries.clone())).unwrap();
-    }
+    writer.write_reply(plan(entries.clone())).unwrap();
     // A reply to another request can be ahead of the follow-up stats.
     writer.write_reply(Response::Stats(vec![None])).unwrap();
     let mut stats = entries.iter().cloned().map(Some).collect::<Vec<_>>();
@@ -196,9 +194,7 @@ fn ordinary_destination_replies_defer_only_when_the_encoded_list_will_not_fit() 
     let mut reader = FrameReader::new(data.as_slice());
     let mut read = || reader.read_msg::<Response>().unwrap();
     assert!(matches!(read(), Response::BatchPlan { others: Some(v), .. } if v.len() == 1800));
-    if crate::identity::supports_capacity() {
-        assert!(matches!(read(), Response::BatchPlanDeferred));
-    }
+    assert!(matches!(read(), Response::BatchPlanDeferred));
     assert!(matches!(read(), Response::Stats(v) if matches!(v.as_slice(), [None])));
     let Response::StatsMore(mut first) = read() else {
         panic!("expected first stats")

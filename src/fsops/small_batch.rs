@@ -4959,11 +4959,7 @@ mod tests {
             assert!(matches!(reply, Response::Ok), "{reply:?}");
             let paths = sidecars(directory);
             assert_eq!(paths.len(), 1);
-            let reserved_len = if crate::identity::supports_capacity() {
-                0
-            } else {
-                len
-            };
+            let reserved_len = 0;
             assert_eq!(fs::metadata(&paths[0]).unwrap().len(), reserved_len);
             ops.abandon_patch_stream();
             assert!(sidecars(directory).is_empty());
@@ -4972,9 +4968,6 @@ mod tests {
 
     #[test]
     fn a_new_file_retry_can_outlive_its_original_connection() {
-        if !crate::identity::supports_capacity() {
-            return;
-        }
         let minimum = RESUMABLE_PARTIAL_MIN as usize;
         let data = vec![47; minimum * 2];
         for received in [0, minimum] {
@@ -5124,7 +5117,7 @@ mod tests {
             assert_eq!(paths.len(), 1);
             // The released protocol treats zero as a plain batch number.
             // That stage can be pre-sized, but never retained on disconnect.
-            let resumable = batch == NEW_FILE_STREAM && crate::identity::supports_capacity();
+            let resumable = batch == NEW_FILE_STREAM;
             let keep = keep && resumable;
             let stored = fs::read(&paths[0]).unwrap();
             assert!(stored.starts_with(prefix), "{case}");

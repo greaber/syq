@@ -888,7 +888,7 @@ fn run_restricted(checker: Checker, watch: crate::restricted::RevocationWatch) -
     // This process belongs to the verified copy. The sandbox deliberately
     // excludes procfs and cgroup files, so retain just the numeric limits
     // before applying it. No descriptor or extra permission is needed.
-    let capacity = crate::identity::supports_capacity().then(crate::resources::Capacity::current);
+    let capacity = Some(crate::resources::Capacity::current());
     let sandbox_status = crate::sandbox::apply_restricted_receiver(
         &checker,
         bound_workers
@@ -1968,14 +1968,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 }
                 // Hello may have been sent long ago for a spare SSH session.
                 // Sample once for this control, after a successful setup,
-                // never for each data worker. A source build explicitly
-                // claiming v0.12.0 still owes that release the old reply.
+                // never for each data worker.
                 // A local receiver shares the coordinator's limits.
                 let resp = if is_control
                     && !loopback_only
                     && matches!(other, Request::ConfigureTransferHashing(_))
                     && matches!(resp, Response::Ok)
-                    && crate::identity::supports_capacity()
                 {
                     let capacity = *capacity.get_or_insert_with(|| {
                         let limits = crate::resources::Capacity::current();
@@ -2524,11 +2522,7 @@ impl<W: Write> ObservedWriter<W> {
                 Response::StatsMore,
                 Response::Stats,
             ),
-            // v0.12.0 accepts deferral only for rich lookups, which the
-            // receiver already handles during metadata capture.
-            Response::BatchPlan { .. }
-                if crate::identity::supports_capacity() && response.oversized_metadata()? =>
-            {
+            Response::BatchPlan { .. } if response.oversized_metadata()? => {
                 self.write_owned(Response::BatchPlanDeferred)
             }
             _ => self.write_owned(response),

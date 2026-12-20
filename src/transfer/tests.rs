@@ -3166,9 +3166,6 @@ fn remote_batches_keep_partly_filled_groups_in_flight_within_one_batch() {
 #[test]
 fn a_new_file_reports_a_failed_publication_without_retrying_it() {
     use std::os::unix::fs::MetadataExt;
-    if !crate::identity::supports_capacity() {
-        return; // A released peer never gets a new-file patch.
-    }
     let temp = crate::test_support::tempdir().unwrap();
     let root = temp.path();
     let source = root.join("source");
@@ -3226,14 +3223,13 @@ fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
     let opts = Arc::get_mut(&mut worker.opts).unwrap();
     opts.block = 4 << 20;
     opts.tuning = Default::default();
-    let enabled = crate::identity::supports_capacity();
     for (size, grouped, fast) in [
         ((1 << 20) - 1, false, true),
-        (1 << 20, enabled, !enabled),
-        (4 << 20, enabled, !enabled),
-        ((4 << 20) + 1, enabled, false),
-        (MAX_PATCH_FILE_BYTES - 1, enabled, false),
-        (MAX_PATCH_FILE_BYTES, enabled, false),
+        (1 << 20, true, false),
+        (4 << 20, true, false),
+        ((4 << 20) + 1, true, false),
+        (MAX_PATCH_FILE_BYTES - 1, true, false),
+        (MAX_PATCH_FILE_BYTES, true, false),
         (MAX_PATCH_FILE_BYTES + 1, false, false),
     ] {
         sched.jobs.lock().unwrap()[idx].entry.size = size;
@@ -3267,9 +3263,6 @@ fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
 #[test]
 fn fresh_download_leaves_large_jobs_for_the_next_worker() {
     use std::os::unix::fs::MetadataExt;
-    if !crate::identity::supports_capacity() {
-        return;
-    }
     for (remote_source, remote_target, existing, expected) in [
         (true, false, 0, 2),
         (true, false, 4, 4),
@@ -6538,13 +6531,7 @@ fn automatic_uploads_limit_ranges_before_the_first_reply() {
     }));
     let mut worker = pipeline_worker(&sched, &src, &dst, true);
     Arc::get_mut(&mut worker.opts).unwrap().block = block;
-    assert_eq!(
-        worker.automatic_upload(),
-        crate::identity::supports_capacity()
-    );
-    if !worker.automatic_upload() {
-        return;
-    }
+    assert!(worker.automatic_upload());
     let peers: Vec<_> = (0..15).map(|_| sched.start_upload()).collect();
     let mut credited = 0;
     worker.transfer_range(&range, &mut credited).unwrap();
@@ -6585,11 +6572,7 @@ fn only_automatic_upload_ranges_get_more_time_for_queued_writes() {
             worker.setup_latency = Some(Default::default());
             worker.range_budget = Some(WorkBudget::ranges(block, ms(250), None));
             assert_eq!(worker.settle_setup_latency(), Some(ms(rtt)));
-            let expected = if automatic && crate::identity::supports_capacity() {
-                upload
-            } else {
-                ordinary
-            };
+            let expected = if automatic { upload } else { ordinary };
             assert_eq!(worker.batch_budget.latency_target(), ms(ordinary));
             assert_eq!(worker.range_budget.unwrap().latency_target(), ms(expected));
         }
@@ -7084,9 +7067,6 @@ fn edited_jobs(
 
 #[test]
 fn automatic_upload_bounds_grouped_edits_with_a_synchronous_reader() {
-    if !crate::identity::supports_capacity() {
-        return;
-    }
     #[derive(Default)]
     struct Traffic {
         inline: usize,
@@ -7972,9 +7952,6 @@ fn an_unreadable_basis_still_allows_compact_in_place_replacement() {
 
 #[test]
 fn a_confirmed_in_place_failure_survives_the_next_stream_disconnect() {
-    if !crate::identity::supports_capacity() {
-        return; // The released protocol sends these in a single inline reply.
-    }
     let temp = crate::test_support::tempdir().unwrap();
     let root = temp.path();
     let files = [
@@ -8066,18 +8043,16 @@ fn compact_in_place_edits_keep_their_comparison_across_the_inline_limit() {
             )
         })
         .collect();
-    if crate::identity::supports_capacity() {
-        // Scattered edits fall into four different default range blocks.
-        // Another comparison at 4 MiB would rewrite all 16 MiB.
-        for fail in [false, true] {
-            cases.push((
-                16 * mib,
-                (0..17)
-                    .map(|i| (15 * i * block)..(15 * i + 1) * block)
-                    .collect(),
-                fail,
-            ));
-        }
+    // Scattered edits fall into four different default range blocks.
+    // Another comparison at 4 MiB would rewrite all 16 MiB.
+    for fail in [false, true] {
+        cases.push((
+            16 * mib,
+            (0..17)
+                .map(|i| (15 * i * block)..(15 * i + 1) * block)
+                .collect(),
+            fail,
+        ));
     }
     for (size, ranges, fail) in cases {
         let temp = crate::test_support::tempdir().unwrap();
@@ -8134,7 +8109,7 @@ fn compact_in_place_edits_keep_their_comparison_across_the_inline_limit() {
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
         assert!(std::fs::read(path).unwrap() == std::fs::read(root.join("source/file")).unwrap());
         let requests = requests.lock().unwrap();
-        let grouped = !crate::identity::supports_capacity() || changed <= mib;
+        let grouped = changed <= mib;
         assert_eq!(
             requests
                 .iter()
@@ -8142,7 +8117,7 @@ fn compact_in_place_edits_keep_their_comparison_across_the_inline_limit() {
             grouped,
             "changed={changed}"
         );
-        let pieces = crate::identity::supports_capacity() && changed > mib;
+        let pieces = changed > mib;
         assert_eq!(
             requests
                 .iter()
@@ -11085,9 +11060,6 @@ fn compact_comparison_bounds_requests_even_at_the_lowest_bandwidth() {
 
 #[test]
 fn automatic_upload_counts_changed_range_writes_separately_from_hashes() {
-    if !crate::identity::supports_capacity() {
-        return;
-    }
     let size = 10 << 20;
     let block = 256 << 10;
     for final_basis in [false, true] {

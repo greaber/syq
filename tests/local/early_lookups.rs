@@ -647,11 +647,7 @@ fn oversized_link_lookup_allows_later_ordinary_batches() {
     // The full second batch needs more than one reply. The earlier and
     // later batches contain only matching regular files. Keep the fixture
     // small by giving each side a single inode for each kind of entry.
-    let mut target = "segment/".repeat(if env!("SYQ_BUILD_IDENTITY") == "v0.12.0" {
-        10
-    } else {
-        300
-    });
+    let mut target = "segment/".repeat(300);
     for side in ["src", "dst"] {
         let dir = t.path(side);
         fs::create_dir(&dir).unwrap();
