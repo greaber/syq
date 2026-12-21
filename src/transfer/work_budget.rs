@@ -42,12 +42,8 @@ impl Default for WorkBudget {
     }
 }
 impl WorkBudget {
-    pub fn batches(slow_reads: bool) -> Self {
-        let mut budget = Self::default();
-        if slow_reads {
-            budget.limit.files = 1;
-        }
-        budget
+    pub fn start_with_one_file(&mut self) {
+        self.limit.files = 1;
     }
 
     pub fn ranges(max_bytes: u64, target: Duration, starting_bytes: Option<u64>) -> Self {
@@ -209,7 +205,8 @@ mod tests {
 
     #[test]
     fn joining_slow_readers_publish_one_file_then_adapt() {
-        let mut budget = WorkBudget::batches(true);
+        let mut budget = WorkBudget::default();
+        budget.start_with_one_file();
         assert_eq!(budget.limit().files, 1);
         let file = WorkSize {
             bytes: 4096,
@@ -219,10 +216,6 @@ mod tests {
         assert_eq!(budget.limit().files, 1);
         budget.observe(file, Duration::from_millis(10));
         assert_eq!(budget.limit().files, 4);
-        assert_eq!(
-            WorkBudget::batches(false).limit(),
-            WorkBudget::default().limit()
-        );
     }
 
     #[test]

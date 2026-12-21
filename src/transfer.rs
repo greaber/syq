@@ -439,6 +439,16 @@ fn shares_ssh_login(opts: &Opts, jobs: &crate::sched::Jobs, idx: usize) -> bool 
         && (!opts.inplace || job.inplace)
 }
 
+fn has_batch_replacement(jobs: &crate::sched::Jobs, from: usize) -> bool {
+    (from..jobs.len()).any(|idx| {
+        !jobs[idx].inplace
+            && !jobs[idx].compare_per_file
+            && jobs
+                .destination(idx)
+                .is_some_and(|entry| entry.kind() == Kind::File)
+    })
+}
+
 pub struct Opts {
     pub expressions: crate::expression::Policy,
     pub hash_policy: crate::hashing::HashPolicy,
@@ -3837,7 +3847,7 @@ fn run_transfer(
                         benchmark: Default::default(),
                         cached_clone_staging: false,
                         fast_batch_files,
-                        batch_budget: WorkBudget::batches(sched.slow_batch_reads()),
+                        batch_budget: WorkBudget::default(),
                         range_budget: None,
                         setup_latency: None,
                         comparison: Default::default(),
@@ -5391,6 +5401,10 @@ fn run_transfer(
         && opts.same_host
         && !fresh_destination
         && !network_destination
+        && opts.trusts_size_and_time()
+        && !opts.reuses_blocks()
+        && !opts.protects_existing_contents()
+        && !opts.snapshots.enabled()
         && bwlimit.is_none()
         && args.transfer.tuning_options.is_none();
     let streaming_refine = transport_setup.as_ref().and_then(|(_, refine)| *refine);
@@ -5487,8 +5501,7 @@ fn run_transfer(
             let jobs = sched.jobs.lock().unwrap();
             let checked = streaming_checked_jobs.get();
             if local_update && !streaming_replacement.get() {
-                streaming_replacement
-                    .set((checked..jobs.len()).any(|idx| jobs.destination(idx).is_some()));
+                streaming_replacement.set(has_batch_replacement(&jobs, checked));
             }
             // Only the jobs queued since: every directory request can call this.
             streaming_all_batched.set(
@@ -5541,7 +5554,7 @@ fn run_transfer(
                 if streaming_all_shareable.get() {
                     share_ssh_logins(true);
                 }
-                if batch_update {
+                if local_update && all_batched {
                     sched.set_batch_start(streaming_connections);
                 }
                 spawn_workers(initial, streaming_refine, streaming_profile);
@@ -5951,6 +5964,8 @@ fn run_transfer(
                     let jobs = sched.jobs.lock().unwrap();
                     if local_update
                         && (!streaming_all_batched.get()
+                            || (!streaming_replacement.get()
+                                && !has_batch_replacement(&jobs, streaming_checked_jobs.get()))
                             || (streaming_checked_jobs.get()..jobs.len())
                                 .any(|idx| jobs[idx].entry.size > streaming_batch_limit))
                     {

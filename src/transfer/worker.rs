@@ -324,6 +324,7 @@ impl Worker {
     }
 
     pub(super) fn run_inner(&mut self) -> Result<()> {
+        let mut first_item = true;
         loop {
             if !self.gate.allowed(self.id) {
                 // A parked worker keeps no publication waiting, nor a range
@@ -374,6 +375,9 @@ impl Worker {
             };
             if matches!(item, Item::Exit) {
                 return Ok(());
+            }
+            if std::mem::take(&mut first_item) && self.sched.slow_batch_reads() {
+                self.batch_budget.start_with_one_file();
             }
             if self.job_access.is_none() {
                 self.job_access = self.sched.access_jobs();

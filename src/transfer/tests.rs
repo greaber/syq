@@ -10623,6 +10623,21 @@ fn start_rule(workers: usize, network_destination: bool) -> StartRule {
 }
 
 #[test]
+fn replacements_can_follow_new_files_but_not_per_file_comparisons() {
+    let sched = Sched::new(64, 128);
+    sched.push_file(crate::sched::tests::test_job(b"new", 4096));
+    let mut compared = crate::sched::tests::test_job(b"compare", 4096);
+    compared.dst_entry = Some(compared.entry.to_entry());
+    compared.data.compare_per_file = true;
+    sched.push_file(compared);
+    assert!(!has_batch_replacement(&sched.jobs.lock().unwrap(), 0));
+    let mut replaced = crate::sched::tests::test_job(b"replace", 4096);
+    replaced.dst_entry = Some(replaced.entry.to_entry());
+    sched.push_file(replaced);
+    assert!(has_batch_replacement(&sched.jobs.lock().unwrap(), 2));
+}
+
+#[test]
 fn learned_local_updates_start_at_most_one_worker_per_group() {
     let files = STREAMING_START_FILES;
     let bytes = (files * 4096) as u64;
