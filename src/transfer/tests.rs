@@ -3310,6 +3310,110 @@ fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
 }
 
 #[test]
+fn delayed_ssh_upload_uses_its_reserved_ranges_instead_of_one_patch() {
+    use std::time::Duration;
+
+    for (upload, reserved, delay_ms, patch) in [
+        (true, 2, Some(222), false),
+        (true, 2, Some(100), false),
+        (true, 2, Some(99), true),
+        (true, 2, Some(1), true),
+        (true, 2, None, true),
+        (true, 1, Some(222), true),
+        (true, 0, Some(222), true), // No reservation for TCP or a tree.
+        (false, 2, Some(222), true),
+    ] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        let idx = sched.push_file(pipeline_job(b"file", 64 << 20));
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.block = sched.block;
+        opts.src_remote = !upload;
+        opts.dst_remote = upload;
+        if let Some(ms) = delay_ms {
+            opts.ssh_channels
+                .setup
+                .set(Duration::from_millis(ms))
+                .unwrap();
+        }
+        if reserved > 0 {
+            opts.reserve_ssh_ranges(&sched, reserved, 64 << 20);
+        }
+        assert!(matches!(sched.next(), Item::File(0)));
+        assert_eq!(worker.compare_candidate(idx), patch);
+        assert!(!worker.fast_eligible(idx));
+        if !patch {
+            let first = sched.ranges_ready(idx, vec![(0, 64 << 20)]).unwrap();
+            assert_eq!(first.lock().unwrap().end, 32 << 20);
+            let Item::Range(second) = sched.next() else {
+                panic!("second worker must have data ready")
+            };
+            let second = second.lock().unwrap();
+            assert_eq!((second.pos, second.end), (32 << 20, 64 << 20));
+        }
+    }
+}
+
+#[test]
+fn delayed_ssh_upload_stays_private_until_both_ranges_are_published() {
+    use std::os::unix::fs::MetadataExt;
+
+    // Scale down both ranges, keeping the real worker and receiver.
+    let block = 1 << 20;
+    // Keep each half above the pipeline's short-range refill limit.
+    let half = 5 * block;
+    let size = 2 * half;
+    let dir = crate::test_support::tempdir().unwrap();
+    let target = dir.path().join("file");
+    let sched = Arc::new(Sched::new(block, half));
+    let mut job = pipeline_job(b"file", size);
+    job.edit_paths(|paths| paths.dst = target.as_os_str().as_bytes().to_vec());
+    let entry = job.entry.to_entry();
+    sched.push_file(job);
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState {
+        synchronous: true,
+        answer: Some(Box::new(move |request| match request {
+            Request::ReadRange { off, len, .. } => {
+                let data = vec![7; len as usize];
+                Response::Block {
+                    off,
+                    hash: content_digest(&data),
+                    data: data.into(),
+                }
+            }
+            Request::StatMany { .. } => Response::Stats(vec![Some(entry.clone())]),
+            other => panic!("unexpected source request {other:?}"),
+        })),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &Default::default(), true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.flags = flags::MODE;
+    opts.block = block;
+    opts.ssh_channels
+        .setup
+        .set(std::time::Duration::from_millis(222))
+        .unwrap();
+    opts.reserve_ssh_ranges(&sched, 2, size);
+    let mut receiver = crate::fsops::FsOps::test_destination(dir.path());
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request| receiver.handle(&request),
+        replies: Default::default(),
+    });
+    let partial = crate::fsops::partial_path(&target, &worker.copy_id()).unwrap();
+    worker.process_item(sched.next()).unwrap();
+    assert!(!target.exists());
+    assert_eq!(partial.metadata().unwrap().mode() & 0o777, 0o600);
+    worker.process_item(sched.next()).unwrap();
+    worker.settle_between_items(true).unwrap();
+    assert!(!partial.exists());
+    assert_eq!(target.metadata().unwrap().mode() & 0o777, 0o644);
+    assert!(std::fs::read(target).unwrap() == vec![7; size as usize]);
+}
+
+#[test]
 fn fresh_download_leaves_large_jobs_for_the_next_worker() {
     use std::os::unix::fs::MetadataExt;
     for (remote_source, remote_target, existing, expected) in [

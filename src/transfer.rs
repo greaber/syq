@@ -213,6 +213,10 @@ fn planned_ssh_channels(workers: usize, bytes: u64, step: u64) -> usize {
 /// before the planner has finished a batch and updated that estimate.
 #[derive(Default)]
 struct SshChannels {
+    // A lone new upload can use its reserved ranges instead of one
+    // streamed patch. Remember the choice after the ranges are claimed,
+    // so a repeated preparation still stages the file privately.
+    split_new_upload: AtomicBool,
     setup: std::sync::OnceLock<std::time::Duration>,
     step: std::sync::OnceLock<u64>,
     initial: std::sync::atomic::AtomicUsize,
@@ -561,6 +565,25 @@ pub struct Opts {
 }
 
 impl Opts {
+    /// Called only for a single file in a fresh automatic SSH plan.
+    /// A patch cannot share the file. On a long control round trip,
+    /// use both channels already starting for it. The timing includes
+    /// receiver processing but excludes the login.
+    fn reserve_ssh_ranges(&self, sched: &Sched, workers: usize, size: u64) {
+        sched.reserve_initial_ranges(workers);
+        if workers > 1
+            && !self.src_remote
+            && size <= MAX_PATCH_FILE_BYTES
+            && self
+                .ssh_channels
+                .setup
+                .get()
+                .is_some_and(|&time| time >= std::time::Duration::from_millis(100))
+        {
+            self.ssh_channels.split_new_upload.store(true, Relaxed);
+        }
+    }
+
     /// Whether to compare files with the existing entries they replace and
     /// reuse their matching blocks. The default strategy does so whenever a
     /// syq endpoint is remote, whatever a file's size, as rsync does: a file
@@ -5949,7 +5972,7 @@ fn run_transfer(
                             sched.arm_direct_fallback(args.transfer.connections);
                         }
                         if jobs.len() == 1 {
-                            sched.reserve_initial_ranges(initial);
+                            opts.reserve_ssh_ranges(&sched, initial, jobs[0].entry.size);
                         }
                         if args.verbose >= 2 && initial < args.transfer.connections {
                             crate::output::diagnostic!(
