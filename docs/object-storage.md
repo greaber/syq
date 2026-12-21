@@ -266,9 +266,11 @@ with one HEAD request for the bucket itself.
   place. Downloads restore symlinks and modification times, using the S3
   Last-Modified time when an object has no stored time; add
   `--copy-metadata=permissions,ownership` to restore permissions and ownership
-  too. Without sufficient privileges the receiver keeps the existing owner
-  or group. A mapping that explicitly sets an owner or group requires that
-  change to succeed. Changing an existing object's metadata rewrites it. See
+  too. When updating an entry in place, the receiver keeps its current owner
+  or group if it lacks permission to set the stored one. A replacement file
+  can belong to the receiving account. A mapping that explicitly sets an
+  owner or group requires that change to succeed. Changing an existing
+  object's metadata rewrites it. See
   [Copies between S3 buckets](#copies-between-s3-buckets). Special files are
   unsupported.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect

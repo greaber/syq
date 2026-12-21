@@ -51,7 +51,7 @@ type DirectoryMetadata = Arc<Directories>;
 struct MarkerMetadata {
     path: String,
     meta: Metadata,
-    mode: Option<u32>,
+    original: Option<local::OriginalDirectory>,
     explicit: crate::mapping::Metadata,
     /// An existing directory's metadata update is only complete after
     /// finalization. Retain the source key for its verbose line.
@@ -859,7 +859,10 @@ impl Engine {
                         &marker.meta,
                         &self.args,
                         marker.explicit,
-                        marker.mode.map(|mode| saved.map_or(mode, |s| s.mode)),
+                        marker.original.map(|original| local::OriginalDirectory {
+                            mode: saved.map_or(original.mode, |s| s.mode),
+                            ..original
+                        }),
                         &mut creation,
                     )
                     .with_context(|| format!("set metadata of directory {label}"))?;
@@ -3137,7 +3140,10 @@ impl Engine {
                 directories.metadata.lock().await.push(MarkerMetadata {
                     path: job.path.clone(),
                     meta: metadata,
-                    mode: existing.map(|m| m.mode & 0o7777),
+                    original: existing.map(|m| local::OriginalDirectory {
+                        mode: m.mode & 0o7777,
+                        mtime: (m.mtime, m.mtime_nsec),
+                    }),
                     explicit,
                     update_source: matches!(outcome, Outcome::PendingDirectoryMetadata)
                         .then(|| job.key.clone()),

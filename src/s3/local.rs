@@ -845,6 +845,14 @@ pub(super) fn keep_unchanged_file(
     .then(change))
 }
 
+/// The directory as first inspected. Writing children can change its
+/// modification time before the marker is applied.
+#[derive(Clone, Copy)]
+pub(super) struct OriginalDirectory {
+    pub mode: u32,
+    pub mtime: (i64, u32),
+}
+
 /// Give the directory at `path` its marker's `metadata` through a handle
 /// of it, never its name, under the rules the ordinary engine applies to a
 /// directory (`fsops::set_handle_metadata`): unchanged values are left
@@ -856,11 +864,11 @@ pub(super) fn apply_directory_metadata(
     metadata: &Metadata,
     args: &Args,
     explicit: crate::mapping::Metadata,
-    original_mode: Option<u32>,
+    original: Option<OriginalDirectory>,
     creation: &mut CreationPermissions,
 ) -> Result<MetadataChange> {
     use crate::proto::flags;
-    let copied = original_mode.is_none();
+    let copied = original.is_none();
     let file = root.open_directory(path)?;
     let mut selected = (args.meta_flags() & (flags::OWNER | flags::GROUP)) | explicit.apply_flags();
     if copied || args.perms {
@@ -896,13 +904,13 @@ pub(super) fn apply_directory_metadata(
         mtime_nsec: metadata.nsec,
     };
     crate::fsops::set_handle_metadata(&file, &meta, selected, &current, None)?;
-    Ok(match original_mode {
+    Ok(match original {
         None => MetadataChange::None,
         Some(original) => metadata_change(
             metadata,
             selected,
-            original,
-            (current.mtime(), current.mtime_nsec() as u32),
+            original.mode,
+            original.mtime,
             (current.uid(), current.gid()),
             Some(&file),
         ),

@@ -7569,6 +7569,42 @@ fn s3_a_temporarily_widened_directory_reports_only_permanent_mode_changes() {
 }
 
 #[test]
+fn restoring_a_marker_time_after_writing_a_child_is_not_a_permanent_change() {
+    let server = Server::start("copy-root-marker-owned");
+    let temp = crate::test_support::tempdir().unwrap();
+    let dir = temp.path().join("output");
+    std::fs::create_dir(&dir).unwrap();
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1577836800);
+    std::fs::File::open(&dir)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    for verbose in ["-nv", "-v"] {
+        let out = server.cp(
+            temp.path(),
+            &[
+                "--copy-metadata=mtime",
+                "--from",
+                "s3://source",
+                "--src-dir",
+                "data",
+                "--as",
+                "output",
+                verbose,
+            ],
+        );
+        let text = output_text(&out);
+        assert!(out.status.success(), "{text}");
+        assert_eq!(std::fs::metadata(&dir).unwrap().modified().unwrap(), time);
+        assert_eq!(dir.join("child").exists(), verbose == "-v");
+        assert!(text.contains("skip output · directory exists"), "{text}");
+        assert!(text.contains("1 matched · directory exists"), "{text}");
+        assert!(!text.contains("metadata update"), "{text}");
+    }
+    assert_eq!(std::fs::read(dir.join("child")).unwrap(), b"data");
+}
+
+#[test]
 fn s3_directory_updates_are_reported_only_after_application() {
     if unsafe { libc::geteuid() } == 0 {
         return;
