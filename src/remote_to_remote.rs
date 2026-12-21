@@ -2107,10 +2107,7 @@ fn run_remote(
                     role: crate::directive::Role::Destination,
                 })
             })
-            .transpose()
-            .context(
-                "prepare restricted destination enrollment; use --peer-auth broker to explicitly request authentication-only confinement",
-            )?;
+            .transpose()?;
         if let Some(prepared) = prepared {
             // The coordinator gets the entry key on its input and uses it
             // for every SSH connection to the receiver, so the copy needs

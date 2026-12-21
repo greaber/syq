@@ -1257,13 +1257,17 @@ fn read_ignore_inputs(
             IgnoreInput::Pattern(value) => lines.push(value),
             IgnoreInput::File(value) => {
                 use std::io::Read;
-                let shown = std::path::Path::new(&value).display();
+                let context = || {
+                    format!(
+                        "cannot read {ignore_from_name} {}",
+                        crate::output::display_name(value.as_bytes())
+                    )
+                };
                 let mut file =
                     crate::fsops::open_operator_file_read(value.as_bytes(), symlink_policy)
-                        .map_err(|error| anyhow::anyhow!("{ignore_from_name} {shown}: {error}"))?;
+                        .with_context(context)?;
                 let mut text = String::new();
-                file.read_to_string(&mut text)
-                    .map_err(|error| anyhow::anyhow!("{ignore_from_name} {shown}: {error}"))?;
+                file.read_to_string(&mut text).with_context(context)?;
                 let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
                 lines.extend(
                     text.lines()

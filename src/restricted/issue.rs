@@ -169,8 +169,10 @@ pub(crate) fn prepare_transfer(issue: Issue<'_>) -> Result<PreparedTransfer> {
         Some((metadata, directory)) if !needs_refresh(&metadata, &directory) => {
             (metadata, directory, None)
         }
-        _ if !allow_enrollment => bail!(
-            "a dry run does not set up restricted copying on {account} for this syq build; the next copy does, or run `syq receiver enroll {account}`"
+        None if !allow_enrollment => return Err(preview_setup_error(&account, caps.is_some())),
+        Some(_) if !allow_enrollment => bail!(
+            "cannot preview yet. Restricted copying on {account} needs an update for this syq build.\nThe next real copy updates it. To update it before previewing, run `syq receiver enroll {}`.",
+            shell_words::quote(&account)
         ),
         _ => enroll_now(Refresh::IfOutdated)?,
     };
@@ -235,6 +237,22 @@ pub(crate) fn prepare_transfer(issue: Issue<'_>) -> Result<PreparedTransfer> {
         enrollment_id: metadata.id,
         generation: metadata.generation,
     })
+}
+
+/// Only a copy started directly from the authorizing machine can use
+/// `--peer-auth broker`. Explain what that would grant after normal setup.
+pub(crate) fn preview_setup_error(account: &str, on_approver: bool) -> anyhow::Error {
+    let (where_to_run, alternative) = if on_approver {
+        (" on the machine approving this copy", "")
+    } else {
+        ("", "\nAlternative with broader access: `--peer-auth broker` gives the source server full SSH access to the destination account.")
+    };
+    anyhow!(
+        "cannot preview yet. Restricted copying is not set up for {account}.\n\
+         The first real copy installs syq and adds an SSH key that can only start syq's receiver on that account.\n\
+         To set it up before previewing, run `syq receiver enroll {}`{where_to_run}.{alternative}",
+        shell_words::quote(account)
+    )
 }
 
 /// What this machine's enrollment for an account needs before a copy.

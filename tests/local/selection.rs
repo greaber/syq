@@ -1,6 +1,85 @@
 use super::*;
 
 #[test]
+fn missing_sources_name_the_base_and_failed_path_without_walk_details() {
+    let t = Tmp::new();
+    write(&t.path("project/notes"), b"notes");
+    for (args, path) in [
+        (&["--root", "absent", "notes"][..], "--root absent"),
+        (&["-C", "absent", "notes"][..], "--cwd absent"),
+        (
+            &["-C", "project", "notes", "missing"][..],
+            "project/missing",
+        ),
+        (&["--srcs-in", "bad\nname"][..], r#""bad\nname""#),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&t.0)
+            .env_remove("SYQ_DEBUG")
+            .arg("cp")
+            .args(args)
+            .args(["--into", "out", "--dry-run"])
+            .run()
+            .unwrap();
+        let stderr = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.starts_with(&format!(
+                "syq: local source: {path}: No such file or directory"
+            )),
+            "{stderr}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    }
+    let debug = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(&t.0)
+        .env("SYQ_DEBUG", "1")
+        .args(["cp", "absent", "--into", "out"])
+        .run()
+        .unwrap();
+    assert!(
+        stderr_of(&debug).contains("inspect a path component"),
+        "{debug:?}"
+    );
+    assert!(!t.path("out").exists());
+}
+
+#[test]
+fn unreadable_ignore_and_mapping_inputs_name_the_file_and_cause() {
+    let t = Tmp::new();
+    write(&t.path("project/notes"), b"notes");
+    write(&t.path("bad-rules"), &[0xff]);
+    for (option, path, cause) in [
+        ("--ignore-from", ".gitignore", "No such file or directory"),
+        ("--ignore-from", "bad-rules", "UTF-8"),
+        ("--ignore-from", "project", "directory"),
+        ("--mapping", "missing.ndjson", "No such file or directory"),
+        ("--mapping", "project", "directory"),
+    ] {
+        let ignore = option == "--ignore-from";
+        let mut args = vec![option, path];
+        if ignore {
+            args.extend(["--srcs-in", "project"]);
+        }
+        let results = format!("{path}.ndjson");
+        args.extend(["--into", "out", "--results", &results]);
+        let out = syq_cp_in(&t.0, &args, None);
+        let stderr = stderr_of(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(if ignore { 2 } else { 1 }),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("{option} {path}: ")) && stderr.contains(cause),
+            "{stderr}"
+        );
+        assert_eq!(t.path(&results).exists(), !ignore, "{stderr}");
+        assert!(!t.path("out").exists());
+    }
+}
+
+#[test]
 fn native_hyphen_prefixed_selector_values_require_equals() {
     let t = Tmp::new();
     write(&t.path("base/-/file"), b"literal hyphen directory");

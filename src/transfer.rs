@@ -6882,6 +6882,21 @@ pub(crate) fn source_registration(
     )
 }
 
+/// The invoking machine knows the source endpoint. Only the helper knows
+/// which of the selected paths failed.
+pub(crate) fn source_context(source: &Location, args: &Args) -> String {
+    if let Some(host) = &source.host {
+        let endpoint = crate::cli::endpoint_label(source.user.as_deref(), host, source.port);
+        format!("source on {endpoint}")
+    } else if let Some(host) = &args.output.plan_source_host {
+        format!("source on {}", crate::output::display_name(host.as_bytes()))
+    } else if args.route.delegated {
+        "source on the coordinating server".into()
+    } else {
+        "local source".into()
+    }
+}
+
 pub(crate) fn register_source_roots(
     conn: &mut dyn Conn,
     sources: &[Location],
@@ -6890,23 +6905,27 @@ pub(crate) fn register_source_roots(
     independent_handoff_workers: usize,
 ) -> Result<Vec<RegisteredSourceRoot>> {
     let (base, selections, symlink_policy) = source_registration(sources, args);
-    match ok(
-        conn.call(Request::RegisterSourceRoots {
-            base,
-            selections,
-            symlink_policy,
-            shared_workers,
-            independent_handoff_workers,
-        })?,
-        "register source roots",
-    )? {
+    match conn.call(Request::RegisterSourceRoots {
+        base,
+        selections,
+        symlink_policy,
+        shared_workers,
+        independent_handoff_workers,
+    })? {
         Response::SourceRootsRegistered(roots) if roots.len() == sources.len() => Ok(roots),
         Response::SourceRootsRegistered(roots) => bail!(
             "source endpoint registered {} roots for {} selections",
             roots.len(),
             sources.len()
         ),
-        other => bail!("unexpected response {other:?}"),
+        other => {
+            let context = sources
+                .first()
+                .filter(|_| !debug())
+                .map(|source| source_context(source, args));
+            let other = ok(other, context.as_deref().unwrap_or("register source roots"))?;
+            bail!("unexpected response {other:?}")
+        }
     }
 }
 

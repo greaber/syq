@@ -121,7 +121,10 @@ LogLevel VERBOSE
             # A dry run never enrolls.
             preview = subprocess.run(copy + ['--as', root + '/preview', '--dry-run'], env=environment,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
-            assert preview.returncode and b'a dry run does not set up restricted copying' in preview.stderr, preview.stderr
+            assert preview.returncode and b'Restricted copying is not set up for syq@destination-legacy' in preview.stderr, preview.stderr
+            assert (preview.stderr.index(b'SSH key')
+                    < preview.stderr.index(b'syq receiver enroll syq@destination-legacy')
+                    < preview.stderr.index(b'--peer-auth broker')), preview.stderr
             assert not legacy()
             assert b'syq-enrollment:' not in remote('destination', 'cat ~/.ssh/authorized_keys 2>/dev/null || true',
                                                      stdout=subprocess.PIPE).stdout

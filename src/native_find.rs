@@ -379,7 +379,12 @@ pub fn run(args: &crate::cli::Args) -> Result<i32> {
                     unreadable += 1;
                 }
                 crate::proto::Response::NativeFindDone => break,
-                crate::proto::Response::Err(error) => bail!("remote find: {error}"),
+                crate::proto::Response::Err(error) => {
+                    bail!(
+                        "{}: {error}",
+                        crate::transfer::source_context(&args.native.locations[0], args)
+                    )
+                }
                 other => bail!("unexpected remote find response: {other:?}"),
             }
         }
@@ -559,7 +564,7 @@ fn source_selector(
     let needs_base = paths
         .iter()
         .any(|path| !crate::fsops::resolve(path).is_absolute());
-    SourceSelector::new("syq find base", &base, None, symlink_policy, needs_base)
+    SourceSelector::new(&base, None, symlink_policy, needs_base)
 }
 
 fn select(selector: &SourceSelector, path: &[u8], follow: bool) -> Result<Selection> {

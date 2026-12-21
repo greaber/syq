@@ -222,7 +222,8 @@ for enrollment in destination_enrollments():
 preview = source_copy("--dry-run")
 _, stderr = preview.communicate(timeout=90)
 assert preview.returncode not in (0, 124), stderr
-assert "a dry run does not set up restricted copying on syq@destination" in stderr, stderr
+assert "Restricted copying is not set up for syq@destination" in stderr, stderr
+assert "syq receiver enroll syq@destination" in stderr and "--peer-auth broker" not in stderr, stderr
 assert json.loads(run("syq", "persist", "receive", "pending", "--json")) == []
 assert destination_enrollments() == []
 

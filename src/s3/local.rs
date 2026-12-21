@@ -268,13 +268,13 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
     let mut prune = super::prune::Plan::default();
     let count = args.native.locations.len() - 1;
     let target = key_path(&args.native.locations[count].path)?;
-    let base_path = crate::fsops::resolve(
-        args.native
-            .source_root
-            .as_deref()
-            .or(args.native.source_cwd.as_deref())
-            .unwrap_or(b"."),
-    );
+    let base_name = args
+        .native
+        .source_root
+        .as_deref()
+        .or(args.native.source_cwd.as_deref());
+    let base_path = crate::fsops::resolve(base_name.unwrap_or(b"."));
+    let context = || crate::transfer::source_context(&args.native.locations[0], args);
     let policy = if args.follows_native_source_paths() {
         OperatorSymlinkPolicy::FollowAll
     } else {
@@ -286,7 +286,15 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
         OperatorFinalComponent::Directory,
         false,
         &mut Vec::new(),
-    )? {
+    )
+    .map_err(crate::fsops::path_lookup_error)
+    .with_context(|| {
+        format!(
+            "{}: {}",
+            context(),
+            crate::fsops::source_base_label(base_name, args.native.source_root.is_some())
+        )
+    })? {
         PinnedPath::Directory(d) => d.into_parts().0,
         _ => bail!("source base is not a directory"),
     };
@@ -338,7 +346,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                 },
                 false,
                 &mut Vec::new(),
-            )?
+            )
         } else {
             OperatorResolver::beneath(&base, args.native.source_root.is_some(), policy)?.resolve(
                 resolved.as_os_str().as_bytes(),
@@ -347,8 +355,13 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                 },
                 false,
                 &mut Vec::new(),
-            )?
-        };
+            )
+        }
+        .map_err(crate::fsops::path_lookup_error)
+        .with_context(|| {
+            let shown = crate::fsops::source_path_label(base_name, &path, &resolved);
+            format!("{}: {shown}", context())
+        })?;
         let source = match pinned {
             PinnedPath::Directory(d) => {
                 let meta = d.metadata();
