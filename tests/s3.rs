@@ -3516,14 +3516,14 @@ fn s3_verbose_preview_keeps_copy_and_prune_names_on_one_line() {
         (
             "ok",
             vec!["data", "--as", "two\nlines"],
-            r#"would copy "two\nlines""#,
+            r#"would copy s3://bucket/data → "two\nlines""#,
             "transfer_file",
             "two\nlines",
         ),
         (
             "prefix-ok",
             vec!["--srcs-in", "data", "--into", "download", "--prune"],
-            r#"would delete "old\tfile""#,
+            r#"would delete "download/old\tfile""#,
             "delete",
             "old\tfile",
         ),
@@ -7691,6 +7691,12 @@ fn s3_mapping_metadata_dry_run_reports_repairs_on_unchanged_download() {
         let records = parsed_results(temp.path());
         let traces: Vec<_> = records.iter().filter(|r| r["type"] == "trace").collect();
         assert_eq!(traces.len(), usize::from(expect_trace), "{records:?}");
+        let summary = match (dry_run, expect_trace) {
+            (true, true) => "Would update metadata on 1 object",
+            (false, _) => "Updated metadata on 1 object",
+            (true, false) => "Up to date",
+        };
+        assert!(output_text(&out).contains(summary), "{}", output_text(&out));
         if expect_trace {
             assert_eq!(traces[0]["reason"], "metadata_differs");
             assert_eq!(traces[0]["src"], entry["src"]);

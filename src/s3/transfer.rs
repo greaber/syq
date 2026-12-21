@@ -17,6 +17,7 @@ use super::{
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
     local::{self, Destination, Source},
+    report::{self, Outcome},
     state::State,
     tuning::HELD_UPLOAD_LIMIT,
     Options,
@@ -231,8 +232,7 @@ impl UploadState {
     }
 }
 enum UploadPreparation {
-    Skipped,
-    Preview(u64),
+    Finished(Outcome),
     Ready(Box<PreparedUpload>),
 }
 struct PreparedUpload {
@@ -300,6 +300,10 @@ impl DestinationListing {
 }
 
 impl Engine {
+    fn display(&self) -> &super::CopyDisplay {
+        self.progress.object_copy.as_deref().unwrap()
+    }
+
     /// The prefixes under which an upload's destination keys lie. A copy
     /// another machine signs for lists only what that machine's signatures
     /// cover (`authorization::upload_roots`); a named file there has no
@@ -510,6 +514,9 @@ impl Engine {
                         .filter_map(|s| s.metadata.map(|m| (s.key.as_bytes().to_vec(), m))),
                 );
             }
+            if single_object == Some(false) {
+                self.display().directory.store(true, Relaxed);
+            }
             self.check_upload_placement(single_object).await?;
             self.discover_destination(&mut plan, &prune.scopes, |source| {
                 source.key.as_str().into()
@@ -583,8 +590,7 @@ impl Engine {
                 let workers =
                     self.object_workers(prepared.iter().map(|(_, _, _, _, work)| match work {
                         UploadPreparation::Ready(work) => work.size,
-                        UploadPreparation::Preview(n) => *n,
-                        UploadPreparation::Skipped => 0,
+                        UploadPreparation::Finished(outcome) => outcome.record_bytes().unwrap_or(0),
                     }))?;
                 parallel(prepared, workers, |(key, label, kind, expected, work)| {
                     let engine = self.clone();
@@ -651,6 +657,7 @@ impl Engine {
                 )?;
             }
             let destination = Arc::new(Destination::open(&self.args)?);
+            let _ = self.display().local_prefix.set(destination.prefix.clone());
             let DownloadPlan {
                 jobs: mut plan,
                 mut prune,
@@ -891,7 +898,7 @@ impl Engine {
         src: &[u8],
         dst: &str,
         kind: ObjectKind,
-        result: &Result<Option<u64>>,
+        result: &Result<Outcome>,
         expected: Option<&Digest>,
     ) {
         self.settle_mapped(src, dst, kind, result, expected, None);
@@ -904,7 +911,7 @@ impl Engine {
         src: &[u8],
         dst: &str,
         kind: ObjectKind,
-        result: &Result<Option<u64>>,
+        result: &Result<Outcome>,
         expected: Option<&Digest>,
         metadata: Option<&crate::mapping::Metadata>,
     ) {
@@ -913,7 +920,12 @@ impl Engine {
             ObjectKind::Symlink => "create_symlink",
             ObjectKind::File => "transfer_file",
         };
-        match result {
+        let record = result.as_ref().map(|&outcome| {
+            self.display()
+                .settled(&self.args, &self.progress, src, dst, kind, outcome);
+            outcome.record_bytes()
+        });
+        match &record {
             Ok(Some(bytes)) => {
                 if kind == ObjectKind::File {
                     self.progress.files_done.fetch_add(1, Relaxed);
@@ -923,17 +935,6 @@ impl Engine {
                     } else {
                         self.progress.symlinks_created.fetch_add(1, Relaxed);
                     }
-                }
-                if self.args.verbose > 0 {
-                    self.progress.println(&format!(
-                        "{} {}",
-                        if self.args.dry_run {
-                            "would copy"
-                        } else {
-                            "copied"
-                        },
-                        crate::output::display_name(dst.as_bytes())
-                    ));
                 }
                 if let Some(writer) = self.progress.results_writer() {
                     if self.args.dry_run {
@@ -980,6 +981,7 @@ impl Engine {
             // and are copied again by the rerun it asks for.
             Err(_) if self.cancelled.load(Relaxed) => {}
             Err(error) => {
+                report::explain_error(&self.args, error);
                 let message = format!(
                     "S3 {}: {error:#}",
                     crate::output::display_name(dst.as_bytes())
@@ -1396,11 +1398,11 @@ impl Engine {
         let size = object.size;
         if self.upload_requested_metadata_matches(&source, object) {
             self.progress.bytes_unchanged.fetch_add(size, Relaxed);
-            return Ok(UploadPreparation::Skipped);
+            return Ok(UploadPreparation::Finished(Outcome::Matched));
         }
         if self.args.dry_run {
             self.progress.add_bytes(size);
-            return Ok(UploadPreparation::Preview(size));
+            return Ok(UploadPreparation::Finished(Outcome::Metadata(Some(size))));
         }
         let desired = source.metadata(None);
         let flags =
@@ -1424,7 +1426,7 @@ impl Engine {
             );
             if self.upload_requested_metadata_matches(&source, &current) {
                 self.progress.bytes_unchanged.fetch_add(size, Relaxed);
-                return Ok(UploadPreparation::Skipped);
+                return Ok(UploadPreparation::Finished(Outcome::Matched));
             }
             (&current, &refreshed)
         } else {
@@ -1540,7 +1542,9 @@ impl Engine {
         if (self.args.ignore_existing && matches!(listed, Listed::Present(_)))
             || (self.args.existing && listed == Listed::Absent)
         {
-            return Ok(UploadPreparation::Skipped);
+            return Ok(UploadPreparation::Finished(Outcome::existence_skip(
+                &self.args,
+            )));
         }
         let expected_hash = source.expected_hash.as_ref().filter(|_| !self.args.dry_run);
         // Under --if-exists=keep, only a complete listing or an empty prefix
@@ -1568,7 +1572,9 @@ impl Engine {
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
         {
-            return Ok(UploadPreparation::Skipped);
+            return Ok(UploadPreparation::Finished(Outcome::existence_skip(
+                &self.args,
+            )));
         }
         if self.args.selection.expressions.update.is_some()
             && !self.args.selection.expressions.permits(
@@ -1581,7 +1587,9 @@ impl Engine {
                 self.expression_destination_path(&source.key),
             )?
         {
-            return Ok(UploadPreparation::Skipped);
+            return Ok(UploadPreparation::Finished(Outcome::Skipped(
+                "copy condition not met",
+            )));
         }
 
         anyhow::ensure!(
@@ -1601,7 +1609,9 @@ impl Engine {
                 time > (source.meta.mtime, source.meta.mtime_nsec)
             })
         {
-            return Ok(UploadPreparation::Skipped);
+            return Ok(UploadPreparation::Finished(Outcome::Skipped(
+                "destination is newer",
+            )));
         }
         let size = if source.kind() == ObjectKind::Dir {
             0
@@ -1813,7 +1823,7 @@ impl Engine {
         }
         if self.args.dry_run {
             self.progress.add_bytes(size);
-            return Ok(UploadPreparation::Preview(size));
+            return Ok(UploadPreparation::Finished(Outcome::Copied(size)));
         }
         let must_be_new = self.args.ignore_existing
             || self.args.native.target_existence == Existence::New
@@ -1841,15 +1851,14 @@ impl Engine {
         Ok(UploadPreparation::Ready(Box::new(prepared)))
     }
 
-    async fn upload(self: &Arc<Self>, source: Source, listed: Listed) -> Result<Option<u64>> {
+    async fn upload(self: &Arc<Self>, source: Source, listed: Listed) -> Result<Outcome> {
         let prepared = self.prepare_upload(source, listed).await?;
         self.execute_upload(prepared).await
     }
 
-    async fn execute_upload(self: &Arc<Self>, prepared: UploadPreparation) -> Result<Option<u64>> {
+    async fn execute_upload(self: &Arc<Self>, prepared: UploadPreparation) -> Result<Outcome> {
         let prepared = match prepared {
-            UploadPreparation::Skipped => return Ok(None),
-            UploadPreparation::Preview(size) => return Ok(Some(size)),
+            UploadPreparation::Finished(outcome) => return Ok(outcome),
             UploadPreparation::Ready(prepared) => *prepared,
         };
         if let Some(update) = &prepared.metadata_update {
@@ -1870,7 +1879,7 @@ impl Engine {
             self.progress
                 .bytes_unchanged
                 .fetch_add(prepared.size, Relaxed);
-            return Ok(Some(0));
+            return Ok(Outcome::Metadata(Some(0)));
         }
         let PreparedUpload {
             source,
@@ -2131,7 +2140,7 @@ impl Engine {
         if source.kind() == ObjectKind::File {
             source.open()?;
         }
-        Ok(Some(size))
+        Ok(Outcome::Copied(size))
     }
     async fn abort_unrecorded_preparation(&self, prepared: &PreparedUpload) {
         if let Some(update) = &prepared.metadata_update {
@@ -2466,7 +2475,7 @@ impl Engine {
                     exact
                 };
                 if exact.is_some() && directory && self.args.mapping.path.is_none() {
-                    bail!("S3 selector requires a prefix but an object exists at {key:?}");
+                    return Err(report::ObjectAtPrefix(key.clone()).into());
                 }
                 Ok::<_, anyhow::Error>(exact)
             };
@@ -2491,6 +2500,9 @@ impl Engine {
                 (exact.await?, None)
             };
             let from_listing = self.args.mapping.path.is_none() && exact.is_none();
+            if from_listing && selection != SourceSelection::File {
+                self.display().directory.store(true, Relaxed);
+            }
             selector_count += 1;
             if selector_count == 1
                 && !contents
@@ -2846,7 +2858,7 @@ impl Engine {
         destination: &Destination,
         directories: DirectoryMetadata,
         service_time: Option<(i64, u32)>,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Outcome> {
         let known_source = job.source_object.as_deref().map(Object::expression_file);
         let source_facts = known_source.as_ref().map_or(
             crate::expression::Facts::S3Listing {
@@ -2862,7 +2874,7 @@ impl Engine {
             .expressions
             .selects_known(source_facts, job.expression_path.as_bytes())?;
         if selected == Some(false) {
-            return Ok(None);
+            return Ok(Outcome::Skipped("filtered out"));
         }
         let part_size = self.part_size(job.size);
         let range_size = self.download_range_size(job.size, part_size);
@@ -2894,7 +2906,7 @@ impl Engine {
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
         {
-            return Ok(None);
+            return Ok(Outcome::existence_skip(&self.args));
         }
         let destination_file = || -> Result<crate::expression::File<'static>> {
             let mut file = existing
@@ -2922,7 +2934,7 @@ impl Engine {
             None
         };
         if permitted == Some(false) {
-            return Ok(None);
+            return Ok(Outcome::Skipped("copy condition not met"));
         }
         // A fresh file, or an ordinary update with a different listed size,
         // needs the body anyway. Obtain metadata with its first data request.
@@ -3008,7 +3020,7 @@ impl Engine {
                 .expressions
                 .selects(&source, job.expression_path.as_bytes())?
             {
-                return Ok(None);
+                return Ok(Outcome::Skipped("filtered out"));
             }
             let dest = match observed_destination {
                 Some(file) => file,
@@ -3021,7 +3033,7 @@ impl Engine {
                 &dest,
                 job.expression_destination_path.as_bytes(),
             )? {
-                return Ok(None);
+                return Ok(Outcome::Skipped("copy condition not met"));
             }
         }
         let mut initial = initial.map(|output| output.body);
@@ -3058,7 +3070,7 @@ impl Engine {
             && object.kind() != ObjectKind::Dir
             && existing.is_some_and(|m| !m.is_dir() && (m.mtime, m.mtime_nsec) > source_time)
         {
-            return Ok(None);
+            return Ok(Outcome::Skipped("destination is newer"));
         }
         if let Some(m) = existing {
             if m.is_dir() != (object.kind() == ObjectKind::Dir) {
@@ -3068,7 +3080,20 @@ impl Engine {
         if requires_regular_file && object.kind() != ObjectKind::File {
             bail!("an expected hash requires a regular file");
         }
+        let metadata_differs = |current: crate::rooted::RootMetadata| {
+            ((self.args.perms || explicit.mode.is_some())
+                && metadata.mode & 0o7777 != current.mode & 0o7777)
+                || ((self.args.owner || explicit.uid.is_some()) && metadata.uid != current.uid)
+                || ((self.args.group || explicit.gid.is_some()) && metadata.gid != current.gid)
+                || ((self.args.copy_policy.copy_mtime_metadata || explicit.mtime.is_some())
+                    && (metadata.mtime, metadata.nsec) != (current.mtime, current.mtime_nsec))
+        };
         if object.kind() == ObjectKind::Dir {
+            let outcome = match existing {
+                None => Outcome::Copied(0),
+                Some(current) if metadata_differs(current) => Outcome::Metadata(Some(0)),
+                Some(_) => Outcome::ExistingDirectory,
+            };
             if !self.args.dry_run {
                 if existing.is_none() {
                     // Private until finish_directories applies the marker's
@@ -3092,7 +3117,7 @@ impl Engine {
                     explicit,
                 ));
             }
-            return Ok(Some(0));
+            return Ok(outcome);
         }
         if object.kind() == ObjectKind::Symlink {
             if object.size > 1024 * 1024 {
@@ -3115,20 +3140,21 @@ impl Engine {
                 "destination contents differ: {} (--if-exists=error-if-different)",
                 job.path
             );
+            // A symlink gets its metadata as it is created, and a later
+            // change of it creates it again.
+            let (meta, flags) = local::symlink_metadata(&metadata, &self.args, explicit, !same);
+            let refresh = same
+                && existing
+                    .is_some_and(|current| symlink_metadata_differs(root, current, &meta, flags));
             if !self.args.dry_run {
                 directories.create_missing_parents(root, &path)?;
-                // A symlink gets its metadata as it is created, and a later
-                // change of it creates it again.
-                let (meta, flags) = local::symlink_metadata(&metadata, &self.args, explicit, !same);
                 let replacement = match existing {
                     None => Some(crate::rooted::LeafReplacement::Nothing),
                     Some(_) if !same => Some(crate::rooted::LeafReplacement::Any),
-                    Some(current) if symlink_metadata_differs(root, current, &meta, flags) => {
-                        Some(crate::rooted::LeafReplacement::Same {
-                            dev: current.dev,
-                            ino: current.ino,
-                        })
-                    }
+                    Some(current) if refresh => Some(crate::rooted::LeafReplacement::Same {
+                        dev: current.dev,
+                        ino: current.ino,
+                    }),
                     Some(_) => None,
                 };
                 if let Some(replacement) = replacement {
@@ -3144,10 +3170,14 @@ impl Engine {
                 }
             }
             if same {
-                return Ok(None);
+                return Ok(if refresh {
+                    Outcome::Metadata(None)
+                } else {
+                    Outcome::Matched
+                });
             }
             self.progress.add_bytes(bytes.len() as u64);
-            return Ok(Some(bytes.len() as u64));
+            return Ok(Outcome::Copied(bytes.len() as u64));
         }
         let mut unchanged = false;
         // The digests the existing file was found to match, and the file
@@ -3204,7 +3234,7 @@ impl Engine {
                     .unwrap()
                     .insert(job.path.clone());
                 self.progress.add_bytes(object.size);
-                return Ok(Some(object.size));
+                return Ok(Outcome::Metadata(Some(object.size)));
             }
             match self
                 .replace_from_local(
@@ -3216,7 +3246,7 @@ impl Engine {
                 )
                 .await?
             {
-                LocalReplacement::Done(size) => return Ok(Some(size)),
+                LocalReplacement::Done(size) => return Ok(Outcome::Metadata(Some(size))),
                 // The file does not hold the object's contents after all:
                 // the object is downloaded as for any changed file.
                 LocalReplacement::Differs => {}
@@ -3227,41 +3257,31 @@ impl Engine {
             unchanged = false;
         }
         if unchanged {
-            if self.args.dry_run {
-                let current = existing.expect("unchanged file exists");
-                let differs = ((self.args.perms || explicit.mode.is_some())
-                    && metadata.mode & 0o7777 != current.mode & 0o7777)
-                    || ((self.args.owner || explicit.uid.is_some()) && metadata.uid != current.uid)
-                    || ((self.args.group || explicit.gid.is_some()) && metadata.gid != current.gid)
-                    || ((self.args.copy_policy.copy_mtime_metadata || explicit.mtime.is_some())
-                        && (metadata.mtime, metadata.nsec) != (current.mtime, current.mtime_nsec));
-                if differs {
-                    if self.args.verbose > 0 {
-                        self.progress.println(&format!(
-                            "update metadata {} (requested file metadata differs)",
-                            crate::output::display_name(job.path.as_bytes())
-                        ));
-                    }
-                    if let Some(writer) = self.progress.results_writer() {
-                        writer.emit_trace(&crate::results::TraceRecord {
-                            action: "transfer_file",
-                            src: Some(job.key.as_bytes()),
-                            dst: job.path.as_bytes(),
-                            kind: "file",
-                            bytes: None,
-                            reason: "metadata_differs",
-                        });
-                    }
+            let differs = metadata_differs(existing.expect("unchanged file exists"));
+            if self.args.dry_run && differs {
+                if let Some(writer) = self.progress.results_writer() {
+                    writer.emit_trace(&crate::results::TraceRecord {
+                        action: "transfer_file",
+                        src: Some(job.key.as_bytes()),
+                        dst: job.path.as_bytes(),
+                        kind: "file",
+                        bytes: None,
+                        reason: "metadata_differs",
+                    });
                 }
             }
             self.progress
                 .bytes_unchanged
                 .fetch_add(object.size, Relaxed);
-            return Ok(None);
+            return Ok(if differs {
+                Outcome::Metadata(None)
+            } else {
+                Outcome::Matched
+            });
         }
         if self.args.dry_run {
             self.progress.add_bytes(object.size);
-            return Ok(Some(object.size));
+            return Ok(Outcome::Copied(object.size));
         }
         directories.create_missing_parents(root, &path)?;
         if object.size <= part_size {
@@ -3282,7 +3302,8 @@ impl Engine {
                     initial,
                     initial_slot,
                 )
-                .await;
+                .await
+                .map(|size| size.map_or(Outcome::Matched, Outcome::Copied));
         }
         let (state, mut saved) = match recovery {
             Some(recovery) => recovery,
@@ -3629,7 +3650,7 @@ impl Engine {
             cleanup.disarm();
         }
         state.clear()?;
-        Ok(Some(object.size))
+        Ok(Outcome::Copied(object.size))
     }
     fn download_digests(&self, metadata: &Metadata, expected: Option<&Digest>) -> Vec<Digest> {
         let mut digests = expected.cloned().into_iter().collect::<Vec<_>>();

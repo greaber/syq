@@ -35,6 +35,9 @@ pub struct Progress {
     pub rm: bool,
     /// A byte stream whose length is unknown until EOF.
     pub stream: bool,
+    /// S3's terminal counts complete objects, including links and markers.
+    /// The results stream retains its file and byte counters.
+    pub(crate) object_copy: Option<Box<crate::s3::CopyDisplay>>,
     pub bytes_total: AtomicU64,
     pub bytes_done: AtomicU64,
     /// Monotonic high-water mark of logical completion. Recovery may roll
@@ -254,6 +257,7 @@ impl Progress {
             width,
             rm: false,
             stream: false,
+            object_copy: None,
             bytes_total: AtomicU64::new(0),
             bytes_done: AtomicU64::new(0),
             tuning_high_water: AtomicU64::new(0),
@@ -608,6 +612,10 @@ impl Progress {
         {
             return;
         }
+        if let Some(copy) = &self.object_copy {
+            copy.draw(self, status, rate);
+            return;
+        }
         let age = now - t.samples.back().unwrap().0;
         let elapsed = self.display_elapsed();
         let state = if let Some(status) = status {
@@ -768,7 +776,7 @@ pub fn term_width() -> usize {
 
 /// All fields are ASCII and the line reserves the terminal's final column,
 /// avoiding autowrap. Drop optional fields whole; never truncate away progress.
-fn bar_line(
+pub(crate) fn bar_line(
     width: usize,
     done: u64,
     total: u64,

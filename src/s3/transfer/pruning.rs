@@ -58,6 +58,13 @@ impl Engine {
         if self.args.max_delete.is_some_and(|max| count > max) {
             self.progress.deletions_blocked.store(count, Relaxed);
             for c in found {
+                if self.args.verbose > 0 && !self.args.quiet {
+                    self.progress.println(&format!(
+                        "would delete {} · blocked",
+                        self.display()
+                            .destination(&self.args, &c.path, c.kind == "dir"),
+                    ));
+                }
                 self.deletion_record(c, "blocked", Some("safety_limit"), None);
             }
             return if self.args.copy_policy.prune_before {
@@ -505,7 +512,7 @@ impl Engine {
         match result {
             Ok(()) => {
                 self.progress.deletions_completed.fetch_add(1, Relaxed);
-                if self.args.verbose > 0 {
+                if self.args.verbose > 0 && !self.args.quiet {
                     self.progress.println(&format!(
                         "{} {}",
                         if self.args.dry_run {
@@ -513,7 +520,11 @@ impl Engine {
                         } else {
                             "deleted"
                         },
-                        crate::output::display_name(&candidate.path)
+                        self.display().destination(
+                            &self.args,
+                            &candidate.path,
+                            candidate.kind == "dir"
+                        )
                     ));
                 }
                 self.deletion_record(candidate, "succeeded", None, None);

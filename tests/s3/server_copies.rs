@@ -257,7 +257,10 @@ fn a_server_uploads_with_urls_this_machine_signed() {
     assert!(requests.contains("PUT /bucket/backup/sub/b"), "{requests}");
     // The server's results and summary arrive here, and say where it ran.
     let text = output_text(&output);
-    assert!(text.contains("Copied 2 files"), "{text}");
+    assert!(
+        text.contains("Uploaded 3 objects (13 B) → s3://bucket/backup/"),
+        "{text}"
+    );
     assert!(
         text.contains("this machine signs its storage requests"),
         "{text}"
@@ -416,7 +419,7 @@ fn a_dry_run_signs_and_sends_no_write() {
     let lab = Lab::start("ok");
     let output = lab.run(&[UPLOAD, &["--dry-run", "--prune"]].concat());
     assert!(output.status.success(), "{}", output_text(&output));
-    assert!(output_text(&output).contains("Would copy 2 files"));
+    assert!(output_text(&output).contains("Would upload 3 objects (13 B) → s3://bucket/backup/"));
     let requests = lab.requests();
     assert!(!requests.is_empty());
     assert!(
