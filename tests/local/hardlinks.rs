@@ -145,7 +145,10 @@ fn hardlinks_dry_run_previews_representative_like_a_file() {
         "{out}"
     );
     assert!(
-        out.contains("changes: 2 regular files; 1 metadata-only entry\n"),
+        out.contains(&format!(
+            "changes: 2 regular files; 1 metadata-only entry; create destination directory {}/\n",
+            t.s("dst")
+        )),
         "{out}"
     );
     assert!(!t.path("dst").exists());
@@ -163,6 +166,16 @@ fn hardlinks_dry_run_previews_representative_like_a_file() {
     // The destination folder's own metadata may differ too.
     assert!(out.contains("changes: 2 regular files; "), "{out}");
     assert!(out.contains("; 1 type replacement among them"), "{out}");
+
+    // A matched follower is already linked to its representative. Only
+    // the representative's contents need a hash comparison.
+    write(&t.path("linked/a"), b"data");
+    fs::hard_link(t.path("linked/a"), t.path("linked/b")).unwrap();
+    let out = preview(&["-nacH", &t.s("src/"), &t.s("linked/")]);
+    assert!(
+        out.contains("2 files matched (1 by hash, 1 by hard link)"),
+        "{out}"
+    );
 }
 
 #[test]

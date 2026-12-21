@@ -517,6 +517,8 @@ pub struct Opts {
     pub allow_sequential_nfs_fallback: bool,
     pub src_remote: bool,
     pub dst_remote: bool,
+    /// Host shown with destination paths, including on a remote coordinator.
+    destination_host: Option<String>,
     pub restricted_source: bool,
     pub restricted_receiver: bool,
     /// The copy keeps existing files and copies hard links: a new name goes
@@ -531,6 +533,7 @@ pub struct Opts {
     pub unchecked_keep: bool,
     pub dry_run: bool,
     dry_run_metadata_files: AtomicU64,
+    dry_run_hash_matches: AtomicU64,
     pub quiet: bool,
     pub verbose: u8,
     pub copy_id: CopyId,
@@ -716,8 +719,23 @@ impl Opts {
         )
     }
 
-    fn file_difference_message(&self, path: &str) -> String {
-        format!("destination contents differ: {path} (--if-exists=error-if-different)")
+    fn display_target(&self, path: &[u8]) -> String {
+        display_at(self.destination_host.as_deref(), path)
+    }
+
+    fn display_directory(&self, path: &[u8]) -> String {
+        let mut shown = self.display_target(path);
+        if !path.ends_with(b"/") {
+            shown.push('/');
+        }
+        shown
+    }
+
+    fn file_difference_message(&self, path: &[u8]) -> String {
+        format!(
+            "destination contents differ: {} (--if-exists=error-if-different)",
+            self.display_target(path)
+        )
     }
 
     fn inode_metadata_differs(
@@ -2214,14 +2232,14 @@ fn print_statistics(opts: &Opts, progress: &Progress, connections: &str, tcp_sta
     // --stats is additional human output, not the summary line the invoking
     // machine re-renders from a restricted copy's results; a delegated
     // coordinator keeps it.
-    let (files_label, unchanged_files_label, bytes_label, unchanged_bytes_label, bytes_work) =
+    let (files_label, unchanged_files_label, bytes_label, unchanged_bytes_label, files_work) =
         if opts.dry_run {
             (
-                "files needing content work",
-                "files matching comparison",
-                "logical bytes needing content work",
-                "logical bytes matching comparison",
-                progress.bytes_total.load(Relaxed),
+                "files planned",
+                "files matched",
+                "logical bytes planned",
+                "logical bytes matched",
+                progress.files_done.load(Relaxed),
             )
         } else {
             (
@@ -2231,16 +2249,16 @@ fn print_statistics(opts: &Opts, progress: &Progress, connections: &str, tcp_sta
                 // Like `bytes_unchanged`, also data reused inside
                 // transferred files.
                 "bytes unchanged or reused",
-                progress.bytes_done.load(Relaxed),
+                progress.files_total.load(Relaxed),
             )
         };
     crate::output::human_stdout!(
         "  scanned entries: {}\n  {files_label}: {}\n  {unchanged_files_label}: {}\n  files excluded: {}\n  {bytes_label}: {}\n  {unchanged_bytes_label}: {}\n  connections: {connections}{tcp_stats}",
         commas(progress.scanned.load(Relaxed)),
-        commas(progress.files_total.load(Relaxed)),
+        commas(files_work),
         commas(progress.files_unchanged.load(Relaxed)),
         commas(progress.excluded()),
-        commas(bytes_work),
+        commas(progress.bytes_done.load(Relaxed)),
         commas(progress.bytes_unchanged.load(Relaxed)),
     );
 }
@@ -3349,6 +3367,7 @@ fn run_transfer(
             || args.transfer.connections == 1,
         src_remote: src_ep.is_remote(),
         dst_remote: dst_ep.is_remote(),
+        destination_host: plan_host(dst, &args),
         restricted_source: matches!(&src_ep, Endpoint::Remote(spec) if spec.restricted_grant.is_some()),
         restricted_receiver: args.receiver.restricted_grant.is_some(),
         own_links: args.hardlinks
@@ -3359,6 +3378,7 @@ fn run_transfer(
         unchecked_keep: args.keeps_unchecked(),
         dry_run: args.dry_run,
         dry_run_metadata_files: AtomicU64::new(0),
+        dry_run_hash_matches: AtomicU64::new(0),
         quiet: args.quiet,
         verbose: if args.quiet { 0 } else { args.verbose },
         copy_id: crate::resume::fresh_copy_id()?,
@@ -6173,10 +6193,11 @@ fn run_transfer(
             progress.files_done.load(Relaxed) - dry_run_changes.linked_files;
         dry_run_changes.metadata_files += opts.dry_run_metadata_files.load(Relaxed);
     }
-    // The destination container is created outside per-entry accounting in
-    // live runs; drop it here so the terminal record and the human dry-run
-    // summary count the same set (spec: summary renders from the record).
-    dry_run_changes.directories.remove(&dst_root);
+    // Keep the destination root outside the terminal record's per-entry
+    // count. A preview must still say when it would create that directory.
+    if dry_run_changes.directories.remove(&dst_root) {
+        dry_run_changes.new_root = Some(opts.display_directory(&dst_root));
+    }
     drop(st);
     // Every change is settled: end the destination's results, which also
     // ends its grant.
@@ -6259,7 +6280,7 @@ fn run_transfer(
             if args.verbose > 0 && dry_run_creates_root && !opts.itemize {
                 crate::output::human_stdout!(
                     "create directory {} (destination missing)",
-                    display_directory(&dst_root)
+                    opts.display_directory(&dst_root)
                 );
             }
             print_dry_run_summary(
@@ -6346,6 +6367,19 @@ fn run_transfer(
         });
         let tcp_stats = format_tcp_stats(&transport_stats.lock().unwrap(), has_ssh_data);
         print_statistics(&opts, &progress, &connections, &tcp_stats);
+    }
+    if opts.dry_run && !args.quiet && !aborted && !args.output.suppress_summary {
+        if terminal.errors > 0 {
+            crate::output::human_stdout!(
+                "syq: Preview incomplete · {}",
+                count_label(terminal.errors, "error", "errors")
+            );
+        } else if let Some(blocked) = terminal.deletions_blocked.filter(|n| *n > 0) {
+            crate::output::human_stdout!(
+                "syq: Preview refused · {} blocked",
+                count_label(blocked, "deletion", "deletions")
+            );
+        }
     }
     // The live display leaves its final counts on screen, and a copy that
     // stopped on an error prints no summary after them. Say that it failed,
@@ -7363,15 +7397,7 @@ fn follow_container_symlink(
 }
 
 fn display(p: &[u8]) -> String {
-    crate::completion_details::display_bytes(p)
-}
-
-fn display_directory(p: &[u8]) -> String {
-    let mut shown = display(p);
-    if !shown.ends_with('/') {
-        shown.push('/');
-    }
-    shown
+    crate::output::display_name(p).into_owned()
 }
 
 fn kind_label(kind: Kind) -> &'static str {
@@ -7422,31 +7448,49 @@ fn publication_metadata_flags(requested: u8) -> u8 {
     }
 }
 
+fn display_at(host: Option<&str>, path: &[u8]) -> String {
+    let path = crate::output::display_name(path);
+    match host {
+        Some(host) => format!("{host}:{path}"),
+        None => path.into_owned(),
+    }
+}
+
+fn location_host(loc: &Location) -> Option<String> {
+    loc.host
+        .as_deref()
+        .map(|host| crate::cli::endpoint_label(loc.user.as_deref(), host, loc.port))
+}
+
 fn display_location(loc: &Location, path: &[u8]) -> String {
-    let path = display(path);
-    let Some(host) = &loc.host else {
-        return path;
-    };
-    let endpoint = crate::cli::endpoint_label(loc.user.as_deref(), host, loc.port);
-    format!("{endpoint}:{path}")
+    display_at(location_host(loc).as_deref(), path)
+}
+
+fn plan_host(loc: &Location, args: &Args) -> Option<String> {
+    location_host(loc).or_else(|| args.output.plan_source_host.clone())
 }
 
 fn display_plan_source(loc: &Location, args: &Args) -> String {
-    if !loc.is_remote() {
-        if let Some(host) = &args.output.plan_source_host {
-            return format!("{host}:{}", display(&loc.path));
+    // Absolute paths and home-relative paths bypass -C on the source host.
+    let path = loc.path.as_slice();
+    let base = args
+        .native
+        .source_root
+        .as_deref()
+        .or(args.native.source_cwd.as_deref());
+    let joined;
+    let path = match base {
+        Some(base) if !path.starts_with(b"/") && path != b"~" && !path.starts_with(b"~/") => {
+            joined = join(base, path);
+            &joined
         }
-    }
-    display_location(loc, &loc.path)
+        _ => path,
+    };
+    display_at(plan_host(loc, args).as_deref(), path)
 }
 
 fn display_plan_target(loc: &Location, path: &[u8], args: &Args) -> String {
-    if !loc.is_remote() {
-        if let Some(host) = &args.output.plan_source_host {
-            return format!("{host}:{}", display(path));
-        }
-    }
-    display_location(loc, path)
+    display_at(plan_host(loc, args).as_deref(), path)
 }
 
 fn remote_data_transport(spec: &RemoteSpec) -> &'static str {

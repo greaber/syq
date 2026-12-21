@@ -1850,13 +1850,13 @@ impl Worker {
                 anyhow::ensure!(
                     self.opts.if_exists != Some(crate::cli::IfExists::Error),
                     "destination already exists: {} (--if-exists=error)",
-                    job.rel()
+                    self.opts.display_target(&job.dst())
                 );
                 let diff = self.diff_final_and_hold(&job)?;
                 anyhow::ensure!(
                     diff.ranges.is_empty() && diff.held_len == Some(size),
                     "{}",
-                    self.opts.file_difference_message(job.rel())
+                    self.opts.file_difference_message(&job.dst())
                 );
                 // A content-identical file the receiver will not keep is
                 // replaced below, as a changed file is.
@@ -4170,7 +4170,11 @@ impl Worker {
             Some(destination)
                 if destination.kind() == Kind::File && destination.size() == job.entry.size =>
             {
-                self.contents_match(&job)
+                let result = self.contents_match(&job);
+                if matches!(result, Ok(true)) && !job.replace {
+                    self.opts.dry_run_hash_matches.fetch_add(1, Relaxed);
+                }
+                result
             }
             _ => Ok(false),
         };
@@ -4186,7 +4190,7 @@ impl Worker {
         anyhow::ensure!(
             contents_match || !self.opts.protects_existing_contents() || job.dst_entry.is_none(),
             "{}",
-            self.opts.file_difference_message(job.rel())
+            self.opts.file_difference_message(&job.dst())
         );
         if self.opts.hardlinks && job.entry.nlink > 1 {
             self.opts.hardlink_completions.lock().unwrap().insert(
@@ -4268,15 +4272,15 @@ impl Worker {
             self.progress.println(&if matched {
                 format!(
                     "update metadata {} (requested file metadata differs)",
-                    display(&job.dst())
+                    self.opts.display_target(&job.dst())
                 )
             } else if contents_match {
                 format!(
                     "replace file {} (requested file metadata differs, and it cannot be changed in place)",
-                    display(&job.dst())
+                    self.opts.display_target(&job.dst())
                 )
             } else {
-                format!("update file {} (contents differ)", display(&job.dst()))
+                format!("update file {} (contents differ)", self.opts.display_target(&job.dst()))
             });
         }
         Ok(())

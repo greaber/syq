@@ -955,7 +955,10 @@ fn delete_preserves_recognized_partial_files() {
         assert_output_ok(&out);
         let diagnostic = stderr_of(&out);
         assert!(
-            diagnostic.contains("not deleting .gone.syq-tmp.aaaaaaaaaaaaaaaa:"),
+            diagnostic.contains(&format!(
+                "not deleting {}:",
+                t.s("dst/.gone.syq-tmp.aaaaaaaaaaaaaaaa")
+            )),
             "{diagnostic}"
         );
         assert!(
@@ -965,7 +968,7 @@ fn delete_preserves_recognized_partial_files() {
         assert!(diagnostic.contains("syq clean-partials"), "{diagnostic}");
         // A matching source payload is not an extra kept by the partial rule.
         assert!(
-            !diagnostic.contains("not deleting .notes.syq-tmp."),
+            !diagnostic.contains(&format!("not deleting {}", t.s("dst/.notes.syq-tmp."))),
             "{diagnostic}"
         );
         assert_eq!(t.path("dst/.syq-tmp.notes").exists(), dry_run);
@@ -1010,13 +1013,15 @@ fn delete_preserves_s3_download_partials() {
         let diagnostic = stderr_of(&out);
         assert!(
             diagnostic.contains(&format!(
-                "not deleting {partial}: its name matches syq's partial-file format"
+                "not deleting {}/{partial}: its name matches syq's partial-file format",
+                t.s("dst")
             )),
             "{diagnostic}"
         );
         assert!(
             diagnostic.contains(&format!(
-                "not deleting gone/: it holds partial gone/{partial}"
+                "not deleting {0}/gone/: it holds partial {0}/gone/{partial}",
+                t.s("dst")
             )),
             "{diagnostic}"
         );
@@ -2259,7 +2264,10 @@ fn partial_candidates_protect_containing_directories() {
     write(&t.path(&foreign), b"unclaimed");
     write(&t.path("dst/extra/gone"), b"an ordinary extra");
     let so = run_ok(&["-a", "-n", "-v", "--delete", &t.s("src/"), &t.s("dst")]);
-    assert!(!so.contains("delete extra/ (destination only)"), "{so}");
+    assert!(
+        !so.contains(&format!("delete {}/extra/ (destination only)", t.s("dst"))),
+        "{so}"
+    );
     let out = syq(&["-a", "-v", "--delete", &t.s("src/"), &t.s("dst")]);
     assert!(out.status.success(), "{}", stderr_of(&out));
     assert!(t.path(&foreign).exists());

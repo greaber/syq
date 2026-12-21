@@ -651,6 +651,7 @@ fn pipeline_worker(
         allow_sequential_nfs_fallback: false,
         src_remote: false,
         dst_remote: true,
+        destination_host: None,
         restricted_source: false,
         restricted_receiver: false,
         own_links: false,
@@ -658,6 +659,7 @@ fn pipeline_worker(
         unchecked_keep: false,
         dry_run: false,
         dry_run_metadata_files: AtomicU64::new(0),
+        dry_run_hash_matches: AtomicU64::new(0),
         quiet: true,
         verbose: 0,
         copy_id: [0; 16],
@@ -1219,7 +1221,7 @@ fn only_the_worker_gives_its_own_login_the_workers_telemetry_actor() {
 
 #[test]
 fn roots_inside_matches_comparing_every_root() {
-    let mut roots: Vec<(PathBytes, ())> = [
+    let mut roots: Vec<PathBytes> = [
         "dst",
         "dst/a",
         "dst/a",
@@ -1232,7 +1234,7 @@ fn roots_inside_matches_comparing_every_root() {
         "/x",
     ]
     .into_iter()
-    .map(|path| (path.as_bytes().to_vec(), ()))
+    .map(|path| path.as_bytes().to_vec())
     .collect();
     roots.sort();
     for root in [
@@ -1248,8 +1250,8 @@ fn roots_inside_matches_comparing_every_root() {
         let root = root.as_bytes();
         let compared: Vec<_> = roots
             .iter()
-            .filter(|(path, _)| path != root && path_is_inside(path, root))
-            .map(|(path, _)| path.clone())
+            .filter(|path| path.as_slice() != root && path_is_inside(path, root))
+            .cloned()
             .collect();
         assert_eq!(roots_inside(&roots, root), compared, "{root:?}");
     }
