@@ -1630,7 +1630,7 @@ fn delete_never_removes_paths_the_source_has_but_skips() {
     write(&t.path("src2/big"), b"bb");
     let so = run_ok(&["-a", "--max-size", "1", &t.s("src2/"), &t.s("dst2")]);
     assert!(
-        so.contains("transferred 0 files") && so.contains(", 1 dirs created"),
+        so.contains("transferred 0 files") && so.contains(", 1 dir created"),
         "{so}"
     );
 }

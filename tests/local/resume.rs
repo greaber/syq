@@ -623,7 +623,7 @@ fn streaming_and_default_copies_share_resume_partials() {
         assert_eq!(read(&t.path("destination")), data);
         assert_earlier_partial_removed_where_possible(&partial);
         assert!(
-            out.contains("1 files (3.00 MiB, plus 3.00 MiB reused), 0 B unchanged (0 files)"),
+            out.contains("1 file (3.00 MiB, plus 3.00 MiB reused), 0 B unchanged (0 files)"),
             "{out}"
         );
     }
@@ -662,7 +662,7 @@ fn tuning_options_preserve_partial_identity_and_reused_hash_blocks() {
     assert_eq!(read(&t.path("destination")), data);
     assert_earlier_partial_removed_where_possible(&partial);
     assert!(
-        out.contains("1 files (3.00 MiB, plus 3.00 MiB reused), 0 B unchanged (0 files)"),
+        out.contains("1 file (3.00 MiB, plus 3.00 MiB reused), 0 B unchanged (0 files)"),
         "{out}"
     );
 }
@@ -2715,7 +2715,7 @@ fn resume_prefers_a_partial_to_the_old_destination_contents() {
     ]);
     assert_eq!(read(&t.path("out")), contents);
     assert!(
-        out.contains("1 files (2.00 MiB, plus 3.00 MiB reused), 0 B unchanged (0 files)"),
+        out.contains("1 file (2.00 MiB, plus 3.00 MiB reused), 0 B unchanged (0 files)"),
         "{out}"
     );
     assert_earlier_partial_removed_where_possible(&t.path(".out.syq-tmp.abcdefghijklmnop"));

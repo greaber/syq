@@ -1276,7 +1276,14 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
         .filter(|line| !line.starts_with("syq:"))
         .map(str::to_string)
         .collect();
-    assert_eq!(listed, ["one.txt", "two.txt", "three.bin"]);
+    assert_eq!(
+        listed,
+        ["one.txt", "two.txt", "three.bin"].map(|name| format!(
+            "{} → fake.example:{}",
+            t.s(&format!("src/{name}")),
+            t.s(&format!("dest-fast/{name}"))
+        ))
+    );
     // One ssh session carried the whole copy: no route probe, no data worker.
     assert_eq!(
         fs::read_to_string(t.path("fast.rsh.log"))

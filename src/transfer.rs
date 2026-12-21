@@ -45,6 +45,8 @@ mod planner;
 mod publication;
 mod small_compare;
 mod source_removal;
+mod summary;
+pub(crate) use summary::print_transfer_summary;
 mod work_budget;
 mod worker;
 
@@ -591,6 +593,14 @@ impl Opts {
     pub(crate) fn reuses_blocks(&self) -> bool {
         self.transfer_strategy
             .reuse_destination_blocks(self.same_host)
+    }
+
+    fn quick_match_reason(&self) -> &'static str {
+        if self.size_only {
+            "size matched"
+        } else {
+            "size and mtime matched"
+        }
     }
 
     /// Whether a destination whose size and modification time match its
@@ -1552,6 +1562,7 @@ fn attempt_small_copy(
     };
     let mut entries = Vec::with_capacity(srcs.len());
     let mut selected_sources = Vec::new();
+    let mut skipped = Vec::new();
     let mut selected_roots = Vec::new();
     let mut total = 0u64;
     for ((source, root), entry) in srcs.iter().zip(roots).zip(source_entries) {
@@ -1567,7 +1578,8 @@ fn attempt_small_copy(
         } else {
             source.basename()
         };
-        if !opts.expressions.selects(&source_file, source_path)?
+        let selected = opts.expressions.selects(&source_file, source_path)?;
+        if !selected
             || opts.expressions.permits_known(
                 crate::expression::Facts::Complete(&source_file),
                 source_path,
@@ -1575,6 +1587,13 @@ fn attempt_small_copy(
                 &destination_path,
             )? == Some(false)
         {
+            if opts.verbose > 0 {
+                let reason = if selected { "--copy-if" } else { "--where" };
+                skipped.push(format!(
+                    "skip {} ({reason})",
+                    display_plan_source(source, args)
+                ));
+            }
             continue;
         }
         // The receiver decides whether an existing destination needs block
@@ -1920,17 +1939,30 @@ fn attempt_small_copy(
         );
     }
     progress.files_excluded.fetch_add(excluded as u64, Relaxed);
+    progress.filtered.fetch_add(excluded as u64, Relaxed);
     progress
         .scanned
         .fetch_add((srcs.len() + excluded) as u64, Relaxed);
     announce_detached_ready()?;
     print_small_copy_diagnostics(args, dst_ep);
+    for line in skipped {
+        progress.println(&line);
+    }
 
     // Payload sources were rechecked before sending. Quick checks keep the
     // planning-time snapshot, including metadata-only repairs.
-    for ((entry, (_, rel_bytes, rel)), result) in entries.iter().zip(&targets).zip(results) {
+    for (((entry, (target, rel_bytes, rel)), result), source) in
+        entries.iter().zip(&targets).zip(results).zip(srcs)
+    {
         if result.disposition == SmallCopyDisposition::Excluded {
             progress.files_excluded.fetch_add(1, Relaxed);
+            progress.filtered.fetch_add(1, Relaxed);
+            if opts.verbose > 0 {
+                progress.println(&format!(
+                    "skip {} (--copy-if)",
+                    display_plan_target(dst, target, args)
+                ));
+            }
             continue;
         }
         if matches!(
@@ -1940,6 +1972,9 @@ fn attempt_small_copy(
             progress.files_unchanged.fetch_add(1, Relaxed);
             progress.bytes_unchanged.fetch_add(entry.size, Relaxed);
             progress.add_unchanged_file_bytes(entry.size);
+            if result.disposition == SmallCopyDisposition::ContentMatched {
+                progress.compared_contents.store(true, Relaxed);
+            }
             let listing = kept_small_file_listing(&result);
             if let Some(error) = result.error {
                 let error = endpoint_error(error);
@@ -1949,6 +1984,24 @@ fn attempt_small_copy(
                     os_kind_of(&error),
                     Some((rel_bytes, listing)),
                 );
+            } else if result.repaired {
+                progress.metadata_updates.fetch_add(1, Relaxed);
+                if opts.verbose > 0 {
+                    progress.println(&format!(
+                        "updated metadata {}",
+                        display_plan_target(dst, target, args)
+                    ));
+                }
+            } else if opts.verbose > 0 {
+                let reason = if result.disposition == SmallCopyDisposition::QuickChecked {
+                    opts.quick_match_reason()
+                } else {
+                    "contents matched"
+                };
+                progress.println(&format!(
+                    "skip {} ({reason})",
+                    display_plan_target(dst, target, args)
+                ));
             }
             continue;
         }
@@ -2017,7 +2070,11 @@ fn attempt_small_copy(
             });
         }
         if opts.verbose > 0 {
-            progress.println(rel);
+            progress.println(&format!(
+                "{} → {}",
+                display_plan_source(source, args),
+                display_plan_target(dst, target, args)
+            ));
         }
     }
 
@@ -2058,7 +2115,19 @@ fn attempt_small_copy(
     if !args.quiet && !args.output.suppress_summary {
         print_transfer_summary(
             &terminal,
-            Some(progress.bytes_reused()),
+            Some(summary::Details {
+                progress,
+                opts,
+                target: display_plan_target(
+                    dst,
+                    if targets.len() == 1 {
+                        &targets[0].0
+                    } else {
+                        &operator_dst_root
+                    },
+                    args,
+                ),
+            }),
             elapsed,
             "",
             &received_at(args, dst, args.native.placement == Placement::Into),
@@ -2100,13 +2169,9 @@ fn show_statistics(args: &Args) -> bool {
     !args.output.suppress_summary || args.receiver.restricted_grant.is_some()
 }
 
-/// Keep the interactive summary compact; `--stats` also requests it in pipes.
+/// Phase timings are opt-in, including when stderr is a terminal.
 fn print_timings(args: &Args, progress: &Progress) {
-    use std::io::IsTerminal;
-    if (args.stats || args.progress || std::io::stderr().is_terminal())
-        && show_statistics(args)
-        && !args.quiet
-    {
+    if (args.stats || args.progress) && show_statistics(args) && !args.quiet {
         let t = progress.timings();
         let seconds = |ms: Option<u64>| ms.unwrap_or(0) as f64 / 1000.0;
         let install = t
@@ -2137,9 +2202,9 @@ fn print_statistics(opts: &Opts, progress: &Progress, connections: &str, tcp_sta
         if opts.dry_run {
             (
                 "files needing content work",
-                "files with unchanged content",
+                "files matching comparison",
                 "logical bytes needing content work",
-                "logical bytes with unchanged content",
+                "logical bytes matching comparison",
                 progress.bytes_total.load(Relaxed),
             )
         } else {
@@ -2210,11 +2275,11 @@ fn transfer_summary_counts(
     let reused = reused.or((terminal.files_unchanged == 0).then_some(terminal.bytes_unchanged));
     let Some(reused) = reused.map(|reused| reused.min(terminal.bytes_unchanged)) else {
         return format!(
-            "transferred {} files ({}){destination}, {} unchanged or reused ({} files unchanged)",
-            commas(terminal.files_transferred),
+            "transferred {} ({}){destination}, {} unchanged or reused ({} unchanged)",
+            count_label(terminal.files_transferred, "file", "files"),
             human(terminal.bytes_transferred),
             human(terminal.bytes_unchanged),
-            commas(terminal.files_unchanged),
+            count_label(terminal.files_unchanged, "file", "files"),
         );
     };
     let reused_note = if reused > 0 {
@@ -2223,48 +2288,12 @@ fn transfer_summary_counts(
         String::new()
     };
     format!(
-        "transferred {} files ({}{reused_note}){destination}, {} unchanged ({} files)",
-        commas(terminal.files_transferred),
+        "transferred {} ({}{reused_note}){destination}, {} unchanged ({})",
+        count_label(terminal.files_transferred, "file", "files"),
         human(terminal.bytes_transferred),
         human(terminal.bytes_unchanged - reused),
-        commas(terminal.files_unchanged),
+        count_label(terminal.files_unchanged, "file", "files"),
     )
-}
-
-/// The one summary line a completed copy prints, rendered from the same
-/// record the results stream settles with, and the data reused inside
-/// transferred files when this process counted it. `destination` is empty or
-/// where a copy to a receiving machine put its files ([`received_at`]).
-pub(crate) fn print_transfer_summary(
-    terminal: &crate::results::ResultRecord,
-    reused: Option<u64>,
-    elapsed: f64,
-    deletions: &str,
-    destination: &str,
-) {
-    crate::output::human_stdout!(
-        "syq: {}, {} dirs created{}{}{}",
-        transfer_summary_counts(terminal, reused, destination),
-        commas(terminal.directories_created),
-        deletions,
-        format_args!(
-            ", {} at {}/s",
-            crate::progress::hms(elapsed),
-            human((terminal.bytes_transferred as f64 / elapsed.max(0.001)) as u64)
-        ),
-        if terminal.errors > 0 {
-            format!(", {} errors", terminal.errors)
-        } else {
-            String::new()
-        }
-    );
-    if let Some(summary) = terminal
-        .replaced_not_in_place
-        .as_ref()
-        .and_then(|counts| in_place_refusal_summary(&counts.counts(), false))
-    {
-        crate::output::human_stdout!("syq: {summary}");
-    }
 }
 
 /// Where a copy to a receiving machine (`--to @NAME`) put its files, for its
@@ -2272,8 +2301,8 @@ pub(crate) fn print_transfer_summary(
 /// path given with `--as`. The machine resolves the destination in its
 /// receiving profile's directory and its approval returns the full path, so
 /// the summary says where the files are rather than leaving the user to
-/// work out the profile's directory. Other copies name their destination in
-/// the command and leave it out.
+/// work out the profile's directory. Other native copies append their
+/// resolved destination after the counts.
 fn received_at(args: &Args, dst: &Location, into: bool) -> String {
     if !crate::destination::is_named(&args.receiver.restricted_grant)
         || !dst
@@ -2509,12 +2538,29 @@ pub fn run(mut args: Args) -> Result<i32> {
     // Authorization selection may open the destination SSH connection. Count
     // that setup in the total run, including across a local helper exec.
     let show_progress = !args.no_progress && !args.quiet && !args.dry_run;
-    let progress = Progress::transfer_starting_at(
+    let mut progress = Progress::transfer_starting_at(
         show_progress,
         args.progress,
         args.output.width,
         crate::destination::handoff::copy_start(),
     );
+    let display = Arc::get_mut(&mut progress).expect("new progress");
+    display.local_copy = args.native.interface == Interface::NativeCp
+        && !args.native.locations.iter().any(Location::is_remote);
+    display.retry_hint = args.native.interface == Interface::NativeCp
+        && !args.copy_policy.moving
+        && !args.inplace
+        && !args.delete
+        && args.native.target_existence == Existence::Any
+        && args.mapping.path.is_none()
+        && args.output.results_override.is_none()
+        && args.output.results.is_none()
+        && args.output.results_fd.is_none()
+        && args.output.results_token.is_none()
+        && matches!(
+            args.copy_policy.if_exists,
+            None | Some(crate::cli::IfExists::Update)
+        );
     // Re-exec before consuming stdin or opening results. A failed handoff still
     // settles the normal automation stream below.
     let handoff = crate::destination::handoff::copy(&mut args, &progress);
@@ -5021,6 +5067,9 @@ fn run_transfer(
         .map_err(|error| new_root_refused(error, root_create_condition, &shown))?;
         mutation_root_condition = target_identity(&created);
     }
+    if create_root && !defer_destination_mutations {
+        progress.container_created.store(true, Relaxed);
+    }
     if debug() {
         crate::output::diagnostic!(
             "syq: destination preflight complete at {:.2}s",
@@ -6202,7 +6251,18 @@ fn run_transfer(
         } else {
             print_transfer_summary(
                 &terminal,
-                Some(progress.bytes_reused()),
+                Some(summary::Details {
+                    progress: &progress,
+                    opts: &opts,
+                    target: display_plan_target(
+                        dst,
+                        match dry_run_mappings.as_slice() {
+                            [mapping] => &mapping.target,
+                            _ => &dst_root,
+                        },
+                        &args,
+                    ),
+                }),
                 elapsed,
                 &deletion_summary(
                     delete_plan,

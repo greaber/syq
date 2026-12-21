@@ -11013,6 +11013,56 @@ fn summary_record(
 }
 
 #[test]
+fn terminal_copy_summary_distinguishes_changes_from_checks_and_skips() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let worker = pipeline_worker(&sched, &unused, &unused, true);
+    let p = &worker.progress;
+    let describe = |record: &crate::results::ResultRecord| {
+        summary::describe(
+            record,
+            Some(&summary::Details {
+                progress: p,
+                opts: &worker.opts,
+                target: "little.txt".into(),
+            }),
+            0.008,
+            "",
+            "",
+            true,
+        )
+    };
+    assert_eq!(
+        describe(&summary_record(1, 6, 0, 0)),
+        "copied 1 file (6 B) → little.txt"
+    );
+    let checked = summary_record(0, 0, 1, 6);
+    assert_eq!(
+        describe(&checked),
+        "up to date · 1 file matched by size and mtime → little.txt"
+    );
+    p.metadata_updates.store(1, Relaxed);
+    let repaired = describe(&checked);
+    assert!(
+        repaired.starts_with("updated metadata on 1 entry"),
+        "{repaired}"
+    );
+    assert!(!repaired.contains("up to date"), "{repaired}");
+    p.metadata_updates.store(0, Relaxed);
+    let mut skipped = summary_record(0, 0, 0, 0);
+    skipped.files_excluded = 1;
+    p.kept_existing.store(1, Relaxed);
+    assert_eq!(describe(&skipped), "1 existing entry kept → little.txt");
+    p.kept_existing.store(0, Relaxed);
+    p.filtered.store(1, Relaxed);
+    assert_eq!(describe(&skipped), "1 entry filtered out → little.txt");
+    p.filtered.store(0, Relaxed);
+    let mut link = summary_record(0, 0, 0, 0);
+    link.symlinks_created = 1;
+    assert_eq!(describe(&link), "1 symlink created → little.txt");
+}
+
+#[test]
 fn the_summary_shows_reused_data_with_transferred_files_not_as_unchanged() {
     const MIB: u64 = 1 << 20;
     // A retry that reused 120 MiB inside the files it finished.
@@ -11036,12 +11086,12 @@ fn the_summary_shows_reused_data_with_transferred_files_not_as_unchanged() {
     let both = summary_record(1, MIB, 2, 10 * MIB);
     assert_eq!(
         transfer_summary_counts(&both, Some(2 * MIB), ""),
-        "transferred 1 files (1.00 MiB, plus 2.00 MiB reused), 8.00 MiB unchanged (2 files)"
+        "transferred 1 file (1.00 MiB, plus 2.00 MiB reused), 8.00 MiB unchanged (2 files)"
     );
     // The results alone cannot split them.
     assert_eq!(
         transfer_summary_counts(&both, None, ""),
-        "transferred 1 files (1.00 MiB), 10.0 MiB unchanged or reused (2 files unchanged)"
+        "transferred 1 file (1.00 MiB), 10.0 MiB unchanged or reused (2 files unchanged)"
     );
 }
 

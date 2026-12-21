@@ -1498,11 +1498,7 @@ impl Worker {
                 });
             }
             self.opts.settled_source_job(j, j.dst_entry.as_deref());
-            if self.opts.itemize {
-                self.progress.println(&self.opts.itemized_job(j, false));
-            } else if self.opts.verbose > 0 {
-                self.progress.println(j.rel());
-            }
+            self.report_completion(j, false);
         }
         Ok(())
     }
@@ -1618,6 +1614,7 @@ impl Worker {
         }
         self.sched.take_receiver_hold(idx);
         self.progress.files_total.fetch_sub(1, Relaxed);
+        self.progress.kept_existing.fetch_add(1, Relaxed);
         self.progress.files_excluded.fetch_add(1, Relaxed);
         if !self.opts.quiet {
             self.progress
@@ -4001,11 +3998,7 @@ impl Worker {
 
     pub(super) fn complete_file(&self, job: WorkerJob, matched: bool) -> Result<()> {
         self.opts.settled_source_job(&job, job.dst_entry.as_deref());
-        if self.opts.itemize {
-            if let Some(line) = self.opts.itemized_completion(&job, matched) {
-                self.progress.println(&line);
-            }
-        }
+        self.report_completion(&job, matched);
         if matched {
             // Every byte of a matched file was counted as unchanged.
             self.progress.files_total.fetch_sub(1, Relaxed);
@@ -4033,10 +4026,44 @@ impl Worker {
                 );
             }
         }
-        if !matched && self.opts.verbose > 0 && !self.opts.itemize {
-            self.progress.println(job.rel());
-        }
         Ok(())
+    }
+
+    /// The receiver may have repaired metadata even though every byte
+    /// matched. Count the same changes that rsync itemizes.
+    pub(super) fn report_completion(&self, job: &WorkerJob, matched: bool) {
+        let opts = &self.opts;
+        if matched {
+            self.progress.compared_contents.store(true, Relaxed);
+            let Some(destination) = job.dst_entry.as_deref() else {
+                return;
+            };
+            if opts.metadata_fix_flags(job.rel_bytes(), &job.entry, destination) == 0
+                && !opts.inode_metadata_differs(job.rel_bytes(), &job.entry, destination)
+            {
+                if opts.verbose > 0 && !opts.rsync_creation {
+                    self.progress
+                        .println(&format!("skip {} (contents matched)", display(&job.dst())));
+                }
+                return;
+            }
+            self.progress.metadata_updates.fetch_add(1, Relaxed);
+        }
+        if opts.itemize {
+            self.progress.println(&opts.itemized_job(job, matched));
+        } else if opts.verbose > 0 {
+            if !opts.rsync_creation {
+                let target = display(&job.dst());
+                if matched {
+                    self.progress.println(&format!("updated metadata {target}"));
+                } else {
+                    self.progress
+                        .println(&format!("{} → {target}", display(&job.src())));
+                }
+            } else if !matched {
+                self.progress.println(job.rel());
+            }
+        }
     }
 
     // Keep digest reads in workers so one large file cannot stall directory

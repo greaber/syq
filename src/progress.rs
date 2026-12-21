@@ -18,6 +18,17 @@ pub struct Progress {
     pub(crate) tuning_history: std::sync::OnceLock<crate::tune::history::Recorder>,
     pub(crate) observations: crate::transfer_observations::Observations,
     pub enabled: bool,
+    /// Explicit --progress retains the final frame even for very short jobs.
+    forced: bool,
+    pub(crate) retry_hint: bool,
+    pub(crate) local_copy: bool,
+    /// Human-only breakdowns. The v1 results count matched file contents
+    /// independently of metadata, and exclude the destination container.
+    pub(crate) metadata_updates: AtomicU64,
+    pub(crate) compared_contents: AtomicBool,
+    pub(crate) container_created: AtomicBool,
+    pub(crate) kept_existing: AtomicU64,
+    pub(crate) filtered: AtomicU64,
     pub width: Option<usize>,
     /// Removal mode: header counts entries instead of bytes.
     pub rm: bool,
@@ -226,7 +237,18 @@ impl Progress {
             tuning_destination_devices: Default::default(),
             tuning_history: std::sync::OnceLock::new(),
             observations: Default::default(),
-            enabled: enabled && (force || std::io::stderr().is_terminal()),
+            enabled: enabled
+                && (force
+                    || (std::io::stderr().is_terminal()
+                        && std::env::var_os("TERM").is_none_or(|term| term != "dumb"))),
+            forced: force,
+            retry_hint: false,
+            local_copy: false,
+            metadata_updates: AtomicU64::new(0),
+            compared_contents: AtomicBool::new(false),
+            container_created: AtomicBool::new(false),
+            kept_existing: AtomicU64::new(0),
+            filtered: AtomicU64::new(0),
             width,
             rm: false,
             stream: false,
@@ -576,7 +598,12 @@ impl Progress {
                 });
             }
         }
-        if !self.enabled || !draw {
+        // Do not flash a bar on short jobs. Still sample automation and
+        // tuning from the first tick and never wait for the display threshold.
+        if !self.enabled
+            || !draw
+            || (!self.forced && self.start.elapsed() < Duration::from_millis(180))
+        {
             return;
         }
         let age = now - t.samples.back().unwrap().0;
@@ -588,7 +615,8 @@ impl Progress {
         } else if !scan_done {
             format!("scanning {}", commas(self.scanned.load(Relaxed)))
         } else if self.errors.load(Relaxed) > 0 {
-            format!("{} errors", self.errors.load(Relaxed))
+            let n = self.errors.load(Relaxed);
+            format!("{n} {}", if n == 1 { "error" } else { "errors" })
         } else if !self.rm && done >= total && fdone < ftotal {
             "finishing".to_string()
         } else if age >= Duration::from_secs(5) && !self.rm {
@@ -615,7 +643,16 @@ impl Progress {
                 },
             )
         };
-        let mut details = vec![state, format!("elapsed {}", hms(elapsed.as_secs_f64()))];
+        let mut details = vec![state];
+        let reused = self.bytes_reused();
+        if self.separate_transfer_timing && reused > 0 {
+            details.push(format!("{} reused", human(reused)));
+        } else if self.retry_hint && status.is_none() && !self.forced && scan_done {
+            // This frame remains visible on Ctrl-C without intercepting the
+            // signal or delaying termination to print a diagnostic.
+            details.push("rerun to resume".into());
+        }
+        details.push(format!("elapsed {}", hms(elapsed.as_secs_f64())));
         if status.is_none() && age < Duration::from_secs(5) && !self.rm {
             if let Some(eta) = eta {
                 details.push(format!("ETA {}", hms(eta)));
@@ -624,11 +661,16 @@ impl Progress {
         if !self.rm {
             details.push(format!("files {fdone}/{ftotal}"));
         }
-        if skipped > 0 {
-            details.push(format!("unchanged {}", human(skipped)));
+        let unchanged = if self.separate_transfer_timing {
+            self.bytes_in_unchanged_files.load(Relaxed)
+        } else {
+            skipped
+        };
+        if unchanged > 0 {
+            details.push(format!("unchanged {}", human(unchanged)));
         }
         let active = self.active_workers.load(Relaxed);
-        if active > 0 {
+        if active > 0 && !self.local_copy {
             details.push(format!("{active} conn"));
         }
         let line = bar_line(
@@ -650,7 +692,7 @@ impl Progress {
         crate::output::draw_progress(line);
     }
 
-    /// Leave the final bar visible. Call after joining the ticker, with the
+    /// Keep explicitly requested bars and failure details. Call after joining the ticker, with the
     /// actual operation outcome; a full byte counter alone is not success.
     /// A failure before the live display started draws no bar: its zero
     /// counts would only stand between the user and the error.
@@ -659,9 +701,15 @@ impl Progress {
         self.clock.finish();
         self.render_status(
             Some(if success { "done" } else { "incomplete" }),
-            success || self.ticker_started.load(Relaxed),
+            if success {
+                self.forced
+            } else {
+                self.ticker_started.load(Relaxed)
+            },
         );
-        if self.enabled {
+        if success && !self.forced {
+            self.clear();
+        } else if self.enabled {
             crate::output::finish_progress();
         }
         if self.observations.human_summary.load(Relaxed) {

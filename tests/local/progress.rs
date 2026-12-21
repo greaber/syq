@@ -1,6 +1,58 @@
 use super::*;
 
 #[test]
+fn native_live_copy_reports_paths_skips_and_metadata_only_repairs() {
+    let t = Tmp::new();
+    let source = t.s("original");
+    let target = t.s("renamed");
+    write(&t.path("original"), b"hello!");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+    let copy = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([
+                "cp",
+                &source,
+                "--as",
+                &target,
+                "--copy-metadata=permissions",
+                "-v",
+            ])
+            .args(extra)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let copied = copy(&[]);
+    assert!(copied.contains(&format!("{source} → {target}")), "{copied}");
+    assert!(copied.contains("transferred 1 file (6 B)"), "{copied}");
+    let kept = copy(&["--if-exists=keep"]);
+    assert!(
+        kept.contains("destination exists") && kept.contains("1 existing entry kept"),
+        "{kept}"
+    );
+    let filtered = copy(&["--where=false"]);
+    assert!(
+        filtered.contains("(--where)") && filtered.contains("1 entry filtered out"),
+        "{filtered}"
+    );
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+    let changed = copy(&[]);
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o755);
+    // Filesystems without trustworthy link counts require replacement.
+    if transferred(&changed) == 0 {
+        assert!(changed.contains("updated metadata on 1 entry"), "{changed}");
+    } else {
+        assert!(changed.contains("transferred 1 file (6 B)"), "{changed}");
+    }
+    let same = copy(&[]);
+    assert!(!same.contains("updated metadata"), "{same}");
+    assert!(same.contains("size and mtime matched"), "{same}");
+    let hash = copy(&["--compare=hash"]);
+    assert!(hash.contains("matched by hash"), "{hash}");
+}
+
+#[test]
 fn verbose_copy_escapes_peer_filename_control_characters() {
     let t = Tmp::new();
     let name = "file\x1b]52;c;ZXZpbA==\x07\nline\r";

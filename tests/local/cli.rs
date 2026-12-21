@@ -375,7 +375,7 @@ fn native_comparison_blocks_reuse_only_verified_matching_bytes() {
     // and "unchanged" only for files left alone.
     assert!(
         stdout.contains(
-            "syq: transferred 1 files (256 KiB, plus 256 KiB reused), 0 B unchanged (0 files),"
+            "syq: transferred 1 file (256 KiB, plus 256 KiB reused), 0 B unchanged (0 files),"
         ),
         "{stdout}"
     );

@@ -1489,6 +1489,11 @@ impl Planner<'_> {
                         self.dst_seen.record(&join(dst_root, &m.dst), Claim::Weak);
                     }
                     self.progress.files_excluded.fetch_add(1, Relaxed);
+                    self.progress.filtered.fetch_add(1, Relaxed);
+                    if self.opts.verbose > 0 {
+                        self.progress
+                            .println(&format!("skip {} (--where)", display(&m.src)));
+                    }
                     continue;
                 }
                 // Destination ancestors: consistent with what earlier entries
@@ -1694,6 +1699,13 @@ impl Planner<'_> {
                         self.dst_seen.record(&dst, Claim::Weak);
                     }
                     self.progress.files_excluded.fetch_add(1, Relaxed);
+                    self.progress.filtered.fetch_add(1, Relaxed);
+                    if self.opts.verbose > 0 {
+                        self.progress.println(&format!(
+                            "skip {} (--where)",
+                            display(&join(src_root, &entry.path))
+                        ));
+                    }
                     continue;
                 }
                 selected.push(entry);
@@ -2141,6 +2153,7 @@ impl Planner<'_> {
                 }
                 let anchor = activate_control_destination(self.dst, selection, root.clone())?;
                 if is_destination_root && created {
+                    self.progress.container_created.store(true, Relaxed);
                     self.mutation_root_condition = TargetCondition::Matches {
                         dev: anchor.dev,
                         ino: anchor.ino,
@@ -2158,6 +2171,7 @@ impl Planner<'_> {
                 };
                 let created = mkdir_root(self.dst, (&root, &self.shown_dst_root), condition, mode)
                     .map_err(|error| new_root_refused(error, condition, &self.shown_dst_root))?;
+                self.progress.container_created.store(true, Relaxed);
                 self.mutation_root_condition = target_identity(&created);
             }
         }
@@ -2547,6 +2561,11 @@ impl Planner<'_> {
                 .with_context(|| format!("entry {}", p.rel))?
             {
                 self.progress.files_excluded.fetch_add(1, Relaxed);
+                self.progress.filtered.fetch_add(1, Relaxed);
+                if opts.verbose > 0 {
+                    self.progress
+                        .println(&format!("skip {} (--copy-if)", display(&p.dst)));
+                }
                 return Ok(());
             }
         }
@@ -2602,6 +2621,13 @@ impl Planner<'_> {
             self.progress.files_excluded.fetch_add(1, Relaxed);
             // --remove-source-files keeps the file and reports it, as it
             // does a file reached through another machine.
+            if opts.verbose > 0 && !opts.rsync_creation && !opts.dry_run {
+                self.progress.println(&format!(
+                    "skip {} ({})",
+                    display(&dst_path),
+                    opts.quick_match_reason()
+                ));
+            }
             opts.settled_source_file(&src_path, &source, &e, dst_entry.as_ref());
             if self.track_claims && !contested {
                 // Nothing will be written here; let another source have it.
@@ -2621,6 +2647,9 @@ impl Planner<'_> {
             || opts.min_size.is_some_and(|m| e.size < m)
             || self.skip_existing(&dst_entry)
         {
+            if opts.ignore_existing && dst_entry.is_some() {
+                self.note_kept(&dst_path, "destination exists");
+            }
             self.progress.files_excluded.fetch_add(1, Relaxed);
             return;
         }
@@ -2655,6 +2684,7 @@ impl Planner<'_> {
                     && (d.mtime, d.mtime_nsec) > (e.mtime, e.mtime_nsec)
             });
         if dst_newer {
+            self.note_kept(&dst_path, "destination is newer");
             self.progress.files_excluded.fetch_add(1, Relaxed);
             return;
         }
@@ -2748,6 +2778,13 @@ impl Planner<'_> {
             self.progress.files_unchanged.fetch_add(1, Relaxed);
             self.progress.bytes_unchanged.fetch_add(e.size, Relaxed);
             self.progress.add_unchanged_file_bytes(e.size);
+            if opts.verbose > 0 && !opts.rsync_creation && !opts.dry_run {
+                self.progress.println(&format!(
+                    "skip {} ({})",
+                    display(&dst_path),
+                    opts.quick_match_reason()
+                ));
+            }
             opts.settled_source_file(&src_path, &source, &e, dst_entry.as_ref());
         } else if opts.dry_run
             && opts.previews_by_comparing()
@@ -3006,6 +3043,9 @@ impl Planner<'_> {
             ("create_special", "special")
         };
         if self.skip_existing(&dst_entry) {
+            if dst_entry.is_some() {
+                self.note_kept(&dst_path, "destination exists");
+            }
             self.progress.files_excluded.fetch_add(1, Relaxed);
             return;
         }
@@ -3017,6 +3057,7 @@ impl Planner<'_> {
                 .as_ref()
                 .is_some_and(|d| (d.mtime, d.mtime_nsec) > (e.mtime, e.mtime_nsec))
         {
+            self.note_kept(&dst_path, "destination is newer");
             self.progress.files_excluded.fetch_add(1, Relaxed);
             return;
         }
@@ -3119,7 +3160,13 @@ impl Planner<'_> {
             dst_rel: dst_rel.clone(),
             action,
             kind,
-            name: if symlink { rel + &arrow() } else { rel },
+            name: if opts.verbose > 0 && !opts.rsync_creation {
+                format!("{}{}", display(&dst_path), arrow())
+            } else if symlink {
+                rel + &arrow()
+            } else {
+                rel
+            },
             quiet: false,
             itemized: opts
                 .itemize
@@ -4015,10 +4062,15 @@ impl Planner<'_> {
             && !self.implicit_dirs.contains(p)
     }
 
-    /// With -i, list the directories of a live batch whose metadata the
-    /// copy changes. Created directories are listed as they are created.
-    fn itemize_existing_directories(&self, planned: &[PlannedDir], dst_root: &[u8]) {
-        if !self.opts.itemize {
+    /// Reuse the preview's set to identify directory metadata changes
+    /// when finalization confirms them. A path can occur in several batches.
+    fn itemize_existing_directories(&mut self, planned: &[PlannedDir], dst_root: &[u8]) {
+        if !self.opts.itemize
+            && (self.opts.quiet
+                || (self.opts.matching_flags == 0
+                    && self.opts.mapping_metadata.is_empty()
+                    && !self.opts.inode_preservation.any()))
+        {
             return;
         }
         for (p, dst_rel, e, destination) in planned {
@@ -4026,6 +4078,10 @@ impl Planner<'_> {
                 if !self.created_dirs.contains(p)
                     && self.existing_directory_metadata_differs(p, dst_rel, e, d)
                 {
+                    self.dry_run_changes.metadata_directories.insert(p.clone());
+                    if !self.opts.itemize {
+                        continue;
+                    }
                     self.progress.println(&self.opts.itemized(
                         Update::Attributes,
                         e,
@@ -4210,6 +4266,11 @@ impl Planner<'_> {
         for ((dst, kind, replacement), error) in entries.into_iter().zip(errors) {
             match (error, replacement) {
                 (None, Some(replacement)) => {
+                    self.progress.metadata_updates.fetch_add(1, Relaxed);
+                    if self.opts.verbose > 0 && !self.opts.rsync_creation {
+                        self.progress
+                            .println(&format!("updated metadata {}", display(&replacement.dst)));
+                    }
                     let Replacement {
                         source: (src_path, source),
                         entry,
@@ -4314,6 +4375,7 @@ impl Planner<'_> {
         for (i, queued) in op_names.iter().enumerate() {
             let error = errs.get(i).cloned().flatten();
             if kept[i] {
+                self.progress.kept_existing.fetch_add(1, Relaxed);
                 self.progress.files_excluded.fetch_add(1, Relaxed);
                 if !opts.quiet {
                     self.progress.eprintln(&format!(
@@ -4942,6 +5004,14 @@ impl Planner<'_> {
                 message,
                 crate::results::ReceiverListing::Unlisted,
             );
+        }
+    }
+
+    fn note_kept(&self, path: &[u8], reason: &str) {
+        self.progress.kept_existing.fetch_add(1, Relaxed);
+        if self.opts.verbose > 0 && !self.opts.rsync_creation {
+            self.progress
+                .println(&format!("keep {} ({reason})", display(path)));
         }
     }
 
@@ -6430,6 +6500,13 @@ impl Planner<'_> {
                     self.report_metadata_failure(dst, DeclaredKind::Dir, &error);
                 } else {
                     self.directory_restorations.remove(path);
+                    if !aborted && self.dry_run_changes.metadata_directories.remove(path) {
+                        self.progress.metadata_updates.fetch_add(1, Relaxed);
+                        if self.opts.verbose > 0 && !self.opts.rsync_creation {
+                            self.progress
+                                .println(&format!("updated metadata {}", display_directory(path)));
+                        }
+                    }
                 }
             }
             if let Some(error) = capacity_error {

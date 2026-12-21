@@ -482,7 +482,7 @@ fn settle(mut relay: Relay, settlement: Settlement<'_>) -> Result<i32> {
         // The coordinator's summary was suppressed: render it from the same
         // final result the machine reads, so the two cannot disagree.
         if !quiet && !relay.dry_run {
-            print_summary(&terminal);
+            print_summary(&terminal, dst_host);
         }
         writer.emit_result(&terminal);
         // A stream was settled: the process exits with the code it
@@ -571,12 +571,20 @@ fn compose_terminal(
     terminal
 }
 
-fn print_summary(terminal: &crate::results::ResultRecord) {
+fn print_summary(terminal: &crate::results::ResultRecord, dst_host: &str) {
     let deletions = match (terminal.deletions_blocked, terminal.deletions_completed) {
-        (Some(blocked), _) if blocked > 0 => format!(
-            ", {} planned for deletion (blocked)",
-            terminal.deletions_planned.unwrap_or(0)
-        ),
+        (Some(blocked), completed) if blocked > 0 => {
+            let count = if blocked == 1 {
+                "1 deletion".into()
+            } else {
+                format!("{} deletions", crate::progress::commas(blocked))
+            };
+            match completed {
+                Some(0) => format!(", {count} blocked, nothing deleted"),
+                Some(n) => format!(", {count} blocked, {n} deleted"),
+                None => format!(", {count} blocked"),
+            }
+        }
         (_, Some(deleted)) => format!(", {deleted} deleted"),
         _ => String::new(),
     };
@@ -588,7 +596,7 @@ fn print_summary(terminal: &crate::results::ResultRecord) {
         None,
         elapsed_ms as f64 / 1000.0,
         &deletions,
-        "",
+        &format!(" to {}", crate::output::display_name(dst_host.as_bytes())),
     );
 }
 
