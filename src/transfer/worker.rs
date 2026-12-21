@@ -4058,7 +4058,7 @@ impl Worker {
                     self.progress.println(&format!("updated metadata {target}"));
                 } else {
                     self.progress
-                        .println(&format!("{} → {target}", display(&job.src())));
+                        .println(&format!("{} → {target}", opts.display_source(&job.src())));
                 }
             } else if !matched {
                 self.progress.println(job.rel());

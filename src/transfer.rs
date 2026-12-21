@@ -432,6 +432,10 @@ fn shares_ssh_login(opts: &Opts, jobs: &crate::sched::Jobs, idx: usize) -> bool 
 }
 
 pub struct Opts {
+    /// Worker paths are relative to the selected source base. Keep that
+    /// context for verbose output without changing the registered paths.
+    source_base: Option<PathBytes>,
+    source_host: Option<String>,
     pub expressions: crate::expression::Policy,
     pub hash_policy: crate::hashing::HashPolicy,
     pub mapping_metadata: std::collections::HashMap<PathBytes, crate::mapping::Metadata>,
@@ -593,6 +597,17 @@ impl Opts {
     pub(crate) fn reuses_blocks(&self) -> bool {
         self.transfer_strategy
             .reuse_destination_blocks(self.same_host)
+    }
+
+    fn display_source(&self, path: &[u8]) -> String {
+        let path = match self.source_base.as_deref() {
+            Some(base) if !path.starts_with(b"/") => display(&join(base, path)),
+            _ => display(path),
+        };
+        match &self.source_host {
+            Some(host) => format!("{host}:{path}"),
+            None => path,
+        }
     }
 
     fn quick_match_reason(&self) -> &'static str {
@@ -2118,6 +2133,7 @@ fn attempt_small_copy(
             Some(summary::Details {
                 progress,
                 opts,
+                container: None,
                 target: display_plan_target(
                     dst,
                     if targets.len() == 1 {
@@ -3246,6 +3262,17 @@ fn run_transfer(
     }
 
     let mut opts = Opts {
+        source_base: args
+            .native
+            .source_root
+            .as_ref()
+            .or(args.native.source_cwd.as_ref())
+            .cloned(),
+        source_host: srcs[0]
+            .host
+            .as_deref()
+            .map(|host| crate::cli::endpoint_label(srcs[0].user.as_deref(), host, srcs[0].port))
+            .or_else(|| args.output.plan_source_host.clone()),
         local_copy_fd_budget: true,
         local_range_workers: Default::default(),
         hash_policy: args.hashing,
@@ -6254,6 +6281,10 @@ fn run_transfer(
                 Some(summary::Details {
                     progress: &progress,
                     opts: &opts,
+                    container: progress
+                        .container_created
+                        .load(Relaxed)
+                        .then(|| display_plan_target(dst, &dst_root, &args)),
                     target: display_plan_target(
                         dst,
                         match dry_run_mappings.as_slice() {

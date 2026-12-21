@@ -9,6 +9,7 @@ use std::io::IsTerminal;
 pub(crate) struct Details<'a> {
     pub(super) progress: &'a Progress,
     pub(super) target: String,
+    pub(super) container: Option<String>,
     pub(super) opts: &'a Opts,
 }
 
@@ -68,10 +69,15 @@ pub(super) fn describe(
         "special file created",
         "special files created",
     );
-    if let Some(p) = progress {
-        if p.container_created.load(Relaxed) {
-            parts.push("created destination container".into());
+    if let Some(d) = details {
+        if let Some(root) = &d.container {
+            parts.push(if root == &d.target {
+                "created destination directory".into()
+            } else {
+                format!("created {root}/")
+            });
         }
+        let p = d.progress;
         let metadata = p.metadata_updates.load(Relaxed);
         if metadata > 0 {
             parts.push(format!(

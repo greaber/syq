@@ -1491,8 +1491,10 @@ impl Planner<'_> {
                     self.progress.files_excluded.fetch_add(1, Relaxed);
                     self.progress.filtered.fetch_add(1, Relaxed);
                     if self.opts.verbose > 0 {
-                        self.progress
-                            .println(&format!("skip {} (--where)", display(&m.src)));
+                        self.progress.println(&format!(
+                            "skip {} (--where)",
+                            self.opts.display_source(&m.src)
+                        ));
                     }
                     continue;
                 }
@@ -1703,7 +1705,7 @@ impl Planner<'_> {
                     if self.opts.verbose > 0 {
                         self.progress.println(&format!(
                             "skip {} (--where)",
-                            display(&join(src_root, &entry.path))
+                            self.opts.display_source(&join(src_root, &entry.path))
                         ));
                     }
                     continue;

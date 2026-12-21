@@ -602,6 +602,8 @@ fn pipeline_worker(
     streaming: bool,
 ) -> Worker {
     let opts = Arc::new(Opts {
+        source_base: None,
+        source_host: None,
         local_copy_fd_budget: true,
         local_range_workers: Default::default(),
         capacity: Default::default(),
@@ -11025,6 +11027,7 @@ fn terminal_copy_summary_distinguishes_changes_from_checks_and_skips() {
                 progress: p,
                 opts: &worker.opts,
                 target: "little.txt".into(),
+                container: None,
             }),
             0.008,
             "",
