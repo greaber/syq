@@ -19,8 +19,10 @@ To remove everything inside a directory but keep the directory itself:
 syq rm --srcs-in cache
 ```
 
-Add `--dry-run -v` to preview what would be removed. A missing path is not an
-error. Removing files is permanent; completed deletions can't be undone.
+Add `--dry-run -v` to preview what would be removed. The verbose listing
+escapes control characters so a name containing a newline stays on one
+line. Use [`--results FILE`](automation.md#removal-records) for exact paths.
+A missing path is not an error. Completed deletions can't be undone.
 
 ## On another machine
 

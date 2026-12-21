@@ -130,6 +130,10 @@ impl CachedEndpoint {
     fn matches(&self, endpoint: &NativeEndpoint) -> bool {
         self.user == endpoint.user && self.host == endpoint.host && self.port == endpoint.port
     }
+
+    fn label(&self) -> String {
+        crate::cli::endpoint_label(self.user.as_deref(), &self.host, self.port)
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -251,22 +255,29 @@ fn run_cache(action: CacheAction) -> Result<()> {
                 crate::output::command_println!("completion endpoint cache is empty");
             } else {
                 for endpoint in cache.endpoints {
-                    crate::output::command_println!("{}", endpoint.endpoint().label());
+                    crate::output::command_println!("{}", endpoint.label());
                 }
             }
         }
         CacheAction::Forget { endpoint } => {
-            let endpoint = parse_native_endpoint(Some(&endpoint))?
-                .expect("an explicitly supplied endpoint parses to Some");
+            // Older versions cached names we no longer accept for connections.
+            // Keep normalizing valid input, but always allow an exact listing
+            // to be forgotten without trying to connect to it.
+            let canonical = parse_native_endpoint(Some(&endpoint)).map(|parsed| {
+                parsed
+                    .expect("an explicitly supplied endpoint parses to Some")
+                    .label()
+            });
+            let label = canonical.as_deref().unwrap_or(&endpoint);
             let removed = update_cache(|cache| {
                 let before = cache.endpoints.len();
-                cache.endpoints.retain(|cached| !cached.matches(&endpoint));
+                cache.endpoints.retain(|cached| cached.label() != label);
                 before != cache.endpoints.len()
             })?;
             if removed {
-                crate::output::command_println!("forgot {}", endpoint.label());
+                crate::output::command_human_stdout!("forgot {label}");
             } else {
-                crate::output::command_println!("{} was not cached", endpoint.label());
+                crate::output::command_println!("{} was not cached", canonical?);
             }
         }
         CacheAction::Clear => {
@@ -2223,7 +2234,10 @@ fn endpoint_candidate_value(
         return None;
     }
     let label = endpoint.label();
-    label.starts_with(typed).then_some(label)
+    if !label.starts_with(typed) || parse_native_endpoint(Some(&label)).is_err() {
+        return None;
+    }
+    Some(label)
 }
 
 fn ssh_config_endpoints() -> Vec<NativeEndpoint> {

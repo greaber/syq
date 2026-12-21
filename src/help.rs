@@ -294,7 +294,7 @@ pub(crate) fn filesystem(command: Command) -> Command {
             }
         }
         if rm && id == "verbose" {
-            arg = arg.help("List removed paths");
+            arg = arg.help("List removed paths, escaping control characters");
         } else if rm && id == "performance_tuning" {
             // Removal accepts only its own concurrency key, never the copy keys.
             arg = arg.long_help(if clean {

@@ -6,6 +6,7 @@
 //! command-restricted receivers deliberately reject native remove.
 
 use crate::cli::{Args, SourceSelection};
+use crate::output::display_name;
 use crate::progress::{commas, Progress};
 use crate::proto::{
     Kind, NativeRemoveDisposition, NativeRemoveErrorClass, NativeRemoveKind, NativeRemoveOutcome,
@@ -63,7 +64,7 @@ impl Kept {
         );
         for path in &self.paths {
             message.push_str("\n  ");
-            message.push_str(&String::from_utf8_lossy(path));
+            message.push_str(&display_name(path));
         }
         if self.count > self.paths.len() as u64 {
             message.push_str(&format!(
@@ -431,7 +432,7 @@ fn record_outcome(
             progress.files_total.fetch_add(1, Relaxed);
             progress.files_done.fetch_add(1, Relaxed);
             if verbose {
-                progress.println(&String::from_utf8_lossy(&outcome.path));
+                progress.println(&display_name(&outcome.path));
             }
             if let Some(writer) = results {
                 writer.emit_removal_trace(&RemovalRecord {
@@ -456,7 +457,7 @@ fn record_outcome(
             progress.files_total.fetch_add(1, Relaxed);
             progress.files_done.fetch_add(1, Relaxed);
             if verbose {
-                progress.println(&String::from_utf8_lossy(&outcome.path));
+                progress.println(&display_name(&outcome.path));
             }
             if let Some(writer) = results {
                 writer.emit_removal_result(&RemovalRecord {

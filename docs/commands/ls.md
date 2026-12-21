@@ -13,7 +13,9 @@ syq ls --on s3://backups laptop/
 Without a `PATH`, `ls` lists the current directory, or the bucket's root on
 S3. A directory `PATH` lists what it holds; any other `PATH` lists only itself.
 Paths print starting with each `PATH` as you gave it, and directories print
-without a trailing slash.
+without a trailing slash. On a terminal, `ls` escapes control characters in
+names and symlink targets. See [Output](find.md#output) for how to pass
+exact names to another program.
 
 On S3, `ls` needs only permission to list the bucket, unless `--where` or
 `--include` asks for metadata that listings lack; see

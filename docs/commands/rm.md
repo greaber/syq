@@ -64,7 +64,7 @@ syq rm [OPTIONS] --srcs-in DIR
 | Argument / option | Meaning |
 |---|---|
 | `-n, --dry-run` | Preview without changing files; remote setup may still install syq, and requested results files are still written |
-| `-v, --verbose...` | List removed paths |
+| `-v, --verbose...` | List removed paths, escaping control characters |
 | `-q, --quiet` | Suppress non-error messages |
 
 ## Performance tuning

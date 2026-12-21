@@ -45,9 +45,14 @@ counts direct children and individually named files as level 1.
 
 ## Output
 
-By default, `find` prints one path per line. Names can hold newlines, so
-when another program reads the paths, use `--null` (also `--print0`), as in
-`syq find -0 | xargs -0 du`.
+On a terminal, `find` and `ls` quote names and symlink targets that contain
+control characters, invalid UTF-8, double quotes or backslashes. For example,
+a newline in a name appears as `\n`. Piping or redirecting the default or
+`--long` output preserves the original bytes, including embedded newlines.
+
+To pass exact paths to another program, use `--null` (also `--print0`).
+In `syq find -0 | xargs -0 du --`, the `--` tells `du` to treat names
+beginning with a dash as paths.
 
 `--long` prints each entry's kind, size, modification time in UTC, and path,
 and `-> TARGET` after a symlink. On S3, the time is the S3 Last-Modified time.
@@ -69,8 +74,7 @@ an error. An entry without a selected field, such as a directory's `size`,
 leaves it out. On S3, passing `--include kind` checks each object's stored kind
 (distinguishing symlinks from regular files), whereas the default `--json`
 fields read only the listing. JSON can only hold UTF-8 text, so a name that
-isn't valid UTF-8 fails `--json`; `--null` and the other forms print it
-unchanged.
+isn't valid UTF-8 fails `--json`. Use `--null` to keep its original bytes.
 
 ## Filtering
 
@@ -82,8 +86,8 @@ syq find --where 'kind = "dir" and name glob "*-old"'
 syq find logs --where 'path glob "logs/2026-*/**" and mtime > now - 7d'
 ```
 
-`path` in an expression is the path as printed. To skip whole directories
-without reading them, use `--ignore PATTERN` or `--ignore-from FILE`; their
+`path` in an expression is the path before display quoting. To skip whole
+directories without reading them, use `--ignore PATTERN` or `--ignore-from FILE`. Their
 gitignore-style rules match paths relative to each `PATH`, as in
 [`cp`](../copy-files.md#ignoring-paths).
 

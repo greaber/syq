@@ -317,6 +317,33 @@ fn json_long_and_null_formats() {
 }
 
 #[test]
+fn terminal_listings_escape_each_path_and_link_target_before_framing() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::os::unix::fs::symlink("target\tname", temp.path().join("two\nlines")).unwrap();
+    let mut options = options(temp.path());
+    options.sort = Some("path".parse().unwrap());
+    options.format = Format::TerminalPlain;
+    assert_eq!(lines(&options), [r#""two\nlines""#]);
+    options.format = Format::TerminalLong;
+    let long = lines(&options);
+    assert_eq!(long.len(), 1);
+    assert!(
+        long[0].ends_with(r#"  "two\nlines" -> "target\tname""#),
+        "{long:?}"
+    );
+    options.format = Format::Long;
+    assert!(captured(&options)
+        .unwrap()
+        .out
+        .ends_with(b"  two\nlines -> target\tname\n"));
+    options.format = Format::Null;
+    assert_eq!(captured(&options).unwrap().out, b"two\nlines\0");
+    options.format = Format::Json;
+    let row: serde_json::Value = serde_json::from_slice(&captured(&options).unwrap().out).unwrap();
+    assert_eq!(row["path"], "two\nlines");
+}
+
+#[test]
 fn names_that_are_not_utf8_print_raw_but_not_as_json() {
     if !crate::test_support::filesystem_accepts_non_utf8_names() {
         return;

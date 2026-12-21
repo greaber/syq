@@ -857,6 +857,52 @@ fn native_endpoints_are_separate_from_paths() {
     assert!(parse_native_endpoint(Some("host/path")).is_err());
 }
 
+#[test]
+fn ordinary_ssh_endpoints_keep_shell_syntax_out_of_host_and_login_only() {
+    for endpoint in [
+        "two words",
+        "user\tname@nas",
+        "-user@nas",
+        "alias\n",
+        "a'b",
+        "a\"b",
+        "a$b",
+        "a;b",
+        "user|name@host",
+        "a&b",
+        "a(b)",
+        "a\\b",
+        "a@b@host",
+        "a\u{202e}b",
+        "user{name}@host",
+    ] {
+        assert!(
+            parse_native_endpoint(Some(endpoint)).is_err(),
+            "{endpoint:?}"
+        );
+        assert!(
+            super::Location::parse(&format!("{endpoint}:file")).is_err(),
+            "{endpoint:?}"
+        );
+    }
+    let path = "notes (final) $1; draft\n";
+    let endpoint = "a.b+c_d@café-2";
+    assert_eq!(
+        parse_native_endpoint(Some(endpoint))
+            .unwrap()
+            .unwrap()
+            .label(),
+        endpoint
+    );
+    let remote = super::Location::parse(&format!("{endpoint}:{path}")).unwrap();
+    assert_eq!(remote.path, path.as_bytes());
+    assert_eq!(remote.user.as_deref(), Some("a.b+c_d"));
+    assert_eq!(remote.host.as_deref(), Some("café-2"));
+    assert!(!super::Location::parse("./local:name with spaces")
+        .unwrap()
+        .is_remote());
+}
+
 /// An endpoint's label is the spelling that parses back to it, which the
 /// completion cache relies on.
 #[test]

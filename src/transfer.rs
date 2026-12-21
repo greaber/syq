@@ -1116,27 +1116,39 @@ pub(crate) fn refuses_named_symlink(selection: SourceSelection, kind: Kind) -> b
 /// `--srcs-in` is the usual alternative.
 pub(crate) fn named_symlink_sources_error(links: &[&[u8]], sources: usize) -> anyhow::Error {
     const SHOWN: usize = 10;
-    let mut names: Vec<String> = links
-        .iter()
-        .take(SHOWN)
-        .map(|link| shell_word(link))
-        .collect();
-    if links.len() > SHOWN {
-        names.push(format!("{} more", links.len() - SHOWN));
-    }
-    let mut message = match names.as_slice() {
-        // A value that starts with `-` must be attached, or it reads as an option.
-        [name] if links[0].starts_with(b"-") => format!(
-            "source {name} is a symlink; pass --follow-src to copy what it points to, or --src-non-dir={name} to copy the link itself"
-        ),
-        [name] => format!(
-            "source {name} is a symlink; pass --follow-src to copy what it points to, or --src-non-dir {name} to copy the link itself"
-        ),
-        [first @ .., last] => format!(
-            "sources {} and {last} are symlinks; pass --follow-src to copy what they point to, or name each with --src-non-dir to copy the links themselves",
-            first.join(", ")
-        ),
+    let mut message = match links {
+        [link] => {
+            let (name, hint) = match shell_word(link) {
+                Some(name) => {
+                    let separator = if link.starts_with(b"-") { "=" } else { " " };
+                    let hint = format!("--src-non-dir{separator}{name}");
+                    (name, hint)
+                }
+                None => (
+                    crate::approval_command::quote_arg(link),
+                    "name it with --src-non-dir".into(),
+                ),
+            };
+            format!("source {name} is a symlink; pass --follow-src to copy what it points to, or {hint} to copy the link itself")
+        }
         [] => unreachable!("a named symlink error names at least one source"),
+        _ => {
+            let mut names: Vec<_> = links
+                .iter()
+                .take(SHOWN)
+                .map(|link| {
+                    shell_word(link).unwrap_or_else(|| crate::approval_command::quote_arg(link))
+                })
+                .collect();
+            if links.len() > SHOWN {
+                names.push(format!("{} more", links.len() - SHOWN));
+            }
+            let last = names.pop().unwrap();
+            format!(
+                "sources {} and {last} are symlinks; pass --follow-src to copy what they point to, or name each with --src-non-dir to copy the links themselves",
+                names.join(", ")
+            )
+        }
     };
     if sources > 1 {
         message.push_str(
@@ -1146,11 +1158,21 @@ pub(crate) fn named_symlink_sources_error(links: &[&[u8]], sources: usize) -> an
     anyhow::anyhow!(message)
 }
 
-/// `path` as a word a user can paste into a shell.
-fn shell_word(path: &[u8]) -> String {
-    match std::str::from_utf8(path) {
-        Ok(text) if !text.chars().any(char::is_control) => shell_words::quote(text).into_owned(),
-        _ => crate::approval_command::display_arg(path),
+/// A literal shell word only when it can pass through a terminal unchanged.
+/// Quote punctuation such as braces and '!' even in interactive shells.
+fn shell_word(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.chars().any(crate::output::terminal_control) {
+        return None;
+    }
+    if !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./-:@+,".contains(&b))
+    {
+        Some(text.to_owned())
+    } else {
+        Some(format!("'{}'", text.replace('\'', "'\\''")))
     }
 }
 
@@ -6985,20 +7007,27 @@ fn earlier_partials_notice(
     restricted: bool,
     directory: &[u8],
 ) -> String {
-    let directory = shell_words::quote(&display(directory)).into_owned();
-    let command = match destination {
-        Endpoint::Local { .. } => format!(" with: syq clean-partials {directory}"),
-        Endpoint::Remote(spec) if spec.local_process => {
-            format!(" with: syq clean-partials {directory}")
-        }
-        Endpoint::Remote(spec) if !restricted => {
-            format!(
-                " with: syq clean-partials --on {} {directory}",
-                spec.label()
-            )
-        }
-        Endpoint::Remote(_) => " with syq clean-partials".into(),
+    let suggestion = || {
+        let on = match destination {
+            Endpoint::Remote(spec) if !spec.local_process => {
+                if restricted {
+                    return None;
+                }
+                format!(" --on {}", shell_word(spec.label().as_bytes())?)
+            }
+            _ => String::new(),
+        };
+        let end_options = if directory.starts_with(b"-") {
+            " --"
+        } else {
+            ""
+        };
+        Some(format!(
+            " with: syq clean-partials{on}{end_options} {}",
+            shell_word(directory)?
+        ))
     };
+    let command = suggestion().unwrap_or_else(|| " with syq clean-partials".into());
     let (files, partials, them) = if files == 1 {
         ("1 file".to_owned(), "a partial file", "it")
     } else {

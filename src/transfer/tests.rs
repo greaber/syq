@@ -2,6 +2,55 @@ use super::*;
 use crate::sched::tests::test_job as pipeline_job;
 
 #[test]
+fn command_hints_only_supply_exact_operands() {
+    for name in [
+        b"one\ttwo".as_slice(),
+        b"one\ntwo",
+        b"non\xff",
+        "a\u{202e}b".as_bytes(),
+    ] {
+        let error = named_symlink_sources_error(&[name], 1).to_string();
+        assert!(error.contains("name it with --src-non-dir"), "{error}");
+        assert!(!error.chars().any(crate::output::terminal_control));
+        let notice = earlier_partials_notice(1, &Endpoint::local(), false, name);
+        assert!(notice.ends_with("with syq clean-partials"), "{notice}");
+    }
+    let name = "O'Brien {a,b}!";
+    let error = named_symlink_sources_error(&[name.as_bytes()], 1).to_string();
+    let word = error
+        .split_once("--src-non-dir ")
+        .unwrap()
+        .1
+        .split_once(" to copy")
+        .unwrap()
+        .0;
+    assert_eq!(shell_words::split(word).unwrap(), [name]);
+    assert_eq!(shell_word(b"{a,b}!").unwrap(), "'{a,b}!'");
+
+    let remote = Endpoint::Remote(RemoteSpec::new(
+        Some("alice".into()),
+        "fe80::1%eth0".into(),
+        Some(2222),
+        vec!["ssh".into()],
+    ));
+    let notice = earlier_partials_notice(2, &remote, false, b"-backup's dir");
+    let command = notice.split_once(" with: ").unwrap().1;
+    assert!(command.contains("'alice@[fe80::1%eth0]:2222'"), "{command}");
+    assert_eq!(
+        shell_words::split(command).unwrap(),
+        [
+            "syq",
+            "clean-partials",
+            "--on",
+            "alice@[fe80::1%eth0]:2222",
+            "--",
+            "-backup's dir"
+        ]
+    );
+    assert!(earlier_partials_notice(2, &remote, true, b"tree").ends_with("with syq clean-partials"));
+}
+
+#[test]
 fn seeded_hashes_preserve_selected_positions_and_require_actual_matches() {
     let source = [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]];
     let selected = [(10, 20), (30, 43)];

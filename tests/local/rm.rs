@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn verbose_removal_escapes_names_and_keeps_exact_result_paths() {
+    let t = Tmp::new();
+    let name = "two\nlines\tend";
+    write(&t.path(name), b"data");
+    for dry_run in [true, false] {
+        let results = t.s(if dry_run {
+            "preview.ndjson"
+        } else {
+            "removed.ndjson"
+        });
+        let root = t.s("");
+        let mut args = vec!["rm", "-v", "--cwd", &root, name, "--results", &results];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(&args)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            stdout.lines().next(),
+            Some(r#""two\nlines\tend""#),
+            "{stdout}"
+        );
+        assert_eq!(t.path(name).exists(), dry_run);
+        let records = fs::read_to_string(results).unwrap();
+        let removal = records
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|record| {
+                record["disposition"] == if dry_run { "would_remove" } else { "removed" }
+            })
+            .unwrap();
+        assert_eq!(removal["path"]["value"], name);
+    }
+}
+
+#[test]
 fn native_rm_refuses_an_intermediate_symlink_before_mutating_any_selector() {
     use std::os::unix::fs::symlink;
 

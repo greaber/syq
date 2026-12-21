@@ -169,7 +169,7 @@ pub(super) async fn resolve(store: &listing::S3, base: &str, path: &[u8]) -> Res
         });
     }
     let key = local::join(base, &local::key_path(&display)?);
-    let shown = String::from_utf8_lossy(path);
+    let shown = crate::output::display_name(path);
     let prefix = format!("{key}/");
     let object = !path.ends_with(b"/");
     let mut refused = None;

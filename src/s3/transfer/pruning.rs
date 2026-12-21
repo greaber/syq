@@ -381,7 +381,7 @@ impl Engine {
         if self.args.verbose > 0 && prune::recovery(path) {
             self.progress.println(&format!(
                 "keeping recovery entry {}",
-                String::from_utf8_lossy(path)
+                crate::output::display_name(path)
             ));
         }
     }
@@ -513,7 +513,7 @@ impl Engine {
                         } else {
                             "deleted"
                         },
-                        String::from_utf8_lossy(&candidate.path)
+                        crate::output::display_name(&candidate.path)
                     ));
                 }
                 self.deletion_record(candidate, "succeeded", None, None);
@@ -521,7 +521,7 @@ impl Engine {
             Err(error) => {
                 let message = format!(
                     "delete {}: {error:#}",
-                    String::from_utf8_lossy(&candidate.path)
+                    crate::output::display_name(&candidate.path)
                 );
                 self.progress.error(&message);
                 self.deletion_record(candidate, "failed", Some(class), Some(&message));

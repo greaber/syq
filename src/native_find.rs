@@ -12,7 +12,7 @@ pub(crate) use order::{Matches, Sort};
 
 use anyhow::{bail, Context, Result};
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -82,6 +82,20 @@ pub enum Format {
     Json,
     /// Raw paths, each followed by NUL.
     Null,
+    /// Escape names at the point where records are still separate, including
+    /// in an SSH helper whose own stdout is always a pipe.
+    TerminalPlain,
+    TerminalLong,
+}
+
+impl Format {
+    pub(crate) fn for_stdout(self) -> Self {
+        match self {
+            Self::Plain if std::io::stdout().is_terminal() => Self::TerminalPlain,
+            Self::Long if std::io::stdout().is_terminal() => Self::TerminalLong,
+            other => other,
+        }
+    }
 }
 
 /// Endpoint-local input to the walk. A filesystem walk on an SSH endpoint
@@ -181,17 +195,25 @@ impl Printer {
         }
     }
 
+    fn write_name(&self, out: &mut impl Write, name: &[u8]) -> std::io::Result<()> {
+        if matches!(self.format, Format::TerminalPlain | Format::TerminalLong) {
+            out.write_all(crate::output::display_name(name).as_bytes())
+        } else {
+            out.write_all(name)
+        }
+    }
+
     pub(crate) fn write(&self, out: &mut impl Write, record: &Record) -> Result<()> {
         match self.format {
-            Format::Plain => {
-                out.write_all(record.path)?;
+            Format::Plain | Format::TerminalPlain => {
+                self.write_name(out, record.path)?;
                 out.write_all(b"\n")?;
             }
             Format::Null => {
                 out.write_all(record.path)?;
                 out.write_all(b"\0")?;
             }
-            Format::Long => {
+            Format::Long | Format::TerminalLong => {
                 let size = match record.size {
                     Some(size) if record.kind != "dir" => crate::progress::human(size),
                     _ => "-".into(),
@@ -202,10 +224,10 @@ impl Printer {
                     record.mtime
                 };
                 write!(out, "{:<7} {size:>9} {}  ", record.kind, utc(time))?;
-                out.write_all(record.path)?;
+                self.write_name(out, record.path)?;
                 if let Some(target) = record.link_target {
                     out.write_all(b" -> ")?;
-                    out.write_all(target)?;
+                    self.write_name(out, target)?;
                 }
                 out.write_all(b"\n")?;
             }
@@ -486,7 +508,7 @@ pub fn write_local(options: &Options, out: &mut impl Sink) -> Result<usize> {
     let mut walk = Walk {
         out,
         matches: Matches::new(options, false),
-        read_link_targets: options.format == Format::Long
+        read_link_targets: matches!(options.format, Format::Long | Format::TerminalLong)
             || policy.selection.is_some()
             || options
                 .include
@@ -945,7 +967,7 @@ impl<W: Sink> Walk<'_, W> {
 }
 
 fn display(path: &[u8]) -> String {
-    Path::new(OsStr::from_bytes(path)).display().to_string()
+    crate::output::display_name(path).into_owned()
 }
 
 #[cfg(test)]
