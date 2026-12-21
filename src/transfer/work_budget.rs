@@ -42,6 +42,10 @@ impl Default for WorkBudget {
     }
 }
 impl WorkBudget {
+    pub fn start_with_one_file(&mut self) {
+        self.limit.files = 1;
+    }
+
     pub fn ranges(max_bytes: u64, target: Duration, starting_bytes: Option<u64>) -> Self {
         let min_bytes = MIN_RANGE_BYTES.min(max_bytes);
         Self {
@@ -198,6 +202,21 @@ impl WorkBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joining_slow_readers_publish_one_file_then_adapt() {
+        let mut budget = WorkBudget::default();
+        budget.start_with_one_file();
+        assert_eq!(budget.limit().files, 1);
+        let file = WorkSize {
+            bytes: 4096,
+            files: 1,
+        };
+        budget.observe(file, Duration::from_millis(240));
+        assert_eq!(budget.limit().files, 1);
+        budget.observe(file, Duration::from_millis(10));
+        assert_eq!(budget.limit().files, 4);
+    }
 
     #[test]
     fn source_hash_lookahead_grows_with_latency_within_a_window() {

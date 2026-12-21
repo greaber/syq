@@ -5,7 +5,7 @@ use std::borrow::{Borrow, BorrowMut};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut, Index, IndexMut};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1072,6 +1072,9 @@ pub struct Sched {
     /// `cv` wakes for every queued file.
     paced_abort: (Mutex<bool>, Condvar),
     direct_fallback_workers: AtomicUsize,
+    batch_start: AtomicUsize,
+    batch_readers: AtomicUsize,
+    slow_batch_reads: AtomicBool,
     uploading: AtomicUsize,
     initial_range_workers: AtomicUsize,
     tune_request: AtomicUsize,
@@ -1293,6 +1296,9 @@ impl Sched {
             tune_cv: Condvar::new(),
             paced_abort: Default::default(),
             direct_fallback_workers: AtomicUsize::new(0),
+            batch_start: AtomicUsize::new(0),
+            batch_readers: AtomicUsize::new(0),
+            slow_batch_reads: AtomicBool::new(false),
             uploading: AtomicUsize::new(0),
             initial_range_workers: AtomicUsize::new(0),
             tune_request: AtomicUsize::new(0),
@@ -1516,6 +1522,44 @@ impl Sched {
 
     pub fn arm_direct_fallback(&self, workers: usize) {
         self.direct_fallback_workers.store(workers, Relaxed);
+    }
+
+    pub fn set_batch_start(&self, workers: usize) {
+        self.batch_start.store(workers, Relaxed);
+    }
+
+    pub fn batch_read<T>(&self, read: impl FnOnce() -> T) -> T {
+        if self.batch_start.load(Relaxed) == 0 {
+            return read();
+        }
+        self.batch_readers.fetch_add(1, Relaxed);
+        let result = read();
+        self.batch_readers.fetch_sub(1, Relaxed);
+        result
+    }
+
+    pub fn take_batch_start(&self, active: usize) -> usize {
+        let target = self.batch_start.load(Relaxed);
+        if target == 0 {
+            return 0;
+        }
+        let work = self.tuning_work(target, 0, 0);
+        if !work.scan_done {
+            return 0;
+        }
+        let target = self.batch_start.swap(0, Relaxed);
+        if target == 0 || self.batch_readers.load(Relaxed) <= active / 2 {
+            return 0;
+        }
+        self.slow_batch_reads.store(true, Relaxed);
+        if target <= active {
+            return 0;
+        }
+        target.min((work.queued_files + work.unread_batch_files) / 8)
+    }
+
+    pub fn slow_batch_reads(&self) -> bool {
+        self.slow_batch_reads.load(Relaxed)
     }
 
     pub fn reserve_initial_ranges(&self, workers: usize) {

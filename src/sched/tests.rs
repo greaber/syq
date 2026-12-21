@@ -1121,6 +1121,43 @@ fn tail_gate_combines_bytes_file_credit_and_duration_requirement() {
 }
 
 #[test]
+fn uncapped_learned_start_can_still_detect_slow_reads_for_probes() {
+    let sched = Sched::new(64, 128);
+    sched.scan_done();
+    sched.set_batch_start(1);
+    sched.batch_read(|| assert_eq!(sched.take_batch_start(1), 0));
+    assert!(sched.slow_batch_reads());
+}
+
+#[test]
+fn batch_start_needs_busy_readers_and_unclaimed_files() {
+    for (files, scanned, expected) in [(512, false, 0), (512, true, 32), (80, true, 10)] {
+        let sched = Sched::new(64, 128);
+        for index in 0..files {
+            sched.push_file(test_job(format!("file{index}").as_bytes(), 4096));
+        }
+        if scanned {
+            sched.scan_done();
+        }
+        sched.set_batch_start(32);
+        assert_eq!(sched.batch_read(|| sched.take_batch_start(2)), 0);
+        sched.set_batch_start(32);
+        sched.batch_read(|| {
+            sched.batch_read(|| {
+                assert_eq!(sched.take_batch_start(2), expected);
+                if !scanned {
+                    sched.scan_done();
+                    assert_eq!(sched.take_batch_start(2), 32);
+                }
+                assert_eq!(sched.take_batch_start(2), 0);
+            });
+        });
+        sched.set_batch_start(8);
+        assert_eq!(sched.take_batch_start(2), 0);
+    }
+}
+
+#[test]
 fn claimed_small_files_do_not_request_replacement_capacity() {
     let sched = Sched::new(64, 128);
     {
