@@ -964,6 +964,9 @@ struct Inner {
     patches: VecDeque<Box<SharedPatch>>,
     patching: usize,
     inflight: Vec<RangeHandle>,
+    /// Count small refill pieces as at most this many initial workers.
+    /// Remaining bytes and measured slow requests can still justify growth.
+    upload_workers: Option<usize>,
     outstanding: HashMap<usize, u32>,
     failed: HashSet<usize>,
     probing: usize,
@@ -1264,6 +1267,7 @@ impl Sched {
                 patches: VecDeque::new(),
                 patching: 0,
                 inflight: Vec::new(),
+                upload_workers: None,
                 outstanding: HashMap::new(),
                 failed: HashSet::new(),
                 probing: 0,
@@ -1961,18 +1965,40 @@ impl Sched {
         evidence.activity =
             bytes.saturating_add((available_files as u64).saturating_mul(file_credit));
         evidence.work_units = available_files + g.patches.len() + g.ranges.len() + g.inflight.len();
+        let mut extra_shares = 0usize;
+        let mut measured_minimum = self.min_split;
         for handle in &g.inflight {
             let range = handle.lock().unwrap();
             if let Some(split) = range.split {
+                measured_minimum = measured_minimum.min(split.minimum);
                 // Stealing halves an interval. Count a conservative number
                 // of balanced shares, not bytes that are already in flight.
                 let shares = range.end.saturating_sub(range.pos) / split.minimum;
                 let balanced = shares.checked_ilog2().map_or(0, |n| 1u64 << n);
-                evidence.work_units = evidence
-                    .work_units
+                extra_shares = extra_shares
                     .saturating_add(balanced.saturating_sub(1).min(usize::MAX as u64) as usize);
             }
         }
+        if let Some(workers) = g.upload_workers {
+            // Count senders, not their pipeline refills. A probe that
+            // already started can still measure its extra senders.
+            let uploading = self.uploading.load(Relaxed);
+            if uploading > 0 {
+                // One sender can hold several pieces awaiting replies.
+                // Once the queue drains these cannot occupy idle senders.
+                evidence.work_units = evidence.work_units.min(uploading + g.ranges.len());
+            }
+            let senders = workers.max(uploading);
+            // A slow worker can use smaller shares of the unread file,
+            // including the queued pieces beyond its current block.
+            let queued = if measured_minimum < self.min_split {
+                (g.ranges.bytes / measured_minimum).min(g.ranges.len() as u64) as usize
+            } else {
+                0
+            };
+            evidence.work_units = evidence.work_units.min(senders + queued);
+        }
+        evidence.work_units = evidence.work_units.saturating_add(extra_shares);
         evidence.parallel =
             evidence.work_units >= n || bytes >= (n as u64).saturating_mul(self.min_split);
         evidence.sufficient = evidence.parallel && evidence.activity >= minimum_activity;
@@ -2287,15 +2313,36 @@ impl Sched {
 
     /// After probing a file: register its ranges. Returns the handle for the
     /// first range (already marked in flight) or None if nothing to transfer.
-    pub fn ranges_ready(&self, idx: usize, mut ranges: Vec<(u64, u64)>) -> Option<RangeHandle> {
+    pub fn ranges_ready(&self, idx: usize, ranges: Vec<(u64, u64)>) -> Option<RangeHandle> {
+        self.start_ranges(idx, ranges, false)
+    }
+
+    pub fn start_ranges(
+        &self,
+        idx: usize,
+        mut ranges: Vec<(u64, u64)>,
+        balance_upload: bool,
+    ) -> Option<RangeHandle> {
         let mut g = self.inner.lock().unwrap();
         g.probing -= 1;
         let workers = self.initial_range_workers.swap(0, Relaxed) as u64;
-        // Preserve the split floor while exposing the initial parallelism
-        // before any worker's progress makes balanced stealing impossible.
+        g.upload_workers = None;
+        // Expose the initial parallelism before any worker's progress
+        // makes balanced stealing impossible.
         if workers > 1 && g.files.is_empty() && ranges.len() == 1 {
             let (start, end) = ranges[0];
-            if start.is_multiple_of(self.block) {
+            // While independent SSH logins open, let the first workers
+            // refill their pipelines one block at a time. Bound the queue
+            // to 16 pieces per worker. Longer ranges can be stolen from
+            // normally once they contain two minimum shares.
+            let pieces = end.div_ceil(self.block);
+            if balance_upload && start == 0 && pieces <= 16 * workers {
+                g.upload_workers = Some(workers as usize);
+                ranges = (0..pieces)
+                    .map(|i| (i * self.block, ((i + 1) * self.block).min(end)))
+                    .collect();
+            } else if start.is_multiple_of(self.block) {
+                // Ordinary reservations preserve the minimum split size.
                 let blocks = (end - start) / self.block;
                 let parts = workers
                     .min(blocks / self.min_split.div_ceil(self.block))

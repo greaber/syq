@@ -802,6 +802,112 @@ fn initial_ranges_preserve_coverage_alignment_and_split_floor() {
 }
 
 #[test]
+fn balanced_upload_pieces_cover_the_tail_without_inflating_the_worker_count() {
+    let block = 4 << 20;
+    for (size, workers, pieces) in [
+        (64 << 20, 2, 16),
+        ((64 << 20) + 1, 2, 17),
+        (128 << 20, 4, 32),
+        ((256 << 20) + 4097, 8, 65),
+        (512 << 20, 8, 128),
+        ((512 << 20) + 1, 8, 8),
+    ] {
+        let sched = Sched::new(block, 32 << 20);
+        sched.inner.lock().unwrap().probing = 1;
+        sched.reserve_initial_ranges(workers);
+        let first = sched.start_ranges(0, vec![(0, size)], true).unwrap();
+        sched.scan_done();
+        let first_end = first.lock().unwrap().end;
+        assert_eq!(sched.tuning_work(workers, 0, 0).work_units, workers);
+        assert!(!sched.tuning_work(2 * workers + 1, 0, 0).parallel);
+        if size == 512 << 20 {
+            assert!(sched.tuning_work(16, 0, 0).parallel);
+        }
+        // A dropped request leaves the whole uncertain piece available.
+        first.lock().unwrap().pos += 1 << 20;
+        sched.retry_range(&first, 0);
+        assert_eq!(sched.inner.lock().unwrap().ranges.len(), pieces);
+        let mut spans = Vec::new();
+        for i in 0..pieces {
+            let Item::Range(range) = sched.next() else {
+                panic!("missing upload range")
+            };
+            {
+                let r = range.lock().unwrap();
+                spans.push((r.pos, r.end));
+            }
+            assert_eq!(sched.range_done(&range), i + 1 == pieces);
+        }
+        spans.sort_unstable();
+        assert_eq!(spans[0], (0, first_end));
+        let mut end = 0;
+        for (off, limit) in spans {
+            assert_eq!(off, end);
+            assert_eq!(off % block, 0);
+            if pieces > workers {
+                assert_eq!(limit, (off + block).min(size));
+            }
+            end = limit;
+        }
+        assert_eq!(end, size);
+        assert!(sched.finished());
+    }
+}
+
+#[test]
+fn balanced_upload_tail_counts_senders_not_buffered_pieces() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    sched.inner.lock().unwrap().probing = 1;
+    sched.reserve_initial_ranges(2);
+    let first = sched.start_ranges(0, vec![(0, 64 << 20)], true).unwrap();
+    sched.scan_done();
+    let _sender = sched.start_upload();
+    for _ in 0..12 {
+        let piece = sched.take_short_range(0, 4 << 20).unwrap();
+        assert!(!sched.range_done(&piece));
+    }
+    let mut pending = vec![first];
+    for _ in 0..3 {
+        assert!(sched.tuning_work(2, 0, 0).parallel);
+        pending.push(sched.take_short_range(0, 4 << 20).unwrap());
+    }
+    for piece in &pending {
+        let mut range = piece.lock().unwrap();
+        range.pos = range.end;
+    }
+    assert_eq!(sched.tuning_work(2, 0, 0).work_units, 1);
+    assert!(!sched.tuning_work(2, 0, 0).parallel);
+}
+
+#[test]
+fn balanced_upload_keeps_slow_write_and_active_sender_evidence() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    sched.inner.lock().unwrap().probing = 1;
+    sched.reserve_initial_ranges(3);
+    let first = sched.start_ranges(0, vec![(0, 96 << 20)], true).unwrap();
+    sched.scan_done();
+    // The first worker is near the end of a refill with most data queued.
+    first.lock().unwrap().pos = (3 << 20) + (512 << 10);
+    assert!(!sched.tuning_work(6, 0, 0).parallel);
+    sched.update_range_split(
+        &first,
+        RangeSplit {
+            block: 512 << 10,
+            minimum: 1 << 20,
+        },
+    );
+    assert!(sched.tuning_work(6, 0, 0).parallel);
+    // Six workers have joined and the original slow request has drained.
+    // Their measurement is still useful, but a seventh needs new evidence.
+    let senders: Vec<_> = (0..6).map(|_| sched.start_upload()).collect();
+    assert!(!sched.range_done(&first));
+    assert!(sched.tuning_work(6, 0, 0).parallel);
+    assert!(!sched.tuning_work(7, 0, 0).parallel);
+    drop(senders);
+    assert!(!sched.tuning_work(6, 0, 0).parallel);
+}
+
+#[test]
 fn initial_ranges_remain_available_after_the_first_worker_advances() {
     let sched = Sched::new(4 << 20, 32 << 20);
     sched.inner.lock().unwrap().probing = 1;

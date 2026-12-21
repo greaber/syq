@@ -21,6 +21,9 @@ pub(crate) struct Capacity {
     full_windows: u16,
     /// Suggested MiB per additional login on an ordinary SSH control session.
     ssh_step: Option<u8>,
+    /// The SSH receiver negotiated a TCP window ceiling of at most 2 MiB.
+    /// This is independent of host buffer limits and only applies to uploads.
+    pub narrow_ssh_window: bool,
 }
 
 impl Default for Capacity {
@@ -30,6 +33,7 @@ impl Default for Capacity {
             tasks: UNLIMITED,
             full_windows: UNLIMITED,
             ssh_step: None,
+            narrow_ssh_window: false,
         }
     }
 }
@@ -154,11 +158,16 @@ impl Capacity {
             tasks: self.tasks.min(other.tasks).max(1),
             full_windows: self.full_windows.min(other.full_windows),
             ssh_step: self.ssh_step.into_iter().chain(other.ssh_step).min(),
+            narrow_ssh_window: self.narrow_ssh_window || other.narrow_ssh_window,
         }
     }
 
     pub fn recommend_ssh_step(mut self) -> Self {
         self.ssh_step = local_ssh_step();
+        #[cfg(target_os = "linux")]
+        {
+            self.narrow_ssh_window = super::ssh_window::narrow();
+        }
         self
     }
 
@@ -245,6 +254,7 @@ impl Capacity {
             tasks: workers((tasks / 2).saturating_sub(8) / 4).max(1),
             full_windows: workers(available / (FULL_MIB as u64 * MIB)),
             ssh_step: None,
+            narrow_ssh_window: false,
         }
     }
 }
@@ -1008,6 +1018,7 @@ mod tests {
             tasks: u16::MAX,
             full_windows: u16::MAX,
             ssh_step: None,
+            narrow_ssh_window: false,
         };
         assert_eq!(limits.combine(invalid).workers(), 1);
         assert!(limits.combine(invalid).compact(2, 0));

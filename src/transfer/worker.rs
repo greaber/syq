@@ -1846,7 +1846,7 @@ impl Worker {
         }
         let size = job.entry.size;
         let opts = self.opts.clone();
-        let _ = &opts;
+        let mut balance_upload = false;
 
         let planned: Result<Plan> = (|| {
             if self.opts.protects_existing_contents() && job.dst_entry.is_some() {
@@ -2150,6 +2150,12 @@ impl Worker {
             if prepared.has_candidates {
                 return Ok(Plan::Send(self.resume_ranges(idx, &job)?));
             }
+            // Only a new, whole upload can use these short refill ranges.
+            // Partials, comparisons and source-change retries keep their
+            // existing range boundaries.
+            balance_upload = job.attempt == 0
+                && opts.ssh_channels.upload_shared.get().is_some()
+                && self.automatic_upload();
             Ok(Plan::Send(full()))
         })();
 
@@ -2192,7 +2198,7 @@ impl Worker {
             .bytes_unchanged
             .fetch_add(size - to_send, Relaxed);
         self.progress.bytes_total.fetch_sub(size - to_send, Relaxed);
-        match self.sched.ranges_ready(idx, ranges) {
+        match self.sched.start_ranges(idx, ranges, balance_upload) {
             Some(h) => {
                 let start = h.lock().unwrap().pos;
                 let mut credited = 0;

@@ -217,6 +217,11 @@ struct SshChannels {
     // streamed patch. Remember the choice after the ranges are claimed,
     // so a repeated preparation still stages the file privately.
     split_new_upload: AtomicBool,
+    /// Number sharing the control login for a single upload with workers
+    /// expected to start at different times. Set before the second starts.
+    upload_shared: std::sync::OnceLock<usize>,
+    // Retiring and restarting a worker must not repeat a refused login.
+    upload_login_attempted: AtomicBool,
     setup: std::sync::OnceLock<std::time::Duration>,
     step: std::sync::OnceLock<u64>,
     initial: std::sync::atomic::AtomicUsize,
@@ -229,6 +234,30 @@ struct SshChannels {
 }
 
 impl SshChannels {
+    fn delayed(&self) -> bool {
+        self.setup
+            .get()
+            .is_some_and(|&time| time >= std::time::Duration::from_millis(100))
+    }
+
+    fn plan_upload(&self, workers: usize, capacity: crate::resources::Capacity) {
+        if workers < 2 || !self.delayed() || capacity.compact(workers, workers - 1) {
+            return;
+        }
+        // A small negotiated window can bottleneck even two channels.
+        // A large one cannot rule out rate limits on a single connection.
+        let shared = if capacity.narrow_ssh_window { 1 } else { 2 };
+        if shared < workers {
+            self.upload_shared.set(shared).expect("one upload plan");
+        }
+    }
+
+    fn claim_upload_login(&self, id: usize) -> bool {
+        id == 1
+            && self.upload_shared.get() == Some(&1)
+            && !self.upload_login_attempted.swap(true, Relaxed)
+    }
+
     fn plan(&self, workers: usize, files: usize, bytes: u64, step: impl FnOnce() -> u64) {
         self.initial.store(workers, Relaxed);
         self.files.store(files as u64, Relaxed);
@@ -567,18 +596,14 @@ pub struct Opts {
 impl Opts {
     /// Called only for a single file in a fresh automatic SSH plan.
     /// A patch cannot share the file. On a long control round trip,
-    /// use both channels already starting for it. The timing includes
+    /// use both workers already starting for it. The timing includes
     /// receiver processing but excludes the login.
     fn reserve_ssh_ranges(&self, sched: &Sched, workers: usize, size: u64) {
         sched.reserve_initial_ranges(workers);
         if workers > 1
             && !self.src_remote
             && size <= MAX_PATCH_FILE_BYTES
-            && self
-                .ssh_channels
-                .setup
-                .get()
-                .is_some_and(|&time| time >= std::time::Duration::from_millis(100))
+            && self.ssh_channels.delayed()
         {
             self.ssh_channels.split_new_upload.store(true, Relaxed);
         }
@@ -3694,9 +3719,19 @@ fn run_transfer(
                     // On reconnect the copy may already need separate logins.
                     let reuse_control = allow_planned_sharing
                         && (startup || opts.ssh_channels.share_at_start(id, &progress));
-                    let conns = connector
-                        .source(reuse_control)
-                        .and_then(|src| Ok((src, connector.destination(reuse_control)?)));
+                    let conns = connector.source(reuse_control).and_then(|src| {
+                        let dst = if opts.ssh_channels.claim_upload_login(id) {
+                            connector.dst_ep.connect_upload_login(
+                                connector.compress,
+                                connector.destination.clone(),
+                                connector.copy_sources.clone(),
+                                &connector.setups,
+                            )?
+                        } else {
+                            connector.destination(reuse_control)?
+                        };
+                        Ok((src, dst))
+                    });
                     // Tests fail the first worker's connection once every file
                     // is finished or the copy has failed: "reject" as a
                     // receiver rejecting its handshake, anything else as an
@@ -5973,6 +6008,16 @@ fn run_transfer(
                         }
                         if jobs.len() == 1 {
                             opts.reserve_ssh_ranges(&sched, initial, jobs[0].entry.size);
+                            if plan_ssh_logins
+                                && opts.dst_remote
+                                && opts.reuses_blocks()
+                                && bwlimit.is_none()
+                                && dst_ep.private_ssh_login().is_some()
+                            {
+                                if let Some(&capacity) = opts.capacity.get() {
+                                    opts.ssh_channels.plan_upload(initial, capacity);
+                                }
+                            }
                         }
                         if args.verbose >= 2 && initial < args.transfer.connections {
                             crate::output::diagnostic!(

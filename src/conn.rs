@@ -581,9 +581,14 @@ impl std::fmt::Display for SshConnectError {
 
 impl std::error::Error for SshConnectError {}
 
-#[cfg(test)]
 fn is_ssh_connect_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<SshConnectError>())
+}
+
+fn retry_upload_on_control(error: &anyhow::Error) -> bool {
+    is_ssh_connect_error(error)
+        || (is_worker_initialization_error(error)
+            && wire_error_of(error).is_some_and(|e| e.io_kind == Some(WireIoKind::NotFound)))
 }
 
 pub(crate) fn is_ssh_authorization_fallback_error(error: &anyhow::Error) -> bool {
@@ -2340,6 +2345,9 @@ pub enum DataTransport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SshConnection {
     Independent,
+    /// A single batch-mode attempt to free the second upload worker
+    /// from a small window. It can still use the authenticated login.
+    OptionalUpload,
     Control,
     Worker,
 }
@@ -2501,6 +2509,9 @@ impl RemoteSpec {
 
     fn ssh_command(&self, connection: SshConnection, verbose: bool) -> Command {
         let mut cmd = Command::new(&self.rsh[0]);
+        if connection == SshConnection::OptionalUpload {
+            cmd.args(["-o", "BatchMode=yes"]);
+        }
         cmd.args(&self.rsh[1..]);
         if self.rsh[0].ends_with("ssh") {
             // Only foreground helper sessions get verbose SSH diagnostics.
@@ -3099,7 +3110,13 @@ impl RemoteSpec {
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
-            if (classify || approving.is_some()) && !self.local_process {
+            if ssh_connection == SshConnection::OptionalUpload
+                && self.quiet
+                && !crate::output::debug()
+            {
+                // A failed attempt can still complete on the original login.
+                Stdio::null()
+            } else if (classify || approving.is_some()) && !self.local_process {
                 Stdio::piped()
             } else {
                 Stdio::inherit()
@@ -4288,6 +4305,14 @@ fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
                 ssh_worker_ticket,
             });
         }
+        // The helper could not find this copy's receiver on its host.
+        // Keep this a worker initialization failure for ordinary workers.
+        Ok(Response::EndpointError(error))
+            if worker && error.io_kind == Some(WireIoKind::NotFound) =>
+        {
+            return Err(endpoint_error(error))
+                .context(WorkerInitializationError(conn.label.clone()))
+        }
         Ok(Response::Err(error)) => {
             let message = format!("{}: {error}", conn.label);
             return Err(if worker {
@@ -4361,6 +4386,79 @@ impl Endpoint {
                     || spec.ssh_connection(true, true) == SshConnection::Worker
             }
         }
+    }
+
+    /// Only this copy's own ordinary control socket can serve as the
+    /// alternative to an extra upload login.
+    pub(crate) fn private_ssh_login(&self) -> Option<&RemoteSpec> {
+        let Endpoint::Remote(spec) = self else {
+            return None;
+        };
+        let mux = spec.ssh_multiplexer.as_ref()?;
+        (!spec.local_process
+            && spec.data_transport() == DataTransport::Ssh
+            && spec.restricted_grant.is_none()
+            && !mux.persistent
+            && !mux.existing_only
+            && mux.approved_workers.is_none()
+            && !mux.workers_rejected.load(Ordering::Relaxed))
+        .then_some(spec)
+    }
+
+    /// Only for the second automatic worker on a narrow-window upload.
+    /// A failed extra login must not spend the ordinary retry budget or
+    /// prevent a copy that can proceed on the control connection.
+    pub(crate) fn connect_upload_login(
+        &self,
+        compress: bool,
+        destination: Option<DestinationRoot>,
+        copy_sources: Vec<RegisteredSourceRoot>,
+        setups: &std::sync::Arc<WorkerSetups>,
+    ) -> Result<Box<dyn Conn>> {
+        let role = ConnectionRole::DestinationWorker {
+            destination,
+            copy_sources,
+        };
+        // A jump host may prompt independently of BatchMode, and its
+        // upstream connection is not the one the receiver measured.
+        // Check only on this worker, while the first is already sending.
+        if let Some(spec) = self.private_ssh_login().filter(|spec| {
+            let mut login = spec.ssh_command(SshConnection::OptionalUpload, crate::output::debug());
+            login.arg(spec.session_command(&["--server".into()]));
+            crate::ssh_config::SshConfig::for_command(
+                &login,
+                &spec.host,
+                crate::ssh_config::Group::Own,
+                std::time::Instant::now() + std::time::Duration::from_millis(250),
+                &|| setups.cancelled(),
+            )
+            .ok()
+            .and_then(|config| parse_ssh_destination(config.text()))
+            .is_some_and(|dest| dest.direct)
+        }) {
+            let result = {
+                let _slot = connect_slot(Some(setups))?;
+                spec.connect_once(
+                    compress,
+                    SshConnection::OptionalUpload,
+                    role.clone(),
+                    false,
+                    Some(setups),
+                )
+            };
+            match result {
+                Ok(conn) => return Ok(Box::new(conn)),
+                Err(error) if retry_upload_on_control(&error) && !setups.cancelled() => {
+                    if !spec.quiet || crate::output::debug() {
+                        crate::output::diagnostic!(
+                            "syq: extra SSH login failed, reusing the existing connection ({error:#})"
+                        );
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.connect_with_role(compress, role, true, Some(setups))
     }
 
     pub fn has_data_server(&self) -> bool {

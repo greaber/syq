@@ -3356,6 +3356,44 @@ fn delayed_ssh_upload_uses_its_reserved_ranges_instead_of_one_patch() {
 }
 
 #[test]
+fn delayed_ssh_upload_balances_only_when_waiting_for_other_logins() {
+    use crate::resources::Capacity;
+    use std::time::Duration;
+
+    for (workers, narrow, delay, shared) in [
+        (1, true, Some(222), None),
+        (2, true, None, None),
+        (2, true, Some(99), None),
+        (2, true, Some(100), Some(1)),
+        (2, false, Some(222), None),
+        (4, true, Some(222), Some(1)),
+        (8, false, Some(222), Some(2)),
+    ] {
+        let plan = SshChannels::default();
+        if let Some(ms) = delay {
+            plan.setup.set(Duration::from_millis(ms)).unwrap();
+        }
+        let mut receiver = Capacity::default();
+        receiver.narrow_ssh_window = narrow;
+        plan.plan_upload(workers, Capacity::default().combine(receiver));
+        assert_eq!(plan.upload_shared.get().copied(), shared);
+        for id in 0..workers {
+            let shares = reuse_startup_ssh(id, true) && !plan.claim_upload_login(id);
+            assert_eq!(shares, id < shared.unwrap_or(2));
+        }
+        assert!(!plan.claim_upload_login(1), "worker restarted by the tuner");
+    }
+    let plan = SshChannels::default();
+    plan.setup.set(Duration::from_millis(222)).unwrap();
+    let mut constrained = Capacity::estimate(320 << 20, u64::MAX);
+    constrained.narrow_ssh_window = true;
+    assert!(constrained.workers() >= 2 && constrained.compact(2, 1));
+    plan.plan_upload(2, constrained);
+    assert!(plan.upload_shared.get().is_none());
+    assert!(!plan.claim_upload_login(1));
+}
+
+#[test]
 fn delayed_ssh_upload_stays_private_until_both_ranges_are_published() {
     use std::os::unix::fs::MetadataExt;
 

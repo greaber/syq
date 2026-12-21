@@ -2573,6 +2573,75 @@ fn entry_key_connections_share_only_the_copys_own_connection() {
 }
 
 #[test]
+fn optional_ssh_upload_distinguishes_a_missing_receiver_from_a_rejection() {
+    let failure = |kind| {
+        Response::EndpointError(crate::fsops::wire_error(&std::io::Error::from(kind).into()))
+    };
+    for (response, retry) in [
+        (failure(std::io::ErrorKind::NotFound), true),
+        (failure(std::io::ErrorKind::PermissionDenied), false),
+        (Response::Err("receiver not found".into()), false),
+        (Response::Ok, false),
+    ] {
+        let error = receive_hello(connection_replaying(&[response]), true)
+            .expect_err("worker could not start");
+        assert!(is_worker_initialization_error(&error));
+        assert_eq!(retry_upload_on_control(&error), retry, "{error:#}");
+    }
+}
+
+#[test]
+fn optional_ssh_upload_login_reuses_the_master_only_on_login_failure() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let script = temporary.path().join("ssh");
+    let log = temporary.path().join("attempts");
+    let mut spec = RemoteSpec::local_receiver(true);
+    spec.local_process = false;
+    spec.rsh = vec![script.to_string_lossy().into_owned()];
+    spec.ssh_multiplexer = Some(std::sync::Arc::new(SshMultiplexer::new().unwrap()));
+    let endpoint = Endpoint::Remote(spec);
+    assert!(endpoint.private_ssh_login().is_some());
+    for (config, status, attempts) in [
+        ("hostname peer", 255, "batch\nshared\n"),
+        ("hostname peer", 127, "batch\n"),
+        ("hostname peer\nproxyjump bastion", 255, "shared\n"),
+        ("hostname peer\nproxycommand proxy", 255, "shared\n"),
+        ("", 255, "shared\n"),
+    ] {
+        std::fs::write(&log, "").unwrap();
+        crate::test_support::write_executable(
+            &script,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = -G ]; then
+    # Match sessiontype exec only applies when the remote command is present.
+    for arg do last=$arg; done
+    case "$last" in *--server*) ;; *) exit 1 ;; esac
+    [ "$2" = -o ] && [ "$3" = BatchMode=yes ] || exit 1
+    echo '{config}'
+    exit 0
+fi
+for arg do
+    case "$arg" in
+        -S) echo shared >> {log}; exit 127 ;;
+        BatchMode=yes) echo batch >> {log} ;;
+    esac
+done
+exit {status}
+"#,
+                log = shell_words::quote(log.to_str().unwrap()),
+            ),
+            0o700,
+        );
+        // The extra login may fail before the handshake (255). A helper
+        // failure (127) must be reported without trying another channel.
+        let result = endpoint.connect_upload_login(false, None, Vec::new(), &Default::default());
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), attempts);
+    }
+}
+
+#[test]
 fn first_ssh_worker_retries_independently_after_mux_rejection() {
     let temporary = crate::test_support::tempdir().unwrap();
     let script = temporary.path().join("ssh");
