@@ -731,9 +731,52 @@ impl CreationPermissions {
     }
 }
 
+/// What a download changes on an existing entry. An unprivileged
+/// receiver leaves a different owner alone and can keep the old group
+/// after a denied chown. A mapping's explicit requests must succeed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MetadataChange {
+    None,
+    Updated,
+    BestEffortOwnership,
+}
+
+pub(super) fn metadata_change(
+    metadata: &Metadata,
+    selected: u8,
+    mode: u32,
+    time: (i64, u32),
+    owner: (u32, u32),
+    applied: Option<&File>,
+) -> MetadataChange {
+    use crate::proto::flags;
+    if (selected & flags::MODE != 0 && mode & 0o7777 != metadata.mode & 0o7777)
+        || (selected & flags::TIMES != 0 && time != (metadata.mtime, metadata.nsec))
+    {
+        return MetadataChange::Updated;
+    }
+    let uid = selected & flags::OWNER != 0 && owner.0 != metadata.uid;
+    let gid = selected & flags::GROUP != 0 && owner.1 != metadata.gid;
+    if !uid && !gid {
+        return MetadataChange::None;
+    }
+    // Only a best-effort group change needs confirmation. Use the same
+    // handle, and never turn a display check into a transfer failure.
+    let superuser = unsafe { libc::geteuid() } == 0;
+    if (uid && (superuser || selected & flags::REQUIRE_OWNER != 0))
+        || (gid && superuser && applied.is_none())
+        || (gid && selected & flags::REQUIRE_GROUP != 0)
+        || (gid && applied.is_some_and(|f| f.metadata().is_ok_and(|m| m.gid() == metadata.gid)))
+    {
+        MetadataChange::Updated
+    } else {
+        MetadataChange::BestEffortOwnership
+    }
+}
+
 /// Keep the existing file at `path`, whose contents match the object
 /// whose `metadata` it gets, and give it the metadata a download applies to
-/// an unchanged file. Returns false, having changed nothing, when the
+/// an unchanged file. Returns None, having changed nothing, when the
 /// receiver cannot vouch for changing its metadata in place
 /// (`fsops::vouch`): the object is then downloaded to replace it. A
 /// `preview` only says which. A kept file is kept through the receiver's
@@ -745,10 +788,10 @@ pub(super) fn keep_unchanged_file(
     args: &Args,
     explicit: crate::mapping::Metadata,
     preview: bool,
-) -> Result<bool> {
+) -> Result<Option<MetadataChange>> {
     let flags = args.matching_meta_flags() | explicit.apply_flags();
     if flags == 0 {
-        return Ok(true);
+        return Ok(Some(MetadataChange::None));
     }
     let meta = crate::proto::Meta {
         inode_metadata: None,
@@ -767,8 +810,18 @@ pub(super) fn keep_unchanged_file(
         label: &label,
         preview,
     };
+    let change = || {
+        metadata_change(
+            metadata,
+            flags,
+            current.mode(),
+            (current.mtime(), current.mtime_nsec() as u32),
+            (current.uid(), current.gid()),
+            (!preview).then_some(&file),
+        )
+    };
     if preview {
-        return crate::fsops::vouch::allows(place, &file, &current, &meta, flags);
+        return Ok(crate::fsops::vouch::allows(place, &file, &current, &meta, flags)?.then(change));
     }
     use crate::fsops::keep;
     let keeping = keep::Keeping {
@@ -788,7 +841,8 @@ pub(super) fn keep_unchanged_file(
             keeping,
         )?,
         keep::Keep::Kept(_)
-    ))
+    )
+    .then(change))
 }
 
 /// Give the directory at `path` its marker's `metadata` through a handle
@@ -802,10 +856,11 @@ pub(super) fn apply_directory_metadata(
     metadata: &Metadata,
     args: &Args,
     explicit: crate::mapping::Metadata,
-    copied: bool,
+    original_mode: Option<u32>,
     creation: &mut CreationPermissions,
-) -> Result<()> {
+) -> Result<MetadataChange> {
     use crate::proto::flags;
+    let copied = original_mode.is_none();
     let file = root.open_directory(path)?;
     let mut selected = (args.meta_flags() & (flags::OWNER | flags::GROUP)) | explicit.apply_flags();
     if copied || args.perms {
@@ -815,7 +870,7 @@ pub(super) fn apply_directory_metadata(
         selected |= flags::TIMES;
     }
     if selected == 0 {
-        return Ok(());
+        return Ok(MetadataChange::None);
     }
     let current = file.metadata()?;
     // Without -p, a directory this download created gets its marker's
@@ -840,7 +895,18 @@ pub(super) fn apply_directory_metadata(
         mtime: metadata.mtime,
         mtime_nsec: metadata.nsec,
     };
-    crate::fsops::set_handle_metadata(&file, &meta, selected, &current, None)
+    crate::fsops::set_handle_metadata(&file, &meta, selected, &current, None)?;
+    Ok(match original_mode {
+        None => MetadataChange::None,
+        Some(original) => metadata_change(
+            metadata,
+            selected,
+            original,
+            (current.mtime(), current.mtime_nsec() as u32),
+            (current.uid(), current.gid()),
+            Some(&file),
+        ),
+    })
 }
 
 /// The metadata a downloaded symlink gets, as it is created

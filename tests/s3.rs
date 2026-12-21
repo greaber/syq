@@ -7452,6 +7452,123 @@ fn download_directory_skips_an_owner_the_user_cannot_set() {
 }
 
 #[test]
+fn s3_a_retained_owner_and_group_are_not_metadata_updates() {
+    use std::os::unix::fs::MetadataExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let server = Server::start("copy-root-marker-foreign");
+    let temp = crate::test_support::tempdir().unwrap();
+    let dir = temp.path().join("output");
+    std::fs::create_dir(&dir).unwrap();
+    let before = std::fs::metadata(&dir).unwrap();
+    for verbose in ["-nv", "-v", "-v"] {
+        let out = server.cp(
+            temp.path(),
+            &[
+                "--copy-metadata=ownership",
+                "--from",
+                "s3://source",
+                "--src-dir",
+                "data",
+                "--as",
+                "output",
+                verbose,
+            ],
+        );
+        let text = output_text(&out);
+        assert!(out.status.success(), "{text}");
+        let after = std::fs::metadata(&dir).unwrap();
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        let action = if verbose == "-nv" {
+            "ownership depends on permissions for 1 object"
+        } else {
+            "kept existing ownership on 1 object"
+        };
+        assert!(text.contains(action), "{text}");
+        assert!(
+            !text.contains("update metadata")
+                && !text.contains("updated metadata")
+                && !text.contains("metadata update"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn s3_a_temporarily_widened_directory_reports_only_permanent_mode_changes() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let server = Server::start("copy-root-marker-owned");
+    let temp = crate::test_support::tempdir().unwrap();
+    let dir = temp.path().join("output");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    for (verbose, expected_mode, changed) in [
+        ("-nv", 0o555, true),
+        ("-v", 0o755, true),
+        ("-v", 0o755, false),
+    ] {
+        let out = server.cp(
+            temp.path(),
+            &[
+                "--copy-metadata=permissions",
+                "--widen-dirs=all",
+                "--from",
+                "s3://source",
+                "--src-dir",
+                "data",
+                "--as",
+                "output",
+                verbose,
+            ],
+        );
+        let text = output_text(&out);
+        assert!(out.status.success(), "{text}");
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().mode() & 0o777,
+            expected_mode,
+            "{text}"
+        );
+        let action = if verbose == "-nv" {
+            "would update metadata"
+        } else {
+            "updated metadata"
+        };
+        assert_eq!(text.contains(action), changed, "{text}");
+    }
+
+    // Restoring the original read-only mode after granting temporary
+    // write access must not be reported as a permanent change either.
+    let entry = serde_json::json!({"src":{"encoding":"utf-8","value":"data"},
+        "dst":{"encoding":"utf-8","value":"output"}, "kind":"dir",
+        "metadata":{"mode":0o555}});
+    std::fs::write(temp.path().join("mapping"), entry.to_string()).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = server.cp(
+        temp.path(),
+        &[
+            "--mapping",
+            "mapping",
+            "--widen-dirs=all",
+            "--from",
+            "s3://source",
+            "--into",
+            ".",
+            "-v",
+        ],
+    );
+    let mode = std::fs::metadata(&dir).unwrap().mode() & 0o777;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = output_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert_eq!(mode, 0o555, "{text}");
+    assert!(
+        text.contains("directory exists") && !text.contains("updated metadata"),
+        "{text}"
+    );
+}
+
+#[test]
 fn s3_directory_updates_are_reported_only_after_application() {
     if unsafe { libc::geteuid() } == 0 {
         return;

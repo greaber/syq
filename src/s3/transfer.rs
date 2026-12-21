@@ -852,13 +852,14 @@ impl Engine {
                     );
                 }
                 if let Some(marker) = &metadata {
-                    local::apply_directory_metadata(
+                    // Compare against the mode before temporary write access.
+                    let change = local::apply_directory_metadata(
                         &destination.root,
                         &relative,
                         &marker.meta,
                         &self.args,
                         marker.explicit,
-                        marker.mode.is_none(),
+                        marker.mode.map(|mode| saved.map_or(mode, |s| s.mode)),
                         &mut creation,
                     )
                     .with_context(|| format!("set metadata of directory {label}"))?;
@@ -869,7 +870,7 @@ impl Engine {
                             key.as_bytes(),
                             &marker.path,
                             ObjectKind::Dir,
-                            Outcome::Metadata(Some(0)),
+                            Outcome::directory(change),
                         );
                     }
                 } else if saved.is_none() {
@@ -3102,25 +3103,20 @@ impl Engine {
         if requires_regular_file && object.kind() != ObjectKind::File {
             bail!("an expected hash requires a regular file");
         }
-        let metadata_differs = |current: crate::rooted::RootMetadata| {
-            ((self.args.perms || explicit.mode.is_some())
-                && metadata.mode & 0o7777 != current.mode & 0o7777)
-                || ((self.args.owner || explicit.uid.is_some()) && metadata.uid != current.uid)
-                || ((self.args.group || explicit.gid.is_some()) && metadata.gid != current.gid)
-                || ((self.args.copy_policy.copy_mtime_metadata || explicit.mtime.is_some())
-                    && (metadata.mtime, metadata.nsec) != (current.mtime, current.mtime_nsec))
-        };
         if object.kind() == ObjectKind::Dir {
+            let selected = self.args.matching_meta_flags() | explicit.apply_flags();
             let outcome = match existing {
                 None => Outcome::Copied(0),
-                Some(current) if metadata_differs(current) => {
-                    if self.args.dry_run {
-                        Outcome::Metadata(Some(0))
-                    } else {
-                        Outcome::PendingDirectoryMetadata
-                    }
-                }
-                Some(_) => Outcome::ExistingDirectory,
+                Some(_) if selected == 0 => Outcome::ExistingDirectory,
+                Some(current) if self.args.dry_run => Outcome::directory(local::metadata_change(
+                    &metadata,
+                    selected,
+                    current.mode,
+                    (current.mtime, current.mtime_nsec),
+                    (current.uid, current.gid),
+                    None,
+                )),
+                Some(_) => Outcome::PendingDirectoryMetadata,
             };
             if !self.args.dry_run {
                 if existing.is_none() {
@@ -3256,15 +3252,19 @@ impl Engine {
         // A file whose metadata the receiver cannot change in place is
         // replaced by a checked copy of itself; a kept one gets its
         // metadata now.
-        let replace_for_metadata = unchanged
-            && !local::keep_unchanged_file(
+        let kept = if unchanged {
+            local::keep_unchanged_file(
                 root,
                 &path,
                 &metadata,
                 &self.args,
                 explicit,
                 self.args.dry_run,
-            )?;
+            )?
+        } else {
+            None
+        };
+        let replace_for_metadata = unchanged && kept.is_none();
         if replace_for_metadata {
             if self.args.dry_run {
                 self.metadata_replacements
@@ -3292,11 +3292,9 @@ impl Engine {
                 // its bytes: the object is downloaded to replace that file.
                 LocalReplacement::Download(file) => replaces = Some(file),
             }
-            unchanged = false;
         }
-        if unchanged {
-            let differs = metadata_differs(existing.expect("unchanged file exists"));
-            if self.args.dry_run && differs {
+        if let Some(change) = kept {
+            if self.args.dry_run && change != local::MetadataChange::None {
                 if let Some(writer) = self.progress.results_writer() {
                     writer.emit_trace(&crate::results::TraceRecord {
                         action: "transfer_file",
@@ -3311,10 +3309,10 @@ impl Engine {
             self.progress
                 .bytes_unchanged
                 .fetch_add(object.size, Relaxed);
-            return Ok(if differs {
-                Outcome::Metadata(None)
-            } else {
-                Outcome::Matched(basis)
+            return Ok(match change {
+                local::MetadataChange::None => Outcome::Matched(basis),
+                local::MetadataChange::Updated => Outcome::Metadata(None),
+                local::MetadataChange::BestEffortOwnership => Outcome::BestEffortOwnership(None),
             });
         }
         if self.args.dry_run {

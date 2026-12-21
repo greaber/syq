@@ -63,6 +63,7 @@ pub(super) enum Outcome {
     ReplaceLocally(u64),
     ReplaceByDownload(u64),
     Metadata(Option<u64>),
+    BestEffortOwnership(Option<u64>),
     PendingDirectoryMetadata,
     Matched(MatchBasis),
     ExistingDirectory,
@@ -70,6 +71,15 @@ pub(super) enum Outcome {
 }
 
 impl Outcome {
+    pub(super) fn directory(change: super::local::MetadataChange) -> Self {
+        use super::local::MetadataChange;
+        match change {
+            MetadataChange::None => Self::ExistingDirectory,
+            MetadataChange::Updated => Self::Metadata(Some(0)),
+            MetadataChange::BestEffortOwnership => Self::BestEffortOwnership(Some(0)),
+        }
+    }
+
     pub(super) fn existence_skip(args: &Args) -> Self {
         Self::Skipped(if args.ignore_existing {
             "destination already exists"
@@ -83,7 +93,7 @@ impl Outcome {
             Self::Copied(bytes) | Self::ReplaceLocally(bytes) | Self::ReplaceByDownload(bytes) => {
                 Some(bytes)
             }
-            Self::Metadata(bytes) => bytes,
+            Self::Metadata(bytes) | Self::BestEffortOwnership(bytes) => bytes,
             Self::PendingDirectoryMetadata | Self::ExistingDirectory => Some(0),
             Self::Matched(_) | Self::Skipped(_) => None,
         }
@@ -99,6 +109,7 @@ pub(crate) struct CopyDisplay {
     local_replacement_bytes: AtomicU64,
     downloaded_replacements: AtomicU64,
     metadata: AtomicU64,
+    best_effort_ownership: AtomicU64,
     matched: AtomicU64,
     first_match: OnceLock<MatchBasis>,
     mixed_matches: AtomicBool,
@@ -177,6 +188,7 @@ impl CopyDisplay {
         let checked = self.copied.load(Relaxed)
             + self.local_replacements.load(Relaxed)
             + self.metadata.load(Relaxed)
+            + self.best_effort_ownership.load(Relaxed)
             + skipped;
         let total = p.files_total.load(Relaxed);
         let bytes = self.transferred(p);
@@ -290,6 +302,14 @@ impl CopyDisplay {
                     "updated metadata"
                 }
             }
+            Outcome::BestEffortOwnership(_) => {
+                self.best_effort_ownership.fetch_add(1, Relaxed);
+                if self.preview {
+                    "ownership depends on permissions"
+                } else {
+                    "kept existing ownership"
+                }
+            }
             Outcome::PendingDirectoryMetadata => return,
             Outcome::Matched(_) | Outcome::ExistingDirectory => {
                 let basis = if let Outcome::Matched(basis) = outcome {
@@ -371,6 +391,7 @@ impl CopyDisplay {
         let downloaded_replacements = self.downloaded_replacements.load(Relaxed);
         let transferred = self.transferred(p);
         let metadata = self.metadata.load(Relaxed);
+        let ownership = self.best_effort_ownership.load(Relaxed);
         let matched = self.matched.load(Relaxed);
         let skipped = self.skipped.load(Relaxed);
         let errors = p.errors.load(Relaxed);
@@ -412,6 +433,8 @@ impl CopyDisplay {
                 "{action} on {} → {target}",
                 count(metadata, "object")
             ));
+        } else if ownership > 0 {
+            parts.push(target);
         } else if code == 0 && removed == 0 && blocked == 0 && matched > 0 && skipped == 0 {
             parts.push(format!("Up to date · {target}"));
         } else if code == 0 && removed == 0 && blocked == 0 && skipped == 0 {
@@ -437,6 +460,14 @@ impl CopyDisplay {
         }
         if metadata > 0 && copied + replaced > 0 {
             parts.push(count(metadata, "metadata update"));
+        }
+        if ownership > 0 {
+            let action = if self.preview {
+                "ownership depends on permissions for"
+            } else {
+                "kept existing ownership on"
+            };
+            parts.push(format!("{action} {}", count(ownership, "object")));
         }
         if matched > 0 {
             parts.push(format!(
