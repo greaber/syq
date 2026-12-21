@@ -169,6 +169,16 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 
 <!-- /CLI -->
 
+## SSH names
+
+For ordinary SSH copies, use `[USER@]HOST[:PORT]`. Login and host names
+accept letters, digits, `.`, `_`, `-`, `+` and `%`. Neither name may start
+with `-`. Enclose an IPv6 address and its optional zone in brackets, as in
+`--to '[fe80::1%eth0]'`. Ports range from 1 to 65535.
+
+If a name needs other characters, set `HostName` and `User` under a simple
+alias in your SSH configuration and pass the alias to syq.
+
 <a id="copying-and-failures"></a>
 
 <a id="capacity-checks"></a>

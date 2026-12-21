@@ -91,17 +91,14 @@ syq cp --from server -C /data --src a --src b --into ./data
 your home directory there, and `--from server` puts them in your current
 directory.
 
-Write a server as `[USER@]HOST[:PORT]`, for example `alice@server:2222` or
-`alice@[2001:db8::1]:2222`. For ordinary SSH copies, login and host names
-can contain letters, digits, `.`, `_`, `-`, `+` and `%`, and can't begin with
-`-`. Enclose IPv6 addresses in brackets, including any zone such as
-`[fe80::1%eth0]`. For other spellings, use a plain host alias in your SSH
-configuration and set `HostName` and `User` there. A colon in a file path is
-just part of the path.
+Write a server as `[USER@]HOST[:PORT]`, for example `alice@server:2222`.
+Enclose IPv6 addresses in brackets and quote the argument for your shell,
+as in `--to 'alice@[2001:db8::1]:2222'`. A colon in a file path is just
+part of the path. If syq rejects a login or host name, use an
+[SSH alias](commands/cp.md#ssh-names).
 
-Syq sends file data over its own encrypted TCP connection when it can.
-If copies fall back to SSH, see
-[TCP access](server-tuning.md#make-tcp-reachable).
+Syq sends file data over encrypted TCP when it can. If a copy falls back
+to SSH, see [TCP access](server-tuning.md#make-tcp-reachable).
 
 Other routes use the same options:
 
@@ -192,28 +189,26 @@ combinations.
 
 ## Choose a transfer strategy
 
-You rarely need this option. By default, a copy between machines compares each
-file it replaces with the old destination file and sends only the blocks that
-differ, as rsync does, at the cost of reading the old file. Unlike rsync, it
-matches blocks only at the same offset: data appended to a file is cheap to
-send, but data inserted near its start is not. A copy within one machine,
-including to a mounted network filesystem, copies whole files.
-
-`--transfer-strategy` changes this:
+Use `--transfer-strategy` to choose whether syq reuses data from the
+file it replaces. By default, copies between machines reuse matching
+blocks at the same offset. This saves traffic for appended data, but
+an insertion near the start can shift every block.
 
 | Strategy | Behavior |
 |---|---|
-| `whole-file` | Send each file selected for copying in full, without reusing blocks from the destination |
+| `whole-file` | Copy each selected file without reusing blocks from the file it replaces |
 | `aligned-block` | Send only the blocks that differ from the old destination file, matching blocks at the same offset |
-| `locality` (default) | `whole-file` within one machine, `aligned-block` between machines |
+| `locality` (default) | `whole-file` within one machine, including mounted network filesystems, and `aligned-block` between machines |
 
 ```sh
 syq cp --srcs-in source --to server --into destination \
   --transfer-strategy whole-file
 ```
 
-With `--compare hash`, syq still checks whether the contents match before
-copying a file.
+With `whole-file`, [`--compare hash`](#check-file-contents) still checks
+for matching contents, while `--hash-or-copy` recopies even identical
+files. Either way, syq can reuse a partial file when you
+[resume an interrupted copy](#resume-an-interrupted-copy).
 
 In `syq rsync`, `-W` (`--whole-file`) selects `whole-file` and `--no-W`
 selects `aligned-block`. S3 and descriptor copies don't accept the option. See
@@ -338,8 +333,12 @@ syq cp --ignore 'logs/*' --ignore '!logs/keep/' --srcs-in project --into backup
 
 ## Resume an interrupted copy
 
-Rerun the same command. Syq reuses completed files and, where it kept them,
-the matching parts of interrupted ones.
+Rerun the same command to reuse completed files and matching data in
+partial files. For example, if the connection drops while copying a new
+file to or from a server, syq can keep a partial file once it has written
+at least 1 MiB. Smaller files may start over. If the source is missing at
+the final check, syq reports a failure and can leave even a complete file
+under a temporary name.
 
 The rerun applies the same placement and `--if-exists` checks, so a `-new`
 placement or `--if-exists=error` refuses entries the first run created, and
@@ -350,20 +349,20 @@ policy protected, or, for a `-new` placement, with `--into` or `--as`. To
 give directories the first run created their source permissions, add
 `--copy-metadata=permissions,mtime` to the rerun.
 
-When a rerun finishes a file, it also removes the partial files that earlier
-copies left for it, as long as no other program has them open for writing.
-Where another copy may still be writing them, or where syq can't tell, such as
-on macOS or a network filesystem, it leaves them and says how many files have
-them. To remove leftovers:
+When a rerun finishes a file, it removes its partial files only if it can
+tell that no other program has them open for writing. If a writer is
+still active or syq can't tell, as on macOS and network filesystems, syq
+leaves them and reports how many files have leftovers. Let all copies
+into the directory finish, then preview the cleanup.
 
 ```sh
 syq clean-partials --dry-run -v backup
-syq clean-partials backup
 ```
 
-See [`syq clean-partials`](commands/clean-partials.md) for when a rerun can
-remove them, remote cleanup, and recovery entries that need inspection before
-removal.
+Check the list for files of your own that match syq's temporary names
+before running `syq clean-partials backup`. See
+[`syq clean-partials`](commands/clean-partials.md) for what it removes
+and which recovery entries need inspection.
 
 ## Check file contents
 

@@ -133,8 +133,8 @@ human-readable output options, use `run`.
 <!-- ANCHOR: streams -->
 ## Byte streams
 
-Use a byte stream to write one destination or read one source from your own
-code, without a temporary file. Streams follow the CLI's
+Use a byte stream to read one source or write one destination without
+saving an intermediate copy yourself. Streams follow the CLI's
 [descriptor-copy rules](https://greaber.github.io/syq/commands/cp.html#file-descriptors)
 for permissions, metadata, and which endpoints work. They are sequential and
 not seekable, and start over if interrupted.
@@ -374,10 +374,15 @@ come from the copy's environment and configuration, so pass `s3_endpoint`
 explicitly if the copy must reach the same service as the listing. The mapping
 holds no credentials or data; `cp` reads the sources again.
 
-`cp(mapping=...)` reads the whole mapping before copying, so if iterating,
-transforming, or encoding entries fails, nothing is copied. A plain iterable or
-a manifest path does not know its sources; pass `cwd`, `root`, or `from_` with
-it. See [mapping rules](https://greaber.github.io/syq/mappings.html).
+When you pass an iterable to `cp(mapping=...)`, the SDK reads it to the
+end before starting the copy. If iteration, transformation or encoding
+fails, nothing is copied. For a plain iterable or manifest path, supply
+the source location with `cwd`, `root` or `from_` as needed.
+
+The CLI's [mapping checks](https://greaber.github.io/syq/commands/map.html#mapping-restrictions)
+apply to both iterables and manifest paths. In a
+[large mapping between buckets](https://greaber.github.io/syq/object-storage.html#copy-a-mapping-between-buckets),
+widely separated entries can write to the same destination undetected.
 
 <a id="callback-mappings"></a>
 
@@ -457,11 +462,17 @@ them to `cp(mapping=...)`, and use `dataclasses.replace` to change one.
 | `src` | `RelativePath` or `StreamSource` | Path relative to the source base, or a producer callback |
 | `dst` | `RelativePath` or `StreamDestination` | Path relative to the destination directory, or a consumer callback |
 | `kind` | `EntryKind` or `None` | Object kind, when known; default `None` |
-| `size` | `int` or `None` | Informational size in bytes; default `None` |
+| `size` | `int` or `None` | Size in bytes; default `None` |
 | `mtime` | `int` or `None` | Informational filesystem modification time in Unix seconds; default `None` |
-| `s3_last_modified` | `int` or `None` | Informational S3 object modification time in Unix seconds; default `None` |
+| `s3_last_modified` | `int` or `None` | S3 object modification time in Unix seconds; default `None` |
 | `expected_hash` | `Hash` or `None` | Expected whole-file hash; requires a regular file; default `None` |
 | `metadata` | `DestinationMetadata` or `None` | Explicit destination attributes; default `None` |
+
+For [copies between buckets](https://greaber.github.io/syq/object-storage.html#copy-a-mapping-between-buckets),
+supply `size` and leave `kind=None` so syq can plan each object without
+an extra `HEAD` request. If you filter by `s3_last_modified`, supply it
+too. Syq can use both fields to filter entries before reading the objects.
+For other copies these fields are informational.
 
 `MappingEntry(src, dst, kind=None, size=None, mtime=None, expected_hash=None,
 metadata=None, s3_last_modified=None)` also accepts text or byte paths and

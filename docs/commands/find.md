@@ -45,14 +45,19 @@ counts direct children and individually named files as level 1.
 
 ## Output
 
-On a terminal, `find` and `ls` quote names and symlink targets that contain
-control characters, invalid UTF-8, double quotes or backslashes. For example,
-a newline in a name appears as `\n`. Piping or redirecting the default or
-`--long` output preserves the original bytes, including embedded newlines.
+By default, `find` and `ls` print one path followed by a newline. In a
+terminal, both the default and `--long` output quote names and symlink
+targets containing control characters, invalid UTF-8, double quotes or
+backslashes. A newline in a name appears as `\n`.
 
-To pass exact paths to another program, use `--null` (also `--print0`).
-In `syq find -0 | xargs -0 du --`, the `--` tells `du` to treat names
-beginning with a dash as paths.
+Pipes and redirected files get the original bytes, so a name can span
+several lines. To pass paths to another program, use `-0` (`--null` or
+`--print0`) to separate them with NUL bytes. Here `--` tells `du` to
+treat names beginning with a dash as paths.
+
+```sh
+syq find -0 | xargs -0 du --
+```
 
 `--long` prints each entry's kind, size, modification time in UTC, and path,
 and `-> TARGET` after a symlink. On S3, the time is the S3 Last-Modified time.
@@ -73,8 +78,8 @@ each object:
 an error. An entry without a selected field, such as a directory's `size`,
 leaves it out. On S3, passing `--include kind` checks each object's stored kind
 (distinguishing symlinks from regular files), whereas the default `--json`
-fields read only the listing. JSON can only hold UTF-8 text, so a name that
-isn't valid UTF-8 fails `--json`. Use `--null` to keep its original bytes.
+fields read only the listing. `--json` fails if a path or a requested
+symlink target isn't valid UTF-8.
 
 ## Filtering
 
@@ -87,9 +92,9 @@ syq find logs --where 'path glob "logs/2026-*/**" and mtime > now - 7d'
 ```
 
 `path` in an expression is the path before display quoting. To skip whole
-directories without reading them, use `--ignore PATTERN` or `--ignore-from FILE`. Their
-gitignore-style rules match paths relative to each `PATH`, as in
-[`cp`](../copy-files.md#ignoring-paths).
+directories without reading them, use `--ignore PATTERN` or
+`--ignore-from FILE`. Their [gitignore-style rules](../copy-files.md#ignoring-paths)
+match paths relative to each `PATH`.
 
 On S3, see [List objects](../object-storage.md#list-objects) for the requests
 `find` makes and the permissions it needs.
