@@ -230,6 +230,9 @@ struct SshChannels {
     // A single download can use both startup channels. Keep comparing
     // existing files first: even one matching block keeps the patch.
     split_download: AtomicBool,
+    // Only the first attempt at the one split download can leave a
+    // read failure for the last range to check against the source.
+    download_read_error: Mutex<Option<anyhow::Error>>,
     /// Number sharing the control login for a single upload with workers
     /// expected to start at different times. Set before the second starts.
     upload_shared: std::sync::OnceLock<usize>,
@@ -623,13 +626,11 @@ impl Opts {
     /// whole download once it exceeds one minimum. Leave plans needing
     /// additional logins to the normal scheduler.
     fn ssh_update_workers(&self, sched: &Sched, limit: usize, size: u64) -> usize {
-        if size <= sched.min_split {
-            return 1;
+        if size <= sched.min_split || (!self.src_remote && size / sched.min_split < 2) {
+            sched.defer_spare_until_ranges();
+            return limit.min(1);
         }
-        if !self.src_remote {
-            return if size / sched.min_split < 2 { 1 } else { limit };
-        }
-        if limit < 2 || size / sched.min_split >= 3 {
+        if !self.src_remote || limit < 2 || size / sched.min_split >= 3 {
             return limit;
         }
         if size <= MAX_PATCH_FILE_BYTES {
@@ -6117,10 +6118,10 @@ fn run_transfer(
                     {
                         let jobs = sched.jobs.lock().unwrap();
                         let job = &jobs[0];
-                        if !job.compare_per_file
+                        if job.target_condition == TargetCondition::Any
+                            && !job.compare_per_file
                             && !opts.has_expected_for(job)
-                            && matches!(job.target_condition, TargetCondition::Any)
-                            && !(opts.hardlinks && job.entry.nlink > 1)
+                            && (!opts.hardlinks || job.entry.nlink <= 1)
                         {
                             initial = opts.ssh_update_workers(&sched, initial, file_bytes);
                         }

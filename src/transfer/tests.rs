@@ -3350,6 +3350,28 @@ fn single_ssh_updates_only_reserve_work_for_downloads_that_can_share_it() {
 }
 
 #[test]
+fn single_ssh_update_defers_the_spare_until_a_partial_exposes_ranges() {
+    let block = 4 << 20;
+    let sched = Arc::new(Sched::new(block, 8 * block));
+    sched.push_file(pipeline_job(b"file", 3 * block));
+    sched.scan_done();
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = false;
+    opts.dst_remote = true;
+    assert_eq!(opts.ssh_update_workers(&sched, 8, 3 * block), 1);
+    assert!(!sched.needs_worker_capacity());
+    assert!(matches!(sched.next(), Item::File(0)));
+    assert!(!sched.needs_worker_capacity());
+    let first = sched
+        .ranges_ready(0, vec![(0, block), (2 * block, 3 * block)])
+        .unwrap();
+    assert!(sched.needs_worker_capacity());
+    assert!(matches!(sched.try_next(), Some(Item::Range(_))));
+    assert_eq!(first.lock().unwrap().end, block);
+}
+
+#[test]
 fn delayed_ssh_upload_uses_its_reserved_ranges_instead_of_one_patch() {
     use std::time::Duration;
 

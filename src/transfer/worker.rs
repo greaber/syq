@@ -3391,6 +3391,7 @@ impl Worker {
         });
         let mut slow = budget.below_range_start();
         let mut released = false;
+        let mut read_failed = false;
         let result = (|| -> Result<()> {
             loop {
                 if adaptive {
@@ -3509,7 +3510,7 @@ impl Worker {
                 };
 
                 let response = self.src.recv();
-                let n = match ok(response?, "read")? {
+                let n = match ok(response?, "read").inspect_err(|_| read_failed = true)? {
                     Response::Block { off, hash, data } => {
                         validate_range_reply(expected_off, expected_len, off, data.len())?;
                         let n = data.len() as u64;
@@ -3591,7 +3592,13 @@ impl Worker {
                     );
                 },
             );
-            result.and(source_end).and(destination_end)
+            self.finish_download_read(
+                job,
+                read_failed,
+                result.and(source_end),
+                destination_end.is_ok(),
+            )
+            .and(destination_end)
         };
         self.range_budget = Some(budget);
         *credited += flights[0].as_ref().expect("primary share").credited;
@@ -3604,6 +3611,35 @@ impl Worker {
                 let done = self.sched.range_done(&flight.handle);
                 debug_assert!(!done);
             }
+        }
+        result
+    }
+
+    /// A source can shrink after comparison. As for a streamed patch,
+    /// check it again after all writes settle. Only an ordinary read
+    /// refusal can wait. A failed write, connection or validation cannot.
+    fn finish_download_read(
+        &self,
+        job: &WorkerJob,
+        read_failed: bool,
+        result: Result<()>,
+        writes_ok: bool,
+    ) -> Result<()> {
+        if read_failed
+            && writes_ok
+            && job.attempt == 0
+            && self.opts.ssh_channels.split_download.load(Relaxed)
+            && !self.transport_dead()
+        {
+            if let Err(error) = result {
+                self.opts
+                    .ssh_channels
+                    .download_read_error
+                    .lock()
+                    .unwrap()
+                    .get_or_insert(error);
+            }
+            return Ok(());
         }
         result
     }
@@ -3652,6 +3688,7 @@ impl Worker {
             return Err(error);
         }
         let mut sent = 0;
+        let mut read_failed = false;
         let result = (|| -> Result<()> {
             let mut expected = start;
             let mut announced_end = end;
@@ -3672,7 +3709,9 @@ impl Worker {
                 self.dst.check_streaming_writes()?;
                 let requested = (end - expected).min(block);
                 let policy = self.opts.hash_policy;
-                let claimed = match ok(self.src.recv()?, "read stream")? {
+                let claimed = match ok(self.src.recv()?, "read stream")
+                    .inspect_err(|_| read_failed = true)?
+                {
                     Response::Block {
                         off,
                         mut hash,
@@ -3785,7 +3824,14 @@ impl Worker {
         let source_end = source_end.map(|discarded| {
             self.benchmark.stream_discarded_bytes += discarded;
         });
-        result.and(source_end).and(destination_end)
+        self.finish_download_read(
+            &job,
+            read_failed,
+            result,
+            destination_end.is_ok() && source_end.is_ok(),
+        )
+        .and(source_end)
+        .and(destination_end)
     }
 
     pub(super) fn retry_credited_range(&self, handle: &RangeHandle, start: u64, credited: u64) {
@@ -3867,7 +3913,16 @@ impl Worker {
             copy_id: self.copy_id(),
             meta,
             flags: self.publication_flags(job),
-            scanned: job.scanned,
+            // A replacement patch with no seed looks up the current
+            // destination mode when publishing. Preserve that lookup if
+            // we delivered the same data in two ranges instead.
+            scanned: if job.dst_entry.is_some()
+                && self.opts.ssh_channels.split_download.load(Relaxed)
+            {
+                crate::proto::ScannedDestination::Unknown
+            } else {
+                job.scanned
+            },
             condition: job.target_condition,
             earlier_partials,
         }

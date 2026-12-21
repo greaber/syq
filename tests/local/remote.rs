@@ -1626,6 +1626,7 @@ fn single_ssh_download_shares_whole_files_but_keeps_matching_blocks() {
             .env("SYQ_TUNING_CACHE", "")
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
             .run()
             .unwrap();
         assert_output_ok(&out);
@@ -1638,6 +1639,88 @@ fn single_ssh_download_shares_whole_files_but_keeps_matching_blocks() {
             u64::from(reused.is_some()),
             "{name}: {out:?}"
         );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn single_ssh_download_rechecks_before_publishing_or_retrying() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (existing, shrink, fail_read) in [
+        (true, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let t = Tmp::new();
+        let src = t.path("src/file");
+        let dst = t.path("dst/file");
+        let data = vec![7; 48 << 20];
+        write(&src, &data);
+        set_mtime(&src, 1_700_000_000);
+        write(&t.path("dst/other"), b"keep");
+        if existing {
+            write(&dst, &vec![3; data.len()]);
+            set_mtime(&dst, 1_600_000_000);
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let ready = t.path("ready");
+        let resume = t.path("continue");
+        let mut command = compat_command();
+        command
+            .arg("-e")
+            .arg(fake_rsh(&t))
+            .arg("--rsync-path")
+            .arg(env!("CARGO_BIN_EXE_syq"))
+            .args(["-rt", "--syq-no-tcp", "--no-progress"])
+            .arg(format!("host:{}", src.display()))
+            .arg(if existing { dst.clone() } else { t.path("dst") })
+            .env("SYQ_TUNING_CACHE", "")
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("SYQ_TEST_PARTIAL_READY_FILE", &ready)
+            .env("SYQ_TEST_PARTIAL_CONTINUE_FILE", &resume)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if fail_read {
+            command.env("SYQ_TEST_FAIL_READ_RANGE_NAME", "file");
+        }
+        let mut child = command.start().unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "download staging");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let partials = partial_files(&t.path("dst"));
+        assert_eq!(partials.len(), 1);
+        assert_eq!(mode(&partials[0]), 0o600);
+        if existing {
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        if shrink {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&src)
+                .unwrap()
+                .set_len(4 << 20)
+                .unwrap();
+        }
+        release_confinement_barrier(&resume);
+        let out = child.wait_with_output().unwrap();
+        if fail_read {
+            assert_eq!(out.status.code(), Some(23), "{out:?}");
+            assert!(
+                stderr_of(&out).contains("test read-range failure"),
+                "{out:?}"
+            );
+            assert!(read(&dst) == vec![3; data.len()]);
+        } else {
+            assert_output_ok(&out);
+            assert!(read(&dst) == read(&src));
+            assert!(partial_files(&t.path("dst")).is_empty());
+        }
+        if existing {
+            assert_eq!(mode(&dst), 0o600);
+        }
     }
 }
 
