@@ -194,7 +194,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 14;
+pub const POLICY_VERSION: u32 = 15;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -879,6 +879,41 @@ impl Policy {
                 State::Explore { from, base, direction: Direction::Up, .. }
                     if from.checked_mul(STARTUP_STEP) == Some(self.active)
                         && base > 0.0 && score >= 1.5 * base)
+    }
+
+    // The first complete reading back at the original count can show that
+    // both counts slowed together. A recovery during a downward probe could
+    // then look like a win for fewer workers. Give the rate time to settle,
+    // leaving half the gap for a reduction before the next upward probe.
+    // Use the collapse threshold from early rollback, and require the
+    // two low rates to agree within 20% of the faster one.
+    fn defer_ssh_reduction(&mut self, rate: f64, full_ssh_window: impl FnOnce() -> bool) {
+        let down = Direction::Down.index();
+        let up = Direction::Up.index();
+        if !self.ssh_discovery
+            || !matches!(self.state, State::Hold)
+            || self.fails[up] != 1
+            || self.due[down] >= self.due[up]
+            || self.tick >= self.due[up]
+        {
+            return;
+        }
+        let Some((higher, previous)) = self.last_observation else {
+            return;
+        };
+        if self.n >= 2
+            && self.n.checked_mul(STARTUP_STEP) == Some(higher)
+            && higher <= SSH_TAIL_PROBE_LIMIT
+            && previous > 0.0
+            && previous.min(rate) >= 0.8 * previous.max(rate)
+            && self.points.get(&self.n).is_some_and(|baseline| {
+                self.tick.saturating_sub(baseline.measured_at) <= EVIDENCE_MAX_AGE
+                    && previous.max(rate) < 0.5 * baseline.score
+            })
+            && full_ssh_window()
+        {
+            self.due[down] = self.due[down].midpoint(self.due[up]);
+        }
     }
 
     fn probe_activity(&self, rate: Option<f64>, sample: Duration, ready_growth: bool) -> u64 {
@@ -2061,6 +2096,11 @@ pub fn run_with_interval<S: WorkSource>(
             sample,
         ) {
             if active == policy.n {
+                policy.defer_ssh_reduction(score.rate, || {
+                    score.seconds >= sample.as_secs_f64()
+                        && congestion.is_none()
+                        && meter.allows_short_ssh_sample()
+                });
                 short_ssh_probe = policy.ssh_discovery
                     && matches!(policy.state, State::Initial)
                     && score.seconds < sample.as_secs_f64();

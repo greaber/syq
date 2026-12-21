@@ -325,6 +325,71 @@ fn faster_ssh_growth_requires_a_strong_gain_on_a_full_doubling() {
 }
 
 #[test]
+fn shared_ssh_slowdown_delays_only_the_next_reduction() {
+    let mut policy = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
+    measure(&mut policy, 400.0);
+    assert_eq!(policy.active(), 16);
+    measure(&mut policy, 125.0);
+    assert_eq!(policy.active(), 8);
+    let [down, up] = policy.due;
+    assert_eq!([down, up], [8, 14]);
+
+    policy.advance_time(SAMPLE * 8, SAMPLE);
+    for (rate, pure) in [(0.0, true), (99.0, true), (200.0, true), (125.0, false)] {
+        let mut unchanged = policy.clone();
+        unchanged.defer_ssh_reduction(rate, || pure);
+        measure(&mut unchanged, rate);
+        assert_eq!(unchanged.active(), 6);
+    }
+
+    policy.defer_ssh_reduction(100.0, || true);
+    measure(&mut policy, 100.0);
+    assert_eq!(policy.due, [11, up]);
+    assert_eq!(policy.active(), 8);
+    for rate in [100.0, 400.0] {
+        let mut copy = policy.clone();
+        for tick in 9..=11 {
+            copy.advance_time(SAMPLE * tick, SAMPLE);
+            copy.defer_ssh_reduction(rate, || unreachable!());
+            measure(&mut copy, rate);
+            assert_eq!(copy.due, [11, up]);
+            assert_eq!(copy.active(), if tick == 11 { 6 } else { 8 });
+        }
+    }
+}
+
+#[test]
+fn only_a_recent_first_ssh_doubling_can_delay_a_reduction() {
+    let ssh = TransportProfile::Ssh;
+    for mut policy in [
+        Policy::new(8, MIN, MAX).with_transport(TransportProfile::Local),
+        Policy::new(8, MIN, MAX).with_transport(TransportProfile::Tcp),
+        Policy::refine(8, MIN, MAX).with_transport(ssh),
+        Policy::new(1, MIN, MAX).with_transport(ssh),
+        Policy::new(8, MIN, 15).with_transport(ssh),
+        Policy::new(17, MIN, MAX).with_transport(ssh),
+    ] {
+        measure(&mut policy, 400.0);
+        measure(&mut policy, 100.0);
+        let before = policy.due;
+        policy.defer_ssh_reduction(100.0, || unreachable!());
+        assert_eq!(policy.due, before);
+    }
+
+    let mut policy = Policy::new(8, MIN, MAX).with_transport(ssh);
+    measure(&mut policy, 400.0);
+    for (tick, failures, rate) in [(2, 1, 200.0), (2, 2, 100.0), (30, 1, 100.0)] {
+        let mut copy = policy.clone();
+        copy.advance_time(SAMPLE * tick, SAMPLE);
+        copy.fails[Direction::Up.index()] = failures - 1;
+        measure(&mut copy, rate);
+        let before = copy.due;
+        copy.defer_ssh_reduction(rate, || unreachable!());
+        assert_eq!(copy.due, before);
+    }
+}
+
+#[test]
 fn first_ssh_doubling_needs_ready_workers_and_two_steady_readings() {
     let policy = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
     let gate = Gate::new(8);
