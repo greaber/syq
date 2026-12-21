@@ -581,7 +581,6 @@ impl std::fmt::Display for SshConnectError {
 
 impl std::error::Error for SshConnectError {}
 
-#[cfg(test)]
 fn is_ssh_connect_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<SshConnectError>())
 }
@@ -2340,6 +2339,9 @@ pub enum DataTransport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SshConnection {
     Independent,
+    /// A single noninteractive attempt to free the second upload worker
+    /// from a small window. It can still use the authenticated login.
+    OptionalUpload,
     Control,
     Worker,
 }
@@ -2501,6 +2503,9 @@ impl RemoteSpec {
 
     fn ssh_command(&self, connection: SshConnection, verbose: bool) -> Command {
         let mut cmd = Command::new(&self.rsh[0]);
+        if connection == SshConnection::OptionalUpload {
+            cmd.args(["-o", "BatchMode=yes"]);
+        }
         cmd.args(&self.rsh[1..]);
         if self.rsh[0].ends_with("ssh") {
             // Only foreground helper sessions get verbose SSH diagnostics.
@@ -4361,6 +4366,63 @@ impl Endpoint {
                     || spec.ssh_connection(true, true) == SshConnection::Worker
             }
         }
+    }
+
+    /// Only this copy's own ordinary control socket can serve as the
+    /// alternative to an extra upload login.
+    pub(crate) fn private_ssh_login(&self) -> Option<&RemoteSpec> {
+        let Endpoint::Remote(spec) = self else {
+            return None;
+        };
+        let mux = spec.ssh_multiplexer.as_ref()?;
+        (!spec.local_process
+            && spec.data_transport() == DataTransport::Ssh
+            && spec.restricted_grant.is_none()
+            && !mux.persistent
+            && !mux.existing_only
+            && mux.approved_workers.is_none()
+            && !mux.workers_rejected.load(Ordering::Relaxed))
+        .then_some(spec)
+    }
+
+    /// Only for the second automatic worker on a narrow-window upload.
+    /// A failed extra login must not spend the ordinary retry budget or
+    /// prevent a copy that can proceed on the control connection.
+    pub(crate) fn connect_upload_login(
+        &self,
+        compress: bool,
+        destination: Option<DestinationRoot>,
+        copy_sources: Vec<RegisteredSourceRoot>,
+        setups: &std::sync::Arc<WorkerSetups>,
+    ) -> Result<Box<dyn Conn>> {
+        let role = ConnectionRole::DestinationWorker {
+            destination,
+            copy_sources,
+        };
+        if let Some(spec) = self.private_ssh_login() {
+            let result = {
+                let _slot = connect_slot(Some(setups))?;
+                spec.connect_once(
+                    compress,
+                    SshConnection::OptionalUpload,
+                    role.clone(),
+                    false,
+                    Some(setups),
+                )
+            };
+            match result {
+                Ok(conn) => return Ok(Box::new(conn)),
+                Err(error) if is_ssh_connect_error(&error) && !setups.cancelled() => {
+                    if !spec.quiet || crate::output::debug() {
+                        crate::output::diagnostic!(
+                            "syq: extra SSH login failed, reusing the existing connection ({error:#})"
+                        );
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.connect_with_role(compress, role, true, Some(setups))
     }
 
     pub fn has_data_server(&self) -> bool {

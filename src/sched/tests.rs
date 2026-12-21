@@ -820,6 +820,7 @@ fn balanced_upload_pieces_cover_the_tail_without_inflating_the_worker_count() {
         let first_end = first.lock().unwrap().end;
         assert_eq!(sched.tuning_work(workers, 0, 0).work_units, workers);
         if size < 96 << 20 {
+            assert!(!sched.tuning_work(3, 0, 0).parallel);
             sched.update_range_split(
                 &first,
                 RangeSplit {
@@ -827,7 +828,11 @@ fn balanced_upload_pieces_cover_the_tail_without_inflating_the_worker_count() {
                     minimum: 1 << 20,
                 },
             );
-            assert!(!sched.tuning_work(3, 0, 0).parallel);
+            // A real slow-write hint still exposes the unread shares
+            // within this piece, but not every entry in the refill queue.
+            assert!(sched.tuning_work(3, 0, 0).parallel);
+            assert_eq!(sched.tuning_work(6, 0, 0).work_units, workers + 3);
+            assert!(!sched.tuning_work(6, 0, 0).parallel);
         }
         if size == 512 << 20 {
             assert!(sched.tuning_work(16, 0, 0).parallel);

@@ -964,8 +964,8 @@ struct Inner {
     patches: VecDeque<Box<SharedPatch>>,
     patching: usize,
     inflight: Vec<RangeHandle>,
-    /// Small refill pieces for one fresh upload represent at most this
-    /// many initial workers. The usual byte test still permits growth.
+    /// Count small refill pieces as at most this many initial workers.
+    /// Remaining bytes and measured slow requests can still justify growth.
     upload_workers: Option<usize>,
     outstanding: HashMap<usize, u32>,
     failed: HashSet<usize>,
@@ -1965,6 +1965,11 @@ impl Sched {
         evidence.activity =
             bytes.saturating_add((available_files as u64).saturating_mul(file_credit));
         evidence.work_units = available_files + g.patches.len() + g.ranges.len() + g.inflight.len();
+        if let Some(workers) = g.upload_workers {
+            // The queue was subdivided to balance login delays. Only
+            // count extra shares below once a worker observes slow writes.
+            evidence.work_units = evidence.work_units.min(workers);
+        }
         for handle in &g.inflight {
             let range = handle.lock().unwrap();
             if let Some(split) = range.split {
@@ -1976,11 +1981,6 @@ impl Sched {
                     .work_units
                     .saturating_add(balanced.saturating_sub(1).min(usize::MAX as u64) as usize);
             }
-        }
-        if let Some(workers) = g.upload_workers {
-            // Finer scheduling must not manufacture evidence for extra
-            // logins, even when a slow acknowledgment shrinks requests.
-            evidence.work_units = evidence.work_units.min(workers);
         }
         evidence.parallel =
             evidence.work_units >= n || bytes >= (n as u64).saturating_mul(self.min_split);

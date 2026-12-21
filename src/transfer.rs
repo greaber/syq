@@ -250,10 +250,8 @@ impl SshChannels {
         }
     }
 
-    fn reuse_login(&self, id: usize, autotune: bool) -> bool {
-        self.upload_shared
-            .get()
-            .map_or_else(|| reuse_startup_ssh(id, autotune), |&shared| id < shared)
+    fn try_upload_login(&self, id: usize) -> bool {
+        id == 1 && self.upload_shared.get() == Some(&1)
     }
 
     fn plan(&self, workers: usize, files: usize, bytes: u64, step: impl FnOnce() -> u64) {
@@ -3645,7 +3643,7 @@ fn run_transfer(
                 gate.mark_absent(id);
                 return;
             }
-            let startup = opts.ssh_channels.reuse_login(id, autotune);
+            let startup = reuse_startup_ssh(id, autotune);
             let admission = gate.clone();
             let failed_schedule = sched.clone();
             let failed_progress = progress.clone();
@@ -3706,6 +3704,7 @@ fn run_transfer(
                 gate.mark_warming(id);
                 let mut failures = 0u32;
                 let mut allow_planned_sharing = true;
+                let mut try_upload_login = opts.ssh_channels.try_upload_login(id);
                 loop {
                     // Once every file is finished or the copy has failed, a
                     // connection, or a retry, would have nothing to do.
@@ -3717,9 +3716,20 @@ fn run_transfer(
                     // On reconnect the copy may already need separate logins.
                     let reuse_control = allow_planned_sharing
                         && (startup || opts.ssh_channels.share_at_start(id, &progress));
-                    let conns = connector
-                        .source(reuse_control)
-                        .and_then(|src| Ok((src, connector.destination(reuse_control)?)));
+                    let conns = connector.source(reuse_control).and_then(|src| {
+                        let dst = if try_upload_login {
+                            try_upload_login = false;
+                            connector.dst_ep.connect_upload_login(
+                                connector.compress,
+                                connector.destination.clone(),
+                                connector.copy_sources.clone(),
+                                &connector.setups,
+                            )?
+                        } else {
+                            connector.destination(reuse_control)?
+                        };
+                        Ok((src, dst))
+                    });
                     // Tests fail the first worker's connection once every file
                     // is finished or the copy has failed: "reject" as a
                     // receiver rejecting its handshake, anything else as an
@@ -6000,7 +6010,7 @@ fn run_transfer(
                                 && opts.dst_remote
                                 && opts.reuses_blocks()
                                 && bwlimit.is_none()
-                                && dst_ep.first_worker_needs_no_login()
+                                && dst_ep.private_ssh_login().is_some()
                             {
                                 if let Some(&capacity) = opts.capacity.get() {
                                     opts.ssh_channels.plan_upload(initial, capacity);

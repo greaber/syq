@@ -26,6 +26,11 @@ pub(super) fn narrow() -> bool {
 
 fn receive_scale(conn: &str) -> Option<u8> {
     let request = request(conn)?;
+    // Even nonblocking netlink can synchronously ask for a module to
+    // load. Skip the hint unless TCP diagnostics are already present.
+    if !std::path::Path::new("/sys/module/tcp_diag").is_dir() {
+        return None;
+    }
     let mut socket = Socket::new(
         Domain::from(libc::AF_NETLINK),
         Type::DGRAM,
