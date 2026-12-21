@@ -2397,8 +2397,8 @@ syq cp --no-progress --if-exists=keep --widen-dirs=all --prune \
     2>/tmp/syq-real-ssh-keep-prune.err || keep_status=$?
 cat /tmp/syq-real-ssh-keep-prune.err >&2
 test "$keep_status" = 23
-grep -F 'syq: delete gone/extra: ' /tmp/syq-real-ssh-keep-prune.err >/dev/null
-grep -F 'syq: delete gone-too/extra: ' /tmp/syq-real-ssh-keep-prune.err >/dev/null
+grep -F 'syq: delete syq@destination:/tmp/syq-real-ssh/keep-prune/gone/extra: ' /tmp/syq-real-ssh-keep-prune.err >/dev/null
+grep -F 'syq: delete syq@destination:/tmp/syq-real-ssh/keep-prune/gone-too/extra: ' /tmp/syq-real-ssh-keep-prune.err >/dev/null
 # A preview names the directories it cannot look inside.
 ssh destination 'mkdir -p /tmp/syq-real-ssh/keep-preview/sub /tmp/syq-real-ssh/keep-preview/second && chmod 600 /tmp/syq-real-ssh/keep-preview/sub /tmp/syq-real-ssh/keep-preview/second'
 keep_status=0
