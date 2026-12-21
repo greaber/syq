@@ -27,40 +27,35 @@ and choosing between your own executable and compatible official SSH helpers.
 
 ## Choose a version for a script
 
-Put `--use-version VERSION` after `syq`, before the command and its options,
-to run an exact official release:
+To run a script with an exact release, put `--use-version` before the
+command. Replace `X.Y.Z` with a version from the
+[releases page](https://github.com/greaber/syq/releases).
 
 ```sh
 syq --use-version X.Y.Z cp photos --into backup
 ```
 
-Replace `X.Y.Z` with a version from the
-[releases page](https://github.com/greaber/syq/releases). The first time, syq
-downloads and verifies that release and keeps it in `~/.local/lib/syq`; later
-runs work offline. Your normal installation stays
-unchanged. The selected release runs the whole command, including on servers,
-so an older release brings its older limitations and bugs too. If such a
-command starts receiving or the SSH authorization provider on your laptop,
-your normal installation later switches them to its own version, [as after an
-update](persistence-reference.md#connection-lifetime-and-waits). Stored
-releases stay until you delete them; see
-[stored releases](environment.md#stored-releases-and-helpers).
+Syq downloads and verifies the release if needed, then
+[keeps it for offline use](environment.md#stored-releases-and-helpers).
+Your installation stays unchanged. The selected version runs the whole
+command, including on servers, so its limitations and bugs apply too.
+If it starts receiving or the SSH authorization provider on your laptop,
+your usual syq [switches them back](persistence-reference.md#connection-lifetime-and-waits)
+as it would after an update.
 
 ### Check the invoked version
 
-Use `--version-is EXPR` to check the version of the syq you invoked before it
-runs your command:
+If your script needs a minimum version, use `--version-is` before the
+command. Replace `X.Y.Z` with the oldest release your script supports.
 
 ```sh
-syq --version-is '>=0.10.0, <0.11.0 | >=1.0.0' cp photos --into backup
+syq --version-is '>=X.Y.Z' cp photos --into backup
 ```
 
-Compare with `==`, `!=`, `<`, `<=`, `>`, or `>=`; `,` means and, and `|` means
-or. Quote the expression for the shell, and put `--version-is` before the
-command, like `--use-version`. If the version doesn't match, or syq is a
-development build, syq exits with status 1 without running the command. An
-invalid expression or misplaced option exits with status 2. See
-[`syq`](commands/index.md#syq) for the full syntax.
+This checks the syq you invoked, even when you also pass `--use-version`.
+A mismatch or a development build stops the command with status 1. An
+invalid expression or misplaced option exits with status 2. See the
+[command reference](commands/index.md#syq) for ranges and other comparisons.
 
 ## Automatic installation on SSH servers
 

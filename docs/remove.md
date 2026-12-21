@@ -19,10 +19,7 @@ To remove everything inside a directory but keep the directory itself:
 syq rm --srcs-in cache
 ```
 
-Add `--dry-run -v` to preview what would be removed. The verbose listing
-escapes control characters so a name containing a newline stays on one
-line. Use [`--results FILE`](automation.md#removal-records) for exact paths.
-A missing path is not an error. Completed deletions can't be undone.
+Preview the selection with `--dry-run -v`. Completed deletions can't be undone.
 
 ## On another machine
 
@@ -72,9 +69,9 @@ must stay inside that root.
 
 ## Results
 
-If some entries can't be removed, syq reports the errors and continues with
-the rest. Completed deletions stay in effect. For per-path
-outcomes in scripts, add `--results FILE`; see
-[Removal records](automation.md#removal-records).
+A missing path is not an error. If some entries can't be removed, syq
+reports the errors and continues with the rest. The verbose listing escapes control characters so each name stays
+on one line. For exact paths and their outcomes in a script, use
+[`--results FILE`](automation.md#removal-records).
 
 See [`syq rm`](commands/rm.md) for all options.

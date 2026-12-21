@@ -6,12 +6,14 @@ automatic choices under a ceiling instead, use
 [resource limits](resource-limits.md). These experimental keys can change or
 disappear between releases without deprecation.
 
-`syq cp` and `syq rsync` accept the keys below; for `syq rm` and
-`syq clean-partials`, see [Deletion](#deletion).
+Use the filesystem controls below with `syq cp`, `syq mv` or `syq rsync`.
+For other operations, see [S3 copies](#s3-copies), [Deletion](#deletion)
+and [Listing](#listing).
 
 ## Transfer controls
 
-Supply comma-separated `KEY=VALUE` pairs:
+Supply comma-separated `KEY=VALUE` pairs. Sizes accept `K`, `M` and `G`
+in powers of 1024.
 
 ```sh
 syq cp large-file --to server --as /scratch/benchmark-copy -v \
@@ -21,69 +23,70 @@ syq cp large-file --to server --as /scratch/benchmark-copy -v \
 | Key | Default | Accepted values |
 |---|---|---|
 | `workers` | Automatic | 1 through 65536 filesystem workers, fewer when there is less work |
-| `comparison-block-size` | 4 MiB; 64 KiB for replaced files up to 64 MiB; automatic for larger files between machines (see [Scattered edits](#scattered-edits-in-existing-files)) | 64 KiB through 64 MiB; filesystem copies only. Comparison can use up to 64 MiB of memory per worker |
+| `comparison-block-size` | 4 MiB; 64 KiB for replaced files up to 64 MiB; automatic for larger files between machines (see [Scattered edits](#scattered-edits-in-existing-files)) | 64 KiB through 64 MiB. Larger blocks can use more memory per worker |
 | `request-size` | Automatic, normally up to 4 MiB. Up to 1 MiB for ordinary upload ranges and 2 MiB for streaming | 512 bytes through 64 MiB |
 | `pipeline-depth` | Normally 4. Automatic for uploads, large comparisons and copies with limited memory | 1 through 64 outstanding range requests per endpoint per worker |
 | `copy-path` | `auto` | `auto`, `ranges`, `streaming`, `auto-streaming`; see below |
 | `batch-files` | Up to 2048 | 1 through 4096 files per worker batch |
 | `batch-bytes` | Up to 16 MiB | 512 bytes through 64 MiB per worker batch |
-| `split-min-size` | 32 MiB | 1 byte through 1 GiB: the smallest part of a file an idle worker can take over from another |
+| `split-min-size` | 32 MiB | 1 byte through 1 GiB. Sets the minimum size for splitting work on a file, with a floor of two comparison blocks |
 
 <a id="streaming-and-request-windows"></a>
 
-`copy-path=auto` uses local clones and small-file batches where possible.
-It can stream long remote ranges. For ordinary uploads with block reuse,
-syq waits for acknowledgments as it goes to limit how much data can queue
-at the receiver. `ranges` copies every file in range requests without those
-shortcuts. The experimental `streaming`
-streams every range without shortcuts, and `auto-streaming` keeps the
-shortcuts and streams all other ranges.
+`copy-path=auto` allows filesystem clones, small-file batches and streaming
+for long remote ranges. To disable clones and batches, choose `ranges` for
+individual range requests or `streaming` to stream every range. Both
+conflict with `batch-files` and `batch-bytes`. Use `auto-streaming` to keep
+clones and batches and stream the remaining ranges. The two streaming
+modes conflict with `pipeline-depth`.
 
 <a id="average-rate-and-burst-patterns"></a>
 
-Under a `--resource-limits bandwidth=RATE` cap, local copies and filesystem
-descriptor copies split file data into requests of at most 125 ms of the rate
-(and at least 512 bytes), even when `request-size` is larger.
+A [bandwidth limit](resource-limits.md#bandwidth) can reduce `request-size`
+for local copies and filesystem descriptor copies. It caps the setting at
+one eighth of the per-second rate, with a minimum of 512 bytes.
 
-Sizes accept `K`, `M`, and `G`, using powers of 1024. Setting a request, block,
-pipeline, split, or batch value also stops syq from adjusting it during the
-copy, which keeps comparisons controlled.
+To limit workers while keeping automatic adjustments for
+[low memory](resource-limits.md#when-resources-are-scarce) and slow
+receivers, use `--resource-limits workers=N`. Manual transfer settings
+can increase memory use on both machines.
 
 ## S3 copies
 
-Use these keys for `syq cp` with S3 endpoints:
+Use these keys for `syq cp` or `syq mv` with S3 endpoints.
 
 | Key | Default | Accepted values / meaning |
 |---|---|---|
-| `s3-requests` | Automatic | 1–65536 simultaneous data requests across objects, counting the requests that check whether an object needs copying; excludes idle sockets and other metadata requests, apart from each object's own metadata requests in a copy between buckets |
+| `s3-requests` | Automatic | 1–65536 simultaneous data requests across objects per service |
 | `s3-objects` | Automatic | 1–65536 objects in progress, including preparation and finalization |
 | `s3-parts-per-object` | Automatic | 1–1024 simultaneous parts or ranges per object |
-| `s3-part-size` | 16 MiB for uploads and copies between services, 8 MiB for downloads, 256 MiB for copies inside one service; adjusted for some providers and fast links | 5 MiB–5 GiB per upload part or download range. Larger parts take fewer requests; smaller ones let one object use more requests at once and resend less after a failure |
+| `s3-part-size` | 16 MiB for uploads and copies between services, 8 MiB for downloads, 256 MiB for copies inside one service; adjusted for some providers and fast links | 5 MiB–5 GiB per upload part or download range, up to 1 GiB [between services](object-storage.md#copy-between-services) |
 
-The concurrency limits are nested. For example:
+This example allows four uploads at a time, with up to eight parts per
+object and sixteen simultaneous requests across all four uploads.
 
 ```sh
 syq cp data --to s3://backups --into archive \
   --performance-tuning s3-objects=4,s3-parts-per-object=8,s3-requests=16
 ```
 
-This allows four objects in progress and up to eight parts per object, with at
-most sixteen simultaneous data requests across them. Each count you set is
-fixed, and unused slots can stay idle; to let syq choose counts under these
-ceilings, pass the same keys to `--resource-limits` instead. Part size grows
-when needed to stay within S3's limit of 10,000 parts per upload. For retries,
-see [`--s3-retries`](object-storage.md#retries).
+The request count includes checks for whether an object needs copying.
+Other metadata requests count only for individual objects in copies between
+buckets. Idle sockets don't count.
 
-Unless you fix it, syq adjusts S3 concurrency automatically within any
-`--resource-limits` ceiling and what memory and the open-file limit allow,
-backing off when the service throttles requests (HTTP 429 or 503). Checking
-whether an object needs copying takes a request alongside transfers, so
-`s3-requests` bounds checks and transfers together.
+With two services, `--performance-tuning s3-requests=N` sets a count for
+each service. Use `--resource-limits s3-requests=N` for a single ceiling
+across both.
 
-On Linux with less than 512 MiB available at startup, syq uses a smaller
-buffer for files it hashes before uploading. It can upload fewer files at
-once to avoid reading them twice. Fixing `s3-objects` or `s3-requests` with
-`--performance-tuning` disables this adjustment.
+Fixed counts can leave slots idle. Automatic counts can drop when memory
+or open files are scarce, or when a service throttles requests (HTTP 429
+or 503). On Linux, leave both `s3-objects` and `s3-requests` automatic
+if you want syq to reduce simultaneous uploads when memory is low.
+
+Larger parts take fewer requests. Smaller ones let one object use more
+requests at once and reduce how much data a failed request has to resend.
+Part size grows when needed to stay within S3's limit of 10,000 parts per
+upload. See [Retries](object-storage.md#retries).
 
 <a id="s3-streams"></a>
 
@@ -107,57 +110,44 @@ Filesystem listings have no tuning keys.
 
 ## Remembered connection counts
 
-Syq starts each filesystem copy from the number of workers that worked
-for earlier copies of the same kind, then keeps
-adjusting. `--performance-tuning workers=N`
-bypasses the remembered count, and `--resource-limits workers=N` caps it. The
-counts come from the tuning history below. To turn it off, so that each copy
-starts from the default count, set `SYQ_TUNING_CACHE` to an empty value.
+Syq can use [tuning history](#inspect-tuning-history) from similar
+filesystem copies to choose a starting worker count. It keeps adjusting
+during the copy. `--resource-limits workers=N` caps the count, while
+`--performance-tuning workers=N` fixes it and bypasses history. To turn
+history off, set `SYQ_TUNING_CACHE` to an empty value.
 
-When file data goes over SSH, several workers can share a login. On an
-automatic copy of several files to a new or empty directory, syq uses the
-file count and total size found so far to decide how many workers
-share the first login. It also considers setup time and any available
-TCP buffer limits at both ends. With many small files and a short round
-trip, syq can save time by sending more over the first login before
-opening another. Separate logins can carry more data in parallel on a
-longer copy. With more TCP buffer space, more workers can start on the
-first login while their separate logins open. Fewer workers need this
-head start on nearby links.
-If the server limits sessions on a login, SSH may open a separate login
-itself. When setup takes long enough to suggest that happened, the worker
-keeps its connection for the rest of the copy. Sharing applies only within
-the current copy.
+When data travels over SSH, several workers can share a login during one
+copy. To reuse connections across commands, see
+[Keep connections open](persistence.md).
 
 ## Inspect tuning history
 
-To see why syq chose its worker counts, inspect the local tuning history:
+To see why syq chose its worker counts, inspect the history on the machine
+that coordinated the copy. S3 copies leave no history.
 
 ```sh
 syq tuning-cache list
 syq tuning-cache show 42
 syq tuning-cache show 42 --html > tuning-42.html
 syq tuning-cache export 42 > tuning-42.ndjson
-syq tuning-cache clear
 ```
 
-The HTML file plots worker counts and progress with the evidence for each
-decision, and `export` without an ID exports every recorded transfer. On
-direct TCP copies, that evidence includes queueing delay, ECN marks, and
-retransmissions, measured on the machine that runs the copy where its OS
-reports them. The retransmissions are of data that machine sent, so they say
-nothing about a server's sending in a download, and macOS reports no ECN
-counts. These records can change between versions and are not part of the
-[automation results](automation.md) contract. Clearing history also resets
-remembered counts. When a server coordinates a copy, the history is on that
-server; S3 copies record none.
+Replace `42` with the ID from `list`. The HTML file shows how worker counts
+changed as the copy progressed. Omit the ID from `export` to save all
+recorded transfers. The format can change between versions and is outside
+the [automation results](automation.md) contract.
 
-Very short copies, such as empty or single-file copies, often leave no record.
-Copies that run longer save progress periodically and appear as `incomplete`
-until they finish (or if they are interrupted); a copy interrupted right away
-leaves no record. When many copies finish at the same time, a copy may skip its
-final save rather than wait on the history file, leaving no record or one still
-marked `incomplete`.
+For direct TCP copies, the history includes queueing delay, ECN marks and
+retransmissions where the operating system reports them. Retransmissions
+cover only data sent by the machine recording the history. On a download,
+they tell you nothing about retransmissions from the server. macOS reports
+no ECN counts.
+
+Very short copies can leave no record. An `incomplete` entry can mean the
+copy is still running, was interrupted or couldn't save its final update.
+If several copies finish together, some records may be missing or
+incomplete. To delete the history and reset remembered counts, run
+`syq tuning-cache clear`.
 
 The history holds opaque endpoint, filesystem, and network-address
 identifiers, the UTC date, copy settings, progress numbers, and tuning
@@ -212,31 +202,10 @@ syq cp --srcs-in small-files --to server --into /scratch/benchmark-small \
   --performance-tuning workers=1,batch-files=256,batch-bytes=8M -v
 ```
 
-Larger batches hold more data in memory. An interrupted whole-file batch
-restarts its unfinished files from the beginning.
+Larger batches use more memory. Unfinished files in a whole-file batch
+restart from the beginning. See
+[Resume an interrupted copy](copy-files.md#resume-an-interrupted-copy) for
+what a rerun can reuse.
 
-With automatic settings, syq can send new remote files from 1 MiB through
-64 MiB in pieces. It checks for earlier partial files in groups, then starts
-sending the next file while the receiver acknowledges the previous one.
-If the connection drops, syq can [resume](copy-files.md#resume-an-interrupted-copy)
-from matching data once the receiver has written at least 1 MiB. If the
-source disappears after the last piece arrives, syq keeps those bytes in
-a private partial file and reports the failure.
-
-For ordinary uploads from this machine with automatic settings and block
-reuse, syq aims to keep at most 128 MiB of file data waiting for the
-receiver to acknowledge it. This includes changed blocks of existing
-files. Reading hashes or matching blocks uses no share of that allowance.
-
-Each sender gets 1 to 16 MiB, depending on how many are busy. The total
-can exceed the target when more than 128 workers send at once, when a
-block crosses a worker's share, or when new senders join before earlier
-writes finish. Other buffers and the operating system also use memory.
-
-Limiting this backlog helps if the receiver slows down. It can cost
-throughput on fast links with high latency. Setting `--performance-tuning`
-turns off this shared target. A `--resource-limits workers=N` ceiling
-keeps it in effect.
-
-Lower `split-min-size` values let idle workers share large files more finely.
-Higher values mean fewer handoffs.
+For large files, lowering `split-min-size` lets more workers share the work
+on one file. Raising it leaves larger pieces for each worker.

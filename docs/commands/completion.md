@@ -68,9 +68,9 @@ syq completion cache <COMMAND>
 
 ## syq completion cache list
 
-Older entries that no longer meet the [SSH name rules](../copy-files.md#copy-over-the-network)
-are still listed. They aren't suggested for connections. Use the exact name
-shown here with `syq completion cache forget` to remove one.
+The list can include names that syq won't suggest because they don't meet
+the [SSH name rules](cp.md#ssh-names). To remove one, pass its exact
+spelling to [`syq completion cache forget`](#syq-completion-cache-forget).
 
 <!-- CLI: completion cache list -->
 ```text

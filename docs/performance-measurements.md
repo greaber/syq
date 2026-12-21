@@ -23,9 +23,8 @@ Observed worker time: source request 77%, destination ack 20%, awaiting work 1%,
 
 ### Worker time
 
-Syq copies with several workers, each with its own connections to the source
-and destination. The first line splits their combined time between these
-states:
+The first line shows how all copy workers spent their time, grouped by
+what they were doing or waiting for.
 
 | State | The worker is |
 |---|---|
