@@ -282,7 +282,7 @@ mod integration_tests {
             }
         }
 
-        for slow in [false, true] {
+        for (slow, max) in [(false, 2), (true, 1), (true, 2)] {
             let temp = crate::test_support::tempdir().unwrap();
             let path = temp.path().join("history.sqlite");
             let history = history::Recorder::open_for_test(&path);
@@ -306,7 +306,7 @@ mod integration_tests {
             });
             let policy = sched.batch_read(|| {
                 run_with_interval(
-                    Policy::new(1, 1, 2).with_transport(TransportProfile::Local),
+                    Policy::new(1, 1, max).with_transport(TransportProfile::Local),
                     gate.clone(),
                     sched.clone(),
                     meter,
@@ -314,7 +314,7 @@ mod integration_tests {
                     Duration::from_millis(10),
                 )
             });
-            assert_eq!(policy.history, [1, 2]);
+            assert_eq!(policy.history, if max > 1 { vec![1, 2] } else { vec![1] });
             assert_eq!(policy.n, 1);
             history.complete(true, json!({}));
             let db = Connection::open(path).unwrap();
@@ -324,7 +324,8 @@ mod integration_tests {
                 .filter(|event| event["kind"] == "sequential_evidence")
                 .map(|event| event["data"]["score"]["intervals"].as_u64().unwrap())
                 .collect();
-            assert_eq!(intervals, if slow { vec![4, 2] } else { vec![2, 2, 2] });
+            let carried = slow && max > 1;
+            assert_eq!(intervals, if carried { vec![4, 2] } else { vec![2, 2, 2] });
         }
     }
 

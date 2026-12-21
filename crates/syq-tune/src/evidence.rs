@@ -67,19 +67,49 @@ impl Evidence {
         seconds: f64,
         window: Duration,
     ) -> Option<Score> {
-        let mut score = self.observe(rate, seconds, 0.0, window)?;
-        if score.rate == 0.0 {
-            self.empty_seconds += score.seconds;
-            self.empty_intervals += score.intervals;
+        let duration = self.add_interval(rate, seconds)?;
+        let window = window.as_secs_f64();
+        let activity = self.activity();
+        if self.empty_intervals == 0 && activity > 0.0 {
+            return self.window_score(duration, 0.0, window);
+        }
+        let full = self.intervals.len() >= 2 && duration >= window;
+        if activity == 0.0 && (full || self.empty_intervals > 0) {
+            self.empty_seconds += duration;
+            self.empty_intervals += self.intervals.len();
             self.intervals.clear();
             return None;
         }
-        if self.empty_intervals > 0 {
-            score.rate *= score.seconds / (score.seconds + self.empty_seconds);
-            score.seconds += self.empty_seconds;
-            score.intervals += self.empty_intervals;
+        if !full {
+            return None;
         }
-        Some(score)
+        let seconds = self.empty_seconds + duration;
+        let baseline = activity / seconds;
+        let sustained_recovery = self
+            .intervals
+            .iter()
+            .skip(1)
+            .all(|(rate, _)| baseline < 0.8 * rate);
+        if sustained_recovery {
+            if duration < 2.0 * window {
+                return None;
+            }
+            return self.window_score(duration, 0.0, window);
+        }
+        Some(Score {
+            rate: baseline,
+            seconds,
+            intervals: self.empty_intervals + self.intervals.len(),
+        })
+    }
+
+    fn add_interval(&mut self, rate: f64, seconds: f64) -> Option<f64> {
+        if !rate.is_finite() || rate < 0.0 || !seconds.is_finite() || seconds <= 0.0 {
+            self.clear();
+            return None;
+        }
+        self.intervals.push_back((rate, seconds));
+        Some(self.intervals.iter().map(|interval| interval.1).sum())
     }
 
     pub fn observe(
@@ -89,13 +119,11 @@ impl Evidence {
         base: f64,
         window: Duration,
     ) -> Option<Score> {
-        if !rate.is_finite() || rate < 0.0 || !seconds.is_finite() || seconds <= 0.0 {
-            self.clear();
-            return None;
-        }
-        self.intervals.push_back((rate, seconds));
-        let window = window.as_secs_f64();
-        let mut duration: f64 = self.intervals.iter().map(|p| p.1).sum();
+        let duration = self.add_interval(rate, seconds)?;
+        self.window_score(duration, base, window.as_secs_f64())
+    }
+
+    fn window_score(&mut self, mut duration: f64, base: f64, window: f64) -> Option<Score> {
         while self.intervals.len() > 2 && duration - self.intervals[0].1 >= window {
             duration -= self.intervals.pop_front().unwrap().1;
         }
@@ -137,6 +165,57 @@ mod tests {
         assert_eq!(
             (score.rate, score.seconds, score.intervals),
             (100.0, 6.0, 11)
+        );
+    }
+
+    #[test]
+    fn delayed_poll_keeps_the_first_burst_with_its_wait() {
+        let mut evidence = Evidence::default();
+        let window = Duration::from_millis(2500);
+        for rate in [0.0, 0.0, 0.0, 0.0, 0.0, 1000.0, 100.0, 100.0, 100.0] {
+            assert!(evidence.observe_batch_start(rate, 0.5, window).is_none());
+        }
+        let score = evidence.observe_batch_start(100.0, 1.0, window).unwrap();
+        assert_eq!((score.seconds, score.intervals), (5.5, 10));
+        assert_eq!(score.rate, 750.0 / 5.5);
+    }
+
+    #[test]
+    fn sustained_recovery_after_a_stall_uses_a_fresh_baseline() {
+        let mut evidence = Evidence::default();
+        let window = Duration::from_millis(2500);
+        for empty in [5, 40] {
+            evidence.clear();
+            for _ in 0..empty {
+                assert!(evidence.observe_batch_start(0.0, 0.5, window).is_none());
+            }
+            for _ in 0..9 {
+                assert!(evidence.observe_batch_start(100.0, 0.5, window).is_none());
+            }
+            let score = evidence.observe_batch_start(100.0, 0.5, window).unwrap();
+            assert_eq!(
+                (score.rate, score.seconds, score.intervals),
+                (100.0, 2.5, 5)
+            );
+            let mut policy =
+                crate::Policy::new(32, 1, 128).with_transport(crate::TransportProfile::Local);
+            assert_eq!(policy.observe(score.rate), 64);
+            policy.activated();
+            assert!(policy.observe(60.0) <= 32);
+        }
+    }
+
+    #[test]
+    fn uneven_first_batch_waits_for_a_full_productive_window() {
+        let mut evidence = Evidence::default();
+        let window = Duration::from_secs(2);
+        for rate in [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 200.0, 500.0, 300.0] {
+            assert!(evidence.observe_batch_start(rate, 0.5, window).is_none());
+        }
+        let score = evidence.observe_batch_start(100.0, 0.5, window).unwrap();
+        assert_eq!(
+            (score.rate, score.seconds, score.intervals),
+            (100.0, 5.5, 11)
         );
     }
 

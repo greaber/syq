@@ -1812,7 +1812,10 @@ impl Observations {
         let base = (active == policy.n).then(|| policy.probe_base()).flatten();
         let score = if let Some(rate) = rate.filter(|_| usable) {
             self.last_rate = Some(rate);
-            if matches!(policy.state, State::Initial) && sched.slow_batch_reads() {
+            if matches!(policy.state, State::Initial)
+                && policy.n < policy.max
+                && sched.slow_batch_reads()
+            {
                 self.evidence
                     .observe_batch_start(rate, elapsed.as_secs_f64(), sample)
             } else {
