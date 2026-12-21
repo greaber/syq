@@ -333,12 +333,12 @@ syq cp --ignore 'logs/*' --ignore '!logs/keep/' --srcs-in project --into backup
 
 ## Resume an interrupted copy
 
-Rerun the same command. Syq reuses completed files and matching data in
-[partial files](security.md#limits-of-path-protection). With the default
-settings, a copy to or from a server can keep a partial file after a
-disconnect once at least 1 MiB has been written. Smaller files may start
-over. If the source is missing at the final check, syq reports a failure
-and can leave even a complete file under a temporary name.
+Rerun the same command to reuse completed files and matching data in
+partial files. For example, if the connection drops while copying a new
+file to or from a server, syq can keep a partial file once it has written
+at least 1 MiB. Smaller files may start over. If the source is missing at
+the final check, syq reports a failure and can leave even a complete file
+under a temporary name.
 
 The rerun applies the same placement and `--if-exists` checks, so a `-new`
 placement or `--if-exists=error` refuses entries the first run created, and
@@ -350,9 +350,10 @@ give directories the first run created their source permissions, add
 `--copy-metadata=permissions,mtime` to the rerun.
 
 When a rerun finishes a file, it removes its partial files only if it can
-tell that no other program has them open for writing. Where it can't tell,
-such as on macOS and network filesystems, it reports how many files have
-leftovers. Let all copies into the directory finish, then preview the cleanup.
+tell that no other program has them open for writing. If a writer is
+still active or syq can't tell, as on macOS and network filesystems, syq
+leaves them and reports how many files have leftovers. Let all copies
+into the directory finish, then preview the cleanup.
 
 ```sh
 syq clean-partials --dry-run -v backup

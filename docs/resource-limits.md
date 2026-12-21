@@ -67,9 +67,9 @@ Here syq uses up to four filesystem copy workers. With
 The ceiling excludes directory scans and control connections. It doesn't
 limit total threads, sockets, CPU or memory.
 
-Copies between servers also have
-[restricted receiver limits](remote-reference.md#limits-and-unsupported-options)
-in the default mode.
+[Restricted receiver limits](remote-reference.md#limits-and-unsupported-options)
+also apply to default copies between servers and to SSH copies
+[approved by a receiving machine](remote-reference.md#authorization-selection).
 
 For S3 copies, use the `s3-` keys in place of `workers`. All objects and
 their parts share the `s3-requests` ceiling, even across two services.

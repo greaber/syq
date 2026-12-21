@@ -70,8 +70,9 @@ must stay inside that root.
 ## Results
 
 A missing path is not an error. If some entries can't be removed, syq
-reports the errors and continues with the rest. The verbose listing escapes control characters so each name stays
-on one line. For exact paths and their outcomes in a script, use
+reports the errors and continues with the rest. The verbose listing
+escapes control characters so each name stays on one line. For exact
+paths and their outcomes in a script, use
 [`--results FILE`](automation.md#removal-records).
 
 See [`syq rm`](commands/rm.md) for all options.

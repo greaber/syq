@@ -468,9 +468,11 @@ them to `cp(mapping=...)`, and use `dataclasses.replace` to change one.
 | `expected_hash` | `Hash` or `None` | Expected whole-file hash; requires a regular file; default `None` |
 | `metadata` | `DestinationMetadata` or `None` | Explicit destination attributes; default `None` |
 
-[Copies between buckets](https://greaber.github.io/syq/object-storage.html#copy-a-mapping-between-buckets)
-can use `size` and `s3_last_modified` to filter entries before reading the
-objects. For other copies these fields are informational.
+For [copies between buckets](https://greaber.github.io/syq/object-storage.html#copy-a-mapping-between-buckets),
+supply `size` and leave `kind=None` so syq can plan each object without
+an extra `HEAD` request. If you filter by `s3_last_modified`, supply it
+too. Syq can use both fields to filter entries before reading the objects.
+For other copies these fields are informational.
 
 `MappingEntry(src, dst, kind=None, size=None, mtime=None, expected_hash=None,
 metadata=None, s3_last_modified=None)` also accepts text or byte paths and
