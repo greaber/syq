@@ -27,6 +27,8 @@
 
 ## Release authorization
 
+Publishing `master` documentation automatically through GitHub Pages is routine documentation work and needs no separate deployment approval. Get approval before making changes that could break documentation for any released version, including through shared site tooling, navigation or redirects.
+
 Cutting a release, creating/pushing a release tag, approving a publication deployment, or publishing a package requires an explicit user instruction in the conversation (release code, merge requests, and skill edits do not authorize it). For a full release, read and follow [`.agents/skills/syq-release/SKILL.md`](.agents/skills/syq-release/SKILL.md) directly (one request per release). For a one-off publication request (e.g. registering a new crate), perform only that action. Never move or force-update a release tag, and never delete one that has reached any published destination.
 
 ## Independent review
