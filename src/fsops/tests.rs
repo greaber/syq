@@ -1279,7 +1279,12 @@ fn cross_fs_userspace_copy_is_limited_to_measured_pairs_and_sizes() {
         assert!(!multiple((2 << 20) + 1, false));
         assert!(multiple((2 << 20) + 1, true));
         assert!(multiple(64 << 20, true));
-        assert!(!multiple((64 << 20) + 1, true));
+        assert!(multiple((64 << 20) + 4096, true));
+        assert!(multiple(128 << 20, true));
+        assert!(!multiple((128 << 20) + 1, true));
+        assert!(!multiple(1 << 30, true));
+        assert!(!multiple(128 << 20, false));
+        assert!(!eligible(source, destination, 128 << 20, false, true));
         assert!(!eligible(source, destination, 2 << 20, false, true));
     }
     let tmpfs = libc::TMPFS_MAGIC as u32;
