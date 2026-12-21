@@ -938,7 +938,9 @@ impl Worker {
             )
             && !self.inspects_destination(j)
             && jobs.destination(idx).map_or_else(|| {
-                self.streams_new_file(j) && !self.opts.ssh_channels.split_new_upload.load(Relaxed)
+                self.streams_new_file(j)
+                    && !self.opts.ssh_channels.split_new_upload.load(Relaxed)
+                    && !self.opts.ssh_channels.split_download.load(Relaxed)
             }, |existing| {
                 // An in-place file is written whether or not it is worth
                 // comparing first. On the same host without block reuse,
@@ -1986,7 +1988,21 @@ impl Worker {
                 }
             }
             let final_is_file = final_entry.as_ref().is_some_and(|f| f.kind() == Kind::File);
-            let full = || if size > 0 { vec![(0, size)] } else { vec![] };
+            let split = job.attempt == 0
+                && size > self.sched.min_split
+                && opts.ssh_channels.split_download.load(Relaxed);
+            let full = || {
+                if size == 0 {
+                    vec![]
+                } else if split {
+                    // This is a whole download, with no partial or blocks
+                    // to reuse. Split once, before either channel can read.
+                    let middle = (size / 2).div_ceil(opts.block) * opts.block;
+                    vec![(0, middle), (middle, size)]
+                } else {
+                    vec![(0, size)]
+                }
+            };
             // Unless --inplace was explicit, changed files are published
             // through a sidecar + atomic rename. Small new files normally take
             // the batched small-file path instead of reaching this worker path.
@@ -2798,12 +2814,12 @@ impl Worker {
         // sidecar in its staged mode, the final bits, unless a group change
         // or an ACL keeps either private until finalize.
         let mut flags = self.publication_flags(job);
-        if self.opts.ssh_channels.split_new_upload.load(Relaxed)
+        let split_upload = self.opts.ssh_channels.split_new_upload.load(Relaxed)
             && job.dst_entry.is_none()
             && !self.opts.snapshots.enabled()
             && !self.opts.has_expected_for(job)
-            && self.streams_new_file(job)
-        {
+            && self.streams_new_file(job);
+        if split_upload || self.opts.ssh_channels.split_download.load(Relaxed) {
             // Keep the streamed patch's owner-only stage. With no mode
             // requested, Prepare creates it privately. Finalize still
             // receives the full publication flags and source mode.

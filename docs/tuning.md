@@ -211,5 +211,8 @@ restart from the beginning. See
 [Resume an interrupted copy](copy-files.md#resume-an-interrupted-copy) for
 what a rerun can reuse.
 
-For large files, lowering `split-min-size` lets more workers share the work
-on one file. Raising it leaves larger pieces for each worker.
+Lowering `split-min-size` lets an idle worker take over a smaller part of a
+file. Raising it leaves larger pieces for each worker. With automatic tuning,
+syq can also divide work before transferring the data. When updating
+an existing directory over SSH, two workers can each download half of a
+48 MiB file even though neither could take 32 MiB from the other.

@@ -3310,6 +3310,46 @@ fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
 }
 
 #[test]
+fn single_ssh_updates_only_reserve_work_for_downloads_that_can_share_it() {
+    const MIB: u64 = 1 << 20;
+    for (download, size, limit, initial, split_patch, reserved) in [
+        (false, 8, 8, 1, false, false),
+        (false, 64, 8, 8, false, false),
+        (true, 32, 8, 1, false, false),
+        (true, 60, 8, 2, true, false),
+        (true, 64, 1, 1, false, false),
+        (true, 64, 8, 2, true, false),
+        (true, 68, 8, 2, false, true),
+        (true, 80, 8, 2, false, true),
+        (true, 96, 8, 8, false, false),
+        (true, 128, 8, 8, false, false),
+    ] {
+        let size = size * MIB;
+        let sched = Arc::new(Sched::new(4 * MIB, 32 * MIB));
+        sched.push_file(pipeline_job(b"file", size));
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.src_remote = download;
+        opts.dst_remote = !download;
+        assert_eq!(opts.ssh_update_workers(&sched, limit, size), initial);
+        assert_eq!(opts.ssh_channels.split_download.load(Relaxed), split_patch);
+        assert!(matches!(sched.next(), Item::File(0)));
+        let first = sched.ranges_ready(0, vec![(0, size)]).unwrap();
+        let end = first.lock().unwrap().end;
+        assert_eq!(end < size, reserved);
+        if reserved {
+            let Item::Range(other) = sched.next() else {
+                panic!("expected a second share")
+            };
+            let other = other.lock().unwrap();
+            assert_eq!((other.pos, other.end), (end, size));
+            assert!(end.abs_diff(size - end) <= sched.block);
+        }
+    }
+}
+
+#[test]
 fn delayed_ssh_upload_uses_its_reserved_ranges_instead_of_one_patch() {
     use std::time::Duration;
 

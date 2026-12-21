@@ -1575,6 +1575,73 @@ fn short_planned_ssh_copies_share_the_login_only_with_automatic_workers() {
 }
 
 #[test]
+fn single_ssh_download_shares_whole_files_but_keeps_matching_blocks() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    let contents = prng(48 << 20, 3243);
+    write(&t.path("src/file"), &contents);
+    write(&t.path("src/other"), b"unchanged");
+    set_mtime(&t.path("src/file"), 1_700_000_000);
+    set_mtime(&t.path("src/other"), 1_700_000_000);
+    for (name, reused, workers, ranges, patches) in [
+        ("added", None, None, 2, 0),
+        ("replaced", Some(0), None, 2, 0),
+        ("edited", Some(16 << 20), None, 0, 1),
+        (
+            "limited",
+            Some(0),
+            Some("--resource-limits=workers=1"),
+            0,
+            1,
+        ),
+        (
+            "fixed",
+            Some(0),
+            Some("--performance-tuning=workers=2"),
+            0,
+            1,
+        ),
+    ] {
+        let dst = t.path(name);
+        write(&dst.join("other"), b"unchanged");
+        set_mtime(&dst.join("other"), 1_700_000_000);
+        if let Some(reused) = reused {
+            let mut old = contents.clone();
+            for byte in &mut old[reused..] {
+                *byte ^= 1;
+            }
+            write(&dst.join("file"), &old);
+            set_mtime(&dst.join("file"), 1_600_000_000);
+        }
+        let out = compat_command()
+            .arg("-e")
+            .arg(&rsh)
+            .arg("--rsync-path")
+            .arg(env!("CARGO_BIN_EXE_syq"))
+            .args(["-rt", "--syq-no-tcp", "--no-progress", "--stats"])
+            .args(workers)
+            .arg(format!("host:{}/", t.s("src")))
+            .arg(&dst)
+            .env("SYQ_DEBUG", "1")
+            .env("SYQ_TUNING_CACHE", "")
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&dst.join("file")) == contents, "{name}");
+        let observed = tuning_observed(&out);
+        assert_eq!(observed["streaming_ranges"], ranges, "{name}: {out:?}");
+        assert_eq!(observed["streamed_patches"], patches, "{name}: {out:?}");
+        assert_eq!(
+            observed["compared_files"],
+            u64::from(reused.is_some()),
+            "{name}: {out:?}"
+        );
+    }
+}
+
+#[test]
 fn automatic_ssh_starts_only_workers_that_can_help_the_file() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
