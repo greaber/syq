@@ -753,7 +753,7 @@ fn pinned_s3_copy_checks_decoded_delegated_keys() {
             encoded,
             "--as=b3V0",
         ]);
-        super::parse_native_copy_with_env(&args, super::SourceProbe::AssumeFiles, &|name| {
+        super::parse_native_copy_with_env("cp", &args, super::SourceProbe::AssumeFiles, &|name| {
             (name == crate::s3::authorization::started::SIGNING_ENV)
                 .then(|| OsString::from("0123456789abcdef"))
         })
@@ -2090,7 +2090,8 @@ mod coordinator_argv_roundtrip {
         };
         reject_detached_dash_native_values(&remote_os[1..]).unwrap();
         let mut reparsed =
-            parse_native_copy_with_env(&remote_os[1..], SourceProbe::AssumeFiles, &env).unwrap();
+            parse_native_copy_with_env("cp", &remote_os[1..], SourceProbe::AssumeFiles, &env)
+                .unwrap();
         reparsed.read_copy_inputs().unwrap();
 
         assert_round_trip(

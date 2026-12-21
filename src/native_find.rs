@@ -570,6 +570,22 @@ fn source_selector(
 fn select(selector: &SourceSelector, path: &[u8], follow: bool) -> Result<Selection> {
     let resolved = crate::fsops::resolve(path);
     let pinned = selector.resolve(&resolved, follow, || {
+        // A URL spelling can also be a valid filesystem path. Offer the
+        // endpoint form only when looking up that literal path fails.
+        if let Some(endpoint) = std::str::from_utf8(path)
+            .ok()
+            .and_then(|text| crate::s3::prefix::Endpoint::parse(text).ok())
+        {
+            let host = endpoint.host();
+            let operand = endpoint.path.as_deref()
+                .and_then(|key| crate::transfer::shell_word(key.as_bytes()))
+                .map(|key| format!(" -- {key}"))
+                .unwrap_or_default();
+            return format!(
+                "cannot list {} as a filesystem path. For object storage use syq ls --on {host}{operand}",
+                display(path)
+            );
+        }
         format!("cannot list {}", display(path))
     })?;
     let source = PinnedSource::new(pinned, false)?;

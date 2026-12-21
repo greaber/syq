@@ -265,6 +265,11 @@ impl Parser {
                     None if self.fields == Fields::Listing => ("src", w.as_str()),
                     None => {
                         self.listing_attribute(&w)?;
+                        if Field::parse(&w).is_ok() {
+                            // Report the field itself, not the next token.
+                            self.at -= 1;
+                            bail!("use src.{w} for the source field. This spelling also works in find and ls")
+                        }
                         bail!("expected src.FIELD, dst.FIELD, or a quoted string")
                     }
                 };

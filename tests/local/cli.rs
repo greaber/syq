@@ -573,7 +573,8 @@ fn native_rejects_positional_destinations_implicit_verbs_and_compat_flags() {
     let positional = native_syq(&["cp", "foo", "bar", "dst"]);
     assert!(!positional.status.success());
     assert!(
-        String::from_utf8_lossy(&positional.stderr).contains("requires one of --into"),
+        stderr_of(&positional).contains("--into DIR")
+            && stderr_of(&positional).contains("--as PATH"),
         "{}",
         String::from_utf8_lossy(&positional.stderr)
     );
@@ -732,6 +733,186 @@ fn unsupported_rsync_flags_explain_themselves() {
             "{flag} mutated its destination"
         );
     }
+}
+
+#[test]
+fn native_placement_errors_show_safe_previews_for_the_right_command() {
+    let t = Tmp::new();
+    write(&t.path("project/notes"), b"keep");
+    for (verb, action) in [("cp", "copy"), ("mv", "move")] {
+        for paths in [
+            &[][..],
+            &["project/", "backup"],
+            &["a/it's $safe", "my dir"],
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .current_dir(&t.0)
+                .arg(verb)
+                .args(paths)
+                .run()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            let error = stderr_of(&out);
+            assert!(
+                error.contains(action) && error.contains(&format!("syq {verb} ")),
+                "{error}"
+            );
+            assert!(!error.contains("source selector"), "{error}");
+            if verb == "mv" {
+                assert!(!error.contains("syq cp"), "{error}");
+            }
+            if paths.is_empty() {
+                assert!(error.contains("project --into backup -nv"), "{error}");
+            } else {
+                // Both suggested commands must round-trip through the shell
+                // without interpreting punctuation in either operand.
+                for (flag, target) in [("--into", "backup/project"), ("--as", "backup")] {
+                    let line = error.lines().find(|line| line.contains(flag)).unwrap();
+                    let (command, result) = line.split_once('→').unwrap();
+                    let words = shell_words::split(command).unwrap();
+                    assert_eq!(
+                        words,
+                        [
+                            "syq",
+                            verb,
+                            paths[0].trim_end_matches('/'),
+                            flag,
+                            paths[1],
+                            "-nv"
+                        ]
+                    );
+                    if paths[0] == "project/" {
+                        assert_eq!(result.trim(), target);
+                    }
+                }
+            }
+        }
+    }
+    let err = stderr_of(&syq_cp_in(&t.0, &["bad\nname", "backup"], None));
+    assert!(!err.contains("bad\nname"), "{err}");
+    assert!(!t.path("backup").exists());
+    assert_eq!(read(&t.path("project/notes")), b"keep");
+}
+
+#[test]
+fn native_option_hints_leave_invalid_commands_rejected() {
+    let t = Tmp::new();
+    for (args, hints) in [
+        (&["cp", "-r"][..], &["recursively", "--srcs-in"][..]),
+        (&["cp", "-a"], &["--copy-metadata", "syq rsync -a"]),
+        (&["cp", "--no-clobber"], &["--if-exists keep", "--as-new"]),
+        (&["cp", "--resume"], &["Rerun", "--if-exists error"]),
+        (
+            &["cp", "--verify"],
+            &["syq diff", "--compare hash", "--integrity-checking"],
+        ),
+        (&["cp", "--delete"], &["--prune -nv", "backup/project"]),
+        (&["cp", "--exclude=*.tmp"], &["--ignore", "gitignore"]),
+        (
+            &["cp", "--json"],
+            &["--results FILE", "new file", "--results-fd"],
+        ),
+        (
+            &["cp", "--results", "-"],
+            &["--results=-", "file named", "--results-fd"],
+        ),
+        (&["cp", "--inot"], &["--into"]),
+        (
+            &["cp", "project", "--into", "-receipts"],
+            &["--into=-receipts"],
+        ),
+        (
+            &["cp", "-receipt", "--into", "out"],
+            &["./-receipt", "--src=-receipt"],
+        ),
+        (
+            &["cp", "project", "--to", "server:backup"],
+            &["--to server --into backup"],
+        ),
+        (
+            &["cp", "--srcs-in", "project", "--as", "out"],
+            &["--into DIR", "--srcs-in"],
+        ),
+        (
+            &["rm", "-rn", "project"],
+            &["--src-dir", "--srcs-in", "keep the directory"],
+        ),
+        (&["rm", "-rf", "project"], &["--src-dir", "--srcs-in"]),
+        (&["rm"], &["syq rm -nv"]),
+        (&["map"], &["syq map --srcs-in"]),
+        (&["ls", "-la"], &["Dotfiles", "readable sizes"]),
+        (&["ls", "--from", "server"], &["ls --on server"]),
+        (&["find", "--where", "size > 2"], &["size > 2B"]),
+        (
+            &[
+                "cp",
+                "project",
+                "--into",
+                "out",
+                "--where",
+                "extension = 'txt'",
+            ],
+            &["at byte 1", "src.extension"],
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&t.0)
+            .args(args)
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+        let error = stderr_of(&out);
+        for hint in hints {
+            assert!(
+                error.contains(hint),
+                "{args:?}: missing {hint:?} in {error}"
+            );
+        }
+    }
+    assert!(!t.path("out").exists());
+    assert!(!t.path("-").exists());
+}
+
+#[test]
+fn path_hints_preserve_literal_names_and_the_results_file() {
+    let t = Tmp::new();
+    write(&t.path("-receipt"), b"keep");
+    let out = syq_cp_in(
+        &t.0,
+        &[
+            "-q",
+            "--src=-receipt",
+            "--as",
+            "server:backup",
+            "--results=-",
+        ],
+        None,
+    );
+    assert_output_ok(&out);
+    assert!(out.stdout.is_empty());
+    assert_eq!(read(&t.path("server:backup")), b"keep");
+    let results = fs::read_to_string(t.path("-")).unwrap();
+    let last: serde_json::Value = serde_json::from_str(results.lines().last().unwrap()).unwrap();
+    assert_eq!(last["type"], "result");
+    let list = || {
+        Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&t.0)
+            .args(["ls", "s3://bucket"])
+            .run()
+            .unwrap()
+    };
+    let failed = list();
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(
+        stderr_of(&failed).contains("syq ls --on s3://bucket"),
+        "{failed:?}"
+    );
+    write(&t.path("s3:/bucket/notes"), b"local");
+    let listed = list();
+    assert_output_ok(&listed);
+    assert!(listed.stdout.ends_with(b"/notes\n"));
+    assert!(!stderr_of(&listed).contains("--on"));
 }
 
 #[test]

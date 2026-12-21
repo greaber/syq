@@ -1222,7 +1222,7 @@ pub(crate) fn named_symlink_sources_error(links: &[&[u8]], sources: usize) -> an
 
 /// A literal shell word only when it can pass through a terminal unchanged.
 /// Quote punctuation such as braces and '!' even in interactive shells.
-fn shell_word(bytes: &[u8]) -> Option<String> {
+pub(crate) fn shell_word(bytes: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?;
     if text.chars().any(crate::output::terminal_control) {
         return None;
