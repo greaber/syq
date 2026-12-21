@@ -1965,23 +1965,34 @@ impl Sched {
         evidence.activity =
             bytes.saturating_add((available_files as u64).saturating_mul(file_credit));
         evidence.work_units = available_files + g.patches.len() + g.ranges.len() + g.inflight.len();
-        if let Some(workers) = g.upload_workers {
-            // The queue was subdivided to balance login delays. Only
-            // count extra shares below once a worker observes slow writes.
-            evidence.work_units = evidence.work_units.min(workers);
-        }
+        let mut extra_shares = 0usize;
+        let mut measured_minimum = self.min_split;
         for handle in &g.inflight {
             let range = handle.lock().unwrap();
             if let Some(split) = range.split {
+                measured_minimum = measured_minimum.min(split.minimum);
                 // Stealing halves an interval. Count a conservative number
                 // of balanced shares, not bytes that are already in flight.
                 let shares = range.end.saturating_sub(range.pos) / split.minimum;
                 let balanced = shares.checked_ilog2().map_or(0, |n| 1u64 << n);
-                evidence.work_units = evidence
-                    .work_units
+                extra_shares = extra_shares
                     .saturating_add(balanced.saturating_sub(1).min(usize::MAX as u64) as usize);
             }
         }
+        if let Some(workers) = g.upload_workers {
+            // Count senders, not their pipeline refills. A probe that
+            // already started can still measure its extra senders.
+            let senders = workers.max(self.uploading.load(Relaxed));
+            // A slow worker can use smaller shares of the unread file,
+            // including the queued pieces beyond its current block.
+            let queued = if measured_minimum < self.min_split {
+                (g.ranges.bytes / measured_minimum).min(g.ranges.len() as u64) as usize
+            } else {
+                0
+            };
+            evidence.work_units = evidence.work_units.min(senders + queued);
+        }
+        evidence.work_units = evidence.work_units.saturating_add(extra_shares);
         evidence.parallel =
             evidence.work_units >= n || bytes >= (n as u64).saturating_mul(self.min_split);
         evidence.sufficient = evidence.parallel && evidence.activity >= minimum_activity;

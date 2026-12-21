@@ -94,11 +94,24 @@ fn parse_reply(request: &[u8; REQUEST_LEN], reply: &[u8]) -> Option<u8> {
     let msg = reply.get(NLMSG_HEADER..len)?;
     let mut attrs = msg.get(72..)?;
     let req = &request[NLMSG_HEADER..];
+    // A dual-stack listener can return the IPv4 connection that sshd
+    // named using IPv4-mapped IPv6 addresses. Require both exact matches.
+    let mapped = |address: &[u8], v4: &[u8]| {
+        address[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255] && &address[12..] == v4
+    };
+    let addresses_match = if msg[0] == req[0] {
+        msg[8..40] == req[12..44]
+    } else {
+        msg[0] == libc::AF_INET6 as u8
+            && req[0] == libc::AF_INET as u8
+            && mapped(&msg[8..24], &req[12..16])
+            && mapped(&msg[24..40], &req[28..32])
+    };
     if reply[4..6] != SOCK_DIAG_BY_FAMILY.to_ne_bytes()
         || reply[8..12] != request[8..12]
-        || msg[0] != req[0]
         || msg[1] != TCP_ESTABLISHED
-        || msg[4..40] != req[8..44]
+        || msg[4..8] != req[8..12]
+        || !addresses_match
     {
         return None;
     }
@@ -179,6 +192,16 @@ mod tests {
         assert_eq!(parse_reply(&request, &reply), Some(0));
         reply[105] = 4;
         assert_eq!(parse_reply(&request, &reply), Some(5));
+        let dual_stack = super::request("::ffff:192.0.2.3 50000 ::ffff:192.0.2.2 22").unwrap();
+        let mut mapped = reply;
+        mapped[16] = dual_stack[16];
+        mapped[20..56].copy_from_slice(&dual_stack[24..60]);
+        assert_eq!(parse_reply(&request, &mapped), Some(5));
+        for byte in [20, 34, 39, 50, 55] {
+            let mut other = mapped;
+            other[byte] ^= 1;
+            assert_eq!(parse_reply(&request, &other), None);
+        }
         for len in 0..reply.len() {
             assert_eq!(parse_reply(&request, &reply[..len]), None);
         }

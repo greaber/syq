@@ -819,21 +819,7 @@ fn balanced_upload_pieces_cover_the_tail_without_inflating_the_worker_count() {
         sched.scan_done();
         let first_end = first.lock().unwrap().end;
         assert_eq!(sched.tuning_work(workers, 0, 0).work_units, workers);
-        if size < 96 << 20 {
-            assert!(!sched.tuning_work(3, 0, 0).parallel);
-            sched.update_range_split(
-                &first,
-                RangeSplit {
-                    block: 512 << 10,
-                    minimum: 1 << 20,
-                },
-            );
-            // A real slow-write hint still exposes the unread shares
-            // within this piece, but not every entry in the refill queue.
-            assert!(sched.tuning_work(3, 0, 0).parallel);
-            assert_eq!(sched.tuning_work(6, 0, 0).work_units, workers + 3);
-            assert!(!sched.tuning_work(6, 0, 0).parallel);
-        }
+        assert!(!sched.tuning_work(2 * workers + 1, 0, 0).parallel);
         if size == 512 << 20 {
             assert!(sched.tuning_work(16, 0, 0).parallel);
         }
@@ -866,6 +852,34 @@ fn balanced_upload_pieces_cover_the_tail_without_inflating_the_worker_count() {
         assert_eq!(end, size);
         assert!(sched.finished());
     }
+}
+
+#[test]
+fn balanced_upload_keeps_slow_write_and_active_sender_evidence() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    sched.inner.lock().unwrap().probing = 1;
+    sched.reserve_initial_ranges(3);
+    let first = sched.start_ranges(0, vec![(0, 96 << 20)], true).unwrap();
+    sched.scan_done();
+    // The first worker is near the end of a refill with most data queued.
+    first.lock().unwrap().pos = (3 << 20) + (512 << 10);
+    assert!(!sched.tuning_work(6, 0, 0).parallel);
+    sched.update_range_split(
+        &first,
+        RangeSplit {
+            block: 512 << 10,
+            minimum: 1 << 20,
+        },
+    );
+    assert!(sched.tuning_work(6, 0, 0).parallel);
+    // Six workers have joined and the original slow request has drained.
+    // Their measurement is still useful, but a seventh needs new evidence.
+    let senders: Vec<_> = (0..6).map(|_| sched.start_upload()).collect();
+    assert!(!sched.range_done(&first));
+    assert!(sched.tuning_work(6, 0, 0).parallel);
+    assert!(!sched.tuning_work(7, 0, 0).parallel);
+    drop(senders);
+    assert!(!sched.tuning_work(6, 0, 0).parallel);
 }
 
 #[test]
