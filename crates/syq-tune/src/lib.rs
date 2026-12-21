@@ -138,6 +138,9 @@ pub trait WorkSource: Send + Sync {
     fn take_batch_start(&self, _active: usize) -> usize {
         0
     }
+    fn slow_batch_reads(&self) -> bool {
+        false
+    }
     fn needs_worker_capacity(&self) -> bool;
     fn abort(&self);
 }
@@ -197,7 +200,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 15;
+pub const POLICY_VERSION: u32 = 16;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -1809,15 +1812,20 @@ impl Observations {
         let base = (active == policy.n).then(|| policy.probe_base()).flatten();
         let score = if let Some(rate) = rate.filter(|_| usable) {
             self.last_rate = Some(rate);
-            self.evidence
-                .observe(rate, elapsed.as_secs_f64(), base.unwrap_or(0.0), sample)
-                .or_else(|| {
-                    policy.prepared_ssh_score(&self.evidence, sample, &work, |n, required| {
-                        gate.ready_through(n)
-                            && meter.allows_short_ssh_sample()
-                            && sched.work_left_for(n, required, FILE_CREDIT)
+            if matches!(policy.state, State::Initial) && sched.slow_batch_reads() {
+                self.evidence
+                    .observe_batch_start(rate, elapsed.as_secs_f64(), sample)
+            } else {
+                self.evidence
+                    .observe(rate, elapsed.as_secs_f64(), base.unwrap_or(0.0), sample)
+                    .or_else(|| {
+                        policy.prepared_ssh_score(&self.evidence, sample, &work, |n, required| {
+                            gate.ready_through(n)
+                                && meter.allows_short_ssh_sample()
+                                && sched.work_left_for(n, required, FILE_CREDIT)
+                        })
                     })
-                })
+            }
         } else {
             self.evidence.clear();
             meter.reset_congestion();

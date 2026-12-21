@@ -54,6 +54,10 @@ impl WorkSource for Sched {
         Sched::take_batch_start(self, active)
     }
 
+    fn slow_batch_reads(&self) -> bool {
+        Sched::slow_batch_reads(self)
+    }
+
     fn needs_worker_capacity(&self) -> bool {
         Sched::needs_worker_capacity(self)
     }
@@ -248,6 +252,80 @@ mod integration_tests {
         });
         assert_eq!(policy.history, [1, 6]);
         assert_eq!(gate.active(), 6);
+    }
+
+    #[test]
+    fn only_a_slow_batch_start_carries_empty_windows_into_the_first_score() {
+        struct Burst {
+            sched: Arc<Sched>,
+            reads: AtomicUsize,
+            history: history::Recorder,
+        }
+        impl Meter for Burst {
+            fn history(&self) -> Option<history::Recorder> {
+                Some(self.history.clone())
+            }
+            fn set_active(&self, _: usize) {}
+            fn bytes(&self) -> u64 {
+                0
+            }
+            fn files(&self) -> u64 {
+                let reading = self.reads.fetch_add(1, Relaxed);
+                if reading >= 7 {
+                    self.sched.abort();
+                }
+                if reading >= 3 {
+                    4
+                } else {
+                    0
+                }
+            }
+        }
+
+        for slow in [false, true] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let path = temp.path().join("history.sqlite");
+            let history = history::Recorder::open_for_test(&path);
+            let sched = Arc::new(Sched::new(64, 128));
+            for index in 0..64 {
+                sched.push_file(crate::sched::tests::test_job(
+                    format!("file{index}").as_bytes(),
+                    4096,
+                ));
+            }
+            sched.scan_done();
+            if slow {
+                sched.set_batch_start(1);
+            }
+            let gate = Gate::new(1);
+            gate.mark_ready(0);
+            let meter = Arc::new(Burst {
+                sched: sched.clone(),
+                reads: Default::default(),
+                history: history.clone(),
+            });
+            let policy = sched.batch_read(|| {
+                run_with_interval(
+                    Policy::new(1, 1, 2).with_transport(TransportProfile::Local),
+                    gate.clone(),
+                    sched.clone(),
+                    meter,
+                    |id| gate.mark_ready(id),
+                    Duration::from_millis(10),
+                )
+            });
+            assert_eq!(policy.history, [1, 2]);
+            assert_eq!(policy.n, 1);
+            history.complete(true, json!({}));
+            let db = Connection::open(path).unwrap();
+            let events = history::read_events(&db, 1).unwrap();
+            let intervals: Vec<_> = events
+                .iter()
+                .filter(|event| event["kind"] == "sequential_evidence")
+                .map(|event| event["data"]["score"]["intervals"].as_u64().unwrap())
+                .collect();
+            assert_eq!(intervals, if slow { vec![4, 2] } else { vec![2, 2, 2] });
+        }
     }
 
     #[test]
