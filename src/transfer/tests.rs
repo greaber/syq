@@ -11138,7 +11138,7 @@ fn a_copy_to_a_receiving_machine_says_where_its_files_are() {
     dst.path = b"/home/alice/new\nline\x1b[2J".to_vec();
     assert_eq!(
         received_at(&args, &dst, true),
-        " into @laptop:/home/alice/new\\nline\\u{1b}[2J"
+        " into @laptop:\"/home/alice/new\\nline\\u{1b}[2J\""
     );
     // A copy from a receiving machine comes here; its command names where.
     let mut here = dst.clone();

@@ -277,11 +277,11 @@ fn symlink_and_fifo_plans_report_each_destination_state() {
     assert_output_ok(&out);
     let stdout = String::from_utf8_lossy(&out.stdout);
     for line in [
-        "src/new-link -> target",
-        "src/typed-link -> target",
-        "src/moved-link -> target",
-        "src/new-fifo",
-        "src/typed-fifo",
+        "dst/src/new-link -> target",
+        "dst/src/typed-link -> target",
+        "dst/src/moved-link -> target",
+        "dst/src/new-fifo",
+        "dst/src/typed-fifo",
     ] {
         assert!(
             stdout.lines().any(|l| l == line),
