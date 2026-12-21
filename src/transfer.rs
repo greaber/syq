@@ -3837,7 +3837,7 @@ fn run_transfer(
                         benchmark: Default::default(),
                         cached_clone_staging: false,
                         fast_batch_files,
-                        batch_budget: WorkBudget::default(),
+                        batch_budget: WorkBudget::batches(sched.slow_batch_reads()),
                         range_budget: None,
                         setup_latency: None,
                         comparison: Default::default(),
@@ -5412,6 +5412,7 @@ fn run_transfer(
     let next_job_check = std::cell::Cell::new(0);
     let streaming_checked_jobs = std::cell::Cell::new(0);
     let streaming_all_batched = std::cell::Cell::new(true);
+    let streaming_replacement = std::cell::Cell::new(false);
     // For ordinary fresh SSH trees the total size matters more than
     // whether one file exceeds the small-file batch threshold. Keep
     // per-file sharing for other copies.
@@ -5485,6 +5486,10 @@ fn run_transfer(
         if (local_update || (autotune && network_destination)) && streaming_all_batched.get() {
             let jobs = sched.jobs.lock().unwrap();
             let checked = streaming_checked_jobs.get();
+            if local_update && !streaming_replacement.get() {
+                streaming_replacement
+                    .set((checked..jobs.len()).any(|idx| jobs.destination(idx).is_some()));
+            }
             // Only the jobs queued since: every directory request can call this.
             streaming_all_batched.set(
                 (checked..jobs.len()).all(|idx| jobs[idx].entry.size <= streaming_batch_limit),
@@ -5504,7 +5509,8 @@ fn run_transfer(
         let start = sched.streaming_start_files(STREAMING_START_FILES);
         if queued != 0 && (files >= start || early) && (autotune || streaming_connections <= files)
         {
-            let initial = if local_update && all_batched && learned_start.get() {
+            let batch_update = streaming_replacement.get() && all_batched;
+            let initial = if batch_update && learned_start.get() {
                 start_rule(streaming_connections).learned_local_start(files, bytes)
             } else if autotune {
                 start_rule(streaming_connections).streaming(files, bytes, all_batched)
@@ -5535,8 +5541,8 @@ fn run_transfer(
                 if streaming_all_shareable.get() {
                     share_ssh_logins(true);
                 }
-                if local_update && all_batched && initial < streaming_connections {
-                    sched.arm_batch_start(streaming_connections);
+                if batch_update {
+                    sched.set_batch_start(streaming_connections);
                 }
                 spawn_workers(initial, streaming_refine, streaming_profile);
                 workers_started.set(true);
@@ -5943,6 +5949,13 @@ fn run_transfer(
             } else {
                 let (multiplex_small_files, file_jobs, file_bytes) = {
                     let jobs = sched.jobs.lock().unwrap();
+                    if local_update
+                        && (!streaming_all_batched.get()
+                            || (streaming_checked_jobs.get()..jobs.len())
+                                .any(|idx| jobs[idx].entry.size > streaming_batch_limit))
+                    {
+                        sched.set_batch_start(0);
+                    }
                     // Releasing an earlier batch must not make an unsuitable
                     // tree share one login just because the tail is small.
                     let share = streaming_all_shareable.get()

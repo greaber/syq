@@ -197,7 +197,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 14;
+pub const POLICY_VERSION: u32 = 15;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -1883,7 +1883,6 @@ pub fn run_with_interval<S: WorkSource>(
     let mut active = policy.active();
     let poll = tuning_poll(sample);
     let policy_start = Instant::now();
-    let mut check_batch_start = true;
     let mut observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
     meter.set_active(active);
     let mut ready_growth = false;
@@ -1919,8 +1918,7 @@ pub fn run_with_interval<S: WorkSource>(
         // offload, skip the measurement ramp and restore the ordinary local
         // starting count before userspace ranges become the bottleneck.
         let requested = sched.take_worker_count_request().min(policy.max);
-        let batch_start = if check_batch_start && policy_start.elapsed() >= poll {
-            check_batch_start = false;
+        let batch_start = if observations.supplied && policy_start.elapsed() >= poll {
             sched.take_batch_start(active).min(policy.max)
         } else {
             0

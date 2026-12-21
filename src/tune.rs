@@ -232,7 +232,7 @@ mod integration_tests {
             ));
         }
         sched.scan_done();
-        sched.arm_batch_start(16);
+        sched.set_batch_start(16);
         let gate = Gate::new(1);
         gate.mark_ready(0);
         gate.limit_resources(6);
