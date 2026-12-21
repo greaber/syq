@@ -163,6 +163,8 @@ pub(crate) struct RunOutput {
     pub(crate) width: Option<usize>,
     /// Display name of the coordinator for paths local to that server.
     pub(crate) plan_source_host: Option<String>,
+    /// Explain --to BUCKET/PREFIX only when no explicit --into was given.
+    pub(crate) implicit_storage_prefix: bool,
 }
 
 #[derive(Debug, Clone, Default)]

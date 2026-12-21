@@ -388,7 +388,7 @@ impl Engine {
         if self.args.verbose > 0 && prune::recovery(path) {
             self.progress.println(&format!(
                 "keeping recovery entry {}",
-                crate::output::display_name(path)
+                self.display().destination(&self.args, path, false)
             ));
         }
     }

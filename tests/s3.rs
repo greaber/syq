@@ -2309,10 +2309,17 @@ fn serve(
                     false,
                 );
             } else {
-                let listing = format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>data/file</Key><Size>{size}</Size></Contents></ListBucketResult>");
+                let extra = if fault == "prefix-recovery-mixed" {
+                    format!("<Contents><Key>data/linked</Key><Size>{size}</Size></Contents>")
+                } else {
+                    String::new()
+                };
+                let listing = format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>data/file</Key><Size>{size}</Size></Contents>{extra}</ListBucketResult>");
                 reply(&mut socket, 200, &[], listing.as_bytes(), false);
             }
             return;
+        } else if fault == "prefix-recovery-mixed" && path == "/bucket/data/linked" {
+            assert_eq!(method, "HEAD");
         } else {
             assert_eq!(path, "/bucket/data/file");
             assert!(
@@ -2925,6 +2932,47 @@ fn s3_prefix_multipart_download_starts_ranges_without_an_object_head() {
         // Prefix validation HEAD + LIST and two concurrent range GETs.
         assert_eq!(server.requests.load(Ordering::Relaxed), 4);
     }
+}
+
+#[test]
+fn s3_local_replacement_bytes_do_not_hide_resumed_ranges() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("prefix-recovery-mixed");
+    let args = [
+        "--from",
+        "s3://bucket",
+        "--srcs-in",
+        "data",
+        "--integrity-checking=transfer=blake3",
+        "--copy-metadata=permissions",
+        "--into",
+        "download",
+    ];
+    let root = temp.path();
+    std::fs::create_dir(root.join("download")).unwrap();
+    // The failed transfer leaves all ranges of 'file' ready to reuse.
+    let first = server.cp(root, &[&args[..], &["--ignore", "linked"]].concat());
+    assert!(!first.status.success(), "{}", output_text(&first));
+    let linked = root.join("download/linked");
+    std::fs::write(&linked, vec![b'x'; SIZE]).unwrap();
+    std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::hard_link(&linked, root.join("outside")).unwrap();
+    let retry = server.cp(
+        root,
+        &[&args[..], &["--results", "results.jsonl", "--stats"]].concat(),
+    );
+    let text = output_text(&retry);
+    assert!(retry.status.success(), "{text}");
+    assert!(
+        text.contains("6.00 MiB reused") && text.contains("1 file replacement"),
+        "{text}"
+    );
+    assert!(!text.contains("B/s"), "{text}");
+    assert_eq!(
+        parsed_results(root).last().unwrap()["bytes_transferred"],
+        SIZE
+    );
 }
 
 #[test]
@@ -7401,6 +7449,54 @@ fn download_directory_skips_an_owner_the_user_cannot_set() {
         (metadata.uid(), metadata.gid(), metadata.mtime()),
         (before.uid(), before.gid(), 1577836800)
     );
+}
+
+#[test]
+fn s3_directory_updates_are_reported_only_after_application() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let server = Server::start("copy-root-marker-owned");
+    for (field, value) in [("mtime", 123), ("uid", foreign_owner().0)] {
+        let temp = crate::test_support::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("output")).unwrap();
+        let entry = serde_json::json!({"src":{"encoding":"utf-8","value":"data"},
+            "dst":{"encoding":"utf-8","value":"output"}, "kind":"dir",
+            "metadata":{field:value}});
+        std::fs::write(temp.path().join("mapping"), entry.to_string()).unwrap();
+        let out = server.cp(
+            temp.path(),
+            &[
+                "--mapping",
+                "mapping",
+                "--from",
+                "s3://source",
+                "--into",
+                ".",
+                "-v",
+                "--results",
+                "results.jsonl",
+            ],
+        );
+        let text = output_text(&out);
+        let applied = field == "mtime";
+        assert_eq!(out.status.success(), applied, "{text}");
+        assert_eq!(text.contains("updated metadata"), applied, "{text}");
+        assert_eq!(
+            text.contains("Updated metadata on 1 object"),
+            applied,
+            "{text}"
+        );
+        assert_eq!(text.contains("Copy incomplete"), !applied, "{text}");
+        // The v0.12.0 operation record precedes finalization even on failure.
+        let records = parsed_results(temp.path());
+        assert!(
+            records
+                .iter()
+                .any(|r| r["action"] == "create_directory" && r["disposition"] == "succeeded"),
+            "{records:?}"
+        );
+    }
 }
 
 /// An owner or group a mapping names for a downloaded directory must be

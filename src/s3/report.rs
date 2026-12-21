@@ -1,5 +1,5 @@
 //! Human copy output. The results stream has separate, file-oriented counts.
-use super::{client::ObjectKind, Options, Route};
+use super::{checksum::ComparisonAlgorithm, client::ObjectKind, Options, Route};
 use crate::{
     cli::{Args, CopyCompare, Placement, SourceSelection},
     output::display_name,
@@ -10,13 +10,61 @@ use std::sync::{
     OnceLock,
 };
 
+/// What actually matched. An S3 comparison can consult a stored digest
+/// even with the default policy, or skip a directory without hashing it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MatchBasis {
+    Directory,
+    SymlinkTarget,
+    Size,
+    SizeAndTime,
+    Hash,
+    StoredHash,
+    StoredChecksum,
+    Object,
+}
+
+impl MatchBasis {
+    pub(super) fn quick(kind: ObjectKind, compare: CopyCompare) -> Self {
+        match kind {
+            ObjectKind::Dir => Self::Directory,
+            ObjectKind::File if compare == CopyCompare::Size => Self::Size,
+            _ => Self::SizeAndTime,
+        }
+    }
+
+    pub(super) fn digest(algorithm: ComparisonAlgorithm, stored: bool) -> Self {
+        match algorithm {
+            ComparisonAlgorithm::Crc64Nvme => Self::StoredChecksum,
+            ComparisonAlgorithm::Hash(_) if stored => Self::StoredHash,
+            ComparisonAlgorithm::Hash(_) => Self::Hash,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Directory => "directory exists",
+            Self::SymlinkTarget => "same symlink target",
+            Self::Size => "same size only",
+            Self::SizeAndTime => "same size and modification time",
+            Self::Hash => "hash match",
+            Self::StoredHash => "stored hash match",
+            Self::StoredChecksum => "stored checksum match",
+            Self::Object => "object matches",
+        }
+    }
+}
+
 /// An object can be checked without copying a byte. Keep the existing
 /// per-operation byte value for the results stream even for metadata work.
 #[derive(Clone, Copy)]
 pub(super) enum Outcome {
     Copied(u64),
+    ReplaceLocally(u64),
+    ReplaceByDownload(u64),
     Metadata(Option<u64>),
-    Matched,
+    PendingDirectoryMetadata,
+    Matched(MatchBasis),
     ExistingDirectory,
     Skipped(&'static str),
 }
@@ -32,10 +80,12 @@ impl Outcome {
 
     pub(super) fn record_bytes(self) -> Option<u64> {
         match self {
-            Self::Copied(bytes) => Some(bytes),
+            Self::Copied(bytes) | Self::ReplaceLocally(bytes) | Self::ReplaceByDownload(bytes) => {
+                Some(bytes)
+            }
             Self::Metadata(bytes) => bytes,
-            Self::ExistingDirectory => Some(0),
-            Self::Matched | Self::Skipped(_) => None,
+            Self::PendingDirectoryMetadata | Self::ExistingDirectory => Some(0),
+            Self::Matched(_) | Self::Skipped(_) => None,
         }
     }
 }
@@ -45,8 +95,13 @@ pub(crate) struct CopyDisplay {
     preview: bool,
     copied: AtomicU64,
     delivered: AtomicU64,
+    local_replacements: AtomicU64,
+    local_replacement_bytes: AtomicU64,
+    downloaded_replacements: AtomicU64,
     metadata: AtomicU64,
     matched: AtomicU64,
+    first_match: OnceLock<MatchBasis>,
+    mixed_matches: AtomicBool,
     skipped: AtomicU64,
     pub(super) directory: AtomicBool,
     /// The part of the local destination that is already in job paths.
@@ -79,11 +134,22 @@ fn object_uri(options: &Options, path: &[u8], directory: bool) -> String {
     display_name(&uri).into_owned()
 }
 
-fn comparison(args: &Args) -> &'static str {
+fn comparison_policy(args: &Args) -> &'static str {
+    if args.checksum {
+        return "hash comparison policy";
+    }
     match args.copy_policy.compare {
-        CopyCompare::Size => "size comparison",
-        CopyCompare::Digest(_) => "hash comparison (may use stored digests)",
-        CopyCompare::Metadata => "default metadata comparison",
+        CopyCompare::Size => "size comparison policy",
+        CopyCompare::Digest(_) => "hash comparison policy",
+        CopyCompare::Metadata => "default comparison policy",
+    }
+}
+
+/// On an SSH coordinator the filesystem side of the copy looks local.
+fn filesystem_path(args: &Args, path: String) -> String {
+    match &args.output.plan_source_host {
+        Some(host) => format!("{}:{path}", display_name(host.as_bytes())),
+        None => path,
     }
 }
 
@@ -95,13 +161,25 @@ impl CopyDisplay {
         }
     }
 
+    // The results stream counts local replacement bytes as work done.
+    // Exclude them from the transfer rate and the comparison with the
+    // size of downloaded objects, which may reuse completed ranges.
+    fn transferred(&self, p: &Progress) -> u64 {
+        p.bytes_done
+            .load(Relaxed)
+            .saturating_sub(self.local_replacement_bytes.load(Relaxed))
+    }
+
     /// The planner counts jobs, not just regular files. Bytes can arrive
     /// before an object finishes, or belong to an object that later fails.
     pub(crate) fn draw(&self, p: &Progress, status: Option<&str>, rate: f64) {
         let skipped = self.matched.load(Relaxed) + self.skipped.load(Relaxed);
-        let checked = self.copied.load(Relaxed) + self.metadata.load(Relaxed) + skipped;
+        let checked = self.copied.load(Relaxed)
+            + self.local_replacements.load(Relaxed)
+            + self.metadata.load(Relaxed)
+            + skipped;
         let total = p.files_total.load(Relaxed);
-        let bytes = p.bytes_done.load(Relaxed);
+        let bytes = self.transferred(p);
         let scanned = p.scan_done.load(Relaxed);
         let state = match status {
             Some("done") if self.preview => "planned",
@@ -122,6 +200,11 @@ impl CopyDisplay {
         }
         if !self.preview && bytes > 0 {
             details.push(human(bytes));
+            let rate = if self.local_replacements.load(Relaxed) > 0 {
+                bytes as f64 / p.display_elapsed().as_secs_f64().max(0.001)
+            } else {
+                rate
+            };
             if status.is_none() && rate >= 1.0 {
                 details.push(format!("{}/s", human(rate as u64)));
             }
@@ -159,7 +242,7 @@ impl CopyDisplay {
         let base = &args.native.locations.last().unwrap().path;
         let prefix = self.local_prefix.get().map_or(&[][..], |s| s.as_bytes());
         let relative = super::prune::beneath(path, prefix).unwrap_or(path);
-        display_name(&join_path(base, relative)).into_owned()
+        filesystem_path(args, display_name(&join_path(base, relative)).into_owned())
     }
 
     pub(super) fn settled(
@@ -175,50 +258,65 @@ impl CopyDisplay {
         if directory {
             self.directory.store(true, Relaxed);
         }
-        match outcome {
-            Outcome::Copied(bytes) => {
+        let verbose = args.verbose > 0 && !args.quiet;
+        let to = || self.destination(args, dst.as_bytes(), directory);
+        let action = match outcome {
+            Outcome::Copied(bytes) | Outcome::ReplaceByDownload(bytes) => {
                 self.delivered.fetch_add(bytes, Relaxed);
                 self.copied.fetch_add(1, Relaxed);
-            }
-            Outcome::Metadata(_) => {
-                self.metadata.fetch_add(1, Relaxed);
-            }
-            Outcome::ExistingDirectory | Outcome::Matched => {
-                self.matched.fetch_add(1, Relaxed);
-            }
-            Outcome::Skipped(_) => {
-                self.skipped.fetch_add(1, Relaxed);
-            }
-        }
-        if args.verbose == 0 || args.quiet {
-            return;
-        }
-        let to = self.destination(args, dst.as_bytes(), directory);
-        let action = match outcome {
-            Outcome::Copied(_) => {
-                if self.preview {
+                if matches!(outcome, Outcome::ReplaceByDownload(_)) {
+                    self.downloaded_replacements.fetch_add(1, Relaxed);
+                    "downloaded and replaced file"
+                } else if self.preview {
                     "would copy"
                 } else {
                     "copied"
                 }
             }
+            Outcome::ReplaceLocally(bytes) => {
+                self.local_replacements.fetch_add(1, Relaxed);
+                self.local_replacement_bytes.fetch_add(bytes, Relaxed);
+                if self.preview {
+                    "would replace file"
+                } else {
+                    "replaced file using local contents"
+                }
+            }
             Outcome::Metadata(_) => {
+                self.metadata.fetch_add(1, Relaxed);
                 if self.preview {
                     "would update metadata"
                 } else {
                     "updated metadata"
                 }
             }
-            Outcome::Matched | Outcome::ExistingDirectory | Outcome::Skipped(_) => {
-                let reason = match outcome {
-                    Outcome::Skipped(reason) => reason,
-                    Outcome::ExistingDirectory => "directory exists",
-                    _ => comparison(args),
+            Outcome::PendingDirectoryMetadata => return,
+            Outcome::Matched(_) | Outcome::ExistingDirectory => {
+                let basis = if let Outcome::Matched(basis) = outcome {
+                    basis
+                } else {
+                    MatchBasis::Directory
                 };
-                p.println(&format!("skip {to} · {reason}"));
+                if *self.first_match.get_or_init(|| basis) != basis {
+                    self.mixed_matches.store(true, Relaxed);
+                }
+                self.matched.fetch_add(1, Relaxed);
+                if verbose {
+                    p.println(&format!("skip {} · {}", to(), basis.label()));
+                }
+                return;
+            }
+            Outcome::Skipped(reason) => {
+                self.skipped.fetch_add(1, Relaxed);
+                if verbose {
+                    p.println(&format!("skip {} · {reason}", to()));
+                }
                 return;
             }
         };
+        if !verbose {
+            return;
+        }
         let link = if kind == ObjectKind::Symlink {
             " · symlink"
         } else {
@@ -231,16 +329,14 @@ impl CopyDisplay {
                 .source_root
                 .as_deref()
                 .or(args.native.source_cwd.as_deref());
-            match base {
-                Some(base) if !src.starts_with(b"/") => {
-                    display_name(&join_path(base, src)).into_owned()
-                }
-                _ => display_name(src).into_owned(),
-            }
+            filesystem_path(
+                args,
+                crate::fsops::source_path_label(base, src, &crate::fsops::resolve(src)),
+            )
         } else {
             display_name(&join_path(source_host(options).as_bytes(), src)).into_owned()
         };
-        p.println(&format!("{action} {source} → {to}{link}"));
+        p.println(&format!("{action} {source} → {}{link}", to()));
     }
 
     fn target(&self, args: &Args, options: &Options) -> String {
@@ -259,7 +355,7 @@ impl CopyDisplay {
         };
         let path = join_path(base, name);
         if options.route == Route::Download {
-            return display_name(&path).into_owned();
+            return filesystem_path(args, display_name(&path).into_owned());
         }
         let directory = !named
             || self.directory.load(Relaxed)
@@ -271,6 +367,9 @@ impl CopyDisplay {
         let options = args.storage.options.as_ref().unwrap();
         let target = self.target(args, options);
         let copied = self.copied.load(Relaxed);
+        let replaced = self.local_replacements.load(Relaxed);
+        let downloaded_replacements = self.downloaded_replacements.load(Relaxed);
+        let transferred = self.transferred(p);
         let metadata = self.metadata.load(Relaxed);
         let matched = self.matched.load(Relaxed);
         let skipped = self.skipped.load(Relaxed);
@@ -293,12 +392,16 @@ impl CopyDisplay {
                 count(copied, "object"),
                 human(size)
             ));
-            if code == 0 && !self.preview && size > p.bytes_done.load(Relaxed) {
-                parts.push(format!(
-                    "{} reused",
-                    human(size - p.bytes_done.load(Relaxed))
-                ));
+            if code == 0 && !self.preview && size > transferred {
+                parts.push(format!("{} reused", human(size - transferred)));
             }
+        } else if replaced > 0 {
+            let action = if self.preview {
+                "Would replace"
+            } else {
+                "Replaced"
+            };
+            parts.push(format!("{action} {} → {target}", count(replaced, "file")));
         } else if metadata > 0 {
             let action = if self.preview {
                 "Would update metadata"
@@ -316,14 +419,34 @@ impl CopyDisplay {
         } else {
             parts.push(target);
         }
-        if metadata > 0 && copied > 0 {
+        if downloaded_replacements > 0 {
+            parts.push(format!(
+                "replaced {}",
+                count(downloaded_replacements, "file")
+            ));
+        }
+        if replaced > 0 {
+            if copied > 0 {
+                parts.push(count(replaced, "file replacement"));
+            }
+            if self.preview {
+                parts.push("replacement may require downloading new contents".into());
+            } else {
+                parts.push("used local contents".into());
+            }
+        }
+        if metadata > 0 && copied + replaced > 0 {
             parts.push(count(metadata, "metadata update"));
         }
         if matched > 0 {
             parts.push(format!(
                 "{} matched · {}",
                 commas(matched),
-                comparison(args)
+                if self.mixed_matches.load(Relaxed) {
+                    comparison_policy(args)
+                } else {
+                    self.first_match.get().unwrap().label()
+                }
             ));
         }
         if skipped > 0 {
@@ -365,7 +488,7 @@ impl CopyDisplay {
                 p.println(&hint);
             }
         }
-        if self.preview && code == 0 && (copied + metadata + removed > 0) {
+        if self.preview && code == 0 && (copied + replaced + metadata + removed > 0) {
             let limit = if options.route == Route::Download {
                 "Preview only · destination write access not tested"
             } else {
@@ -390,7 +513,7 @@ impl CopyDisplay {
         let elapsed = p.display_elapsed().as_secs_f64();
         if !self.preview && (args.stats || elapsed >= 1.0) {
             summary.push_str(&format!(" in {elapsed:.2}s"));
-            let rate = (p.bytes_done.load(Relaxed) as f64 / elapsed) as u64;
+            let rate = (transferred as f64 / elapsed.max(0.001)) as u64;
             if code == 0 && copied > 0 && rate > 0 {
                 summary.push_str(&format!(" at {}/s", human(rate)));
             }
@@ -400,6 +523,9 @@ impl CopyDisplay {
 }
 
 fn prefix_hint(args: &Args, options: &Options) -> Option<String> {
+    if !args.output.implicit_storage_prefix {
+        return None;
+    }
     let [source, target] = args.native.locations.as_slice() else {
         return None;
     };

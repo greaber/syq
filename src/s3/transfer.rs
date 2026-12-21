@@ -17,7 +17,7 @@ use super::{
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
     local::{self, Destination, Source},
-    report::{self, Outcome},
+    report::{self, MatchBasis, Outcome},
     state::State,
     tuning::HELD_UPLOAD_LIMIT,
     Options,
@@ -48,9 +48,15 @@ use std::{
 use tokio::{io::AsyncReadExt, sync::Mutex};
 
 type DirectoryMetadata = Arc<Directories>;
-/// A marker's path, metadata, the mode of a directory it found, and its
-/// mapping overrides.
-type MarkerMetadata = (String, Metadata, Option<u32>, crate::mapping::Metadata);
+struct MarkerMetadata {
+    path: String,
+    meta: Metadata,
+    mode: Option<u32>,
+    explicit: crate::mapping::Metadata,
+    /// An existing directory's metadata update is only complete after
+    /// finalization. Retain the source key for its verbose line.
+    update_source: Option<String>,
+}
 
 /// The directories of one download.
 struct Directories {
@@ -806,10 +812,10 @@ impl Engine {
                 .metadata
                 .lock()
                 .await
-                .iter()
-                .map(|(path, meta, mode, explicit)| {
-                    let path = directory_key(&RelativePath::new(path.as_bytes())?);
-                    Ok((path, Some((meta.clone(), *mode, *explicit))))
+                .drain(..)
+                .map(|marker| {
+                    let path = directory_key(&RelativePath::new(marker.path.as_bytes())?);
+                    Ok((path, Some(marker)))
                 })
                 .collect::<Result<_>>()?
         };
@@ -845,17 +851,27 @@ impl Engine {
                         "directory {label} changed before restoring permissions"
                     );
                 }
-                if let Some((meta, mode, explicit)) = &metadata {
+                if let Some(marker) = &metadata {
                     local::apply_directory_metadata(
                         &destination.root,
                         &relative,
-                        meta,
+                        &marker.meta,
                         &self.args,
-                        *explicit,
-                        mode.is_none(),
+                        marker.explicit,
+                        marker.mode.is_none(),
                         &mut creation,
                     )
                     .with_context(|| format!("set metadata of directory {label}"))?;
+                    if let Some(key) = &marker.update_source {
+                        self.display().settled(
+                            &self.args,
+                            &self.progress,
+                            key.as_bytes(),
+                            &marker.path,
+                            ObjectKind::Dir,
+                            Outcome::Metadata(Some(0)),
+                        );
+                    }
                 } else if saved.is_none() {
                     (|| {
                         let directory = destination.root.open_directory(&relative)?;
@@ -872,7 +888,7 @@ impl Engine {
             let explicit_mode_applied = result.is_ok()
                 && metadata
                     .as_ref()
-                    .is_some_and(|(_, _, explicit)| self.args.perms || explicit.mode.is_some());
+                    .is_some_and(|marker| self.args.perms || marker.explicit.mode.is_some());
             if !explicit_mode_applied {
                 if let Some(saved) = saved {
                     if let Err(error) = crate::fsops::restore_directory_mode(
@@ -1394,11 +1410,12 @@ impl Engine {
             &aws_sdk_s3::operation::head_object::HeadObjectOutput,
         ),
         refresh_head: bool,
+        basis: MatchBasis,
     ) -> Result<UploadPreparation> {
         let size = object.size;
         if self.upload_requested_metadata_matches(&source, object) {
             self.progress.bytes_unchanged.fetch_add(size, Relaxed);
-            return Ok(UploadPreparation::Finished(Outcome::Matched));
+            return Ok(UploadPreparation::Finished(Outcome::Matched(basis)));
         }
         if self.args.dry_run {
             self.progress.add_bytes(size);
@@ -1426,7 +1443,7 @@ impl Engine {
             );
             if self.upload_requested_metadata_matches(&source, &current) {
                 self.progress.bytes_unchanged.fetch_add(size, Relaxed);
-                return Ok(UploadPreparation::Finished(Outcome::Matched));
+                return Ok(UploadPreparation::Finished(Outcome::Matched(basis)));
             }
             (&current, &refreshed)
         } else {
@@ -1638,6 +1655,7 @@ impl Engine {
                 None
             }
         });
+        let mut basis = MatchBasis::quick(source.kind(), self.args.copy_policy.compare);
         if requested_algorithm.is_none()
             && existing
                 .as_ref()
@@ -1655,6 +1673,7 @@ impl Engine {
                     source,
                     (existing.as_ref().unwrap(), head.as_ref().unwrap()),
                     false,
+                    basis,
                 )
                 .await;
         }
@@ -1799,9 +1818,11 @@ impl Engine {
                     },
                 };
                 same_contents = source_hash.eq_ignore_ascii_case(&destination_hash);
+                basis = MatchBasis::digest(algorithm, stored_hash.is_some());
             }
         }
         if same_contents && expected_hash.is_some() {
+            basis = MatchBasis::Hash;
             same_contents = self
                 .verify_expected_remote(existing.as_ref().unwrap(), expected_hash)
                 .await
@@ -1818,6 +1839,7 @@ impl Engine {
                     source,
                     (existing.as_ref().unwrap(), head.as_ref().unwrap()),
                     true,
+                    basis,
                 )
                 .await;
         }
@@ -3091,7 +3113,13 @@ impl Engine {
         if object.kind() == ObjectKind::Dir {
             let outcome = match existing {
                 None => Outcome::Copied(0),
-                Some(current) if metadata_differs(current) => Outcome::Metadata(Some(0)),
+                Some(current) if metadata_differs(current) => {
+                    if self.args.dry_run {
+                        Outcome::Metadata(Some(0))
+                    } else {
+                        Outcome::PendingDirectoryMetadata
+                    }
+                }
                 Some(_) => Outcome::ExistingDirectory,
             };
             if !self.args.dry_run {
@@ -3110,12 +3138,14 @@ impl Engine {
                         Err(e) => return Err(e),
                     }
                 }
-                directories.metadata.lock().await.push((
-                    job.path.clone(),
-                    metadata,
-                    existing.map(|m| m.mode & 0o7777),
+                directories.metadata.lock().await.push(MarkerMetadata {
+                    path: job.path.clone(),
+                    meta: metadata,
+                    mode: existing.map(|m| m.mode & 0o7777),
                     explicit,
-                ));
+                    update_source: matches!(outcome, Outcome::PendingDirectoryMetadata)
+                        .then(|| job.key.clone()),
+                });
             }
             return Ok(outcome);
         }
@@ -3173,13 +3203,14 @@ impl Engine {
                 return Ok(if refresh {
                     Outcome::Metadata(None)
                 } else {
-                    Outcome::Matched
+                    Outcome::Matched(MatchBasis::SymlinkTarget)
                 });
             }
             self.progress.add_bytes(bytes.len() as u64);
             return Ok(Outcome::Copied(bytes.len() as u64));
         }
         let mut unchanged = false;
+        let mut basis = MatchBasis::quick(ObjectKind::File, self.args.copy_policy.compare);
         // The digests the existing file was found to match, and the file
         // as it was before they were computed.
         let mut checked: Option<Hashed> = None;
@@ -3190,7 +3221,11 @@ impl Engine {
             let requested = self.args.checksum || self.args.protects_existing_contents();
             if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
                 checked = match self.verify_download(root, &path, &object).await {
-                    Ok(checked) => checked,
+                    Ok(Some((hashed, matched_by))) => {
+                        basis = matched_by;
+                        Some(hashed)
+                    }
+                    Ok(None) => None,
                     // An automatic check only saves a download: a file it
                     // cannot read, such as one without read permission, is
                     // replaced instead.
@@ -3207,7 +3242,10 @@ impl Engine {
         );
         if unchanged && expected_hash.is_some() {
             match self.verify_expected_local(root, &path, expected_hash).await {
-                Ok(Some(hashed)) => Hashed::add(&mut checked, hashed),
+                Ok(Some(hashed)) => {
+                    basis = MatchBasis::Hash;
+                    Hashed::add(&mut checked, hashed);
+                }
                 Ok(None) => {}
                 Err(_) => unchanged = false,
             }
@@ -3218,7 +3256,7 @@ impl Engine {
         // A file whose metadata the receiver cannot change in place is
         // replaced by a checked copy of itself; a kept one gets its
         // metadata now.
-        if unchanged
+        let replace_for_metadata = unchanged
             && !local::keep_unchanged_file(
                 root,
                 &path,
@@ -3226,15 +3264,15 @@ impl Engine {
                 &self.args,
                 explicit,
                 self.args.dry_run,
-            )?
-        {
+            )?;
+        if replace_for_metadata {
             if self.args.dry_run {
                 self.metadata_replacements
                     .lock()
                     .unwrap()
                     .insert(job.path.clone());
                 self.progress.add_bytes(object.size);
-                return Ok(Outcome::Metadata(Some(object.size)));
+                return Ok(Outcome::ReplaceLocally(object.size));
             }
             match self
                 .replace_from_local(
@@ -3246,7 +3284,7 @@ impl Engine {
                 )
                 .await?
             {
-                LocalReplacement::Done(size) => return Ok(Outcome::Metadata(Some(size))),
+                LocalReplacement::Done(bytes) => return Ok(Outcome::ReplaceLocally(bytes)),
                 // The file does not hold the object's contents after all:
                 // the object is downloaded as for any changed file.
                 LocalReplacement::Differs => {}
@@ -3276,7 +3314,7 @@ impl Engine {
             return Ok(if differs {
                 Outcome::Metadata(None)
             } else {
-                Outcome::Matched
+                Outcome::Matched(basis)
             });
         }
         if self.args.dry_run {
@@ -3284,6 +3322,11 @@ impl Engine {
             return Ok(Outcome::Copied(object.size));
         }
         directories.create_missing_parents(root, &path)?;
+        let downloaded = if replace_for_metadata {
+            Outcome::ReplaceByDownload
+        } else {
+            Outcome::Copied
+        };
         if object.size <= part_size {
             return self
                 .download_single(
@@ -3303,7 +3346,7 @@ impl Engine {
                     initial_slot,
                 )
                 .await
-                .map(|size| size.map_or(Outcome::Matched, Outcome::Copied));
+                .map(|size| size.map_or(Outcome::Matched(MatchBasis::Object), downloaded));
         }
         let (state, mut saved) = match recovery {
             Some(recovery) => recovery,
@@ -3650,7 +3693,7 @@ impl Engine {
             cleanup.disarm();
         }
         state.clear()?;
-        Ok(Outcome::Copied(object.size))
+        Ok(downloaded(object.size))
     }
     fn download_digests(&self, metadata: &Metadata, expected: Option<&Digest>) -> Vec<Digest> {
         let mut digests = expected.cloned().into_iter().collect::<Vec<_>>();
@@ -4054,7 +4097,7 @@ impl Engine {
         root: &Root,
         path: &RelativePath,
         object: &Object,
-    ) -> Result<Option<Hashed>> {
+    ) -> Result<Option<(Hashed, MatchBasis)>> {
         let file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
         let stored = self.stored_comparison_hash(object);
@@ -4075,12 +4118,15 @@ impl Engine {
                 }
             },
         };
-        Ok(actual.eq_ignore_ascii_case(&expected).then(|| Hashed {
-            state,
-            digests: vec![ComparisonDigest {
-                algorithm,
-                value: expected.to_ascii_lowercase(),
-            }],
+        Ok(actual.eq_ignore_ascii_case(&expected).then(|| {
+            let hashed = Hashed {
+                state,
+                digests: vec![ComparisonDigest {
+                    algorithm,
+                    value: expected.to_ascii_lowercase(),
+                }],
+            };
+            (hashed, MatchBasis::digest(algorithm, stored.is_some()))
         }))
     }
     /// Replace the existing file at `path`, found unchanged, with a copy of

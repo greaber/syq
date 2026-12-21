@@ -2304,6 +2304,7 @@ mod coordinator_argv_roundtrip {
                     suppress_summary,
                     width,
                     plan_source_host,
+                    implicit_storage_prefix,
                 },
             route:
                 state::CopyRoute {
@@ -2663,6 +2664,10 @@ mod coordinator_argv_roundtrip {
         assert!(directive_stdin.is_none());
         assert!(width.is_none());
         assert!(plan_source_host.is_none());
+        assert!(
+            !*implicit_storage_prefix,
+            "delegated commands use explicit placement"
+        );
         assert!(requester_stdin.is_none());
         assert_eq!(
             storage_signing.as_deref(),

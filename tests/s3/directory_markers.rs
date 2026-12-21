@@ -484,6 +484,14 @@ fn s3_prefix_and_exact_placements_show_the_final_name_and_skip_reason() {
         "{text}"
     );
     assert!(text.contains("--to s3://bucket --as file.txt"), "{text}");
+    let explicit = store.cp(
+        root,
+        &["data", "--to", "s3://bucket", "--into", "file.txt", "-nv"],
+    );
+    let text = output_text(&explicit);
+    assert!(explicit.status.success(), "{text}");
+    assert!(text.contains("s3://bucket/file.txt/data"), "{text}");
+    assert!(!text.contains("uses a prefix"), "{text}");
     let upload = store.cp(root, &["data", "--to", "s3://bucket", "--as", "file.txt"]);
     assert!(upload.status.success(), "{}", output_text(&upload));
     assert!(output_text(&upload).contains("Uploaded 1 object (5 B) → s3://bucket/file.txt\n"));

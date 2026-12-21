@@ -61,7 +61,7 @@ fn dash_path(command: &str, argument: &str, argv: &[OsString]) -> Option<(String
     let word = argv[index].to_str()?;
     let quoted = shell_word(word.as_bytes())?;
     if let Some(option) = index.checked_sub(1).and_then(|i| argv[i].to_str()) {
-        if super::attached_value_option(option.as_bytes()) {
+        if option == "--mapping" || super::attached_value_option(option.as_bytes()) {
             let option = if option == "-C" { "--cwd" } else { option };
             return Some((
                 word.into(),
@@ -76,7 +76,18 @@ fn dash_path(command: &str, argument: &str, argv: &[OsString]) -> Option<(String
     {
         return Some((word.into(), REMOVE_TREE_HINT.into()));
     }
-    if letters.chars().all(|c| "anqvrR".contains(c)) {
+    if command == "syq cp" && letters.chars().all(|c| "afhLnpqruvRz".contains(c)) {
+        if letters.contains('a') {
+            return None;
+        }
+        if letters.contains('f') {
+            return Some((word.into(), "Directories copy recursively. By default syq updates files that differ. Preview with -nv and choose how to handle existing files with --if-exists.".into()));
+        }
+        if letters.contains('p') {
+            return Some((word.into(), "Directories copy recursively. Use --copy-metadata to choose which permissions, times and other attributes to preserve.".into()));
+        }
+    }
+    if letters.len() == 1 || letters.chars().all(|c| "afhLnpqruvRz".contains(c)) {
         return None;
     }
     Some((
@@ -90,6 +101,9 @@ fn suggestion(command: &str, argument: &str, argv: &[OsString]) -> Option<String
         ("syq cp", "-r" | "-R" | "--recursive") => "Directories copy recursively by default. Use --srcs-in DIR for just the contents.",
         ("syq mv", "-r" | "-R" | "--recursive") => "Directories move recursively by default.",
         ("syq rm", "--recursive") => REMOVE_TREE_HINT,
+        ("syq rm", "-f") => "Preview removal with syq rm -nv FILE. Use --src-dir DIR to include a directory and its contents.",
+        ("syq cp", "-u") => "To leave newer destination files in place, use --if-exists update-if-older.",
+        ("syq cp", "-L") => "To copy what source symlinks point to, use --follow-src.",
         ("syq cp", "-a" | "--archive") => "Directories copy recursively. Use --copy-metadata to choose metadata or syq rsync -a for rsync archive mode, which preserves different metadata.",
         ("syq cp", "--no-clobber") => "Use --if-exists keep to skip existing files or --as-new PATH to fail if that name exists. -n previews the copy.",
         ("syq cp", "--resume") => "Rerun the same ordinary copy to resume. A -new destination or --if-exists error can refuse files the first run created.",
@@ -147,7 +161,7 @@ Directories {action} recursively."
     }
 }
 
-pub(super) fn destination(error: anyhow::Error, spec: Option<&str>) -> anyhow::Error {
+pub(super) fn endpoint(error: anyhow::Error, spec: Option<&str>, source: bool) -> anyhow::Error {
     let Some((host, path)) = spec.and_then(|s| s.rsplit_once(':')) else {
         return error;
     };
@@ -164,5 +178,9 @@ pub(super) fn destination(error: anyhow::Error, spec: Option<&str>) -> anyhow::E
     else {
         return error;
     };
-    anyhow::anyhow!("--to takes an SSH host and optional port. For a directory on that host use --to {host} --into{separator}{path}")
+    if source {
+        anyhow::anyhow!("--from takes an SSH host and optional port. To select a path on that host use --from {host} --src{separator}{path}")
+    } else {
+        anyhow::anyhow!("--to takes an SSH host and optional port. For a directory on that host use --to {host} --into{separator}{path}")
+    }
 }

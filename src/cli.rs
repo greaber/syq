@@ -2801,8 +2801,9 @@ fn take_storage_path(endpoint: &mut Option<String>) -> Result<Option<String>> {
 
 /// `--from PREFIX://BUCKET/PATH` is `--from PREFIX://BUCKET --srcs-in PATH`
 /// without source operands, and `-C PATH` with them; `--to
-/// PREFIX://BUCKET/PATH` is `--to PREFIX://BUCKET --into PATH`.
-fn apply_copy_storage_paths(copy: &mut NativeCopyFields) -> Result<()> {
+/// PREFIX://BUCKET/PATH` is `--to PREFIX://BUCKET --into PATH`. Report
+/// whether the destination came from the URL for the prefix hint.
+fn apply_copy_storage_paths(copy: &mut NativeCopyFields) -> Result<bool> {
     let other_operands = copy.mapping.is_some() || copy.src_fd.is_some();
     apply_source_storage_path(
         &mut copy.selection.from,
@@ -2822,8 +2823,9 @@ fn apply_copy_storage_paths(copy: &mut NativeCopyFields) -> Result<()> {
             );
         }
         copy.into = Some(path.into());
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// `--from PREFIX://BUCKET/PATH` is `--from PREFIX://BUCKET --srcs-in PATH`
@@ -2894,7 +2896,7 @@ fn parse_native_copy_with_env(
     let matches = diagnostics::parse(&mut command, argv)?;
     validate_native_copy_argument_order(&matches)?;
     let mut parsed = NativeCopyCommand::from_arg_matches(&matches)?;
-    apply_copy_storage_paths(&mut parsed.copy)?;
+    let implicit_storage_prefix = apply_copy_storage_paths(&mut parsed.copy)?;
     if let Some(url) = http_source_url(&parsed.copy)? {
         return parse_http_copy(parsed, &matches, url);
     }
@@ -2987,6 +2989,10 @@ fn parse_native_copy_with_env(
     let results = copy.results_output.results.take();
     let results_fd = copy.results_output.results_fd.take();
     validate_native_results_fd(results_fd)?;
+    let source_endpoint = || {
+        parse_native_endpoint(copy.selection.from.as_deref())
+            .map_err(|error| diagnostics::endpoint(error, copy.selection.from.as_deref(), true))
+    };
     let mut locations = if mapping.is_some() {
         let has_selectors = copy
             .selection
@@ -2997,7 +3003,7 @@ fn parse_native_copy_with_env(
         if has_selectors {
             bail!("--mapping replaces source selectors; do not combine them");
         }
-        let endpoint = parse_native_endpoint(copy.selection.from.as_deref())?;
+        let endpoint = source_endpoint()?;
         // The manifest is the selection; its entries resolve against this root.
         vec![Location::native(
             endpoint,
@@ -3005,7 +3011,7 @@ fn parse_native_copy_with_env(
             SourceSelection::Contents,
         )]
     } else {
-        let endpoint = parse_native_endpoint(copy.selection.from.as_deref())?;
+        let endpoint = source_endpoint()?;
         lower_native_sources(&copy.selection.source, &matches, endpoint, verb)?
     };
 
@@ -3070,7 +3076,7 @@ fn parse_native_copy_with_env(
     };
     let target = target.expect("copy placement parsed with a target");
     let target_endpoint = parse_native_endpoint(copy.to.as_deref())
-        .map_err(|error| diagnostics::destination(error, copy.to.as_deref()))?;
+        .map_err(|error| diagnostics::endpoint(error, copy.to.as_deref(), false))?;
     locations.push(Location::native(
         target_endpoint,
         target,
@@ -3107,6 +3113,7 @@ fn parse_native_copy_with_env(
     }
     args.output.results = results.map(OsStringExt::into_vec);
     args.output.results_fd = results_fd;
+    args.output.implicit_storage_prefix = implicit_storage_prefix;
     args.output.suppress_summary = copy.suppress_summary;
     args.output.relay_results = copy.relay_results;
     let compare_contents = copy.compare_contents;

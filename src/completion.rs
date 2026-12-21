@@ -1584,6 +1584,7 @@ fn option_candidates(
     let has_sources = context.selector_count > 0
         || context.source_prefix
         || context.http_source
+        || context.present.contains("src_fd")
         || context.present.contains("mapping");
     let mut values = Vec::new();
     for arg in meta.get_arguments() {
@@ -1620,7 +1621,7 @@ fn option_candidates(
     // Complete the everyday placement directly (e.g. --int -> --into).
     // --inte and --into- still reach the integrity and existence options.
     if copy
-        && !menu
+        && matches!(current, b"--int" | b"--into" | b"--as")
         && values
             .first()
             .is_some_and(|(_, name)| matches!(name.as_str(), "--into" | "--as"))

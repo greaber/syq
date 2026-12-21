@@ -727,7 +727,15 @@ impl Engine {
                     self.progress
                         .bytes_unchanged
                         .fetch_add(source.size, Relaxed);
-                    return Ok(CopyPreparation::Skipped(Outcome::Matched));
+                    let basis = match (source.kind(), compare) {
+                        (ObjectKind::Dir, _) => MatchBasis::Directory,
+                        (ObjectKind::File, CopyCompare::Size) => MatchBasis::Size,
+                        (_, CopyCompare::Digest(_)) => MatchBasis::StoredHash,
+                        // The service may have supplied a digest, checksum,
+                        // or ETag, or the quick check may have sufficed.
+                        _ => MatchBasis::Object,
+                    };
+                    return Ok(CopyPreparation::Skipped(Outcome::Matched(basis)));
                 }
             }
         }

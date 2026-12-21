@@ -370,6 +370,28 @@ fn initial_copy_menu_is_short_and_puts_valid_placements_first() {
 }
 
 #[test]
+fn short_prefixes_leave_room_for_advanced_placements() {
+    let options = |prefix| {
+        values(filesystem_command_candidates("cp", &[b"project".to_vec()], prefix).unwrap())
+    };
+    assert!(options(b"--a").contains(&b"--as-new".to_vec()));
+    assert!(options(b"--in").contains(&b"--integrity-checking".to_vec()));
+    assert_eq!(options(b"--int"), [b"--into".to_vec()]);
+}
+
+#[test]
+fn descriptor_input_offers_a_named_file_in_the_first_menu() {
+    for args in [
+        vec![b"--src-fd=0".to_vec()],
+        vec![b"--src-fd".to_vec(), b"0".to_vec()],
+    ] {
+        let options = values(filesystem_command_candidates("cp", &args, b"--").unwrap());
+        assert_eq!(options.first().unwrap(), b"--as");
+        assert!(!options.contains(&b"--into".to_vec()));
+    }
+}
+
+#[test]
 fn url_selects_a_single_source_for_local_copy() {
     for source in [
         "https://example.test/data",

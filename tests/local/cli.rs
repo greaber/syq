@@ -800,6 +800,20 @@ fn native_option_hints_leave_invalid_commands_rejected() {
     for (args, hints) in [
         (&["cp", "-r"][..], &["recursively", "--srcs-in"][..]),
         (&["cp", "-a"], &["--copy-metadata", "syq rsync -a"]),
+        (&["cp", "-rf"], &["recursively", "--if-exists"]),
+        (&["cp", "-avhn"], &["syq rsync -a"]),
+        (&["cp", "-avz"], &["syq rsync -a"]),
+        (
+            &["cp", "--mapping", "-plan.ndjson", "--into", "out"],
+            &["--mapping=-plan.ndjson"],
+        ),
+        (
+            &["cp", "--from", "server:backup", "--into", "out"],
+            &["--from server --src backup"],
+        ),
+        (&["rm", "-f", "file"], &["syq rm -nv FILE"]),
+        (&["cp", "-f"], &["--if-exists"]),
+        (&["cp", "-p"], &["--copy-metadata"]),
         (&["cp", "--no-clobber"], &["--if-exists keep", "--as-new"]),
         (&["cp", "--resume"], &["Rerun", "--if-exists error"]),
         (

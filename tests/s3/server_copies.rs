@@ -79,6 +79,11 @@ pub(super) fn serve(
             reply(socket, 200, &fields, b"", true)
         }
         "HEAD" => reply(socket, 404, &[], b"", true),
+        "GET" if case == "from-server-report" && query.contains("list-type=2") => reply(
+            socket, 200, &[],
+            format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>stored/object</Key><Size>{}</Size></Contents></ListBucketResult>", OBJECT.len()).as_bytes(),
+            false,
+        ),
         "GET" if query.contains("list-type=2") => reply(
             socket,
             200,
@@ -390,6 +395,62 @@ fn named_files_alone_are_checked_one_by_one() {
         "PUT /bucket/backup/dataset.txt",
     ] {
         assert!(requests.contains(request), "{requests}");
+    }
+}
+
+#[test]
+fn s3_coordinator_paths_include_the_server_and_source_base() {
+    let lab = Lab::start("report");
+    let upload = lab.run(&[
+        "--from",
+        "server",
+        "-C",
+        "dataset",
+        "sub/b",
+        "--to",
+        "s3://bucket",
+        "--as",
+        "note",
+        "-nv",
+    ]);
+    let text = output_text(&upload);
+    assert!(upload.status.success(), "{text}");
+    assert!(
+        text.contains("would copy server:dataset/sub/b → s3://bucket/note"),
+        "{text}"
+    );
+
+    std::fs::create_dir(lab.path("server-home/restored")).unwrap();
+    std::fs::write(lab.path("server-home/restored/a\nb"), b"extra").unwrap();
+    for (flags, copy, delete) in [
+        ("-nv", "would copy", "would delete"),
+        ("-v", "copied", "deleted"),
+    ] {
+        let download = lab.run(&[
+            "--from",
+            "s3://bucket",
+            "--srcs-in",
+            "stored",
+            "--to",
+            "server",
+            "--into",
+            "restored",
+            "--prune",
+            flags,
+        ]);
+        let text = output_text(&download);
+        assert!(download.status.success(), "{text}");
+        assert!(
+            text.contains(&format!(
+                "{copy} s3://bucket/stored/object → server:restored/object"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(r#"{delete} server:"restored/a\nb""#)),
+            "{text}"
+        );
+        assert!(text.contains("1 object (25 B) → server:restored"), "{text}");
     }
 }
 
