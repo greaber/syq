@@ -44,15 +44,30 @@ impl SshConfig {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self> {
         let mut command = Command::new(program);
-        command.arg("-G").args(options);
+        command.args(options);
         if let Some(user) = user {
             command.args(["-l", user]);
         }
         if let Some(port) = port {
             command.args(["-p", &port.to_string()]);
         }
+        command.args(["--", host]);
+        Self::for_command(&command, host, group, deadline, cancelled)
+    }
+
+    /// Include the remote command when checking a worker route. OpenSSH's
+    /// Match sessiontype can choose a different proxy for command sessions.
+    pub(crate) fn for_command(
+        login: &Command,
+        host: &str,
+        group: Group,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let mut command = Command::new(login.get_program());
         command
-            .args(["--", host])
+            .arg("-G")
+            .args(login.get_args())
             .env("LC_ALL", "C")
             .stdin(Stdio::null());
         // A timeout or cancellation names the lookup itself, and keeps its

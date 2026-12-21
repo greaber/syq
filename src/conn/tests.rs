@@ -2584,8 +2584,7 @@ fn optional_ssh_upload_distinguishes_a_missing_receiver_from_a_rejection() {
         (Response::Ok, false),
     ] {
         let error = receive_hello(connection_replaying(&[response]), true)
-            .err()
-            .expect("worker could not start");
+            .expect_err("worker could not start");
         assert!(is_worker_initialization_error(&error));
         assert_eq!(retry_upload_on_control(&error), retry, "{error:#}");
     }
@@ -2615,6 +2614,10 @@ fn optional_ssh_upload_login_reuses_the_master_only_on_login_failure() {
             format!(
                 r#"#!/bin/sh
 if [ "$1" = -G ]; then
+    # Match sessiontype exec only applies when the remote command is present.
+    for arg do last=$arg; done
+    case "$last" in *--server*) ;; *) exit 1 ;; esac
+    [ "$2" = -o ] && [ "$3" = BatchMode=yes ] || exit 1
     echo '{config}'
     exit 0
 fi

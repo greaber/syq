@@ -4423,9 +4423,14 @@ impl Endpoint {
         // upstream connection is not the one the receiver measured.
         // Check only on this worker, while the first is already sending.
         if let Some(spec) = self.private_ssh_login().filter(|spec| {
-            spec.ssh_config(
+            let mut login = spec.ssh_command(SshConnection::OptionalUpload, crate::output::debug());
+            login.arg(spec.session_command(&["--server".into()]));
+            crate::ssh_config::SshConfig::for_command(
+                &login,
+                &spec.host,
                 crate::ssh_config::Group::Own,
                 std::time::Instant::now() + std::time::Duration::from_millis(250),
+                &|| setups.cancelled(),
             )
             .ok()
             .and_then(|config| parse_ssh_destination(config.text()))
