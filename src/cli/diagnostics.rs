@@ -179,7 +179,7 @@ pub(super) fn endpoint(error: anyhow::Error, spec: Option<&str>, source: bool) -
         return error;
     };
     if source {
-        anyhow::anyhow!("--from takes an SSH host and optional port. To select a path on that host use --from {host} --src{separator}{path}")
+        anyhow::anyhow!("--from takes an SSH host and optional port. Please pass paths separately. Select the path with --from {host} --src{separator}{path} or use --cwd{separator}{path} as the base for other sources.")
     } else {
         anyhow::anyhow!("--to takes an SSH host and optional port. For a directory on that host use --to {host} --into{separator}{path}")
     }

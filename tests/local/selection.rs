@@ -1484,22 +1484,29 @@ fn verbose_pruning_includes_the_remote_host_and_destination() {
     fs::create_dir(t.path("src")).unwrap();
     write(&t.path("save/src/extra"), b"old");
     let remote = format!("fake:{}", t.s("save"));
-    for mode in ["-rnv", "-rv"] {
-        let out = remote_syq(
-            &t,
-            &rsh,
-            &[
-                mode,
-                "--delete",
-                "--rsync-path",
+    for mode in ["-nv", "-v"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", mode, "--prune", "--rsh"])
+            .arg(&rsh)
+            .args([
+                "--syq-path",
                 env!("CARGO_BIN_EXE_syq"),
+                "--no-tcp",
+                "--no-progress",
                 &t.s("src"),
-                &remote,
-            ],
-        );
+                "--to",
+                "fake",
+                "--into",
+                &t.s("save"),
+            ])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .run()
+            .unwrap();
         assert_output_ok(&out);
         let stdout = String::from_utf8(out.stdout).unwrap();
-        if mode == "-rnv" {
+        if mode == "-nv" {
             assert!(
                 stdout.contains(&format!("delete {remote}/src/extra (destination only)")),
                 "{stdout}"
@@ -1511,7 +1518,7 @@ fn verbose_pruning_includes_the_remote_host_and_destination() {
                 "{stdout}"
             );
         }
-        assert_eq!(t.path("save/src/extra").exists(), mode == "-rnv");
+        assert_eq!(t.path("save/src/extra").exists(), mode == "-nv");
     }
 }
 
