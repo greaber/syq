@@ -77,7 +77,10 @@ pub(super) fn cross_fs_userspace_copy(
     match (source, destination) {
         (XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC) | (ZFS_SUPER_MAGIC, XFS_SUPER_MAGIC) => {
             let limit = if staged_auto_or_one {
-                64 << 20
+                // One reader still won at 128 MiB with only a tiny
+                // neighbour. Keep ranges for larger cold files that
+                // can dominate a multi-file copy.
+                128 << 20
             } else {
                 CROSS_FS_SMALL_FILE
             };
