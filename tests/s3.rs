@@ -7571,37 +7571,70 @@ fn s3_a_temporarily_widened_directory_reports_only_permanent_mode_changes() {
 #[test]
 fn restoring_a_marker_time_after_writing_a_child_is_not_a_permanent_change() {
     let server = Server::start("copy-root-marker-owned");
-    let temp = crate::test_support::tempdir().unwrap();
-    let dir = temp.path().join("output");
-    std::fs::create_dir(&dir).unwrap();
-    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1577836800);
-    std::fs::File::open(&dir)
-        .unwrap()
-        .set_modified(time)
-        .unwrap();
-    for verbose in ["-nv", "-v"] {
-        let out = server.cp(
-            temp.path(),
-            &[
-                "--copy-metadata=mtime",
-                "--from",
-                "s3://source",
-                "--src-dir",
-                "data",
-                "--as",
-                "output",
-                verbose,
-            ],
-        );
-        let text = output_text(&out);
-        assert!(out.status.success(), "{text}");
-        assert_eq!(std::fs::metadata(&dir).unwrap().modified().unwrap(), time);
-        assert_eq!(dir.join("child").exists(), verbose == "-v");
-        assert!(text.contains("skip output · directory exists"), "{text}");
-        assert!(text.contains("1 matched · directory exists"), "{text}");
-        assert!(!text.contains("metadata update"), "{text}");
+    for order in ["", "--prune", "--prune-before", "child-first"] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let dir = temp.path().join("output");
+        std::fs::create_dir(&dir).unwrap();
+        if order.starts_with("--prune") {
+            std::fs::write(dir.join("extra"), b"remove").unwrap();
+        }
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1577836800);
+        std::fs::File::open(&dir)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        for verbose in ["-nv", "-v"] {
+            let mut args = vec!["--copy-metadata=mtime", "--from", "s3://source", verbose];
+            if order == "child-first" {
+                let entries = [
+                    ("data/child", "output/child", "file"),
+                    ("data", "output", "dir"),
+                ]
+                .map(|(src, dst, kind)| {
+                    serde_json::json!({
+                        "src":{"encoding":"utf-8","value":src},
+                        "dst":{"encoding":"utf-8","value":dst},
+                        "kind":kind
+                    })
+                    .to_string()
+                });
+                std::fs::write(temp.path().join("mapping"), entries.join("\n")).unwrap();
+                args.extend([
+                    "--mapping",
+                    "mapping",
+                    "--into",
+                    ".",
+                    "--resource-limits=s3-objects=1",
+                ]);
+            } else {
+                args.extend(["--src-dir", "data", "--as", "output"]);
+                if !order.is_empty() {
+                    args.push(order);
+                }
+            }
+            let out = server.cp(temp.path(), &args);
+            let text = output_text(&out);
+            assert!(out.status.success(), "{text}");
+            assert_eq!(std::fs::metadata(&dir).unwrap().modified().unwrap(), time);
+            assert_eq!(dir.join("child").exists(), verbose == "-v");
+            assert_eq!(
+                dir.join("extra").exists(),
+                verbose == "-nv" && order.starts_with("--prune")
+            );
+            let target = if order == "child-first" {
+                "./output"
+            } else {
+                "output"
+            };
+            assert!(
+                text.contains(&format!("skip {target} · directory exists")),
+                "{order}: {text}"
+            );
+            assert!(text.contains("1 matched · directory exists"), "{text}");
+            assert!(!text.contains("metadata update"), "{text}");
+        }
+        assert_eq!(std::fs::read(dir.join("child")).unwrap(), b"data");
     }
-    assert_eq!(std::fs::read(dir.join("child")).unwrap(), b"data");
 }
 
 #[test]

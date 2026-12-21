@@ -58,8 +58,26 @@ struct MarkerMetadata {
     update_source: Option<String>,
 }
 
+/// Only for reporting a requested marker time. Never use an earlier
+/// observation to decide what to write or which entry to change.
+#[derive(Clone, Copy)]
+struct DirectoryTime {
+    identity: (u64, u64),
+    mtime: (i64, u32),
+}
+
+impl From<crate::rooted::RootMetadata> for DirectoryTime {
+    fn from(m: crate::rooted::RootMetadata) -> Self {
+        Self {
+            identity: (m.dev, m.ino),
+            mtime: (m.mtime, m.mtime_nsec),
+        }
+    }
+}
+
 /// The directories of one download.
 struct Directories {
+    original_times: HashMap<Vec<u8>, OnceLock<Option<DirectoryTime>>>,
     /// Marker metadata, applied once the descendants are written.
     metadata: Mutex<Vec<MarkerMetadata>>,
     /// Planned directory markers. A marker's metadata reaches its directory
@@ -72,18 +90,67 @@ struct Directories {
 }
 
 impl Directories {
-    fn new(plan: &[Download]) -> Result<Self> {
+    fn new(plan: &[Download], args: &Args) -> Result<Self> {
         let mut markers = HashSet::new();
+        let mut original_times = HashMap::new();
         for job in plan.iter().filter(|job| job.kind == ObjectKind::Dir) {
+            if !args.dry_run
+                && !args.quiet
+                && (args.copy_policy.copy_mtime_metadata
+                    || job.metadata().is_some_and(|m| m.mtime.is_some()))
+            {
+                original_times.insert(job.path.as_bytes().to_vec(), OnceLock::new());
+            }
             if !job.path.is_empty() {
                 markers.insert(directory_key(&RelativePath::new(job.path.as_bytes())?));
             }
         }
         Ok(Self {
+            original_times,
             metadata: Mutex::new(Vec::new()),
             markers,
             created: Default::default(),
         })
+    }
+
+    /// Reuse the directory lookup from the prune walk or the marker itself.
+    /// Early pruning may be the first operation to change a directory.
+    fn observe_time(&self, path: &[u8], current: crate::rooted::RootMetadata) -> (i64, u32) {
+        if let Some(first) = self.original_times.get(path) {
+            if let Some(saved) = first.get_or_init(|| Some(current.into())) {
+                if saved.identity == (current.dev, current.ino) {
+                    return saved.mtime;
+                }
+            }
+        }
+        (current.mtime, current.mtime_nsec)
+    }
+
+    /// A mapping or a concurrent job may write a child before its marker
+    /// runs. Only then take one local observation per unobserved ancestor.
+    /// A display lookup cannot fail the copy.
+    fn before_write(&self, root: &Root, path: &RelativePath) {
+        if self.original_times.is_empty() || path.is_empty() {
+            return;
+        }
+        let bytes = path.as_bytes();
+        for end in std::iter::once(0).chain(
+            bytes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| (b == b'/').then_some(i)),
+        ) {
+            let parent = &bytes[..end];
+            if let Some(first) = self.original_times.get(parent) {
+                first.get_or_init(|| {
+                    let relative = RelativePath::new(parent).ok()?;
+                    root.metadata(&relative)
+                        .ok()
+                        .filter(|m| m.is_dir())
+                        .map(Into::into)
+                });
+            }
+        }
     }
 
     /// The creation mode for a missing directory at `path`.
@@ -100,6 +167,7 @@ impl Directories {
     }
 
     fn create_missing_parents(&self, root: &Root, path: &RelativePath) -> Result<()> {
+        self.before_write(root, path);
         root.create_missing_parents_with(path, &mut |parent| self.creation_mode(parent))
     }
 }
@@ -678,7 +746,7 @@ impl Engine {
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
             self.progress.scan_done.store(true, Relaxed);
-            let directories = Arc::new(Directories::new(&plan)?);
+            let directories = Arc::new(Directories::new(&plan, &self.args)?);
             // --if-exists=keep widens like any other policy; it only leaves
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.
@@ -698,7 +766,7 @@ impl Engine {
                     directory_access.prepare(&destination, &plan)?;
                     self.prune(
                         std::mem::take(&mut prune),
-                        Some((&destination, &mut directory_access)),
+                        Some((&destination, &mut directory_access, &directories)),
                     )
                     .await?;
                 }
@@ -772,8 +840,11 @@ impl Engine {
                     "copy finalization",
                 )?;
                 if !self.args.copy_policy.prune_before {
-                    self.prune(prune, Some((&destination, &mut directory_access)))
-                        .await?;
+                    self.prune(
+                        prune,
+                        Some((&destination, &mut directory_access, &directories)),
+                    )
+                    .await?;
                 }
                 Ok::<_, anyhow::Error>(())
             }
@@ -2929,6 +3000,13 @@ impl Engine {
         } else {
             existing
         };
+        let original_directory =
+            existing
+                .filter(|m| m.is_dir())
+                .map(|m| local::OriginalDirectory {
+                    mode: m.mode & 0o7777,
+                    mtime: directories.observe_time(path.as_bytes(), m),
+                });
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
         {
@@ -3140,10 +3218,7 @@ impl Engine {
                 directories.metadata.lock().await.push(MarkerMetadata {
                     path: job.path.clone(),
                     meta: metadata,
-                    original: existing.map(|m| local::OriginalDirectory {
-                        mode: m.mode & 0o7777,
-                        mtime: (m.mtime, m.mtime_nsec),
-                    }),
+                    original: original_directory,
                     explicit,
                     update_source: matches!(outcome, Outcome::PendingDirectoryMetadata)
                         .then(|| job.key.clone()),
@@ -3280,6 +3355,7 @@ impl Engine {
                 self.progress.add_bytes(object.size);
                 return Ok(Outcome::ReplaceLocally(object.size));
             }
+            directories.before_write(root, &path);
             match self
                 .replace_from_local(
                     root,

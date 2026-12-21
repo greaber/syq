@@ -82,10 +82,14 @@ impl Engine {
     pub(super) async fn prune(
         self: &Arc<Self>,
         mut plan: Plan,
-        local: Option<(&Destination, &mut directory_permissions::TemporaryAccess)>,
+        local: Option<(
+            &Destination,
+            &mut directory_permissions::TemporaryAccess,
+            &Directories,
+        )>,
     ) -> Result<()> {
         let (destination, mut access) = match local {
-            Some((destination, access)) => (Some(destination), Some(access)),
+            Some((destination, access, dirs)) => (Some((destination, dirs)), Some(access)),
             None => (None, None),
         };
         self.check_cancelled()?;
@@ -124,7 +128,8 @@ impl Engine {
                 self.deletion_finished(&candidate, Ok(()), "io");
             }
         } else {
-            let root = destination.unwrap().root.clone();
+            let (dst, _) = destination.unwrap();
+            let root = dst.root.clone();
             if let Some(access) = access.as_deref_mut() {
                 // Removing an entry needs write and search permission on its
                 // directory, and removing a directory needs it empty first.
@@ -214,7 +219,7 @@ impl Engine {
     async fn deletion_candidates(
         &self,
         plan: &mut Plan,
-        destination: Option<&Destination>,
+        local: Option<(&Destination, &Directories)>,
         mut access: Option<&mut directory_permissions::TemporaryAccess>,
     ) -> Result<(
         Vec<Candidate>,
@@ -224,7 +229,7 @@ impl Engine {
         let matcher = crate::scan::build_ignore(&self.args.selection.ignore_lines)?;
         let mut identities = BTreeSet::new();
         // Claims outside the walked scopes can still have aliases inside them.
-        if let Some(dst) = destination {
+        if let Some((dst, _)) = local {
             for path in plan.claimed_paths().filter(|path| {
                 !plan
                     .scopes
@@ -239,7 +244,7 @@ impl Engine {
         let mut found = Vec::new();
         let mut seen = BTreeSet::new();
         for scope in plan.scopes.clone() {
-            if let Some(dst) = destination {
+            if let Some((dst, directories)) = local {
                 let mut stack = vec![scope];
                 while let Some(path) = stack.pop() {
                     self.check_cancelled()?;
@@ -263,6 +268,7 @@ impl Engine {
                         continue;
                     }
                     if directory {
+                        directories.observe_time(&path, meta);
                         // Only a directory this walk lists may be widened to
                         // list or empty it.
                         if meta.mode & 0o500 != 0o500 {
