@@ -33,12 +33,12 @@ syq cp large-file --to server --as /scratch/benchmark-copy -v \
 
 <a id="streaming-and-request-windows"></a>
 
-`copy-path=auto` allows filesystem clones, small-file batches and streaming
-for long remote ranges. To disable clones and batches, choose `ranges` for
-individual range requests or `streaming` to stream every range. Both
-conflict with `batch-files` and `batch-bytes`. Use `auto-streaming` to keep
-clones and batches and stream the remaining ranges. The two streaming
-modes conflict with `pipeline-depth`.
+`copy-path=auto` allows direct clones of source files, small-file batches
+and streaming for long remote ranges. To skip those clones and batches,
+choose `ranges` for individual range requests or `streaming` to stream
+every range. Both conflict with `batch-files` and `batch-bytes`. Use
+`auto-streaming` to keep clones and batches and stream the remaining
+ranges. The two streaming modes conflict with `pipeline-depth`.
 
 <a id="average-rate-and-burst-patterns"></a>
 

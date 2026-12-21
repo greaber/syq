@@ -376,11 +376,13 @@ holds no credentials or data; `cp` reads the sources again.
 
 When you pass an iterable to `cp(mapping=...)`, the SDK reads it to the
 end before starting the copy. If iteration, transformation or encoding
-fails, nothing is copied. If you pass a manifest path, the CLI's
-[mapping checks](https://greaber.github.io/syq/commands/map.html#mapping-restrictions)
-apply, including the [limits on checking large mappings between buckets](https://greaber.github.io/syq/object-storage.html#copy-a-mapping-between-buckets).
-For a plain iterable or manifest path, supply the source location with
-`cwd`, `root` or `from_` as needed.
+fails, nothing is copied. For a plain iterable or manifest path, supply
+the source location with `cwd`, `root` or `from_` as needed.
+
+The CLI's [mapping checks](https://greaber.github.io/syq/commands/map.html#mapping-restrictions)
+apply to both iterables and manifest paths. In a
+[large mapping between buckets](https://greaber.github.io/syq/object-storage.html#copy-a-mapping-between-buckets),
+widely separated entries can write to the same destination undetected.
 
 <a id="callback-mappings"></a>
 

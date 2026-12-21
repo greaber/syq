@@ -30,7 +30,8 @@ can use `--bwlimit 10M` instead. What counts toward the limit depends on the rou
 - SSH and TCP copies count compressed bytes, so compressible files can copy
   faster. A relay between two servers applies the rate to each leg separately.
 - Local copies and file descriptor copies count file data before compression.
-  A bandwidth limit disables filesystem cloning for local copies.
+  On a local copy, a bandwidth limit prevents syq from cloning the
+  source file directly.
 - S3 uploads and downloads count file data. For a
   [copy between services](object-storage.md#copy-between-services), the limit
   applies to the upload to the destination. It doesn't cap traffic from the

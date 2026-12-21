@@ -189,19 +189,14 @@ combinations.
 
 ## Choose a transfer strategy
 
-[Comparison](#check-file-contents) decides which files need updating.
-`--transfer-strategy` controls how much of each selected file to send.
-For example, `--compare hash` still checks for matching contents when
-you choose `whole-file`.
-
-By default, copies between machines reuse matching blocks at the same
-offset in the old destination file. This saves traffic for appended data,
-but an insertion near the start can shift every block. Use `whole-file`
-to skip the work of looking for reusable blocks.
+Use `--transfer-strategy` to choose whether syq reuses data from the
+file it replaces. By default, copies between machines reuse matching
+blocks at the same offset. This saves traffic for appended data, but
+an insertion near the start can shift every block.
 
 | Strategy | Behavior |
 |---|---|
-| `whole-file` | Send each file selected for copying in full, without reusing blocks from the destination |
+| `whole-file` | Copy each selected file without reusing blocks from the file it replaces |
 | `aligned-block` | Send only the blocks that differ from the old destination file, matching blocks at the same offset |
 | `locality` (default) | `whole-file` within one machine, including mounted network filesystems, and `aligned-block` between machines |
 
@@ -209,6 +204,11 @@ to skip the work of looking for reusable blocks.
 syq cp --srcs-in source --to server --into destination \
   --transfer-strategy whole-file
 ```
+
+With `whole-file`, [`--compare hash`](#check-file-contents) still checks
+for matching contents, while `--hash-or-copy` recopies even identical
+files. Either way, syq can reuse a partial file when you
+[resume an interrupted copy](#resume-an-interrupted-copy).
 
 In `syq rsync`, `-W` (`--whole-file`) selects `whole-file` and `--no-W`
 selects `aligned-block`. S3 and descriptor copies don't accept the option. See
@@ -338,7 +338,7 @@ Rerun the same command. Syq reuses completed files and matching data in
 settings, a copy to or from a server can keep a partial file after a
 disconnect once at least 1 MiB has been written. Smaller files may start
 over. If the source is missing at the final check, syq reports a failure
-and can leave even a complete file under a private temporary name.
+and can leave even a complete file under a temporary name.
 
 The rerun applies the same placement and `--if-exists` checks, so a `-new`
 placement or `--if-exists=error` refuses entries the first run created, and
