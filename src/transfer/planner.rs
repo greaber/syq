@@ -2564,7 +2564,7 @@ impl Planner<'_> {
                 self.progress.filtered.fetch_add(1, Relaxed);
                 if opts.verbose > 0 {
                     self.progress
-                        .println(&format!("skip {} (--copy-if)", display(&p.dst)));
+                        .println(&format!("skip {} (--copy-if)", opts.display_target(&p.dst)));
                 }
                 return Ok(());
             }
@@ -2624,7 +2624,7 @@ impl Planner<'_> {
             if opts.verbose > 0 && !opts.rsync_creation && !opts.dry_run {
                 self.progress.println(&format!(
                     "skip {} ({})",
-                    display(&dst_path),
+                    opts.display_target(&dst_path),
                     opts.quick_match_reason()
                 ));
             }
@@ -2778,7 +2778,7 @@ impl Planner<'_> {
             if opts.verbose > 0 && !opts.rsync_creation && !opts.dry_run {
                 self.progress.println(&format!(
                     "skip {} ({})",
-                    display(&dst_path),
+                    opts.display_target(&dst_path),
                     opts.quick_match_reason()
                 ));
             }
@@ -3158,7 +3158,7 @@ impl Planner<'_> {
             action,
             kind,
             name: if opts.verbose > 0 && !opts.rsync_creation {
-                format!("{}{}", display(&dst_path), arrow())
+                format!("{}{}", opts.display_target(&dst_path), arrow())
             } else if symlink {
                 rel + &arrow()
             } else {
@@ -3994,7 +3994,7 @@ impl Planner<'_> {
                 self.progress
                     .println(&itemize::new_directory(destination_entry(name, dst_root)));
             } else if opts.verbose > 0 {
-                self.progress.println(&format!("{}/", display(name)));
+                self.progress.println(&opts.display_directory(name));
             }
             if let (Some(results), Some(dst_rel)) = (
                 self.progress.results_writer(),
@@ -4265,8 +4265,10 @@ impl Planner<'_> {
                 (None, Some(replacement)) => {
                     self.progress.metadata_updates.fetch_add(1, Relaxed);
                     if self.opts.verbose > 0 && !self.opts.rsync_creation {
-                        self.progress
-                            .println(&format!("updated metadata {}", display(&replacement.dst)));
+                        self.progress.println(&format!(
+                            "updated metadata {}",
+                            self.opts.display_target(&replacement.dst)
+                        ));
                     }
                     let Replacement {
                         source: (src_path, source),
@@ -5007,8 +5009,10 @@ impl Planner<'_> {
     fn note_kept(&self, path: &[u8], reason: &str) {
         self.progress.kept_existing.fetch_add(1, Relaxed);
         if self.opts.verbose > 0 && !self.opts.rsync_creation {
-            self.progress
-                .println(&format!("keep {} ({reason})", display(path)));
+            self.progress.println(&format!(
+                "keep {} ({reason})",
+                self.opts.display_target(path)
+            ));
         }
     }
 
@@ -6515,8 +6519,10 @@ impl Planner<'_> {
                     if !aborted && self.dry_run_changes.metadata_directories.remove(path) {
                         self.progress.metadata_updates.fetch_add(1, Relaxed);
                         if self.opts.verbose > 0 && !self.opts.rsync_creation {
-                            self.progress
-                                .println(&format!("updated metadata {}", display_directory(path)));
+                            self.progress.println(&format!(
+                                "updated metadata {}",
+                                self.opts.display_directory(path)
+                            ));
                         }
                     }
                 }

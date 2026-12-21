@@ -4034,7 +4034,7 @@ impl Worker {
     pub(super) fn report_completion(&self, job: &WorkerJob, matched: bool) {
         let opts = &self.opts;
         if matched {
-            self.progress.compared_contents.store(true, Relaxed);
+            self.progress.hash_matches.fetch_add(1, Relaxed);
             let Some(destination) = job.dst_entry.as_deref() else {
                 return;
             };
@@ -4042,8 +4042,10 @@ impl Worker {
                 && !opts.inode_metadata_differs(job.rel_bytes(), &job.entry, destination)
             {
                 if opts.verbose > 0 && !opts.rsync_creation {
-                    self.progress
-                        .println(&format!("skip {} (contents matched)", display(&job.dst())));
+                    self.progress.println(&format!(
+                        "skip {} (contents matched)",
+                        self.opts.display_target(&job.dst())
+                    ));
                 }
                 return;
             }
@@ -4053,7 +4055,7 @@ impl Worker {
             self.progress.println(&opts.itemized_job(job, matched));
         } else if opts.verbose > 0 {
             if !opts.rsync_creation {
-                let target = display(&job.dst());
+                let target = self.opts.display_target(&job.dst());
                 if matched {
                     self.progress.println(&format!("updated metadata {target}"));
                 } else {
@@ -4170,11 +4172,7 @@ impl Worker {
             Some(destination)
                 if destination.kind() == Kind::File && destination.size() == job.entry.size =>
             {
-                let result = self.contents_match(&job);
-                if matches!(result, Ok(true)) && !job.replace {
-                    self.opts.dry_run_hash_matches.fetch_add(1, Relaxed);
-                }
-                result
+                self.contents_match(&job)
             }
             _ => Ok(false),
         };
@@ -4206,6 +4204,7 @@ impl Worker {
             );
         }
         let (bytes, reason) = if matched {
+            self.progress.hash_matches.fetch_add(1, Relaxed);
             self.progress.files_total.fetch_sub(1, Relaxed);
             self.progress.bytes_total.fetch_sub(job.entry.size, Relaxed);
             self.progress.files_unchanged.fetch_add(1, Relaxed);

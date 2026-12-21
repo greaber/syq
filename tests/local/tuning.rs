@@ -1230,8 +1230,10 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
             .lines()
             .find(|line| line.starts_with("syq: transferred"))
             .unwrap_or_else(|| panic!("no summary in {stdout}"));
-        let (head, _) = line.rsplit_once(" at ").unwrap();
-        head.rsplit_once(", ").unwrap().0.to_string()
+        // The two destinations and timings differ. A zero-byte run
+        // omits the rate, but both paths must report the same outcome.
+        let (timed, _) = line.rsplit_once(" → ").unwrap();
+        timed.rsplit_once(", ").unwrap().0.to_string()
     };
 
     fs::create_dir_all(t.path("dest-fast")).unwrap();

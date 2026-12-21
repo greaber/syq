@@ -27,8 +27,6 @@ pub(super) struct DryRunChanges {
     /// as a real copy counts them, but summarized as metadata-only entries
     /// rather than regular files.
     pub(super) linked_files: u64,
-    /// Existing names already linked to the matched representative.
-    pub(super) linked_matches: u64,
 }
 
 impl DryRunChanges {
@@ -113,13 +111,14 @@ pub(super) fn deletion_summary(
 
 /// A quick match can coexist with a hash comparison when the error policy
 /// checks same-size files whose timestamps differ. Count the checks made.
-fn preview_match_basis(opts: &Opts, matched: u64, linked: u64) -> String {
+pub(super) fn match_basis(opts: &Opts, progress: &Progress, matched: u64) -> String {
     let quick_check = if opts.size_only {
         "size only"
     } else {
         "size and modification time"
     };
-    let hashes = opts.dry_run_hash_matches.load(Relaxed);
+    let hashes = progress.hash_matches.load(Relaxed);
+    let linked = progress.linked_matches.load(Relaxed);
     let mut checks = Vec::new();
     for (count, check) in [
         (matched - hashes - linked, quick_check),
@@ -211,7 +210,7 @@ pub(super) fn print_dry_run_summary(
             "; {} in {} matched {}",
             human(progress.bytes_unchanged.load(Relaxed)),
             count_label(matched, "file", "files"),
-            preview_match_basis(opts, matched, changes.linked_matches)
+            match_basis(opts, progress, matched)
         ));
     }
     crate::output::human_stdout!("  logical data: {logical}");

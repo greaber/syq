@@ -533,7 +533,6 @@ pub struct Opts {
     pub unchecked_keep: bool,
     pub dry_run: bool,
     dry_run_metadata_files: AtomicU64,
-    dry_run_hash_matches: AtomicU64,
     pub quiet: bool,
     pub verbose: u8,
     pub copy_id: CopyId,
@@ -603,14 +602,11 @@ impl Opts {
     }
 
     fn display_source(&self, path: &[u8]) -> String {
-        let path = match self.source_base.as_deref() {
-            Some(base) if !path.starts_with(b"/") => display(&join(base, path)),
-            _ => display(path),
-        };
-        match &self.source_host {
-            Some(host) => format!("{host}:{path}"),
-            None => path,
-        }
+        display_source_at(
+            self.source_host.as_deref(),
+            self.source_base.as_deref(),
+            path,
+        )
     }
 
     fn quick_match_reason(&self) -> &'static str {
@@ -2006,7 +2002,7 @@ fn attempt_small_copy(
             progress.bytes_unchanged.fetch_add(entry.size, Relaxed);
             progress.add_unchanged_file_bytes(entry.size);
             if result.disposition == SmallCopyDisposition::ContentMatched {
-                progress.compared_contents.store(true, Relaxed);
+                progress.hash_matches.fetch_add(1, Relaxed);
             }
             let listing = kept_small_file_listing(&result);
             if let Some(error) = result.error {
@@ -3286,11 +3282,7 @@ fn run_transfer(
             .as_ref()
             .or(args.native.source_cwd.as_ref())
             .cloned(),
-        source_host: srcs[0]
-            .host
-            .as_deref()
-            .map(|host| crate::cli::endpoint_label(srcs[0].user.as_deref(), host, srcs[0].port))
-            .or_else(|| args.output.plan_source_host.clone()),
+        source_host: plan_host(&srcs[0], &args),
         local_copy_fd_budget: true,
         local_range_workers: Default::default(),
         hash_policy: args.hashing,
@@ -3378,7 +3370,6 @@ fn run_transfer(
         unchecked_keep: args.keeps_unchecked(),
         dry_run: args.dry_run,
         dry_run_metadata_files: AtomicU64::new(0),
-        dry_run_hash_matches: AtomicU64::new(0),
         quiet: args.quiet,
         verbose: if args.quiet { 0 } else { args.verbose },
         copy_id: crate::resume::fresh_copy_id()?,
@@ -7490,13 +7481,16 @@ fn plan_host(loc: &Location, args: &Args) -> Option<String> {
 }
 
 fn display_plan_source(loc: &Location, args: &Args) -> String {
-    // Absolute paths and home-relative paths bypass -C on the source host.
-    let path = loc.path.as_slice();
     let base = args
         .native
         .source_root
         .as_deref()
         .or(args.native.source_cwd.as_deref());
+    display_source_at(plan_host(loc, args).as_deref(), base, &loc.path)
+}
+
+fn display_source_at(host: Option<&str>, base: Option<&[u8]>, path: &[u8]) -> String {
+    // Absolute paths and home-relative paths bypass -C on the source host.
     let joined;
     let path = match base {
         Some(base) if !path.starts_with(b"/") && path != b"~" && !path.starts_with(b"~/") => {
@@ -7505,7 +7499,7 @@ fn display_plan_source(loc: &Location, args: &Args) -> String {
         }
         _ => path,
     };
-    display_at(plan_host(loc, args).as_deref(), path)
+    display_at(host, path)
 }
 
 fn display_plan_target(loc: &Location, path: &[u8], args: &Args) -> String {

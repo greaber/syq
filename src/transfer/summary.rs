@@ -87,20 +87,8 @@ pub(super) fn describe(
         }
     }
 
-    if result.files_unchanged > 0 && details.is_some_and(|d| !d.opts.rsync_creation) {
-        let basis = match details.map(|d| d.opts) {
-            Some(o) if o.checksum => "hash",
-            Some(o) if o.size_only => "size",
-            Some(o) if o.hash_or_copy => "hash or copy policy",
-            Some(o)
-                if o.mapping_expected_hashes.is_empty()
-                    && !o.hardlinks
-                    && !progress.is_some_and(|p| p.compared_contents.load(Relaxed)) =>
-            {
-                "size and mtime"
-            }
-            _ => "comparison policy",
-        };
+    if let Some(d) = details.filter(|d| result.files_unchanged > 0 && !d.opts.rsync_creation) {
+        let basis = match_basis(d.opts, d.progress, result.files_unchanged);
         let matched = count_label(result.files_unchanged, "file", "files");
         let label = if parts.is_empty()
             && result.errors == 0
@@ -113,9 +101,9 @@ pub(super) fn describe(
             ""
         };
         if compact {
-            parts.push(format!("{label}{matched} matched by {basis}"));
+            parts.push(format!("{label}{matched} matched {basis}"));
         } else {
-            parts.push(format!("matched by {basis}"));
+            parts.push(format!("matched {basis}"));
         }
     }
 

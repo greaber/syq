@@ -659,7 +659,6 @@ fn pipeline_worker(
         unchecked_keep: false,
         dry_run: false,
         dry_run_metadata_files: AtomicU64::new(0),
-        dry_run_hash_matches: AtomicU64::new(0),
         quiet: true,
         verbose: 0,
         copy_id: [0; 16],
@@ -11044,7 +11043,7 @@ fn terminal_copy_summary_distinguishes_changes_from_checks_and_skips() {
     let checked = summary_record(0, 0, 1, 6);
     assert_eq!(
         describe(&checked),
-        "up to date · 1 file matched by size and mtime → little.txt"
+        "up to date · 1 file matched by size and modification time → little.txt"
     );
     p.metadata_updates.store(1, Relaxed);
     let repaired = describe(&checked);

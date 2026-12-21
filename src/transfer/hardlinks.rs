@@ -1142,6 +1142,7 @@ impl Planner<'_> {
             } else if let Some(error) = error {
                 self.hardlink_failure(follower, error, crate::results::ReceiverListing::Listed);
             } else if follower.destination == group.published {
+                self.progress.linked_matches.fetch_add(1, Relaxed);
                 self.progress.files_unchanged.fetch_add(1, Relaxed);
             } else {
                 self.progress.files_total.fetch_add(1, Relaxed);
@@ -1189,7 +1190,7 @@ impl Planner<'_> {
     ) {
         if published.is_some() && follower.destination == published {
             self.progress.files_unchanged.fetch_add(1, Relaxed);
-            self.dry_run_changes.linked_matches += 1;
+            self.progress.linked_matches.fetch_add(1, Relaxed);
         } else {
             self.note_directory_change(&follower.dst, true);
             self.progress.files_total.fetch_add(1, Relaxed);
