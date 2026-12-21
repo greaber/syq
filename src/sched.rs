@@ -1520,10 +1520,6 @@ impl Sched {
         self.initial_range_workers.store(workers, Relaxed);
     }
 
-    pub fn has_parallel_initial_ranges(&self) -> bool {
-        self.initial_range_workers.load(Relaxed) > 1
-    }
-
     pub fn request_direct_fallback(&self) {
         let workers = self.direct_fallback_workers.load(Relaxed);
         if workers > 0 {

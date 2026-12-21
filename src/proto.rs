@@ -1341,8 +1341,9 @@ pub enum WireRequest<Data> {
     /// whether donor discovery deferred creation to SeedBasis. A
     /// false `create_if_missing` lets content-identical final files complete
     /// without ever allocating a sidecar.
-    /// `mode` and `flags` are the publication's mode and metadata flags, a
-    /// proposal under `flags::RECEIVER_MODE`. The receiver creates an
+    /// `mode` and `flags` describe the publication mode, a proposal under
+    /// `flags::RECEIVER_MODE`. Omitting both mode flags requests a private
+    /// sidecar until Finalize supplies the mode. The receiver creates an
     /// `--inplace` file and a sidecar from them, the sidecar private while
     /// `acl` says an ACL will follow.
     /// `scanned` is what the sender's scan found at `path`.

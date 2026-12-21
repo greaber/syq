@@ -810,22 +810,6 @@ impl Worker {
             && matches!(job.target_condition, TargetCondition::Any)
             && !self.inspects_destination(job)
             && self.automatic_remote_batches()
-            && !self.prefer_reserved_upload_ranges()
-    }
-
-    // A streamed patch can share other files but cannot share this file.
-    // For a lone fresh SSH upload we already paid for the extra channel.
-    // Use its window on long round trips, keeping the cheaper patch on
-    // nearby links. The control measurement excludes login and setup.
-    fn prefer_reserved_upload_ranges(&self) -> bool {
-        !self.opts.src_remote
-            && self.sched.has_parallel_initial_ranges()
-            && self
-                .opts
-                .ssh_channels
-                .setup
-                .get()
-                .is_some_and(|&rtt| rtt >= std::time::Duration::from_millis(100))
     }
 
     /// These uploads have a synchronous local reader, so waiting for
@@ -949,7 +933,9 @@ impl Worker {
                 TargetCondition::Any | TargetCondition::Matches { .. }
             )
             && !self.inspects_destination(j)
-            && jobs.destination(idx).map_or_else(|| self.streams_new_file(j), |existing| {
+            && jobs.destination(idx).map_or_else(|| {
+                self.streams_new_file(j) && !self.opts.ssh_channels.split_new_upload.load(Relaxed)
+            }, |existing| {
                 // An in-place file is written whether or not it is worth
                 // comparing first. On the same host without block reuse,
                 // the per-file path copies it in the kernel.
@@ -2798,13 +2784,25 @@ impl Worker {
         // The receiver creates an in-place file in its final mode and a
         // sidecar in its staged mode, the final bits, unless a group change
         // or an ACL keeps either private until finalize.
+        let mut flags = self.publication_flags(job);
+        if self.opts.ssh_channels.split_new_upload.load(Relaxed)
+            && job.dst_entry.is_none()
+            && !self.opts.snapshots.enabled()
+            && !self.opts.has_expected_for(job)
+            && self.streams_new_file(job)
+        {
+            // Keep the streamed patch's owner-only stage. With no mode
+            // requested, Prepare creates it privately. Finalize still
+            // receives the full publication flags and source mode.
+            flags &= !(flags::MODE | flags::RECEIVER_MODE);
+        }
         let sent = self.dst.call(Request::Prepare {
             path: job.dst(),
             size: job.entry.size,
             inplace: job.inplace,
             copy_id: self.copy_id(),
             mode: self.create_mode(job),
-            flags: self.publication_flags(job),
+            flags,
             acl: crate::fsops::has_acl(job.entry.inode_metadata.as_deref()),
             scanned: job.scanned,
             attempt: job.attempt,
