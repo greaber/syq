@@ -810,6 +810,22 @@ impl Worker {
             && matches!(job.target_condition, TargetCondition::Any)
             && !self.inspects_destination(job)
             && self.automatic_remote_batches()
+            && !self.prefer_reserved_upload_ranges()
+    }
+
+    // A streamed patch can share other files but cannot share this file.
+    // For a lone fresh SSH upload we already paid for the extra channel.
+    // Use its window on long round trips, keeping the cheaper patch on
+    // nearby links. The control measurement excludes login and setup.
+    fn prefer_reserved_upload_ranges(&self) -> bool {
+        !self.opts.src_remote
+            && self.sched.has_parallel_initial_ranges()
+            && self
+                .opts
+                .ssh_channels
+                .setup
+                .get()
+                .is_some_and(|&rtt| rtt >= std::time::Duration::from_millis(100))
     }
 
     /// These uploads have a synchronous local reader, so waiting for

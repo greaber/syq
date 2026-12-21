@@ -3310,6 +3310,48 @@ fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
 }
 
 #[test]
+fn delayed_ssh_upload_uses_its_reserved_ranges_instead_of_one_patch() {
+    use std::time::Duration;
+
+    for (upload, reserved, delay_ms, patch) in [
+        (true, 2, Some(222), false),
+        (true, 2, Some(1), true),
+        (true, 2, None, true),
+        (true, 1, Some(222), true),
+        (true, 0, Some(222), true), // No reservation for TCP or a tree.
+        (false, 2, Some(222), true),
+    ] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        let idx = sched.push_file(pipeline_job(b"file", 64 << 20));
+        sched.scan_done();
+        sched.reserve_initial_ranges(reserved);
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.block = sched.block;
+        opts.src_remote = !upload;
+        opts.dst_remote = upload;
+        if let Some(ms) = delay_ms {
+            opts.ssh_channels
+                .setup
+                .set(Duration::from_millis(ms))
+                .unwrap();
+        }
+        assert!(matches!(sched.next(), Item::File(0)));
+        assert_eq!(worker.compare_candidate(idx), patch);
+        assert!(!worker.fast_eligible(idx));
+        if !patch {
+            let first = sched.ranges_ready(idx, vec![(0, 64 << 20)]).unwrap();
+            assert_eq!(first.lock().unwrap().end, 32 << 20);
+            let Item::Range(second) = sched.next() else {
+                panic!("second worker must have data ready")
+            };
+            let second = second.lock().unwrap();
+            assert_eq!((second.pos, second.end), (32 << 20, 64 << 20));
+        }
+    }
+}
+
+#[test]
 fn fresh_download_leaves_large_jobs_for_the_next_worker() {
     use std::os::unix::fs::MetadataExt;
     for (remote_source, remote_target, existing, expected) in [
