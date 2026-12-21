@@ -368,6 +368,71 @@ async fn slow_read_recovery_preserves_contents_and_identity() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree() {
+    let size = SIZE - 13;
+    let bytes = data_sized(size);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let connector = Responses {
+        size,
+        fault: "ok",
+        requests: requests.clone(),
+    };
+    let mut engine = super::buffer_tests::planning_engine(&["--s3-retries", "1"]);
+    engine.client = Client::from_conf(
+        aws_sdk_s3::config::Builder::new()
+            .behavior_version_latest()
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "test", "test", None, None, "fixture",
+            ))
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+            .http_client(http_client_fn(move |_, _| {
+                SharedHttpConnector::new(connector.clone())
+            }))
+            .build(),
+    );
+    let object = Object {
+        key: "object".into(),
+        size: size as u64,
+        etag: "\"fixture-v1\"".into(),
+        version: None,
+        metadata: None,
+        checksums: Default::default(),
+        mtime: 0,
+    };
+    // Truncate the first response after crossing the recovery boundary.
+    let part = SIZE / 2;
+    let initial = ByteStream::from(vec![b'x'; part + 1]);
+    let mut chunks = Vec::new();
+    let mut tree = subtrees::Part::new(0, object.size);
+    let algorithm = HashAlgorithm::Blake3;
+    let (first, second) = engine
+        .download_fast_range_into(
+            &object,
+            DownloadSink::Memory(&mut chunks),
+            0,
+            object.size,
+            Some(initial),
+            None,
+            Some((algorithm, part as u64)),
+            Some(&mut tree),
+        )
+        .await
+        .unwrap();
+    assert_eq!(requests.lock().unwrap()[0].0, 0);
+    assert_eq!(chunks.concat(), bytes);
+    assert_eq!(first, Digest::hash_bytes(algorithm, &bytes[..part]).value);
+    assert_eq!(
+        second.unwrap(),
+        Digest::hash_bytes(algorithm, &bytes[part..]).value
+    );
+    assert_eq!(
+        subtrees::merge(&tree.finish(), object.size),
+        algorithm.hash(&bytes)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn memory_sink_transport_retry_clears_flushed_batches() {
     // 20 fragments of 4 KiB (80 KiB <= 128 KiB inline limit) flush at least one
     // 16-slice batch into DownloadSink::Memory before the transport error hits.

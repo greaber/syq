@@ -2865,6 +2865,7 @@ impl Engine {
             return Ok(None);
         }
         let part_size = self.part_size(job.size);
+        let range_size = self.download_range_size(job.size, part_size);
         let expected_hash = job.mapping.as_ref().and_then(|m| m.expected_hash.as_ref());
         let requires_regular_file = expected_hash.is_some();
         let expected_hash = expected_hash.filter(|_| !self.args.dry_run);
@@ -2961,7 +2962,9 @@ impl Engine {
                             .as_ref()
                             .and_then(|object| object.version.clone()),
                     )
-                    .set_range((job.size > part_size).then(|| format!("bytes=0-{}", part_size - 1)))
+                    .set_range(
+                        (job.size > range_size).then(|| format!("bytes=0-{}", range_size - 1)),
+                    )
                     .send()
                     .await
                     .map_err(client::get_error)?,
@@ -2975,7 +2978,8 @@ impl Engine {
                     .as_deref()
                     .and_then(|object| object.version.as_deref())
             });
-            let object = client::from_get(&job.key, job.size, part_size, expected_version, output)?;
+            let object =
+                client::from_get(&job.key, job.size, range_size, expected_version, output)?;
             if let Some(known) = job.source_object.as_deref() {
                 anyhow::ensure!(
                     object.etag == known.etag && object.size == known.size,
@@ -3343,7 +3347,7 @@ impl Engine {
         // the new one holds its parts: a failure in between leaves the
         // earlier run's progress for the next.
         let (mut record, file) =
-            self.new_download_state(root, &job.path, &object, &state, donor.is_none())?;
+            self.new_download_state(root, &job.path, &object, part_size, &state, donor.is_none())?;
         let mut seeded = std::collections::BTreeSet::new();
         // The earlier partial's bytes go only into a partial no one else
         // can read them in, as they could not there (`fsops::SeedAccess`);
@@ -3419,6 +3423,13 @@ impl Engine {
         };
         let range_algorithm = record.hash_algorithm;
         let reused_partial = !record.parts.is_empty();
+        // Fetch only missing parts on resume, even when just one half of
+        // a larger GET survived. Recovery precludes an initial GET above.
+        let range_size = if reused_partial {
+            part_size
+        } else {
+            range_size
+        };
         struct DownloadRecord {
             state: DownloadState,
             saved: tokio::time::Instant,
@@ -3435,7 +3446,7 @@ impl Engine {
         tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size)).await??;
         let digests = self.download_digests(&metadata, expected_hash);
         let stream_blake3 = !reused_partial
-            && object.size > part_size
+            && object.size > range_size
             && part_size.is_multiple_of(blake3::CHUNK_LEN as u64)
             && digests
                 .iter()
@@ -3454,7 +3465,7 @@ impl Engine {
         let parts = object.size.div_ceil(part_size);
         let _interval = self.progress.copying_interval();
         let failed = std::sync::atomic::AtomicBool::new(false);
-        let copied = stream::iter(0..parts)
+        let copied = stream::iter((0..parts).step_by((range_size / part_size) as usize))
             .take_while(|_| std::future::ready(!failed.load(Relaxed)))
             .map(|index| {
                 let output = output.clone();
@@ -3472,7 +3483,7 @@ impl Engine {
                 let seeded = seeded.contains(&index);
                 async move {
                     let offset = index * part_size;
-                    let length = part_size.min(object.size - offset);
+                    let length = range_size.min(object.size - offset);
                     if seeded {
                         self.progress.bytes_unchanged.fetch_add(length, Relaxed);
                         return Ok::<_, anyhow::Error>((index, None));
@@ -3492,22 +3503,22 @@ impl Engine {
                     let parallel = output.parallel_ranges();
                     let range = async move {
                         let mut tree = stream_blake3.then(|| subtrees::Part::new(offset, length));
-                        let hash = engine
-                            .download_fast_range(
+                        let hashes = engine
+                            .download_fast_range_into(
                                 &object,
-                                &output,
+                                fast::DownloadSink::Writer(&output),
                                 offset,
                                 length,
                                 initial,
                                 slot,
-                                Some(range_algorithm),
+                                Some((range_algorithm, part_size)),
                                 tree.as_mut(),
                             )
                             .await?;
                         output.flush().await?;
-                        Ok::<_, anyhow::Error>((hash, tree.map(subtrees::Part::finish)))
+                        Ok::<_, anyhow::Error>((hashes, tree.map(subtrees::Part::finish)))
                     };
-                    let (hash, pieces) = if parallel {
+                    let ((hash, second), pieces) = if parallel {
                         // Dropping a JoinHandle detaches the range. A JoinSet
                         // aborts it if the enclosing download is cancelled.
                         let mut task = tokio::task::JoinSet::new();
@@ -3518,6 +3529,9 @@ impl Engine {
                     };
                     let mut record = record.lock().await;
                     record.state.parts.insert(index, hash);
+                    if let Some(hash) = second {
+                        record.state.parts.insert(index + 1, hash);
+                    }
                     record.dirty = true;
                     // The record grows with each part. Saving at most once a
                     // second bounds its rewrites; an unsaved part only
@@ -3741,10 +3755,11 @@ impl Engine {
                     object.size,
                     initial,
                     initial_slot,
-                    algorithm,
+                    algorithm.map(|algorithm| (algorithm, object.size)),
                     None,
                 )
                 .await?
+                .0
             };
             if digests
                 .first()
@@ -3862,6 +3877,7 @@ impl Engine {
         root: &Root,
         path: &str,
         object: &Object,
+        part_size: u64,
         state: &State,
         save: bool,
     ) -> Result<(DownloadState, File)> {
@@ -3878,7 +3894,7 @@ impl Engine {
             etag: object.etag.clone(),
             version: object.version.clone(),
             size: object.size,
-            part_size: self.part_size(object.size),
+            part_size,
             partial,
             dev: m.dev(),
             ino: m.ino(),
