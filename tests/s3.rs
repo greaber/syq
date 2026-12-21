@@ -4963,6 +4963,12 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(server.requests.load(Ordering::Relaxed), requests, "{fault}");
+        if fault == "remove-outside" {
+            assert!(output_text(&output).contains("Removed 0 entries, 0 paths missing, 1 error\n"));
+        }
+        if fault == "remove-mixed" {
+            assert!(output_text(&output).contains("Removed 1 entry, 0 paths missing, 2 errors\n"));
+        }
         let records = std::fs::read_to_string(temp.path().join("results.ndjson")).unwrap();
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../schemas/automation.schema.json")).unwrap();
@@ -4995,7 +5001,7 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
             assert_eq!(marker["attempts"], 0);
             assert_eq!(marker["retryable"], "unknown");
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("S3 removal preserved 1 delete markers"));
+            assert!(stderr.contains("S3 removal preserved 1 delete marker because"));
             assert!(!stderr.contains("delete marker preserved because"));
             assert_eq!(marker["disposition"], "failed");
             assert!(marker["message"].as_str().unwrap().contains("preserved"));
@@ -5502,7 +5508,7 @@ fn s3_remove_batches_are_concurrent_and_preserve_markers_after_late_failure() {
             assert_eq!(marker["attempts"], 0);
             assert_eq!(marker["retryable"], "unknown");
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("S3 removal preserved 1 delete markers"));
+            assert!(stderr.contains("S3 removal preserved 1 delete marker because"));
             assert!(!stderr.contains("delete marker preserved because"));
         }
     }

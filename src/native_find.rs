@@ -223,7 +223,8 @@ impl Printer {
                 } else {
                     record.mtime
                 };
-                write!(out, "{:<7} {size:>9} {}  ", record.kind, utc(time))?;
+                let time = utc(time, self.format == Format::TerminalLong);
+                write!(out, "{:<7} {size:>9} {time}  ", record.kind)?;
                 self.write_name(out, record.path)?;
                 if let Some(target) = record.link_target {
                     out.write_all(b" -> ")?;
@@ -295,21 +296,22 @@ fn utf8<'a>(bytes: &'a [u8], what: &str) -> Result<&'a str> {
     })
 }
 
-/// `YYYY-MM-DD HH:MM:SS` in UTC, or `-`.
-fn utc(seconds: Option<i64>) -> String {
+/// Label UTC on terminals, keeping the original column widths in pipes.
+fn utc(seconds: Option<i64>, terminal: bool) -> String {
     seconds
         .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
         .map_or_else(
-            || format!("{:<19}", "-"),
+            || format!("{:<width$}", "-", width = if terminal { 23 } else { 19 }),
             |time| {
                 format!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}{}",
                     time.year(),
                     u8::from(time.month()),
                     time.day(),
                     time.hour(),
                     time.minute(),
-                    time.second()
+                    time.second(),
+                    if terminal { " UTC" } else { "" }
                 )
             },
         )

@@ -317,6 +317,48 @@ fn json_long_and_null_formats() {
 }
 
 #[test]
+fn long_listings_label_real_timestamps_only_on_terminals() {
+    let record = Record {
+        path: b"name",
+        kind: "file",
+        size: Some(1),
+        mtime: Some(0),
+        s3_last_modified: Some(1),
+        ..Record::default()
+    };
+    let line = |format, s3, record: &Record| {
+        let printer = Printer {
+            format,
+            fields: Vec::new(),
+            s3,
+        };
+        let mut out = Vec::new();
+        printer.write(&mut out, record).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    assert_eq!(
+        line(Format::Long, false, &record),
+        "file          1 B 1970-01-01 00:00:00  name\n"
+    );
+    assert_eq!(
+        line(Format::TerminalLong, false, &record),
+        "file          1 B 1970-01-01 00:00:00 UTC  name\n"
+    );
+    let s3 = line(Format::TerminalLong, true, &record);
+    assert!(s3.ends_with("1970-01-01 00:00:01 UTC  name\n"));
+    let missing = line(
+        Format::TerminalLong,
+        true,
+        &Record {
+            s3_last_modified: None,
+            ..record
+        },
+    );
+    assert!(!missing.contains("UTC"));
+    assert_eq!(missing.find("name"), s3.find("name"));
+}
+
+#[test]
 fn terminal_listings_escape_each_path_and_link_target_before_framing() {
     let temp = crate::test_support::tempdir().unwrap();
     std::os::unix::fs::symlink("target\tname", temp.path().join("two\nlines")).unwrap();

@@ -814,13 +814,7 @@ fn management_candidates(
             return Ok(values);
         }
         if current.starts_with(b"-") {
-            return Ok(option_candidates(&meta, current)
-                .into_iter()
-                .filter(|candidate| {
-                    option_arg(&meta, &candidate.value)
-                        .is_some_and(|arg| context.allowed(command, &meta, arg))
-                })
-                .collect());
+            return Ok(option_candidates(command, &meta, &context, current));
         }
     }
     if context.positional_count != 0
@@ -942,26 +936,30 @@ struct CompletionDirectory {
 #[derive(Default)]
 struct CompletionContext<'a> {
     options: Vec<Vec<u8>>,
-    present: HashSet<String>,
+    // Completed options only. An option waiting for its first value still
+    // needs that value completed, unless an earlier occurrence forbids it.
+    present: HashSet<&'a str>,
     pending: Option<(&'a clap::Arg, usize)>,
     positional_count: usize,
     selector_count: usize,
+    source_prefix: bool,
+    http_source: bool,
     terminated: bool,
 }
 
 fn option_arg<'a>(meta: &'a clap::Command, name: &[u8]) -> Option<&'a clap::Arg> {
-    meta.get_arguments().find(|arg| {
-        arg.get_long()
-            .is_some_and(|long| name == format!("--{long}").as_bytes())
-            || arg
-                .get_all_aliases()
-                .unwrap_or_default()
-                .iter()
-                .any(|alias| name == format!("--{alias}").as_bytes())
-            || arg
-                .get_short()
-                .is_some_and(|short| name == format!("-{short}").as_bytes())
-    })
+    if let Some(long) = name.strip_prefix(b"--") {
+        meta.get_arguments().find(|arg| {
+            arg.get_long().is_some_and(|name| name.as_bytes() == long)
+                || arg
+                    .get_all_aliases()
+                    .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_bytes() == long))
+        })
+    } else {
+        let [b'-', short] = name else { return None };
+        meta.get_arguments()
+            .find(|arg| arg.get_short() == Some(char::from(*short)))
+    }
 }
 
 fn option_name(arg: &clap::Arg) -> Vec<u8> {
@@ -977,13 +975,25 @@ fn selector_id(id: &str) -> bool {
         || crate::cli::source_selector(id).is_some_and(|selector| selector.option.is_some())
 }
 
+fn is_http_url(value: &[u8]) -> bool {
+    value
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || value
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+}
+
 impl<'a> CompletionContext<'a> {
     fn value(&mut self, arg: &'a clap::Arg, value: &[u8], count: usize) {
+        self.present.insert(arg.get_id().as_str());
         let mut encoded = option_name(arg);
         encoded.push(b'=');
         encoded.extend_from_slice(value);
         self.options.push(encoded);
-        self.selector_count += usize::from(selector_id(arg.get_id().as_str()));
+        let selector = selector_id(arg.get_id().as_str());
+        self.selector_count += usize::from(selector);
+        self.http_source |= (selector || arg.get_id() == "from") && is_http_url(value);
         let max = arg.get_num_args().map_or(1, |range| range.max_values());
         self.pending = (count < max).then_some((arg, count));
     }
@@ -1033,11 +1043,11 @@ impl<'a> CompletionContext<'a> {
                 if !word.starts_with(b"-") || word == b"-" {
                     context.positional_count += 1;
                     context.selector_count += 1;
+                    context.http_source |= is_http_url(word);
                 }
                 continue;
             }
             for (arg, value) in parsed {
-                context.present.insert(arg.get_id().to_string());
                 if let Some(value) = value {
                     context.value(arg, value, 1);
                     // Like clap, an attached value is the option's only one,
@@ -1046,6 +1056,7 @@ impl<'a> CompletionContext<'a> {
                 } else if arg.get_action().takes_values() {
                     context.pending = Some((arg, 0));
                 } else {
+                    context.present.insert(arg.get_id().as_str());
                     context.options.push(option_name(arg));
                 }
             }
@@ -1055,12 +1066,21 @@ impl<'a> CompletionContext<'a> {
 
     fn allowed(&self, command: &str, meta: &clap::Command, arg: &clap::Arg) -> bool {
         let id = arg.get_id().as_str();
+        if self.present.contains(id)
+            && !matches!(
+                arg.get_action(),
+                clap::ArgAction::Append | clap::ArgAction::Count
+            )
+            && !meta.is_args_override_self()
+        {
+            return false;
+        }
         if meta.get_groups().any(|group| {
-            !group.clone().is_multiple()
-                && group.get_args().any(|member| member == arg.get_id())
+            group.get_args().any(|member| member == arg.get_id())
                 && group
                     .get_args()
                     .any(|member| member != arg.get_id() && self.present.contains(member.as_str()))
+                && !group.clone().is_multiple()
         }) {
             return false;
         }
@@ -1076,22 +1096,35 @@ impl<'a> CompletionContext<'a> {
         }) {
             return false;
         }
+        if command == "cp" && self.http_source {
+            // HTTP selects a single file and only supports local placement.
+            return crate::cli::placement_option(id).is_some()
+                || matches!(
+                    id,
+                    "dry_run"
+                        | "quiet"
+                        | "no_progress"
+                        | "verbose"
+                        | "if_exists"
+                        | "existing"
+                        | "follow_dst"
+                        | "help"
+                        | "help_all"
+                        | "version"
+                );
+        }
         if matches!(command, "cp" | "mv") {
-            if self.destination_started() && native_copy_source_option(&option_name(arg)) {
-                return false;
-            }
-            if (self.present.contains("mapping") && selector_id(id))
-                || (id == "mapping" && self.selector_count > 0)
-            {
-                return false;
-            }
+            return self.copy_option_allowed(id);
+        }
+        if command == "diff"
+            && self.selector_count >= 2
+            && matches!(id, "into" | "as_path" | "srcs_in")
+        {
+            return false;
         }
         if command == "map" {
             if self.present.contains("srcs_in") && (selector_id(id) || id == "as") {
-                // The first pending value still needs completion.
-                if !(id == "srcs_in" && self.selector_count == 0) {
-                    return false;
-                }
+                return false;
             }
             if id == "srcs_in" && (self.selector_count > 0 || self.present.contains("as")) {
                 return false;
@@ -1106,15 +1139,68 @@ impl<'a> CompletionContext<'a> {
         true
     }
 
+    // Beyond clap's conflicts, source order and selection constrain placement.
+    fn copy_option_allowed(&self, id: &str) -> bool {
+        if self.destination_started()
+            && (selector_id(id) || matches!(id, "from" | "cwd" | "root" | "mapping"))
+        {
+            return false;
+        }
+        if (self.present.contains("mapping") && selector_id(id))
+            || (matches!(id, "mapping" | "src_fd") && self.selector_count > 0)
+            || (self.source_prefix && matches!(id, "cwd" | "root" | "srcs_in"))
+        {
+            return false;
+        }
+        let stream = self.present.contains("src_fd") || self.present.contains("as_fd");
+        if stream
+            && matches!(
+                id,
+                "compare" | "ignore" | "ignore_from" | "prune" | "prune_before" | "max_delete"
+            )
+        {
+            return false;
+        }
+        let contents =
+            self.present.contains("srcs_in") || (self.source_prefix && self.selector_count == 0);
+        let exact = self.selector_count <= 1 && !contents && !self.present.contains("mapping");
+        if let Some(placement) = crate::cli::placement_option(id) {
+            return if placement.directories_only() {
+                !self.present.contains("src_fd")
+            } else {
+                exact
+            };
+        }
+        if id == "as_fd" {
+            return exact
+                && !self.present.contains("src_dir")
+                && !self.present.contains("src_dirs");
+        }
+        true
+    }
+
+    fn storage_path(&self, option: &[u8]) -> bool {
+        find_option_value(&self.options, option)
+            .filter(|text| crate::s3::prefix::is_storage(text))
+            .is_some_and(|text| {
+                crate::s3::prefix::Endpoint::parse(text)
+                    .is_ok_and(|endpoint| endpoint.path.is_some())
+            })
+    }
+
     fn destination_started(&self) -> bool {
         self.present.iter().any(|id| crate::cli::destination_id(id))
+            || self
+                .pending
+                .is_some_and(|(arg, _)| crate::cli::destination_id(arg.get_id().as_str()))
     }
 
     fn sources_allowed(&self, command: &str) -> bool {
-        !(matches!(command, "cp" | "mv")
-            && (self.destination_started()
-                || self.present.contains("mapping")
-                || self.present.contains("src_fd"))
+        !(command == "cp" && self.http_source
+            || matches!(command, "cp" | "mv")
+                && (self.destination_started()
+                    || self.present.contains("mapping")
+                    || self.present.contains("src_fd"))
             || command == "map"
                 && (self.present.contains("srcs_in")
                     || self.present.contains("as") && self.selector_count >= 1))
@@ -1158,7 +1244,15 @@ fn filesystem_command_candidates(
     let mut meta = crate::cli::command_for_completion(command)
         .ok_or_else(|| anyhow!("missing completion metadata for {command}"))?;
     meta.build();
-    let context = CompletionContext::scan(&meta, args);
+    let mut context = CompletionContext::scan(&meta, args);
+    if matches!(command, "cp" | "mv" | "diff") {
+        // A bucket path in --to implies --into. With no other selectors a
+        // bucket path in --from selects contents, otherwise it sets the base.
+        if context.storage_path(b"--to") {
+            context.present.insert("into");
+        }
+        context.source_prefix = context.storage_path(b"--from");
+    }
     if !context.terminated {
         if let Some((arg, _)) = context.pending {
             if arg.is_allow_hyphen_values_set() || !current.starts_with(b"-") {
@@ -1175,13 +1269,7 @@ fn filesystem_command_candidates(
             return Ok(values);
         }
         if current.starts_with(b"-") {
-            return Ok(option_candidates(&meta, current)
-                .into_iter()
-                .filter(|candidate| {
-                    option_arg(&meta, &candidate.value)
-                        .is_some_and(|arg| context.allowed(command, &meta, arg))
-                })
-                .collect());
+            return Ok(option_candidates(command, &meta, &context, current));
         }
     }
     match command {
@@ -1266,14 +1354,6 @@ fn directories_only_id(id: &str) -> bool {
         || crate::cli::source_selector(id).is_some_and(crate::cli::SourceSelector::directories_only)
         || crate::cli::placement_option(id)
             .is_some_and(crate::cli::PlacementOption::directories_only)
-}
-
-fn native_copy_source_option(option: &[u8]) -> bool {
-    let option = option.split(|byte| *byte == b'=').next().unwrap_or(option);
-    matches!(
-        option,
-        b"--from" | b"--src-fd" | b"-C" | b"--cwd" | b"--root" | b"--mapping"
-    ) || crate::cli::source_selector_option(option)
 }
 
 fn split_inline_option(current: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -1474,25 +1554,83 @@ fn complete_value(
     }
 }
 
-fn option_candidates(command: &clap::Command, current: &[u8]) -> Vec<Candidate> {
+// Keep the initial copy menu short, with placement first. As soon as
+// someone types a name, search every public option, including advanced ones.
+const COPY_MENU: &[&str] = &[
+    "into",
+    "as",
+    "to",
+    "from",
+    "srcs_in",
+    "cwd",
+    "dry_run",
+    "verbose",
+    "compare",
+    "if_exists",
+    "ignore",
+    "prune",
+    "max_delete",
+    "help_all",
+];
+
+fn option_candidates(
+    command: &str,
+    meta: &clap::Command,
+    context: &CompletionContext<'_>,
+    current: &[u8],
+) -> Vec<Candidate> {
+    let copy = matches!(command, "cp" | "mv");
+    let menu = copy && matches!(current, b"-" | b"--");
+    let has_sources = context.selector_count > 0
+        || context.source_prefix
+        || context.http_source
+        || context.present.contains("mapping");
     let mut values = Vec::new();
-    for argument in command.get_arguments() {
-        if argument.is_hide_set() {
+    for arg in meta.get_arguments() {
+        if arg.is_hide_set() || arg.is_positional() {
             continue;
         }
-        if let Some(short) = argument.get_short() {
-            values.push(format!("-{short}"));
+        let id = arg.get_id().as_str();
+        let rank = if copy {
+            COPY_MENU.iter().position(|name| *name == id)
+        } else {
+            None
+        };
+        if menu
+            && ((!has_sources && crate::cli::destination_id(id))
+                || (id == "prune" && context.present.contains("prune_before"))
+                || (id == "max_delete"
+                    && !context.present.contains("prune")
+                    && !context.present.contains("prune_before")))
+        {
+            continue;
         }
-        if let Some(long) = argument.get_long() {
-            values.push(format!("--{long}"));
+        let short = arg.get_short().map(|name| format!("-{name}"));
+        let long = arg
+            .get_long()
+            .filter(|_| !menu || rank.is_some())
+            .map(|name| format!("--{name}"));
+        for name in short.into_iter().chain(long) {
+            if name.as_bytes().starts_with(current) && context.allowed(command, meta, arg) {
+                values.push((rank.unwrap_or(usize::MAX), name));
+            }
         }
     }
-    values.sort();
-    values.dedup();
+    values.sort_unstable();
+    // Complete the everyday placement directly (e.g. --int -> --into).
+    // --inte and --into- still reach the integrity and existence options.
+    if copy
+        && !menu
+        && values
+            .first()
+            .is_some_and(|(_, name)| matches!(name.as_str(), "--into" | "--as"))
+        && values.get(1).is_some_and(|(rank, _)| *rank == usize::MAX)
+    {
+        values.truncate(1);
+    }
     values
         .into_iter()
-        .filter(|value| value.as_bytes().starts_with(current))
-        .map(|value| Candidate::text(value.into_bytes()))
+        .map(|(_, name)| Candidate::text(name.into_bytes()))
         .collect()
 }
 
