@@ -1,21 +1,27 @@
 # Use rsync-style commands
 
 `syq rsync` accepts familiar rsync flags and source and destination syntax,
-and copies with syq. It supports local copies, SSH pushes, and SSH pulls:
+and copies with syq. Preview a local copy with `-n`, then leave it off
+to copy.
 
 ```sh
-syq rsync -av project/ backup/project/
-syq rsync -av project/ server:backup/project/
-syq rsync -av server:project/ backup/project/
+syq rsync -avhn project/ backup/project/
 ```
 
-`-a` selects archive mode; `-v` lists files. A trailing slash on the source
-copies the directory's contents. Without it, the directory itself is copied.
+`-a` selects archive mode, `-v` lists files and `-h` shows readable sizes.
+Use `--help` for help. A trailing slash on the source copies the directory's
+contents. Without it, the directory itself is copied.
 
-Add `-n` to preview a copy without changing source or destination files:
+To send those contents to an SSH server, name it on the destination side.
 
 ```sh
-syq rsync -avn project/ server:backup/project/
+syq rsync -avhn project/ server:backup/project/
+```
+
+To fetch them, name it on the source side.
+
+```sh
+syq rsync -avhn server:backup/project/ restore/project/
 ```
 
 Remote copies run syq on the server, which it installs automatically over

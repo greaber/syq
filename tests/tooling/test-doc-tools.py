@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Test the command-reference generator and the documentation link checker."""
+"""Test the command-reference generator, documentation links and copy examples."""
 from support import ROOT
 
 import importlib.util
 from pathlib import Path
+import shlex
 import tempfile
 import unittest
 
@@ -56,6 +57,27 @@ class LinkChecker(unittest.TestCase):
             page.write_text("# Page\n\n{{#include ../sdk/API.md:part}}\n")
             anchors = check_doc_links.anchors(check_doc_links.expand_includes(page, page.read_text()))
             self.assertEqual(anchors, {"page", "inside"})
+
+
+class CopyExamples(unittest.TestCase):
+    def test_copy_buttons_keep_alternatives_separate(self):
+        # mdBook's Copy button puts the entire fenced block on the clipboard.
+        for page in ("index.md", "copy-files.md"):
+            for block in check_doc_links.FENCE.findall((ROOT / "docs" / page).read_text()):
+                code = block.split("\n", 1)[-1].removesuffix("```")
+                if "syq cp " not in code:
+                    continue
+                if page != "index.md" and "--prune" not in code and "--ignore" not in code:
+                    continue
+                with self.subTest(page=page, code=code):
+                    args = shlex.split(code, comments=True)
+                    self.assertEqual(args.count("syq"), 1)
+                    if page != "index.md" or "--to" in args:
+                        self.assertTrue({"-nv", "-vn", "-n", "--dry-run"}.intersection(args))
+                    if "--ignore-from" in args and "--srcs-in" in args:
+                        source = args[args.index("--srcs-in") + 1]
+                        rules = args[args.index("--ignore-from") + 1]
+                        self.assertEqual(rules, f"{source}/.gitignore")
 
 
 if __name__ == "__main__":

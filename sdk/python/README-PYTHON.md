@@ -55,10 +55,15 @@ options.
 
 ## Copy over SSH
 
-Use `to` for an SSH destination and `from_` for an SSH source:
+Use `to` for an SSH destination.
 
 ```python
 syq.cp("data", to="user@server", into="/backup")
+```
+
+Use `from_` for an SSH source.
+
+```python
 syq.cp("report.csv", from_="user@server", cwd="/exports", into="downloads")
 ```
 
@@ -77,8 +82,10 @@ print(preview.files_transferred, preview.bytes_transferred)
 
 ## Mirror a directory
 
-`prune=True` also removes destination entries the source does not have. Here
-`staging` must already exist, and `max_delete` caps the deletions:
+`prune=True` removes extra entries anywhere under `staging` after a
+successful copy. Here `staging` must already exist. Preview first, then
+omit `dry_run=True` to copy. If more than 100 deletions are planned,
+syq blocks all of them, even if some files have already been updated.
 
 ```python
 result = syq.cp(
@@ -86,7 +93,9 @@ result = syq.cp(
     into_existing="staging",
     prune=True,
     max_delete=100,
+    dry_run=True,
 )
+print(result.deletions_planned)
 ```
 
 ## Filter with expressions
@@ -106,10 +115,11 @@ for the fields and operators.
 ## Remove files
 
 ```python
-result = syq.rm(src_dir="old-output", root="/srv/jobs")
-print(result.entries_removed, result.selectors_missing)
+result = syq.rm(src_dir="old-output", root="/srv/jobs", dry_run=True)
+print(result.entries_planned, result.selectors_missing)
 ```
 
+Omit `dry_run=True` to delete the selected tree.
 Positional paths and `src` refuse directories; use `src_dir` to remove a tree
 or `srcs_in` to empty it. `root` keeps removal inside that directory. Pass
 `on="server"` or `on="s3://bucket"` to remove files elsewhere; see
@@ -136,14 +146,19 @@ for `FindEntry` fields.
 
 ## Handle failures
 
-A failed copy or removal raises `SyqOperationError` with its typed result:
+A failed copy or removal can raise `SyqOperationError`. For example, after
+the first copy above, refuse any existing files. The exception might say
+only `syq partial with status 23`. Read `.stderr` for the path and reason
+(the last 8 KiB of diagnostics) and `.result` for the status and counts.
 
 ```python
+import syq
+
 try:
-    result = syq.cp("data", into="backup")
+    result = syq.cp("data", into="backup", if_exists="error")
 except syq.SyqOperationError as error:
-    print(error.result.status, error.result.errors)
     print(error.stderr.decode(errors="replace"))
+    print(error.result.status, error.result.exit_code, error.result.errors)
 ```
 
 Pass `check=False` to get unsuccessful results back instead. Catch

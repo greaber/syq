@@ -8,9 +8,29 @@ directory or bucket prefix. Use `--follow` to resolve symlinks in the paths
 you give; symlinks found inside a tree are recorded by target. Restricted
 helper endpoints reject listing.
 
+Start beside `photos` so the new manifest is outside the directory it
+describes. Omitting `photos` would select the current directory and syq
+would refuse to write the manifest inside it.
+
 ```sh
-syq manifest create photos.ndjson /archive/photos
+syq manifest create photos.ndjson photos
+```
+
+Check the tree later. A match prints nothing and exits with status 0.
+
+```sh
+syq manifest verify photos.ndjson photos
+```
+
+To check a copy on an SSH server instead, name its location.
+
+```sh
 syq manifest verify photos.ndjson --on nas /backup/photos
+```
+
+For a bucket, use `--compare rehash` to read the current object bytes.
+
+```sh
 syq manifest verify photos.ndjson --on r2://archive/photos --compare rehash
 ```
 

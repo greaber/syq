@@ -4,14 +4,19 @@ List the entries directly in a directory, on this machine, on an SSH server,
 or in an S3 bucket. `syq ls` is [`syq find`](find.md) with `--depth 1`, and
 takes the same options; `--depth N` lists `N` levels instead.
 
+Dotfiles are included. Use `-l` (`--long`) to see file types, readable
+sizes, modification times in UTC and symlink targets.
+
 ```sh
-syq ls
-syq ls --long photos
-syq ls --on s3://backups laptop/
+syq ls -l photos
 ```
 
-Without a `PATH`, `ls` lists the current directory, or the bucket's root on
-S3. A directory `PATH` lists what it holds; any other `PATH` lists only itself.
+Use `--on` to choose an SSH server or a bucket, for example
+`syq ls --on nas photos` or `syq ls --on s3://backups laptop/`.
+
+Without a `PATH`, `ls` lists the current directory, or the selected bucket
+or prefix on S3. A directory `PATH` lists what it holds. Any other `PATH`
+lists only itself.
 Paths print starting with each `PATH` as you gave it, and directories print
 without a trailing slash. On a terminal, `ls` escapes control characters in
 names and symlink targets. See [Output](find.md#output) for how to pass

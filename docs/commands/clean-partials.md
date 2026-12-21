@@ -11,8 +11,10 @@ Let copies into the directories finish first, and preview:
 
 ```sh
 syq clean-partials --dry-run -v backup
-syq clean-partials backup
 ```
+
+Check for your own files with matching names before running
+`syq clean-partials backup` to delete the listed files.
 
 Add `--on server` to clean a directory on an SSH server. For `--results`
 output, see [Removal records](../automation.md#removal-records).

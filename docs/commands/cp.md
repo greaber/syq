@@ -8,8 +8,12 @@ syq cp --srcs-in project --to server --into backup --dry-run -v
 ```
 
 Put the source options (`--from`, `-C` or `--root`, `--src-fd`, selectors,
-and `--mapping`) before `--to` and the placement option. In scripts,
-`SYQ_CP_OPTIONS` adds arguments; see [environment variables](../environment.md).
+and `--mapping`) before `--to` and the placement option. For a name that
+starts with a dash, use `./-receipt` or `--src=-receipt`.
+
+In scripts, use [`--results FILE`](../automation.md#writing-results) with a
+fresh filename for JSON records. `SYQ_CP_OPTIONS` adds arguments through
+the [environment](../environment.md).
 
 <!-- CLI: cp -->
 ```text
@@ -190,9 +194,10 @@ see [existing-file policies](../copy-files.md#choose-which-existing-files-to-upd
 and, before retrying a failed copy,
 [resuming a copy](../copy-files.md#resume-an-interrupted-copy).
 
-`error-if-different` compares the contents of a file whose time differs before
-rejecting it; between S3 buckets it compares metadata instead (see
-[Copies between S3 buckets](../object-storage.md#copies-between-s3-buckets)).
+`error-if-different` uses the selected comparison. By default, matching size
+and modification time suffice. When only the time differs, syq compares
+contents before rejecting the file. [Between S3 buckets](../object-storage.md#copies-between-s3-buckets)
+it uses stored metadata.
 A file rejected for its contents keeps its metadata too.
 
 `--in-place` cannot be combined with `--if-exists=keep` or `update-if-older`,

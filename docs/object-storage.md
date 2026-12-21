@@ -134,15 +134,24 @@ tells you to rerun with `--performance-tuning s3-requests=1`.
 
 ## Upload and download
 
+Preview uploading `photos` under `s3://backups/laptop/photos/`.
+
 ```sh
-syq cp photos --to s3://backups --into laptop
-syq cp --from s3://backups laptop/photos --into restored
+syq cp photos --to s3://backups --into laptop -nv
 ```
 
-The first command copies `photos` under `laptop/photos` in the bucket; the
-second downloads it into `restored/photos`. Add `--dry-run` to preview either
-copy. Use `--srcs-in` when you want a directory or prefix's contents instead
-of its name. See [Copy files](copy-files.md) for placement and filtering.
+Remove `-nv` to copy. A successful preview doesn't prove you can write
+to the bucket. A single-file upload can even preview successfully when
+the bucket doesn't exist.
+
+To download that directory into `restored/photos`, preview the reverse copy.
+
+```sh
+syq cp --from s3://backups laptop/photos --into restored -nv
+```
+
+Use `--srcs-in` for a directory or prefix's contents. See
+[Copy files](copy-files.md) for placement and filtering.
 
 To copy between buckets in the same service:
 
@@ -154,6 +163,38 @@ For removal examples, see [Remove files](remove.md#on-another-machine).
 Read [Versions and deletion](#versions-and-deletion) before deleting versioned
 objects.
 
+### One file or a prefix
+
+Choose one of these two placements. The path in a bucket URL is a
+**prefix**, even if it looks like a filename. This upload would create
+`s3://backups/final.txt/notes.txt`.
+
+```sh
+syq cp project/notes.txt --to s3://backups/final.txt -nv
+```
+
+To create exactly `s3://backups/final.txt`, put the key after `--as`.
+
+```sh
+syq cp project/notes.txt --to s3://backups --as final.txt -nv
+```
+
+To fetch one file from the [first project upload](index.md#send-the-same-project-elsewhere),
+separate the filename from the prefix. This would create `pulled/notes.txt`.
+
+```sh
+syq cp --from s3://backups/backup/project notes.txt --into pulled -nv
+```
+
+To check the whole upload, [`syq diff`](commands/diff.md) with
+`--compare hash` can use a digest stored with an object. Use
+`--compare hash,rehash` to read the current object bytes, which can incur
+download charges.
+
+```sh
+syq diff project --to s3://backups --into backup --compare hash,rehash
+```
+
 ## List objects
 
 [`syq find`](commands/find.md) lists keys as paths, and
@@ -164,6 +205,11 @@ syq ls --on s3://backups
 syq find --on s3://backups laptop/photos --long
 syq find --on s3://backups -C laptop --where 'path glob "photos/2026-*/**"'
 ```
+
+`syq ls --on s3://backups/typo` lists the prefix `typo/`, so a misspelling
+can give an empty listing and success. `syq ls --on s3://backups typo`
+looks up the name and reports a missing path if neither an object nor a
+directory exists.
 
 A `PATH` that ends with `/` names a prefix. Another `PATH` names the object
 with that key if there is one, and otherwise the `PATH/` prefix, as in
