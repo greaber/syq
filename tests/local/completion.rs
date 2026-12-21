@@ -2156,6 +2156,54 @@ fn concurrent_identical_and_different_copies_publish_complete_files() {
     }
 }
 
+#[test]
+fn legacy_ssh_names_can_be_forgotten_but_are_not_suggested_for_connections() {
+    let t = Tmp::new();
+    let cache = t.path("cache/syq/completion-endpoints.json");
+    // Unchanged cache from two successful SSH listings with syq v0.12.0.
+    let fixture = br#"{
+  "endpoints": [
+    {
+      "user": "CORP\\alice",
+      "host": "nas",
+      "port": null,
+      "last_success": 1797874965
+    },
+    {
+      "user": null,
+      "host": "work-nas",
+      "port": null,
+      "last_success": 1797874965
+    }
+  ]
+}
+"#;
+    write_private(&cache, fixture);
+    let list = || {
+        let output = completion_command(&t, &["cache", "list"]).run().unwrap();
+        assert_output_ok(&output);
+        output.stdout
+    };
+    assert_eq!(list(), b"CORP\\alice@nas\nwork-nas\n");
+    let suggestions = completion_command(
+        &t,
+        &["__complete", "bash", "3", "--", "syq", "cp", "--from", ""],
+    )
+    .run()
+    .unwrap();
+    assert_output_ok(&suggestions);
+    let values = completion_values(&suggestions.stdout);
+    assert!(!values.iter().any(|(_, name)| name == br"CORP\alice@nas"));
+    assert!(values.iter().any(|(_, name)| name == b"work-nas"));
+    assert_eq!(fs::read(&cache).unwrap(), fixture);
+    let forgotten = completion_command(&t, &["cache", "forget", r"CORP\alice@nas"])
+        .run()
+        .unwrap();
+    assert_output_ok(&forgotten);
+    assert_eq!(forgotten.stdout, b"forgot CORP\\alice@nas\n");
+    assert_eq!(list(), b"work-nas\n");
+}
+
 /// Pushing to a host that already heads the completion cache leaves the file
 /// untouched. A damaged cache is replaced instead of blocking later updates.
 #[test]

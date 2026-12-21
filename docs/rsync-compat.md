@@ -19,7 +19,7 @@ See [`syq rsync`](commands/rsync.md) for all accepted options.
 | Existing files | Often replaced where rsync changes them in place; see [below](#existing-files) |
 | Delta transfer | Reuses matching blocks only at the same offsets in the destination file. Local copies default to whole-file and remote copies to block reuse; `-W` / `--whole-file` disables reuse and `--no-W` enables it |
 | `--rsync-path PATH` | Exact syq executable path, not a shell fragment |
-| SSH login and host | The [same name restrictions as ordinary SSH copies](copy-files.md#copy-over-the-network) apply before the colon in `[USER@]HOST:PATH` |
+| SSH login and host | The [same name restrictions as ordinary SSH copies](copy-files.md#copy-over-the-network) apply before the colon in `[USER@]HOST:PATH`. For IPv6, use an SSH config alias because the first colon starts the path |
 | `--remove-source-files` | Local sources only; removes regular files after the whole copy finishes ([details](#remove-source-files)) |
 | `-R` / `--relative` | All sources must share the directory before the kept path; can't be combined with `--delete` ([details](#relative-paths)) |
 | `-i` / `--itemize-changes` | `-ii` is refused; a few columns differ ([details](#itemized-changes)) |
