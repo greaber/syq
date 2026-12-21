@@ -2347,12 +2347,12 @@ fn run_remote(
     }
     #[cfg(debug_assertions)]
     internal_environment.extend(crate::destination_results::test_environment());
-    if args.dry_run {
-        internal_environment.push((
-            "SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST",
-            coordinator_target.clone(),
-        ));
-    }
+    // The coordinator sees its own paths as local. Keep its display name
+    // on verbose output and failures as well as the preview.
+    internal_environment.push((
+        "SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST",
+        coordinator_target.clone(),
+    ));
     if args.copy_policy.moving {
         // A move's copy runs as this machine's syq planned it: options a
         // server's environment adds, such as --dry-run or --where, would
@@ -3042,12 +3042,10 @@ pub(crate) fn coordination_command(
             frame.results_token.clone(),
         ),
     ];
-    if args.dry_run {
-        environment.push((
-            "SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST",
-            endpoint_display(&srcs[0]),
-        ));
-    }
+    environment.push((
+        "SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST",
+        endpoint_display(&srcs[0]),
+    ));
     if args.receiver.max_delete_from_approver {
         // Its messages name the approving machine's limit, not an option
         // the command did not give.

@@ -161,7 +161,7 @@ pub(crate) struct RunOutput {
     pub(crate) suppress_summary: bool,
     /// Terminal width for a native remote coordinator's progress display
     pub(crate) width: Option<usize>,
-    /// Original source endpoint for a native remote coordinator's dry-run summary
+    /// Display name of the coordinator for paths local to that server.
     pub(crate) plan_source_host: Option<String>,
 }
 
