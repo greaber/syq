@@ -74,7 +74,7 @@ the bucket, where they are still stored and billed until you delete them.
 
 <!-- CLI: mv -->
 ```text
-syq mv [OPTIONS] SOURCE... PLACEMENT
+syq mv [OPTIONS] SOURCE... [--into DIR | --as PATH]
 ```
 
 ## Sources and filtering

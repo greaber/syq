@@ -17,9 +17,7 @@ the [environment](../environment.md).
 
 <!-- CLI: cp -->
 ```text
-syq cp [OPTIONS] SOURCE... [PLACEMENT]
-syq cp [OPTIONS] --src-fd FD --as PATH
-syq cp [OPTIONS] SOURCE --as-fd FD
+syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 ```
 
 <a id="sources-and-selection"></a>
@@ -154,7 +152,7 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 
 | Argument / option | Meaning |
 |---|---|
-| `--results <FILE>` | Write the machine-readable NDJSON result stream to FILE (created fresh; an existing file is refused) |
+| `--results <FILE>` | Write NDJSON results to a new FILE, even in a dry run. Existing files are refused. --results=- creates a file named "-". For a separate stream, use --results-fd |
 | `--results-fd <FD>` | Write the result stream to an inherited file descriptor the caller opened (e.g. `--results-fd 3 3>run.ndjson`); must be above 2 |
 | `-n, --dry-run` | Preview without changing files; remote setup may still install syq, and requested results files are still written |
 | `-v, --verbose...` | List files with -v; show connection details with -vv |
