@@ -1982,7 +1982,13 @@ impl Sched {
         if let Some(workers) = g.upload_workers {
             // Count senders, not their pipeline refills. A probe that
             // already started can still measure its extra senders.
-            let senders = workers.max(self.uploading.load(Relaxed));
+            let uploading = self.uploading.load(Relaxed);
+            if uploading > 0 {
+                // One sender can hold several pieces awaiting replies.
+                // Once the queue drains these cannot occupy idle senders.
+                evidence.work_units = evidence.work_units.min(uploading + g.ranges.len());
+            }
+            let senders = workers.max(uploading);
             // A slow worker can use smaller shares of the unread file,
             // including the queued pieces beyond its current block.
             let queued = if measured_minimum < self.min_split {

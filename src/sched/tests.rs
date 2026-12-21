@@ -855,6 +855,31 @@ fn balanced_upload_pieces_cover_the_tail_without_inflating_the_worker_count() {
 }
 
 #[test]
+fn balanced_upload_tail_counts_senders_not_buffered_pieces() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    sched.inner.lock().unwrap().probing = 1;
+    sched.reserve_initial_ranges(2);
+    let first = sched.start_ranges(0, vec![(0, 64 << 20)], true).unwrap();
+    sched.scan_done();
+    let _sender = sched.start_upload();
+    for _ in 0..12 {
+        let piece = sched.take_short_range(0, 4 << 20).unwrap();
+        assert!(!sched.range_done(&piece));
+    }
+    let mut pending = vec![first];
+    for _ in 0..3 {
+        assert!(sched.tuning_work(2, 0, 0).parallel);
+        pending.push(sched.take_short_range(0, 4 << 20).unwrap());
+    }
+    for piece in &pending {
+        let mut range = piece.lock().unwrap();
+        range.pos = range.end;
+    }
+    assert_eq!(sched.tuning_work(2, 0, 0).work_units, 1);
+    assert!(!sched.tuning_work(2, 0, 0).parallel);
+}
+
+#[test]
 fn balanced_upload_keeps_slow_write_and_active_sender_evidence() {
     let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
     sched.inner.lock().unwrap().probing = 1;

@@ -501,11 +501,17 @@ fn hand_off_worker(
     let handed = match crate::descriptor_broker::hand_off_pipes(ticket, prefix, 0, 1) {
         Ok(handed) => handed,
         Err(error) => {
-            // The coordinator learns of it as of any worker that cannot start.
+            // A new SSH login can land on a different host where the
+            // original receiver's socket is absent. Distinguish that
+            // from a broker that actually refused the worker.
             let mut writer = FrameWriter::new(io::stdout().lock(), false);
-            let _ = writer.write_msg(&Response::Err(format!(
-                "hand the worker connection to the receiver: {error:#}"
-            )));
+            let mut failure = crate::fsops::wire_error(&error);
+            failure.message = format!("hand the worker connection to the receiver: {error:#}");
+            let _ = writer.write_msg(&if failure.io_kind == Some(WireIoKind::NotFound) {
+                Response::EndpointError(failure)
+            } else {
+                Response::Err(failure.message)
+            });
             return Err(error);
         }
     };

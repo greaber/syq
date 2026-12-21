@@ -585,6 +585,12 @@ fn is_ssh_connect_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<SshConnectError>())
 }
 
+fn retry_upload_on_control(error: &anyhow::Error) -> bool {
+    is_ssh_connect_error(error)
+        || (is_worker_initialization_error(error)
+            && wire_error_of(error).is_some_and(|e| e.io_kind == Some(WireIoKind::NotFound)))
+}
+
 pub(crate) fn is_ssh_authorization_fallback_error(error: &anyhow::Error) -> bool {
     ssh_authorization_failure(error).is_some()
 }
@@ -2339,7 +2345,7 @@ pub enum DataTransport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SshConnection {
     Independent,
-    /// A single noninteractive attempt to free the second upload worker
+    /// A single batch-mode attempt to free the second upload worker
     /// from a small window. It can still use the authenticated login.
     OptionalUpload,
     Control,
@@ -3104,7 +3110,13 @@ impl RemoteSpec {
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
-            if (classify || approving.is_some()) && !self.local_process {
+            if ssh_connection == SshConnection::OptionalUpload
+                && self.quiet
+                && !crate::output::debug()
+            {
+                // A failed attempt can still complete on the original login.
+                Stdio::null()
+            } else if (classify || approving.is_some()) && !self.local_process {
                 Stdio::piped()
             } else {
                 Stdio::inherit()
@@ -4293,6 +4305,14 @@ fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
                 ssh_worker_ticket,
             });
         }
+        // The helper could not find this copy's receiver on its host.
+        // Keep this a worker initialization failure for ordinary workers.
+        Ok(Response::EndpointError(error))
+            if worker && error.io_kind == Some(WireIoKind::NotFound) =>
+        {
+            return Err(endpoint_error(error))
+                .context(WorkerInitializationError(conn.label.clone()))
+        }
         Ok(Response::Err(error)) => {
             let message = format!("{}: {error}", conn.label);
             return Err(if worker {
@@ -4399,7 +4419,18 @@ impl Endpoint {
             destination,
             copy_sources,
         };
-        if let Some(spec) = self.private_ssh_login() {
+        // A jump host may prompt independently of BatchMode, and its
+        // upstream connection is not the one the receiver measured.
+        // Check only on this worker, while the first is already sending.
+        if let Some(spec) = self.private_ssh_login().filter(|spec| {
+            spec.ssh_config(
+                crate::ssh_config::Group::Own,
+                std::time::Instant::now() + std::time::Duration::from_millis(250),
+            )
+            .ok()
+            .and_then(|config| parse_ssh_destination(config.text()))
+            .is_some_and(|dest| dest.direct)
+        }) {
             let result = {
                 let _slot = connect_slot(Some(setups))?;
                 spec.connect_once(
@@ -4412,7 +4443,7 @@ impl Endpoint {
             };
             match result {
                 Ok(conn) => return Ok(Box::new(conn)),
-                Err(error) if is_ssh_connect_error(&error) && !setups.cancelled() => {
+                Err(error) if retry_upload_on_control(&error) && !setups.cancelled() => {
                     if !spec.quiet || crate::output::debug() {
                         crate::output::diagnostic!(
                             "syq: extra SSH login failed, reusing the existing connection ({error:#})"

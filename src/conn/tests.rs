@@ -2573,6 +2573,25 @@ fn entry_key_connections_share_only_the_copys_own_connection() {
 }
 
 #[test]
+fn optional_ssh_upload_distinguishes_a_missing_receiver_from_a_rejection() {
+    let failure = |kind| {
+        Response::EndpointError(crate::fsops::wire_error(&std::io::Error::from(kind).into()))
+    };
+    for (response, retry) in [
+        (failure(std::io::ErrorKind::NotFound), true),
+        (failure(std::io::ErrorKind::PermissionDenied), false),
+        (Response::Err("receiver not found".into()), false),
+        (Response::Ok, false),
+    ] {
+        let error = receive_hello(connection_replaying(&[response]), true)
+            .err()
+            .expect("worker could not start");
+        assert!(is_worker_initialization_error(&error));
+        assert_eq!(retry_upload_on_control(&error), retry, "{error:#}");
+    }
+}
+
+#[test]
 fn optional_ssh_upload_login_reuses_the_master_only_on_login_failure() {
     let temporary = crate::test_support::tempdir().unwrap();
     let script = temporary.path().join("ssh");
@@ -2583,12 +2602,22 @@ fn optional_ssh_upload_login_reuses_the_master_only_on_login_failure() {
     spec.ssh_multiplexer = Some(std::sync::Arc::new(SshMultiplexer::new().unwrap()));
     let endpoint = Endpoint::Remote(spec);
     assert!(endpoint.private_ssh_login().is_some());
-    for (status, attempts) in [(255, "batch\nshared\n"), (127, "batch\n")] {
+    for (config, status, attempts) in [
+        ("hostname peer", 255, "batch\nshared\n"),
+        ("hostname peer", 127, "batch\n"),
+        ("hostname peer\nproxyjump bastion", 255, "shared\n"),
+        ("hostname peer\nproxycommand proxy", 255, "shared\n"),
+        ("", 255, "shared\n"),
+    ] {
         std::fs::write(&log, "").unwrap();
         crate::test_support::write_executable(
             &script,
             format!(
                 r#"#!/bin/sh
+if [ "$1" = -G ]; then
+    echo '{config}'
+    exit 0
+fi
 for arg do
     case "$arg" in
         -S) echo shared >> {log}; exit 127 ;;

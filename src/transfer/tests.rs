@@ -3378,9 +3378,10 @@ fn delayed_ssh_upload_balances_only_when_waiting_for_other_logins() {
         plan.plan_upload(workers, Capacity::default().combine(receiver));
         assert_eq!(plan.upload_shared.get().copied(), shared);
         for id in 0..workers {
-            let shares = reuse_startup_ssh(id, true) && !plan.try_upload_login(id);
+            let shares = reuse_startup_ssh(id, true) && !plan.claim_upload_login(id);
             assert_eq!(shares, id < shared.unwrap_or(2));
         }
+        assert!(!plan.claim_upload_login(1), "worker restarted by the tuner");
     }
     let plan = SshChannels::default();
     plan.setup.set(Duration::from_millis(222)).unwrap();
@@ -3389,7 +3390,7 @@ fn delayed_ssh_upload_balances_only_when_waiting_for_other_logins() {
     assert!(constrained.workers() >= 2 && constrained.compact(2, 1));
     plan.plan_upload(2, constrained);
     assert!(plan.upload_shared.get().is_none());
-    assert!(!plan.try_upload_login(1));
+    assert!(!plan.claim_upload_login(1));
 }
 
 #[test]

@@ -220,6 +220,8 @@ struct SshChannels {
     /// Number sharing the control login for a single upload with workers
     /// expected to start at different times. Set before the second starts.
     upload_shared: std::sync::OnceLock<usize>,
+    // Retiring and restarting a worker must not repeat a refused login.
+    upload_login_attempted: AtomicBool,
     setup: std::sync::OnceLock<std::time::Duration>,
     step: std::sync::OnceLock<u64>,
     initial: std::sync::atomic::AtomicUsize,
@@ -250,8 +252,10 @@ impl SshChannels {
         }
     }
 
-    fn try_upload_login(&self, id: usize) -> bool {
-        id == 1 && self.upload_shared.get() == Some(&1)
+    fn claim_upload_login(&self, id: usize) -> bool {
+        id == 1
+            && self.upload_shared.get() == Some(&1)
+            && !self.upload_login_attempted.swap(true, Relaxed)
     }
 
     fn plan(&self, workers: usize, files: usize, bytes: u64, step: impl FnOnce() -> u64) {
@@ -3704,7 +3708,6 @@ fn run_transfer(
                 gate.mark_warming(id);
                 let mut failures = 0u32;
                 let mut allow_planned_sharing = true;
-                let mut try_upload_login = opts.ssh_channels.try_upload_login(id);
                 loop {
                     // Once every file is finished or the copy has failed, a
                     // connection, or a retry, would have nothing to do.
@@ -3717,8 +3720,7 @@ fn run_transfer(
                     let reuse_control = allow_planned_sharing
                         && (startup || opts.ssh_channels.share_at_start(id, &progress));
                     let conns = connector.source(reuse_control).and_then(|src| {
-                        let dst = if try_upload_login {
-                            try_upload_login = false;
+                        let dst = if opts.ssh_channels.claim_upload_login(id) {
                             connector.dst_ep.connect_upload_login(
                                 connector.compress,
                                 connector.destination.clone(),
