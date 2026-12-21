@@ -2,19 +2,40 @@
 //! These writes can still block; they deliberately do not buffer or drop slow
 //! output. Output that fails to write, as to a closed pipe, is dropped.
 
+use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fmt::Arguments;
 use std::io::{self, IsTerminal, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
+
+pub(crate) fn terminal_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// One name in a human-readable line. Quote literal backslashes and quotes
+/// too, so a displayed escape cannot be confused with a different name.
+pub(crate) fn display_name(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text)
+            if !text
+                .chars()
+                .any(|ch| terminal_control(ch) || matches!(ch, '\\' | '"')) =>
+        {
+            Cow::Borrowed(text)
+        }
+        _ => Cow::Owned(format!("{:?}", OsStr::from_bytes(bytes))),
+    }
+}
 
 /// Escape text from names or peer diagnostics without allowing terminal control.
 /// Human messages may contain our own line breaks and tabs for layout.
 fn safe_message(args: Arguments<'_>) -> String {
     let mut result = String::new();
     for ch in args.to_string().chars() {
-        if (ch.is_control() && !matches!(ch, '\n' | '\t'))
-            || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        {
+        if terminal_control(ch) && !matches!(ch, '\n' | '\t') {
             result.extend(ch.escape_default());
         } else {
             result.push(ch);
@@ -342,6 +363,17 @@ pub(crate) use human_stdout;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_displayed_name_cannot_change_lines_or_imitate_an_escape() {
+        assert_eq!(display_name("café/data set".as_bytes()), "café/data set");
+        assert_eq!(display_name(b"a\nb"), r#""a\nb""#);
+        assert_eq!(display_name(br"a\nb"), r#""a\\nb""#);
+        assert_eq!(display_name(b"bad\xff"), r#""bad\xFF""#);
+        let name =
+            display_name("\t\r\u{1b}\u{85}\u{061c}\u{200e}\u{2028}\u{202e}\u{2069}".as_bytes());
+        assert!(!name.chars().any(terminal_control), "{name:?}");
+    }
 
     #[test]
     fn pass_through_keeps_reading_after_its_output_fails() {

@@ -92,9 +92,15 @@ your home directory there, and `--from server` puts them in your current
 directory.
 
 Write a server as `[USER@]HOST[:PORT]`, for example `alice@server:2222` or
-`alice@[2001:db8::1]:2222`. Unlike in `scp`, a colon in a path is just part of
-the path. Syq sends file data over its own encrypted TCP connection when it
-can; if copies fall back to SSH, see
+`alice@[2001:db8::1]:2222`. For ordinary SSH copies, login and host names
+can contain letters, digits, `.`, `_`, `-`, `+` and `%`, and can't begin with
+`-`. Enclose IPv6 addresses in brackets, including any zone such as
+`[fe80::1%eth0]`. For other spellings, use a plain host alias in your SSH
+configuration and set `HostName` and `User` there. A colon in a file path is
+just part of the path.
+
+Syq sends file data over its own encrypted TCP connection when it can.
+If copies fall back to SSH, see
 [TCP access](server-tuning.md#make-tcp-reachable).
 
 Other routes use the same options:

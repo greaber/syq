@@ -3511,6 +3511,48 @@ fn s3_wrong_region_redirects_name_the_bucket_region() {
 }
 
 #[test]
+fn s3_verbose_preview_keeps_copy_and_prune_names_on_one_line() {
+    for (fault, selection, line, action, name) in [
+        (
+            "ok",
+            vec!["data", "--as", "two\nlines"],
+            r#"would copy "two\nlines""#,
+            "transfer_file",
+            "two\nlines",
+        ),
+        (
+            "prefix-ok",
+            vec!["--srcs-in", "data", "--into", "download", "--prune"],
+            r#"would delete "old\tfile""#,
+            "delete",
+            "old\tfile",
+        ),
+    ] {
+        let server = Server::start(fault);
+        let temp = crate::test_support::tempdir().unwrap();
+        let destination = temp.path().join("download");
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("old\tfile"), b"keep").unwrap();
+        let mut args = vec![
+            "--from",
+            "s3://bucket",
+            "--dry-run",
+            "-v",
+            "--results",
+            "results.jsonl",
+        ];
+        args.extend(selection);
+        let out = server.cp(temp.path(), &args);
+        assert!(out.status.success(), "{}", output_text(&out));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.lines().any(|text| text == line), "{stdout:?}");
+        let records = parsed_results(temp.path());
+        let trace = records.iter().find(|r| r["action"] == action).unwrap();
+        assert_eq!(trace["dst"]["value"], name);
+    }
+}
+
+#[test]
 fn s3_dry_run_never_creates_destination_or_recovery() {
     let server = Server::start("ok");
     let temp = crate::test_support::tempdir().unwrap();

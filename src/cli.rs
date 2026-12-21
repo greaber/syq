@@ -3336,9 +3336,9 @@ fn parse_native_map(argv: &[OsString]) -> Result<Args> {
 }
 
 const FIND_ABOUT: &str = "List files and directories, locally, over SSH, or in S3.\n\nWithout PATH, list everything beneath the current directory (-C sets another),\nor beneath the bucket's root on S3. A directory PATH lists what it holds; any\nother PATH lists itself. Paths print relative to the base, starting with PATH.";
-const FIND_LONG_ABOUT: &str = "List files and directories, locally, over SSH, or in S3.\n\nWithout PATH, list everything beneath the current directory (-C or --root sets another), or beneath the bucket's root on S3 (-C sets a key prefix there). A directory PATH lists what it holds, not the directory itself; any other PATH lists only itself. Each path prints relative to the base, starting with PATH as given, and directories print without a trailing slash. Symlinks inside directories are listed, never followed.\n\n--where filters every entry, directories included; fields can be named without src., as in size > 1MiB. On S3, a path glob condition joined to the rest with and narrows the listing requests; path, name, extension, size, s3_last_modified, etag and storage_class come from the listing. Stored metadata and tags are read only as needed.\n\nWithout --sort, output streams as entries are found, in no particular order between directories on S3. A nonzero exit status means the listing is incomplete. Attach option values that begin with `-` with `=`, for example --ignore=-x.";
+const FIND_LONG_ABOUT: &str = "List files and directories, locally, over SSH, or in S3.\n\nWithout PATH, list everything beneath the current directory (-C or --root sets another), or beneath the bucket's root on S3 (-C sets a key prefix there). A directory PATH lists what it holds, not the directory itself; any other PATH lists only itself. Each path prints relative to the base, starting with PATH as given, and directories print without a trailing slash. Symlinks inside directories are listed, never followed.\n\n--where filters every entry, directories included; fields can be named without src., as in size > 1MiB. On S3, a path glob condition joined to the rest with and narrows the listing requests; path, name, extension, size, s3_last_modified, etag and storage_class come from the listing. Stored metadata and tags are read only as needed.\n\nOn a terminal, plain and --long output escape control characters in names and link targets. Use --null for exact paths in scripts.\n\nWithout --sort, output streams as entries are found, in no particular order between directories on S3. A nonzero exit status means the listing is incomplete. Attach option values that begin with `-` with `=`, for example --ignore=-x.";
 const LS_ABOUT: &str = "List the entries directly in a directory: syq find --depth 1.\n\nWithout PATH, list the current directory (-C sets another), or the bucket's\nroot on S3. A directory PATH lists what it holds; any other PATH lists itself.";
-const LS_LONG_ABOUT: &str = "List the entries directly in a directory, locally, over SSH, or in S3. syq ls is syq find with --depth 1; --depth N lists N levels instead, and every other option works as in syq find.\n\nWithout PATH, list the current directory (-C or --root sets another), or the bucket's root on S3 (-C sets a key prefix there). A directory PATH lists what it holds; any other PATH lists only itself. Directories print without a trailing slash.\n\nAttach option values that begin with `-` with `=`, for example --ignore=-x.";
+const LS_LONG_ABOUT: &str = "List the entries directly in a directory, locally, over SSH, or in S3. syq ls is syq find with --depth 1; --depth N lists N levels instead, and every other option works as in syq find.\n\nWithout PATH, list the current directory (-C or --root sets another), or the bucket's root on S3 (-C sets a key prefix there). A directory PATH lists what it holds; any other PATH lists only itself. Directories print without a trailing slash.\n\nOn a terminal, plain and --long output escape control characters in names and link targets. Use --null for exact paths in scripts.\n\nAttach option values that begin with `-` with `=`, for example --ignore=-x.";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -3558,7 +3558,7 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
         ignore,
         where_expression: parsed.where_expression,
         expression_now: expressions.now,
-        format,
+        format: format.for_stdout(),
         include: (!parsed.include.is_empty()).then_some(parsed.include),
     };
     options.check_fields(s3.is_some())?;
@@ -4197,6 +4197,28 @@ pub(crate) fn endpoint_label(user: Option<&str>, host: &str, port: Option<u16>) 
     }
 }
 
+/// Even when passed as separate arguments, OpenSSH can substitute the login
+/// and host into shell commands from ssh_config. Keep the path out of this
+/// check, and allow scoped IPv6 addresses such as fe80::1%eth0.
+fn validate_ssh_names(user: Option<&str>, host: &str) -> Result<()> {
+    let ordinary = |ch: char| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | '%');
+    if let Some(user) = user {
+        if user.is_empty() || user.starts_with('-') || !user.chars().all(ordinary) {
+            bail!("invalid SSH login {user:?}. Use a plain SSH alias with User set in ssh_config");
+        }
+    }
+    if host.is_empty() {
+        bail!("empty host in SSH endpoint");
+    }
+    if host.starts_with('-') {
+        bail!("host in SSH endpoint must not start with a dash");
+    }
+    if !host.chars().all(|ch| ordinary(ch) || ch == ':') {
+        bail!("invalid SSH host {host:?}. Use a plain SSH alias and pass paths separately");
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_native_endpoint(spec: Option<&str>) -> Result<Option<NativeEndpoint>> {
     let Some(spec) = spec else {
         return Ok(None);
@@ -4214,12 +4236,6 @@ pub(crate) fn parse_native_endpoint(spec: Option<&str>) -> Result<Option<NativeE
         Some(_) => bail!("empty user in endpoint {spec:?}"),
         None => (None, spec),
     };
-    if user.as_deref().is_some_and(|user| {
-        user.bytes()
-            .any(|byte| byte == 0 || byte.is_ascii_whitespace() || matches!(byte, b'/' | b'@'))
-    }) {
-        bail!("invalid user in endpoint {spec:?}");
-    }
     let parse_port = |value: &str| -> Result<u16> {
         let port = value
             .parse::<u16>()
@@ -4255,18 +4271,7 @@ pub(crate) fn parse_native_endpoint(spec: Option<&str>) -> Result<Option<NativeE
     } else {
         (authority, None)
     };
-    if host.is_empty() {
-        bail!("empty host in endpoint {spec:?}");
-    }
-    if host.starts_with('-') {
-        bail!("host in endpoint {spec:?} must not start with a dash");
-    }
-    if host
-        .bytes()
-        .any(|byte| byte == 0 || byte.is_ascii_whitespace() || matches!(byte, b'/' | b'[' | b']'))
-    {
-        bail!("invalid host in endpoint {spec:?}; pass paths separately with --cwd and source/placement arguments");
-    }
+    validate_ssh_names(user.as_deref(), host)?;
     Ok(Some(NativeEndpoint {
         user,
         host: host.to_string(),
@@ -4579,12 +4584,7 @@ impl Location {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        if host.is_empty() {
-            bail!("empty host in {s:?}");
-        }
-        if host.starts_with('-') {
-            bail!("host in {s:?} must not start with a dash");
-        }
+        validate_ssh_names(user.as_deref(), &host)?;
         let path = if path.is_empty() {
             b".".to_vec()
         } else {

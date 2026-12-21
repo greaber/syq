@@ -824,7 +824,7 @@ impl Engine {
         let mut creation = local::CreationPermissions::default();
         for (path, metadata) in entries {
             let relative = RelativePath::new(&path)?;
-            let label = match String::from_utf8_lossy(&path) {
+            let label = match crate::output::display_name(&path) {
                 name if name.is_empty() => ".".into(),
                 name => name.into_owned(),
             };
@@ -926,12 +926,13 @@ impl Engine {
                 }
                 if self.args.verbose > 0 {
                     self.progress.println(&format!(
-                        "{} {dst}",
+                        "{} {}",
                         if self.args.dry_run {
                             "would copy"
                         } else {
                             "copied"
-                        }
+                        },
+                        crate::output::display_name(dst.as_bytes())
                     ));
                 }
                 if let Some(writer) = self.progress.results_writer() {
@@ -979,7 +980,10 @@ impl Engine {
             // and are copied again by the rerun it asks for.
             Err(_) if self.cancelled.load(Relaxed) => {}
             Err(error) => {
-                let message = format!("S3 {dst}: {error:#}");
+                let message = format!(
+                    "S3 {}: {error:#}",
+                    crate::output::display_name(dst.as_bytes())
+                );
                 self.progress.error(&message);
                 if let Some(writer) = self.progress.results_writer() {
                     writer.emit_operation_mapped(
@@ -3231,7 +3235,7 @@ impl Engine {
                     if self.args.verbose > 0 {
                         self.progress.println(&format!(
                             "update metadata {} (requested file metadata differs)",
-                            job.path
+                            crate::output::display_name(job.path.as_bytes())
                         ));
                     }
                     if let Some(writer) = self.progress.results_writer() {
