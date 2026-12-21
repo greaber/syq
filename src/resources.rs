@@ -1,5 +1,7 @@
 //! Estimates for automatic admission and fallible optional parallelism.
 mod capacity;
+#[cfg(target_os = "linux")]
+mod ssh_window;
 pub(crate) use capacity::Capacity;
 use serde::{Deserialize, Serialize};
 
