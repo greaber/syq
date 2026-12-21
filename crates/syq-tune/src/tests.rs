@@ -378,14 +378,29 @@ fn only_a_recent_first_ssh_doubling_can_delay_a_reduction() {
 
     let mut policy = Policy::new(8, MIN, MAX).with_transport(ssh);
     measure(&mut policy, 400.0);
-    for (tick, failures, rate) in [(2, 1, 200.0), (2, 2, 100.0), (30, 1, 100.0)] {
+    for (failures, rate) in [(1, 200.0), (2, 100.0)] {
         let mut copy = policy.clone();
-        copy.advance_time(SAMPLE * tick, SAMPLE);
         copy.fails[Direction::Up.index()] = failures - 1;
         measure(&mut copy, rate);
         let before = copy.due;
         copy.defer_ssh_reduction(rate, || unreachable!());
         assert_eq!(copy.due, before);
+    }
+
+    // The failed probe can leave a baseline that expires before the first
+    // complete measurement back at eight workers.
+    policy.advance_time(SAMPLE * EVIDENCE_MAX_AGE as u32, SAMPLE);
+    measure(&mut policy, 100.0);
+    let [down, up] = policy.due;
+    for (age, expected) in [
+        (EVIDENCE_MAX_AGE, down.midpoint(up)),
+        (EVIDENCE_MAX_AGE + 1, down),
+    ] {
+        let mut copy = policy.clone();
+        let first = copy.points[&8].measured_at;
+        copy.advance_time(SAMPLE * (first + age) as u32, SAMPLE);
+        copy.defer_ssh_reduction(100.0, || true);
+        assert_eq!(copy.due, [expected, up]);
     }
 }
 
