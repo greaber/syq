@@ -4034,7 +4034,19 @@ impl Worker {
     pub(super) fn report_completion(&self, job: &WorkerJob, matched: bool) {
         let opts = &self.opts;
         if matched {
-            self.progress.hash_matches.fetch_add(1, Relaxed);
+            // A hard-link representative can reach the worker for metadata
+            // repair alone. try_expected_match then trusts the quick check.
+            // A protected destination or a declared digest requires checking
+            // the contents even when that same quick check would pass.
+            let quick = opts.hardlinks
+                && job.entry.nlink > 1
+                && !job.compared
+                && !opts.protects_existing_contents()
+                && !opts.has_expected_for(job)
+                && self.quick_match(job);
+            if !quick {
+                self.progress.hash_matches.fetch_add(1, Relaxed);
+            }
             let Some(destination) = job.dst_entry.as_deref() else {
                 return;
             };
@@ -4043,8 +4055,13 @@ impl Worker {
             {
                 if opts.verbose > 0 && !opts.rsync_creation {
                     self.progress.println(&format!(
-                        "skip {} (contents matched)",
-                        self.opts.display_target(&job.dst())
+                        "skip {} ({})",
+                        self.opts.display_target(&job.dst()),
+                        if quick {
+                            opts.quick_match_reason()
+                        } else {
+                            "contents matched"
+                        }
                     ));
                 }
                 return;
@@ -4158,17 +4175,19 @@ impl Worker {
         Ok(())
     }
 
+    fn quick_match(&self, job: &WorkerJob) -> bool {
+        self.opts.trusts_size_and_time()
+            && job.dst_entry.as_deref().is_some_and(|destination| {
+                self.opts
+                    .metadata_matches(job.rel_bytes(), &job.entry, destination)
+            })
+    }
+
     pub(super) fn preview_file(&mut self, idx: usize) -> Result<()> {
         let job = self.job(idx);
+        let quick = self.quick_match(&job);
         let result = match job.dst_entry.as_deref() {
-            Some(destination)
-                if self.opts.trusts_size_and_time()
-                    && self
-                        .opts
-                        .metadata_matches(job.rel_bytes(), &job.entry, destination) =>
-            {
-                Ok(true)
-            }
+            _ if quick => Ok(true),
             Some(destination)
                 if destination.kind() == Kind::File && destination.size() == job.entry.size =>
             {
@@ -4204,7 +4223,9 @@ impl Worker {
             );
         }
         let (bytes, reason) = if matched {
-            self.progress.hash_matches.fetch_add(1, Relaxed);
+            if !quick {
+                self.progress.hash_matches.fetch_add(1, Relaxed);
+            }
             self.progress.files_total.fetch_sub(1, Relaxed);
             self.progress.bytes_total.fetch_sub(job.entry.size, Relaxed);
             self.progress.files_unchanged.fetch_add(1, Relaxed);

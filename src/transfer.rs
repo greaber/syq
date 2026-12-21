@@ -6307,12 +6307,15 @@ fn run_transfer(
                     ),
                 }),
                 elapsed,
-                &deletion_summary(
-                    delete_plan,
-                    deleted,
-                    opts.max_delete,
-                    opts.max_delete_from_approver,
-                ),
+                &match delete_plan {
+                    DeletePlan::Planned(0) if summary::compact(&opts) => String::new(),
+                    _ => deletion_summary(
+                        delete_plan,
+                        deleted,
+                        opts.max_delete,
+                        opts.max_delete_from_approver,
+                    ),
+                },
                 &received_at(&args, dst, dst_is_dir),
             );
         }
@@ -7494,7 +7497,9 @@ fn display_source_at(host: Option<&str>, base: Option<&[u8]>, path: &[u8]) -> St
     let joined;
     let path = match base {
         Some(base) if !path.starts_with(b"/") && path != b"~" && !path.starts_with(b"~/") => {
-            joined = join(base, path);
+            // The mapping worker joins paths to its implicit "." root.
+            // Avoid adding that extra component to an explicit -C base.
+            joined = join(base, path.strip_prefix(b"./").unwrap_or(path));
             &joined
         }
         _ => path,

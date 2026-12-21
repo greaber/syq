@@ -1365,6 +1365,18 @@ fn ignore_from_strips_bom_and_hyphen_patterns_work() {
 }
 
 #[test]
+fn verbose_same_file_skip_reports_only_identity() {
+    let t = Tmp::new();
+    write(&t.path("folder/a"), b"keep");
+    let out = syq_cp_in(&t.0, &["folder/a", "--into", "folder", "-v"], None);
+    assert_output_ok(&out);
+    assert!(stderr_of(&out).contains("same file"), "{}", stderr_of(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("matched"), "{stdout}");
+    assert_eq!(read(&t.path("folder/a")), b"keep");
+}
+
+#[test]
 fn verbose_prune_previews_name_blocked_paths_without_planning_deletions() {
     let t = Tmp::new();
     write(&t.path("work/todo"), b"new data");
@@ -1538,14 +1550,11 @@ fn delete_removes_extras_and_protects_ignored() {
         "dangling",
     ];
     for path in extras {
-        let line = format!("delete {}/{path} (destination only)", t.s("dst"));
+        let line = format!("delete {path} (destination only)");
         assert!(so.lines().any(|l| l == line), "missing {line:?} in {so}");
     }
     assert!(!so.contains("k.log"), "{so}");
-    assert!(
-        !so.contains(&format!("delete {}/keep/ (destination only)", t.s("dst"))),
-        "{so}"
-    );
+    assert!(!so.contains("delete keep/ (destination only)"), "{so}");
     assert!(
         so.contains("deletions: 6 entries planned after a successful copy"),
         "{so}"
@@ -1572,7 +1581,7 @@ fn delete_removes_extras_and_protects_ignored() {
     let so = String::from_utf8_lossy(&out.stdout);
     assert!(so.contains("6 deleted"), "{so}");
     for path in extras {
-        let line = format!("deleting {}/{path}", t.s("dst"));
+        let line = format!("deleting {path}");
         assert!(so.lines().any(|l| l == line), "missing {line:?} in {so}");
     }
     // keep/ stays because it holds a protected file: reported, not an error.

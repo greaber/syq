@@ -154,6 +154,10 @@ pub(super) fn describe(
     line
 }
 
+pub(super) fn compact(opts: &Opts) -> bool {
+    !opts.rsync_creation && std::io::stdout().is_terminal()
+}
+
 pub(crate) fn print_transfer_summary(
     terminal: &ResultRecord,
     details: Option<Details<'_>>,
@@ -167,7 +171,7 @@ pub(crate) fn print_transfer_summary(
         elapsed,
         deletions,
         destination,
-        std::io::stdout().is_terminal() && details.as_ref().is_some_and(|d| !d.opts.rsync_creation),
+        details.as_ref().is_some_and(|d| compact(d.opts)),
     );
     crate::output::human_stdout!("syq: {line}");
     if let Some(summary) = terminal

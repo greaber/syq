@@ -1171,11 +1171,15 @@ impl Planner<'_> {
                         group.representative.rel(),
                     ));
                 } else if self.opts.verbose > 0 {
-                    self.progress.println(&format!(
-                        "{} => {}",
-                        display(&follower.rel),
-                        display(group.representative.rel())
-                    ));
+                    let (name, target) = if self.opts.rsync_creation {
+                        (display(&follower.rel), display(group.representative.rel()))
+                    } else {
+                        (
+                            self.opts.display_target(&follower.dst),
+                            self.opts.display_target(&group.representative.dst()),
+                        )
+                    };
+                    self.progress.println(&format!("{name} => {target}"));
                 }
             }
         }

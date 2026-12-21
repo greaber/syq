@@ -2107,7 +2107,14 @@ fn run_remote(
                     role: crate::directive::Role::Destination,
                 })
             })
-            .transpose()?;
+            .transpose();
+        let prepared = if args.dry_run {
+            prepared?
+        } else {
+            prepared.with_context(|| {
+                format!("set up restricted copying for {}", endpoint_display(dst))
+            })?
+        };
         if let Some(prepared) = prepared {
             // The coordinator gets the entry key on its input and uses it
             // for every SSH connection to the receiver, so the copy needs

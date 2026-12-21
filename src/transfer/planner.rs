@@ -2621,13 +2621,6 @@ impl Planner<'_> {
             self.progress.files_excluded.fetch_add(1, Relaxed);
             // --remove-source-files keeps the file and reports it, as it
             // does a file reached through another machine.
-            if opts.verbose > 0 && !opts.rsync_creation && !opts.dry_run {
-                self.progress.println(&format!(
-                    "skip {} ({})",
-                    opts.display_target(&dst_path),
-                    opts.quick_match_reason()
-                ));
-            }
             opts.settled_source_file(&src_path, &source, &e, dst_entry.as_ref());
             if self.track_claims && !contested {
                 // Nothing will be written here; let another source have it.
@@ -5430,8 +5423,8 @@ impl Planner<'_> {
         }
     }
 
-    /// Itemized output stays relative to the transfer root and lists only
-    /// changes. Human messages name the whole destination.
+    /// Keep rsync listings relative to the transfer root, including -v.
+    /// Native listings name the whole destination.
     fn print_deletion(&self, path: &[u8], directory: bool, blocked: bool) {
         if self.opts.itemize {
             if !blocked {
@@ -5441,7 +5434,13 @@ impl Planner<'_> {
                 ));
             }
         } else if self.opts.verbose > 0 {
-            let shown = if directory {
+            let shown = if self.opts.rsync_creation {
+                let mut relative = display(destination_entry(path, &self.dst_root));
+                if directory {
+                    relative.push('/');
+                }
+                relative
+            } else if directory {
                 self.opts.display_directory(path)
             } else {
                 self.opts.display_target(path)
