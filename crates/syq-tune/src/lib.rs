@@ -135,6 +135,9 @@ pub trait WorkSource: Send + Sync {
     fn is_aborted(&self) -> bool;
     fn finished(&self) -> bool;
     fn take_worker_count_request(&self) -> usize;
+    fn take_batch_start(&self, _active: usize) -> usize {
+        0
+    }
     fn needs_worker_capacity(&self) -> bool;
     fn abort(&self);
 }
@@ -1880,6 +1883,7 @@ pub fn run_with_interval<S: WorkSource>(
     let mut active = policy.active();
     let poll = tuning_poll(sample);
     let policy_start = Instant::now();
+    let mut check_batch_start = true;
     let mut observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
     meter.set_active(active);
     let mut ready_growth = false;
@@ -1915,6 +1919,14 @@ pub fn run_with_interval<S: WorkSource>(
         // offload, skip the measurement ramp and restore the ordinary local
         // starting count before userspace ranges become the bottleneck.
         let requested = sched.take_worker_count_request().min(policy.max);
+        let batch_start = if check_batch_start && policy_start.elapsed() >= poll {
+            check_batch_start = false;
+            sched.take_batch_start(active).min(policy.max)
+        } else {
+            0
+        };
+        let restore_batch = batch_start > requested;
+        let requested = requested.max(batch_start);
         if requested > active {
             short_ssh_probe = false;
             policy = Policy {
@@ -1927,12 +1939,23 @@ pub fn run_with_interval<S: WorkSource>(
                 upward_max_backoff_ticks: policy.upward_max_backoff_ticks,
                 ..Policy::new(requested, policy.min, policy.max)
             };
+            let reason = if restore_batch {
+                policy.history.insert(0, active);
+                "local_batch_backlog"
+            } else {
+                "direct_copy_needs_userspace_transfer"
+            };
             if crate::output::debug() {
-                crate::output::diagnostic!("syq: tune: {active} -> {requested} workers (direct copy needs userspace transfer)");
+                let detail = if restore_batch {
+                    "local batch reads still busy"
+                } else {
+                    "direct copy needs userspace transfer"
+                };
+                crate::output::diagnostic!("syq: tune: {active} -> {requested} workers ({detail})");
             }
             active = requested;
             policy.advance_time(policy_start.elapsed(), sample);
-            trace.transition(&policy, "direct_copy_needs_userspace_transfer");
+            trace.transition(&policy, reason);
             gate.set_connect_target(requested);
             for id in gate.begin_warming(requested) {
                 spawn(id);

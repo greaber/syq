@@ -10623,6 +10623,17 @@ fn start_rule(workers: usize, network_destination: bool) -> StartRule {
 }
 
 #[test]
+fn learned_local_updates_start_at_most_one_worker_per_group() {
+    let files = STREAMING_START_FILES;
+    let bytes = (files * 4096) as u64;
+    for (workers, expected) in [(2, 2), (8, 8), (32, 8)] {
+        let rule = start_rule(workers, false);
+        assert_eq!(rule.learned_local_start(files, bytes), expected);
+        assert_eq!(rule.streaming(files, bytes, true), workers.min(4));
+    }
+}
+
+#[test]
 fn fast_destinations_keep_their_starting_counts() {
     const KIB: u64 = 1024;
     let rule = start_rule(32, false);

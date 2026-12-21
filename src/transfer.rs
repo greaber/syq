@@ -184,6 +184,16 @@ impl StartRule {
             self.batch_bytes,
         )
     }
+
+    fn learned_local_start(&self, files: usize, bytes: u64) -> usize {
+        initial_fast_workers(
+            self.workers,
+            files,
+            bytes,
+            LOCAL_GROUP_FILES,
+            self.batch_bytes,
+        )
+    }
 }
 
 /// The first fixed worker or first two automatic workers can use the
@@ -5050,6 +5060,7 @@ fn run_transfer(
         && !pending_tcp_setups.is_empty();
     drop(planning);
     let history_context = std::cell::RefCell::new(None);
+    let learned_start = std::cell::Cell::new(false);
     let mut finish_transport_setup = |args: &mut Args| -> Result<_> {
         let _setup = progress.clock.setup.begin();
         for (spec, pending) in std::mem::take(&mut pending_tcp_setups) {
@@ -5279,6 +5290,7 @@ fn run_transfer(
                 })
                 .flatten();
             if let Some(hint) = &hint {
+                learned_start.set(true);
                 args.transfer.connections = hint.workers.min(maximum_workers);
             }
             gate.set_active(args.transfer.connections);
@@ -5375,6 +5387,12 @@ fn run_transfer(
     let streaming_ready =
         !defer_destination_mutations && !opts.dry_run && transport_setup.is_some();
     let streaming_connections = args.transfer.connections;
+    let local_update = autotune
+        && opts.same_host
+        && !fresh_destination
+        && !network_destination
+        && bwlimit.is_none()
+        && args.transfer.tuning_options.is_none();
     let streaming_refine = transport_setup.as_ref().and_then(|(_, refine)| *refine);
     let streaming_profile =
         transport_profile(transport_setup.as_ref().is_some_and(|(tcp, _)| *tcp));
@@ -5387,7 +5405,7 @@ fn run_transfer(
         batch_bytes: opts.tuning.batch_bytes(),
     };
     // Whether every file queued so far fits a small-file batch, checking each
-    // queued job once as planning proceeds. Only network destinations ask.
+    // queued job once as planning proceeds.
     let streaming_batch_limit = fast_file_size_limit(&opts, bwlimit.as_deref());
     let retired_mixed = std::cell::Cell::new(false);
     let earlier_in_retired = std::cell::Cell::new(0usize);
@@ -5464,7 +5482,7 @@ fn run_transfer(
             .bytes_total
             .load(Relaxed)
             .saturating_add(anticipated.bytes);
-        if autotune && network_destination && streaming_all_batched.get() {
+        if (local_update || (autotune && network_destination)) && streaming_all_batched.get() {
             let jobs = sched.jobs.lock().unwrap();
             let checked = streaming_checked_jobs.get();
             // Only the jobs queued since: every directory request can call this.
@@ -5486,7 +5504,9 @@ fn run_transfer(
         let start = sched.streaming_start_files(STREAMING_START_FILES);
         if queued != 0 && (files >= start || early) && (autotune || streaming_connections <= files)
         {
-            let initial = if autotune {
+            let initial = if local_update && all_batched && learned_start.get() {
+                start_rule(streaming_connections).learned_local_start(files, bytes)
+            } else if autotune {
                 start_rule(streaming_connections).streaming(files, bytes, all_batched)
             } else {
                 streaming_connections
@@ -5514,6 +5534,9 @@ fn run_transfer(
             if !workers_started.get() {
                 if streaming_all_shareable.get() {
                     share_ssh_logins(true);
+                }
+                if local_update && all_batched && initial < streaming_connections {
+                    sched.arm_batch_start(streaming_connections);
                 }
                 spawn_workers(initial, streaming_refine, streaming_profile);
                 workers_started.set(true);

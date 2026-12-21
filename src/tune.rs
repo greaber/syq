@@ -50,6 +50,10 @@ impl WorkSource for Sched {
         Sched::take_worker_count_request(self)
     }
 
+    fn take_batch_start(&self, active: usize) -> usize {
+        Sched::take_batch_start(self, active)
+    }
+
     fn needs_worker_capacity(&self) -> bool {
         Sched::needs_worker_capacity(self)
     }
@@ -202,6 +206,48 @@ mod integration_tests {
             )
             .unwrap();
         assert_eq!(first, (4, true));
+    }
+
+    #[test]
+    fn busy_batch_readers_restore_limited_start_before_any_publication() {
+        struct NoOutput(Arc<Sched>);
+        impl Meter for NoOutput {
+            fn bytes(&self) -> u64 {
+                0
+            }
+            fn files(&self) -> u64 {
+                0
+            }
+            fn set_active(&self, count: usize) {
+                if count > 1 {
+                    self.0.abort();
+                }
+            }
+        }
+        let sched = Arc::new(Sched::new(64, 128));
+        for index in 0..128 {
+            sched.push_file(crate::sched::tests::test_job(
+                format!("file{index}").as_bytes(),
+                4096,
+            ));
+        }
+        sched.scan_done();
+        sched.arm_batch_start(16);
+        let gate = Gate::new(1);
+        gate.mark_ready(0);
+        gate.limit_resources(6);
+        let policy = sched.batch_read(|| {
+            run_with_interval(
+                Policy::new(1, 1, 16).with_transport(TransportProfile::Local),
+                gate.clone(),
+                sched.clone(),
+                Arc::new(NoOutput(sched.clone())),
+                |id| gate.mark_ready(id),
+                Duration::from_millis(25),
+            )
+        });
+        assert_eq!(policy.history, [1, 6]);
+        assert_eq!(gate.active(), 6);
     }
 
     #[test]

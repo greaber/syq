@@ -1143,7 +1143,10 @@ impl Worker {
                     }
                     let count = requests.len();
                     if count > 0 {
-                        if let Err(error) = self.src.send(Request::ReadSmallBatch(requests)) {
+                        let sent = self
+                            .sched
+                            .batch_read(|| self.src.send(Request::ReadSmallBatch(requests)));
+                        if let Err(error) = sent {
                             Self::fail_small_batch(results, group.clone(), &error);
                             return Err(error);
                         }
