@@ -1603,6 +1603,9 @@ struct NativeOperationalArgs {
 
 #[derive(clap::Args, Debug, Default)]
 struct NativeResultsArgs {
+    /// Stream NDJSON results to stdout. Human output goes to stderr.
+    #[arg(long, conflicts_with_all = ["results", "results_fd"])]
+    json: bool,
     /// Write NDJSON results to a new FILE, even in a dry run. Existing files are refused.
     /// --results=- creates a file named "-". For a separate stream, use --results-fd.
     #[arg(long, value_name = "FILE")]
@@ -1611,6 +1614,26 @@ struct NativeResultsArgs {
     /// opened (e.g. `--results-fd 3 3>run.ndjson`); must be above 2
     #[arg(long, value_name = "FD", conflicts_with = "results")]
     results_fd: Option<i32>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ResultsTarget {
+    Stdout,
+    File(Vec<u8>),
+    Descriptor(i32),
+}
+
+impl NativeResultsArgs {
+    fn into_target(self) -> Option<ResultsTarget> {
+        if self.json {
+            Some(ResultsTarget::Stdout)
+        } else if let Some(fd) = self.results_fd {
+            Some(ResultsTarget::Descriptor(fd))
+        } else {
+            self.results
+                .map(|path| ResultsTarget::File(path.into_vec()))
+        }
+    }
 }
 
 #[derive(clap::Args, Debug)]
@@ -2088,7 +2111,7 @@ struct NativeRmCommand {
     /// this inherited socket, and wait there for `R` once the copy has taken
     /// them; then remove only the listed entries, keeping what was added
     /// meanwhile. Anything else ends the removal without removing.
-    #[arg(long, hide = true, value_name = "FD", conflicts_with_all = ["dry_run", "results", "results_fd"])]
+    #[arg(long, hide = true, value_name = "FD", conflicts_with_all = ["dry_run", "results", "results_fd", "json"])]
     move_fd: Option<i32>,
 }
 
@@ -2405,6 +2428,7 @@ fn parse_descriptor_copy(
                 | "existing"
                 | "results"
                 | "results_fd"
+                | "json"
                 | "stream_commit_fd"
                 | "as_fd"
                 | "cwd"
@@ -2492,6 +2516,9 @@ fn parse_descriptor_copy(
     );
     let upload = source.is_some();
     let as_fd = copy.as_fd;
+    if copy.results_output.json && [src_fd, as_fd, copy.stream_commit_fd].contains(&Some(1)) {
+        bail!("--json uses stdout for results. Use --results FILE or --results-fd for a payload on descriptor 1");
+    }
     anyhow::ensure!(
         copy.stream_commit_fd.is_none() || copy.stream_commit_fd != src_fd,
         "stream completion and payload descriptors must differ"
@@ -2649,8 +2676,7 @@ fn parse_descriptor_copy(
             },
     });
     args.storage.options = s3;
-    args.output.results = copy.results_output.results.map(OsStringExt::into_vec);
-    args.output.results_fd = copy.results_output.results_fd;
+    args.output.results = copy.results_output.into_target();
     args.native.follow = copy.selection.source.follow;
     args.pscope = parsed.pscope;
     apply_native_copy_operational(&mut args, copy.operational, matches)?;
@@ -2986,8 +3012,7 @@ fn parse_native_copy_with_env(
         }
     }
     let mapping = copy.mapping.take();
-    let results = copy.results_output.results.take();
-    let results_fd = copy.results_output.results_fd.take();
+    let results_fd = copy.results_output.results_fd;
     validate_native_results_fd(results_fd)?;
     let source_endpoint = || {
         parse_native_endpoint(copy.selection.from.as_deref())
@@ -3111,8 +3136,7 @@ fn parse_native_copy_with_env(
             "stream mapping control requires a distinct descriptor greater than 2"
         );
     }
-    args.output.results = results.map(OsStringExt::into_vec);
-    args.output.results_fd = results_fd;
+    args.output.results = copy.results_output.into_target();
     args.output.implicit_storage_prefix = implicit_storage_prefix;
     args.output.suppress_summary = copy.suppress_summary;
     args.output.relay_results = copy.relay_results;
@@ -3152,17 +3176,21 @@ fn parse_native_copy_with_env(
         }
     }
     apply_internal_native_direct(&mut args, env)?;
-    if args.output.results.is_some() || args.output.results_fd.is_some() {
+    if args.output.results.is_some() {
         // Usage-lane refusals (exit 2, no stream): the contract promises a
         // terminal record for every run that gets past argument parsing, so
         // combinations that could never settle a stream stop here.
         if args.route.detach {
             bail!(
-                "--results cannot be used with --detach because the result stream would not remain attached"
+                "--results cannot be used with --detach because the result stream would not remain attached. This also applies to --json and --results-fd"
             );
         }
     }
     if args.output.relay_results {
+        anyhow::ensure!(
+            args.output.results.is_none(),
+            "a coordinator must relay results to the caller"
+        );
         anyhow::ensure!(
             args.route.delegated && args.output.results_token.is_some(),
             "--relay-results is internal to a copy between two servers"
@@ -3673,8 +3701,7 @@ fn native_removal_args(
     args.native.rm = true;
     args.native.rm_cwd = cwd.map(OsStringExt::into_vec);
     args.native.rm_root = root.map(OsStringExt::into_vec);
-    args.output.results = results.results.map(OsStringExt::into_vec);
-    args.output.results_fd = results.results_fd;
+    args.output.results = results.into_target();
     args.syq_path = helper.syq_path;
     args.no_bootstrap = helper.no_bootstrap;
     apply_native_operational(&mut args, operational);

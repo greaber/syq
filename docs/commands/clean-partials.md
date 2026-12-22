@@ -16,8 +16,8 @@ syq clean-partials --dry-run -v backup
 Check for your own files with matching names before running
 `syq clean-partials backup` to delete the listed files.
 
-Add `--on server` to clean a directory on an SSH server. For `--results`
-output, see [Removal records](../automation.md#removal-records).
+Add `--on server` to clean a directory on an SSH server. For `--json`
+or `--results FILE`, see [Removal records](../automation.md#removal-records).
 
 ## Which files are removed
 
@@ -68,6 +68,7 @@ syq clean-partials [OPTIONS] <TREE>...
 |---|---|
 | `--progress` | Show progress even when stderr is not a terminal |
 | `--no-progress` | Never show the human progress display |
+| `--json` | Stream NDJSON results to stdout. Human output goes to stderr |
 | `--results <FILE>` | Write NDJSON results to a new FILE, even in a dry run. Existing files are refused. --results=- creates a file named "-". For a separate stream, use --results-fd |
 | `--results-fd <FD>` | Write the result stream to an inherited file descriptor the caller opened (e.g. `--results-fd 3 3>run.ndjson`); must be above 2 |
 

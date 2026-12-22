@@ -258,6 +258,17 @@ impl Relay {
 /// marked with this copy's results token to `relay`.
 fn relay_stdout(stdout: impl std::io::Read, mut relay: Relay) -> Result<Relay> {
     let mut output_error = None;
+    if crate::output::results_on_stdout() {
+        // Only records decoded and sequenced by the local writer belong on
+        // stdout. Do not hold an output lock while it processes each line.
+        relay_output(
+            stdout,
+            &mut std::io::stderr(),
+            &mut output_error,
+            &mut relay,
+        )?;
+        return Ok(relay);
+    }
     let result = relay_output(
         stdout,
         &mut std::io::stdout().lock(),
@@ -3024,7 +3035,7 @@ pub(crate) fn coordination_command(
         (&srcs, dst, dst),
         (false, false),
         CoordinatorCommand {
-            relay_results: args.output.results.is_some() || args.output.results_fd.is_some(),
+            relay_results: args.output.results.is_some(),
             destination_results: true,
             remote_shell: Some(receiver_rsh(dst.port)),
             peer_login_user: Some(&peer.account),

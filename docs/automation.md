@@ -1,16 +1,16 @@
 # Automation results
 
-For `syq cp`, `syq rm` and `syq clean-partials`, use `--results FILE` to
-write JSON records alongside the human output. Choose a fresh filename
-for each run, even for a preview.
+Add `--json` to `syq cp`, `syq rm` or `syq clean-partials` for one JSON
+record per line on stdout (NDJSON). Human messages go to stderr. Keep the
+two streams separate.
 
 ```sh
-syq cp project --into backup -nv --results copy.ndjson
+syq cp project --into backup -n --json
 ```
 
-Each line is one JSON record. **Require a final `result` record before trusting
-completion.** EOF without one means the outcome is unknown, even if no error
-record appeared.
+**Check the final `result` record and the exit code.** If the stream ends
+without a result, the outcome is unknown. A refused run can still copy files.
+Before running the copy, check the preview's paths and any deletion limits.
 
 For listings and comparisons, use `--json`. [`ls` and `find`](commands/find.md#output)
 write paths as UTF-8 strings. [`diff`](commands/diff.md) and the results
@@ -27,27 +27,26 @@ pending-request, and permission commands print.
 
 ## Writing results
 
-`--results FILE` refuses an existing file. Keep it outside the trees being
-copied or removed. `--results=-` creates a file literally named `-`.
+Choose one output. HTTP downloads do not support result streams.
 
-Use `--results-fd N` with an open descriptor above 2. To send JSON to a
-pipeline, have the shell copy stdout to descriptor 3 before redirecting
-human output to stderr.
+- `--json` sends records to stdout. Use a separate stream if descriptor 1
+  carries file data, for example with `--as-fd 1`.
+- `--results FILE` creates a new file, even for previews. Choose a fresh
+  name outside the trees being copied or removed. Syq follows symlinks in
+  the path only with `--follow`. `--results=-` creates a file named `-`.
+- `--results-fd N` uses a descriptor above 2 that the caller opened.
 
 ```sh
-syq cp project --into backup --results-fd 3 3>&1 1>&2
+syq cp project --into backup -nv --results copy.ndjson
 ```
-
-Syq follows a symlink in the `--results` path only with `--follow`. Human
-stdout and stderr are not part of this contract.
 
 Results are written on the machine where you run syq, also for remote removal
 and for copies between two servers. In a
 [restricted copy between servers](remote-reference.md#results-from-the-destination),
 the destination runs a restricted receiver, which reports its own changes,
 including the ones it refused or failed. `clean-partials` writes
-[removal records](#removal-records). `--results` can't be combined with
-`--detach`.
+[removal records](#removal-records). A detached copy can't return
+a result stream.
 
 If writing the stream fails, syq warns and stops writing it, but the copy or
 removal can continue. Once the stream is open, a completed run or a fatal

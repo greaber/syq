@@ -5,7 +5,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
-pub(super) const RESULTS_HINT: &str = "Write NDJSON to a new file with --results FILE. --results=- creates a file named \"-\". For a separate stream use --results-fd 3 3>run.ndjson.";
+pub(super) const RESULTS_HINT: &str = "Use --json for NDJSON on stdout or --results FILE for a new file. --results=- creates a file named \"-\". For a separate stream use --results-fd 3 3>run.ndjson.";
 const REMOVE_TREE_HINT: &str = "Choose what to remove. Both commands are previews.
     syq rm -nv --src-dir DIR  # Remove the directory and its contents
     syq rm -nv --srcs-in DIR  # Empty it and keep the directory";
@@ -110,7 +110,6 @@ fn suggestion(command: &str, argument: &str, argv: &[OsString]) -> Option<String
         ("syq cp", "--verify") => "To check an existing copy, run syq diff project --into backup --compare hash. To check data in transit, add --integrity-checking transfer=blake3 to syq cp.",
         ("syq cp", "--delete") => "Preview with syq cp project --into backup --prune -nv. After a successful copy, --prune deletes extras inside backup/project.",
         ("syq cp", "--exclude" | "--exclude-from") => "Use --ignore '*.tmp' or --ignore-from FILE. Patterns use gitignore syntax relative to each selected directory.",
-        ("syq cp" | "syq rm", "--json") => RESULTS_HINT,
         ("syq ls" | "syq find", "-a" | "--all") => "Dotfiles are already included. Use syq ls -l for types, readable sizes and UTC times. -h shows help.",
         ("syq ls" | "syq find", "--from") => return Some(format!("List a server with {command} --on server or a bucket with {command} --on s3://bucket.")),
         ("syq cp", "--hash") => "use --compare hash to compare existing files by BLAKE3",

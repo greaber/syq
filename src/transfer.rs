@@ -2705,7 +2705,6 @@ pub fn run(mut args: Args) -> Result<i32> {
         && args.mapping.path.is_none()
         && args.output.results_override.is_none()
         && args.output.results.is_none()
-        && args.output.results_fd.is_none()
         && args.output.results_token.is_none()
         && matches!(
             args.copy_policy.if_exists,

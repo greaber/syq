@@ -82,6 +82,7 @@
         "src-dirs": "src-dir"
       },
       "raw_only": [
+        "json",
         "s3-version-id",
         "verbose",
         "quiet",
@@ -135,6 +136,7 @@
         "src-dirs": "src-dir"
       },
       "raw_only": [
+        "json",
         "verbose",
         "quiet",
         "progress",
@@ -185,6 +187,7 @@
       ],
       "aliases": {},
       "raw_only": [
+        "json",
         "on",
         "cwd",
         "root",

@@ -1,8 +1,8 @@
 //! `--results`: an NDJSON stream of machine-readable operation outcomes for
 //! native cp and rm. Every record carries `schema` (`syq.automation`),
 //! `schema_version`, and a monotonic `seq`. The stream
-//! target is a freshly created file (`--results FILE`) or a descriptor the
-//! caller opened (`--results-fd N`); human output is untouched.
+//! target can be stdout (--json), a new file (--results FILE) or an
+//! inherited descriptor (--results-fd N).
 //!
 //! Version-1 coverage: one `run` record first (run id, mode, dry-run flags,
 //! sanitized endpoints, and copy-only prune/mapping flags); sampled `progress`
@@ -541,62 +541,69 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
     if let Some(writer) = &args.output.results_override {
         return Ok(Some(writer.clone()));
     }
-    let requested = args.output.results.is_some()
-        || args.output.results_fd.is_some()
-        || args.output.relay_results;
-    if !requested {
-        return Ok(None);
-    }
-    let out: Box<dyn std::io::Write + Send> = if args.output.relay_results {
-        Box::new(crate::destination_results::relay::CoordinatorLines::new(
-            args.output
-                .results_token
-                .as_deref()
-                .context("relayed results need their internal token")?,
-        ))
-    } else if let Some(fd) = args.output.results_fd {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags == -1 {
-            bail!(
-                "--results-fd {fd}: descriptor is not open; connect it in the caller, e.g. --results-fd {fd} {fd}>run.ndjson"
-            );
+    use crate::cli::ResultsTarget;
+    let out: Box<dyn std::io::Write + Send> = match &args.output.results {
+        None if args.output.relay_results => {
+            Box::new(crate::destination_results::relay::CoordinatorLines::new(
+                args.output
+                    .results_token
+                    .as_deref()
+                    .context("relayed results need their internal token")?,
+            ))
         }
-        if flags & libc::O_ACCMODE == libc::O_RDONLY {
-            bail!(
-                "--results-fd {fd}: descriptor is open read-only; connect it for writing, e.g. --results-fd {fd} {fd}>run.ndjson"
-            );
-        }
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-            bail!("--results-fd {fd}: {}", std::io::Error::last_os_error());
-        }
-        // Safety: the descriptor is inherited, open, and explicitly handed
-        // to syq. The operation owns it until the writer is dropped.
-        Box::new(unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) })
-    } else {
-        let results = args.output.results.as_deref().expect("results requested");
-        let path = std::path::PathBuf::from(OsStr::from_bytes(results).to_os_string());
-        let policy = if args.native.interface == Interface::Rsync {
-            OperatorSymlinkPolicy::TrustedOwner
-        } else if args.native.follow {
-            OperatorSymlinkPolicy::FollowAll
-        } else {
-            OperatorSymlinkPolicy::Refuse
-        };
-        let file = crate::fsops::create_operator_file(results, policy).map_err(|error| {
-            if error.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
-            }) {
-                anyhow::anyhow!(
-                    "--results {}: the file already exists; a results file holds exactly one run — remove it or choose a new name (recurring jobs can timestamp: run-$(date +%s).ndjson)",
-                    path.display()
-                )
-            } else {
-                anyhow::anyhow!("--results {}: {error}", path.display())
+        None => return Ok(None),
+        Some(ResultsTarget::Stdout) => {
+            let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
+            if flags == -1 || flags & libc::O_ACCMODE == libc::O_RDONLY {
+                bail!("--json needs writable stdout for its result stream");
             }
-        })?;
-        Box::new(file)
+            Box::new(std::io::stdout())
+        }
+        Some(ResultsTarget::Descriptor(fd)) => {
+            let fd = *fd;
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags == -1 {
+                bail!(
+                    "--results-fd {fd}: descriptor is not open; connect it in the caller, e.g. --results-fd {fd} {fd}>run.ndjson"
+                );
+            }
+            if flags & libc::O_ACCMODE == libc::O_RDONLY {
+                bail!(
+                    "--results-fd {fd}: descriptor is open read-only; connect it for writing, e.g. --results-fd {fd} {fd}>run.ndjson"
+                );
+            }
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                bail!("--results-fd {fd}: {}", std::io::Error::last_os_error());
+            }
+            // Safety: the descriptor is inherited, open, and explicitly handed
+            // to syq. The operation owns it until the writer is dropped.
+            Box::new(unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) })
+        }
+        Some(ResultsTarget::File(results)) => {
+            let path = std::path::PathBuf::from(OsStr::from_bytes(results).to_os_string());
+            let policy = if args.native.interface == Interface::Rsync {
+                OperatorSymlinkPolicy::TrustedOwner
+            } else if args.native.follow {
+                OperatorSymlinkPolicy::FollowAll
+            } else {
+                OperatorSymlinkPolicy::Refuse
+            };
+            let file = crate::fsops::create_operator_file(results, policy).map_err(|error| {
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
+                }) {
+                    anyhow::anyhow!(
+                        "--results {}: the file already exists; a results file holds exactly one run — remove it or choose a new name (recurring jobs can timestamp: run-$(date +%s).ndjson)",
+                        path.display()
+                    )
+                } else {
+                    anyhow::anyhow!("--results {}: {error}", path.display())
+                }
+            })?;
+            Box::new(file)
+        }
     };
     let mut writer = ResultsWriter::new(out);
     if args.streams.mapping_fd.is_some() {
@@ -1076,6 +1083,10 @@ impl ResultsWriter {
 
     fn mark_dead(&self, error: &std::io::Error) {
         if !self.dead.swap(true, Relaxed) {
+            if crate::output::results_on_stdout() {
+                crate::output::command_stdout_failed(error);
+                return;
+            }
             crate::output::diagnostic!(
                 "syq: warning: --results stream failed ({error}); further records are lost"
             );

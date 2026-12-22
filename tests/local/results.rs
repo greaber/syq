@@ -1260,9 +1260,133 @@ fn native_cp_results_fd_refusals() {
     assert!(stderr_of(&out).contains("above 2"), "{}", stderr_of(&out));
 }
 
+/// Stdout is entirely NDJSON even with progress, summaries and verbose paths.
+fn json_records(out: &Output, code: i32) -> Vec<serde_json::Value> {
+    assert_eq!(out.status.code(), Some(code), "{}", stderr_of(out));
+    let stream = std::str::from_utf8(&out.stdout).unwrap();
+    assert_automation_stream(&automation_validator(), stream, "stdout");
+    let records: Vec<serde_json::Value> = stream
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.last().unwrap()["exit_code"], code);
+    records
+}
+
+#[test]
+fn json_stdout_covers_previews_live_runs_and_refusals() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"new");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(args)
+            .arg("--json")
+            .current_dir(t.path(""))
+            .run()
+            .unwrap()
+    };
+    let preview = run(&["cp", "-nv", "--srcs-in", "src", "--into", "dst"]);
+    let records = json_records(&preview, 0);
+    assert!(records
+        .iter()
+        .any(|r| r["type"] == "trace" && r["dst"]["value"] == "file"));
+    assert!(stderr_of(&preview).contains("dst/file"));
+    assert!(!t.path("dst").exists());
+    let live = run(&[
+        "cp",
+        "-v",
+        "--progress",
+        "--srcs-in",
+        "src",
+        "--into",
+        "dst",
+    ]);
+    assert_eq!(
+        json_records(&live, 0).last().unwrap()["files_transferred"],
+        1
+    );
+    assert_eq!(read(&t.path("dst/file")), b"new");
+    let failed = run(&["cp", "--srcs-in", "missing", "--into", "dst"]);
+    assert!(json_records(&failed, 1)
+        .iter()
+        .any(|r| r["type"] == "error"));
+    let clean = run(&["clean-partials", "-nv", "dst"]);
+    assert_eq!(json_records(&clean, 0)[0]["mode"], "rm");
+    let removal = run(&["rm", "-nv", "dst/file"]);
+    assert!(json_records(&removal, 0)
+        .iter()
+        .any(|r| r["type"] == "removal_trace"));
+    assert_eq!(read(&t.path("dst/file")), b"new");
+    let removal = run(&["rm", "-q", "dst/file"]);
+    assert!(json_records(&removal, 0)
+        .iter()
+        .any(|r| r["type"] == "removal_result"));
+    assert!(!t.path("dst/file").exists());
+}
+
+#[test]
+fn json_stdout_is_exclusive_with_other_result_and_payload_writers() {
+    let t = Tmp::new();
+    write(&t.path("src"), b"data");
+    for extra in [
+        &["--as-fd", "1"][..],
+        &["--as", "dst", "--results", "results"],
+        &["--as", "dst", "--results-fd", "3"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "src", "--json"])
+            .args(extra)
+            .current_dir(t.path(""))
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
+        assert!(out.stdout.is_empty());
+        assert!(stderr_of(&out).contains("--json"));
+        assert!(!t.path("dst").exists() && !t.path("results").exists());
+    }
+    let stream = syq_cp_in(
+        &t.path(""),
+        &["--src-fd", "0", "--as", "dst", "--json"],
+        Some(b"data"),
+    );
+    assert!(json_records(&stream, 0)
+        .iter()
+        .any(|r| r["type"] == "stream_result"));
+    assert_eq!(read(&t.path("dst")), b"data");
+}
+
+#[test]
+fn remote_json_stdout_keeps_human_output_separate() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    write(&t.path("src/file"), b"remote");
+    for extra in [&["-n", "--json"][..], &["--json"]] {
+        let out = remote_copy_output(&t, &rsh, extra);
+        let records = json_records(&out, 0);
+        let event = if extra.contains(&"-n") {
+            "trace"
+        } else {
+            "operation_result"
+        };
+        assert!(records
+            .iter()
+            .any(|r| r["type"] == event && r["dst"]["value"] == "file"));
+        assert!(
+            stderr_of(&out).contains("dst-remote/file"),
+            "{}",
+            stderr_of(&out)
+        );
+    }
+    assert_eq!(read(&t.path("dst-remote/file")), b"remote");
+}
+
 /// A copy between two servers through `rsh`, coordinated on the
 /// destination host, writing results on this machine.
 fn remote_results_copy(t: &Tmp, rsh: &Path, extra: &[&str]) -> std::process::Output {
+    remote_copy_output(t, rsh, &[extra, &["--results", "r-remote.ndjson"]].concat())
+}
+
+fn remote_copy_output(t: &Tmp, rsh: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_syq"))
         .args(["cp", "--rsh"])
         .arg(rsh)
@@ -1272,7 +1396,6 @@ fn remote_results_copy(t: &Tmp, rsh: &Path, extra: &[&str]) -> std::process::Out
         .args(["--to", "hostB", "--coordinate-at", "dst", "--into"])
         .arg(t.path("dst-remote"))
         .args(extra)
-        .args(["--results", "r-remote.ndjson"])
         .current_dir(t.path(""))
         .env("FAKE_REMOTE_HOME", t.path("remote-home"))
         .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
