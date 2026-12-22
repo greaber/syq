@@ -11,7 +11,7 @@ Put the source options (`--from`, `-C` or `--root`, `--src-fd`, selectors,
 and `--mapping`) before `--to` and the placement option. For a name that
 starts with a dash, use `./-receipt` or `--src=-receipt`.
 
-For [JSON results](../automation.md#writing-results), use `--json` for stdout
+For [NDJSON results](../automation.md#writing-results), use `--results-fd 1` for stdout
 or `--results FILE` for a new file. `SYQ_CP_OPTIONS` adds arguments through
 the [environment](../environment.md).
 
@@ -152,9 +152,8 @@ syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 
 | Argument / option | Meaning |
 |---|---|
-| `--json` | Stream NDJSON results to stdout. Human output goes to stderr |
 | `--results <FILE>` | Write NDJSON results to a new FILE, even in a dry run. Existing files are refused. --results=- creates a file named "-". For a separate stream, use --results-fd |
-| `--results-fd <FD>` | Write the result stream to an inherited file descriptor the caller opened (e.g. `--results-fd 3 3>run.ndjson`); must be above 2 |
+| `--results-fd <FD>` | Write NDJSON results to an open descriptor. Use 1 for stdout (messages go to stderr) or a descriptor above 2 for a separate stream |
 | `-n, --dry-run` | Preview without changing files; remote setup may still install syq, and requested results files are still written |
 | `-v, --verbose...` | List files with -v; show connection details with -vv |
 | `-q, --quiet` | Suppress non-error messages |

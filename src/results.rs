@@ -1,7 +1,7 @@
 //! `--results`: an NDJSON stream of machine-readable operation outcomes for
 //! native cp and rm. Every record carries `schema` (`syq.automation`),
 //! `schema_version`, and a monotonic `seq`. The stream
-//! target can be stdout (--json), a new file (--results FILE) or an
+//! target can be stdout (--results-fd 1), a new file (--results FILE) or an
 //! inherited descriptor (--results-fd N).
 //!
 //! Version-1 coverage: one `run` record first (run id, mode, dry-run flags,
@@ -568,10 +568,10 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
             ))
         }
         None => return Ok(None),
-        Some(ResultsTarget::Stdout) => {
+        Some(ResultsTarget::Descriptor(libc::STDOUT_FILENO)) => {
             let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
             if flags == -1 || flags & libc::O_ACCMODE == libc::O_RDONLY {
-                bail!("--json needs writable stdout for its result stream");
+                bail!("--results-fd 1 needs writable stdout for its result stream");
             }
             Box::new(std::io::stdout())
         }

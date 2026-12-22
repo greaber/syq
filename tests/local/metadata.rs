@@ -2730,7 +2730,7 @@ fn matching_contents_keep_truncated_mtimes_and_other_names() {
         }
         let before = fs::metadata(&dst).unwrap();
         for flag in ["-n", "--no-progress"] {
-            let args = [compare, "--copy-metadata=mtime", "--json", flag];
+            let args = [compare, "--copy-metadata=mtime", "--results-fd", "1", flag];
             let out = metadata_copy(&t, ssh.as_deref(), &src, &dst, &args);
             assert_mtime_updates(&out, 0);
             let after = fs::metadata(&dst).unwrap();
@@ -2763,7 +2763,8 @@ fn in_place_retry_applies_mtime_when_the_written_bytes_match() {
                 "--copy-metadata=mtime,atimes",
                 "--transfer-strategy=aligned-block",
                 "--performance-tuning=copy-path=ranges,workers=1,comparison-block-size=64K",
-                "--json",
+                "--results-fd",
+                "1",
                 "--no-progress",
                 "--no-tcp",
                 "--syq-path",
@@ -2811,7 +2812,13 @@ fn size_match_repairs_mtime_without_replacing_contents() {
         ("--no-progress", 1, 1_700_000_000),
         ("--no-progress", 0, 1_700_000_000),
     ] {
-        let args = ["--compare=size", "--copy-metadata=mtime", "--json", flag];
+        let args = [
+            "--compare=size",
+            "--copy-metadata=mtime",
+            "--results-fd",
+            "1",
+            flag,
+        ];
         assert_mtime_updates(&metadata_copy(&t, None, &src, &dst, &args), expected);
         let after = fs::metadata(&dst).unwrap();
         assert_eq!(after.ino(), before.ino());
@@ -2842,7 +2849,8 @@ fn matching_contents_still_take_an_exact_mapping_mtime() {
                 "--into",
                 "dst",
                 "--compare=hash",
-                "--json",
+                "--results-fd",
+                "1",
                 flag,
             ],
             Some(entry.to_string().as_bytes()),

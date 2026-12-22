@@ -173,8 +173,8 @@ does not change placement. Directories copy recursively.
 
   -n, --dry-run     Preview. Remote setup may install syq.
   -v, --verbose     List paths. Try -nv to see the plan.
-  --json            NDJSON on stdout. Messages on stderr.
   --results FILE    New NDJSON file even in a preview.
+  --results-fd 1    NDJSON on stdout. Messages on stderr.
   --compare hash    Check contents. Default is size + mtime.
   --if-exists keep  Skip existing files. Default is update.
   --ignore PATTERN  Skip matches. See also --ignore-from.

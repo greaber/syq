@@ -174,7 +174,7 @@ os.utime(p, (1700000000, 1700000000))
     remote(prepare + 'p.chmod(0o600)')
     result = subprocess.run(
         ['syq', 'cp', '--from', 'source', path, '--to', 'destination', '--as', path,
-         '--copy-metadata=permissions', '--json', '-q'],
+         '--copy-metadata=permissions', '--results-fd', '1', '-q'],
         check=True, stdout=subprocess.PIPE, timeout=60,
     )
     terminal = json.loads(result.stdout.splitlines()[-1])

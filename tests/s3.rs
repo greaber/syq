@@ -4493,7 +4493,8 @@ fn s3_preview_names_blocked_keys_without_sending_delete() {
             "--max-delete",
             "0",
             "-nq",
-            "--json",
+            "--results-fd",
+            "1",
         ],
     );
     assert_eq!(
@@ -7674,7 +7675,8 @@ fn s3_quiet_results_distinguish_a_real_marker_repair_from_child_writes() {
                     "--as",
                     "output",
                     "--prune-before",
-                    "--json",
+                    "--results-fd",
+                    "1",
                     flag,
                 ],
             );

@@ -1447,14 +1447,87 @@ fn native_cp_results_fd_refusals() {
     assert!(!out.status.success());
     assert!(stderr_of(&out).contains("read-only"), "{}", stderr_of(&out));
     assert!(!t.path("dst").exists());
-    // Slots 0-2 belong to stdin/stdout/stderr.
-    let out = syq_cp_in(
-        &t.path(""),
-        &["--srcs-in", "src", "--into", "dst", "--results-fd", "1"],
-        None,
-    );
+    // Stdout is usable. Stdin and the diagnostic stream are reserved.
+    for fd in ["0", "2"] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &["--srcs-in", "src", "--into", "dst", "--results-fd", fd],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            stderr_of(&out).contains("1 for stdout"),
+            "{}",
+            stderr_of(&out)
+        );
+        assert!(!t.path("dst").exists());
+    }
+    let out = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"exec "$1" cp --srcs-in src --into dst --results-fd 1 1</dev/null"#,
+            "sh",
+        ])
+        .arg(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(t.path(""))
+        .run()
+        .unwrap();
     assert!(!out.status.success());
-    assert!(stderr_of(&out).contains("above 2"), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("writable stdout"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(!t.path("dst").exists());
+}
+
+#[test]
+fn preview_skips_traces_for_an_owner_it_cannot_change() {
+    // Request the destination's own group in the mapping. Only the owner
+    // of these system entries differs, even on a single-group account.
+    let uid = unsafe { libc::geteuid() };
+    let (Ok(dir), Ok(file)) = (
+        fs::symlink_metadata("/usr/bin"),
+        fs::symlink_metadata("/usr/bin/true"),
+    ) else {
+        return;
+    };
+    if uid == 0 || !dir.is_dir() || !file.is_file() || dir.uid() == uid || file.uid() == uid {
+        return;
+    }
+    let t = Tmp::new();
+    fs::create_dir_all(t.path("dst/sub")).unwrap();
+    write(&t.path("dst/file"), &fs::read("/usr/bin/true").unwrap());
+    let mut mapping = String::new();
+    for (src, dst, kind) in [("bin", "sub", "dir"), ("bin/true", "file", "file")] {
+        let mut entry: serde_json::Value =
+            serde_json::from_str(&entry_line(src, dst, Some(kind))).unwrap();
+        entry["metadata"] =
+            serde_json::json!({"gid": fs::metadata(t.path(&format!("dst/{dst}"))).unwrap().gid()});
+        mapping.push_str(&format!("{entry}\n"));
+    }
+    for compare in ["--compare=size", "--compare=hash"] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "-C",
+                "/usr",
+                "--mapping",
+                "-",
+                "--into",
+                "dst",
+                "--copy-metadata=ownership",
+                "-nq",
+                compare,
+                "--results-fd",
+                "1",
+            ],
+            Some(mapping.as_bytes()),
+        );
+        let records = json_records(&out, 0);
+        assert!(!records.iter().any(|r| r["type"] == "trace"), "{records:?}");
+        assert_eq!(records.last().unwrap()["metadata_updates"], 0);
+    }
 }
 
 /// Stdout is entirely NDJSON even with progress, summaries and verbose paths.
@@ -1487,7 +1560,8 @@ fn json_prune_order_and_blocked_paths_are_distinct_from_the_copy_plan() {
                     mode,
                     "--max-delete",
                     "2",
-                    "--json",
+                    "--results-fd",
+                    "1",
                     flag,
                 ],
                 None,
@@ -1548,7 +1622,8 @@ fn json_distinguishes_empty_destination_creation_from_an_empty_rerun() {
                 "map",
                 "--into",
                 "dst",
-                "--json",
+                "--results-fd",
+                "1",
                 flag,
             ],
             None,
@@ -1580,7 +1655,8 @@ fn json_counts_metadata_only_changes_and_zero_on_rerun() {
                 "--as",
                 "dst/target",
                 "--copy-metadata=permissions",
-                "--json",
+                "--results-fd",
+                "1",
                 flag,
             ],
             None,
@@ -1617,7 +1693,8 @@ fn quiet_json_counts_directory_repairs_once() {
                 "--as",
                 "dst",
                 "--copy-metadata=permissions",
-                "--json",
+                "--results-fd",
+                "1",
                 flag,
             ],
             None,
@@ -1651,7 +1728,7 @@ fn json_stdout_covers_previews_live_runs_and_refusals() {
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_syq"))
             .args(args)
-            .arg("--json")
+            .args(["--results-fd", "1"])
             .current_dir(t.path(""))
             .run()
             .unwrap()
@@ -1705,19 +1782,19 @@ fn json_stdout_is_exclusive_with_other_result_and_payload_writers() {
         &["--as", "dst", "--results-fd", "3"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args(["cp", "src", "--json"])
+            .args(["cp", "src", "--results-fd", "1"])
             .args(extra)
             .current_dir(t.path(""))
             .run()
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
         assert!(out.stdout.is_empty());
-        assert!(stderr_of(&out).contains("--json"));
+        assert!(stderr_of(&out).contains("--results-fd"));
         assert!(!t.path("dst").exists() && !t.path("results").exists());
     }
     let stream = syq_cp_in(
         &t.path(""),
-        &["--src-fd", "0", "--as", "dst", "--json"],
+        &["--src-fd", "0", "--as", "dst", "--results-fd", "1"],
         Some(b"data"),
     );
     assert!(json_records(&stream, 0)
@@ -1731,7 +1808,7 @@ fn remote_json_stdout_keeps_human_output_separate() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     write(&t.path("src/file"), b"remote");
-    for extra in [&["-n", "--json"][..], &["--json"]] {
+    for extra in [&["-n", "--results-fd", "1"][..], &["--results-fd", "1"]] {
         let out = remote_copy_output(&t, &rsh, extra);
         let records = json_records(&out, 0);
         let event = if extra.contains(&"-n") {

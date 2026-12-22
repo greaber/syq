@@ -1,11 +1,12 @@
 # Automation results
 
-Add `--json` to `syq cp`, `syq rm` or `syq clean-partials` for one JSON
-record per line on stdout (NDJSON). Human messages go to stderr. Keep the
+`syq cp`, `syq rm` and `syq clean-partials` write results as one JSON record
+per line (NDJSON). Use `--results FILE` for a new file or `--results-fd 1`
+for stdout. With results on stdout, human messages go to stderr. Keep the
 two streams separate.
 
 ```sh
-syq cp project --into backup -n --json
+syq cp project --into backup -n --results-fd 1
 ```
 
 **Check the final `result` record and the exit code.** If the stream ends
@@ -29,12 +30,13 @@ pending-request, and permission commands print.
 
 Choose one output. HTTP downloads do not support result streams.
 
-- `--json` sends records to stdout. Use a separate stream if descriptor 1
-  carries file data, for example with `--as-fd 1`.
 - `--results FILE` creates a new file, even for previews. Choose a fresh
   name outside the trees being copied or removed. Syq follows symlinks in
   the path only with `--follow`. `--results=-` creates a file named `-`.
-- `--results-fd N` uses a descriptor above 2 that the caller opened.
+- `--results-fd N` writes to an open file descriptor. Choose `1` for stdout
+  or a number above 2 for a separate stream. If `--as-fd 1` sends file data
+  to stdout, send results elsewhere, for example with
+  `--results-fd 3 3>run.ndjson`. The shell opens that file and can overwrite it.
 
 ```sh
 syq cp project --into backup -nv --results copy.ndjson

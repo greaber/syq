@@ -823,14 +823,12 @@ fn native_option_hints_leave_invalid_commands_rejected() {
         (&["cp", "--delete"], &["--prune -nv", "backup/project"]),
         (&["cp", "--exclude=*.tmp"], &["--ignore", "gitignore"]),
         (
+            &["cp", "--json"],
+            &["--results FILE", "new file", "--results-fd"],
+        ),
+        (
             &["cp", "--results", "-"],
-            &[
-                "--json",
-                "--results FILE",
-                "--results=-",
-                "file named",
-                "--results-fd",
-            ],
+            &["--results=-", "file named", "--results-fd"],
         ),
         (&["cp", "--inot"], &["--into"]),
         (

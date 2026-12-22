@@ -26,7 +26,6 @@ const REFUSED: &[&str] = &[
     "ignore_from",
     "results",
     "results_fd",
-    "json",
     "detach",
 ];
 
