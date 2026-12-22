@@ -658,10 +658,8 @@ mod tests {
 
     #[test]
     fn a_file_that_beat_the_watch_on_its_new_directory_has_arrived() {
-        // Resolved as syq's `test_support` does, which this package cannot use.
-        let ambient = std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into());
-        let temporary = fs::canonicalize(ambient).unwrap();
-        let root = temporary.join(format!("wind-tunnel-test-{}", std::process::id()));
+        let program = std::env::current_exe().unwrap();
+        let root = program.with_file_name(format!("wind-tunnel-test-{}", std::process::id()));
         let files = FileSet::new(&[(2, 1)], 1, 1);
         write_files(&root, &files, 0).unwrap();
         let mut watcher = Watcher::new(&files).unwrap();
