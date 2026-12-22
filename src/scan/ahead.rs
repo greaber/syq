@@ -68,8 +68,9 @@ const EXTENT: Extent = Extent {
     part: PART,
     trims: false,
 };
-/// Directories to keep open for each thread, or for a walk that never has
-/// any, so that those in them open without a walk through all their parents.
+/// Directories to keep open for each thread that there may be, so that those
+/// in them open without a walk through all their parents. A walk by itself
+/// keeps as many, and one that never has threads some more.
 const PARENTS: usize = 2;
 const WALK_PARENTS: usize = 8;
 /// A thread starts only for work that takes about this long. The names of a
@@ -1022,6 +1023,9 @@ impl Ahead {
     fn retain(&self, state: &mut State, parent: Arc<File>) -> Option<Arc<File>> {
         let most = if self.walks_alone {
             WALK_PARENTS
+        } else if state.unasked.is_some() {
+            // There may be few descriptors.
+            PARENTS
         } else {
             PARENTS * state.most_threads
         };
@@ -2135,13 +2139,17 @@ mod tests {
     fn descriptors_are_counted_before_the_first_thread_starts() {
         let directory = crate::test_support::tempdir().unwrap();
         for index in 0..20 {
-            fs::create_dir(directory.path().join(format!("d{index}"))).unwrap();
+            fs::create_dir_all(directory.path().join(format!("d{index}/in"))).unwrap();
         }
         for patience in [Duration::MAX, Duration::ZERO] {
             let mut reader = reader(reading(directory.path()), 2, patience).asking(1);
             let start = reader.start_at("");
             for directory in below(reader.entries(&start)) {
-                assert!(reader.entries(&directory).is_empty());
+                assert_eq!(reader.entries(&directory).len(), 1);
+                // Until then, the walk keeps few directories open.
+                let state = reader.ahead.lock();
+                let most = if state.unasked.is_some() { 1 } else { 2 };
+                assert!(state.parents.len() <= most * PARENTS);
             }
             let state = reader.ahead.lock();
             assert_eq!(state.unasked.is_some(), patience == Duration::MAX);
