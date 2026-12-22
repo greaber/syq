@@ -161,8 +161,8 @@ pub type PathBytes = Vec<u8>;
 
 /// A syntactically strict descriptor-relative source path.
 ///
-/// Source discovery and stat operations use this reference as their authority;
-/// the parallel legacy pathname is only a display/compatibility spelling.
+/// This reference authorizes source discovery and stat operations. Any
+/// accompanying pathname is for display only.
 #[derive(Serialize, Clone, Debug, Eq, PartialEq)]
 pub struct RegisteredPath {
     root: RegisteredRootId,
@@ -417,8 +417,7 @@ pub use syq_rooted::TargetCondition;
 pub struct SmallRead {
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub path: PathBytes,
-    /// Authoritative source capability. `path` is only a diagnostic/legacy
-    /// spelling when this is present.
+    /// Authoritative source capability. When present, `path` is for diagnostics only.
     pub source: Option<RegisteredPath>,
     pub attempt: u32,
     pub len: u32,
@@ -2232,8 +2231,7 @@ pub enum WireResponse<Data> {
     },
     Snapshot(SnapshotReply),
     SnapshotNotices(u8),
-    /// A successful ConfigureTransferHashing response with optional
-    /// worker limits. Obey the released preamble identity (see server).
+    /// A successful ConfigureTransferHashing response with optional worker limits.
     Configured(crate::resources::Capacity),
 }
 
