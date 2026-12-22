@@ -1087,7 +1087,7 @@ async fn fresh_refusals_leave_room_for_work_while_old_retries_drain() {
     assert_eq!(*limits.borrow_and_update(), 14);
     new.clear();
     let running = [budget.acquire().await, budget.acquire().await];
-    assert!(futures_util::poll!(budget.acquire()).is_pending());
+    assert!(futures_util::poll!(Box::pin(budget.acquire())).is_pending());
     drop(late);
     assert_eq!(*limits.borrow_and_update(), 13);
     drop(old);
@@ -1124,7 +1124,7 @@ async fn progress_retires_burst_evidence_even_with_sleeping_retries() {
     let stray = budget.acquire().await;
     outage.throttled_attempt(Some(stray.generation()));
     assert_eq!(budget.limit(), 16);
-    assert!(futures_util::poll!(budget.acquire()).is_ready());
+    assert!(futures_util::poll!(Box::pin(budget.acquire())).is_ready());
     drop(old);
     assert_eq!(budget.limit(), 16);
 }
