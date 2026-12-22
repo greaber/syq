@@ -2,25 +2,71 @@
 //! uses one scratch buffer, so it makes smaller reads at scattered offsets.
 //! Keep the sequential 1 MiB reads within each part for uncached sources.
 use super::super::subtrees::{self, Part};
-use super::{Digest, HashAlgorithm, Hashes, Result};
+use super::{Algorithm, ComparisonAlgorithm, Digest, HashAlgorithm, Hashes, Result};
 use base64::Engine as _;
 use md5_many::{Md5Many, Md5State};
 use rayon::prelude::*;
 use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
 
+pub(super) fn matches_request(
+    request: Algorithm,
+    part_checksums: Algorithm,
+    whole: HashAlgorithm,
+    comparison: Option<ComparisonAlgorithm>,
+) -> bool {
+    // Only ordinary uploads add Content-MD5 to an otherwise unchecked
+    // request. Delegated uploads keep their authorization checksum path.
+    request == Algorithm::None
+        && part_checksums == Algorithm::Md5
+        && whole == HashAlgorithm::Blake3
+        && comparison.is_none()
+}
+
 pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Md5Many> {
-    let parts = size / part_size;
-    if parts < 32 {
+    if part_size != 16 << 20 || size / part_size < 32 {
         return None;
     }
     let engine = Md5Many::new();
     // Leave at least one full group for every worker on large machines.
-    if engine.lanes() < 8 || parts / (engine.lanes() as u64) < rayon::current_num_threads() as u64 {
+    if engine.lanes() < 8
+        || size / part_size / (engine.lanes() as u64) < rayon::current_num_threads() as u64
+    {
         return None;
     }
-    let fs = crate::fsops::file_system_of(file).ok()?;
-    (fs.facts().local_userspace_copy && cached(file, size)).then_some(engine)
+    // A syscall filter could kill the process on an unfamiliar syscall.
+    // Check this worker's mode, and skip the hint if it is unknown.
+    let status = std::fs::read("/proc/thread-self/status").ok()?;
+    if !unfiltered(&status) {
+        return None;
+    }
+    // fstatfs itself can cost a server round trip on a network mount.
+    let id = syq_rooted::btrfs::fdinfo_mount_id(file)?;
+    let mounts = BufReader::new(File::open("/proc/self/mountinfo").ok()?);
+    (local_mount(mounts, id) && cached(file, size)).then_some(engine)
+}
+
+fn unfiltered(status: &[u8]) -> bool {
+    status
+        .split(|b| *b == b'\n')
+        .any(|line| line == b"Seccomp:\t0")
+}
+
+fn local_mount(mounts: impl BufRead, id: u64) -> bool {
+    let want = id.to_string();
+    for line in mounts.split(b'\n') {
+        let Ok(line) = line else { return false };
+        let mut fields = line.split(|b| *b == b' ');
+        if fields.next() == Some(want.as_bytes()) {
+            return fields.any(|f| f == b"-")
+                && matches!(
+                    fields.next(),
+                    Some(b"ext2" | b"ext3" | b"ext4" | b"xfs" | b"tmpfs")
+                );
+        }
+    }
+    false
 }
 
 fn cached(file: &File, size: u64) -> bool {
@@ -51,37 +97,40 @@ pub(super) fn hash<R>(
 where
     R: FnMut(&mut [u8], u64) -> Result<()>,
 {
-    let width = engine.lanes() as u64;
-    let count = size.div_ceil(part_size);
-    let groups = (0..count.div_ceil(width))
+    let width = engine.lanes();
+    let count = size.div_ceil(part_size) as usize;
+    // Only equal, full lanes use the library's fast kernel. A short group
+    // can otherwise occupy a single worker longer than all the full groups.
+    // Schedule its parts individually with the usual 1 MiB read size.
+    let batched = (size / part_size) as usize / width * width;
+    let jobs: Vec<_> = (0..batched)
+        .step_by(width)
+        .map(|i| i..i + width)
+        .chain((batched..count).map(|i| i..i + 1))
+        .collect();
+    let groups = jobs
         .into_par_iter()
-        .map(|group| -> Result<_> {
-            let first = group * width;
-            let mut parts = Vec::new();
-            for index in first..(first + width).min(count) {
-                let start = index * part_size;
-                let end = (start + part_size).min(size);
-                parts.push((start, open(end)?, Part::new(start, end - start)));
+        .map(|indices| -> Result<_> {
+            let length = part_size.min(size - indices.start as u64 * part_size);
+            let mut parts = Vec::with_capacity(indices.len());
+            for index in indices {
+                let start = index as u64 * part_size;
+                parts.push((start, open(start + length)?, Part::new(start, length)));
             }
             let mut states = vec![Md5State::new(); parts.len()];
             let mut scratch = crate::s3::file_body::scratch();
-            let step = scratch.len() / width as usize;
-            for offset in (0..part_size.min(size - first * part_size)).step_by(step) {
+            let step = scratch.len() / parts.len();
+            for offset in (0..length).step_by(step) {
+                let n = (length - offset).min(step as u64) as usize;
                 let mut slices = Vec::with_capacity(parts.len());
                 for ((start, read, tree), chunk) in
                     parts.iter_mut().zip(scratch.chunks_exact_mut(step))
                 {
-                    let pos = *start + offset;
-                    // Only the final part can run out before the others.
-                    if pos >= size {
-                        break;
-                    }
-                    let n = (part_size - offset).min(size - pos).min(step as u64) as usize;
-                    read(&mut chunk[..n], pos)?;
+                    read(&mut chunk[..n], *start + offset)?;
                     tree.update(&chunk[..n]);
                     slices.push(&chunk[..n]);
                 }
-                engine.update_many(&mut states[..slices.len()], &slices);
+                engine.update_many(&mut states, &slices);
             }
             Ok(states
                 .into_iter()
@@ -95,7 +144,7 @@ where
                 .collect::<Vec<_>>())
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut checksums = Vec::with_capacity(count as usize);
+    let mut checksums = Vec::with_capacity(count);
     let mut pieces = Vec::new();
     for (checksum, subtrees) in groups.into_iter().flatten() {
         checksums.push(checksum);
@@ -112,8 +161,38 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::s3::checksum::Algorithm;
     use std::sync::Mutex;
+
+    #[test]
+    fn only_ordinary_md5_without_comparison_qualifies() {
+        use Algorithm::{Md5, Sha256};
+        let ordinary = Algorithm::None;
+        let blake = HashAlgorithm::Blake3;
+        assert!(matches_request(ordinary, Md5, blake, None));
+        assert!(!matches_request(Md5, Md5, blake, None));
+        assert!(!matches_request(Sha256, Sha256, blake, None));
+        assert!(!matches_request(ordinary, Algorithm::None, blake, None));
+        assert!(!matches_request(ordinary, Md5, HashAlgorithm::Sha256, None));
+        assert!(!matches_request(
+            ordinary,
+            Md5,
+            blake,
+            Some(ComparisonAlgorithm::Hash(blake))
+        ));
+    }
+
+    #[test]
+    fn skip_the_cache_probe_with_filters_or_unknown_or_remote_mounts() {
+        assert!(unfiltered(b"Name:\tsyq\nSeccomp:\t0\n"));
+        assert!(!unfiltered(b"Seccomp:\t2\nSeccomp_filters:\t0\n"));
+        assert!(!unfiltered(b""));
+        let mounts =
+            &b"12 1 0:1 / / rw - nfs4 host:/ rw\n13 1 8:3 / /src rw shared:3 - xfs /dev/disk rw\n"
+                [..];
+        assert!(!local_mount(mounts, 12));
+        assert!(local_mount(mounts, 13));
+        assert!(!local_mount(mounts, 14));
+    }
 
     #[test]
     fn one_read_and_one_end_check_per_part_with_short_lanes_and_groups() {

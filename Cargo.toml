@@ -213,6 +213,8 @@ sha2.opt-level = 3
 sha1.opt-level = 3
 hmac.opt-level = 3
 md-5.opt-level = 3
+md5-many.opt-level = 3
+fearless_simd.opt-level = 3
 crypto-bigint.opt-level = 3
 
 [dev-dependencies]

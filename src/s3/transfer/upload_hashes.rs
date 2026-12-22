@@ -74,16 +74,9 @@ pub(super) fn file(
             Ok(())
         })
     };
-    // Only ordinary uploads add Content-MD5 to an otherwise unchecked
-    // request. Delegated uploads keep their authorization checksum path.
     debug_assert!(request == Algorithm::None || request == part_checksums);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if request == Algorithm::None
-        && part_checksums == Algorithm::Md5
-        && whole == HashAlgorithm::Blake3
-        && comparison.is_none()
-        && part_size == 16 << 20
-    {
+    if batch::matches_request(request, part_checksums, whole, comparison) {
         if let Some(engine) = batch::for_file(file, size, part_size) {
             return batch::hash(size, part_size, engine, open);
         }
