@@ -2507,8 +2507,7 @@ impl Planner<'_> {
 
     fn can_replay_plain(&self) -> bool {
         let opts = self.opts;
-        opts.dst_remote
-            && !opts.dry_run
+        !opts.dry_run
             && self.buffer.is_none()
             && self.container_access.is_none()
             && self.dst.requests_sent().is_some()

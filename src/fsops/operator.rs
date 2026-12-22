@@ -394,14 +394,70 @@ fn identity(metadata: &fs::Metadata) -> Identity {
 /// Compares exact source directories with effective destination directories
 /// beneath one retained operator selection. Each destination spelling is
 /// walked once, and each source's ancestors at most once, however many pairs
-/// are compared; the identities those walks gather decide every relation. The
-/// source descriptors stay open for the whole query, so device/inode reuse
+/// are compared, and a walk up ends at the first directory that one before
+/// came through; the identities those walks gather decide every relation. A
+/// source's descriptor stays open while it is compared, so device/inode reuse
 /// cannot turn a comparison into pathname authority.
 pub(super) struct DirectoryAncestry<'a> {
     selection: &'a OperatorDirectorySelection,
     access: &'a mut TemporaryDirectorySearchAccess,
     destinations: Vec<EffectiveDirectory>,
     by_suffix: HashMap<PathBytes, usize>,
+    parents: Parents,
+}
+
+/// The parent of each directory that a walk up came through before it reached
+/// the root, which is its own parent.
+#[derive(Default)]
+struct Parents(Mutex<HashMap<Identity, Identity>>);
+
+impl Parents {
+    /// Identities from `parent`, the opened parent of the directory `child`,
+    /// up to the root, and the error that stopped the walk below the root.
+    fn walk_up(
+        &self,
+        mut parent: Result<File>,
+        child: Identity,
+    ) -> (Vec<Identity>, Option<anyhow::Error>) {
+        let mut identities = Vec::new();
+        let mut last = child;
+        loop {
+            let step = parent
+                .context("walk effective destination ancestry")
+                .and_then(|parent| {
+                    let metadata = parent
+                        .metadata()
+                        .context("inspect effective destination parent")?;
+                    Ok((parent, identity(&metadata)))
+                });
+            let (directory, found) = match step {
+                Err(error) => return (identities, Some(error)),
+                Ok(step) => step,
+            };
+            if found == last {
+                break;
+            }
+            identities.push(found);
+            let known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if known.contains_key(&found) {
+                let mut at = found;
+                while let Some(&next) = known.get(&at).filter(|&&next| next != at) {
+                    identities.push(next);
+                    at = next;
+                }
+                break;
+            }
+            drop(known);
+            last = found;
+            parent = open_operator_directory_at(&directory, b"..");
+        }
+        // Should one have moved and appear twice, its last parent counts, so
+        // that every way through these ends.
+        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        known.extend(identities.windows(2).map(|pair| (pair[0], pair[1])));
+        known.extend(identities.last().map(|&root| (root, root)));
+        (identities, None)
+    }
 }
 
 /// The walk from the selection through one suffix, then up to the root.
@@ -418,6 +474,99 @@ struct EffectiveDirectory {
 }
 
 impl EffectiveDirectory {
+    /// Existing components of `suffix` are opened without following symlinks,
+    /// by `open` until one leads out of the selection. Once a missing or
+    /// non-directory component is reached, the remaining virtual suffix is
+    /// interpreted component by component so `.` and `..` retain kernel path
+    /// semantics.
+    fn walk(
+        selection: &OperatorDirectorySelection,
+        suffix: &[u8],
+        parents: &Parents,
+        open: &mut dyn FnMut(&File, &[u8]) -> Result<File>,
+    ) -> Result<Self> {
+        if suffix.starts_with(b"/") {
+            bail!("destination ancestry suffix must be relative");
+        }
+        if suffix.contains(&0) {
+            bail!("destination ancestry suffix contains NUL");
+        }
+
+        let mut directory = selection
+            .directory
+            .try_clone()
+            .context("duplicate retained destination directory")?;
+        let mut components = selection.missing.clone();
+        components.extend(
+            suffix
+                .split(|byte| *byte == b'/')
+                .filter(|component| !component.is_empty())
+                .map(<[u8]>::to_vec),
+        );
+        let mut virtual_components: Vec<Vec<u8>> = Vec::new();
+        // Search access applies only while walking down from the selection;
+        // a `..` component can leave the copy, so later lookups never widen.
+        let mut left_selection = false;
+
+        while let Some(component) = components.pop_front() {
+            if component == b"." {
+                continue;
+            }
+            if component == b".." {
+                if virtual_components.pop().is_none() {
+                    directory = open_operator_directory_at(&directory, b"..")
+                        .context("open retained destination parent")?;
+                    left_selection = true;
+                }
+                continue;
+            }
+            if !virtual_components.is_empty() {
+                virtual_components.push(component);
+                continue;
+            }
+            let opened = if left_selection {
+                open_operator_directory_at(&directory, &component)
+            } else {
+                open(&directory, &component)
+            };
+            match opened {
+                Ok(child) => directory = child,
+                Err(error) if absent_or_nondirectory(&error) => {
+                    // A missing entry can become a directory; an existing leaf
+                    // makes the copy fail. Neither is followed for this decision.
+                    virtual_components.push(component);
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "inspect effective destination component {:?}",
+                            OsStr::from_bytes(&component)
+                        )
+                    })
+                }
+            }
+        }
+
+        let reached = identity(&directory.metadata()?);
+        // The reached directory may need search access. Its ancestors lie
+        // above the copy and are never widened by this check.
+        let parent = if left_selection {
+            open_operator_directory_at(&directory, b"..")
+        } else {
+            open(&directory, b"..")
+        };
+        let (ancestors, error) = parents.walk_up(parent, reached);
+        let mut chain = Vec::with_capacity(ancestors.len() + 1);
+        chain.push(reached);
+        chain.extend(ancestors);
+        Ok(Self {
+            exists: virtual_components.is_empty(),
+            chain,
+            finished: error.is_none(),
+            error,
+        })
+    }
+
     /// The relation of a source on this chain: an existing destination is the
     /// source itself, and anything else lies beneath it.
     fn relation_to(&self, source: Identity) -> Option<DirectoryRelation> {
@@ -438,7 +587,7 @@ impl EffectiveDirectory {
 
 /// An exact source directory; an exact file or symlink is represented by its
 /// parent.
-struct AncestrySource {
+pub(super) struct AncestrySource {
     directory: File,
     identity: Identity,
     is_directory: bool,
@@ -474,11 +623,11 @@ impl AncestrySource {
     }
 
     /// Walked once, on first need. Source permissions are never changed.
-    fn ancestors(&mut self) -> &mut SourceAncestors {
+    fn ancestors(&mut self, parents: &Parents) -> &mut SourceAncestors {
         let (directory, identity) = (&self.directory, self.identity);
         self.ancestors.get_or_insert_with(|| {
             let (identities, error) =
-                ancestors_from(open_operator_directory_at(directory, b".."), identity);
+                parents.walk_up(open_operator_directory_at(directory, b".."), identity);
             let end = match error {
                 None => AncestorsEnd::Root,
                 Some(error) if error_is_kind(&error, io::ErrorKind::PermissionDenied) => {
@@ -492,8 +641,8 @@ impl AncestrySource {
 
     /// How a destination not on the source's ancestry relates to it once the
     /// walk up from the source has passed every ancestor it could reach.
-    fn beyond_ancestors(&mut self) -> Result<DirectoryRelation> {
-        match &mut self.ancestors().end {
+    fn beyond_ancestors(&mut self, parents: &Parents) -> Result<DirectoryRelation> {
+        match &mut self.ancestors(parents).end {
             AncestorsEnd::Root => Ok(DirectoryRelation::Separate),
             AncestorsEnd::Unsearchable => Ok(DirectoryRelation::SourceUnsearchable),
             AncestorsEnd::Failed(error) => Err(error
@@ -514,34 +663,6 @@ impl AncestrySource {
     }
 }
 
-/// Identities from `parent`, the opened parent of the directory `child`, up to
-/// the root, and the error that stopped the walk below the root.
-fn ancestors_from(
-    mut parent: Result<File>,
-    mut child: Identity,
-) -> (Vec<Identity>, Option<anyhow::Error>) {
-    let mut identities = Vec::new();
-    loop {
-        let step = parent
-            .context("walk effective destination ancestry")
-            .and_then(|parent| {
-                let metadata = parent
-                    .metadata()
-                    .context("inspect effective destination parent")?;
-                Ok((parent, identity(&metadata)))
-            });
-        match step {
-            Err(error) => return (identities, Some(error)),
-            Ok((_, found)) if found == child => return (identities, None),
-            Ok((directory, found)) => {
-                identities.push(found);
-                child = found;
-                parent = open_operator_directory_at(&directory, b"..");
-            }
-        }
-    }
-}
-
 impl<'a> DirectoryAncestry<'a> {
     pub(super) fn new(
         selection: &'a OperatorDirectorySelection,
@@ -552,7 +673,52 @@ impl<'a> DirectoryAncestry<'a> {
             access,
             destinations: Vec::new(),
             by_suffix: HashMap::new(),
+            parents: Parents::default(),
         }
+    }
+
+    /// Look up `sources`, each a directory or the parent of an exact file, and
+    /// the destinations they are to be compared with, several at a time where
+    /// that takes a while. What fails, or needs wider access, is left to
+    /// `check`.
+    pub(super) fn look_up<'s>(
+        &mut self,
+        sources: Vec<(File, bool)>,
+        suffixes: impl Iterator<Item = &'s PathBytes>,
+    ) -> Vec<Result<AncestrySource>> {
+        let mut new: Vec<_> = suffixes
+            .filter(|suffix| !self.by_suffix.contains_key(*suffix))
+            .collect();
+        new.sort_unstable();
+        new.dedup();
+        let (selection, parents) = (self.selection, &self.parents);
+        let found = look_up_each(&new, |suffix| {
+            let mut open =
+                |directory: &File, name: &[u8]| open_operator_directory_at(directory, name);
+            EffectiveDirectory::walk(selection, suffix, parents, &mut open)
+        });
+        for (suffix, found) in new.into_iter().zip(found) {
+            if let Some(found) = found.ok().filter(|found| found.finished) {
+                self.keep(suffix, found);
+            }
+        }
+        // Without one that exists, no source can lie beneath it.
+        let walks_up = self.destinations.iter().any(|found| found.exists);
+        let parents = &self.parents;
+        look_up_each(sources, |(directory, is_directory)| {
+            let mut source = AncestrySource::new(directory, is_directory)?;
+            if walks_up {
+                source.ancestors(parents);
+            }
+            Ok(source)
+        })
+    }
+
+    fn keep(&mut self, suffix: &[u8], destination: EffectiveDirectory) -> usize {
+        self.destinations.push(destination);
+        let destination = self.destinations.len() - 1;
+        self.by_suffix.insert(suffix.to_vec(), destination);
+        destination
     }
 
     /// One check's relations: to each of its own suffixes, then to the shared
@@ -562,18 +728,10 @@ impl<'a> DirectoryAncestry<'a> {
     /// checks, and each source's ancestors at most once.
     pub(super) fn check(
         &mut self,
-        source: File,
-        is_directory: bool,
+        mut source: AncestrySource,
         suffixes: &[PathBytes],
         shared: &[PathBytes],
     ) -> Result<SourceDirectoryRelations> {
-        if suffixes.is_empty() && shared.is_empty() {
-            return Ok(SourceDirectoryRelations {
-                relations: Vec::new(),
-                shared: DirectoryRelation::Separate,
-            });
-        }
-        let mut source = AncestrySource::new(source, is_directory)?;
         let relations = suffixes
             .iter()
             .map(|suffix| {
@@ -601,99 +759,14 @@ impl<'a> DirectoryAncestry<'a> {
         })
     }
 
-    /// The destination `suffix` names, walked on first use. Existing
-    /// components are opened without following symlinks. Once a missing or
-    /// non-directory component is reached, the remaining virtual suffix is
-    /// interpreted component by component so `.` and `..` retain kernel path
-    /// semantics.
+    /// The destination `suffix` names, walked on first use.
     fn resolve(&mut self, suffix: &[u8]) -> Result<usize> {
         if let Some(&destination) = self.by_suffix.get(suffix) {
             return Ok(destination);
         }
-        if suffix.starts_with(b"/") {
-            bail!("destination ancestry suffix must be relative");
-        }
-        if suffix.contains(&0) {
-            bail!("destination ancestry suffix contains NUL");
-        }
-
-        let mut directory = self
-            .selection
-            .directory
-            .try_clone()
-            .context("duplicate retained destination directory")?;
-        let mut components = self.selection.missing.clone();
-        components.extend(
-            suffix
-                .split(|byte| *byte == b'/')
-                .filter(|component| !component.is_empty())
-                .map(<[u8]>::to_vec),
-        );
-        let mut virtual_components: Vec<Vec<u8>> = Vec::new();
-        // Search access applies only while walking down from the selection;
-        // a `..` component can leave the copy, so later lookups never widen.
-        let mut left_selection = false;
-
-        while let Some(component) = components.pop_front() {
-            if component == b"." {
-                continue;
-            }
-            if component == b".." {
-                if virtual_components.pop().is_none() {
-                    directory = open_operator_directory_at(&directory, b"..")
-                        .context("open retained destination parent")?;
-                    left_selection = true;
-                }
-                continue;
-            }
-            if !virtual_components.is_empty() {
-                virtual_components.push(component);
-                continue;
-            }
-            let opened = if left_selection {
-                open_operator_directory_at(&directory, &component)
-            } else {
-                self.access.open(&directory, &component)
-            };
-            match opened {
-                Ok(child) => directory = child,
-                Err(error) if absent_or_nondirectory(&error) => {
-                    // A missing entry can become a directory; an existing leaf
-                    // makes the copy fail. Neither is followed for this decision.
-                    virtual_components.push(component);
-                }
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "inspect effective destination component {:?}",
-                            OsStr::from_bytes(&component)
-                        )
-                    })
-                }
-            }
-        }
-
-        let reached = identity(&directory.metadata()?);
-        // The reached directory may need search access. Its ancestors lie
-        // above the copy and are never widened by this check.
-        let parent = if left_selection {
-            open_operator_directory_at(&directory, b"..")
-        } else {
-            self.access.open(&directory, b"..")
-        };
-        let (ancestors, error) = ancestors_from(parent, reached);
-        let mut chain = Vec::with_capacity(ancestors.len() + 1);
-        chain.push(reached);
-        chain.extend(ancestors);
-        self.destinations.push(EffectiveDirectory {
-            exists: virtual_components.is_empty(),
-            chain,
-            finished: error.is_none(),
-            error,
-        });
-        let destination = self.destinations.len() - 1;
-        self.by_suffix.insert(suffix.to_vec(), destination);
-        Ok(destination)
+        let mut open = |directory: &File, name: &[u8]| self.access.open(directory, name);
+        let found = EffectiveDirectory::walk(self.selection, suffix, &self.parents, &mut open)?;
+        Ok(self.keep(suffix, found))
     }
 
     /// The relation of `source` to one destination, as walking up from the
@@ -710,10 +783,14 @@ impl<'a> DirectoryAncestry<'a> {
             return Err(directory.failure());
         } else if !directory.exists {
             DirectoryRelation::Separate
-        } else if source.ancestors().identities.contains(&directory.chain[0]) {
+        } else if source
+            .ancestors(&self.parents)
+            .identities
+            .contains(&directory.chain[0])
+        {
             DirectoryRelation::Ancestor
         } else {
-            source.beyond_ancestors()?
+            source.beyond_ancestors(&self.parents)?
         };
         Ok(source.as_seen(relation))
     }

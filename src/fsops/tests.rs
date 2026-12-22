@@ -1189,6 +1189,41 @@ pub(crate) fn registered_source_worker(
     (worker, selections, control)
 }
 
+/// The connections of a process share the sources that the first one opened,
+/// until the session closes. One that is to have others opens its own.
+#[test]
+fn connections_share_opened_sources_while_the_session_is_open() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let (directory, file) = (temporary.path().join("d"), temporary.path().join("f"));
+    fs::create_dir(&directory).unwrap();
+    fs::write(&file, b"data").unwrap();
+    let session = DescriptorSessionSlot::default();
+    let mut control = FsOps::with_descriptor_session(session.clone());
+    let request = crate::test_support::register_source_roots(&[&directory, &file], 0);
+    let Response::SourceRootsRegistered(roots) = control.handle(&request) else {
+        panic!("the sources were not registered");
+    };
+    let connect = |roots: &[RegisteredSourceRoot]| {
+        let mut worker = FsOps::with_descriptor_session(session.clone());
+        worker.initialize_sources(roots).map(|()| worker)
+    };
+    let worker = connect(&roots).unwrap();
+    assert!(Arc::ptr_eq(&worker.source_roots, &control.source_roots));
+    // A source is shared only as what it was registered as.
+    let mut different = roots.clone();
+    different[1].expected_leaf.as_mut().unwrap().ino ^= 1;
+    assert!(connect(&different).is_err());
+    assert!(connect(&roots).is_ok());
+    // Other sources are opened, and are the ones shared from then on.
+    let other = connect(&roots[1..]).unwrap();
+    assert!(!Arc::ptr_eq(&other.source_roots, &control.source_roots));
+    assert_eq!(other.source_roots.len(), 1);
+    session.close();
+    assert!(connect(&roots[1..]).is_err());
+    // Those that have them keep them.
+    assert!(worker.scan_registered_file(&roots[1].selection).is_ok());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_receiver_refuses_inplace_copy_without_touching_files() {
@@ -2072,6 +2107,47 @@ fn shared_ancestry_matches_masters_pairwise_check() {
         "compared {compared} sources; other device: {}; bind mount: {mounted}",
         other_device.is_some()
     );
+}
+
+/// A walk up ends where one before came through, so siblings take few lookups
+/// however deep they are.
+#[test]
+fn comparing_siblings_takes_few_lookups() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let deep = temp.path().join("a/b/c/d/e/f/g/h");
+    let session = DescriptorSessionSlot::default();
+    let count = 150;
+    let mut checks = Vec::new();
+    for index in 0..count {
+        let name = format!("{index:03}");
+        for side in ["src", "dst"] {
+            fs::create_dir_all(deep.join(side).join(&name)).unwrap();
+        }
+        let source = File::open(deep.join("src").join(&name)).unwrap();
+        checks.push(DirectoryAncestryCheck {
+            source_root: session.register(source).unwrap(),
+            source_is_directory: true,
+            suffixes: vec![Vec::new(), name.into_bytes()],
+        });
+    }
+    let mut ops = FsOps::new();
+    let path = deep.join("dst");
+    ops.check_operator_directory(
+        path.as_os_str().as_bytes(),
+        false,
+        OperatorSymlinkPolicy::Refuse,
+        false,
+    )
+    .unwrap();
+    let before = crate::rooted::operator_directory_lookups_for_test();
+    let relations = ops.check_operator_directory_ancestry(&checks, &[], None);
+    let lookups = crate::rooted::operator_directory_lookups_for_test() - before;
+    for found in relations.unwrap() {
+        assert_eq!(found.relations, [DirectoryRelation::Separate; 2]);
+    }
+    // The parent of each source, and each destination with its parent.
+    let depth = path.components().count() as u64;
+    assert!(lookups <= 3 * count + 2 * depth, "{lookups}");
 }
 
 #[test]
@@ -7554,6 +7630,27 @@ fn a_slow_batch_goes_from_the_calling_thread_to_the_pool() {
 }
 
 #[test]
+fn lookups_keep_their_order_and_go_to_the_pool_once_they_take_a_while() {
+    let caller = std::thread::current().id();
+    for slow in [false, true] {
+        let found = look_up_each(0..100, |item: usize| {
+            if slow {
+                std::thread::sleep(POOL_START / 4);
+            }
+            (item, std::thread::current().id())
+        });
+        assert!(found.iter().map(|(item, _)| *item).eq(0..100));
+        let alone = found.iter().filter(|(_, thread)| *thread == caller).count();
+        if slow {
+            assert!(alone < 4, "{alone}");
+        }
+    }
+    // One, or none, stays here.
+    assert_eq!(look_up_each([7], |item| item), [7]);
+    assert!(look_up_each([0; 0], |item| item).is_empty());
+}
+
+#[test]
 fn parallel_metadata_batches_share_a_bounded_pool() {
     let mut threads = std::collections::HashSet::new();
     let items: Vec<_> = (0..PAR_MIN).collect();
@@ -8435,7 +8532,7 @@ fn source_descriptor_budget_accounts_for_registry_control_and_workers() {
     assert_eq!(SOURCE_SHARED_WORKER_FD_RESERVE, 16 + 5 + 1);
     assert_eq!(
         source_descriptor_requirement(7, 4, 3, 2).unwrap(),
-        7 + SOURCE_FD_RESERVE + 2 * 4 * 5 + SOURCE_SHARED_WORKER_FD_RESERVE * 3 + 3 * 2
+        7 + SOURCE_FD_RESERVE + 2 * 4 * 2 + SOURCE_SHARED_WORKER_FD_RESERVE * 3 + 3 * 2
     );
     assert!(source_descriptor_requirement(0, usize::MAX, usize::MAX, usize::MAX).is_err());
 }

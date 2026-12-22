@@ -10,6 +10,8 @@ pub struct LocalConn {
     pub(super) read_stream_limit: u64,
     pub(super) read_stream_done_sent: bool,
     pub(super) write_stream: Option<crate::streaming::Completions>,
+    /// Sources whose scans have begun (`queue_named_scans`).
+    pub(super) named: Option<crate::scan::NamedSources>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,6 +54,16 @@ impl LocalConn {
                 .capture_scan_metadata(root, source, follow_root, &mut batch)?;
             sink(batch)
         };
+        if let Some(source) = source.filter(|_| !report_ignored) {
+            let named = self.named.take_if(|named| named.holds(source, ignore));
+            if let Some(mut named) = named {
+                // After a failure, others are scanned by themselves.
+                let left_out = named.scan(source, &mut capture, upcoming, warn)?;
+                self.named = Some(named);
+                return Ok(left_out);
+            }
+        }
+        self.named = None;
         if let Some(source) = self.ops.source_scan_root(source)? {
             return crate::scan::scan_descriptor_ahead(
                 source.root,
@@ -77,9 +89,11 @@ impl LocalConn {
         role: &ConnectionRole,
         descriptor_session: crate::descriptor_broker::DescriptorSessionSlot,
     ) -> Self {
+        let mut ops = FsOps::with_descriptor_session(descriptor_session);
+        ops.shares_lookups = true;
         LocalConn {
             batches: Default::default(),
-            ops: FsOps::with_descriptor_session(descriptor_session),
+            ops,
             pending: VecDeque::new(),
             role: role.into(),
             read_stream: None,
@@ -87,6 +101,7 @@ impl LocalConn {
             read_stream_done_sent: false,
             rpc_observation: None,
             write_stream: None,
+            named: None,
         }
     }
 }
@@ -279,6 +294,29 @@ impl Conn for LocalConn {
     }
     fn set_scan_batches(&mut self, batches: crate::scan::Batching) {
         self.batches = batches;
+    }
+
+    fn queue_named_scans(&mut self, sources: Vec<RegisteredPath>, ignore: &[String]) -> Result<()> {
+        // Those before are done with, or their threads would run on.
+        self.named = None;
+        #[cfg(debug_assertions)]
+        crate::fsops::record_test_event(
+            "SYQ_TEST_SCAN_WINDOWS",
+            format_args!("{}", sources.len()),
+        )?;
+        let sources = sources
+            .into_iter()
+            .map(|source| {
+                let scan = self.ops.source_scan_root(Some(&source))?;
+                Ok((source, scan.context("a named source is not registered")?))
+            })
+            .collect::<Result<_>>()?;
+        self.named = Some(crate::scan::NamedSources::look_up(
+            sources,
+            ignore,
+            self.batches,
+        )?);
+        Ok(())
     }
 
     fn scan(

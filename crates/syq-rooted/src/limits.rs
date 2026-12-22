@@ -143,18 +143,14 @@ pub fn source_descriptor_requirement(
     shared_workers: usize,
     independent_workers: usize,
 ) -> Result<usize> {
-    // Conservatively treat every selection as an exact leaf. The registry,
-    // control connection, and each shared worker then retain both its parent
-    // and object. Independent SSH workers retain those descriptors in their
-    // own processes, but each concurrent broker claim transiently costs this
-    // process an accepted socket, tracked socket clone, and descriptor clone.
+    // Conservatively treat every selection as an exact leaf. The registry
+    // retains both its parent and object, and so do the control connection
+    // and the shared workers together. Independent SSH workers retain those
+    // descriptors in their own processes, but each concurrent broker claim
+    // transiently costs this process an accepted socket, tracked socket
+    // clone, and descriptor clone.
     root_count
-        .checked_mul(
-            shared_workers
-                .checked_add(2)
-                .context("source worker count overflow")?,
-        )
-        .and_then(|count| count.checked_mul(2))
+        .checked_mul(2 * 2)
         .and_then(|count| {
             SOURCE_SHARED_WORKER_FD_RESERVE
                 .checked_mul(shared_workers)

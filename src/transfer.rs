@@ -103,6 +103,10 @@ fn source_request_len(path: usize, source: usize) -> usize {
 }
 const CONNECTION_RECOVERY_ATTEMPTS: u32 = 3;
 
+/// Named sources of this machine that are looked up, and begun to be scanned,
+/// together. The entry of each is held until its turn.
+const MAX_NAMED_SCANS: usize = 1024;
+
 // Group whole files up to this payload. A larger file travels alone.
 const FAST_GROUP_BYTES: u64 = 1 << 20;
 
@@ -6229,7 +6233,16 @@ fn run_transfer(
         .filter(|_| args.files_from.is_none() && args.mapping.input.is_none())
         .enumerate()
     {
-        if source_index >= queued_until && (file_scans || sibling_scans) {
+        if source_index >= queued_until && srcs.len() > 1 && !src.is_remote() {
+            queued_until = srcs.len().min(source_index + MAX_NAMED_SCANS);
+            let sources = &roots[source_index..queued_until];
+            let sources = sources.iter().map(|root| root.selection.clone());
+            st.set_scan_batches(&mut *src_ctl);
+            if let Err(error) = src_ctl.queue_named_scans(sources.collect(), &opts.ignore) {
+                scan_err = Some(error);
+                break;
+            }
+        } else if source_index >= queued_until && (file_scans || sibling_scans) {
             // Take the longer window. A directory between short runs of
             // siblings still fits in the ordinary four-scan pipeline.
             let files = if file_scans {
@@ -7353,7 +7366,8 @@ fn fits_file_batch(source: &Location, root: &RegisteredSourceRoot, limit: usize)
 /// either verifies that same leaf or returns an endpoint error, and the
 /// helper reports the first such error in argument order. Other selectors
 /// can fail validation on the client before a later endpoint error, so
-/// keep their separate replies.
+/// keep their separate replies. On this machine those take no round trips, so
+/// look them all up together, and again one by one if any fails.
 fn stat_native_selectors<'a>(
     conn: &mut dyn Conn,
     mut sources: &'a [Location],
@@ -7364,15 +7378,18 @@ fn stat_native_selectors<'a>(
 ) -> Result<()> {
     // Keep the control helper's thread budget available for transfer
     // workers. Larger requests start a persistent metadata pool.
-    const FILES: usize = crate::fsops::SERIAL_STAT_LIMIT;
+    let local = !opts.src_remote;
+    let most = if local {
+        MAX_NAMED_SCANS
+    } else {
+        crate::fsops::SERIAL_STAT_LIMIT
+    };
     const DEPTH: usize = crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH;
     let batch = args.native.interface == Interface::NativeCp
-        && opts.src_remote
-        && !opts.dst_remote
-        && !opts.restricted_source
+        && (local || !opts.dst_remote && !opts.restricted_source)
         && !opts.inode_preservation.any()
         && !args.follows_native_source_paths()
-        && sources.len() > DEPTH
+        && (local || sources.len() > DEPTH)
         && sources.len() == roots.len();
     if !batch {
         return stat_registered_sources(conn, sources, roots, args, visit);
@@ -7381,12 +7398,13 @@ fn stat_native_selectors<'a>(
         let files = sources
             .iter()
             .zip(roots)
-            .take(FILES)
+            .take(most)
             .take_while(|(source, root)| {
-                matches!(
+                let file = matches!(
                     source.selection,
                     SourceSelection::Named | SourceSelection::NamedNoFollow | SourceSelection::File
-                ) && fits_file_batch(source, root, FILES)
+                );
+                local || file && fits_file_batch(source, root, most)
             })
             .count();
         // Keep a full window of individual replies around other selectors.
@@ -7410,7 +7428,12 @@ fn stat_native_selectors<'a>(
                     .collect(),
             ),
             false,
-        )?;
+        );
+        if local && entries.is_err() {
+            stat_registered_sources(conn, group, registered, args, &mut visit)?;
+            continue;
+        }
+        let entries = entries?;
         anyhow::ensure!(
             entries.len() == group.len(),
             "stat reply count {} does not match request count {}",

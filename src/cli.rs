@@ -2448,14 +2448,14 @@ fn selected_stream_source(
         .cwd
         .as_ref()
         .map(|base| crate::fsops::resolve(base.as_bytes()));
-    for supplied in paths {
+    let candidate = |supplied: &OsString| {
         let path = crate::fsops::resolve(supplied.as_bytes());
         let path = base
             .as_ref()
             .map_or_else(|| path.clone(), |base| base.join(&path));
         let follow = source.follow || source.follow_src;
         let root = source.root.as_ref().map(|root| root.as_bytes().to_vec());
-        let candidate = if let Some(fd) = descriptor_path(&path).filter(|_| root.is_none()) {
+        if let Some(fd) = descriptor_path(&path).filter(|_| root.is_none()) {
             Some((Source::Descriptor(fd), None))
         } else {
             let is_fifo = if probe != SourceProbe::Filesystem {
@@ -2475,7 +2475,10 @@ fn selected_stream_source(
                 let name = path.file_name().map(OsStr::to_os_string);
                 (Source::Pipe { path, follow, root }, name)
             })
-        };
+        }
+    };
+    let candidates = crate::fsops::look_up_each(&paths, |supplied| candidate(supplied));
+    for (supplied, candidate) in paths.iter().zip(candidates) {
         if candidate.is_some() {
             anyhow::ensure!(
                 count == 1,

@@ -1136,3 +1136,98 @@ fn queued_files_keep_one_path_and_copy_as_planned() {
         assert_same_tree(&t.path("raw"), &t.path("names/raw"));
     }
 }
+
+/// Sources of this machine that are named one by one take about as few
+/// requests to the destination as their directory would.
+#[cfg(debug_assertions)]
+#[test]
+fn named_local_sources_share_their_requests() {
+    let t = Tmp::new();
+    let files: Vec<_> = (0..300).map(|i| format!("file{i:03}")).collect();
+    let directories: Vec<_> = (0..67).map(|i| format!("dir{i:02}")).collect();
+    for name in &files {
+        write(&t.path(&format!("src/{name}")), name.as_bytes());
+    }
+    for name in &directories {
+        write(&t.path(&format!("src/{name}/sub/file")), name.as_bytes());
+    }
+    for (names, requests) in [(&files, ""), (&directories, "128\n6\n")] {
+        let dst = format!("dst{}", names.len());
+        write(&t.path(&format!("{dst}/extra")), b"keep");
+        for again in [false, true] {
+            let (lookups, creations) = (t.path("lookups"), t.path("requests"));
+            let scans = t.path("scans");
+            for log in [&lookups, &creations, &scans] {
+                fs::write(log, b"").unwrap();
+            }
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .args(["cp", "--no-progress"])
+                .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+                .args(["--into", &t.s(&dst)])
+                .env("SYQ_TEST_DESTINATION_LOOKUPS", &lookups)
+                .env("SYQ_TEST_DIRECTORY_REQUESTS", &creations)
+                .env("SYQ_TEST_SCAN_WINDOWS", &scans)
+                .run()
+                .unwrap();
+            assert_output_ok(&out);
+            let scans = fs::read_to_string(scans).unwrap();
+            assert_eq!(scans, format!("{}\n", names.len()));
+            let creations = fs::read_to_string(creations).unwrap();
+            assert_eq!(creations, if again { "" } else { requests });
+            let lookups = fs::read_to_string(lookups).unwrap();
+            assert!(destination_lookup_count(&lookups) <= 5, "{lookups}");
+            for name in names {
+                let copied = t.path(&format!("{dst}/{name}"));
+                let copied = if copied.is_dir() {
+                    copied.join("sub/file")
+                } else {
+                    copied
+                };
+                assert_eq!(read(&copied), name.as_bytes());
+            }
+            assert_eq!(read(&t.path(&format!("{dst}/extra"))), b"keep");
+        }
+    }
+}
+
+/// Local sources are looked up together. What is wrong with them is still
+/// reported in the order they were given.
+#[cfg(debug_assertions)]
+#[test]
+fn problems_with_named_sources_are_reported_in_their_order() {
+    for directory_first in [true, false] {
+        let t = Tmp::new();
+        fs::create_dir_all(t.path("src/directory")).unwrap();
+        write(&t.path("src/changed"), b"original");
+        write(&t.path("src/good"), b"good");
+        let mut sources = ["directory", "changed"];
+        if !directory_first {
+            sources.reverse();
+        }
+        let ready = t.path("source-ready");
+        let continuation = t.path("continue");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.args(["cp", "--no-progress"]);
+        for name in ["good", sources[0], sources[1]] {
+            command.args(["--src-non-dir", &t.s(&format!("src/{name}"))]);
+        }
+        let mut child = command
+            .args(["--into", &t.s("dst")])
+            .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
+            .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "source roots");
+        fs::rename(t.path("src/changed"), t.path("moved")).unwrap();
+        write(&t.path("src/changed"), b"another");
+        release_confinement_barrier(&continuation);
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        let stderr = stderr_of(&output);
+        let problems = ["is a directory", "changed identity"].map(|text| stderr.contains(text));
+        assert_eq!(problems, [directory_first, !directory_first], "{stderr}");
+        assert!(!t.path("dst/good").exists());
+    }
+}
