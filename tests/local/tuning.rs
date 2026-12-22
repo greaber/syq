@@ -3020,17 +3020,24 @@ fn copy_with_slow_reads(
     }
     let mut child = command.start().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let mut wait = |done: &mut dyn FnMut() -> bool| {
+    let mut wait = |done: &dyn Fn() -> bool| {
         while !done() && child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        done()
     };
-    if let Some(meanwhile) = meanwhile {
-        wait(&mut || own("creating").exists());
-        meanwhile();
+    let created = meanwhile.is_none_or(|meanwhile| {
+        let creating = wait(&|| own("creating").exists());
+        if creating {
+            meanwhile();
+        }
         write(&own("create"), b"continue");
-    }
+        creating
+    });
+    // By then syq has set up its history. Opened any earlier, it could find
+    // the database locked and go without.
+    let reading = wait(&|| own("reading").exists());
     let recorded = |query: &str| {
         rusqlite::Connection::open_with_flags(&history, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?
@@ -3040,16 +3047,24 @@ fn copy_with_slow_reads(
     let raised = || {
         recorded("SELECT json_extract(data,'$.data.active') FROM events WHERE json_extract(data,'$.kind')='transition' AND json_extract(data,'$.data.reason')='local_batch_backlog'")
     };
-    // The tuner looks right after a sample that found every worker ready,
-    // and enough work for them.
+    // The tuner looks right after a sample that found the plan complete, every
+    // worker ready and enough work for them.
     let samples = |found: &str| {
-        recorded(&format!("SELECT count(*) FROM events WHERE json_extract(data,'$.kind')='observation' AND json_extract(data,'$.data.settled') {found}"))
+        recorded(&format!("SELECT count(*) FROM events WHERE json_extract(data,'$.kind')='observation' AND json_extract(data,'$.data.settled') AND json_extract(data,'$.data.work.scan_done') {found}"))
             .unwrap_or(0)
     };
-    wait(&mut || raised().is_some() || samples("") >= 3);
+    if reading {
+        wait(&|| raised().is_some() || samples("") >= 3);
+    }
     // Release the readers before any assertion.
     write(&release, b"continue");
-    assert_output_ok(&child.wait_with_output().unwrap());
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        created,
+        "syq never came to create {destination}: {output:?}"
+    );
+    assert!(reading, "syq never read a file: {output:?}");
+    assert_output_ok(&output);
     for source in sources {
         for directory in 0..8 {
             let directory = format!("{source}{directory}");
@@ -3087,8 +3102,9 @@ fn small_tree(t: &Tmp, root: &str, tree: &str, count: usize, seed: u64) {
 #[test]
 fn slow_reads_give_copies_of_new_files_up_to_sixteen_workers() {
     let t = Tmp::new();
-    small_tree(&t, "few", "few", 200, 0);
-    small_tree(&t, "other", "other", 200, 1000);
+    // Four workers or more, so that one may be late when the tuner looks.
+    small_tree(&t, "few", "few", 500, 0);
+    small_tree(&t, "other", "other", 500, 1000);
     // Enough that workers start while planning continues.
     small_tree(&t, "many", "many", 600, 2000);
     write(&t.path("used/unrelated"), b"already here");
@@ -3120,8 +3136,9 @@ fn slow_reads_give_copies_of_new_files_up_to_sixteen_workers() {
 #[test]
 fn slow_reads_leave_other_copies_as_they_were() {
     let t = Tmp::new();
-    small_tree(&t, "few", "few", 200, 0);
-    small_tree(&t, "other", "other", 200, 1000);
+    // Four workers or more, so that one may be late when the tuner looks.
+    small_tree(&t, "few", "few", 500, 0);
+    small_tree(&t, "other", "other", 500, 1000);
     small_tree(&t, "many", "many", 600, 2000);
     let old = |destination: &str| {
         for directory in 0..8 {
