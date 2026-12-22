@@ -658,36 +658,25 @@ impl Engine {
                         .await?;
                     self.prepare_pruning(&prune).await?;
                     self.finish_authorization().await?;
-                    // Preparation can leave pooled connections open and
-                    // skipped files can change the mix. Recheck capacity
-                    // before deleting any destination.
-                    let plan = self.plan_batch(
-                        prepared.iter().map(|(_, _, _, _, work)| match work {
-                            UploadPreparation::Ready(work) => work.size,
-                            UploadPreparation::Finished(outcome) => {
-                                outcome.record_bytes().unwrap_or(0)
-                            }
-                        }),
-                        |_| Some(Listed::Unknown),
-                    )?;
                     if self.args.copy_policy.prune_before {
                         self.prune(std::mem::take(&mut prune), None).await?;
                     }
-                    // A throttled deletion must not shrink the new batch.
-                    Ok::<_, anyhow::Error>(self.start_batch(plan))
+                    Ok::<_, anyhow::Error>(())
                 }
                 .await;
-                let workers = match authorized {
-                    Ok(workers) => workers,
-                    Err(error) => {
-                        for (_, _, _, _, work) in &prepared {
-                            if let UploadPreparation::Ready(work) = work {
-                                self.abort_unrecorded_preparation(work).await;
-                            }
+                if let Err(error) = authorized {
+                    for (_, _, _, _, work) in &prepared {
+                        if let UploadPreparation::Ready(work) = work {
+                            self.abort_unrecorded_preparation(work).await;
                         }
-                        return Err(error);
                     }
-                };
+                    return Err(error);
+                }
+                let workers =
+                    self.object_workers(prepared.iter().map(|(_, _, _, _, work)| match work {
+                        UploadPreparation::Ready(work) => work.size,
+                        UploadPreparation::Finished(outcome) => outcome.record_bytes().unwrap_or(0),
+                    }))?;
                 parallel(prepared, workers, |(key, label, kind, expected, work)| {
                     let engine = self.clone();
                     async move {

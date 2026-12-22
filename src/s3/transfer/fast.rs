@@ -180,14 +180,6 @@ impl RangeHasher {
     }
 }
 
-/// A validated batch whose request limit starts when transfers can begin.
-pub(super) struct BatchPlan {
-    workers: Concurrency,
-    initial: usize,
-    capacity: usize,
-    gradual: bool,
-}
-
 impl Engine {
     pub(super) fn object_workers(&self, sizes: impl Iterator<Item = u64>) -> Result<Concurrency> {
         self.batch_workers(sizes, |_| Some(Listed::Unknown))
@@ -198,30 +190,6 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
     ) -> Result<Concurrency> {
-        let plan = self.plan_batch(sizes, listed)?;
-        Ok(self.start_batch(plan))
-    }
-
-    pub(super) fn start_batch(&self, plan: Option<BatchPlan>) -> Concurrency {
-        let Some(plan) = plan else {
-            return Concurrency {
-                objects: 1,
-                ready: usize::MAX,
-                requests: None,
-            };
-        };
-        self.tuning
-            .configure(plan.initial, plan.capacity, plan.gradual);
-        self.configure_source(plan.initial, plan.capacity, plan.gradual);
-        self.tuning.report(plan.workers.limit());
-        plan.workers
-    }
-
-    pub(super) fn plan_batch(
-        &self,
-        sizes: impl Iterator<Item = u64>,
-        listed: impl Fn(usize) -> Option<Listed>,
-    ) -> Result<Option<BatchPlan>> {
         let mut count = 0u64;
         let mut bytes = 0u64;
         let mut largest = 0u64;
@@ -262,7 +230,11 @@ impl Engine {
             bytes = bytes.saturating_add(size);
         }
         if count == 0 {
-            return Ok(None);
+            return Ok(Concurrency {
+                objects: 1,
+                ready: usize::MAX,
+                requests: None,
+            });
         }
         let average = bytes / count;
         let tiny = average < 1024 * 1024;
@@ -316,11 +288,13 @@ impl Engine {
             256
         };
         if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
-            // The largest file can overstate the memory needed for a mix
-            // of sizes. If every payload fits together (one byte even for
-            // an empty file), only the descriptor and task limits can rule
-            // out this explicit count. Keep automatic request sizing intact.
-            let capacity = if bytes.saturating_add(empty) <= budget {
+            // A direct upload has one plan. When even the whole batch
+            // fits (one byte for an empty file), check just the descriptor
+            // and task limits. A separately authorized upload plans again
+            // after preparation and possibly pruning. Keep its original
+            // limits, as the second plan may have fewer descriptors free.
+            let fits = self.authorization.is_none() && bytes.saturating_add(empty) <= budget;
+            let capacity = if fits {
                 tuning::small_object_capacity(0)?
             } else {
                 capacity
@@ -368,6 +342,8 @@ impl Engine {
         };
         let (initial, gradual) =
             self.initial_requests(tiny, small_upload, single_request, capacity);
+        self.tuning.configure(initial, capacity, gradual);
+        self.configure_source(initial, capacity, gradual);
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.
         // Larger files, and storage-authorized uploads, keep nothing there
@@ -388,12 +364,8 @@ impl Engine {
                 .is_none()
                 .then(|| self.tuning.requests.clone()),
         };
-        Ok(Some(BatchPlan {
-            workers: concurrency,
-            initial,
-            capacity,
-            gradual,
-        }))
+        self.tuning.report(concurrency.limit());
+        Ok(concurrency)
     }
 
     /// Requests in flight when a batch starts, and whether they grow from

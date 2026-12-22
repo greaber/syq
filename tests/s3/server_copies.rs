@@ -79,12 +79,6 @@ pub(super) fn serve(
             reply(socket, 200, &fields, b"", true)
         }
         "HEAD" => reply(socket, 404, &[], b"", true),
-        "GET" if case == "from-server-capacity" && query.contains("list-type=2") => reply(
-            socket, 200, &[],
-            b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>stored/extra</Key><Size>5</Size></Contents><Contents><Key>stored/object</Key><Size>25</Size></Contents></ListBucketResult>",
-            false,
-        ),
-        "DELETE" if case == "from-server-capacity" => reply(socket, 204, &[], b"", false),
         "GET" if case == "from-server-report" && query.contains("list-type=2") => reply(
             socket, 200, &[],
             format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>stored/object</Key><Size>{}</Size></Contents></ListBucketResult>", OBJECT.len()).as_bytes(),
@@ -218,34 +212,22 @@ const UPLOAD: &[&str] = &[
 ];
 
 #[test]
-fn a_prepared_upload_rechecks_capacity_before_early_pruning() {
-    let lab = Lab::start("capacity");
-    // The large source initially permits this count. Keeping the existing
-    // object leaves only a skipped entry, subject to the 4,096-task cap.
-    std::fs::create_dir(lab.path("server-home/data")).unwrap();
-    std::fs::File::create(lab.path("server-home/data/object"))
+fn a_separately_authorized_upload_keeps_its_small_file_limit_before_pruning() {
+    let lab = Lab::start("ok");
+    std::fs::File::create(lab.path("server-home/dataset/large"))
         .unwrap()
-        .set_len((1 << 20) + 1)
+        .set_len(1 << 20)
         .unwrap();
-    let output = lab.run(&[
-        "--from",
-        "server",
-        "--srcs-in",
-        "data",
-        "--to",
-        "s3://bucket",
-        "--into",
-        "stored",
-        "--if-exists=keep",
-        "--prune-before",
+    let tuning = [
         "--performance-tuning",
-        "s3-objects=4097",
-    ]);
+        "s3-objects=257,s3-requests=257",
+        "--prune-before",
+    ];
+    let output = lab.run(&[UPLOAD, &tuning].concat());
     let text = output_text(&output);
     assert!(!output.status.success(), "{text}");
     assert!(text.contains("small-upload capacity"), "{text}");
     let requests = lab.requests();
-    assert!(requests.contains("GET /bucket"), "{requests}");
     assert!(
         requests
             .lines()
