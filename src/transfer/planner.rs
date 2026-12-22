@@ -4775,11 +4775,26 @@ impl Planner<'_> {
             }
             let depth = p.iter().filter(|&&c| c == b'/').count();
             let mut meta = opts.metadata_for(dst_rel, e);
-            let mut flags = if s.is_some() && !self.created_dirs.contains(p) {
-                opts.matching_flags_for(dst_rel)
-            } else {
-                opts.flags_for(dst_rel)
-            };
+            let mut flags =
+                if let Some(current) = s.as_ref().filter(|_| !self.created_dirs.contains(p)) {
+                    let flags = opts.matching_flags_for(dst_rel);
+                    // A child write can disturb a directory time the preview
+                    // already accepted. Restore that time at its original
+                    // precision. A mapping's explicit time must still win.
+                    if flags & flags::TIMES != 0
+                        && !opts.rsync_creation
+                        && opts.mtime_matches((meta.mtime, meta.mtime_nsec), current.mtime())
+                        && opts
+                            .mapping_metadata
+                            .get(dst_rel)
+                            .is_none_or(|m| m.mtime.is_none())
+                    {
+                        (meta.mtime, meta.mtime_nsec) = current.mtime();
+                    }
+                    flags
+                } else {
+                    opts.flags_for(dst_rel)
+                };
             // Existing directories need no mode operation unless metadata was
             // requested. Actual temporary changes are merged later. A new
             // private root receives the mode its creation would have given it.

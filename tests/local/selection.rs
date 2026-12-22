@@ -2586,6 +2586,33 @@ fn directory_dry_run_uses_destination_timestamp_precision() {
         assert_output_ok(&out);
         let stderr = String::from_utf8_lossy(&out.stdout);
         assert_eq!(stderr.contains("metadata"), differs, "{stderr}");
+
+        // Finalization must use the same precision, even if it has to
+        // restore the directory time after creating a child.
+        for write_child in [false, true] {
+            if write_child {
+                write(&t.path("src/sub/child"), b"new");
+                File::open(t.path("src/sub"))
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::new(10, source_ns),
+                    ))
+                    .unwrap();
+            }
+            let live = syq_cp_in(
+                &t.path(""),
+                &["src", "--as", "dst", "--copy-metadata=mtime"],
+                None,
+            );
+            assert_output_ok(&live);
+            let after = fs::metadata(t.path("dst/sub")).unwrap();
+            assert_eq!(after.mtime(), 10);
+            assert_eq!(
+                after.mtime_nsec(),
+                i64::from(if differs { source_ns } else { destination_ns })
+            );
+            assert_eq!(t.path("dst/sub/child").exists(), write_child);
+        }
     }
 }
 
