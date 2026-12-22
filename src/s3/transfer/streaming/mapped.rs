@@ -625,15 +625,19 @@ impl Engine {
             };
         }
         let Some((object, head)) = source else {
-            return failed(anyhow::anyhow!(
-                "--mapping line {line}: S3 mapping source object or directory marker is missing"
-            ));
+            return failed(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("--mapping line {line}: S3 mapping source object or directory marker is missing"),
+            ).into());
         };
         // A kind S3 does not store, such as `special`, matches no object.
         if entry.kind.is_some() && declared != Some(object.kind()) {
-            return failed(anyhow::anyhow!(
-                "--mapping line {line}: S3 source type does not match mapping"
-            ));
+            return failed(
+                crate::transfer::CopyProblem::Conflict(format!(
+                    "--mapping line {line}: S3 source type does not match mapping"
+                ))
+                .into(),
+            );
         }
         Ok(Resolved::Object(Box::new(Entry {
             path,

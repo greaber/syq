@@ -52,6 +52,7 @@ def records(path, decode, *, skip_empty=False):
 def failed_entries(results, exit_code, seen):
     decoder = AutomationDecoder(dry_run=False, mapping=True)
     failures = {}
+    s3 = False
     errors = Counter()
     classified = Counter()
     # A success can precede a failure for the same destination. Keep the
@@ -61,6 +62,7 @@ def failed_entries(results, exit_code, seen):
         if record["type"] in ("stream_ready", "stream_result"):
             raise ValueError("stream copies require application-specific recovery")
         if isinstance(event, syq.RunEvent):
+            s3 = any(endpoint.kind is syq.EndpointKind.S3 for endpoint in event.endpoints)
             if [endpoint.role for endpoint in event.endpoints] != ["source", "destination"]:
                 raise ValueError("expected one source and one destination")
         if isinstance(event, syq.ErrorEvent):
@@ -90,15 +92,34 @@ def failed_entries(results, exit_code, seen):
         raise ValueError(f"expected a partial copy, got {result.status}")
     if not failures or result.errors != len(failures) or errors != classified:
         raise ValueError("cannot account for every error with a failed mapping entry")
-    return failures
+    return failures, s3
 
 
-def select_entries(manifest, failures, output):
+def check_s3_prefixes(paths, failures):
+    # A reported path can include an endpoint prefix. Even an exact match
+    # is ambiguous if a shorter entry could have produced the same pair.
+    for dst, entry in failures.items():
+        suffix = dst
+        while b"/" in suffix:
+            suffix = suffix.partition(b"/")[2]
+            row = paths.execute("SELECT src FROM paths WHERE dst = ?", (suffix,)).fetchone()
+            if row and (entry.src.raw == row[0] or entry.src.raw.endswith(b"/" + row[0])):
+                raise ValueError(f"S3 result for {dst!r} could also describe {suffix!r}")
+
+
+def select_entries(manifest, failures, output, s3_paths):
+    if s3_paths is not None:
+        s3_paths.execute("CREATE TABLE paths (dst BLOB PRIMARY KEY, src BLOB) WITHOUT ROWID")
     matched = set()
     for number, record, original in records(manifest, parse_mapping_line, skip_empty=True):
         # A missing source with no declared kind can be reported as a file
         # even when another entry needs this destination to be a directory.
         dst = original.dst.raw
+        if s3_paths is not None:
+            try:
+                s3_paths.execute("INSERT INTO paths VALUES (?, ?)", (dst, original.src.raw))
+            except sqlite3.IntegrityError:
+                raise ValueError(f"duplicate mapping destination at manifest line {number}") from None
         parent = dst.rpartition(b"/")[0]
         while parent:
             if parent in failures and failures[parent].kind is not syq.EntryKind.DIR:
@@ -118,22 +139,24 @@ def select_entries(manifest, failures, output):
             path = record[key]
             if set(path) - {"encoding", "value", "display"} or not isinstance(path.get("display", ""), str):
                 raise ValueError(f"unexpected {key} path fields at manifest line {number}")
-        # Preserve the original order and optional fields, including S3
-        # planning hints. Require the recorded kind on the next attempt.
-        record["kind"] = failed.kind.value
+        # Keep the original kind constraint, if any. A failed lookup can
+        # report a file before syq knows the source type.
         output.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
     if len(matched) != len(failures):
         raise ValueError("missing failed destinations in the original manifest")
+    if s3_paths is not None:
+        check_s3_prefixes(s3_paths, failures)
 
 
 def prepare(manifest, results, exit_code, output):
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         staging = Path(directory) / "retry"
         with closing(sqlite3.connect(Path(directory) / "index")) as seen:
-            failures = failed_entries(results, exit_code, seen)
-        with staging.open("x", encoding="utf-8") as target:
-            staging.chmod(0o600)
-            select_entries(manifest, failures, target)
+            failures, s3 = failed_entries(results, exit_code, seen)
+            check_prefixes = s3 and any(b"/" in dst for dst in failures)
+            with staging.open("x", encoding="utf-8") as target:
+                staging.chmod(0o600)
+                select_entries(manifest, failures, target, seen if check_prefixes else None)
         # Publish only the complete, closed file. A pre-existing name (even
         # a dangling symlink) makes link fail instead of replacing anything.
         os.link(staging, output)

@@ -205,6 +205,36 @@ fn file(path: &Path, bytes: &[u8], time: u64) {
 }
 
 #[test]
+fn s3_existing_file_refusals_are_not_retryable_transport_errors() {
+    for upload in [false, true] {
+        for policy in ["--if-exists=error", "--if-exists=error-if-different"] {
+            let temp = test_support::tempdir().unwrap();
+            let server = Server::start("existing-policy");
+            file(&temp.path().join("local"), b"change", 20);
+            let mut args = if upload {
+                vec!["local", "--to", "s3://bucket", "--as", "object"]
+            } else {
+                vec!["--from", "s3://bucket", "object", "--as", "local"]
+            };
+            args.extend([policy, "--results", "results.jsonl"]);
+            let output = server.cp(temp.path(), &args);
+            assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+            let records = parsed_results(temp.path());
+            let error = records.iter().find(|r| r["type"] == "error").unwrap();
+            let failed = records
+                .iter()
+                .find(|r| r["disposition"] == "failed")
+                .unwrap();
+            assert_eq!(error["class"], "conflict", "{records:?}");
+            assert_eq!(failed["class"], error["class"]);
+            assert_eq!(failed["retryable"], "no");
+            assert_eq!(std::fs::read(temp.path().join("local")).unwrap(), b"change");
+            assert!(!server.gate.1.load(Ordering::Relaxed));
+        }
+    }
+}
+
+#[test]
 fn existing_uploads_obey_policy_and_update_only_requested_metadata() {
     for (contents, extra, succeeds, writes) in [
         (

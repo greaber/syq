@@ -600,7 +600,9 @@ impl Engine {
             source.kind() == ObjectKind::Dir
                 || existing.is_none()
                 || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
-            "destination already exists: {key} (--if-exists=error)"
+            crate::transfer::CopyProblem::Conflict(format!(
+                "destination already exists: {key} (--if-exists=error)"
+            ))
         );
         let source_time = source
             .metadata
@@ -658,7 +660,7 @@ impl Engine {
                 source.kind() == ObjectKind::Dir
                     || matching_contents
                     || !self.args.protects_existing_contents(),
-                "cannot establish matching destination contents: {key} (--if-exists=error-if-different)"
+                crate::transfer::CopyProblem::Conflict(format!("cannot establish matching destination contents: {key} (--if-exists=error-if-different)"))
             );
             if matching_contents {
                 desired_head = old_head.clone();

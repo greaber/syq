@@ -2196,6 +2196,10 @@ fn serve(
     }
     if method == "GET" {
         if let Some((status, body)) = match fault {
+            "single-get-denied" => Some((403, &b""[..])),
+            "single-get-missing" => Some((404, &b""[..])),
+            "single-get-timeout" => Some((408, &b""[..])),
+            "single-get-conflict" => Some((409, &b""[..])),
             "single-get-throttle-always" => Some((429, &b""[..])),
             "single-get-transient-always" => Some((503, &b""[..])),
             "single-get-timeout-code-always" => Some((
@@ -2403,7 +2407,7 @@ fn serve(
         "Content-Range".into(),
         format!("bytes {start}-{end}/{size}"),
     ));
-    if fault == "etag" {
+    if fault == "etag" || (fault == "later-etag" && start > 0) {
         fields[0].1 = "\"different\"".into();
     }
     let mut body = data[start..=end].to_vec();
@@ -4731,6 +4735,107 @@ fn s3_head_failure_reports_http_status_without_a_response_body() {
 }
 
 #[test]
+fn s3_mapping_get_failures_have_matching_retry_details() {
+    for (fault, class, os, retry, count) in [
+        ("single-get-throttle-once", "transport", None, "yes", 1),
+        ("single-get-timeout", "transport", None, "yes", 2),
+        ("single-get-missing", "io", Some("not_found"), "unknown", 2),
+        ("single-get-conflict", "conflict", None, "unknown", 2),
+        (
+            "single-get-denied",
+            "io",
+            Some("permission_denied"),
+            "no",
+            2,
+        ),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        let mapping = ["first", "second"]
+            .map(|name| {
+                let path = serde_json::json!({"encoding": "utf-8", "value": name});
+                serde_json::json!({"src": path, "dst": path}).to_string()
+            })
+            .join("\n");
+        std::fs::write(temp.path().join("mapping"), mapping).unwrap();
+        let output = server
+            .command_with_retries(temp.path(), 0)
+            .args([
+                "--s3-endpoint",
+                &server.address,
+                "--mapping",
+                "mapping",
+                "--from",
+                "s3://bucket",
+                "--into",
+                ".",
+                "--results",
+                "results.jsonl",
+            ])
+            .capture_output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        let records = parsed_results(temp.path());
+        let last = records.last().unwrap();
+        assert_eq!(last["errors"], count, "{records:?}");
+        assert_eq!(last["files_transferred"], 2 - count);
+        let error = records.iter().find(|r| r["type"] == "error").unwrap();
+        let failure = records
+            .iter()
+            .find(|r| r["disposition"] == "failed")
+            .unwrap();
+        assert_eq!(error["class"], class, "{records:?}");
+        assert_eq!(failure["class"], error["class"]);
+        assert_eq!(failure["os_kind"], error["os_kind"]);
+        assert_eq!(failure["os_kind"].as_str(), os);
+        assert_eq!(failure["retryable"], retry);
+        assert_eq!(failure["src"], failure["dst"]);
+    }
+}
+
+#[test]
+fn interrupted_and_changed_s3_downloads_allow_a_fresh_attempt() {
+    for (fault, retry) in [
+        ("single-truncated", "yes"),
+        ("etag", "unknown"),
+        ("later-etag", "unknown"),
+    ] {
+        let server = Server::start(fault);
+        let temp = crate::test_support::tempdir().unwrap();
+        let output = server
+            .command_with_retries(temp.path(), 0)
+            .args([
+                "--s3-endpoint",
+                &server.address,
+                "--from",
+                "s3://bucket",
+                "data",
+                "--as",
+                "download",
+                "--results",
+                "results.jsonl",
+            ])
+            .capture_output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(23),
+            "{fault}: {}",
+            output_text(&output)
+        );
+        let records = parsed_results(temp.path());
+        let failed = records
+            .iter()
+            .find(|r| r["disposition"] == "failed")
+            .unwrap();
+        assert_eq!(failed["class"], "transport", "{fault}: {records:?}");
+        assert_eq!(failed["retryable"], retry, "{fault}: {records:?}");
+        assert_eq!(failed["os_kind"], serde_json::Value::Null);
+        assert!(!temp.path().join("download").exists());
+    }
+}
+
+#[test]
 fn s3_get_throttling_without_a_body_is_retried() {
     for (retries, expected_exit, requests) in [(2, 0, 3), (0, 23, 2)] {
         let temp = crate::test_support::tempdir().unwrap();
@@ -6583,6 +6688,41 @@ fn server_copy_rejects_content_hash_options_before_requests() {
         assert!(text.contains("stay server-side"), "{option}: {text}");
     }
     assert_eq!(server.requests.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn server_copy_source_preconditions_allow_fresh_inspection() {
+    for fault in ["server-copy-fails", "server-copy-multipart-fails"] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        let output = server.cp(
+            temp.path(),
+            &[
+                "--from",
+                "s3://source",
+                "original",
+                "--to",
+                "s3://destination",
+                "--as",
+                "copied",
+                "--results",
+                "results.jsonl",
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(23),
+            "{fault}: {}",
+            output_text(&output)
+        );
+        let records = parsed_results(temp.path());
+        let failed = records
+            .iter()
+            .find(|r| r["disposition"] == "failed")
+            .unwrap();
+        assert_eq!(failed["class"], "conflict", "{fault}: {records:?}");
+        assert_eq!(failed["retryable"], "unknown", "{fault}: {records:?}");
+    }
 }
 
 #[test]

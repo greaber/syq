@@ -484,19 +484,16 @@ impl Engine {
                         .map_err(|e| {
                             if retryable(&e) {
                                 retry_delay = Some(crate::s3::retry::error_delay(attempt, &e));
-                                anyhow::Error::new(e.into_service_error())
+                                client::get_error(e)
                             } else if client::archived(&e) {
                                 client::Archived.into()
                             } else if crate::s3::retry::permanent(&e) {
                                 // Fail with the message a retried failure ends with.
                                 unanswerable = true;
-                                anyhow::Error::new(e.into_service_error())
+                                client::get_error(e)
                             } else {
-                                Permanent(format!(
-                                    "S3 GET failed: {}",
-                                    aws_smithy_types::error::display::DisplayErrorContext(&e)
-                                ))
-                                .into()
+                                client::get_error(e)
+                                    .context(Permanent("object request refused".into()))
                             }
                         })?;
                     client::check_version(
