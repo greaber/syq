@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> Entry {
     let ft = md.file_type();
@@ -205,28 +206,48 @@ impl FsOps {
         if !self.inode_preservation.any() {
             return Ok(());
         }
-        for entry in entries {
+        let captured = self.capture_in_parallel(entries, PAR_MIN, |entry| {
             let path = join(root, &entry.path);
             let reference = source.map(|s| s.join(&entry.path)).transpose()?;
-            self.capture_entry_metadata(
-                &path,
-                reference.as_ref(),
-                follow_root && entry.path.is_empty(),
-                entry,
-            )?;
+            let follow = follow_root && entry.path.is_empty();
+            self.entry_metadata(&path, reference.as_ref(), follow, entry)
+        });
+        for (entry, metadata) in entries.iter_mut().zip(captured) {
+            entry.inode_metadata = metadata?;
         }
         Ok(())
     }
 
-    fn capture_entry_metadata(
+    /// `capture` for each of `items`, on the metadata pool from `minimum`
+    /// items: reading ACLs, extended attributes and birth times waits on the
+    /// filesystem for each file, as the stats before it do. Access times
+    /// alone come from those stats and need no threads.
+    fn capture_in_parallel<T: Sync>(
+        &self,
+        items: &[T],
+        minimum: usize,
+        capture: impl Fn(&T) -> Result<CapturedMetadata> + Sync,
+    ) -> Vec<Result<CapturedMetadata>> {
+        let reads_files = self.inode_preservation.acls
+            || self.inode_preservation.xattrs
+            || self.inode_preservation.crtimes;
+        parallel_map_from(
+            if reads_files { minimum } else { usize::MAX },
+            items,
+            capture,
+        )
+    }
+
+    /// The inode metadata this copy preserves of `entry`, found at `path`.
+    fn entry_metadata(
         &self,
         path: &[u8],
         source: Option<&RegisteredPath>,
         follow: bool,
-        entry: &mut Entry,
-    ) -> Result<()> {
+        entry: &Entry,
+    ) -> Result<CapturedMetadata> {
         if !self.inode_preservation.any() {
-            return Ok(());
+            return Ok(None);
         }
         if !self.inode_preservation.acls
             && !self.inode_preservation.xattrs
@@ -234,11 +255,10 @@ impl FsOps {
         {
             // Access time was observed before scanning a directory or reading
             // a symlink. Do not replace it with a post-read stat value.
-            entry.inode_metadata = Some(Box::new(crate::inode_metadata::InodeMetadata {
+            return Ok(Some(Box::new(crate::inode_metadata::InodeMetadata {
                 atime: self.inode_preservation.atimes.then_some(entry.atime),
                 ..Default::default()
-            }));
-            return Ok(());
+            })));
         }
         let file = if let Some(source) = source {
             let target = self.registered_source_target(source)?;
@@ -267,37 +287,30 @@ impl FsOps {
                     .open(resolve(path))?
             }
         };
-        entry.inode_metadata = inode_metadata_of(&file, path, entry, self.inode_preservation)?;
-        Ok(())
+        inode_metadata_of(&file, path, entry, self.inode_preservation)
     }
 
-    /// `capture_entry_metadata` for each of `entries`, the registered
-    /// sources `sources`, on the metadata pool: reading ACLs and extended
-    /// attributes waits on the filesystem for each file, as the stats before
-    /// it do (`stat_many_unadorned_request`).
-    fn capture_source_metadata_in_parallel(
+    /// `entry_metadata` for the entries found at `paths`.
+    fn capture_found(
         &self,
         paths: &[PathBytes],
-        sources: &[RegisteredPath],
+        sources: Option<&[RegisteredPath]>,
+        follow: bool,
+        minimum: usize,
         entries: &mut [Option<Entry>],
     ) -> Result<()> {
-        let targets = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.is_some())
-            .map(|(index, _)| Ok((index, self.registered_source_target(&sources[index])?)))
-            .collect::<Result<Vec<_>>>()?;
-        let preservation = self.inode_preservation;
+        let found: Vec<usize> = (0..entries.len())
+            .filter(|&index| entries[index].is_some())
+            .collect();
         let captured = {
             let entries = &*entries;
-            parallel_map(&targets, |(index, target)| {
-                let entry = entries[*index].as_ref().expect("selected above");
-                let file = target.root.open_metadata(&target.relative)?;
-                inode_metadata_of(&file, &paths[*index], entry, preservation)
+            self.capture_in_parallel(&found, minimum, |&index| {
+                let entry = entries[index].as_ref().expect("selected above");
+                self.entry_metadata(&paths[index], sources.map(|s| &s[index]), follow, entry)
             })
         };
-        for ((index, _), metadata) in targets.iter().zip(captured) {
-            entries[*index]
+        for (index, metadata) in found.into_iter().zip(captured) {
+            entries[index]
                 .as_mut()
                 .expect("selected above")
                 .inode_metadata = metadata?;
@@ -309,25 +322,47 @@ impl FsOps {
     /// planner inspect the paths it actually needs after directory handling,
     /// where it reports the ordinary capture error.
     pub(super) fn capture_plan_entries(
-        &self,
+        &mut self,
         paths: &[PathBytes],
         entries: &mut [Option<Entry>],
         bytes: &mut usize,
     ) -> bool {
-        for (path, entry) in paths.iter().zip(entries) {
-            if let Some(entry) = entry {
-                if self
-                    .capture_entry_metadata(path, None, false, entry)
-                    .is_err()
-                {
-                    return false;
-                }
-                *bytes += entry.size_hint();
-            } else {
-                *bytes += 1;
-            }
-            if *bytes > crate::proto::METADATA_BATCH_BYTES {
+        const LIMIT: usize = crate::proto::METADATA_BATCH_BYTES;
+        *bytes += entries
+            .iter()
+            .map(|entry| entry.as_ref().map_or(1, Entry::size_hint))
+            .sum::<usize>();
+        if *bytes > LIMIT {
+            return false;
+        }
+        let minimum =
+            self.destination_parallel_minimum(paths.len(), paths.iter().map(Vec::as_slice));
+        // Threads share the count, so that all of them stop reading once the
+        // reply has outgrown its frame.
+        let used = AtomicUsize::new(*bytes);
+        let captured = {
+            let entries = &*entries;
+            self.capture_in_parallel(&(0..entries.len()).collect::<Vec<_>>(), minimum, |&index| {
+                let Some(entry) = &entries[index] else {
+                    return Ok(None);
+                };
+                anyhow::ensure!(used.load(Ordering::Relaxed) <= LIMIT, "reply is full");
+                let metadata = self.entry_metadata(&paths[index], None, false, entry)?;
+                let size = metadata.as_ref().map_or(0, |m| m.size_hint());
+                used.fetch_add(size, Ordering::Relaxed);
+                Ok(metadata)
+            })
+        };
+        *bytes = used.into_inner();
+        if *bytes > LIMIT {
+            return false;
+        }
+        for (entry, metadata) in entries.iter_mut().zip(captured) {
+            let Ok(metadata) = metadata else {
                 return false;
+            };
+            if let Some(entry) = entry {
+                entry.inode_metadata = metadata;
             }
         }
         true
@@ -364,28 +399,23 @@ impl FsOps {
             )?;
         }
         let mut entries = self.stat_many_unadorned_request(paths, sources, follow, read_here)?;
+        if !self.inode_preservation.any() {
+            return Ok(entries);
+        }
         // As for the stats, sources this thread has just read are captured
         // on it too.
-        let reads_files = self.inode_preservation.acls
-            || self.inode_preservation.xattrs
-            || self.inode_preservation.crtimes;
-        if let Some(sources) = sources.filter(|_| reads_files && !read_here) {
-            self.capture_source_metadata_in_parallel(paths, sources, &mut entries)?;
-        } else if self.inode_preservation.any() {
-            for (index, entry) in entries.iter_mut().enumerate() {
-                if let Some(entry) = entry {
-                    self.capture_entry_metadata(
-                        &paths[index],
-                        sources.map(|s| &s[index]),
-                        follow,
-                        entry,
-                    )?;
-                }
-            }
-        }
+        let minimum = match sources {
+            Some(_) if read_here => usize::MAX,
+            Some(_) => PAR_MIN,
+            None => self.destination_parallel_minimum(paths.len(), paths.iter().map(Vec::as_slice)),
+        };
+        self.capture_found(paths, sources, follow, minimum, &mut entries)?;
         Ok(entries)
     }
 }
+
+/// The inode metadata a copy preserves of one entry, or `None` for none.
+type CapturedMetadata = Option<Box<crate::inode_metadata::InodeMetadata>>;
 
 /// The inode metadata `preservation` selects of `file`, opened at `path`,
 /// which must still be the object `entry` describes.
@@ -394,7 +424,7 @@ fn inode_metadata_of(
     path: &[u8],
     entry: &Entry,
     preservation: crate::inode_metadata::Selection,
-) -> Result<Option<Box<crate::inode_metadata::InodeMetadata>>> {
+) -> Result<CapturedMetadata> {
     let opened = file.metadata()?;
     anyhow::ensure!(
         (

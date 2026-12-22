@@ -7467,6 +7467,120 @@ fn source_stat_batches_preserve_order_across_sizes() {
     }
 }
 
+/// Reading ACLs and extended attributes takes several calls for each file, so
+/// a batch of them shares the metadata pool wherever a copy asks for it: while
+/// it scans the source, looks up the destination or plans a batch.
+#[cfg(target_os = "linux")]
+#[test]
+fn inode_metadata_reads_share_the_pool_in_request_order() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let names: Vec<_> = (0..2 * PAR_MIN)
+        .map(|index| format!("f{index:03}").into_bytes())
+        .collect();
+    let path = |name: &[u8]| dir.path().join(OsStr::from_bytes(name));
+    for (index, name) in names.iter().enumerate() {
+        fs::write(path(name), b"data").unwrap();
+        if index % 3 == 0 {
+            let file = CString::new(path(name).as_os_str().as_bytes()).unwrap();
+            let set = unsafe {
+                libc::setxattr(
+                    file.as_ptr(),
+                    c"user.syq".as_ptr(),
+                    name.as_ptr().cast(),
+                    name.len(),
+                    0,
+                )
+            };
+            if set != 0 {
+                let error = io::Error::last_os_error();
+                assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP), "{error}");
+                eprintln!("skipping: no extended attributes here ({error})");
+                return;
+            }
+        }
+    }
+    let selection = crate::inode_metadata::Selection {
+        acls: true,
+        xattrs: true,
+        ..Default::default()
+    };
+    let check = |entries: Vec<Entry>| {
+        assert_eq!(entries.len(), names.len());
+        for (index, (name, entry)) in names.iter().zip(entries).enumerate() {
+            let attributes = entry.inode_metadata.unwrap().xattrs.unwrap().values;
+            let held = attributes.iter().find(|(name, _)| name == b"user.syq");
+            assert_eq!(
+                held.map(|(_, value)| value),
+                (index % 3 == 0).then_some(name)
+            );
+        }
+    };
+    // The batches the calling thread hands to the pool while `work` runs.
+    let pooled = |work: &mut dyn FnMut()| {
+        let before = POOLED_BATCHES.get();
+        work();
+        POOLED_BATCHES.get() - before
+    };
+
+    let (mut source, selections, _control) = registered_source_worker(&[dir.path()]);
+    source.inode_preservation = selection;
+    let scanned = || -> Vec<_> {
+        names
+            .iter()
+            .map(|name| lstat_entry(name.clone(), &path(name)).unwrap())
+            .collect()
+    };
+    let mut entries = scanned();
+    let mut scan = || {
+        source
+            .capture_scan_metadata(b"", Some(&selections[0]), false, &mut entries)
+            .unwrap()
+    };
+    assert_eq!(pooled(&mut scan), 1);
+    check(entries);
+
+    // One batch for the stats, and one for the attributes.
+    let mut destination = FsOps::test_destination(dir.path());
+    destination.inode_preservation = selection;
+    let paths: Vec<_> = names.iter().map(|name| path_bytes(&path(name))).collect();
+    let mut found = Vec::new();
+    let mut look_up = || found = destination.stat_many_request(&names, None, false).unwrap();
+    assert_eq!(pooled(&mut look_up), 2);
+    check(found.into_iter().flatten().collect());
+    let mut found = Vec::new();
+    let mut plan = || {
+        found = match destination.handle(&Request::PlanBatch {
+            directories: vec![],
+            others: paths.clone(),
+            strict_metadata: false,
+        }) {
+            Response::BatchPlan {
+                others: Some(entries),
+                ..
+            } => entries,
+            other => panic!("unexpected response: {other:?}"),
+        }
+    };
+    assert_eq!(pooled(&mut plan), 2);
+    check(found.into_iter().flatten().collect());
+
+    // A reply without room for the entries alone reads nothing for them.
+    let mut found = destination.stat_many(&names, false);
+    let mut bytes = crate::proto::METADATA_BATCH_BYTES - 1;
+    let mut full = || assert!(!destination.capture_plan_entries(&names, &mut found, &mut bytes));
+    assert_eq!(pooled(&mut full), 0);
+
+    // Whichever thread fails first, the error names the first file.
+    let mut entries = scanned();
+    for index in [50, 10] {
+        fs::remove_file(path(&names[index])).unwrap();
+    }
+    let error = source
+        .capture_scan_metadata(b"", Some(&selections[0]), false, &mut entries)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("f010"), "{error:#}");
+}
+
 #[test]
 fn read_sources_are_rechecked_on_the_reading_thread() {
     let temporary = crate::test_support::tempdir().unwrap();
