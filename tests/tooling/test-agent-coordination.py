@@ -587,8 +587,8 @@ class CoordinationTests(unittest.TestCase):
         claude_skip, codex_skip = '--dangerously-skip-permissions', '--dangerously-bypass-approvals-and-sandbox'
         # (reviewer flag, review start arguments, expected settings before the tool's own arguments)
         requests = [
-            (None, [], ['--model', 'claude-opus-5-5', '--effort', 'xhigh', claude_skip]),
-            ('codex', [], ['--model', 'gpt-6-astra', '-c', 'model_reasoning_effort="xhigh"', codex_skip]),
+            (None, [], ['--model', 'claude-opus-5-6', '--effort', 'xhigh', claude_skip]),
+            ('codex', [], ['--model', 'gpt-6.3-astra', '-c', 'model_reasoning_effort="xhigh"', codex_skip]),
             ('claude', ['--model', 'claude-fixture', '--effort', 'high', '--reviewer-option=--append-system-prompt',
                         f'--reviewer-option={tricky}'],
              ['--model', 'claude-fixture', '--effort', 'high', claude_skip, '--append-system-prompt', tricky]),
@@ -598,7 +598,7 @@ class CoordinationTests(unittest.TestCase):
                    for index, (reviewer, extra, _settings) in enumerate(requests)]
         self.assertEqual([r['reviewer'] for r in started], ['claude', 'codex', 'claude', 'codex'])
         self.assertEqual([(r['model'], r['effort'], r['reviewer_options']) for r in started],
-                         [('claude-opus-5-5', 'xhigh', []), ('gpt-6-astra', 'xhigh', []),
+                         [('claude-opus-5-6', 'xhigh', []), ('gpt-6.3-astra', 'xhigh', []),
                           ('claude-fixture', 'high', ['--append-system-prompt', tricky]),
                           ('gpt-6.1-sol', 'medium', ['--strict-config'])])
         for review in started:

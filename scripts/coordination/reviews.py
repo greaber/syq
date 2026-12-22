@@ -15,7 +15,7 @@ from .store import Error, identifier, name, notify, poll, publish, run
 SCRIPT = Path(__file__).resolve().parents[1] / 'agent-coordination.py'
 # Reviewers run as the user runs their own review sessions: a strong model at
 # extra-high effort without approval prompts. A request can override these.
-DEFAULT_MODELS = {'claude': 'claude-opus-5-5', 'codex': 'gpt-6-astra'}
+DEFAULT_MODELS = {'claude': 'claude-opus-5-6', 'codex': 'gpt-6.3-astra'}
 DEFAULT_EFFORT = 'xhigh'
 # A running Claude Code or Codex session sets these for its own tools. A reviewer
 # is a separate session, not the requesting agent's child, so it must not inherit them.
