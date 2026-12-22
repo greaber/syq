@@ -2089,28 +2089,22 @@ impl FsOps {
         // interior of a longer file. Share the complete blocks and write
         // just the tail, leaving the old length until Finalize.
         let clone_len = if !created_inplace && old_len > size {
-            // Use the source's I/O size as an alignment hint (including
-            // ZFS records). Bound the tail like the userspace copy buffer.
-            let block = source_metadata.blksize().clamp(1, 1 << 20);
+            // Use the source's I/O size as an alignment hint, including
+            // the record size on ZFS.
+            let block = source_metadata.blksize().max(1);
             size - size % block
         } else {
             size
         };
-        let cloned = (local_read_ahead || self.sparse || clone_before_pacing)
+        // On ZFS copy_file_range otherwise copies the entire unaligned
+        // file into a longer one, even when whole records can be shared.
+        let clone_records = clone_len < size
+            && source_key == destination_key
+            && source_fs.file_system_type == fs_caps::ZFS_SUPER_MAGIC;
+        let cloned = (local_read_ahead || self.sparse || clone_before_pacing || clone_records)
             && !userspace_fallback
             && clone_len > 0
             && crate::local_copy::try_clone(&s, &d, clone_len);
-        if cloned && clone_len < size {
-            let mut tail = vec![0; (size - clone_len) as usize];
-            s.read_exact_at(&mut tail, clone_len)
-                .with_context(|| format!("read {}", source_label.display()))?;
-            if self.sparse {
-                crate::sparse::write_at(&d, &tail, clone_len, true)
-            } else {
-                d.write_all_at(&tail, clone_len)
-            }
-            .with_context(|| format!("write {}", target_label.display()))?;
-        }
         #[cfg(debug_assertions)]
         if cloned {
             record_test_event(
@@ -2118,7 +2112,11 @@ impl FsOps {
                 format_args!("clone {clone_len}"),
             )?;
         }
-        userspace_fallback |= self.sparse && !cloned;
+        userspace_fallback |= if cloned {
+            clone_len < size
+        } else {
+            self.sparse
+        };
         // Keep server-side copies and successful clones intact. A buffered
         // local copy can consume just as much cache as a remote write.
         let mut pace = if inplace
@@ -2239,8 +2237,9 @@ impl FsOps {
             if cross_fs && previously_ranged {
                 reserve_stream_space(&d, destination_fs, size)?;
             }
-            // The fallback copies from the beginning even if the kernel
-            // already copied a prefix.
+            // Keep every complete block of a successful clone. A refused
+            // offload still restarts from the beginning.
+            let start = if cloned { clone_len } else { 0 };
             if let Some(p) = pace.take() {
                 p.finish(&d)?;
                 pace = writeback::Local::new(destination_fs.file_system_type);
@@ -2250,19 +2249,19 @@ impl FsOps {
                     }
                 }
             }
-            let mut prepared = preparation.range(&s, 0..size);
+            let mut prepared = preparation.range(&s, start..size);
             let mut source = &s;
             let mut destination = &d;
-            source.seek(SeekFrom::Start(0))?;
-            destination.seek(SeekFrom::Start(0))?;
+            source.seek(SeekFrom::Start(start))?;
+            destination.seek(SeekFrom::Start(start))?;
             let nfs_read = cross_fs && nfs_read;
-            let block = if nfs_read {
-                size.min(1 << 20) as usize
+            let mut remaining = size - start;
+            let block = if nfs_read || cloned {
+                remaining.min(1 << 20) as usize
             } else {
                 1 << 20
             };
             let mut buffer = vec![0u8; block];
-            let mut remaining = size;
             while remaining > 0 {
                 let want = remaining.min(buffer.len() as u64) as usize;
                 let before = prepared
@@ -2290,7 +2289,7 @@ impl FsOps {
                 }
                 progress.advance(size - remaining + n as u64)?;
                 #[cfg(debug_assertions)]
-                if remaining == size {
+                if remaining == size - start {
                     test_race_barrier(
                         "SYQ_TEST_COPY_LOCAL_WRITTEN_FILE",
                         "SYQ_TEST_COPY_LOCAL_CONTINUE_FILE",
@@ -3583,18 +3582,16 @@ impl FsOps {
                     "incomplete in-place write to {}",
                     target.label.display()
                 );
+                // Checking the writes can block. Read the name and link
+                // count together afterwards, immediately before resizing.
+                let named = target.root.metadata(&target.relative)?;
                 anyhow::ensure!(
-                    current.nlink() == 1,
+                    (named.dev, named.ino) == (current.dev(), current.ino())
+                        && named.nlink == 1
+                        && named.len == current.len(),
                     "destination {} changed during update",
                     target.label.display()
                 );
-                require_rooted_named_identity_known(
-                    &target.root,
-                    &target.relative,
-                    &target.label,
-                    &current,
-                    condition,
-                )?;
                 file.set_len(held.declared)
                     .with_context(|| format!("resize confined file {}", target.label.display()))?;
                 current = file.metadata()?;

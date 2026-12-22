@@ -409,16 +409,18 @@ impl Planned<'_> {
     }
 
     pub(crate) fn apply_counted(&self, file: &File) -> io::Result<u64> {
-        // Establish EOF before writes on APFS. Explicitly punch even fresh
-        // zero ranges: merely skipping writes can leave delayed zero
-        // allocations.
+        // APFS requires EOF to cover the holes before punching them.
+        // Extend only as far as the last hole. A later write can still
+        // fail, and another range may be extending the file concurrently.
         #[cfg(target_os = "macos")]
+        if let Some(Request::Punch(hole)) = self
+            .requests
+            .iter()
+            .rfind(|request| matches!(request, Request::Punch(_)))
         {
-            let end = self.offset + self.data.len() as u64;
-            if !self.data.is_empty() && end > file.metadata()?.len() {
-                // In-place ranges can now extend the file concurrently.
-                // As in write_hole_at, never truncate a later range.
-                file.write_all_at(&self.data[self.data.len() - 1..], end - 1)?;
+            let end = self.offset + hole.end as u64;
+            if end > file.metadata()?.len() {
+                file.write_all_at(&[0], end - 1)?;
             }
         }
         let mut written = 0;
