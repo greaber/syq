@@ -39,7 +39,7 @@ const START_BLOCK: u64 = 256 << 10;
 /// Most bytes a worker has hashed ahead and not yet used: what two 16 MiB
 /// windows retained at the receiver before comparisons adapted.
 const MAX_AHEAD: u64 = 32 << 20;
-const START_AHEAD: u64 = 8 << 20;
+pub(super) const START_AHEAD: u64 = 8 << 20;
 /// Most bytes, and blocks, one hash window covers.
 const MAX_WINDOW: u64 = 16 << 20;
 const MAX_WINDOW_BLOCKS: u64 = 1024;

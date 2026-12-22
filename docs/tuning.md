@@ -126,10 +126,11 @@ history off, set `SYQ_TUNING_CACHE` to an empty value.
 
 When data travels over SSH, several workers can share a login during one
 copy. On a high-latency connection, automatic tuning can use one login
-for a small update in either direction. The workers still compare and
-transfer files in parallel. If the server limits channels per login,
-OpenSSH may report refused sessions and open separate logins. This can
-make the copy slightly slower.
+for a small update in either direction and start fewer workers when only
+a few files need copying. The workers still compare and transfer files
+in parallel. If the server limits channels per login, OpenSSH may report
+refused sessions and open separate logins. This can make the copy slightly
+slower.
 
 On high-latency connections, automatic tuning can also split the upload
 of a new file among up to three workers. One of them uses the channel
@@ -143,6 +144,11 @@ too slow to save time. If the planning channel drops during the upload,
 [rerun the copy](copy-files.md#resume-an-interrupted-copy). The partial file
 can take up the full size of the file on disk even when only a few blocks
 have arrived.
+
+When you resume one upload into an existing directory over a high-latency
+connection, syq can give two workers separate parts of the file to compare
+from the start. This helps when the first worker would otherwise read too
+far ahead for the second to take a share.
 
 To reuse connections across commands, see [Keep connections open](persistence.md).
 

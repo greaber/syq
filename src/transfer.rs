@@ -279,7 +279,9 @@ impl SshChannels {
         // even for multiple sources whose plans never start streaming.
         // ACLs and xattrs can outweigh the file contents.
         workers > 2
-            && files >= workers
+            // Short plans can start one worker per file. For larger
+            // updates keep the learned count, even if it exceeds eight.
+            && (files >= workers || (2..tune::START_SSH).contains(&files))
             && files < STREAMING_START_FILES
             // Each download worker receives every registered source root,
             // even for unchanged files. Keep that list to one startup batch.
@@ -705,15 +707,39 @@ impl Opts {
     /// One file left after scanning an existing tree. Below two minimum
     /// shares, another login cannot steal work. The first two workers
     /// can normally share the control login, so give both a share of a
-    /// whole download once it exceeds one minimum. Leave larger plans
-    /// to the normal scheduler. Return the initial worker count and
-    /// whether to keep both shares active instead of probing.
-    fn ssh_update_workers(&self, sched: &Sched, limit: usize, size: u64) -> (usize, bool) {
+    /// whole download once it exceeds one minimum. Return the initial
+    /// count and whether to keep both shares active instead of probing.
+    fn ssh_update_workers(
+        &self,
+        sched: &Sched,
+        limit: usize,
+        size: u64,
+        may_resume_upload: bool,
+    ) -> (usize, bool) {
         if size <= sched.min_split || (!self.src_remote && size / sched.min_split < 2) {
             sched.defer_spare_until_ranges();
             return (limit.min(1), false);
         }
-        if !self.src_remote || limit < 2 || size / sched.min_split >= 3 {
+        if limit < 2 || size / sched.min_split >= 3 {
+            return (limit, false);
+        }
+        if !self.src_remote {
+            // Prepare can find a partial beside a missing target. Reserve
+            // two ordinary ranges only if the first worker's look-ahead
+            // could leave too little for the other to steal. With more
+            // room, stealing can better balance the bytes left to send.
+            if may_resume_upload
+                && size - 2 * sched.min_split < comparing::START_AHEAD
+                && self
+                    .capacity
+                    .get()
+                    .is_some_and(|&capacity| self.ssh_channels.can_lend_control(size, capacity))
+            {
+                // Use the same cost limits as a fresh upload, but keep
+                // both workers reconnectable and the tuner active.
+                sched.reserve_initial_ranges(2);
+                return (2, false);
+            }
             return (limit, false);
         }
         if size <= MAX_PATCH_FILE_BYTES {
@@ -6479,15 +6505,26 @@ fn run_transfer(
                             && !opts.has_expected_for(job)
                             && (!opts.hardlinks || job.entry.nlink <= 1)
                         {
-                            let (workers, steady) =
-                                opts.ssh_update_workers(&sched, initial, file_bytes);
+                            let may_resume_upload = may_lend_control
+                                && !destination_results
+                                && !destination_path_prepared
+                                && opts.source_removals.is_none()
+                                && jobs.destination(0).is_none()
+                                && !job.inplace
+                                && !job.compared
+                                && dst_ep.private_ssh_login().is_some();
+                            let (workers, steady) = opts.ssh_update_workers(
+                                &sched,
+                                initial,
+                                file_bytes,
+                                may_resume_upload,
+                            );
                             initial = workers;
                             steady_ssh_download.set(steady);
                         }
                     }
-                    // Keep the usual comparison workers. Only change how
-                    // they connect for the updates we measured. We haven't
-                    // measured removals, hard links or caller-supplied hashes.
+                    // We haven't measured removals, hard links or
+                    // caller-supplied hashes for small updates.
                     let share_update = automatic_ssh_update
                         && !multiplex_small_files
                         && opts.ssh_channels.can_share_update(
@@ -6503,11 +6540,17 @@ fn run_transfer(
                         && opts.mapping_expected_hashes.is_empty()
                         && (src_ep.private_ssh_login().is_some()
                             || dst_ep.private_ssh_login().is_some());
+                    if share_update {
+                        // No file in this plan is large enough to split.
+                        // Avoid logging in workers that cannot get a job.
+                        initial = initial.min(file_jobs);
+                    }
                     let planned = plan_channels(
                         initial,
                         file_jobs,
                         file_bytes,
-                        (fresh_ssh && !all_remote_endpoints_use_tcp) || share_update,
+                        (fresh_ssh && !all_remote_endpoints_use_tcp)
+                            || (share_update && initial > 2),
                     );
                     share_ssh_logins(multiplex_small_files && !planned);
                     if single_direct_candidate {
