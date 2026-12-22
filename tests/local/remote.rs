@@ -5348,6 +5348,32 @@ fn named_uploads_keep_possible_aliases_out_of_parallel_creations() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn named_uploads_keep_the_empty_container_shortcut_for_large_lists() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("dst")).unwrap();
+    let names = ["one", "two", "three", "four", "five"].map(String::from);
+    for name in &names {
+        fs::create_dir_all(t.path(&format!("src/{name}"))).unwrap();
+        for i in 0..820 {
+            fs::write(t.path(&format!("src/{name}/{i}")), b"").unwrap();
+        }
+    }
+    let out = named_file_push(&t, &names).run().unwrap();
+    assert_output_ok(&out);
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert_eq!(destination_lookup_count(&lookups), 1, "{lookups}");
+    for name in &names {
+        assert_eq!(
+            fs::read_dir(t.path(&format!("dst/{name}")))
+                .unwrap()
+                .count(),
+            820
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn named_uploads_check_nested_names_before_combining_trees() {
     let t = Tmp::new();
     write(&t.path("src/a/Photo/x/file"), b"first");

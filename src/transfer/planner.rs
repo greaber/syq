@@ -2382,20 +2382,19 @@ impl Planner<'_> {
         let mut buffered = buffered.into_iter();
         // An initially empty container establishes absence only for the
         // first request. A later sibling could appear during that request.
+        // Only switch to fresh lookups if the whole list fits a single
+        // lookup batch. Otherwise large later trees could each cost two
+        // extra requests, more than the first group saved.
         if self.destination_children_known_missing
             && buffered.len() >= 2
             && self.can_replay_plain()
             && self.can_create_siblings()
-            && buffered
-                .as_slice()
-                .iter()
-                .all(|m| !m.dirs.is_empty() && m.plain_root())
+            && Self::replay_lookup_len(buffered.as_slice()) == buffered.len()
+            && self.independent_siblings(buffered.as_slice())
         {
-            let count = Self::replay_lookup_len(buffered.as_slice()).min(Self::MAX_NEW_ROOTS);
-            if count > 1 && self.independent_siblings(&buffered.as_slice()[..count]) {
-                self.apply_new_roots(&mut buffered, count)?;
-                self.destination_children_known_missing = false;
-            }
+            let count = buffered.len().min(Self::MAX_NEW_ROOTS);
+            self.apply_new_roots(&mut buffered, count)?;
+            self.destination_children_known_missing = false;
         }
         while !buffered.as_slice().is_empty() {
             if buffered.len() >= 2 && self.can_share_lookups() {
