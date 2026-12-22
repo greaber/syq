@@ -4884,7 +4884,11 @@ mod tests {
                 usize::from(prefix > (1 << 20) && clones_files(directory))
             );
             File::open(&path).unwrap().sync_all().unwrap();
-            assert!(fs::metadata(&path).unwrap().blocks() * 512 < prefix as u64 + (1 << 20));
+            let allocated = fs::metadata(&path).unwrap().blocks() * 512;
+            assert!(
+                allocated < prefix as u64 + (1 << 20),
+                "{prefix} byte prefix, {allocated} allocated"
+            );
             assert!(fs::read(path).unwrap() == data);
         }
     }

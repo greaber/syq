@@ -414,6 +414,26 @@ pub(crate) fn write_at(
     plan(file, data, offset, clear_existing)?.apply(file)
 }
 
+/// A private, sequential stream has only one possible gap to carry
+/// between pieces. Even if the prefix is extended with set_len, APFS
+/// can allocate its trailing hole when the next piece writes data.
+#[cfg(target_os = "macos")]
+pub(crate) fn append_piece(
+    file: &File,
+    data: &[u8],
+    offset: u64,
+    trailing: &mut Option<std::ops::Range<u64>>,
+) -> io::Result<()> {
+    let plan = plan(file, data, offset, false)?;
+    file.set_len(offset + data.len() as u64)?;
+    let mut writer = HoleWrite::Punch.writer(file);
+    writer.old_len = Some(offset);
+    writer.pending = trailing.take();
+    writer.write_plan(&plan)?;
+    *trailing = writer.take_pending();
+    Ok(())
+}
+
 /// One sparse write, planned: the requests that store `data` at `offset`,
 /// found by scanning it for zero blocks. Planning only reads `data`, so a
 /// caller that serializes writes to one file (`write_gate`) scans outside
@@ -604,6 +624,26 @@ mod tests {
 
     fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Result<u64> {
         mode.writer(file).gap(offset, len)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sparse_prefix_keeps_its_received_length_across_zero_pieces() {
+        let directory = crate::test_support::tempdir().unwrap();
+        let path = directory.path().join("prefix");
+        let file = File::create(&path).unwrap();
+        let mut trailing = None;
+        let mut expected = Vec::new();
+        let mut first = vec![0; 1 << 20];
+        first[..4].copy_from_slice(b"head");
+        for piece in [&first[..], &vec![0; 1 << 20], b"tail"] {
+            append_piece(&file, piece, expected.len() as u64, &mut trailing).unwrap();
+            expected.extend_from_slice(piece);
+            assert_eq!(file.metadata().unwrap().len(), expected.len() as u64);
+        }
+        file.sync_all().unwrap();
+        assert!(file.metadata().unwrap().blocks() * 512 < expected.len() as u64 / 4);
+        assert!(std::fs::read(path).unwrap() == expected);
     }
 
     #[test]

@@ -251,30 +251,39 @@ mod tests {
     }
 
     #[test]
-    fn a_retransmission_waits_for_the_original_hole_and_can_replace_it() {
+    fn a_retransmission_waits_for_the_original_hole_unless_the_size_changes() {
         let dir = crate::test_support::tempdir().unwrap();
         let path = dir.path().join("file");
         let file = File::create(&path).unwrap();
         let growth = Growth::default();
         let end = 64 << 10;
-        let (waiting, blocked) = std::sync::mpsc::channel();
-        growth.ranges.lock().unwrap().on_overlap = Some(waiting);
-        std::thread::scope(|scope| {
-            growth
-                .write(&mut HoleWrite::Punch.writer(&file), 0..end, |writer| {
-                    writer.gap(0, end)?;
-                    scope.spawn(|| {
-                        growth
-                            .write(&mut HoleWrite::Punch.writer(&file), 0..4, |retry| {
-                                retry.write_data(b"data", 0)
-                            })
-                            .unwrap();
-                    });
-                    blocked.recv().unwrap();
-                    Ok(())
-                })
-                .unwrap();
-        });
+        for reset in [true, false] {
+            let (waiting, blocked) = std::sync::mpsc::channel();
+            growth.ranges.lock().unwrap().on_overlap = Some(waiting);
+            std::thread::scope(|scope| {
+                growth
+                    .write(&mut HoleWrite::Punch.writer(&file), 0..end, |writer| {
+                        writer.gap(0, end)?;
+                        scope.spawn(|| {
+                            let result =
+                                growth.write(&mut HoleWrite::Punch.writer(&file), 0..4, |retry| {
+                                    retry.write_data(b"data", 0)
+                                });
+                            assert_eq!(result.is_err(), reset);
+                        });
+                        blocked.recv().unwrap();
+                        if reset {
+                            growth.reset();
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            if reset {
+                assert!(growth.ranges.lock().unwrap().holes.is_empty());
+                assert_eq!(file.metadata().unwrap().len(), 0);
+            }
+        }
         growth
             .write(
                 &mut HoleWrite::Punch.writer(&file),
