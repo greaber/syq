@@ -673,9 +673,11 @@ impl Engine {
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             // Only multipart sources can retain a file. Count them while
             // totaling bytes so small neighbors need no reserved slots.
+            let mut largest = 0;
             let mut multipart_files = 0;
             let mut bytes = 0;
             for source in &plan {
+                largest = largest.max(source.meta.len);
                 if source.kind() == ObjectKind::File {
                     let size = source.meta.len;
                     bytes += size;
@@ -721,12 +723,22 @@ impl Engine {
                 })
                 .await?;
                 let prepared = std::mem::take(&mut *prepared.lock().await);
+                let sizes = || {
+                    prepared.iter().map(|(_, _, _, _, work)| match work {
+                        UploadPreparation::Ready(work) => work.size,
+                        UploadPreparation::Finished(outcome) => outcome.record_bytes().unwrap_or(0),
+                    })
+                };
+                let mut early = None;
                 let authorized = async {
                     self.authorize_uploads(prepared.iter().map(|(_, _, _, _, work)| work))
                         .await?;
-                    self.prepare_pruning(&prune).await?;
+                    let deletes = self.prepare_pruning(&prune).await?;
                     self.finish_authorization().await?;
                     if self.args.copy_policy.prune_before {
+                        if !prepared.is_empty() {
+                            early = self.workers_before_pruning(largest, sizes(), deletes)?;
+                        }
                         self.prune(std::mem::take(&mut prune), None).await?;
                     }
                     Ok::<_, anyhow::Error>(())
@@ -740,11 +752,10 @@ impl Engine {
                     }
                     return Err(error);
                 }
-                let workers =
-                    self.object_workers(prepared.iter().map(|(_, _, _, _, work)| match work {
-                        UploadPreparation::Ready(work) => work.size,
-                        UploadPreparation::Finished(outcome) => outcome.record_bytes().unwrap_or(0),
-                    }))?;
+                let workers = match early {
+                    Some(workers) => workers,
+                    None => self.object_workers(sizes())?,
+                };
                 parallel(prepared, workers, |(key, label, kind, expected, work)| {
                     let engine = self.clone();
                     async move {
@@ -2413,15 +2424,8 @@ impl Engine {
         }
     }
     async fn abort_unrecorded_upload(&self, key: &str, upload_id: &str) {
-        if let Err(error) = self
-            .client
-            .abort_multipart_upload()
-            .bucket(&self.options.bucket)
-            .key(key)
-            .upload_id(upload_id)
-            .send()
-            .await
-        {
+        let abort = super::cancel::abort_upload(&self.client, &self.options.bucket, key, upload_id);
+        if let Err(error) = abort.await {
             if error
                 .raw_response()
                 .is_none_or(|r| r.status().as_u16() != 404)
@@ -2468,15 +2472,13 @@ impl Engine {
                 || old.metadata != *metadata
                 || old.algorithm != algorithm
             {
-                match self
-                    .client
-                    .abort_multipart_upload()
-                    .bucket(&self.options.bucket)
-                    .key(&source.key)
-                    .upload_id(&old.upload_id)
-                    .send()
-                    .await
-                {
+                let abort = super::cancel::abort_upload(
+                    &self.client,
+                    &self.options.bucket,
+                    &source.key,
+                    &old.upload_id,
+                );
+                match abort.await {
                     Ok(_) => {}
                     Err(error)
                         if error
@@ -2570,15 +2572,15 @@ impl Engine {
                 completed: BTreeMap::new(),
             };
             if let Err(error) = state.save(&record) {
-                self.client
-                    .abort_multipart_upload()
-                    .bucket(&self.options.bucket)
-                    .key(&source.key)
-                    .upload_id(&record.upload_id)
-                    .send()
-                    .await
-                    .map_err(|e| client::request_error("S3 AbortMultipartUpload", e))
-                    .context("recovery record could not be saved and aborting the upload failed")?;
+                super::cancel::abort_upload(
+                    &self.client,
+                    &self.options.bucket,
+                    &source.key,
+                    &record.upload_id,
+                )
+                .await
+                .map_err(|e| client::request_error("S3 AbortMultipartUpload", e))
+                .context("recovery record could not be saved and aborting the upload failed")?;
                 return Err(error);
             }
             record

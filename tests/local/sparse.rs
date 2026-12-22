@@ -131,6 +131,30 @@ fn growing_in_place_ranges_preserve_data_and_end_in_a_hole() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn sparse_growth_keeps_holes_across_requests() {
+    let t = Tmp::new();
+    let end = 2 << 20;
+    let mut data = vec![0; end + 4];
+    data[..4096].fill(1);
+    data[end..].copy_from_slice(b"tail");
+    write(&t.path("src"), &data);
+    for (workers, size) in [(1, "1M"), (4, "256K")] {
+        write(&t.path("dst"), &[2; 4096]);
+        let inode = fs::metadata(t.path("dst")).unwrap().ino();
+        run_ok(&[
+            "-aS",
+            "--inplace",
+            &format!("--performance-tuning=workers={workers},copy-path=ranges,request-size={size},split-min-size=256K"),
+            &t.s("src"),
+            &t.s("dst"),
+        ]);
+        assert_eq!(fs::metadata(t.path("dst")).unwrap().ino(), inode);
+        assert_sparse_copy(&t.path("dst"), &data);
+    }
+}
+
+#[test]
 fn sparse_updates_and_inplace_clear_old_nonzero_data() {
     let t = Tmp::new();
     let data = sparse_data();
