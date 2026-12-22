@@ -397,6 +397,9 @@ impl Transfer {
             Side::Write => &mut self.write,
         };
         let spec = &self.spec;
+        // Simultaneous admissions do not wait behind one another when slots reopen.
+        let free = pool.slots.saturating_sub(pool.serving);
+        let queued = pool.waiting.len().saturating_sub(free);
         while pool.serving < pool.slots {
             let Some(id) = pool.waiting.pop_front() else {
                 break;
@@ -410,9 +413,9 @@ impl Transfer {
             let at = match side {
                 Side::Read => {
                     let mut delay = spec.read_us * jitter / 100;
-                    if !pool.waiting.is_empty() {
-                        delay += delay * spec.contention_pct * pool.waiting.len() as u64
-                            / (100 * pool.slots as u64);
+                    if queued != 0 {
+                        delay +=
+                            delay * spec.contention_pct * queued as u64 / (100 * pool.slots as u64);
                     }
                     if spec.straggler_every > 0 && tail.is_multiple_of(spec.straggler_every as u64)
                     {

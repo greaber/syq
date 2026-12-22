@@ -94,6 +94,26 @@ fn shared_capacity_does_not_scale_like_independent_delays() {
 }
 
 #[test]
+fn newly_available_read_slots_only_charge_for_work_left_waiting() {
+    let mut s = spec(4);
+    s.write_us = 0;
+    s.read_slots = 1;
+    s.contention_pct = 100;
+    let at = s.setup_us + s.read_us / 2;
+    // One file per worker. Three reads are queued when the pool expands.
+    s.change = Some((at, 4));
+    let all = run(&s, 1, 4, 4, None);
+    assert_eq!(all.peak_read_queue, 3);
+    assert_eq!(all.elapsed_us, at + s.read_us);
+
+    // Two enter together with one still waiting. Both pay one third extra.
+    s.change = Some((at, 3));
+    let partial = run(&s, 1, 4, 4, None);
+    assert_eq!(partial.p75_us, at + s.read_us + s.read_us / 3);
+    assert_eq!(partial.elapsed_us, s.setup_us + 2 * s.read_us);
+}
+
+#[test]
 fn slow_writer_queues_published_work_and_limits_read_ahead() {
     let mut s = spec(4096);
     s.read_us = 100;
