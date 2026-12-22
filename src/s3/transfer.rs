@@ -211,6 +211,7 @@ pub(super) struct Engine {
     discovery: OnceLock<Discovery>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
+    comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
     copy_tagging_unsupported: std::sync::atomic::AtomicBool,
     tuning: super::tuning::Tuning,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
@@ -348,6 +349,34 @@ struct PreparedMultipart {
     upload: UploadState,
     uploaded: HashMap<i32, (String, Option<String>, Option<u64>)>,
 }
+
+/// Single-request downloads up to this size are checked in memory
+/// before staging. A hash comparison can use the same allowance.
+const INLINE_DOWNLOAD: u64 = 128 * 1024;
+
+// Even with fixed worker counts or a slow bandwidth limit, bound the
+// extra payload kept across comparison, pacing and local placement.
+const COMPARISON_BYTES: usize = 16 << 20;
+struct ComparedBody {
+    bytes: Vec<u8>,
+    _space: tokio::sync::OwnedSemaphorePermit,
+}
+impl AsRef<[u8]> for ComparedBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+enum DownloadCheck {
+    Matched(Hashed, MatchBasis),
+    Different(Option<SingleBody>),
+}
+
+enum SingleBody {
+    Request(Option<ByteStream>, Option<super::tuning::Permit>),
+    Compared(ComparedBody, super::tuning::Permit),
+}
+
 #[derive(Serialize, Deserialize)]
 struct DownloadState {
     schema: u32,
@@ -508,6 +537,7 @@ impl Engine {
             discovery: OnceLock::new(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
+            comparison_buffers: Default::default(),
             content_md5: content_md5.into(),
             file_permissions: Default::default(),
             copy_tagging_unsupported: Default::default(),
@@ -3467,24 +3497,26 @@ impl Engine {
         // The digests the existing file was found to match, and the file
         // as it was before they were computed.
         let mut checked: Option<Hashed> = None;
+        let mut compared = None;
         if let Some(m) = existing.filter(|m| m.is_file() && m.len == object.size) {
+            let same_time = (m.mtime, m.mtime_nsec) == (metadata.mtime, metadata.nsec);
             unchanged = !self.args.checksum
                 && (self.args.copy_policy.compare == crate::cli::CopyCompare::Size
-                    || (explicit.mtime.is_none() && (m.mtime, m.mtime_nsec) == source_time));
+                    || (explicit.mtime.is_none() && same_time));
             let requested = self.args.checksum || self.args.protects_existing_contents();
             if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
-                checked = match self.verify_download(root, &path, &object).await {
-                    Ok(Some((hashed, matched_by))) => {
+                match self.verify_download(root, &path, &object, same_time).await {
+                    Ok(DownloadCheck::Matched(hashed, matched_by)) => {
                         basis = matched_by;
-                        Some(hashed)
+                        checked = Some(hashed);
                     }
-                    Ok(None) => None,
+                    Ok(DownloadCheck::Different(body)) => compared = body,
                     // An automatic check only saves a download: a file it
                     // cannot read, such as one without read permission, is
                     // replaced instead.
-                    Err(_) if !requested => None,
+                    Err(_) if !requested => {}
                     Err(e) => return Err(e),
-                };
+                }
                 unchanged = checked.is_some();
             }
         }
@@ -3585,8 +3617,7 @@ impl Engine {
                         }),
                         replaces,
                     ),
-                    initial,
-                    initial_slot,
+                    compared.unwrap_or(SingleBody::Request(initial, initial_slot)),
                 )
                 .await
                 .map(|size| size.map_or(Outcome::Matched(MatchBasis::Object), downloaded));
@@ -4076,7 +4107,6 @@ impl Engine {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     async fn download_single(
         self: &Arc<Self>,
         object: &Object,
@@ -4084,15 +4114,8 @@ impl Engine {
         path: &RelativePath,
         validation: (&Metadata, Option<&Digest>, crate::mapping::Metadata),
         (replaced, replaces): (Option<crate::fsops::Replaced>, Option<MatchedFile>),
-        initial: Option<ByteStream>,
-        initial_slot: Option<super::tuning::Permit>,
+        body: SingleBody,
     ) -> Result<Option<u64>> {
-        // Objects up to 128 KiB fit within a tight per-download memory bound.
-        // Collecting them in memory first avoids spawning a per-file Writer
-        // task and channels, keeps blocking filesystem calls off async worker
-        // threads, and skips creating a partial file when a GET or digest
-        // check fails.
-        const INLINE_LIMIT: u64 = 128 * 1024;
         let (metadata, expected_hash, explicit) = validation;
         let path_buf = path.to_path_buf();
         let label = path_buf
@@ -4106,27 +4129,42 @@ impl Engine {
         )?;
         let digests = self.download_digests(metadata, expected_hash);
         let algorithm = digests.first().map(|d| d.algorithm);
-        if object.size <= INLINE_LIMIT {
+        // Collecting a small object in memory first avoids a per-file
+        // Writer task and skips creating a partial if a GET or digest fails.
+        if object.size <= INLINE_DOWNLOAD {
             let mut chunks = Vec::new();
-            let hash = if object.size == 0 && initial.is_none() {
-                algorithm
+            let hash = match body {
+                SingleBody::Compared(body, slot) => {
+                    // Hold the GET's request slot through bandwidth pacing,
+                    // just as for a separate download. Its bytes count once.
+                    self.pace(object.size).await?;
+                    drop(slot);
+                    self.progress.add_bytes(object.size);
+                    let hash = algorithm
+                        .map(|a| Digest::hash_bytes(a, &body.bytes).value)
+                        .unwrap_or_default();
+                    chunks.push(bytes::Bytes::from_owner(body));
+                    hash
+                }
+                SingleBody::Request(None, _) if object.size == 0 => algorithm
                     .map(|a| Digest::hash_bytes(a, &[]).value)
-                    .unwrap_or_default()
-            } else {
-                self.download_fast_range_into(
-                    object,
-                    fast::DownloadSink::Memory(&mut chunks),
-                    0,
-                    object.size,
-                    initial,
-                    initial_slot,
-                    algorithm.map(|algorithm| (algorithm, object.size)),
-                    None,
-                    None,
-                    None,
-                )
-                .await?
-                .0
+                    .unwrap_or_default(),
+                SingleBody::Request(initial, initial_slot) => {
+                    self.download_fast_range_into(
+                        object,
+                        fast::DownloadSink::Memory(&mut chunks),
+                        0,
+                        object.size,
+                        initial,
+                        initial_slot,
+                        algorithm.map(|algorithm| (algorithm, object.size)),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?
+                    .0
+                }
             };
             if digests
                 .first()
@@ -4177,6 +4215,9 @@ impl Engine {
             .await??;
             return Ok(Some(size));
         }
+        let SingleBody::Request(initial, initial_slot) = body else {
+            unreachable!("only inline downloads retain a comparison body");
+        };
         let file = Arc::new(root.create_file(&partial, 0o600)?);
         let m = file.metadata()?;
         let identity = (m.dev(), m.ino());
@@ -4392,45 +4433,69 @@ impl Engine {
             }
         }
     }
+    /// Never queue a comparison for memory. When busy, stream the
+    /// comparison and get the object again only if it differs.
+    fn comparison_space(
+        &self,
+        size: u64,
+        retain: bool,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        // A move removes the source after copying. Keep its second,
+        // conditional GET so it can still catch a replacement.
+        if !retain
+            || self.args.copy_policy.moving
+            || size > INLINE_DOWNLOAD
+            || self.args.dry_run
+            || self.args.protects_existing_contents()
+        {
+            return None;
+        }
+        self.comparison_buffers
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(COMPARISON_BYTES)))
+            .clone()
+            .try_acquire_many_owned(size as u32)
+            .ok()
+    }
+
     /// Compare the existing file at `path` with `object` by their hashes,
     /// and return its digest if they match, with the file as it was before
-    /// it was read.
+    /// it was read. For a mismatch, return the body if we kept it.
     async fn verify_download(
         &self,
         root: &Root,
         path: &RelativePath,
         object: &Object,
-    ) -> Result<Option<(Hashed, MatchBasis)>> {
+        same_time: bool,
+    ) -> Result<DownloadCheck> {
         let file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
         let stored = self.stored_comparison_hash(object);
-        let algorithm = stored.map_or(
-            ComparisonAlgorithm::Hash(self.args.hashing.algorithm),
-            |(algorithm, _)| algorithm,
-        );
+        let requested = self.args.hashing.algorithm;
+        let algorithm = stored.map_or(ComparisonAlgorithm::Hash(requested), |(algorithm, _)| {
+            algorithm
+        });
         let expected =
             tokio::task::spawn_blocking(move || local::hash_file_as(file, algorithm)).await??;
-        let actual = match stored {
-            Some((_, hash)) => hash.to_owned(),
-            None => match algorithm {
-                ComparisonAlgorithm::Hash(algorithm) => {
-                    self.remote_hash_as(object, algorithm).await?
-                }
-                ComparisonAlgorithm::Crc64Nvme => {
-                    unreachable!("CRC64NVME is only chosen from a provider checksum")
-                }
-            },
+        let (actual, body) = if let Some((_, hash)) = stored {
+            (hash.to_owned(), None)
+        } else {
+            // Different times suggest an update. Always compare hashes.
+            self.read_for_hash(object, requested, !same_time).await?
         };
-        Ok(actual.eq_ignore_ascii_case(&expected).then(|| {
-            let hashed = Hashed {
-                state,
-                digests: vec![ComparisonDigest {
-                    algorithm,
-                    value: expected.to_ascii_lowercase(),
-                }],
-            };
-            (hashed, MatchBasis::digest(algorithm, stored.is_some()))
-        }))
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Ok(DownloadCheck::Different(body));
+        }
+        let hashed = Hashed {
+            state,
+            digests: vec![ComparisonDigest {
+                algorithm,
+                value: expected.to_ascii_lowercase(),
+            }],
+        };
+        Ok(DownloadCheck::Matched(
+            hashed,
+            MatchBasis::digest(algorithm, stored.is_some()),
+        ))
     }
     /// Replace the existing file at `path`, found unchanged, with a copy of
     /// itself that gets `metadata`, without downloading anything: the receiver cannot change that file's metadata
@@ -4600,6 +4665,15 @@ impl Engine {
             })
     }
     async fn remote_hash_as(&self, object: &Object, algorithm: HashAlgorithm) -> Result<String> {
+        Ok(self.read_for_hash(object, algorithm, false).await?.0)
+    }
+
+    async fn read_for_hash(
+        &self,
+        object: &Object,
+        algorithm: HashAlgorithm,
+        retain: bool,
+    ) -> Result<(String, Option<SingleBody>)> {
         let mut slot = self.tuning.requests.acquire().await;
         let mut attempt = 0;
         loop {
@@ -4607,7 +4681,7 @@ impl Engine {
             let mut answered = false;
             let mut retry_delay = None;
             let mut unanswerable = false;
-            let result: Result<(u64, String)> = async {
+            let result: Result<(String, Option<ComparedBody>)> = async {
                 let mut body = slot
                     .run(self.get_pinned_body(
                         object,
@@ -4617,6 +4691,14 @@ impl Engine {
                         &mut unanswerable,
                     ))
                     .await?;
+                // Only reserve memory once the pinned response has arrived.
+                // A failed attempt drops its bytes before the retry.
+                let mut saved =
+                    self.comparison_space(object.size, retain)
+                        .map(|space| ComparedBody {
+                            bytes: Vec::with_capacity(object.size as usize),
+                            _space: space,
+                        });
                 let mut hash = algorithm.hasher();
                 let mut n = 0u64;
                 while let Some(chunk) = next_body_chunk(&mut body).await? {
@@ -4627,19 +4709,22 @@ impl Engine {
                         .into());
                     }
                     hash.update(&chunk);
+                    if let Some(saved) = &mut saved {
+                        saved.bytes.extend_from_slice(&chunk);
+                    }
                     n += chunk.len() as u64;
                 }
                 if n != object.size {
                     bail!("S3 response was truncated or exceeded its advertised size");
                 }
-                Ok((n, Digest::from_hash(algorithm, &hash.finalize()).value))
+                Ok((Digest::from_hash(algorithm, &hash.finalize()).value, saved))
             }
             .await;
             match result {
-                Ok((n, digest)) => {
-                    slot.completed(n);
+                Ok((digest, saved)) => {
+                    slot.completed(object.size);
                     self.outage.responded();
-                    return Ok(digest);
+                    return Ok((digest, saved.map(|body| SingleBody::Compared(body, slot))));
                 }
                 Err(e)
                     if attempt < self.options.retries && !unanswerable && !fast::permanent(&e) =>
@@ -5166,6 +5251,7 @@ mod tests {
             authorization: None,
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
+            comparison_buffers: Default::default(),
             content_md5: Default::default(),
             file_permissions: Default::default(),
             copy_tagging_unsupported: Default::default(),
@@ -5179,6 +5265,27 @@ mod tests {
             cancel_wake: Default::default(),
             uploads: Default::default(),
         }
+    }
+
+    #[test]
+    fn download_comparison_space_is_shared_until_the_last_body_reference_drops() {
+        let engine = engine(&["cp", "--from", "s3://bucket", "object", "--as", "local"]);
+        assert!(engine.comparison_space(INLINE_DOWNLOAD + 1, true).is_none());
+        assert!(engine.comparison_space(1, false).is_none());
+        let pool = engine.comparison_space(INLINE_DOWNLOAD, true).unwrap();
+        let data = bytes::Bytes::from_owner(ComparedBody {
+            bytes: vec![0; INLINE_DOWNLOAD as usize],
+            _space: pool,
+        });
+        let saved = data.clone();
+        let rest = (1..COMPARISON_BYTES / INLINE_DOWNLOAD as usize)
+            .map(|_| engine.comparison_space(INLINE_DOWNLOAD, true).unwrap())
+            .collect::<Vec<_>>();
+        drop(data);
+        assert!(engine.comparison_space(1, true).is_none());
+        drop(saved);
+        assert!(engine.comparison_space(INLINE_DOWNLOAD, true).is_some());
+        drop(rest);
     }
 
     /// Refuses the first request, and finds nothing for the others.
