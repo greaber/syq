@@ -1358,61 +1358,112 @@ async fn in_another_order_no_key_waits_for_the_listing() {
 }
 
 #[tokio::test]
-async fn a_checksum_waiter_can_use_absence_established_during_the_probe() {
-    let engine = super::super::tests::engine(&[
+async fn checksum_waiters_use_a_completed_listing_before_sending_their_heads() {
+    use aws_sdk_s3::config::{Builder, Credentials, Region};
+    use aws_smithy_runtime_api::client::{
+        http::{http_client_fn, HttpConnector, HttpConnectorFuture, SharedHttpConnector},
+        orchestrator::{HttpRequest, HttpResponse},
+    };
+
+    #[derive(Debug, Default)]
+    struct Checks {
+        keys: std::sync::Mutex<Vec<String>>,
+        release: tokio::sync::Notify,
+    }
+    #[derive(Clone, Debug)]
+    struct Store(Arc<Checks>);
+    impl HttpConnector for Store {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            assert_eq!(request.method(), "HEAD");
+            let url = url::Url::parse(request.uri()).unwrap();
+            let key = url.path().strip_prefix("/fixture/dst/").unwrap();
+            self.0.keys.lock().unwrap().push(key.to_owned());
+            let first = key == "a";
+            let checks = self.0.clone();
+            HttpConnectorFuture::new(async move {
+                if first {
+                    checks.release.notified().await;
+                }
+                Ok(HttpResponse::new(
+                    404.try_into().unwrap(),
+                    aws_smithy_types::body::SdkBody::empty(),
+                ))
+            })
+        }
+    }
+
+    let src = crate::test_support::tempdir().unwrap();
+    for file in ["a", "b", "c", "d", "e"] {
+        std::fs::write(src.path().join(file), b"payload").unwrap();
+    }
+    let mut engine = super::super::tests::engine(&[
         "cp",
-        "/src/a",
-        "/src/b",
-        "/src/c",
+        "--srcs-in",
+        src.path().to_str().unwrap(),
         "--to",
         "s3://fixture",
         "--into",
         "dst",
+        "--dry-run",
         "--performance-tuning",
-        "s3-requests=1",
+        "s3-requests=2",
     ]);
+    let checks = Arc::new(Checks::default());
+    let store = Store(checks.clone());
+    engine.client = aws_sdk_s3::Client::from_conf(
+        Builder::new()
+            .behavior_version_latest()
+            .region(Region::new("auto"))
+            .endpoint_url("https://storage.example")
+            .force_path_style(true)
+            .credentials_provider(Credentials::new("fixture", "fixture", None, None, "test"))
+            .http_client(http_client_fn(move |_, _| {
+                SharedHttpConnector::new(store.clone())
+            }))
+            .build(),
+    );
+    let mut plan = crate::s3::local::upload_plan(&engine.args).unwrap().sources;
+    plan.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(plan.len(), 5);
     let (_sender, reach) = watch::channel(Reach {
         decided: 0,
         finished: false,
     });
-    let decisions = Arc::new(Decisions::new(3));
+    let decisions = Arc::new(Decisions::new(5));
     let discovery = Discovery {
-        listed: vec![(0..3, 0)],
+        listed: vec![(0..5, 0)],
         decisions: decisions.clone(),
         reach: vec![reach],
         waits: false,
         tasks: Vec::new(),
     };
     assert!(engine.discovery.set(discovery).is_ok());
-    // Hold the only request permit. Any actual HEAD must still wait for it.
-    assert_eq!(engine.tuning.request_limit(), 1);
-    let _permit = engine.tuning.requests.acquire().await;
-    let (release, probe) = tokio::sync::oneshot::channel::<()>();
-    let first = engine
-        .first_upload_checksum_head
-        .get_or_init(|| async { probe.await.unwrap() });
-    tokio::pin!(first);
-    assert!(futures_util::poll!(&mut first).is_pending());
-
-    assert_eq!(engine.listed(1, "dst/b").await, Listed::Unknown);
-    let absent = engine.upload_head("dst/b", true, Some(1));
-    let present = engine.upload_head("dst/a", true, Some(0));
-    let undecided = engine.upload_head("dst/c", true, Some(2));
-    tokio::pin!(absent, present, undecided);
-    assert!(futures_util::poll!(&mut absent).is_pending());
-    assert!(futures_util::poll!(&mut present).is_pending());
-    assert!(futures_util::poll!(&mut undecided).is_pending());
-
-    decisions.store(0, 7);
-    decisions.store(1, ABSENT);
-    release.send(()).unwrap();
-    first.await;
-    assert!(matches!(
-        futures_util::poll!(&mut absent),
-        std::task::Poll::Ready(Ok(None))
-    ));
-    assert!(futures_util::poll!(&mut present).is_pending());
-    assert!(futures_util::poll!(&mut undecided).is_pending());
+    let engine = Arc::new(engine);
+    // a probes checksum access, b holds the other slot waiting for a,
+    // and c, d and e wait for a request slot.
+    let mut jobs = Vec::new();
+    for (index, source) in plan.into_iter().enumerate() {
+        let listing = engine.listed(index, &source.key).await;
+        assert_eq!(listing, Listed::Unknown);
+        let mut job = Box::pin(engine.upload(source, listing, index));
+        assert!(futures_util::poll!(&mut job).is_pending());
+        jobs.push(job);
+    }
+    assert_eq!(*checks.keys.lock().unwrap(), ["a"]);
+    for i in 0..3 {
+        decisions.store(i, ABSENT);
+    }
+    decisions.store(3, 7);
+    checks.release.notify_one();
+    // Only b and c can skip their checks. a still gets its own answer;
+    // d is present and e is undecided.
+    for job in jobs {
+        assert!(matches!(
+            job.await.unwrap(),
+            super::super::Outcome::Copied(7)
+        ));
+    }
+    assert_eq!(*checks.keys.lock().unwrap(), ["a", "d", "e"]);
 }
 
 #[test]

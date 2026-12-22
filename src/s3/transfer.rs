@@ -1632,15 +1632,14 @@ impl Engine {
         ask_checksums: bool,
         unresolved: Option<usize>,
     ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
-        let head = || async {
-            let _permit = self.tuning.requests.acquire().await;
+        let permit = self.tuning.requests.acquire().await;
+        let head = || {
             client::head_output(
                 &self.client,
                 &self.options.bucket,
                 key,
                 ask_checksums.then_some(&self.checksum_unsupported),
             )
-            .await
         };
         // On an upload-only role, let the first comparison discover whether it
         // can read checksums before a batch of uploads all try the same probe.
@@ -1654,13 +1653,13 @@ impl Engine {
             if let Some(result) = first {
                 return result;
             }
-            // The background listing may have completed while this
-            // file waited for the probe. Rely on it just as at admission,
-            // without waiting for a page or counting a skipped HEAD as a
-            // completed request.
-            if unresolved.is_some_and(|index| self.known(index, key) == Some(Listed::Absent)) {
-                return Ok(None);
-            }
+        }
+        // The listing may have established absence while this file waited
+        // for its request slot or the first checksum probe. Apply the same
+        // decision as at admission without waiting for the listing.
+        if unresolved.is_some_and(|index| self.known(index, key) == Some(Listed::Absent)) {
+            permit.unused();
+            return Ok(None);
         }
         head().await
     }
@@ -1710,8 +1709,9 @@ impl Engine {
                     Listed::Absent => false,
                     Listed::Present(listed_size) => listed_size == source.meta.len,
                 };
-            let unresolved = position
-                .filter(|_| listed == Listed::Unknown && discovery::trusts_absence(&self.args));
+            let unresolved = position.filter(|_| {
+                ask_checksums && listed == Listed::Unknown && discovery::trusts_absence(&self.args)
+            });
             self.upload_head(&source.key, ask_checksums, unresolved)
                 .await?
         };

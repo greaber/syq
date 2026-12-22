@@ -644,11 +644,15 @@ pub(super) struct Budget {
 pub(super) struct Permit {
     budget: Arc<Budget>,
     generation: u64,
-    started: Instant,
+    started: Option<Instant>,
     bytes: u64,
     _shared: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl Permit {
+    /// Release a slot without counting a request we no longer need to send.
+    pub fn unused(mut self) {
+        self.started = None;
+    }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
         self.bytes = self.bytes.saturating_add(bytes);
@@ -769,7 +773,7 @@ impl Budget {
                     break Permit {
                         budget: self.clone(),
                         generation: state.generation,
-                        started: now,
+                        started: Some(now),
                         bytes: 0,
                         _shared: None,
                     };
@@ -787,7 +791,7 @@ impl Budget {
                     .await
                     .expect("the shared request ceiling is never closed"),
             );
-            permit.started = Instant::now();
+            permit.started = Some(Instant::now());
         }
         permit
     }
@@ -796,7 +800,9 @@ impl Budget {
         let now = Instant::now();
         state.advance(now);
         state.released(permit.generation);
-        let change = state.finished(now, permit.started, permit.bytes);
+        let change = permit
+            .started
+            .and_then(|started| state.finished(now, started, permit.bytes));
         // One completion frees one slot. Waking the entire queue makes every
         // waiting request compete for that slot; growth wakes them all.
         self.changed.notify_one();

@@ -18,6 +18,23 @@ fn sample(in_flight: f64, time: f64) -> Sample {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_unused_slot_is_free_without_counting_a_request() {
+    let (budget, _) = new_budget(None, Some(1));
+    let completions = || {
+        let state = budget.state.lock().unwrap();
+        state.control.as_ref().unwrap().window.completed
+    };
+    let unused = budget.acquire().await;
+    tokio::time::advance(Duration::from_millis(5)).await;
+    unused.unused();
+    let next = budget.acquire().await;
+    assert_eq!(completions(), 0);
+    tokio::time::advance(Duration::from_millis(5)).await;
+    drop(next);
+    assert_eq!(completions(), 1);
+}
+
 #[test]
 fn growth_doubles_while_requests_fill_the_limit_and_keep_paying() {
     let mut policy = Policy::default();
