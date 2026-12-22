@@ -39,7 +39,9 @@ since the real program does that itself: setting up workers, less than half a
 millisecond a file, and the simulator's usual bandwidth.
 
 Names joined by commas run one after another, and the last copy counts. That
-shows what remembered worker counts do, beside the same copy without a history:
+shows what remembered worker counts do, beside the same copy without a history.
+Join cases that are slow on the same side, since each filesystem has a history
+of its own.
 
 | History | Without | With |
 | --- | --- | --- |

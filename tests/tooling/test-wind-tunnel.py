@@ -159,6 +159,21 @@ class Judging(unittest.TestCase):
         lost = judge.judge(situation, runs, "build")["builds"]["build"]["lost"]
         self.assertAlmostEqual(sum(map(abs, lost.values())), 0, places=6)
 
+    def test_nobody_is_to_blame_for_a_pause(self):
+        """Not even if a slower count has not finished a file before it."""
+        def paused(first):
+            unpaused = [first + percent / 50 for percent in range(101)]
+            return [at if at <= 1 else at + 5 for at in unpaused]
+        situation = situations.Situation("one", "One", {
+            "files": 10, "change": {"at_s": 1, "by": 0, "for_s": 5}})
+        runs = {count: [result(curve[-1], [[0, count]], curve)] for count, curve in (
+            (8, paused(1.15)), (32, paused(0.85)))}
+        runs["build"] = runs[8]
+        self.assertEqual(judge.best_fixed(runs), 32)
+        lost = judge.judge(situation, runs, "build")["builds"]["build"]["lost"]
+        self.assertAlmostEqual(lost["rest"], 0.3 / 7.85)
+        self.assertAlmostEqual(sum(map(abs, lost.values())), 0.3 / 7.85)
+
     def test_a_difference_must_matter_to_a_person_and_hold_over_draws(self):
         def verdict(before, after):
             return judge.compare([result(time) for time in before],
@@ -329,7 +344,7 @@ class Judging(unittest.TestCase):
                                r"slower in 1 of 3 draws")
         self.assertRegex(text, r"Wrong +no real difference +1\.30× as long")
         self.assertRegex(text, r"Memory +– +2\.0× as fast")
-        self.assertIn("The two agree in 2 of 3.", text)
+        self.assertIn("or neither, they agree in 2 of 3.", text)
         text = report.reality(chosen[3:], {}, runs(memory=[5] * 3), ["old", "new"], {}, ("6", "6"))
         self.assertNotIn("agree", text)
 

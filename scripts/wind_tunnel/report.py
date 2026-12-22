@@ -248,19 +248,15 @@ def predicted(chosen, virtual, real, builds):
     """Whether virtual time was right about what the change does."""
     rows, agree = [("", "virtual", "real")], []
     for situation in chosen:
-        verdicts, cells = [], []
-        for runs in (virtual, real):
-            if situation.name not in runs:
-                cells.append("–")
-                continue
-            change = judge.compare(*(runs[situation.name][build] for build in builds))
-            verdicts.append("lost" if change["verdict"] in judge.LOSSES else change["verdict"])
-            cells.append(in_words(change))
-        rows.append((situation.title, *cells))
-        if len(verdicts) == 2:
-            agree.append(verdicts[0] == verdicts[1])
+        changes = [judge.compare(*(runs[situation.name][build] for build in builds))
+                   if situation.name in runs else None for runs in (virtual, real)]
+        rows.append((situation.title, *(in_words(change) if change else "–" for change in changes)))
+        if all(changes):
+            kinds = ["slower" if judge.loses(change) else change["verdict"] for change in changes]
+            agree.append(kinds[0] == kinds[1])
     text = f"What the change does, in virtual time and on this machine\n{table(rows)}"
-    return text + (f"\nThe two agree in {sum(agree)} of {len(agree)}." if agree else "")
+    return text + (f"\nOn whether it is slower in any draw, faster, or neither, they agree in "
+                   f"{sum(agree)} of {len(agree)}." if agree else "")
 
 
 def cost_words(results):

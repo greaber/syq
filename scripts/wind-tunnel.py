@@ -84,9 +84,10 @@ def compare(options):
         about = f"Before: {base.revision}. After: {new.name}, {new.revision}."
     about += (f" {len(judged)} situations, run as real copies in virtual time: {options.draws} "
               f"of each kind, or {options.draws * situations.TIMINGS} where the storage changes "
-              "midway, at slightly different times. The best fixed count is the one that did best "
-              f"in the first draw, out of {situations.listed([str(count) for count in judge.FIXED])} "
-              "and up to four in between.")
+              "midway, at slightly different times. The best fixed count is the lowest within 3% "
+              f"of the fastest in the first draw, out of "
+              f"{situations.listed([str(count) for count in judge.FIXED])} and up to four in "
+              "between.")
     if new:
         about += f" {report.exercised(judged)}"
     print(about + "\n")
@@ -187,7 +188,7 @@ def main():
         if name != "search":
             command.add_argument("--only", nargs="+", default=[], metavar="SITUATION",
                                  help="names from `list`, or dials as `search` prints them")
-            command.add_argument("--draws", type=positive, default=3 if name == "compare" else 2,
+            command.add_argument("--draws", type=positive, default=3,
                                  help="copies of each kind, or three times as many where storage "
                                  "changes midway")
         if name == "compare":

@@ -143,22 +143,28 @@ def arrived_by(result, at):
 def standings_of(fixed, best, periods):
     """How fast each fixed count moved files, as a share of the best one's
     speed, in each period between changes of the storage."""
-    overall = {count: fixed[best]["elapsed_s"] / result["elapsed_s"]
-               for count, result in fixed.items()}
+    known = {count: fixed[best]["elapsed_s"] / result["elapsed_s"]
+             for count, result in fixed.items()}
     if len(periods) == 1:
-        return [overall]
+        return [known]
     table = []
     for start, end in periods:
-        speeds = {}
+        moved, speeds = {}, {}
         for count, result in fixed.items():
             finish = min(end, result["elapsed_s"])
             if result["arrived_s"] and finish - start > 0.2:
-                moved = arrived_by(result, finish) - arrived_by(result, start)
-                speeds[count] = max(moved / (finish - start), 1e-6)
-        # Without a speed to compare, a count keeps the standing it had.
-        before = table[-1] if table else overall
-        table.append({count: speeds[count] / speeds[best]
-                      if count in speeds and best in speeds else before[count] for count in fixed})
+                moved[count] = arrived_by(result, finish) - arrived_by(result, start)
+                speeds[count] = moved[count] / (finish - start)
+        if 0 < moved.get(best, 0) < 0.015:
+            # Even the best stood still, but for the line drawn between two
+            # hundredths of its files. No count could have helped.
+            table.append(dict.fromkeys(fixed, 1.0))
+            continue
+        # Without a speed to compare, or a single file yet, a count keeps the
+        # standing it had.
+        known = {count: speeds[count] / speeds[best]
+                 if speeds.get(count) and speeds.get(best) else known[count] for count in fixed}
+        table.append(known)
     return table
 
 
