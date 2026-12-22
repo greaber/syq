@@ -3239,6 +3239,62 @@ fn connection_replaying(responses: &[Response]) -> RemoteConn {
 }
 
 #[test]
+fn queued_scans_keep_stream_validation_and_registered_roots_separate() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let session = crate::descriptor_broker::DescriptorSessionSlot::default();
+    let ticket = session
+        .register(std::fs::File::open(temporary.path()).unwrap())
+        .unwrap();
+    let first = RegisteredPath::new(ticket.root_id(), b"first".to_vec()).unwrap();
+    let second = RegisteredPath::new(ticket.root_id(), b"second".to_vec()).unwrap();
+    let mut responses = vec![Response::ScanBatch(vec![entry(b"")])];
+    for _ in 0..10 {
+        responses.push(Response::ScanBatch(vec![entry(b"nested")]));
+    }
+    responses.extend([
+        Response::ScanDone,
+        Response::ScanBatch(vec![entry(b"missing-root")]),
+        Response::ScanDone,
+    ]);
+    let mut conn = connection_replaying(&responses);
+    let sent = conn.requests_sent().unwrap();
+    conn.queue_scans(vec![
+        (b"one".to_vec(), first.clone()),
+        (b"two".to_vec(), second.clone()),
+    ])
+    .unwrap();
+    assert_eq!(conn.requests_sent(), Some(sent + 2));
+    let mut scan = |root: &[u8], source: &RegisteredPath| {
+        let mut entries = 0;
+        conn.scan(
+            root,
+            Some(source),
+            false,
+            &[],
+            false,
+            &mut |batch| {
+                entries += batch.len();
+                Ok(())
+            },
+            &mut |_| Ok(()),
+            &mut |_| {},
+        )
+        .map(|_| entries)
+    };
+    assert!(scan(b"one", &second)
+        .unwrap_err()
+        .to_string()
+        .contains("queued selection"));
+    assert_eq!(scan(b"one", &first).unwrap(), 11);
+    let error = scan(b"two", &second).unwrap_err();
+    assert!(
+        error.to_string().contains("unsafe remote scan"),
+        "{error:#}"
+    );
+    assert_eq!(conn.requests_sent(), Some(sent + 2));
+}
+
+#[test]
 fn fragmented_metadata_replies_preserve_counts_and_errors() {
     let request = || Request::StatMany {
         paths: vec![b"first".to_vec(), b"second".to_vec(), b"third".to_vec()],

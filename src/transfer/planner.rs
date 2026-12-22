@@ -993,9 +993,9 @@ impl Planner<'_> {
         src: &mut dyn Conn,
         src_root: &[u8],
         dst_root: &[u8],
-        lines: &'list [PathBytes],
-        directories: &'list [PathBytes],
+        (lines, directories): (&'list [PathBytes], &'list [PathBytes]),
         recurse: bool,
+        read_ahead: bool,
     ) -> Result<()> {
         use std::borrow::Cow;
         use std::collections::{HashMap, HashSet, VecDeque};
@@ -1375,11 +1375,26 @@ impl Planner<'_> {
                             continue;
                         }
                     }
-                    for rel in current.subtrees {
+                    // A disjoint run cannot skip a later selection as a
+                    // result of completing an earlier one. The paths already
+                    // covered by previous chunks were removed above.
+                    // This disjointness check only covers the current chunk.
+                    let queue_scans = disjoint && read_ahead && lines.len() <= crate::scan::BATCH;
+                    for (index, &rel) in current.subtrees.iter().enumerate() {
                         if FilesFromState::ancestors(rel)
                             .any(|ancestor| completed_subtrees.contains(ancestor))
                         {
                             continue;
+                        }
+                        if queue_scans && index.is_multiple_of(crate::server::REQUEST_QUEUE) {
+                            let scans = current.subtrees[index..]
+                                .iter()
+                                .take(crate::server::REQUEST_QUEUE)
+                                .map(|path| {
+                                    Ok((join(src_root, path), state.source_base.join(path)?))
+                                })
+                                .collect::<Result<_>>()?;
+                            src.queue_scans(scans)?;
                         }
                         self.scan_subtree(src, src_root, rel, dst_root, &mut state.emitted)?;
                         if self.collision {

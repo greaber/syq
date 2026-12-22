@@ -85,6 +85,195 @@ fn source_fd_preflight_accounts_for_independent_ssh_broker_claims() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn pull_scans_queue_only_independent_selected_roots() {
+    for (listed, filtered) in [(false, false), (true, false), (false, true)] {
+        let t = Tmp::new();
+        let mut command = confinement_remote_command(&t, false);
+        command
+            .arg("-rt")
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"));
+        let names: Vec<_> = (0..10).map(|i| format!("dir{i}")).collect();
+        for name in &names {
+            write(&t.path(&format!("src/{name}/nested/file")), name.as_bytes());
+        }
+        write(&t.path("src/outside/file"), b"unselected");
+        if listed {
+            write(&t.path("list"), names.join("\n").as_bytes());
+            command
+                .args(["--files-from", &t.s("list")])
+                .arg(format!("fake:{}/", t.s("src")));
+        } else {
+            if filtered {
+                command.arg("--exclude=dir3/");
+            }
+            command.args(
+                names
+                    .iter()
+                    .map(|name| format!("fake:{}/{name}", t.s("src"))),
+            );
+        }
+        let out = command.arg(t.s("dst/")).run().unwrap();
+        assert_output_ok(&out);
+        for name in &names {
+            if filtered && name == "dir3" {
+                assert!(!t.path("dst/dir3").exists());
+            } else {
+                assert_eq!(
+                    read(&t.path(&format!("dst/{name}/nested/file"))),
+                    name.as_bytes()
+                );
+            }
+        }
+        assert!(!t.path("dst/outside").exists());
+        if filtered {
+            assert!(!t.path("windows").exists());
+        } else {
+            assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "4\n4\n2\n");
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn pull_scans_keep_metadata_filters_and_long_lists_sequential() {
+    for filter in ["--min-size=100", "--max-size=1", "--files-from"] {
+        let t = Tmp::new();
+        for path in ["one/file", "two/file", "parent/child/file"] {
+            write(&t.path(&format!("src/{path}")), b"payload");
+        }
+        write(
+            &t.path("list"),
+            format!("{}one\ntwo\nparent\n", "parent/child\n".repeat(4096)).as_bytes(),
+        );
+        let mut command = confinement_remote_command(&t, false);
+        command.arg("-rt").arg("--dry-run").arg(filter);
+        if filter == "--files-from" {
+            command
+                .arg(t.s("list"))
+                .arg(format!("fake:{}/", t.s("src")));
+        } else {
+            command.args(["one", "two"].map(|p| format!("fake:{}/{}", t.s("src"), p)));
+        }
+        let out = command
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(!t.path("windows").exists(), "{filter}");
+    }
+    let t = Tmp::new();
+    for path in ["one/file", "two/file"] {
+        write(&t.path(&format!("src/{path}")), b"payload");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args([
+            "cp",
+            "--from",
+            "fake",
+            "--where",
+            "src.size > 1B",
+            "--dry-run",
+        ])
+        .args(["src/one", "src/two"].map(|p| t.path(p)))
+        .args(["--into", &t.s("dst"), "--no-tcp", "--no-progress"])
+        .arg("--rsh")
+        .arg(fake_rsh(&t))
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(!t.path("windows").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn pull_scans_do_not_treat_the_remote_home_as_a_sibling() {
+    let t = Tmp::new();
+    write(&t.path("remote-home/child"), b"payload");
+    let out = confinement_remote_command(&t, false)
+        .current_dir(t.path("remote-home"))
+        .args(["-rt", "--dry-run", "fake:~", "fake:child", &t.s("dst/")])
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(!t.path("windows").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn overlapping_pull_list_keeps_ordered_subtree_walks() {
+    let t = Tmp::new();
+    for path in [
+        "one/file",
+        "two/file",
+        "tree/sub/file",
+        "tree/other",
+        "outside/file",
+    ] {
+        write(&t.path(&format!("src/{path}")), path.as_bytes());
+    }
+    write(&t.path("list"), b"one\ntwo\ntree\ntree/sub\n");
+    let out = confinement_remote_command(&t, false)
+        .args(["-rt", "--files-from", &t.s("list")])
+        .arg(format!("fake:{}/", t.s("src")))
+        .arg(t.s("dst/"))
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    for path in ["one/file", "two/file", "tree/sub/file", "tree/other"] {
+        assert_eq!(read(&t.path(&format!("dst/{path}"))), path.as_bytes());
+    }
+    assert!(!t.path("dst/outside").exists());
+    assert!(!t.path("windows").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn queued_pull_scans_reject_a_replaced_leaf_before_applying_any_source() {
+    let t = Tmp::new();
+    let names = ["first", "second", "third", "fourth", "fifth"];
+    for name in names {
+        write(&t.path(&format!("src/{name}")), name.as_bytes());
+    }
+    let ready = t.path("registered");
+    let release = t.path("continue");
+    fs::create_dir_all(t.path("dst")).unwrap();
+    let mut child = confinement_remote_command(&t, false)
+        .arg("-rt")
+        .args(names.map(|name| format!("fake:{}/{name}", t.s("src"))))
+        .arg(t.s("dst/"))
+        .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "remote source registrations");
+    fs::rename(t.path("src/second"), t.path("src/saved")).unwrap();
+    write(&t.path("src/second"), b"substitute");
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("registered source leaf changed identity"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "4\n");
+    assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn confinement_matrix_remote_source_root_is_pinned_for_tcp_and_ssh() {
     for tcp in [true, false] {
         let t = Tmp::new();
