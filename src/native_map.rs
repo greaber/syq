@@ -218,7 +218,7 @@ pub fn write_local(options: &Options, out: &mut impl Write) -> Result<()> {
         policy,
     };
     // Check every selector before writing anything: a mapping cut short by a
-    // later selector's error still reads as complete to `syq cp --mapping -`
+    // later selector's error still reads as complete to `syq cp --mapping-fd 0`
     // when the shell ignores the producer's status. Each selection is pinned
     // again to emit it, so many selectors do not hold descriptors open.
     let mut links = Vec::new();

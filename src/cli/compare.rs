@@ -23,6 +23,8 @@ struct Common {
     /// Read ignore patterns from FILE (repeatable)
     #[arg(long, value_name = "FILE")]
     ignore_from: Vec<OsString>,
+    #[arg(long, value_name = "FD", help = IGNORE_FROM_FD_HELP)]
+    ignore_from_fd: Vec<InputFd>,
     /// Remote shell command
     #[arg(long)]
     rsh: Option<String>,
@@ -302,8 +304,9 @@ pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
     args.no_tcp = c.no_tcp;
     args.route.auth_from_explicit = c.auth_from.is_some();
     args.auth_from = c.auth_from.unwrap_or_default();
+    protect_ignore_fds(&c.ignore_from_fd)?;
     args.selection.ignore_lines = read_ignore_inputs(
-        ordered_ignore_inputs(&c.ignore, &c.ignore_from, matches),
+        ordered_ignore_inputs(&c.ignore, &c.ignore_from, &c.ignore_from_fd, matches)?,
         if c.follow {
             OperatorSymlinkPolicy::FollowAll
         } else {

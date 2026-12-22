@@ -335,43 +335,53 @@ pub(crate) fn parsed_manifest(
     })
 }
 
+/// A named mapping may be reopened by its owner. An inherited descriptor
+/// supplies exactly one stream, even when it points at a regular file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MappingInput {
+    Path(Vec<u8>),
+    Descriptor(crate::cli::InputFd),
+}
+
 /// Reuse an already validated in-process mapping without a JSON round trip.
 pub(crate) fn load(args: &crate::cli::Args) -> Result<std::sync::Arc<ParsedManifest>> {
     if let Some(parsed) = &args.mapping.parsed {
         return Ok(parsed.clone());
     }
-    let path = args.mapping.path.as_deref().context("missing mapping")?;
-    let contents = read_input(path, args.native.follow)?;
+    let contents = read_input(args)?;
     Ok(std::sync::Arc::new(read_mapping_manifest(contents)?))
 }
 
 /// Read a whole mapping for an ordinary copy or one with stream callbacks.
-pub(crate) fn read_input(path: &[u8], follow: bool) -> Result<Vec<u8>> {
+pub(crate) fn read_input(args: &crate::cli::Args) -> Result<Vec<u8>> {
     use std::io::Read;
-    let mut contents = Vec::new();
-    if path == b"-" {
-        std::io::stdin()
-            .read_to_end(&mut contents)
-            .context("--mapping -: read stdin")?;
-    } else {
-        let context = || {
-            format!(
-                "cannot read --mapping {}",
-                crate::output::display_name(path)
-            )
-        };
-        crate::fsops::open_operator_file_read(
-            path,
-            if follow {
-                crate::proto::OperatorSymlinkPolicy::FollowAll
-            } else {
-                crate::proto::OperatorSymlinkPolicy::Refuse
-            },
+    let input = args.mapping.input.as_ref().context("missing mapping")?;
+    let path = match input {
+        MappingInput::Descriptor(fd) => {
+            return fd
+                .read()
+                .with_context(|| format!("cannot read --mapping-fd {}", fd.0))
+        }
+        MappingInput::Path(path) => path,
+    };
+    let context = || {
+        format!(
+            "cannot read --mapping {}",
+            crate::output::display_name(path)
         )
-        .with_context(context)?
-        .read_to_end(&mut contents)
-        .with_context(context)?;
-    }
+    };
+    let mut contents = Vec::new();
+    crate::fsops::open_operator_file_read(
+        path,
+        if args.native.follow {
+            crate::proto::OperatorSymlinkPolicy::FollowAll
+        } else {
+            crate::proto::OperatorSymlinkPolicy::Refuse
+        },
+    )
+    .with_context(context)?
+    .read_to_end(&mut contents)
+    .with_context(context)?;
     Ok(contents)
 }
 

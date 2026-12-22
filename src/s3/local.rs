@@ -300,7 +300,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
     };
     let matcher = crate::scan::build_ignore(&args.selection.ignore_lines)?;
     let mut selectors = Vec::new();
-    if args.mapping.path.is_some() {
+    if args.mapping.input.is_some() {
         let manifest = crate::mapping::load(args)?;
         for (_, entry) in &manifest.entries {
             selectors.push((
@@ -372,7 +372,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                     meta,
                     key: destination,
                     label: path,
-                    mapped: args.mapping.path.is_some(),
+                    mapped: args.mapping.input.is_some(),
                     expected_hash,
                     metadata,
                     _pin: None,
@@ -386,7 +386,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                     meta,
                     key: destination,
                     label: path,
-                    mapped: args.mapping.path.is_some(),
+                    mapped: args.mapping.input.is_some(),
                     expected_hash,
                     metadata,
                     _pin: pin.map(Arc::new),
@@ -493,7 +493,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
             }
             if source.kind() == ObjectKind::Dir {
                 let rel = RelativePath::new(&source.path)?;
-                for name in if args.mapping.path.is_none() {
+                for name in if args.mapping.input.is_none() {
                     source.root.read_directory(&rel)?
                 } else {
                     Vec::new()

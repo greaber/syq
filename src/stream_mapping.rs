@@ -121,12 +121,7 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
 }
 
 fn read_manifest(args: &Args) -> Result<manifest::Manifest> {
-    let path = args
-        .mapping
-        .path
-        .as_deref()
-        .context("missing stream mapping manifest")?;
-    let contents = crate::mapping::read_input(path, args.native.follow)?;
+    let contents = crate::mapping::read_input(args)?;
     let manifest = manifest::parse(&contents)?;
     validate(args, &manifest)?;
     Ok(manifest)

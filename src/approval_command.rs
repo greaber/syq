@@ -283,7 +283,13 @@ pub(crate) fn render(
     plain: impl Fn(&str) -> String,
     server_input: impl Fn(&str) -> String,
 ) -> String {
-    const OPTIONS: [&str; 3] = ["--mapping", "--ignore", "--ignore-from"];
+    const OPTIONS: [&str; 5] = [
+        "--mapping",
+        "--mapping-fd",
+        "--ignore",
+        "--ignore-from",
+        "--ignore-from-fd",
+    ];
     let mut words = Vec::with_capacity(display.len());
     let mut value = false;
     let mut length = 0;

@@ -46,7 +46,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
             };
             // Check every selector before writing anything: a mapping cut
             // short by a later selector's error still reads as complete to
-            // `syq cp --mapping -` when the shell ignores the producer's
+            // `syq cp --mapping-fd 0` when the shell ignores the producer's
             // status. The emitting pass reuses each check's HEAD, and the
             // first listing pages while they hold at most KEPT_ENTRIES in all,
             // so few selectors cost no extra requests and many stay bounded.

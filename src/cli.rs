@@ -1,9 +1,12 @@
 mod diagnostics;
+mod input_fd;
 mod state;
 
+use crate::mapping::MappingInput;
 use crate::proto::OperatorSymlinkPolicy;
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
+pub(crate) use input_fd::InputFd;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -693,6 +696,26 @@ impl Args {
         Ok(args)
     }
 
+    /// Only the invoking command can resolve these numbers. An approval
+    /// request on another machine may name any descriptor.
+    pub(crate) fn copy_input_descriptors(
+        &self,
+    ) -> impl Iterator<Item = (InputFd, &'static str)> + '_ {
+        let mapping = match &self.mapping.input {
+            Some(MappingInput::Descriptor(fd)) => Some((*fd, "--mapping-fd")),
+            _ => None,
+        };
+        mapping.into_iter().chain(
+            self.selection
+                .pending_ignore_inputs
+                .iter()
+                .filter_map(|input| match input {
+                    IgnoreInput::Descriptor(fd) => Some((*fd, "--ignore-from-fd")),
+                    _ => None,
+                }),
+        )
+    }
+
     pub(crate) fn has_pending_ignore_inputs(&self) -> bool {
         !self.selection.pending_ignore_inputs.is_empty()
             || !self.selection.pending_filter_inputs.is_empty()
@@ -954,7 +977,7 @@ fn finish_parse(mut args: Args, matches: &clap::ArgMatches) -> Result<Args> {
         .transpose()?
         .unwrap_or(0);
     args.selection.pending_ignore_inputs =
-        ordered_ignore_inputs(&args.ignore, &args.ignore_from, matches);
+        ordered_ignore_inputs(&args.ignore, &args.ignore_from, &[], matches)?;
     args.selection.pending_files_from = args.files_from.is_some();
     Ok(args)
 }
@@ -1221,13 +1244,17 @@ fn relative_sources(paths: &[String]) -> Result<RelativeSources> {
 enum IgnoreInput {
     Pattern(String),
     File(OsString),
+    Descriptor(InputFd),
 }
+
+const IGNORE_FROM_FD_HELP: &str = "Read ignore patterns from an open local descriptor (0 for stdin or 3 and above). Repeat with distinct descriptors. Rules apply in command-line order with --ignore and --ignore-from.";
 
 fn ordered_ignore_inputs(
     ignore: &[String],
     ignore_from: &[OsString],
+    ignore_from_fd: &[InputFd],
     matches: &clap::ArgMatches,
-) -> Vec<IgnoreInput> {
+) -> Result<Vec<IgnoreInput>> {
     let mut items = Vec::new();
     if let Some(indices) = matches.indices_of("ignore") {
         items.extend(
@@ -1243,8 +1270,31 @@ fn ordered_ignore_inputs(
                 .map(|(index, value)| (index, IgnoreInput::File(value.clone()))),
         );
     }
+    if !ignore_from_fd.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        for (index, &fd) in matches
+            .indices_of("ignore_from_fd")
+            .unwrap()
+            .zip(ignore_from_fd)
+        {
+            anyhow::ensure!(
+                seen.insert(fd),
+                "--ignore-from-fd {} was given more than once",
+                fd.0
+            );
+            items.push((index, IgnoreInput::Descriptor(fd)));
+        }
+    }
     items.sort_by_key(|(index, _)| *index);
-    items.into_iter().map(|(_, item)| item).collect()
+    Ok(items.into_iter().map(|(_, item)| item).collect())
+}
+
+fn protect_ignore_fds(fds: &[InputFd]) -> Result<()> {
+    for &fd in fds {
+        fd.protect()
+            .with_context(|| format!("--ignore-from-fd {}", fd.0))?;
+    }
+    Ok(())
 }
 
 fn read_ignore_inputs(
@@ -1254,8 +1304,15 @@ fn read_ignore_inputs(
 ) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     for item in items {
-        match item {
-            IgnoreInput::Pattern(value) => lines.push(value),
+        let text = match item {
+            IgnoreInput::Pattern(value) => {
+                lines.push(value);
+                continue;
+            }
+            IgnoreInput::Descriptor(fd) => fd
+                .read()
+                .and_then(|bytes| Ok(String::from_utf8(bytes)?))
+                .with_context(|| format!("cannot read --ignore-from-fd {}", fd.0))?,
             IgnoreInput::File(value) => {
                 use std::io::Read;
                 let context = || {
@@ -1269,13 +1326,14 @@ fn read_ignore_inputs(
                         .with_context(context)?;
                 let mut text = String::new();
                 file.read_to_string(&mut text).with_context(context)?;
-                let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-                lines.extend(
-                    text.lines()
-                        .map(|line| line.trim_end_matches('\r').to_string()),
-                );
+                text
             }
-        }
+        };
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        lines.extend(
+            text.lines()
+                .map(|line| line.trim_end_matches('\r').to_string()),
+        );
     }
     Ok(lines)
 }
@@ -1685,6 +1743,8 @@ struct NativeCopyOperationalArgs {
     /// Read gitignore-style patterns from FILE (repeatable; applied in command-line order with --ignore)
     #[arg(long, value_name = "FILE")]
     ignore_from: Vec<OsString>,
+    #[arg(long, value_name = "FD", help = IGNORE_FROM_FD_HELP)]
+    ignore_from_fd: Vec<InputFd>,
     /// Match selected source metadata, including on unchanged files (repeatable/comma-separated)
     #[arg(long, value_name = "FEATURE", value_delimiter = ',')]
     copy_metadata: Vec<NativeCopyMetadata>,
@@ -1853,7 +1913,7 @@ enum NativeCopyMetadata {
 struct NativeCopyFields {
     /// Read raw bytes from an inherited local descriptor (0 for stdin), instead of a source path
     #[arg(long, value_name="FD", value_parser=clap::value_parser!(i32).range(0..),
-        conflicts_with_all = ["sources", "src", "srcs", "src_non_dir", "src_non_dirs", "src_dir", "src_dirs", "srcs_in", "from", "mapping"])]
+        conflicts_with_all = ["sources", "src", "srcs", "src_non_dir", "src_non_dirs", "src_dir", "src_dirs", "srcs_in", "from", "mapping", "mapping_fd"])]
     src_fd: Option<i32>,
     /// Write raw bytes to an inherited local descriptor (1 for stdout), instead of a destination path
     #[arg(long, value_name="FD", value_parser=clap::value_parser!(i32).range(0..),
@@ -1909,13 +1969,17 @@ struct NativeCopyFields {
     /// Like --as, but PATH must already exist
     #[arg(long, value_name = "PATH", group = "placement")]
     as_existing: Option<OsString>,
-    /// Copy the entries of a local NDJSON mapping file (`-` reads stdin) instead of selecting
-    /// sources; src paths are relative to -C and dst paths to the --into directory. Cannot be
-    /// combined with --ignore or --ignore-from
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["ignore", "ignore_from"])]
+    /// Copy entries from a local NDJSON mapping file instead of selecting sources.
+    /// src paths are relative to -C and dst paths to the --into directory. Cannot be
+    /// combined with ignore rules. For stdin use --mapping-fd 0.
+    #[arg(long, value_name = "FILE", group = "mapping_input", conflicts_with_all = ["ignore", "ignore_from", "ignore_from_fd"])]
     mapping: Option<OsString>,
+    /// Like --mapping, reading once from an open local descriptor at its current position
+    /// (0 for stdin or 3 and above)
+    #[arg(long, value_name = "FD", group = "mapping_input", conflicts_with_all = ["ignore", "ignore_from", "ignore_from_fd"])]
+    mapping_fd: Option<InputFd>,
     /// Programmatic stream-mapping control socket (protocol in docs/stream-mappings.md).
-    #[arg(long, hide = true, requires = "mapping", conflicts_with_all = ["src_fd", "as_fd"])]
+    #[arg(long, hide = true, requires = "mapping_input", conflicts_with_all = ["src_fd", "as_fd"])]
     stream_mapping_fd: Option<i32>,
     #[arg(long, hide = true, requires = "stream_mapping_fd", value_parser = clap::value_parser!(u16).range(1..=256))]
     stream_concurrency: Option<u16>,
@@ -1955,7 +2019,7 @@ impl NativeCopyFields {
     name = "syq cp",
     version,
     before_long_help = "Examples:\n  syq cp project --into backup -nv\n  syq cp project --into backup\n  syq diff project --into backup --compare hash\n  syq cp --srcs-in project --into backup\n  syq cp report.txt --as final.txt\n  syq cp project --to nas --into backup\n  syq cp --from nas backup/project --into restore\n  syq cp project --to s3://bucket --into backup\n  syq cp project --where 'src.extension = \"txt\"' --into texts\n  syq cp --src-fd 0 --as input.txt\n  syq cp report.txt --as-fd 1",
-    long_about = "Copy files and directories locally, over SSH, or to, from, and between S3 buckets.\n\nPlacement chooses the destination: --into DIR puts selected names inside DIR (project becomes DIR/project); --as PATH copies one named object to that exact path. The -new and -existing variants also require the destination to be absent or present. With --to and no placement, syq copies into the remote home directory; with --from and no --to, into the local current directory. Local copies and --prune require a placement option.\n\nDirectories copy recursively. A trailing slash does not change placement. Use --srcs-in DIR for just the contents. Symlinks inside a directory copy as symlinks. A symlink named as a source needs --follow-src to copy what it points to, or --src-non-dir to copy the link itself. Creating or updating a file sets its modification time to the source's; --copy-metadata copies other metadata. By default, syq skips files on disk when their size and modification time match. Use --compare hash to compare contents or --if-exists keep to skip existing files. Destination-only entries remain unless you add --prune. Put source options (--from, -C, --root, the sources, and --mapping) before --to or a placement option. Attach option values that begin with `-` with `=`, for example --src-dir=-.\n\nAfter an interruption, repeat an ordinary copy to reuse matching data. A -new destination or --if-exists error can refuse files the first run created. Check those files before changing the policy. For rsync syntax and trailing-slash behavior, try syq rsync -avhn project/ backup/ (-h shows readable sizes, --help opens help).\n\n--src-fd and --as-fd copy raw bytes from or to an inherited descriptor, and a named pipe or process-substitution path given as a source is read as a byte stream. Each stream copy takes one source. End of input does not show that the producer succeeded, and an output descriptor can hold partial bytes after a failure.",
+    long_about = "Copy files and directories locally, over SSH, or to, from, and between S3 buckets.\n\nPlacement chooses the destination: --into DIR puts selected names inside DIR (project becomes DIR/project); --as PATH copies one named object to that exact path. The -new and -existing variants also require the destination to be absent or present. With --to and no placement, syq copies into the remote home directory; with --from and no --to, into the local current directory. Local copies and --prune require a placement option.\n\nDirectories copy recursively. A trailing slash does not change placement. Use --srcs-in DIR for just the contents. Symlinks inside a directory copy as symlinks. A symlink named as a source needs --follow-src to copy what it points to, or --src-non-dir to copy the link itself. Creating or updating a file sets its modification time to the source's; --copy-metadata copies other metadata. By default, syq skips files on disk when their size and modification time match. Use --compare hash to compare contents or --if-exists keep to skip existing files. Destination-only entries remain unless you add --prune. Put source options (--from, -C, --root, the sources, --mapping, and --mapping-fd) before --to or a placement option. Attach option values that begin with `-` with `=`, for example --src-dir=-.\n\nAfter an interruption, repeat an ordinary copy to reuse matching data. A -new destination or --if-exists error can refuse files the first run created. Check those files before changing the policy. For rsync syntax and trailing-slash behavior, try syq rsync -avhn project/ backup/ (-h shows readable sizes, --help opens help).\n\n--src-fd and --as-fd copy raw bytes from or to an inherited descriptor, and a named pipe or process-substitution path given as a source is read as a byte stream. Each stream copy takes one source. End of input does not show that the producer succeeded, and an output descriptor can hold partial bytes after a failure.",
     override_usage = "syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]"
 )]
 #[command(group(clap::ArgGroup::new("pruning").args(["prune", "prune_before"]).multiple(true)))]
@@ -1973,11 +2037,11 @@ struct NativeCopyCommand {
     pscope: Option<PathBuf>,
     /// After copying, remove destination entries the source does not have, within the copied
     /// directories; ignored paths are kept
-    #[arg(long, conflicts_with = "mapping")]
+    #[arg(long, conflicts_with_all = ["mapping", "mapping_fd"])]
     prune: bool,
     /// Like --prune, but remove the extra entries before copying to free space; a later copy
     /// failure does not restore them
-    #[arg(long, conflicts_with = "mapping")]
+    #[arg(long, conflicts_with_all = ["mapping", "mapping_fd"])]
     prune_before: bool,
     /// With --prune or --prune-before, refuse all removals if more than N are planned
     #[arg(long, value_name = "N", requires = "pruning")]
@@ -2003,7 +2067,7 @@ fn validate_native_copy_argument_order(matches: &clap::ArgMatches) -> Result<()>
             selector.option.unwrap_or("a positional source"),
         )
     }))
-    .chain([("mapping", "--mapping")]);
+    .chain([("mapping", "--mapping"), ("mapping_fd", "--mapping-fd")]);
 
     let first_destination = destination_arguments
         .filter_map(|(id, option)| {
@@ -2216,8 +2280,8 @@ fn attached_value_option(option: &[u8]) -> bool {
 /// Clap normally treats option-looking tokens as new options, but deliberately
 /// treats a lone `-` as an ordinary detached value. Keep native path and
 /// pattern arguments consistent: a hyphen-prefixed value uses the attached
-/// `--option=value` spelling. `--mapping -` remains the conventional stdin
-/// spelling and is intentionally not in this list.
+/// `--option=value` spelling. Both `--mapping -` and `--mapping=-` name the file
+/// `-`, so mapping is intentionally not in this list.
 fn reject_detached_dash_native_values(argv: &[OsString]) -> Result<()> {
     let variadic_value_options = || {
         SOURCE_SELECTORS
@@ -2818,7 +2882,8 @@ fn take_storage_path(endpoint: &mut Option<String>) -> Result<Option<String>> {
 /// PREFIX://BUCKET/PATH` is `--to PREFIX://BUCKET --into PATH`. Report
 /// whether the destination came from the URL for the prefix hint.
 fn apply_copy_storage_paths(copy: &mut NativeCopyFields) -> Result<bool> {
-    let other_operands = copy.mapping.is_some() || copy.src_fd.is_some();
+    let other_operands =
+        copy.mapping.is_some() || copy.mapping_fd.is_some() || copy.src_fd.is_some();
     apply_source_storage_path(
         &mut copy.selection.from,
         &mut copy.selection.source,
@@ -2915,6 +2980,14 @@ fn parse_native_copy_with_env(
         return parse_http_copy(parsed, &matches, url);
     }
     if parsed.copy.delegated_operands_b64 {
+        // A coordinator gets manifest bytes on stdin and expanded ignore lines.
+        // In particular, never open a file named "-" for an older caller.
+        anyhow::ensure!(
+            parsed.copy.mapping.is_none()
+                && parsed.copy.mapping_fd.is_none_or(|fd| fd.0 == 0)
+                && parsed.copy.operational.ignore_from_fd.is_empty(),
+            "a delegated copy takes mapping input only on --mapping-fd 0 and ignore rules as --ignore"
+        );
         decode_delegated_operands(&mut parsed.copy)?;
     }
     // Copy selectors drop a trailing slash, which would turn the marker key
@@ -2989,7 +3062,7 @@ fn parse_native_copy_with_env(
         {
             bail!("stream mappings are not supported for copies between buckets with different prefixes");
         }
-        if s3_server.is_some() && (copy.mapping.is_some() || copy.stream_mapping_fd.is_some()) {
+        if s3_server.is_some() && (copy.mapping.is_some() || copy.mapping_fd.is_some()) {
             bail!("--mapping and --stream-mapping-fd are not supported for copies between an SSH server and S3; run syq on the server for those");
         }
         if s3_from.is_some() {
@@ -2999,9 +3072,27 @@ fn parse_native_copy_with_env(
             copy.to = None;
         }
     }
-    let mapping = copy.mapping.take();
+    let mapping = copy
+        .mapping
+        .take()
+        .map(|path| MappingInput::Path(path.into_vec()))
+        .or_else(|| copy.mapping_fd.map(MappingInput::Descriptor));
     let results_fd = copy.results_output.results_fd;
     validate_native_results_fd(results_fd)?;
+    for fd in copy
+        .mapping_fd
+        .iter()
+        .chain(&copy.operational.ignore_from_fd)
+    {
+        anyhow::ensure!(
+            Some(fd.0) != results_fd,
+            "mapping and ignore inputs must use a different descriptor from --results-fd"
+        );
+        anyhow::ensure!(
+            Some(fd.0) != copy.stream_mapping_fd,
+            "--mapping-fd and --stream-mapping-fd must use different descriptors"
+        );
+    }
     let source_endpoint = || {
         parse_native_endpoint(copy.selection.from.as_deref())
             .map_err(|error| diagnostics::endpoint(error, copy.selection.from.as_deref(), true))
@@ -3105,7 +3196,7 @@ fn parse_native_copy_with_env(
     args.delete = prune || prune_before;
     args.copy_policy.prune_before = prune_before;
     args.max_delete = max_delete;
-    args.mapping.path = mapping.map(OsStringExt::into_vec);
+    args.mapping.input = mapping;
     args.streams.mapping_fd = copy.stream_mapping_fd;
     args.streams.concurrency = usize::from(copy.stream_concurrency.unwrap_or(4));
     args.streams.preserve_times = copy
@@ -3383,6 +3474,8 @@ struct NativeFindCommand {
     /// Read gitignore-style patterns from FILE (repeatable; applied in command-line order with --ignore)
     #[arg(long, value_name = "FILE")]
     ignore_from: Vec<OsString>,
+    #[arg(long, value_name = "FD", help = IGNORE_FROM_FD_HELP)]
+    ignore_from_fd: Vec<InputFd>,
     /// List only entries, directories included, that match an expression
     #[arg(long = "where", value_name = "EXPR")]
     where_expression: Option<String>,
@@ -3527,8 +3620,14 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
         crate::native_find::Format::Plain
     };
     let follow = parsed.follow || parsed.follow_src;
+    protect_ignore_fds(&parsed.ignore_from_fd)?;
     let ignore = read_ignore_inputs(
-        ordered_ignore_inputs(&parsed.ignore, &parsed.ignore_from, &matches),
+        ordered_ignore_inputs(
+            &parsed.ignore,
+            &parsed.ignore_from,
+            &parsed.ignore_from_fd,
+            &matches,
+        )?,
         if follow {
             OperatorSymlinkPolicy::FollowAll
         } else {
@@ -3905,6 +4004,7 @@ fn apply_native_copy_operational(
         stats,
         ignore,
         ignore_from,
+        ignore_from_fd,
         copy_metadata,
         widen_dirs,
         open_noatime,
@@ -3970,7 +4070,8 @@ fn apply_native_copy_operational(
     args.integrity_checking_arg = integrity_checking_arg;
     args.resource_limits_arg = resource_limits_arg;
     args.stats = stats;
-    args.selection.pending_ignore_inputs = ordered_ignore_inputs(&ignore, &ignore_from, matches);
+    args.selection.pending_ignore_inputs =
+        ordered_ignore_inputs(&ignore, &ignore_from, &ignore_from_fd, matches)?;
     args.ignore = ignore;
     args.ignore_from = ignore_from;
     anyhow::ensure!(

@@ -402,7 +402,7 @@ fn find_heading(id: &str) -> (bool, &'static str) {
         "paths" | "on" | "cwd" => (true, "What to list"),
         "root" | "follow" | "follow_src" => (false, "What to list"),
         "depth" | "sort" | "limit" | "where_expression" | "ignore" => (true, "Selection"),
-        "ignore_from" => (false, "Selection"),
+        "ignore_from" | "ignore_from_fd" => (false, "Selection"),
         "long" | "json" | "null" => (true, "Output"),
         "include" => (false, "Output"),
         "s3_endpoint" | "s3_region" | "s3_profile" | "s3_header" | "s3_retries" => {
@@ -420,10 +420,10 @@ fn find_heading(id: &str) -> (bool, &'static str) {
 /// Group copy options by the decisions a user makes, independently of parser layout.
 fn copy_heading(id: &str) -> (&'static str, usize) {
     match id {
-        "src_fd" | "from" | "cwd" | "root" | "ignore" | "ignore_from" | "min_size" | "max_size"
-        | "where_expression" => ("Sources and filtering", 0),
+        "src_fd" | "from" | "cwd" | "root" | "ignore" | "ignore_from" | "ignore_from_fd"
+        | "min_size" | "max_size" | "where_expression" => ("Sources and filtering", 0),
         id if crate::cli::source_selector(id).is_some() => ("Sources and filtering", 0),
-        "to" | "as_fd" | "mapping" => ("Destination and mapping", 1),
+        "to" | "as_fd" | "mapping" | "mapping_fd" => ("Destination and mapping", 1),
         id if crate::cli::placement_option(id).is_some() => ("Destination and mapping", 1),
         "if_exists" | "ignore_existing" | "existing" | "update" | "copy_if" | "in_place"
         | "prune" | "prune_before" | "max_delete" => ("Updates and deletion", 2),

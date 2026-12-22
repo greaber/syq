@@ -112,9 +112,8 @@ pub(crate) struct TransferSettings {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MappingManifest {
-    /// NDJSON mapping manifest consumed by native cp instead of selectors;
-    /// `-` reads stdin and the complete input is acquired before mutation.
-    pub(crate) path: Option<Vec<u8>>,
+    /// The local NDJSON manifest selected instead of source operands.
+    pub(crate) input: Option<crate::mapping::MappingInput>,
     /// Frozen local manifest input shared with signing and remote coordination.
     pub(crate) contents: Option<Arc<crate::mapping::Input>>,
     pub(crate) parsed: Option<Arc<crate::mapping::ParsedManifest>>,

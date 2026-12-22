@@ -264,7 +264,7 @@ fn root_and_option_candidates_come_from_public_command_metadata() {
     for name in ["find", "ls"] {
         assert_eq!(
             values(filesystem_command_candidates(name, &[], b"--ignore-f").unwrap()),
-            vec![b"--ignore-from".to_vec()]
+            vec![b"--ignore-from".to_vec(), b"--ignore-from-fd".to_vec()]
         );
     }
     let options = values(filesystem_command_candidates("cp", &[], b"--coor").unwrap());

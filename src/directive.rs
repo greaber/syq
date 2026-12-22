@@ -545,7 +545,7 @@ fn destination_command(directive: &Directive) -> Result<Args> {
         "the directive's command copies to this machine, not to a server"
     );
     ensure!(
-        args.mapping.path.is_some() == directive.inputs.mapping.is_some(),
+        args.mapping.input.is_some() == directive.inputs.mapping.is_some(),
         "the directive's mapping does not match its command"
     );
     Ok(args)
@@ -610,7 +610,7 @@ pub(crate) fn source_rules(
     let args = crate::approval_command::parse(&directive.command)?;
     crate::destination::pull::eligible_target(&args)?;
     ensure!(
-        args.mapping.path.is_some() == directive.inputs.mapping.is_some(),
+        args.mapping.input.is_some() == directive.inputs.mapping.is_some(),
         "the directive's mapping does not match its command"
     );
     let mut request = crate::destination::pull::source_request(&args, directive.caps.as_ref())?;
@@ -657,7 +657,7 @@ pub(crate) fn coordinated_endpoints(args: &Args) -> Result<(&Location, &Location
     // The approving machine never sees a mapping's contents, and on the
     // source a mapping chooses which files are read.
     ensure!(
-        args.mapping.path.is_none(),
+        args.mapping.input.is_none(),
         "a copy between two servers approved by another machine cannot use --mapping: the approving machine cannot see which files on the source a mapping chooses"
     );
     validate_restricted_args(args)?;

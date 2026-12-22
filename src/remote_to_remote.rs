@@ -1905,7 +1905,7 @@ pub(crate) fn coordinator_arguments(
         remote.push(delegated_operand(path));
     }
     if command.mapping {
-        remote.push("--mapping=-".into());
+        remote.push("--mapping-fd=0".into());
     } else if let Some(length) = command.sources_on_input {
         remote.push(format!("{SOURCES_ON_INPUT}={length}"));
     } else {
@@ -3206,15 +3206,20 @@ fn follow(args: &mut Args, session: Option<std::os::unix::net::UnixStream>) -> R
     if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
         return Err(std::io::Error::last_os_error()).context("replace standard input");
     }
-    if args.mapping.path.as_deref() == Some(b"-".as_slice()) {
+    if matches!(
+        args.mapping.input,
+        Some(crate::mapping::MappingInput::Descriptor(
+            crate::cli::InputFd(0)
+        ))
+    ) {
         let mut contents = Vec::new();
         (&mut input)
             .take(manifest_bytes)
             .read_to_end(&mut contents)
-            .context("--mapping -: read stdin")?;
+            .context("--mapping-fd 0: read stdin")?;
         anyhow::ensure!(
             contents.len() as u64 == manifest_bytes,
-            "--mapping -: the requesting syq ended before sending the whole manifest"
+            "--mapping-fd 0: the requesting syq ended before sending the whole manifest"
         );
         args.mapping.parsed = Some(std::sync::Arc::new(crate::mapping::read_mapping_manifest(
             contents,
@@ -3222,7 +3227,7 @@ fn follow(args: &mut Args, session: Option<std::os::unix::net::UnixStream>) -> R
     } else {
         anyhow::ensure!(
             manifest_bytes == 0,
-            "the requesting syq sent a manifest without --mapping -"
+            "the requesting syq sent a manifest without --mapping-fd 0"
         );
     }
     std::thread::Builder::new()
