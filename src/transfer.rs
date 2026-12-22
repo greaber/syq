@@ -265,15 +265,24 @@ struct SshChannels {
 }
 
 impl SshChannels {
-    fn can_share_update(&self, workers: usize, files: usize, bytes: u64) -> bool {
-        // The first two workers already share. Only try more channels
-        // when there is a job for every starting worker.
-        // Opening more logins can take longer than the entire update.
-        // Bound the completed plan, even when both endpoints report
-        // large buffers: all channels compete for one TCP receive window.
+    fn can_share_update(
+        &self,
+        workers: usize,
+        files: usize,
+        bytes: u64,
+        metadata: crate::inode_metadata::Selection,
+    ) -> bool {
+        // The first two workers already share. Opening more logins can
+        // take longer than a small update, but shared channels compete
+        // for one TCP receive window. Bound both data and path counts,
+        // even for multiple sources whose plans never start streaming.
+        // ACLs and xattrs can outweigh the file contents.
         workers > 2
             && files >= workers
+            && files < STREAMING_START_FILES
             && bytes <= 512 << 10
+            && !metadata.acls
+            && !metadata.xattrs
             && self
                 .setup
                 .get()
@@ -6412,13 +6421,17 @@ fn run_transfer(
                             steady_ssh_download.set(steady);
                         }
                     }
-                    // Replacements need comparison workers. Keep their usual
-                    // number and change only how they connect after planning.
+                    // Keep the usual comparison workers. Only change how
+                    // they connect for the updates we measured. We haven't
+                    // measured removals, hard links or caller-supplied hashes.
                     let share_update = automatic_ssh_update
                         && !multiplex_small_files
-                        && opts
-                            .ssh_channels
-                            .can_share_update(initial, file_jobs, file_bytes)
+                        && opts.ssh_channels.can_share_update(
+                            initial,
+                            file_jobs,
+                            file_bytes,
+                            opts.inode_preservation,
+                        )
                         && !opts.delete
                         && !opts.hardlinks
                         && opts.source_removals.is_none()

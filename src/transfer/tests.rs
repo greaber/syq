@@ -4188,18 +4188,36 @@ fn ssh_startup_workers_are_bounded_by_files_and_splittable_ranges() {
 
 #[test]
 fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
+    use crate::inode_metadata::Selection;
+
+    let plain = Selection::default();
+    let xattrs = Selection {
+        xattrs: true,
+        ..plain
+    };
+    let acls = Selection {
+        acls: true,
+        ..plain
+    };
     let channels = SshChannels::default();
-    assert!(!channels.can_share_update(8, 8, 1));
+    assert!(!channels.can_share_update(8, 8, 1, plain));
     for (micros, share) in [(29_999, false), (30_000, true)] {
         let channels = SshChannels::default();
         channels
             .setup
             .set(std::time::Duration::from_micros(micros))
             .unwrap();
-        assert_eq!(channels.can_share_update(8, 8, 512 << 10), share);
-        assert!(!channels.can_share_update(8, 8, (512 << 10) + 1));
-        assert!(!channels.can_share_update(8, 7, 1));
-        assert!(!channels.can_share_update(2, 8, 1));
+        assert_eq!(channels.can_share_update(8, 8, 512 << 10, plain), share);
+        assert_eq!(
+            channels.can_share_update(8, STREAMING_START_FILES - 1, 1, plain),
+            share
+        );
+        assert!(!channels.can_share_update(8, STREAMING_START_FILES, 1, plain));
+        assert!(!channels.can_share_update(8, 8, (512 << 10) + 1, plain));
+        assert!(!channels.can_share_update(8, 7, 1, plain));
+        assert!(!channels.can_share_update(2, 8, 1, plain));
+        assert!(!channels.can_share_update(8, 8, 1, xattrs));
+        assert!(!channels.can_share_update(8, 8, 1, acls));
     }
 }
 
