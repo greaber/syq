@@ -380,6 +380,7 @@ def classify(paths, preparation_only):
         elif matches(path, "scripts/generate-installer.py", "tests/tooling/test-installer.py"):
             path_tooling_checks.append("installer")
         elif matches(path, "scripts/try-benchmark*", "tests/tooling/test-try-benchmark.py",
+                     "scripts/evaluate-tuner.py", "scripts/tuner_*.py", "tests/tooling/test-evaluate-tuner.py",
                      "scripts/benchmark-concurrency.py", "tests/tooling/test-benchmark-concurrency.py",
                      "scripts/test-netem-chaos.py", "tests/tooling/test-netem-chaos.py",
                      "scripts/check-perf-budgets.py", "tests/tooling/test-perf-budgets.py",
