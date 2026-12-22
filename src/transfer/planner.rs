@@ -6740,12 +6740,9 @@ impl Planner<'_> {
     fn new_file_owner(&mut self, dst: &[u8]) -> Option<crate::proto::NewFileOwner> {
         if self.new_file_owner.is_none() {
             self.announce_before_asking(true);
-            let directory = dst
-                .iter()
-                .rposition(|&c| c == b'/')
-                .map_or_else(|| self.dst_root.clone(), |i| dst[..i.max(1)].to_vec());
             let request = Request::NewFileOwner {
-                path: directory,
+                // Exact placement retains the parent, including "." for a bare name.
+                path: parent_path(dst),
                 probe: !self.opts.dry_run,
             };
             self.new_file_owner = match ok(self.dst.call(request).ok()?, "new file owner").ok()? {
@@ -6766,14 +6763,20 @@ impl Planner<'_> {
         group: u32,
         new_file: crate::proto::NewFileOwner,
     ) -> bool {
-        let Some(parent) = super::directory_stream::parent_of(dst) else {
-            return true;
-        };
-        let directory = match self.parent_groups.get(parent) {
-            Some(directory) => *directory,
-            None => {
-                self.announce_before_asking(true);
-                self.read_parent_groups(parent.to_vec())
+        // An exact file is the only destination. Its owner query already
+        // inspected the parent, including "." for a bare name.
+        let directory = if dst == self.dst_root {
+            new_file.parent_group
+        } else {
+            let Some(parent) = super::directory_stream::parent_of(dst) else {
+                return true;
+            };
+            match self.parent_groups.get(parent) {
+                Some(directory) => *directory,
+                None => {
+                    self.announce_before_asking(true);
+                    self.read_parent_groups(parent.to_vec())
+                }
             }
         };
         match directory {

@@ -63,6 +63,100 @@ fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().mode() & 0o7777
 }
 
+/// An exact destination with no slash lives in the receiver's current
+/// directory. A permission change keeps the file unless it has other names
+/// or the filesystem cannot be trusted to report them.
+#[test]
+fn bare_destination_permission_change_matches_preview() {
+    for linked in [false, true] {
+        let t = Tmp::new();
+        for (name, permissions) in [("a", 0o644), ("b", 0o600)] {
+            write(&t.path(name), b"same");
+            fs::set_permissions(t.path(name), fs::Permissions::from_mode(permissions)).unwrap();
+            set_mtime(&t.path(name), 1_700_000_000);
+        }
+        let dst = t.path("b");
+        let before = inode(&dst);
+        if linked {
+            fs::hard_link(&dst, t.path("outside")).unwrap();
+        }
+        let profile = syq_rooted::fs_caps::profile(&File::open(&dst).unwrap());
+        let replace = linked || !profile.link_counts_trusted;
+        for (flag, results) in [("-nv", "preview.jsonl"), ("-v", "copy.jsonl")] {
+            let out = syq_cp_in(
+                &t.0,
+                &[
+                    "a",
+                    "--as",
+                    "b",
+                    "--copy-metadata=permissions",
+                    flag,
+                    "--results",
+                    results,
+                ],
+                None,
+            );
+            assert_output_ok(&out);
+            let records = fs::read_to_string(t.path(results)).unwrap();
+            let result: serde_json::Value =
+                serde_json::from_str(records.lines().last().unwrap()).unwrap();
+            assert_eq!(result["files_transferred"], u64::from(replace), "{records}");
+            let preview = flag == "-nv";
+            if preview {
+                let trace = records
+                    .lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .find(|record| record["type"] == "trace")
+                    .expect("preview of permission change");
+                assert_eq!(trace["reason"], "metadata_differs", "{records}");
+                assert_eq!(trace["bytes"].is_null(), !replace, "{records}");
+            }
+            assert_eq!(mode(&dst), if preview { 0o600 } else { 0o644 });
+            assert_eq!(inode(&dst) == before, preview || !replace);
+        }
+        if linked {
+            assert_eq!(inode(&t.path("outside")), before);
+            assert_eq!(mode(&t.path("outside")), 0o600);
+        }
+    }
+}
+
+/// Root must check the group a new hard-link representative would get.
+/// The receiver already saw that directory when it checked the owner.
+#[cfg(debug_assertions)]
+#[test]
+fn bare_hardlink_representative_uses_the_receivers_parent_group() {
+    let t = Tmp::new();
+    for name in ["a", "b"] {
+        write(&t.path(name), b"same");
+        set_mtime(&t.path(name), 1_700_000_000);
+    }
+    fs::hard_link(t.path("a"), t.path("alias")).unwrap();
+    let before = inode(&t.path("b"));
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(&t.0)
+        .args(["cp", "--rsh"])
+        .arg(fake_rsh(&t))
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "--no-tcp"])
+        .args([
+            "--copy-metadata=hardlinks",
+            "a",
+            "--to",
+            "fake",
+            "--as",
+            "b",
+        ])
+        .env("SYQ_TEST_OWN_UID", "0")
+        .env("FAKE_REMOTE_HOME", &t.0)
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(inode(&t.path("b")), before);
+}
+
 /// A planted hard link to a file outside the destination never sees a
 /// metadata-only change: whether the copy finds the file unchanged by its
 /// size and time, or compares it and finds its contents match, it gives the

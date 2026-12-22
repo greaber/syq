@@ -3918,13 +3918,16 @@ impl FsOps {
                 .map(Response::DirectoryRelations),
             Request::ReceiverUser => Ok(Response::ReceiverUser(crate::rooted::own_uid())),
             Request::NewFileOwner { path, probe } => {
+                let mut parent_group = None;
                 let owner = self
                     .rooted_destination_target(path)
                     .ok()
                     .flatten()
                     .and_then(|target| {
                         let directory = target.root.open_directory(&target.relative).ok()?;
-                        let dev = directory.metadata().ok()?.dev();
+                        let metadata = directory.metadata().ok()?;
+                        parent_group = Some((metadata.gid(), metadata.mode()));
+                        let dev = metadata.dev();
                         if *probe {
                             target.root.created_owner_in(&target.relative, dev)
                         } else {
@@ -3935,6 +3938,7 @@ impl FsOps {
                     owner,
                     group: unsafe { libc::getegid() },
                     directory_group: !cfg!(target_os = "linux"),
+                    parent_group,
                 }))
             }
             Request::PrepareDestinationPath {

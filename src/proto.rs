@@ -2264,6 +2264,8 @@ pub struct NewFileOwner {
     /// New files take their directory's group, as on macOS, rather than
     /// the creator's unless the directory is set-group-ID, as on Linux.
     pub directory_group: bool,
+    /// Group and mode of the directory inspected for this reply, if known.
+    pub parent_group: Option<(u32, u32)>,
 }
 
 /// Hashes of the exact bytes copied (or existing retry bytes read).
