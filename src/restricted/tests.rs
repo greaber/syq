@@ -9158,6 +9158,24 @@ fn receivers_refuse_root_and_effective_capabilities() {
     );
 }
 
+#[test]
+fn preview_explains_the_restricted_key_before_offering_enrollment_or_broader_access() {
+    let account = "alice@nas:2222";
+    let direct = preview_setup_error(account, false).to_string();
+    let setup = "syq receiver enroll alice@nas:2222";
+    let (explanation, alternative) = direct.split_once(setup).unwrap();
+    assert!(explanation.contains("Restricted copying is not set up for alice@nas:2222"));
+    assert!(explanation.contains("SSH key that can only start syq's receiver"));
+    assert!(!explanation.contains("--peer-auth"));
+    assert!(alternative.contains("--peer-auth broker"));
+    assert!(alternative.contains("full SSH access to the destination account"));
+
+    let delegated = preview_setup_error(account, true).to_string();
+    assert!(delegated.contains(setup));
+    assert!(delegated.contains("on the machine approving this copy"));
+    assert!(!delegated.contains("--peer-auth"));
+}
+
 /// Only a receiver that reads may run as root: a destination's and a
 /// coordinating source's are refused, as admission applies it to the rules a
 /// directive yields.

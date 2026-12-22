@@ -1,30 +1,32 @@
 # Remove files
 
-Remove a file or symlink:
+Start with `-nv` (`--dry-run -v`) to list the paths that would be removed.
+Check the list, then omit `-nv` to delete them. Completed deletions can't
+be undone.
+
+Preview removing a file or symlink.
 
 ```sh
-syq rm old-file
+syq rm -nv old-file
 ```
 
 Paths you name, and `--src` and `--srcs`, refuse directories. To remove a
 directory and everything in it, use `--src-dir`:
 
 ```sh
-syq rm --src-dir old-output
+syq rm -nv --src-dir old-output
 ```
 
 To remove everything inside a directory but keep the directory itself:
 
 ```sh
-syq rm --srcs-in cache
+syq rm -nv --srcs-in cache
 ```
-
-Preview the selection with `--dry-run -v`. Completed deletions can't be undone.
 
 ## On another machine
 
 ```sh
-syq rm --on server --src-dir /scratch/old-output
+syq rm -nv --on server --src-dir /scratch/old-output
 ```
 
 Removal on a server stops if the command stops, so let it finish. A dry run
@@ -44,10 +46,10 @@ In a versioned bucket, removal keeps older versions unless you add
 ## Limit the selection
 
 ```sh
-syq rm --root /srv --src-dir cache --src-dir old-output
+syq rm -nv --root /srv --src-dir cache --src-dir old-output
 ```
 
-This removes `/srv/cache` and `/srv/old-output`, with selection confined to
+This selects `/srv/cache` and `/srv/old-output`, with selection confined to
 `/srv`. Syq refuses paths or symlinks that lead outside that directory.
 See [Selection rules](commands/rm.md#selection-rules) for the supported selectors.
 
@@ -59,8 +61,8 @@ links found inside a directory being removed.
 Use `--follow-src` to reach a file through a symlink in its parent path:
 
 ```sh
-# If current points to releases/v1, remove releases/v1/log.txt.
-syq rm --follow-src current/log.txt
+# If current points to releases/v1, preview removal of releases/v1/log.txt.
+syq rm -nv --follow-src current/log.txt
 ```
 
 `syq rm --follow-src current` still removes only the link. To remove a linked

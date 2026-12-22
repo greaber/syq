@@ -3,10 +3,23 @@
 Move files, directories, and symlinks between local paths, SSH servers, and S3
 buckets. Sources, placement, and most options work as in [`syq cp`](cp.md).
 
+Preview a local move to `archive/report.txt`. Remove `-nv` to move it.
+
 ```sh
-syq mv report.txt --into archive
-syq mv photos --to nas --into /backup
-syq mv --from s3://bucket --src-dir runs/42 --into results
+syq mv report.txt --into archive -nv
+```
+
+To move a directory to an SSH server, preview both the destination copy
+and removal of the local source.
+
+```sh
+syq mv photos --to nas --into /backup -nv
+```
+
+To move a tree out of a bucket, name it with `--src-dir`.
+
+```sh
+syq mv --from s3://bucket --src-dir runs/42 --into results -nv
 ```
 
 ## How syq moves
@@ -23,7 +36,8 @@ whole copy succeeded: a failed file, a refused file, or an entry the copy
 left out, such as a named pipe without `--copy-metadata=specials`, keeps
 every source where it was, and the command fails. Fix the problem and run the
 same command again; files that already reached the destination are not copied
-again. `--dry-run` previews the copy and the removal without changing anything.
+again. `--dry-run` previews the copy and the source removal separately.
+It can still [install syq on a server](../install.md#automatic-installation-on-ssh-servers).
 Interrupting `syq mv`, with Ctrl-C or a signal such as SIGTERM, stops the copy
 or removal it is running too; an interrupted copy removes nothing.
 
@@ -60,7 +74,7 @@ the bucket, where they are still stored and billed until you delete them.
 
 <!-- CLI: mv -->
 ```text
-syq mv [OPTIONS] SOURCE... PLACEMENT
+syq mv [OPTIONS] SOURCE... [--into DIR | --as PATH]
 ```
 
 ## Sources and filtering

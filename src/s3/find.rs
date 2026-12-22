@@ -115,6 +115,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                 bucket: &storage.bucket,
                 store: &store,
                 matches: RefCell::new(Matches::new(options, true)),
+                found: Cell::new(false),
                 policy,
                 directories,
                 pushdown,
@@ -141,8 +142,24 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                 .borrow_mut()
                 .finish(&mut **finder.out.borrow_mut())?;
             finder.out.borrow_mut().flush()?;
+            if !finder.found.get()
+                && options.depth == Some(1)
+                && options.paths.is_empty()
+                && options.cwd.is_some()
+                && options.limit != Some(0)
+                && options.ignore.is_empty()
+                && options.where_expression.is_none()
+                && !matches!(options.format, crate::native_find::Format::Json | crate::native_find::Format::Null)
+            {
+                if let Some(split) = super::report::separate_key(&storage, &base) {
+                    crate::output::diagnostic!(
+                        "syq: No entries under this prefix. To check for an object with this name, use syq ls --on {split}"
+                    );
+                }
+            }
             Ok(())
         })
+        .inspect_err(|error| super::report::explain_error(args, error))
 }
 
 fn directory_prefix(key: &str) -> String {
@@ -224,6 +241,7 @@ struct Finder<'a, W> {
     bucket: &'a str,
     store: &'a listing::S3,
     matches: RefCell<Matches>,
+    found: Cell<bool>,
     policy: Policy,
     directories: bool,
     pushdown: Vec<Vec<PathToken>>,
@@ -677,6 +695,7 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
             time,
         )?;
         self.printed.set(true);
+        self.finder.found.set(true);
         if matches.full() {
             return Err(LimitReached.into());
         }

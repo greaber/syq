@@ -58,9 +58,8 @@ impl Kept {
             return;
         }
         let mut message = format!(
-            "syq mv: kept {} {} added to the sources during the copy, and the directories holding them:",
-            commas(self.count),
-            if self.count == 1 { "entry" } else { "entries" }
+            "syq mv: kept {} added to the sources during the copy, and the directories holding them:",
+            entry_count(self.count)
         );
         for path in &self.paths {
             message.push_str("\n  ");
@@ -210,6 +209,22 @@ pub fn run(mut args: Args) -> Result<i32> {
     }
 }
 
+pub(crate) fn entry_count(n: u64) -> String {
+    format!("{} {}", commas(n), if n == 1 { "entry" } else { "entries" })
+}
+
+pub(crate) fn missing_paths(n: u64) -> String {
+    format!(
+        "{} {} missing",
+        commas(n),
+        if n == 1 { "path" } else { "paths" }
+    )
+}
+
+pub(crate) fn error_count(n: u64) -> String {
+    format!("{} {}", commas(n), if n == 1 { "error" } else { "errors" })
+}
+
 fn print_summary(args: &Args, progress: &Progress, summary: &RemovalSummary) {
     let count = if args.dry_run {
         summary.entries_planned
@@ -224,25 +239,22 @@ fn print_summary(args: &Args, progress: &Progress, summary: &RemovalSummary) {
         ));
     }
     if summary.selectors_missing > 0 {
-        details.push(format!(
-            "{} missing selectors",
-            commas(summary.selectors_missing)
-        ));
+        details.push(missing_paths(summary.selectors_missing));
     }
     if summary.entries_failed > 0 {
-        details.push(format!("{} errors", commas(summary.entries_failed)));
+        details.push(error_count(summary.entries_failed));
     }
     if summary.kept.count > 0 {
         details.push(format!("{} kept", commas(summary.kept.count)));
     }
     crate::output::human_stdout!(
-        "syq: {} {} entries in {}{}",
+        "syq: {} {} in {}{}",
         if args.dry_run {
             "would remove"
         } else {
             "removed"
         },
-        commas(count),
+        entry_count(count),
         crate::progress::hms(progress.start.elapsed().as_secs_f64()),
         if details.is_empty() {
             String::new()
@@ -293,11 +305,7 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Arc<crate::native_rm::Li
         )?;
     }
     if unlisted > 0 {
-        bail!(
-            "could not list {} {} of the sources",
-            commas(unlisted),
-            if unlisted == 1 { "entry" } else { "entries" }
-        );
+        bail!("could not list {} of the sources", entry_count(unlisted));
     }
     // The copy can take hours: wait without holding the connection.
     Ok(listed_then_wait(fd)?.then(|| Arc::new(listed)))

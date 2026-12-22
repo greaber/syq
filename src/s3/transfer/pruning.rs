@@ -58,6 +58,13 @@ impl Engine {
         if self.args.max_delete.is_some_and(|max| count > max) {
             self.progress.deletions_blocked.store(count, Relaxed);
             for c in found {
+                if self.args.verbose > 0 && !self.args.quiet {
+                    self.progress.println(&format!(
+                        "would delete {} · blocked",
+                        self.display()
+                            .destination(&self.args, &c.path, c.kind == "dir"),
+                    ));
+                }
                 self.deletion_record(c, "blocked", Some("safety_limit"), None);
             }
             return if self.args.copy_policy.prune_before {
@@ -75,10 +82,14 @@ impl Engine {
     pub(super) async fn prune(
         self: &Arc<Self>,
         mut plan: Plan,
-        local: Option<(&Destination, &mut directory_permissions::TemporaryAccess)>,
+        local: Option<(
+            &Destination,
+            &mut directory_permissions::TemporaryAccess,
+            &Directories,
+        )>,
     ) -> Result<()> {
         let (destination, mut access) = match local {
-            Some((destination, access)) => (Some(destination), Some(access)),
+            Some((destination, access, dirs)) => (Some((destination, dirs)), Some(access)),
             None => (None, None),
         };
         self.check_cancelled()?;
@@ -117,7 +128,8 @@ impl Engine {
                 self.deletion_finished(&candidate, Ok(()), "io");
             }
         } else {
-            let root = destination.unwrap().root.clone();
+            let (dst, _) = destination.unwrap();
+            let root = dst.root.clone();
             if let Some(access) = access.as_deref_mut() {
                 // Removing an entry needs write and search permission on its
                 // directory, and removing a directory needs it empty first.
@@ -207,7 +219,7 @@ impl Engine {
     async fn deletion_candidates(
         &self,
         plan: &mut Plan,
-        destination: Option<&Destination>,
+        local: Option<(&Destination, &Directories)>,
         mut access: Option<&mut directory_permissions::TemporaryAccess>,
     ) -> Result<(
         Vec<Candidate>,
@@ -217,7 +229,7 @@ impl Engine {
         let matcher = crate::scan::build_ignore(&self.args.selection.ignore_lines)?;
         let mut identities = BTreeSet::new();
         // Claims outside the walked scopes can still have aliases inside them.
-        if let Some(dst) = destination {
+        if let Some((dst, _)) = local {
             for path in plan.claimed_paths().filter(|path| {
                 !plan
                     .scopes
@@ -232,7 +244,7 @@ impl Engine {
         let mut found = Vec::new();
         let mut seen = BTreeSet::new();
         for scope in plan.scopes.clone() {
-            if let Some(dst) = destination {
+            if let Some((dst, directories)) = local {
                 let mut stack = vec![scope];
                 while let Some(path) = stack.pop() {
                     self.check_cancelled()?;
@@ -256,6 +268,7 @@ impl Engine {
                         continue;
                     }
                     if directory {
+                        directories.observe_time(&path, meta);
                         // Only a directory this walk lists may be widened to
                         // list or empty it.
                         if meta.mode & 0o500 != 0o500 {
@@ -381,7 +394,7 @@ impl Engine {
         if self.args.verbose > 0 && prune::recovery(path) {
             self.progress.println(&format!(
                 "keeping recovery entry {}",
-                crate::output::display_name(path)
+                self.display().destination(&self.args, path, false)
             ));
         }
     }
@@ -505,7 +518,7 @@ impl Engine {
         match result {
             Ok(()) => {
                 self.progress.deletions_completed.fetch_add(1, Relaxed);
-                if self.args.verbose > 0 {
+                if self.args.verbose > 0 && !self.args.quiet {
                     self.progress.println(&format!(
                         "{} {}",
                         if self.args.dry_run {
@@ -513,7 +526,11 @@ impl Engine {
                         } else {
                             "deleted"
                         },
-                        crate::output::display_name(&candidate.path)
+                        self.display().destination(
+                            &self.args,
+                            &candidate.path,
+                            candidate.kind == "dir"
+                        )
                     ));
                 }
                 self.deletion_record(candidate, "succeeded", None, None);

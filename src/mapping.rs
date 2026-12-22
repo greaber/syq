@@ -337,29 +337,42 @@ pub(crate) fn parsed_manifest(
 
 /// Reuse an already validated in-process mapping without a JSON round trip.
 pub(crate) fn load(args: &crate::cli::Args) -> Result<std::sync::Arc<ParsedManifest>> {
-    use std::io::Read;
     if let Some(parsed) = &args.mapping.parsed {
         return Ok(parsed.clone());
     }
     let path = args.mapping.path.as_deref().context("missing mapping")?;
+    let contents = read_input(path, args.native.follow)?;
+    Ok(std::sync::Arc::new(read_mapping_manifest(contents)?))
+}
+
+/// Read a whole mapping for an ordinary copy or one with stream callbacks.
+pub(crate) fn read_input(path: &[u8], follow: bool) -> Result<Vec<u8>> {
+    use std::io::Read;
     let mut contents = Vec::new();
     if path == b"-" {
         std::io::stdin()
             .read_to_end(&mut contents)
             .context("--mapping -: read stdin")?;
     } else {
+        let context = || {
+            format!(
+                "cannot read --mapping {}",
+                crate::output::display_name(path)
+            )
+        };
         crate::fsops::open_operator_file_read(
             path,
-            if args.native.follow {
+            if follow {
                 crate::proto::OperatorSymlinkPolicy::FollowAll
             } else {
                 crate::proto::OperatorSymlinkPolicy::Refuse
             },
-        )?
+        )
+        .with_context(context)?
         .read_to_end(&mut contents)
-        .with_context(|| format!("--mapping {}", display(path)))?;
+        .with_context(context)?;
     }
-    Ok(std::sync::Arc::new(read_mapping_manifest(contents)?))
+    Ok(contents)
 }
 
 /// The exact manifest authorized by the invoking/receiving machine. Contents

@@ -1,3 +1,4 @@
+mod diagnostics;
 mod state;
 
 use crate::proto::OperatorSymlinkPolicy;
@@ -1257,13 +1258,17 @@ fn read_ignore_inputs(
             IgnoreInput::Pattern(value) => lines.push(value),
             IgnoreInput::File(value) => {
                 use std::io::Read;
-                let shown = std::path::Path::new(&value).display();
+                let context = || {
+                    format!(
+                        "cannot read {ignore_from_name} {}",
+                        crate::output::display_name(value.as_bytes())
+                    )
+                };
                 let mut file =
                     crate::fsops::open_operator_file_read(value.as_bytes(), symlink_policy)
-                        .map_err(|error| anyhow::anyhow!("{ignore_from_name} {shown}: {error}"))?;
+                        .with_context(context)?;
                 let mut text = String::new();
-                file.read_to_string(&mut text)
-                    .map_err(|error| anyhow::anyhow!("{ignore_from_name} {shown}: {error}"))?;
+                file.read_to_string(&mut text).with_context(context)?;
                 let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
                 lines.extend(
                     text.lines()
@@ -1598,8 +1603,8 @@ struct NativeOperationalArgs {
 
 #[derive(clap::Args, Debug, Default)]
 struct NativeResultsArgs {
-    /// Write the machine-readable NDJSON result stream to FILE (created
-    /// fresh; an existing file is refused)
+    /// Write NDJSON results to a new FILE, even in a dry run. Existing files are refused.
+    /// --results=- creates a file named "-". For a separate stream, use --results-fd.
     #[arg(long, value_name = "FILE")]
     results: Option<OsString>,
     /// Write the result stream to an inherited file descriptor the caller
@@ -1932,10 +1937,9 @@ impl NativeCopyFields {
 #[command(
     name = "syq cp",
     version,
-    about = "Copy files and directories locally, over SSH, or to, from, and between S3 buckets.\n\nPlacement chooses where names go: --into DIR gives DIR/name; --as PATH\nuses that exact path. Without placement, --to copies into the remote home\nand --from into the local current directory. Local copies and --prune need\nplacement. Existing files are updated when their contents differ; --if-exists\nselects another policy. Destination-only files remain unless you add --prune.\nPut sources before the destination.",
-    before_help = "Examples:\n  syq cp foo --to j5\n  syq cp foo --from j5\n  syq cp photos --into backup\n  syq cp --copy-metadata=permissions project --into backup\n  syq cp --srcs-in photos --to nas --into /backup/photos\n  syq cp report.txt --as report-backup.txt\n  syq cp data --to s3://bucket --into backup",
-    long_about = "Copy files and directories locally, over SSH, or to, from, and between S3 buckets.\n\nPlacement chooses the destination: --into DIR puts selected names inside DIR (foo becomes DIR/foo); --as PATH copies one named object to that exact path. The -new and -existing variants also require the destination to be absent or present. With --to and no placement, syq copies into the remote home directory; with --from and no --to, into the local current directory. Local copies and --prune require a placement option.\n\nDirectories are copied recursively, with the symlinks in them copied as symlinks. A symlink named as a source needs --follow-src to copy what it points to, or --src-non-dir to copy the link itself. Creating or updating a file sets its modification time to the source's; --copy-metadata copies other metadata. Existing files are updated when their contents differ; --if-exists selects another policy. Destination-only entries remain unless you add --prune. Put source options (--from, -C, --root, the sources, and --mapping) before --to or a placement option. Attach option values that begin with `-` with `=`, for example --src-dir=-.\n\n--src-fd and --as-fd copy raw bytes from or to an inherited descriptor, and a named pipe or process-substitution path given as a source is read as a byte stream. Each stream copy takes one source. End of input does not show that the producer succeeded, and an output descriptor can hold partial bytes after a failure.",
-    override_usage = "syq cp [OPTIONS] SOURCE... [PLACEMENT]\n       syq cp [OPTIONS] --src-fd FD --as PATH\n       syq cp [OPTIONS] SOURCE --as-fd FD"
+    before_long_help = "Examples:\n  syq cp project --into backup -nv\n  syq cp project --into backup\n  syq diff project --into backup --compare hash\n  syq cp --srcs-in project --into backup\n  syq cp report.txt --as final.txt\n  syq cp project --to nas --into backup\n  syq cp --from nas backup/project --into restore\n  syq cp project --to s3://bucket --into backup\n  syq cp project --where 'src.extension = \"txt\"' --into texts\n  syq cp --src-fd 0 --as input.txt\n  syq cp report.txt --as-fd 1",
+    long_about = "Copy files and directories locally, over SSH, or to, from, and between S3 buckets.\n\nPlacement chooses the destination: --into DIR puts selected names inside DIR (project becomes DIR/project); --as PATH copies one named object to that exact path. The -new and -existing variants also require the destination to be absent or present. With --to and no placement, syq copies into the remote home directory; with --from and no --to, into the local current directory. Local copies and --prune require a placement option.\n\nDirectories copy recursively. A trailing slash does not change placement. Use --srcs-in DIR for just the contents. Symlinks inside a directory copy as symlinks. A symlink named as a source needs --follow-src to copy what it points to, or --src-non-dir to copy the link itself. Creating or updating a file sets its modification time to the source's; --copy-metadata copies other metadata. By default, syq skips files on disk when their size and modification time match. Use --compare hash to compare contents or --if-exists keep to skip existing files. Destination-only entries remain unless you add --prune. Put source options (--from, -C, --root, the sources, and --mapping) before --to or a placement option. Attach option values that begin with `-` with `=`, for example --src-dir=-.\n\nAfter an interruption, repeat an ordinary copy to reuse matching data. A -new destination or --if-exists error can refuse files the first run created. Check those files before changing the policy. For rsync syntax and trailing-slash behavior, try syq rsync -avhn project/ backup/ (-h shows readable sizes, --help opens help).\n\n--src-fd and --as-fd copy raw bytes from or to an inherited descriptor, and a named pipe or process-substitution path given as a source is read as a byte stream. Each stream copy takes one source. End of input does not show that the producer succeeded, and an output descriptor can hold partial bytes after a failure.",
+    override_usage = "syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]"
 )]
 #[command(group(clap::ArgGroup::new("pruning").args(["prune", "prune_before"]).multiple(true)))]
 struct NativeCopyCommand {
@@ -2014,7 +2018,7 @@ fn validate_native_copy_argument_order(matches: &clap::ArgMatches) -> Result<()>
     name = "syq map",
     version,
     about = "Print source-to-destination mappings as NDJSON.\n\nScan local, SSH, or S3 sources and write one JSON object per line for later cp --mapping.\n--as changes placement relative to that copy's destination directory.\nNamed sources must be relative paths (-C sets where they start).\n--srcs-in must be the only selector; --as requires one named object.\nNames must be valid UTF-8. No destination is contacted.",
-    before_help = "Examples:\n  syq map --srcs-in photos\n  syq map photos --as archive/photos > mapping.ndjson\n  syq cp --mapping mapping.ndjson --into backup",
+    before_help = "Examples:\n  syq map --srcs-in photos > photos.ndjson\n  syq cp --mapping photos.ndjson -C photos --into archive\n  syq diff photos archive --compare hash",
     long_about = "Print source-to-destination mappings as NDJSON.\n\nScan local, SSH, or S3 sources for a later cp --mapping, without contacting a destination. Named sources must be relative paths; -C or --root sets where they start. --srcs-in must be the only selector; --as requires one named object and sets its destination path.\n\nEach line has src and dst paths, plus the optional fields that --include selects. kind adds a type check when the mapping is copied; a copy between buckets plans from size and s3_last_modified, and other copies ignore sizes and timestamps. Names must be valid UTF-8. Attach option values that begin with `-` with `=`, for example --src-dir=-.",
     override_usage = "syq map [OPTIONS] PATH...\n       syq map [OPTIONS] --srcs-in DIR"
 )]
@@ -2178,12 +2182,7 @@ fn parse_native(argv: &[OsString], interface: Interface) -> Result<Args> {
     }
 }
 
-/// Clap normally treats option-looking tokens as new options, but deliberately
-/// treats a lone `-` as an ordinary detached value. Keep native path and
-/// pattern arguments consistent: a hyphen-prefixed value uses the attached
-/// `--option=value` spelling. `--mapping -` remains the conventional stdin
-/// spelling and is intentionally not in this list.
-fn reject_detached_dash_native_values(argv: &[OsString]) -> Result<()> {
+fn attached_value_option(option: &[u8]) -> bool {
     const ATTACHED_VALUE_OPTIONS: &[&[u8]] = &[
         b"-C",
         b"--cwd",
@@ -2194,11 +2193,17 @@ fn reject_detached_dash_native_values(argv: &[OsString]) -> Result<()> {
         b"--pscope",
         b"--syq-path",
     ];
-    let attached_value_option = |option: &[u8]| {
-        ATTACHED_VALUE_OPTIONS.contains(&option)
-            || source_selector_option(option)
-            || placement_option_name(option)
-    };
+    ATTACHED_VALUE_OPTIONS.contains(&option)
+        || source_selector_option(option)
+        || placement_option_name(option)
+}
+
+/// Clap normally treats option-looking tokens as new options, but deliberately
+/// treats a lone `-` as an ordinary detached value. Keep native path and
+/// pattern arguments consistent: a hyphen-prefixed value uses the attached
+/// `--option=value` spelling. `--mapping -` remains the conventional stdin
+/// spelling and is intentionally not in this list.
+fn reject_detached_dash_native_values(argv: &[OsString]) -> Result<()> {
     let variadic_value_options = || {
         SOURCE_SELECTORS
             .iter()
@@ -2237,6 +2242,9 @@ fn reject_detached_dash_native_values(argv: &[OsString]) -> Result<()> {
 
 fn reject_detached_dash(option: &[u8]) -> Result<()> {
     let option = String::from_utf8_lossy(option);
+    if option == "--results" {
+        bail!("{}", diagnostics::RESULTS_HINT);
+    }
     let attached = if option == "-C" {
         "--cwd=-".to_string()
     } else {
@@ -2793,8 +2801,9 @@ fn take_storage_path(endpoint: &mut Option<String>) -> Result<Option<String>> {
 
 /// `--from PREFIX://BUCKET/PATH` is `--from PREFIX://BUCKET --srcs-in PATH`
 /// without source operands, and `-C PATH` with them; `--to
-/// PREFIX://BUCKET/PATH` is `--to PREFIX://BUCKET --into PATH`.
-fn apply_copy_storage_paths(copy: &mut NativeCopyFields) -> Result<()> {
+/// PREFIX://BUCKET/PATH` is `--to PREFIX://BUCKET --into PATH`. Report
+/// whether the destination came from the URL for the prefix hint.
+fn apply_copy_storage_paths(copy: &mut NativeCopyFields) -> Result<bool> {
     let other_operands = copy.mapping.is_some() || copy.src_fd.is_some();
     apply_source_storage_path(
         &mut copy.selection.from,
@@ -2814,8 +2823,9 @@ fn apply_copy_storage_paths(copy: &mut NativeCopyFields) -> Result<()> {
             );
         }
         copy.into = Some(path.into());
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// `--from PREFIX://BUCKET/PATH` is `--from PREFIX://BUCKET --srcs-in PATH`
@@ -2873,49 +2883,20 @@ fn parse_native_copy(argv: &[OsString]) -> Result<Args> {
 }
 
 fn parse_native_copy_with(argv: &[OsString], sources: SourceProbe) -> Result<Args> {
-    parse_native_copy_with_env(argv, sources, &|name| std::env::var_os(name))
+    parse_native_copy_with_env("cp", argv, sources, &|name| std::env::var_os(name))
 }
 
 fn parse_native_copy_with_env(
+    verb: &str,
     argv: &[OsString],
     sources: SourceProbe,
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<Args> {
-    let mut full_argv = vec![OsString::from("syq cp")];
-    full_argv.extend_from_slice(argv);
     let mut command = crate::help::filesystem(NativeCopyCommand::command());
-    // Usage errors return clap errors instead of exiting: the receiving machine
-    // parses a server's copy command to check an approval request. The
-    // command-line entry point exits with clap's formatting and status.
-    let matches = command.try_get_matches_from_mut(full_argv).map_err(|error| {
-        // Use the parser's classification, so a filename or an option value
-        // that happens to spell an unsupported flag remains an ordinary operand.
-        if error.kind() == clap::error::ErrorKind::UnknownArgument {
-            if let Some(clap::error::ContextValue::String(argument)) =
-                error.get(clap::error::ContextKind::InvalidArg)
-            {
-                let message = match argument.as_str() {
-                    "--hash" => Some("use --compare hash to compare existing files by BLAKE3"),
-                    "--only-new" => Some("--only-new is not a syq cp option; use --if-exists=keep to leave existing files unchanged"),
-                    "--skip-newer" => Some("--skip-newer is not a syq cp option; use --if-exists=update-if-older to keep newer destination files"),
-                    "--preserve" if argv.iter().any(|arg| arg == "--preserve=-mtime")
-                        || argv.windows(2).any(|args| args[0] == "--preserve" && args[1] == "-mtime") =>
-                        Some("--preserve=-mtime is not a syq cp option; creating or updating file contents sets the source timestamp and cannot be disabled"),
-                    "--preserve" => Some("--preserve is not a syq cp option; use --copy-metadata to select source metadata to apply, including on unchanged files"),
-                    "--tcp-plain" => Some("--tcp-plain is not a syq cp option; use --no-tcp-encryption for unencrypted TCP data connections on trusted networks"),
-                    "--receiver-receipt" => Some("--receiver-receipt is not a syq cp option; per-file hashes are no longer reported. Copies through an enrolled receiver always check the destination's own reports, and --results FILE saves them"),
-                    _ => None,
-                };
-                if let Some(message) = message {
-                    return command.error(error.kind(), message);
-                }
-            }
-        }
-        error
-    })?;
+    let matches = diagnostics::parse(&mut command, argv)?;
     validate_native_copy_argument_order(&matches)?;
     let mut parsed = NativeCopyCommand::from_arg_matches(&matches)?;
-    apply_copy_storage_paths(&mut parsed.copy)?;
+    let implicit_storage_prefix = apply_copy_storage_paths(&mut parsed.copy)?;
     if let Some(url) = http_source_url(&parsed.copy)? {
         return parse_http_copy(parsed, &matches, url);
     }
@@ -3008,6 +2989,10 @@ fn parse_native_copy_with_env(
     let results = copy.results_output.results.take();
     let results_fd = copy.results_output.results_fd.take();
     validate_native_results_fd(results_fd)?;
+    let source_endpoint = || {
+        parse_native_endpoint(copy.selection.from.as_deref())
+            .map_err(|error| diagnostics::endpoint(error, copy.selection.from.as_deref(), true))
+    };
     let mut locations = if mapping.is_some() {
         let has_selectors = copy
             .selection
@@ -3018,7 +3003,7 @@ fn parse_native_copy_with_env(
         if has_selectors {
             bail!("--mapping replaces source selectors; do not combine them");
         }
-        let endpoint = parse_native_endpoint(copy.selection.from.as_deref())?;
+        let endpoint = source_endpoint()?;
         // The manifest is the selection; its entries resolve against this root.
         vec![Location::native(
             endpoint,
@@ -3026,7 +3011,8 @@ fn parse_native_copy_with_env(
             SourceSelection::Contents,
         )]
     } else {
-        lower_native_selection(&copy.selection, &matches)?
+        let endpoint = source_endpoint()?;
+        lower_native_sources(&copy.selection.source, &matches, endpoint, verb)?
     };
 
     if s3_options
@@ -3051,20 +3037,22 @@ fn parse_native_copy_with_env(
         Some((path, placement, existence)) => (Some(path), placement, existence),
         None if prune || prune_before => bail!(
             "{} requires an explicit placement, such as --into DIR",
-            if prune_before { "--prune-before" } else { "--prune" }
+            if prune_before {
+                "--prune-before"
+            } else {
+                "--prune"
+            }
         ),
         None if copy.to.is_some() || copy.selection.from.is_some() || s3_options.is_some() => {
             (Some(OsString::from(".")), Placement::Into, Existence::Any)
         }
-        None => bail!(
-            "local-only syq cp requires one of --into, --into-new, --into-existing, --as, --as-new, or --as-existing"
-        ),
+        None => return Err(diagnostics::placement(verb, argv, &locations)),
     };
     if placement == Placement::As && mapping.is_some() {
         bail!("--as conflicts with --mapping: each entry's dst is its own --as");
     }
     if placement == Placement::As && (locations.len() != 1 || locations[0].copies_contents()) {
-        bail!("--as, --as-new, and --as-existing require exactly one ordinary source object");
+        bail!("--as names one file or directory. Use --into DIR for multiple sources or the contents selected by --srcs-in");
     }
     if placement == Placement::Into {
         for source in locations.iter().filter(|source| !source.copies_contents()) {
@@ -3087,7 +3075,8 @@ fn parse_native_copy_with_env(
         None => None,
     };
     let target = target.expect("copy placement parsed with a target");
-    let target_endpoint = parse_native_endpoint(copy.to.as_deref())?;
+    let target_endpoint = parse_native_endpoint(copy.to.as_deref())
+        .map_err(|error| diagnostics::endpoint(error, copy.to.as_deref(), false))?;
     locations.push(Location::native(
         target_endpoint,
         target,
@@ -3124,6 +3113,7 @@ fn parse_native_copy_with_env(
     }
     args.output.results = results.map(OsStringExt::into_vec);
     args.output.results_fd = results_fd;
+    args.output.implicit_storage_prefix = implicit_storage_prefix;
     args.output.suppress_summary = copy.suppress_summary;
     args.output.relay_results = copy.relay_results;
     let compare_contents = copy.compare_contents;
@@ -3221,10 +3211,8 @@ fn parse_native_copy_with_env(
 }
 
 fn parse_native_map(argv: &[OsString]) -> Result<Args> {
-    let mut full_argv = vec![OsString::from("syq map")];
-    full_argv.extend_from_slice(argv);
-    let matches = crate::help::filesystem(NativeMapCommand::command())
-        .try_get_matches_from(full_argv)
+    let mut command = crate::help::filesystem(NativeMapCommand::command());
+    let matches = diagnostics::parse(&mut command, argv)
         .unwrap_or_else(|error| crate::output::exit_with(error));
     let mut parsed = NativeMapCommand::from_arg_matches(&matches)?;
     apply_source_storage_path(&mut parsed.from, &mut parsed.source, false)?;
@@ -3265,7 +3253,7 @@ fn parse_native_map(argv: &[OsString]) -> Result<Args> {
     {
         bail!("s3_last_modified requires an S3 source");
     }
-    let mut locations = lower_native_sources(&parsed.source, &matches, endpoint)?;
+    let mut locations = lower_native_sources(&parsed.source, &matches, endpoint, "map")?;
     for source in &mut locations {
         if source.selection != SourceSelection::Contents
             && (source.path.starts_with(b"/")
@@ -3290,7 +3278,9 @@ fn parse_native_map(argv: &[OsString]) -> Result<Args> {
     let (placement, target) = match parsed.r#as {
         Some(target) => {
             if locations.len() != 1 || locations[0].copies_contents() {
-                bail!("--as requires exactly one ordinary source object");
+                bail!(
+                    "--as names one file or directory. Omit --as for multiple sources or --srcs-in"
+                );
             }
             let target = trim_native_trailing_slashes(target.into_vec());
             if target.is_empty() {
@@ -3335,10 +3325,10 @@ fn parse_native_map(argv: &[OsString]) -> Result<Args> {
     Ok(args)
 }
 
-const FIND_ABOUT: &str = "List files and directories, locally, over SSH, or in S3.\n\nWithout PATH, list everything beneath the current directory (-C sets another),\nor beneath the bucket's root on S3. A directory PATH lists what it holds; any\nother PATH lists itself. Paths print relative to the base, starting with PATH.";
-const FIND_LONG_ABOUT: &str = "List files and directories, locally, over SSH, or in S3.\n\nWithout PATH, list everything beneath the current directory (-C or --root sets another), or beneath the bucket's root on S3 (-C sets a key prefix there). A directory PATH lists what it holds, not the directory itself; any other PATH lists only itself. Each path prints relative to the base, starting with PATH as given, and directories print without a trailing slash. Symlinks inside directories are listed, never followed.\n\n--where filters every entry, directories included; fields can be named without src., as in size > 1MiB. On S3, a path glob condition joined to the rest with and narrows the listing requests; path, name, extension, size, s3_last_modified, etag and storage_class come from the listing. Stored metadata and tags are read only as needed.\n\nOn a terminal, plain and --long output escape control characters in names and link targets. Use --null for exact paths in scripts.\n\nWithout --sort, output streams as entries are found, in no particular order between directories on S3. A nonzero exit status means the listing is incomplete. Attach option values that begin with `-` with `=`, for example --ignore=-x.";
+const FIND_ABOUT: &str = "List files and directories, locally, over SSH, or in S3.\nUse src.FIELD in both find and cp. The copy keeps directories even when\n--where selects only files.\n\nWithout PATH, list everything beneath the current directory (-C sets another),\nor beneath the bucket's root on S3. A directory PATH lists what it holds; any\nother PATH lists itself. Paths print relative to the base, starting with PATH.";
+const FIND_LONG_ABOUT: &str = "List files and directories, locally, over SSH, or in S3.\n\nWithout PATH, list everything beneath the current directory (-C or --root sets another), or beneath the bucket's root on S3 (-C sets a key prefix there). A directory PATH lists what it holds, not the directory itself; any other PATH lists only itself. Each path prints relative to the base, starting with PATH as given, and directories print without a trailing slash. Symlinks inside directories are listed, never followed.\n\n--where filters every entry, directories included; fields can be named without src., as in size > 1MiB. Use src.FIELD to share an expression with cp, which keeps directories even when --where selects only files. On S3, a path glob condition joined to the rest with and narrows the listing requests; path, name, extension, size, s3_last_modified, etag and storage_class come from the listing. Stored metadata and tags are read only as needed.\n\nOn a terminal, plain and --long output escape control characters in names and link targets. Use --null for exact paths in scripts.\n\nWithout --sort, output streams as entries are found, in no particular order between directories on S3. A nonzero exit status means the listing is incomplete. Attach option values that begin with `-` with `=`, for example --ignore=-x.";
 const LS_ABOUT: &str = "List the entries directly in a directory: syq find --depth 1.\n\nWithout PATH, list the current directory (-C sets another), or the bucket's\nroot on S3. A directory PATH lists what it holds; any other PATH lists itself.";
-const LS_LONG_ABOUT: &str = "List the entries directly in a directory, locally, over SSH, or in S3. syq ls is syq find with --depth 1; --depth N lists N levels instead, and every other option works as in syq find.\n\nWithout PATH, list the current directory (-C or --root sets another), or the bucket's root on S3 (-C sets a key prefix there). A directory PATH lists what it holds; any other PATH lists only itself. Directories print without a trailing slash.\n\nOn a terminal, plain and --long output escape control characters in names and link targets. Use --null for exact paths in scripts.\n\nAttach option values that begin with `-` with `=`, for example --ignore=-x.";
+const LS_LONG_ABOUT: &str = "List the entries directly in a directory, locally, over SSH, or in S3. syq ls is syq find with --depth 1; --depth N lists N levels instead, and every other option works as in syq find.\n\nWithout PATH, list the current directory (-C or --root sets another), or the bucket's root on S3 (-C sets a key prefix there). A directory PATH lists what it holds; any other PATH lists only itself. Directories print without a trailing slash. Use --on s3://bucket/logs to list a prefix (possibly empty), or --on s3://bucket logs to look up that path.\n\nOn a terminal, plain and --long output escape control characters in names and link targets. Use --null for exact paths in scripts.\n\nAttach option values that begin with `-` with `=`, for example --ignore=-x.";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -3346,7 +3336,7 @@ const LS_LONG_ABOUT: &str = "List the entries directly in a directory, locally, 
     version,
     about = FIND_ABOUT,
     long_about = FIND_LONG_ABOUT,
-    before_help = "Examples:\n  syq find src --where 'extension = \"rs\" and size > 10KiB'\n  syq find --on nas /backup --depth 2 --long\n  syq find --on s3://bucket logs --where 'path glob \"logs/2026-*/*.json\"'",
+    before_help = "Examples:\n  syq find project --where 'src.extension = \"txt\"'\n  syq cp project --where 'src.extension = \"txt\"' --into texts\n  syq find project --where 'size > 10KiB'\n  syq find --on nas /backup --depth 2 --long\n  syq find --on s3://bucket logs --where 'path glob \"logs/2026-*/*.json\"'",
     override_usage = "syq find [OPTIONS] [PATH]..."
 )]
 struct NativeFindCommand {
@@ -3437,7 +3427,7 @@ fn find_command(ls: bool) -> clap::Command {
             .about(LS_ABOUT)
             .long_about(LS_LONG_ABOUT)
             .before_help(
-                "Examples:\n  syq ls\n  syq ls --long photos\n  syq ls --on s3://bucket logs/2026",
+                "Examples:\n  syq ls -l backup/project\n  syq ls --on nas backup/project\n  syq ls --on s3://bucket logs/2026\n\nDotfiles are included. Use syq ls -l for types, readable sizes and UTC times.\n-h shows help.",
             )
             .override_usage("syq ls [OPTIONS] [PATH]...")
             .mut_arg("depth", |arg| {
@@ -3451,9 +3441,7 @@ fn find_command(ls: bool) -> clap::Command {
 
 fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
     reject_detached_dash_native_values(argv)?;
-    let name = if ls { "syq ls" } else { "syq find" };
-    let matches = find_command(ls)
-        .try_get_matches_from(std::iter::once(OsString::from(name)).chain(argv.iter().cloned()))
+    let matches = diagnostics::parse(&mut find_command(ls), argv)
         .unwrap_or_else(|error| crate::output::exit_with(error));
     let mut parsed = NativeFindCommand::from_arg_matches(&matches)?;
     apply_base_storage_path(
@@ -3586,10 +3574,8 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
 }
 
 fn parse_native_rm(argv: &[OsString]) -> Result<Args> {
-    let mut full_argv = vec![OsString::from("syq rm")];
-    full_argv.extend_from_slice(argv);
-    let matches =
-        crate::help::filesystem(NativeRmCommand::command()).try_get_matches_from(full_argv)?;
+    let mut command = crate::help::filesystem(NativeRmCommand::command());
+    let matches = diagnostics::parse(&mut command, argv)?;
     let mut parsed = NativeRmCommand::from_arg_matches(&matches)?;
     apply_base_storage_path(
         &mut parsed.selection.from,
@@ -3605,7 +3591,7 @@ fn parse_native_rm(argv: &[OsString]) -> Result<Args> {
     };
     let ordered = ordered_native_selectors(&parsed.selection.source, &matches, named);
     if ordered.is_empty() {
-        bail!("syq rm needs at least one source selector");
+        bail!("choose a path to remove. Preview a file with syq rm -nv report.txt or a directory tree with syq rm -nv --src-dir project");
     }
     let s3_endpoint = parsed
         .selection
@@ -3705,22 +3691,19 @@ fn validate_native_results_fd(results_fd: Option<i32>) -> Result<()> {
     Ok(())
 }
 
-fn lower_native_selection(
-    parsed: &NativeSelectionArgs,
-    matches: &clap::ArgMatches,
-) -> Result<Vec<Location>> {
-    let endpoint = parse_native_endpoint(parsed.from.as_deref())?;
-    lower_native_sources(&parsed.source, matches, endpoint)
-}
-
 fn lower_native_sources(
     parsed: &NativeSourceArgs,
     matches: &clap::ArgMatches,
     endpoint: Option<NativeEndpoint>,
+    verb: &str,
 ) -> Result<Vec<Location>> {
     let ordered = ordered_native_selectors(parsed, matches, SourceSelection::NamedNoFollow);
     if ordered.is_empty() {
-        bail!("native operations need at least one source selector");
+        if verb == "map" {
+            bail!("choose what to map. Try syq map --srcs-in photos");
+        }
+        let action = if verb == "mv" { "move" } else { "copy" };
+        bail!("choose a file or directory to {action}. Preview with syq {verb} project --into backup -nv");
     }
     lower_native_selectors(ordered, endpoint, parsed.root.is_some(), false)
 }

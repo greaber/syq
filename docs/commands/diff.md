@@ -6,9 +6,23 @@ local unless you give its endpoint. Use `--follow` to resolve symlinks in
 the paths you give; symlinks found inside a tree are compared by target.
 Restricted helper endpoints reject listing.
 
+To check a local copy made with `syq cp project --into backup`, use the
+same placement. This reads the files in `project` and `backup/project`
+to check contents even when size and modification time match.
+
 ```sh
-syq diff photos backup/photos
+syq diff project --into backup --compare hash
+```
+
+To compare a server directory with a bucket prefix, name both endpoints.
+
+```sh
 syq diff --from nas -C /archive --srcs-in photos --to s3://backup --into photos
+```
+
+To check current object bytes in two buckets, request a fresh hash.
+
+```sh
 syq diff --from aws://original/logs --to r2://archive/logs --compare blake3,rehash
 ```
 
@@ -30,12 +44,14 @@ stored metadata onto changed objects. See
 
 Use `--where` with the same `src.` fields as `syq cp` to select files on each
 side. Each difference prints `only-left`, `only-right`, `modified`, or
-`kind-changed` and a relative path, where `.` stands for the path you gave
-itself. `--json` writes one JSON object per line, with the path tagged as
-UTF-8 or base64. Exit status **0** means identical, **1** means different,
-and **2** means the comparison failed. Read the exit status even if some
-output arrived. On S3, the comparison fails when a key names both a file and
-a directory.
+`kind-changed` and a relative path. For two single files, `.` means the
+files themselves. `--json` writes one JSON object per line, with the path
+tagged as UTF-8 or base64.
+
+On a match, syq prints nothing. Exit status **0** means the selected
+comparison found no differences, **1** means different, and **2** means
+the comparison failed. Check the status even if some output arrived. On S3,
+the comparison fails when a key names both a file and a directory.
 
 <!-- CLI: diff -->
 ```text

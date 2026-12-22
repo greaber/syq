@@ -279,7 +279,7 @@ pub(super) struct Refusals {
 
 impl Refusals {
     /// Count the outcome of one object, which has been reported.
-    pub(super) fn answered(&self, result: &Result<Option<u64>>) -> Result<()> {
+    pub(super) fn answered(&self, result: &Result<Outcome>) -> Result<()> {
         match result {
             Ok(_) => self.accepted.store(true, Relaxed),
             Err(error) if refused(error) && !self.accepted.load(Relaxed) => {

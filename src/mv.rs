@@ -1056,6 +1056,9 @@ fn run_children(argv: &[OsString], request: &Request) -> Result<i32> {
         if let Some(code) = copy(argv, request)? {
             return Ok(code);
         }
+        if !request.copy.quiet {
+            crate::output::human_stdout!("syq mv: source removal after a successful copy");
+        }
         let status = removal(request, None)?.wait()?;
         return Ok(status.code().unwrap_or(1));
     }

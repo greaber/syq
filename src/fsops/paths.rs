@@ -20,6 +20,22 @@ pub fn path_bytes(p: &Path) -> PathBytes {
     p.as_os_str().as_bytes().to_vec()
 }
 
+pub(crate) fn source_base_label(base: Option<&[u8]>, confined: bool) -> String {
+    let Some(base) = base else {
+        return "current directory".into();
+    };
+    let option = if confined { "--root" } else { "--cwd" };
+    format!("{option} {}", crate::output::display_name(base))
+}
+
+/// Show the selector as typed (including `~`), with its base if relative.
+pub(crate) fn source_path_label(base: Option<&[u8]>, path: &[u8], resolved: &Path) -> String {
+    if let Some(base) = base.filter(|_| resolved.is_relative()) {
+        return crate::output::display_name(&join(base, path)).into_owned();
+    }
+    crate::output::display_name(path).into_owned()
+}
+
 pub fn join(root: &[u8], rel: &[u8]) -> PathBytes {
     if rel.is_empty() {
         return root.to_vec();

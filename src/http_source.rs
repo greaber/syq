@@ -1,6 +1,11 @@
 //! Download one HTTP resource into a staged local file.
 use crate::process::signals;
-use crate::{cli::Args, descriptor_copy::StreamPlacement};
+use crate::{
+    cli::Args,
+    descriptor_copy::{StreamPlacement, StreamWrite},
+    output::display_name,
+    progress::human,
+};
 use anyhow::{bail, ensure, Context, Result};
 use http::{header, HeaderName, HeaderValue, Response, StatusCode};
 use std::sync::{
@@ -15,6 +20,21 @@ pub(crate) struct Plan {
     pub url: Url,
     pub destination: Vec<u8>,
     pub placement: StreamPlacement,
+}
+
+impl Plan {
+    /// Use only the resolved local name. The original and redirected URLs
+    /// can both contain signed queries.
+    fn destination_name(&self) -> String {
+        let mut path = self.destination.clone();
+        if let Some(name) = &self.placement.name {
+            if !path.ends_with(b"/") {
+                path.push(b'/');
+            }
+            path.extend_from_slice(name);
+        }
+        display_name(&path).into_owned()
+    }
 }
 
 pub(crate) fn validate(url: &Url) -> Result<()> {
@@ -219,14 +239,36 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
             );
             Ok(bytes)
         },
-    )?;
+    )
+    .with_context(|| format!("HTTP download to {}", plan.destination_name()))?;
     if !args.quiet {
-        if let Some(bytes) = copied {
-            crate::output::diagnostic!("Downloaded {bytes} bytes");
-        } else if args.dry_run {
-            crate::output::diagnostic!("HTTP download preview complete");
-        } else {
-            crate::output::diagnostic!("Skipped HTTP download under the destination policy");
+        let destination = plan.destination_name();
+        match copied {
+            StreamWrite::Written(bytes) => {
+                crate::output::diagnostic!("Downloaded {} → {destination}", human(bytes));
+            }
+            StreamWrite::Preview => {
+                let plan = match length {
+                    Some(bytes) => format!("Would download {} → {destination}", human(bytes)),
+                    None => format!("Would download → {destination} · size unknown"),
+                };
+                crate::output::diagnostic!("{plan} · write access not tested");
+            }
+            StreamWrite::Skipped => {
+                let reason = if args.ignore_existing {
+                    "destination already exists"
+                } else if args.existing {
+                    "destination missing"
+                } else {
+                    "destination is newer"
+                };
+                let action = if args.dry_run {
+                    "Would skip"
+                } else {
+                    "Skipped"
+                };
+                crate::output::diagnostic!("{action} {destination} · {reason}");
+            }
         }
     }
     Ok(0)

@@ -132,7 +132,7 @@ def main():
             run("syq", "receiver", "revoke", enrollment)
         with running(command("dry", ("--dry-run",))) as (process, output):
             text = finish(process, output, success=False)
-        assert "a dry run does not set up restricted copying on syq@destination" in text, text
+        assert "Restricted copying is not set up for syq@destination" in text, text
         assert pending() == [] and enrollments() == []
 
         print("case: source access requires separate approval despite automatic receiving", flush=True)

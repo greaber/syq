@@ -160,6 +160,42 @@ fn records(output: &Output) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn s3_mixed_matches_describe_directory_and_link_checks_separately() {
+    let temp = test_support::tempdir().unwrap();
+    let server = MapServer::new("ok");
+    std::fs::create_dir(temp.path().join("empty")).unwrap();
+    std::os::unix::fs::symlink("data", temp.path().join("link")).unwrap();
+    let output = server
+        .command(
+            temp.path(),
+            &[
+                "cp",
+                "--from",
+                "s3://bucket",
+                "--srcs-in",
+                "prefix",
+                "--ignore",
+                "nested/**",
+                "--into",
+                ".",
+                "--compare=hash",
+                "-nv",
+            ],
+        )
+        .current_dir(temp.path())
+        .capture_output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("skip ./empty · directory exists"), "{text}");
+    assert!(text.contains("skip ./link · same symlink target"), "{text}");
+    assert!(
+        text.contains("2 matched · hash comparison policy"),
+        "{text}"
+    );
+}
+
+#[test]
 fn s3_map_default_round_trip_uses_only_listing_and_selector_head() {
     let temp = test_support::tempdir().unwrap();
     let server = MapServer::new("ok");

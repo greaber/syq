@@ -379,7 +379,7 @@ fn a_rerun_copies_nothing_and_asks_only_about_keys_it_finds() {
             .any(|request| request.method == "HEAD" && request.key == "tree/new"),
         "{log:?}"
     );
-    assert!(output_text(&second).contains("0 deletions planned"));
+    assert!(output_text(&second).contains("No deletions planned"));
 }
 
 /// What two copies of one command leave behind and report.
@@ -835,7 +835,7 @@ fn keys_out_of_order_behind_a_token_fall_back_without_losing_or_pruning_any() {
                 assert!(
                     copied
                         .text()
-                        .contains("1 deletions planned, 1 would be removed"),
+                        .contains("1 deletion planned after a successful copy"),
                     "{name}: {}",
                     copied.text()
                 );
@@ -860,7 +860,7 @@ fn keys_out_of_order_behind_a_token_fall_back_without_losing_or_pruning_any() {
             }
             if options.contains(&"--prune") {
                 assert!(
-                    copied.text().contains("1 deletions planned, 1 removed"),
+                    copied.text().contains("1 deletion planned, 1 removed"),
                     "{name}: {}",
                     copied.text()
                 );
@@ -1038,7 +1038,7 @@ fn a_documented_order_is_listed_in_ranges_ahead_of_the_copy() {
         let copied = copy.run();
         assert!(copied.output.status.success(), "{}", copied.text());
         assert!(
-            copied.text().contains("Would copy 12000 files"),
+            copied.text().contains("Would copy 12,000 objects"),
             "{}",
             copied.text()
         );
@@ -1046,7 +1046,7 @@ fn a_documented_order_is_listed_in_ranges_ahead_of_the_copy() {
             assert!(
                 copied
                     .text()
-                    .contains("1 deletions planned, 1 would be removed"),
+                    .contains("1 deletion planned after a successful copy"),
                 "{}",
                 copied.text()
             );
@@ -1198,7 +1198,9 @@ fn a_listing_out_of_order_after_copies_began_stops_the_copy() {
         written.sort_unstable();
         assert_eq!(written, ["tree/b", "tree/c"], "{options:?}");
         assert!(
-            copied.text().contains("Copied 2 files") && copied.text().contains("0 unchanged"),
+            copied.text().contains("Copied 2 objects")
+                && copied.text().contains("Copy incomplete")
+                && !copied.text().contains("matched"),
             "{options:?}: {}",
             copied.text()
         );
@@ -1367,7 +1369,7 @@ fn an_ignored_directory_marker_keeps_the_file_of_its_path() {
     assert!(
         copied
             .text()
-            .contains("1 deletions planned, 1 would be removed"),
+            .contains("1 deletion planned after a successful copy"),
         "{}",
         copied.text()
     );
@@ -1391,11 +1393,12 @@ fn a_pruning_copy_of_one_object_asks_about_it() {
     // dry run then takes a symlink for a file. One planned object is asked
     // about, even when filters removed sibling keys, matching list-first.
     let source: &[Seed<'_>] = &[("data", "tree/link", b"target", LINK)];
-    let options = [&DIRECTORY[..], &["--prune", "--dry-run"]].concat();
+    let options = [&DIRECTORY[..], &["--prune", "--dry-run", "-v"]].concat();
     let copied = both("one symlink", source, &[], &options, &|_, _| {});
     assert!(copied.output.status.success(), "{}", copied.text());
     assert!(
-        copied.text().contains("Would copy 0 files"),
+        copied.text().contains("Would copy 1 object (6 B)")
+            && copied.text().contains("tree/link · symlink"),
         "{}",
         copied.text()
     );
@@ -1406,7 +1409,7 @@ fn a_pruning_copy_of_one_object_asks_about_it() {
     ];
     let filtered_opts = [
         &DIRECTORY[..],
-        &["--ignore", "*.tmp", "--prune", "--dry-run"],
+        &["--ignore", "*.tmp", "--prune", "--dry-run", "-v"],
     ]
     .concat();
     let copied = both(
@@ -1418,7 +1421,8 @@ fn a_pruning_copy_of_one_object_asks_about_it() {
     );
     assert!(copied.output.status.success(), "{}", copied.text());
     assert!(
-        copied.text().contains("Would copy 0 files"),
+        copied.text().contains("Would copy 1 object (6 B)")
+            && copied.text().contains("tree/link · symlink"),
         "{}",
         copied.text()
     );
@@ -1441,7 +1445,7 @@ fn non_pruning_destination_inversion_falls_back_or_stops() {
         .collect();
 
     // Before previews begin: falls back cleanly to list-first with a warning
-    // and exact counts (0 to copy, 142 unchanged).
+    // and exact counts (0 to copy, 142 matched).
     let early: &dyn Fn(&Store, &Store) = &|_, destination| {
         let mut faults = destination.faults.lock().unwrap();
         faults.page_size = Some(70);
@@ -1458,12 +1462,8 @@ fn non_pruning_destination_inversion_falls_back_or_stops() {
         "{}",
         copied.text()
     );
-    assert!(
-        copied.text().contains("Would copy 0 files"),
-        "{}",
-        copied.text()
-    );
-    assert!(copied.text().contains("142 unchanged"), "{}", copied.text());
+    assert!(copied.text().contains("Up to date"), "{}", copied.text());
+    assert!(copied.text().contains("142 matched"), "{}", copied.text());
 
     // After previews begin: fails loudly instead of silently reporting wrong
     // counts with exit 0.
@@ -1542,7 +1542,7 @@ fn early_fallback_drops_abandoned_destination_listing_error() {
     assert!(
         copied
             .text()
-            .contains("1 deletions planned, 1 would be removed"),
+            .contains("1 deletion planned after a successful copy"),
         "{}",
         copied.text()
     );
@@ -1588,13 +1588,11 @@ fn misorder_restart_pages_unordered_sides_without_splitting() {
         copied.text()
     );
     assert!(
-        copied
-            .text()
-            .contains("0 deletions planned, 0 would be removed"),
+        copied.text().contains("No deletions planned"),
         "{}",
         copied.text()
     );
-    assert!(copied.text().contains("60 unchanged"), "{}", copied.text());
+    assert!(copied.text().contains("60 matched"), "{}", copied.text());
 
     // Healthy source (missing `tree/a/k00`) with unordered destination:
     // restart must page destination sequentially and still find `tree/a/k00`
@@ -1618,11 +1616,11 @@ fn misorder_restart_pages_unordered_sides_without_splitting() {
     assert!(
         copied
             .text()
-            .contains("1 deletions planned, 1 would be removed"),
+            .contains("1 deletion planned after a successful copy"),
         "{}",
         copied.text()
     );
-    assert!(copied.text().contains("59 unchanged"), "{}", copied.text());
+    assert!(copied.text().contains("59 matched"), "{}", copied.text());
 }
 
 #[path = "watermark.rs"]

@@ -3665,6 +3665,49 @@ fn native_coordinate_at_dst_reverses_the_remote_ssh_edge() {
 }
 
 #[test]
+fn missing_remote_sources_include_the_ssh_account_port_and_path() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    for (verb, option, args) in [
+        ("cp", "--from", &["--into", "out", "--dry-run"][..]),
+        ("map", "--from", &[][..]),
+        ("ls", "--on", &[][..]),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&t.0)
+            .args([verb, "--rsh"])
+            .arg(&ssh)
+            .args([
+                "--syq-path",
+                env!("CARGO_BIN_EXE_syq"),
+                option,
+                "alice@nas:2222",
+                "absent",
+            ])
+            .args(args)
+            .env_remove("SYQ_DEBUG")
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .run()
+            .unwrap();
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(1), "{verb}: {stderr}");
+        assert!(
+            stderr.contains("source on alice@nas:2222: ")
+                && stderr.contains("absent: No such file or directory"),
+            "{verb}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("inspect a path component"),
+            "{verb}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(!t.path("out").exists());
+    }
+}
+
+#[test]
 fn native_target_dry_run_labels_the_real_endpoints_and_ports() {
     let t = Tmp::new();
     let ssh = fake_ssh(&t);

@@ -58,10 +58,15 @@ use separate names and settings for different projects.
 
 ## Copy files to your laptop
 
-On the server:
+On the server, send `results` to your laptop.
 
 ```sh
 syq cp results --to @laptop
+```
+
+Or give a file an exact destination name on your laptop.
+
+```sh
 syq cp report.pdf --to @laptop --as reports/latest.pdf
 ```
 
@@ -75,13 +80,17 @@ Each copy waits for approval **on your laptop**. The prompt shows the server,
 what is copied where, and a warning for each option that lets the server do
 more than copy files, such as pruning or copying permissions. Choose
 **Allow once** or **Deny**. Approving a copy trusts the server to supply its
-contents. Requests expire after five minutes; if no prompt appears, approve in
-a terminal on your laptop:
+contents. Requests expire after five minutes. If no prompt appears, check
+the request and time remaining in a terminal on your laptop.
 
 ```sh
 syq persist receive pending
-syq persist receive approve REQUEST_ID
 ```
+
+Use the request ID to choose one action.
+
+- Approve once with `syq persist receive approve REQUEST_ID`.
+- Refuse with `syq persist receive deny REQUEST_ID`.
 
 <a id="unattended-copies"></a>
 <a id="skip-approval-for-downloads"></a>
@@ -116,6 +125,11 @@ On the server, name your laptop with `--from`:
 
 ```sh
 syq cp --from @laptop .kube --into .
+```
+
+Or fetch a single file under a new name.
+
+```sh
 syq cp --from @laptop notes/todo.md --as todo.md
 ```
 
