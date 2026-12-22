@@ -353,8 +353,10 @@ fn listings_and_comparisons_get_by_with_few_descriptors() {
         (find, 24, 0),
         (find, 256, 0),
         (find, 256, 240),
+        (find, 2048, 0),
         (diff, 64, 0),
         (diff, 256, 0),
+        (diff, 2048, 0),
     ] {
         for network in [false, true] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));

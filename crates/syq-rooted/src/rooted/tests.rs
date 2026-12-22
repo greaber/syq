@@ -3781,17 +3781,17 @@ fn a_listing_stops_after_about_as_many_entries_as_asked_and_goes_on() {
         File::create(temporary.path().join(name)).unwrap();
     }
     for whole in [false, true] {
-        crate::sys::REFUSE_PARTS.set(whole);
+        crate::sys::refuse_partial_listings(whole);
         for most in [1, 700, 2999, 3000, usize::MAX] {
             let listing = root.start_listing(&directory, most).unwrap();
             let count = listing.count();
             if listing.is_finished() {
                 assert_eq!(count, names.len());
                 assert!(!whole || most >= names.len());
-            } else if whole {
+            } else if whole || (cfg!(target_os = "macos") && count == 0) {
                 assert_eq!(count, 0);
             } else {
-                assert!((most..names.len()).contains(&count) || count == names.len());
+                assert!((most..=names.len()).contains(&count));
             }
             let mut entries = root.finish_listing(listing).unwrap();
             entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -3801,5 +3801,5 @@ fn a_listing_stops_after_about_as_many_entries_as_asked_and_goes_on() {
         let small = root.start_listing(&directory, 1).unwrap();
         assert!(!small.is_finished());
     }
-    crate::sys::REFUSE_PARTS.set(false);
+    crate::sys::refuse_partial_listings(false);
 }

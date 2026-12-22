@@ -453,8 +453,6 @@ struct Walk<'a, W> {
     policy: crate::expression::Policy,
     ignore: Option<Arc<ignore::gitignore::Gitignore>>,
     depth: Option<u32>,
-    /// Whether anything needs more of an entry than its path and type.
-    metadata: bool,
     read_link_targets: bool,
     skipped: usize,
     /// Pending `Children` that hold their directory open.
@@ -522,19 +520,15 @@ pub fn write_local(options: &Options, out: &mut impl Sink) -> Result<usize> {
     let mut policy =
         crate::expression::Policy::compile_listing(options.where_expression.as_deref())?;
     policy.now = options.expression_now;
-    let read_link_targets = matches!(options.format, Format::Long | Format::TerminalLong)
-        || policy.selection.is_some()
-        || options
-            .include
-            .as_ref()
-            .is_some_and(|fields| fields.contains(&Field::LinkTarget));
     let mut walk = Walk {
         out,
         matches: Matches::new(options, false),
-        metadata: read_link_targets
-            || options.format == Format::Json
-            || options.sort.is_some_and(Sort::reads_metadata),
-        read_link_targets,
+        read_link_targets: matches!(options.format, Format::Long | Format::TerminalLong)
+            || policy.selection.is_some()
+            || options
+                .include
+                .as_ref()
+                .is_some_and(|fields| fields.contains(&Field::LinkTarget)),
         policy,
         ignore: crate::scan::build_ignore(&options.ignore)?.map(Arc::new),
         depth: options.depth,
@@ -641,7 +635,6 @@ impl<W: Sink> Walk<'_, W> {
             root: selection.root.clone(),
             base: selection.relative.clone(),
             ignore: self.ignore.clone(),
-            metadata: self.metadata,
             link_targets: self.read_link_targets,
             depth: self.depth,
             place,

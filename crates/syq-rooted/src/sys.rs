@@ -295,10 +295,14 @@ pub(crate) fn directory_entries_up_to(
     Ok((entries.len() <= most).then_some(entries))
 }
 
-#[cfg(test)]
-std::thread_local! {
-    /// Behave as on a filesystem that `add_directory_entries` cannot read.
-    pub(crate) static REFUSE_PARTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+#[cfg(any(test, feature = "test-hooks"))]
+static REFUSE_PARTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Behave as on a filesystem that `add_directory_entries` cannot read, in
+/// every thread of this process.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn refuse_partial_listings(refuse: bool) {
+    REFUSE_PARTS.store(refuse, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Add entries of a directory to `entries` until there are about `most`.
@@ -310,8 +314,8 @@ pub(crate) fn add_directory_entries(
     most: usize,
     entries: &mut Vec<DirectoryEntry>,
 ) -> io::Result<Option<bool>> {
-    #[cfg(test)]
-    if REFUSE_PARTS.get() {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if REFUSE_PARTS.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(None);
     }
     let mut buffer = vec![0u8; DIRECTORY_READ_BUFFER];
@@ -365,8 +369,8 @@ pub(crate) fn add_directory_entries(
     most: usize,
     entries: &mut Vec<DirectoryEntry>,
 ) -> io::Result<Option<bool>> {
-    #[cfg(test)]
-    if REFUSE_PARTS.get() {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if REFUSE_PARTS.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(None);
     }
     let mut attr_list = libc::attrlist {

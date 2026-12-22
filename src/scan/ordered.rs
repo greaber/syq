@@ -80,7 +80,6 @@ pub(crate) fn walk(
         root: source.root,
         base: source.relative,
         ignore: build_ignore(patterns)?.map(Arc::new),
-        metadata: true,
         link_targets: true,
         depth: None,
         place,

@@ -1917,28 +1917,28 @@ impl Root {
     /// Every entry of the directory that `listing` was started for.
     pub fn finish_listing(&self, listing: Listing) -> Result<Vec<RootDirectoryEntry>> {
         let mut entries = listing.entries;
-        match listing.rest {
-            Rest::Nothing => {}
+        let directory = match listing.rest {
+            Rest::Nothing => return Ok(entries),
             Rest::Following(readable) => {
                 let mut rest = Vec::new();
                 let read = add_directory_entries(&readable, usize::MAX, &mut rest)
                     .context("read confined directory")?;
-                if read.is_none() {
-                    return self.read_open_directory_entries(&readable);
+                if read.is_some() {
+                    entries.extend(rest.into_iter().map(RootDirectoryEntry::from_sys));
+                    return Ok(entries);
                 }
-                entries.extend(rest.into_iter().map(RootDirectoryEntry::from_sys));
+                readable
             }
-            Rest::Everything(directory) => {
-                let readable = open_readable_directory_at(&directory, b".")
-                    .context("open readable confined directory")?;
-                let whole = directory_entries(readable).context("read confined directory")?;
-                entries = whole
-                    .into_iter()
-                    .map(RootDirectoryEntry::from_sys)
-                    .collect();
-            }
-        }
-        Ok(entries)
+            Rest::Everything(directory) => directory,
+        };
+        // Start over with what reads any directory.
+        drop(entries);
+        let readable = open_readable_directory_at(&directory, b".")
+            .context("open readable confined directory")?;
+        drop(directory);
+        let entries = directory_entries(readable).context("read confined directory")?;
+        let entries = entries.into_iter().map(RootDirectoryEntry::from_sys);
+        Ok(entries.collect())
     }
 
     /// Whether a retained directory has no entries, reading only as far as
