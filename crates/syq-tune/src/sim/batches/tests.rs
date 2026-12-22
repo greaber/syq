@@ -94,45 +94,70 @@ fn shared_capacity_does_not_scale_like_independent_delays() {
 }
 
 #[test]
-fn newly_available_read_slots_only_charge_for_work_left_waiting() {
+fn contention_counts_only_reads_still_waiting_at_the_midpoint() {
     let mut s = spec(4);
     s.write_us = 0;
     s.read_slots = 1;
     s.contention_pct = 100;
     let at = s.setup_us + s.read_us / 2;
-    // One file per worker. Three reads are queued when the pool expands.
+    // The first read reaches its midpoint as three more slots open.
     s.change = Some((at, 4));
     let all = run(&s, 1, 4, 4, None);
     assert_eq!(all.peak_read_queue, 3);
     assert_eq!(all.elapsed_us, at + s.read_us);
 
-    // Two enter together with one still waiting. Both pay one third extra.
+    // One stays queued through the first three midpoints. Each read pays
+    // one third extra. The final read runs without contention.
     s.change = Some((at, 3));
     let partial = run(&s, 1, 4, 4, None);
-    let together = at + s.read_us + s.read_us / 3;
-    assert_eq!(partial.p75_us, together);
-    assert_eq!(partial.elapsed_us, s.setup_us + 2 * s.read_us);
-    // The total also checks the earlier of the two admissions.
-    assert_eq!(
-        partial.busy_worker_us,
-        3 * s.read_us + 2 * (together - s.setup_us)
-    );
+    let cost = s.read_us + s.read_us / 3;
+    assert_eq!(partial.first_us, s.setup_us + cost);
+    assert_eq!(partial.p75_us, at + cost);
+    assert_eq!(partial.elapsed_us, s.setup_us + cost + s.read_us);
+    assert_eq!(partial.busy_worker_us, 4 * cost + 2 * s.read_us);
 }
 
 #[test]
-fn read_slots_released_at_the_same_instant_are_available_together() {
+fn synchronized_reads_pay_for_a_persistent_queue() {
     let mut s = spec(4);
     s.write_us = 0;
     s.read_slots = 2;
     s.contention_pct = 100;
-    // Two pairs of reads. Nothing waits once either pair starts.
-    let end = s.setup_us + 2 * s.read_us;
-    assert_eq!(run(&s, 1, 4, 4, None).elapsed_us, end);
+    // Two wait behind the first pair. Nobody waits behind the second pair.
+    let pairs = run(&s, 1, 4, 4, None);
+    assert_eq!(pairs.first_us, s.setup_us + 2 * s.read_us);
+    assert_eq!(pairs.elapsed_us, s.setup_us + 3 * s.read_us);
 
-    // One read completes at the same instant that two more slots open.
+    // The single read pays for three waiters. All three are admitted
+    // together when the first read finishes and capacity expands.
     s.read_slots = 1;
-    s.change = Some((s.setup_us + s.read_us, 3));
-    assert_eq!(run(&s, 1, 4, 4, None).elapsed_us, end);
+    s.change = Some((s.setup_us + 4 * s.read_us, 3));
+    let together = run(&s, 1, 4, 4, None);
+    assert_eq!(together.elapsed_us, s.setup_us + 5 * s.read_us);
+
+    let mut busy = spec(4096);
+    busy.read_slots = 32;
+    busy.contention_pct = 50;
+    let elapsed = |n| run(&busy, 4, n, 64, None).elapsed_us;
+    assert!(elapsed(64) > elapsed(32) * 14 / 10);
+}
+
+#[test]
+fn midpoint_keeps_odd_service_times_stalls_and_stragglers_separate() {
+    let mut s = spec(4);
+    s.read_slots = 4;
+    s.write_us = 0;
+    s.read_us += 1;
+    s.straggler_every = 1;
+    s.straggler_us = 45_000;
+    s.stalls = vec![(35_000, 36_555), (38_555, 39_555)];
+    let plain = run(&s, 1, 4, 4, None);
+    s.contention_pct = 100;
+    assert_eq!(run(&s, 1, 4, 4, None), plain);
+    assert_eq!(
+        plain.elapsed_us,
+        s.setup_us + s.read_us + s.straggler_us + 2555
+    );
 }
 
 #[test]
