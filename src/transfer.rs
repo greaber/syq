@@ -222,11 +222,12 @@ fn planned_ssh_channels(workers: usize, bytes: u64, step: u64) -> usize {
     limit - independent.min(limit.saturating_sub(2) as u64) as usize
 }
 
-/// The workers of an automatic update on a local network share one login up to
-/// this many bytes, and log in separately from there on. With only some of
-/// them on the shared login, updates of 32 to 40 MiB took up to 43% longer
+/// An automatic update on a local network shares one login below this size,
+/// if its plan is complete before its workers start. This is where the first
+/// separate login of any plan can come (`planned_ssh_channels`): with only
+/// some of the workers on the shared login, updates took up to 43% longer
 /// than with none.
-const SHARED_UPDATE_BYTES: u64 = 30 << 20;
+const NEARBY_UPDATE_BYTES: u64 = 24 << 20;
 
 /// An update this small shares one login on any link and with any options.
 const SMALL_UPDATE_BYTES: u64 = 512 << 10;
@@ -264,9 +265,6 @@ struct SshChannels {
     upload_login_attempted: AtomicBool,
     setup: std::sync::OnceLock<std::time::Duration>,
     step: std::sync::OnceLock<u64>,
-    /// An update shares the login with all of its workers or with none but
-    /// the first two (`SHARED_UPDATE_BYTES`).
-    update: AtomicBool,
     initial: std::sync::atomic::AtomicUsize,
     next_slot: std::sync::atomic::AtomicUsize,
     // The tuner can retire a worker and start its ID again. Only the
@@ -395,11 +393,7 @@ impl SshChannels {
         } else {
             slots
         };
-        let extra = if self.update.load(Relaxed) {
-            0
-        } else {
-            slots.saturating_sub(2)
-        };
+        let extra = slots.saturating_sub(2);
         let initial = self.initial.load(Relaxed).min(tune::START_SSH);
         id < initial.min(self.shared(progress) + extra)
     }
@@ -456,13 +450,6 @@ impl SshChannels {
             .load(Relaxed)
             .max(progress.bytes_total.load(Relaxed));
         let workers = self.initial.load(Relaxed).min(tune::START_SSH);
-        if self.update.load(Relaxed) {
-            return if bytes < SHARED_UPDATE_BYTES {
-                workers.max(1)
-            } else {
-                workers.clamp(1, 2)
-            };
-        }
         // With many short jobs the first login can carry several windows
         // of data while another login opens. Count up to 16 jobs per
         // starter, including those waiting for directory creation.
@@ -5870,9 +5857,8 @@ fn run_transfer(
     let streaming_checked_jobs = std::cell::Cell::new(0);
     let streaming_all_batched = std::cell::Cell::new(true);
     let streaming_replacement = std::cell::Cell::new(false);
-    // Fresh SSH trees and nearby updates can use a running size estimate.
-    // For other updates, wait for the full plan before sharing beyond
-    // small-file batches.
+    // Fresh SSH trees can use a running size estimate. For updates,
+    // wait for the full plan before sharing beyond small-file batches.
     let ssh_sharing_possible = !opts.dry_run
         && !opts.tuning.force_ranges()
         && (bwlimit.is_none() || transport_budget.is_some());
@@ -5898,16 +5884,9 @@ fn run_transfer(
         && opts.tuning == Default::default()
         && opts.src_remote != opts.dst_remote;
     let fresh_ssh = automatic_ssh && fresh_destination;
-    // Fresh copies open separate logins only as they grow. So do updates on
-    // a local network, all at once (`SHARED_UPDATE_BYTES`). An update that
-    // only adds small files shares one login on any link, whatever its size.
-    let gradual_ssh = |adds_small_files: bool| {
-        automatic_ssh && (fresh_destination || (opts.ssh_channels.nearby() && !adds_small_files))
-    };
     let plan_channels = |initial, files, bytes, eligible: bool| {
         // A single new file has a login plan of its own (`plan_upload`).
         if eligible && (files > 1 || !fresh_destination) {
-            opts.ssh_channels.update.store(!fresh_destination, Relaxed);
             opts.ssh_channels
                 .plan(initial, files, bytes, || endpoints.ssh_login_step());
             true
@@ -5981,7 +5960,16 @@ fn run_transfer(
             } else {
                 streaming_connections
             };
-            if streaming_all_shareable.get() {
+            if plan_channels(
+                initial,
+                files,
+                bytes,
+                fresh_ssh && !matches!(streaming_profile, tune::TransportProfile::Tcp),
+            ) {
+                if streaming_all_shareable.replace(false) {
+                    share_ssh_logins(false);
+                }
+            } else if streaming_all_shareable.get() {
                 let jobs = sched.jobs.lock().unwrap();
                 let shareable = (streaming_checked_sharing.get()..jobs.len())
                     .all(|idx| shares_ssh_login(&opts, &jobs, idx));
@@ -5991,16 +5979,6 @@ fn run_transfer(
                     streaming_all_shareable.set(false);
                     share_ssh_logins(false);
                 }
-            }
-            if plan_channels(
-                initial,
-                files,
-                bytes,
-                gradual_ssh(streaming_all_shareable.get())
-                    && !matches!(streaming_profile, tune::TransportProfile::Tcp),
-            ) && streaming_all_shareable.replace(false)
-            {
-                share_ssh_logins(false);
             }
             if !workers_started.get() {
                 if streaming_all_shareable.get() {
@@ -6494,7 +6472,7 @@ fn run_transfer(
                         streaming_worker_hint.get(),
                         file_jobs,
                         file_bytes,
-                        gradual_ssh(multiplex_small_files) && !all_remote_endpoints_use_tcp,
+                        fresh_ssh && !all_remote_endpoints_use_tcp,
                     );
                     share_ssh_logins(multiplex_small_files && !planned);
                 } else {
@@ -6637,12 +6615,21 @@ fn run_transfer(
                             autotune,
                         );
                     }
+                    // So does a larger one on a local network. One that only
+                    // adds small files shares the login already.
+                    let nearby_update = automatic_ssh
+                        && !fresh_destination
+                        && !all_remote_endpoints_use_tcp
+                        && !multiplex_small_files
+                        && opts.ssh_channels.nearby()
+                        && file_bytes < NEARBY_UPDATE_BYTES;
                     let planned = plan_channels(
                         initial,
                         file_jobs,
                         file_bytes,
-                        (gradual_ssh(multiplex_small_files) && !all_remote_endpoints_use_tcp)
-                            || share_update,
+                        (fresh_ssh && !all_remote_endpoints_use_tcp)
+                            || share_update
+                            || nearby_update,
                     );
                     share_ssh_logins(multiplex_small_files && !planned);
                     if single_direct_candidate {

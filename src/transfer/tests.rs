@@ -4401,22 +4401,18 @@ fn short_ssh_copies_count_files_awaiting_directory_creation() {
 }
 
 #[test]
-fn updates_share_the_login_with_every_worker_or_only_the_first_two() {
-    for files in [8, 4000] {
-        let progress = Progress::new(false, false, None);
-        let channels = SshChannels::default();
-        channels
-            .setup
-            .set(std::time::Duration::from_millis(1))
-            .unwrap();
-        channels.update.store(true, Relaxed);
-        let limit = SHARED_UPDATE_BYTES;
-        for (bytes, shared) in [(1, 8), (limit - 1, 8), (limit, 2), (u64::MAX, 2)] {
-            channels.plan(8, files, bytes, || 128 << 20);
-            assert_eq!(channels.shared(&progress), shared, "{files} {bytes}");
-            // The others do not start on the shared login only to leave it.
-            assert!(channels.share_at_start(shared - 1, &progress));
-            assert!(!channels.share_at_start(shared, &progress));
+fn nearby_updates_share_the_login_with_every_worker_whatever_the_buffers() {
+    for step in [4 << 20, 8 << 20, 128 << 20] {
+        for files in [1, 8, 511] {
+            let progress = Progress::new(false, false, None);
+            let channels = SshChannels::default();
+            channels
+                .setup
+                .set(std::time::Duration::from_millis(1))
+                .unwrap();
+            channels.plan(8, files, NEARBY_UPDATE_BYTES - 1, || step);
+            assert_eq!(channels.shared(&progress), 8, "{step} {files}");
+            assert!(channels.share_at_start(7, &progress));
         }
     }
 }
