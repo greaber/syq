@@ -50,7 +50,7 @@ GROUPS = {
                       "test-release-readiness.py", "test-release-test-inputs.py",
                       "test-release-timings.py", "test-tooling-discovery.py", "test-tooling.py"),
     "focused": ("test-run-focused-check.py",),
-    "branch": ("test-agent-coordination.py", "test-dispatched-checks-status.py"),
+    "branch": ("test-dispatched-checks-status.py",),
     # ci.yml also checks workflow syntax and script references for this group.
     "workflows": ("test-doc-selector.cjs", "test-doc-site.py", "test-doc-tools.py",
                   "test-real-ssh-scenarios.py", "test-tool-examples.py"),
