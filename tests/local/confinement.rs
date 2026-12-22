@@ -1682,7 +1682,7 @@ fn destination_prune_scan_refuses_descendant_symlink_swap() {
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(23), "{}", stderr_of(&output));
         assert!(
-            stderr_of(&output).contains("delete victim/extra"),
+            stderr_of(&output).contains(&format!("delete {}", t.s("dst/victim/extra"))),
             "{}",
             stderr_of(&output)
         );

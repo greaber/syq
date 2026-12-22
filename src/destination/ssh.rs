@@ -88,7 +88,20 @@ pub(crate) fn command_for_help() -> clap::Command {
 }
 
 fn parse_command(argv: &[OsString]) -> Result<(Invocation, Option<AuthFrom>, Option<PathBuf>)> {
-    let matches = command_for_help().try_get_matches_from(argv)?;
+    let matches = command_for_help().try_get_matches_from(argv).map_err(|mut error| {
+        use clap::error::{ContextKind, ContextValue, ErrorKind};
+        if error.kind() == ErrorKind::UnknownArgument
+            && matches!(error.get(ContextKind::InvalidArg), Some(ContextValue::String(arg)) if !arg.starts_with('-'))
+        {
+            error.insert(
+                ContextKind::Suggested,
+                ContextValue::StyledStrs(vec![
+                    "put `--` before the remote command, for example `syq ssh server -- pwd`".into(),
+                ]),
+            );
+        }
+        error
+    })?;
     let parsed = SshCommand::from_arg_matches(&matches)?;
     if parsed.destination.len() > 512 {
         bail!("destination SSH endpoint is too long");
@@ -404,6 +417,18 @@ mod tests {
             parsed.ssh_arguments(&resolved).unwrap(),
             ["-l", "bob", "-p", "2200", "--", "2001:db8::2", "uptime"].map(OsString::from)
         );
+    }
+
+    #[test]
+    fn a_remote_command_without_the_separator_gets_an_example() {
+        let error = |arg: &str| {
+            parse_command(&["ssh", "server", arg].map(OsString::from))
+                .unwrap_err()
+                .to_string()
+        };
+        let missing = error("pwd");
+        assert!(missing.contains("syq ssh server -- pwd"), "{missing}");
+        assert!(!error("--unknown").contains("syq ssh server -- pwd"));
     }
 
     #[test]

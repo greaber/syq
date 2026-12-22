@@ -96,6 +96,87 @@ fn short_and_long_help_spellings_are_identical_at_every_public_level() {
 }
 
 #[test]
+fn copy_and_move_keep_placement_and_preview_together_on_one_screen() {
+    for verb in ["cp", "mv"] {
+        let short = help(&[verb, "-h"]);
+        assert_eq!(short, help(&[verb, "--help"]));
+        assert_eq!(short, help(&["help", verb]));
+        assert!(short.lines().count() < 24, "{short}");
+        assert!(
+            short.lines().all(|line| line.chars().count() < 80),
+            "{short}"
+        );
+        for item in [
+            "project --into backup -nv",
+            "--as final.txt",
+            "--dry-run",
+            "may install syq",
+            "--help-all",
+        ] {
+            assert!(short.contains(item), "{item}: {short}");
+        }
+        assert!(!short.contains("--src-fd"));
+    }
+    let short = help(&["cp", "-h"]);
+    for item in [
+        "--srcs-in project",
+        "trailing slash",
+        "size + mtime",
+        "--compare hash",
+        "--ignore-from",
+        "--where",
+        "--prune",
+        "--max-delete",
+        "--results FILE",
+        "even in a preview",
+        "resume",
+    ] {
+        assert!(short.contains(item), "{item}: {short}");
+    }
+    let full = help(&["cp", "--help-all"]);
+    for item in [
+        "--src-fd",
+        "--results=-",
+        "--results-fd",
+        "--if-exists error",
+        "syq rsync -avhn",
+    ] {
+        assert!(full.contains(item), "{item}: {full}");
+    }
+}
+
+#[test]
+fn command_help_connects_selection_copy_and_verification() {
+    let map = help(&["map", "--help"]);
+    assert!(map.contains("syq map --srcs-in photos > photos.ndjson"));
+    assert!(map.contains("syq cp --mapping photos.ndjson -C photos --into archive"));
+    let find = help(&["find", "--help"]);
+    for verb in ["find", "cp"] {
+        assert!(find.contains(&format!(
+            "syq {verb} project --where 'src.extension = \"txt\"'"
+        )));
+    }
+    assert!(find.contains("keeps directories"));
+    for topic in [
+        vec!["manifest"],
+        vec!["manifest", "create"],
+        vec!["manifest", "verify"],
+    ] {
+        let text = help(&[&topic[..], &["--help"]].concat());
+        assert!(text.contains("syq manifest create photos.ndjson photos"));
+        assert!(text.contains("syq manifest verify photos.ndjson photos"));
+        assert!(text.contains("silent on a match"));
+    }
+    let diff = help(&["diff", "--help"]);
+    assert!(diff.contains("syq diff project --into backup --compare hash"));
+    assert!(diff.contains("0 match, 1 different, 2 error"));
+    assert!(diff.contains("'.' means the file itself"));
+    let ls = help(&["ls", "-lh"]);
+    assert_eq!(ls, help(&["ls", "--help"]));
+    assert!(ls.contains("syq ls -l") && ls.contains("readable sizes"));
+}
+
+#[test]
 fn full_reference_reveals_specialized_options_without_exposing_internal_switches() {
     for (command, common, advanced) in [
         ("cp", "--into", "--coordinate-at"),

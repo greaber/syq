@@ -323,7 +323,9 @@ fn fat_modification_times_compare_at_two_seconds() {
             env,
         );
         assert_ok(&output);
-        String::from_utf8_lossy(&output.stdout).contains("odd")
+        // Verbose output now also names quick matches. Check the actual
+        // transfer count instead of inferring it from a filename.
+        super::transferred(&String::from_utf8_lossy(&output.stdout)) == 1
     };
     assert!(!transferred(&["SYQ_TEST_TWO_SECOND_MTIMES"]));
     assert_eq!(

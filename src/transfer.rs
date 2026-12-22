@@ -45,6 +45,8 @@ mod planner;
 mod publication;
 mod small_compare;
 mod source_removal;
+mod summary;
+pub(crate) use summary::print_transfer_summary;
 mod work_budget;
 mod worker;
 
@@ -514,6 +516,10 @@ fn has_batch_replacement(jobs: &crate::sched::Jobs, from: usize) -> bool {
 }
 
 pub struct Opts {
+    /// Worker paths are relative to the selected source base. Keep that
+    /// context for verbose output without changing the registered paths.
+    source_base: Option<PathBytes>,
+    source_host: Option<String>,
     pub expressions: crate::expression::Policy,
     pub hash_policy: crate::hashing::HashPolicy,
     pub mapping_metadata: std::collections::HashMap<PathBytes, crate::mapping::Metadata>,
@@ -595,6 +601,8 @@ pub struct Opts {
     pub allow_sequential_nfs_fallback: bool,
     pub src_remote: bool,
     pub dst_remote: bool,
+    /// Host shown with destination paths, including on a remote coordinator.
+    destination_host: Option<String>,
     pub restricted_source: bool,
     pub restricted_receiver: bool,
     /// The copy keeps existing files and copies hard links: a new name goes
@@ -649,6 +657,22 @@ pub struct Opts {
 }
 
 impl Opts {
+    /// Only unfiltered, ordinary pulls use the source control connection
+    /// exclusively for scans between these roots. In particular a filter
+    /// can replace a whole scan with a stat of the root.
+    fn can_queue_scans(&self) -> bool {
+        self.src_remote
+            && !self.dst_remote
+            && !self.restricted_source
+            && self.ignore.is_empty()
+            && self.rsync_filter.is_none()
+            && self.expressions.selection.is_none()
+            && self.expressions.update.is_none()
+            && self.min_size.is_none()
+            && self.max_size.is_none()
+            && self.source_removals.is_none()
+    }
+
     /// One file left after scanning an existing tree. Below two minimum
     /// shares, another login cannot steal work. The first two workers
     /// can normally share the control login, so give both a share of a
@@ -695,6 +719,22 @@ impl Opts {
     pub(crate) fn reuses_blocks(&self) -> bool {
         self.transfer_strategy
             .reuse_destination_blocks(self.same_host)
+    }
+
+    fn display_source(&self, path: &[u8]) -> String {
+        display_source_at(
+            self.source_host.as_deref(),
+            self.source_base.as_deref(),
+            path,
+        )
+    }
+
+    fn quick_match_reason(&self) -> &'static str {
+        if self.size_only {
+            "size matched"
+        } else {
+            "size and mtime matched"
+        }
     }
 
     /// Whether a destination whose size and modification time match its
@@ -795,8 +835,23 @@ impl Opts {
         )
     }
 
-    fn file_difference_message(&self, path: &str) -> String {
-        format!("destination contents differ: {path} (--if-exists=error-if-different)")
+    fn display_target(&self, path: &[u8]) -> String {
+        display_at(self.destination_host.as_deref(), path)
+    }
+
+    fn display_directory(&self, path: &[u8]) -> String {
+        let mut shown = self.display_target(path);
+        if !path.ends_with(b"/") {
+            shown.push('/');
+        }
+        shown
+    }
+
+    fn file_difference_message(&self, path: &[u8]) -> String {
+        format!(
+            "destination contents differ: {} (--if-exists=error-if-different)",
+            self.display_target(path)
+        )
     }
 
     fn inode_metadata_differs(
@@ -1287,7 +1342,7 @@ pub(crate) fn named_symlink_sources_error(links: &[&[u8]], sources: usize) -> an
 
 /// A literal shell word only when it can pass through a terminal unchanged.
 /// Quote punctuation such as braces and '!' even in interactive shells.
-fn shell_word(bytes: &[u8]) -> Option<String> {
+pub(crate) fn shell_word(bytes: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?;
     if text.chars().any(crate::output::terminal_control) {
         return None;
@@ -1656,6 +1711,7 @@ fn attempt_small_copy(
     };
     let mut entries = Vec::with_capacity(srcs.len());
     let mut selected_sources = Vec::new();
+    let mut skipped = Vec::new();
     let mut selected_roots = Vec::new();
     let mut total = 0u64;
     for ((source, root), entry) in srcs.iter().zip(roots).zip(source_entries) {
@@ -1671,7 +1727,8 @@ fn attempt_small_copy(
         } else {
             source.basename()
         };
-        if !opts.expressions.selects(&source_file, source_path)?
+        let selected = opts.expressions.selects(&source_file, source_path)?;
+        if !selected
             || opts.expressions.permits_known(
                 crate::expression::Facts::Complete(&source_file),
                 source_path,
@@ -1679,6 +1736,13 @@ fn attempt_small_copy(
                 &destination_path,
             )? == Some(false)
         {
+            if opts.verbose > 0 {
+                let reason = if selected { "--copy-if" } else { "--where" };
+                skipped.push(format!(
+                    "skip {} ({reason})",
+                    display_plan_source(source, args)
+                ));
+            }
             continue;
         }
         // The receiver decides whether an existing destination needs block
@@ -2024,17 +2088,30 @@ fn attempt_small_copy(
         );
     }
     progress.files_excluded.fetch_add(excluded as u64, Relaxed);
+    progress.filtered.fetch_add(excluded as u64, Relaxed);
     progress
         .scanned
         .fetch_add((srcs.len() + excluded) as u64, Relaxed);
     announce_detached_ready()?;
     print_small_copy_diagnostics(args, dst_ep);
+    for line in skipped {
+        progress.println(&line);
+    }
 
     // Payload sources were rechecked before sending. Quick checks keep the
     // planning-time snapshot, including metadata-only repairs.
-    for ((entry, (_, rel_bytes, rel)), result) in entries.iter().zip(&targets).zip(results) {
+    for (((entry, (target, rel_bytes, rel)), result), source) in
+        entries.iter().zip(&targets).zip(results).zip(srcs)
+    {
         if result.disposition == SmallCopyDisposition::Excluded {
             progress.files_excluded.fetch_add(1, Relaxed);
+            progress.filtered.fetch_add(1, Relaxed);
+            if opts.verbose > 0 {
+                progress.println(&format!(
+                    "skip {} (--copy-if)",
+                    display_plan_target(dst, target, args)
+                ));
+            }
             continue;
         }
         if matches!(
@@ -2044,6 +2121,9 @@ fn attempt_small_copy(
             progress.files_unchanged.fetch_add(1, Relaxed);
             progress.bytes_unchanged.fetch_add(entry.size, Relaxed);
             progress.add_unchanged_file_bytes(entry.size);
+            if result.disposition == SmallCopyDisposition::ContentMatched {
+                progress.hash_matches.fetch_add(1, Relaxed);
+            }
             let listing = kept_small_file_listing(&result);
             if let Some(error) = result.error {
                 let error = endpoint_error(error);
@@ -2053,6 +2133,24 @@ fn attempt_small_copy(
                     os_kind_of(&error),
                     Some((rel_bytes, listing)),
                 );
+            } else if result.repaired {
+                progress.metadata_updates.fetch_add(1, Relaxed);
+                if opts.verbose > 0 {
+                    progress.println(&format!(
+                        "updated metadata {}",
+                        display_plan_target(dst, target, args)
+                    ));
+                }
+            } else if opts.verbose > 0 {
+                let reason = if result.disposition == SmallCopyDisposition::QuickChecked {
+                    opts.quick_match_reason()
+                } else {
+                    "contents matched"
+                };
+                progress.println(&format!(
+                    "skip {} ({reason})",
+                    display_plan_target(dst, target, args)
+                ));
             }
             continue;
         }
@@ -2121,7 +2219,11 @@ fn attempt_small_copy(
             });
         }
         if opts.verbose > 0 {
-            progress.println(rel);
+            progress.println(&format!(
+                "{} → {}",
+                display_plan_source(source, args),
+                display_plan_target(dst, target, args)
+            ));
         }
     }
 
@@ -2162,7 +2264,20 @@ fn attempt_small_copy(
     if !args.quiet && !args.output.suppress_summary {
         print_transfer_summary(
             &terminal,
-            Some(progress.bytes_reused()),
+            Some(summary::Details {
+                progress,
+                opts,
+                container: None,
+                target: display_plan_target(
+                    dst,
+                    if targets.len() == 1 {
+                        &targets[0].0
+                    } else {
+                        &operator_dst_root
+                    },
+                    args,
+                ),
+            }),
             elapsed,
             "",
             &received_at(args, dst, args.native.placement == Placement::Into),
@@ -2204,13 +2319,9 @@ fn show_statistics(args: &Args) -> bool {
     !args.output.suppress_summary || args.receiver.restricted_grant.is_some()
 }
 
-/// Keep the interactive summary compact; `--stats` also requests it in pipes.
+/// Phase timings are opt-in, including when stderr is a terminal.
 fn print_timings(args: &Args, progress: &Progress) {
-    use std::io::IsTerminal;
-    if (args.stats || args.progress || std::io::stderr().is_terminal())
-        && show_statistics(args)
-        && !args.quiet
-    {
+    if (args.stats || args.progress) && show_statistics(args) && !args.quiet {
         let t = progress.timings();
         let seconds = |ms: Option<u64>| ms.unwrap_or(0) as f64 / 1000.0;
         let install = t
@@ -2237,14 +2348,14 @@ fn print_statistics(opts: &Opts, progress: &Progress, connections: &str, tcp_sta
     // --stats is additional human output, not the summary line the invoking
     // machine re-renders from a restricted copy's results; a delegated
     // coordinator keeps it.
-    let (files_label, unchanged_files_label, bytes_label, unchanged_bytes_label, bytes_work) =
+    let (files_label, unchanged_files_label, bytes_label, unchanged_bytes_label, files_work) =
         if opts.dry_run {
             (
-                "files needing content work",
-                "files with unchanged content",
-                "logical bytes needing content work",
-                "logical bytes with unchanged content",
-                progress.bytes_total.load(Relaxed),
+                "files planned",
+                "files matched",
+                "logical bytes planned",
+                "logical bytes matched",
+                progress.files_done.load(Relaxed),
             )
         } else {
             (
@@ -2254,16 +2365,16 @@ fn print_statistics(opts: &Opts, progress: &Progress, connections: &str, tcp_sta
                 // Like `bytes_unchanged`, also data reused inside
                 // transferred files.
                 "bytes unchanged or reused",
-                progress.bytes_done.load(Relaxed),
+                progress.files_total.load(Relaxed),
             )
         };
     crate::output::human_stdout!(
         "  scanned entries: {}\n  {files_label}: {}\n  {unchanged_files_label}: {}\n  files excluded: {}\n  {bytes_label}: {}\n  {unchanged_bytes_label}: {}\n  connections: {connections}{tcp_stats}",
         commas(progress.scanned.load(Relaxed)),
-        commas(progress.files_total.load(Relaxed)),
+        commas(files_work),
         commas(progress.files_unchanged.load(Relaxed)),
         commas(progress.excluded()),
-        commas(bytes_work),
+        commas(progress.bytes_done.load(Relaxed)),
         commas(progress.bytes_unchanged.load(Relaxed)),
     );
 }
@@ -2314,11 +2425,11 @@ fn transfer_summary_counts(
     let reused = reused.or((terminal.files_unchanged == 0).then_some(terminal.bytes_unchanged));
     let Some(reused) = reused.map(|reused| reused.min(terminal.bytes_unchanged)) else {
         return format!(
-            "transferred {} files ({}){destination}, {} unchanged or reused ({} files unchanged)",
-            commas(terminal.files_transferred),
+            "transferred {} ({}){destination}, {} unchanged or reused ({} unchanged)",
+            count_label(terminal.files_transferred, "file", "files"),
             human(terminal.bytes_transferred),
             human(terminal.bytes_unchanged),
-            commas(terminal.files_unchanged),
+            count_label(terminal.files_unchanged, "file", "files"),
         );
     };
     let reused_note = if reused > 0 {
@@ -2327,48 +2438,12 @@ fn transfer_summary_counts(
         String::new()
     };
     format!(
-        "transferred {} files ({}{reused_note}){destination}, {} unchanged ({} files)",
-        commas(terminal.files_transferred),
+        "transferred {} ({}{reused_note}){destination}, {} unchanged ({})",
+        count_label(terminal.files_transferred, "file", "files"),
         human(terminal.bytes_transferred),
         human(terminal.bytes_unchanged - reused),
-        commas(terminal.files_unchanged),
+        count_label(terminal.files_unchanged, "file", "files"),
     )
-}
-
-/// The one summary line a completed copy prints, rendered from the same
-/// record the results stream settles with, and the data reused inside
-/// transferred files when this process counted it. `destination` is empty or
-/// where a copy to a receiving machine put its files ([`received_at`]).
-pub(crate) fn print_transfer_summary(
-    terminal: &crate::results::ResultRecord,
-    reused: Option<u64>,
-    elapsed: f64,
-    deletions: &str,
-    destination: &str,
-) {
-    crate::output::human_stdout!(
-        "syq: {}, {} dirs created{}{}{}",
-        transfer_summary_counts(terminal, reused, destination),
-        commas(terminal.directories_created),
-        deletions,
-        format_args!(
-            ", {} at {}/s",
-            crate::progress::hms(elapsed),
-            human((terminal.bytes_transferred as f64 / elapsed.max(0.001)) as u64)
-        ),
-        if terminal.errors > 0 {
-            format!(", {} errors", terminal.errors)
-        } else {
-            String::new()
-        }
-    );
-    if let Some(summary) = terminal
-        .replaced_not_in_place
-        .as_ref()
-        .and_then(|counts| in_place_refusal_summary(&counts.counts(), false))
-    {
-        crate::output::human_stdout!("syq: {summary}");
-    }
 }
 
 /// Where a copy to a receiving machine (`--to @NAME`) put its files, for its
@@ -2376,8 +2451,8 @@ pub(crate) fn print_transfer_summary(
 /// path given with `--as`. The machine resolves the destination in its
 /// receiving profile's directory and its approval returns the full path, so
 /// the summary says where the files are rather than leaving the user to
-/// work out the profile's directory. Other copies name their destination in
-/// the command and leave it out.
+/// work out the profile's directory. Other native copies append their
+/// resolved destination after the counts.
 fn received_at(args: &Args, dst: &Location, into: bool) -> String {
     if !crate::destination::is_named(&args.receiver.restricted_grant)
         || !dst
@@ -2613,12 +2688,29 @@ pub fn run(mut args: Args) -> Result<i32> {
     // Authorization selection may open the destination SSH connection. Count
     // that setup in the total run, including across a local helper exec.
     let show_progress = !args.no_progress && !args.quiet && !args.dry_run;
-    let progress = Progress::transfer_starting_at(
+    let mut progress = Progress::transfer_starting_at(
         show_progress,
         args.progress,
         args.output.width,
         crate::destination::handoff::copy_start(),
     );
+    let display = Arc::get_mut(&mut progress).expect("new progress");
+    display.local_copy = args.native.interface == Interface::NativeCp
+        && !args.native.locations.iter().any(Location::is_remote);
+    display.retry_hint = args.native.interface == Interface::NativeCp
+        && !args.copy_policy.moving
+        && !args.inplace
+        && !args.delete
+        && args.native.target_existence == Existence::Any
+        && args.mapping.path.is_none()
+        && args.output.results_override.is_none()
+        && args.output.results.is_none()
+        && args.output.results_fd.is_none()
+        && args.output.results_token.is_none()
+        && matches!(
+            args.copy_policy.if_exists,
+            None | Some(crate::cli::IfExists::Update)
+        );
     // Re-exec before consuming stdin or opening results. A failed handoff still
     // settles the normal automation stream below.
     let handoff = crate::destination::handoff::copy(&mut args, &progress);
@@ -3304,6 +3396,13 @@ fn run_transfer(
     }
 
     let mut opts = Opts {
+        source_base: args
+            .native
+            .source_root
+            .as_ref()
+            .or(args.native.source_cwd.as_ref())
+            .cloned(),
+        source_host: plan_host(&srcs[0], &args),
         local_copy_fd_budget: true,
         local_range_workers: Default::default(),
         hash_policy: args.hashing,
@@ -3380,6 +3479,7 @@ fn run_transfer(
             || args.transfer.connections == 1,
         src_remote: src_ep.is_remote(),
         dst_remote: dst_ep.is_remote(),
+        destination_host: plan_host(dst, &args),
         restricted_source: matches!(&src_ep, Endpoint::Remote(spec) if spec.restricted_grant.is_some()),
         restricted_receiver: args.receiver.restricted_grant.is_some(),
         own_links: args.hardlinks
@@ -5220,6 +5320,9 @@ fn run_transfer(
         .map_err(|error| new_root_refused(error, root_create_condition, &shown))?;
         mutation_root_condition = target_identity(&created);
     }
+    if create_root && !defer_destination_mutations {
+        progress.container_created.store(true, Relaxed);
+    }
     if debug() {
         crate::output::diagnostic!(
             "syq: destination preflight complete at {:.2}s",
@@ -5884,6 +5987,9 @@ fn run_transfer(
     let mut scan_err = None;
     let mut fresh_capacity_assessment = None;
     let mut dry_run_mappings = Vec::with_capacity(srcs.len());
+    // With a single fixed port, teardown must wait for the helper. An
+    // error must not leave it waiting on a later root's filesystem.
+    let read_ahead = opts.can_queue_scans() && !helpers_hold_the_only_tcp_port(tcp_ports);
     if let Some(mapping_entries) = mapping_entries {
         let src = &srcs[0];
         st.active_source = Some(
@@ -5909,11 +6015,14 @@ fn run_transfer(
             &mut *src_ctl,
             &src.path,
             &dst_root,
-            &args.selection.files_from_lines,
-            &args.selection.relative_directories,
+            (
+                &args.selection.files_from_lines,
+                &args.selection.relative_directories,
+            ),
             // -R walks the directories it keeps whenever -r is in effect,
             // as rsync does; --files-from only with an explicit -r.
             args.selection.recursive_explicit || (args.relative && args.recursive),
+            read_ahead,
         ) {
             Ok(()) => dry_run_mappings.push(DryRunMapping {
                 target: dst_root.clone(),
@@ -5926,16 +6035,39 @@ fn run_transfer(
             Err(e) => scan_err = Some(e),
         }
     }
+    // Read ahead only among named siblings. They cannot cover one
+    // another, and duplicate destination names were rejected up front.
+    let queue_scans = srcs.len() > 1 && read_ahead && {
+        let parent = parent_path(&srcs[0].path);
+        srcs.iter().all(|src| {
+            src.is_ssh_server()
+                && !src.follows_root(args.follows_native_source_paths())
+                && !src.copies_contents()
+                // A bare ~ expands to the parent of other relative names.
+                && src.path != b"~"
+                && !matches!(src.basename().as_slice(), b"" | b"." | b".." | b"/")
+                && parent_path(&src.path) == parent
+        })
+    };
     for (source_index, src) in srcs
         .iter()
         .filter(|_| args.files_from.is_none() && args.mapping.path.is_none())
         .enumerate()
     {
-        st.active_source = Some(
-            source_roots.get().expect("source roots registered")[source_index]
-                .selection
-                .clone(),
-        );
+        let roots = source_roots.get().expect("source roots registered");
+        if queue_scans && source_index.is_multiple_of(crate::server::REQUEST_QUEUE) {
+            let scans = srcs[source_index..]
+                .iter()
+                .zip(&roots[source_index..])
+                .take(crate::server::REQUEST_QUEUE)
+                .map(|(src, registered)| (src.path.clone(), registered.selection.clone()))
+                .collect();
+            if let Err(error) = src_ctl.queue_scans(scans) {
+                scan_err = Some(error);
+                break;
+            }
+        }
+        st.active_source = Some(roots[source_index].selection.clone());
         let src_root = src.path.clone();
         let contents = src.copies_contents();
         let follow_root = src.follows_root(args.follows_native_source_paths());
@@ -6382,10 +6514,11 @@ fn run_transfer(
             progress.files_done.load(Relaxed) - dry_run_changes.linked_files;
         dry_run_changes.metadata_files += opts.dry_run_metadata_files.load(Relaxed);
     }
-    // The destination container is created outside per-entry accounting in
-    // live runs; drop it here so the terminal record and the human dry-run
-    // summary count the same set (spec: summary renders from the record).
-    dry_run_changes.directories.remove(&dst_root);
+    // Keep the destination root outside the terminal record's per-entry
+    // count. A preview must still say when it would create that directory.
+    if dry_run_changes.directories.remove(&dst_root) {
+        dry_run_changes.new_root = Some(opts.display_directory(&dst_root));
+    }
     drop(st);
     if let Some(dst_ctl) = &mut dst_ctl {
         // Every change is settled: end the destination's results, which also
@@ -6474,7 +6607,7 @@ fn run_transfer(
             if args.verbose > 0 && dry_run_creates_root && !opts.itemize {
                 crate::output::human_stdout!(
                     "create directory {} (destination missing)",
-                    display_directory(&dst_root)
+                    opts.display_directory(&dst_root)
                 );
             }
             print_dry_run_summary(
@@ -6493,14 +6626,32 @@ fn run_transfer(
         } else {
             print_transfer_summary(
                 &terminal,
-                Some(progress.bytes_reused()),
+                Some(summary::Details {
+                    progress: &progress,
+                    opts: &opts,
+                    container: progress
+                        .container_created
+                        .load(Relaxed)
+                        .then(|| display_plan_target(dst, &dst_root, &args)),
+                    target: display_plan_target(
+                        dst,
+                        match dry_run_mappings.as_slice() {
+                            [mapping] => &mapping.target,
+                            _ => &dst_root,
+                        },
+                        &args,
+                    ),
+                }),
                 elapsed,
-                &deletion_summary(
-                    delete_plan,
-                    deleted,
-                    opts.max_delete,
-                    opts.max_delete_from_approver,
-                ),
+                &match delete_plan {
+                    DeletePlan::Planned(0) if summary::compact(&opts) => String::new(),
+                    _ => deletion_summary(
+                        delete_plan,
+                        deleted,
+                        opts.max_delete,
+                        opts.max_delete_from_approver,
+                    ),
+                },
                 &received_at(&args, dst, dst_is_dir),
             );
         }
@@ -6546,6 +6697,19 @@ fn run_transfer(
         });
         let tcp_stats = format_tcp_stats(&transport_stats.lock().unwrap(), has_ssh_data);
         print_statistics(&opts, &progress, &connections, &tcp_stats);
+    }
+    if opts.dry_run && !args.quiet && !aborted && !args.output.suppress_summary {
+        if terminal.errors > 0 {
+            crate::output::human_stdout!(
+                "syq: Preview incomplete · {}",
+                count_label(terminal.errors, "error", "errors")
+            );
+        } else if let Some(blocked) = terminal.deletions_blocked.filter(|n| *n > 0) {
+            crate::output::human_stdout!(
+                "syq: Preview refused · {} blocked",
+                count_label(blocked, "deletion", "deletions")
+            );
+        }
     }
     // The live display leaves its final counts on screen, and a copy that
     // stopped on an error prints no summary after them. Say that it failed,
@@ -7050,6 +7214,21 @@ pub(crate) fn source_registration(
     )
 }
 
+/// The invoking machine knows the source endpoint. Only the helper knows
+/// which of the selected paths failed.
+pub(crate) fn source_context(source: &Location, args: &Args) -> String {
+    if let Some(host) = &source.host {
+        let endpoint = crate::cli::endpoint_label(source.user.as_deref(), host, source.port);
+        format!("source on {endpoint}")
+    } else if let Some(host) = &args.output.plan_source_host {
+        format!("source on {}", crate::output::display_name(host.as_bytes()))
+    } else if args.route.delegated {
+        "source on the coordinating server".into()
+    } else {
+        "local source".into()
+    }
+}
+
 pub(crate) fn register_source_roots(
     conn: &mut dyn Conn,
     sources: &[Location],
@@ -7058,23 +7237,27 @@ pub(crate) fn register_source_roots(
     independent_handoff_workers: usize,
 ) -> Result<Vec<RegisteredSourceRoot>> {
     let (base, selections, symlink_policy) = source_registration(sources, args);
-    match ok(
-        conn.call(Request::RegisterSourceRoots {
-            base,
-            selections,
-            symlink_policy,
-            shared_workers,
-            independent_handoff_workers,
-        })?,
-        "register source roots",
-    )? {
+    match conn.call(Request::RegisterSourceRoots {
+        base,
+        selections,
+        symlink_policy,
+        shared_workers,
+        independent_handoff_workers,
+    })? {
         Response::SourceRootsRegistered(roots) if roots.len() == sources.len() => Ok(roots),
         Response::SourceRootsRegistered(roots) => bail!(
             "source endpoint registered {} roots for {} selections",
             roots.len(),
             sources.len()
         ),
-        other => bail!("unexpected response {other:?}"),
+        other => {
+            let context = sources
+                .first()
+                .filter(|_| !debug())
+                .map(|source| source_context(source, args));
+            let other = ok(other, context.as_deref().unwrap_or("register source roots"))?;
+            bail!("unexpected response {other:?}")
+        }
     }
 }
 
@@ -7565,15 +7748,7 @@ fn follow_container_symlink(
 }
 
 fn display(p: &[u8]) -> String {
-    crate::completion_details::display_bytes(p)
-}
-
-fn display_directory(p: &[u8]) -> String {
-    let mut shown = display(p);
-    if !shown.ends_with('/') {
-        shown.push('/');
-    }
-    shown
+    crate::output::display_name(p).into_owned()
 }
 
 fn kind_label(kind: Kind) -> &'static str {
@@ -7624,31 +7799,54 @@ fn publication_metadata_flags(requested: u8) -> u8 {
     }
 }
 
+fn display_at(host: Option<&str>, path: &[u8]) -> String {
+    let path = crate::output::display_name(path);
+    match host {
+        Some(host) => format!("{host}:{path}"),
+        None => path.into_owned(),
+    }
+}
+
+fn location_host(loc: &Location) -> Option<String> {
+    loc.host
+        .as_deref()
+        .map(|host| crate::cli::endpoint_label(loc.user.as_deref(), host, loc.port))
+}
+
 fn display_location(loc: &Location, path: &[u8]) -> String {
-    let path = display(path);
-    let Some(host) = &loc.host else {
-        return path;
-    };
-    let endpoint = crate::cli::endpoint_label(loc.user.as_deref(), host, loc.port);
-    format!("{endpoint}:{path}")
+    display_at(location_host(loc).as_deref(), path)
+}
+
+fn plan_host(loc: &Location, args: &Args) -> Option<String> {
+    location_host(loc).or_else(|| args.output.plan_source_host.clone())
 }
 
 fn display_plan_source(loc: &Location, args: &Args) -> String {
-    if !loc.is_remote() {
-        if let Some(host) = &args.output.plan_source_host {
-            return format!("{host}:{}", display(&loc.path));
+    let base = args
+        .native
+        .source_root
+        .as_deref()
+        .or(args.native.source_cwd.as_deref());
+    display_source_at(plan_host(loc, args).as_deref(), base, &loc.path)
+}
+
+fn display_source_at(host: Option<&str>, base: Option<&[u8]>, path: &[u8]) -> String {
+    // Absolute paths and home-relative paths bypass -C on the source host.
+    let joined;
+    let path = match base {
+        Some(base) if !path.starts_with(b"/") && path != b"~" && !path.starts_with(b"~/") => {
+            // The mapping worker joins paths to its implicit "." root.
+            // Avoid adding that extra component to an explicit -C base.
+            joined = join(base, path.strip_prefix(b"./").unwrap_or(path));
+            &joined
         }
-    }
-    display_location(loc, &loc.path)
+        _ => path,
+    };
+    display_at(host, path)
 }
 
 fn display_plan_target(loc: &Location, path: &[u8], args: &Args) -> String {
-    if !loc.is_remote() {
-        if let Some(host) = &args.output.plan_source_host {
-            return format!("{host}:{}", display(path));
-        }
-    }
-    display_location(loc, path)
+    display_at(plan_host(loc, args).as_deref(), path)
 }
 
 fn remote_data_transport(spec: &RemoteSpec) -> &'static str {

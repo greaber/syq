@@ -42,17 +42,40 @@ updates and shell completion.
 
 ## Try a copy
 
-Replace `server` with an SSH hostname or alias you normally connect to,
-and `project` with a local directory:
+Start in an empty directory on your computer. Make a file and an empty folder.
 
 ```sh
-syq cp project --to server --into backup
+mkdir project project/empty && printf 'hello\n' > project/notes.txt
 ```
 
-This creates or updates `backup/project` in your home directory on the server.
-Add `--dry-run` to preview the copy. If interrupted, rerun the same command;
-it reuses completed files and matching parts of interrupted ones. See
-[Copy files](https://greaber.github.io/syq/copy-files.html) for more examples.
+Preview the paths that would appear under `backup/project`.
+
+```sh
+syq cp project --into backup -nv
+```
+
+Copy the directory. Run this again to skip files whose size and
+modification time match, or to resume after an interruption.
+
+```sh
+syq cp project --into backup
+```
+
+Inspect the copy.
+
+```sh
+syq ls -l backup/project
+```
+
+Check the file contents too. A match prints nothing and exits with status 0.
+
+```sh
+syq diff project --into backup --compare hash
+```
+
+See [Copy files](https://greaber.github.io/syq/copy-files.html) for
+[interactive placement examples](https://greaber.github.io/syq/copy-files.html#see-where-files-go)
+and copies over SSH or to S3.
 
 ## Developing syq
 

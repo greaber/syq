@@ -2309,10 +2309,17 @@ fn serve(
                     false,
                 );
             } else {
-                let listing = format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>data/file</Key><Size>{size}</Size></Contents></ListBucketResult>");
+                let extra = if fault == "prefix-recovery-mixed" {
+                    format!("<Contents><Key>data/linked</Key><Size>{size}</Size></Contents>")
+                } else {
+                    String::new()
+                };
+                let listing = format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>data/file</Key><Size>{size}</Size></Contents>{extra}</ListBucketResult>");
                 reply(&mut socket, 200, &[], listing.as_bytes(), false);
             }
             return;
+        } else if fault == "prefix-recovery-mixed" && path == "/bucket/data/linked" {
+            assert_eq!(method, "HEAD");
         } else {
             assert_eq!(path, "/bucket/data/file");
             assert!(
@@ -2928,6 +2935,47 @@ fn s3_prefix_multipart_download_starts_ranges_without_an_object_head() {
 }
 
 #[test]
+fn s3_local_replacement_bytes_do_not_hide_resumed_ranges() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("prefix-recovery-mixed");
+    let args = [
+        "--from",
+        "s3://bucket",
+        "--srcs-in",
+        "data",
+        "--integrity-checking=transfer=blake3",
+        "--copy-metadata=permissions",
+        "--into",
+        "download",
+    ];
+    let root = temp.path();
+    std::fs::create_dir(root.join("download")).unwrap();
+    // The failed transfer leaves all ranges of 'file' ready to reuse.
+    let first = server.cp(root, &[&args[..], &["--ignore", "linked"]].concat());
+    assert!(!first.status.success(), "{}", output_text(&first));
+    let linked = root.join("download/linked");
+    std::fs::write(&linked, vec![b'x'; SIZE]).unwrap();
+    std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::hard_link(&linked, root.join("outside")).unwrap();
+    let retry = server.cp(
+        root,
+        &[&args[..], &["--results", "results.jsonl", "--stats"]].concat(),
+    );
+    let text = output_text(&retry);
+    assert!(retry.status.success(), "{text}");
+    assert!(
+        text.contains("6.00 MiB reused") && text.contains("1 file replacement"),
+        "{text}"
+    );
+    assert!(!text.contains("B/s"), "{text}");
+    assert_eq!(
+        parsed_results(root).last().unwrap()["bytes_transferred"],
+        SIZE
+    );
+}
+
+#[test]
 fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
     for existing in [false, true] {
         for fault in ["prefix-recovery-all", "prefix-recovery-first"] {
@@ -3516,14 +3564,14 @@ fn s3_verbose_preview_keeps_copy_and_prune_names_on_one_line() {
         (
             "ok",
             vec!["data", "--as", "two\nlines"],
-            r#"would copy "two\nlines""#,
+            r#"would copy s3://bucket/data → "two\nlines""#,
             "transfer_file",
             "two\nlines",
         ),
         (
             "prefix-ok",
             vec!["--srcs-in", "data", "--into", "download", "--prune"],
-            r#"would delete "old\tfile""#,
+            r#"would delete "download/old\tfile""#,
             "delete",
             "old\tfile",
         ),
@@ -4963,6 +5011,12 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(server.requests.load(Ordering::Relaxed), requests, "{fault}");
+        if fault == "remove-outside" {
+            assert!(output_text(&output).contains("Removed 0 entries, 0 paths missing, 1 error\n"));
+        }
+        if fault == "remove-mixed" {
+            assert!(output_text(&output).contains("Removed 1 entry, 0 paths missing, 2 errors\n"));
+        }
         let records = std::fs::read_to_string(temp.path().join("results.ndjson")).unwrap();
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../schemas/automation.schema.json")).unwrap();
@@ -4995,7 +5049,7 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
             assert_eq!(marker["attempts"], 0);
             assert_eq!(marker["retryable"], "unknown");
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("S3 removal preserved 1 delete markers"));
+            assert!(stderr.contains("S3 removal preserved 1 delete marker because"));
             assert!(!stderr.contains("delete marker preserved because"));
             assert_eq!(marker["disposition"], "failed");
             assert!(marker["message"].as_str().unwrap().contains("preserved"));
@@ -5502,7 +5556,7 @@ fn s3_remove_batches_are_concurrent_and_preserve_markers_after_late_failure() {
             assert_eq!(marker["attempts"], 0);
             assert_eq!(marker["retryable"], "unknown");
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("S3 removal preserved 1 delete markers"));
+            assert!(stderr.contains("S3 removal preserved 1 delete marker because"));
             assert!(!stderr.contains("delete marker preserved because"));
         }
     }
@@ -7397,6 +7451,240 @@ fn download_directory_skips_an_owner_the_user_cannot_set() {
     );
 }
 
+#[test]
+fn s3_a_retained_owner_and_group_are_not_metadata_updates() {
+    use std::os::unix::fs::MetadataExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let server = Server::start("copy-root-marker-foreign");
+    let temp = crate::test_support::tempdir().unwrap();
+    let dir = temp.path().join("output");
+    std::fs::create_dir(&dir).unwrap();
+    let before = std::fs::metadata(&dir).unwrap();
+    for verbose in ["-nv", "-v", "-v"] {
+        let out = server.cp(
+            temp.path(),
+            &[
+                "--copy-metadata=ownership",
+                "--from",
+                "s3://source",
+                "--src-dir",
+                "data",
+                "--as",
+                "output",
+                verbose,
+            ],
+        );
+        let text = output_text(&out);
+        assert!(out.status.success(), "{text}");
+        let after = std::fs::metadata(&dir).unwrap();
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        let action = if verbose == "-nv" {
+            "ownership depends on permissions for 1 object"
+        } else {
+            "kept existing ownership on 1 object"
+        };
+        assert!(text.contains(action), "{text}");
+        assert!(
+            !text.contains("update metadata")
+                && !text.contains("updated metadata")
+                && !text.contains("metadata update"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn s3_a_temporarily_widened_directory_reports_only_permanent_mode_changes() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let server = Server::start("copy-root-marker-owned");
+    let temp = crate::test_support::tempdir().unwrap();
+    let dir = temp.path().join("output");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    for (verbose, expected_mode, changed) in [
+        ("-nv", 0o555, true),
+        ("-v", 0o755, true),
+        ("-v", 0o755, false),
+    ] {
+        let out = server.cp(
+            temp.path(),
+            &[
+                "--copy-metadata=permissions",
+                "--widen-dirs=all",
+                "--from",
+                "s3://source",
+                "--src-dir",
+                "data",
+                "--as",
+                "output",
+                verbose,
+            ],
+        );
+        let text = output_text(&out);
+        assert!(out.status.success(), "{text}");
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().mode() & 0o777,
+            expected_mode,
+            "{text}"
+        );
+        let action = if verbose == "-nv" {
+            "would update metadata"
+        } else {
+            "updated metadata"
+        };
+        assert_eq!(text.contains(action), changed, "{text}");
+    }
+
+    // Restoring the original read-only mode after granting temporary
+    // write access must not be reported as a permanent change either.
+    let entry = serde_json::json!({"src":{"encoding":"utf-8","value":"data"},
+        "dst":{"encoding":"utf-8","value":"output"}, "kind":"dir",
+        "metadata":{"mode":0o555}});
+    std::fs::write(temp.path().join("mapping"), entry.to_string()).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = server.cp(
+        temp.path(),
+        &[
+            "--mapping",
+            "mapping",
+            "--widen-dirs=all",
+            "--from",
+            "s3://source",
+            "--into",
+            ".",
+            "-v",
+        ],
+    );
+    let mode = std::fs::metadata(&dir).unwrap().mode() & 0o777;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = output_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert_eq!(mode, 0o555, "{text}");
+    assert!(
+        text.contains("directory exists") && !text.contains("updated metadata"),
+        "{text}"
+    );
+}
+
+#[test]
+fn restoring_a_marker_time_after_writing_a_child_is_not_a_permanent_change() {
+    let server = Server::start("copy-root-marker-owned");
+    for order in ["", "--prune", "--prune-before", "child-first"] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let dir = temp.path().join("output");
+        std::fs::create_dir(&dir).unwrap();
+        if order.starts_with("--prune") {
+            std::fs::write(dir.join("extra"), b"remove").unwrap();
+        }
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1577836800);
+        std::fs::File::open(&dir)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        for verbose in ["-nv", "-v"] {
+            let mut args = vec!["--copy-metadata=mtime", "--from", "s3://source", verbose];
+            if order == "child-first" {
+                let entries = [
+                    ("data/child", "output/child", "file"),
+                    ("data", "output", "dir"),
+                ]
+                .map(|(src, dst, kind)| {
+                    serde_json::json!({
+                        "src":{"encoding":"utf-8","value":src},
+                        "dst":{"encoding":"utf-8","value":dst},
+                        "kind":kind
+                    })
+                    .to_string()
+                });
+                std::fs::write(temp.path().join("mapping"), entries.join("\n")).unwrap();
+                args.extend([
+                    "--mapping",
+                    "mapping",
+                    "--into",
+                    ".",
+                    "--resource-limits=s3-objects=1",
+                ]);
+            } else {
+                args.extend(["--src-dir", "data", "--as", "output"]);
+                if !order.is_empty() {
+                    args.push(order);
+                }
+            }
+            let out = server.cp(temp.path(), &args);
+            let text = output_text(&out);
+            assert!(out.status.success(), "{text}");
+            assert_eq!(std::fs::metadata(&dir).unwrap().modified().unwrap(), time);
+            assert_eq!(dir.join("child").exists(), verbose == "-v");
+            assert_eq!(
+                dir.join("extra").exists(),
+                verbose == "-nv" && order.starts_with("--prune")
+            );
+            let target = if order == "child-first" {
+                "./output"
+            } else {
+                "output"
+            };
+            assert!(
+                text.contains(&format!("skip {target} · directory exists")),
+                "{order}: {text}"
+            );
+            assert!(text.contains("1 matched · directory exists"), "{text}");
+            assert!(!text.contains("metadata update"), "{text}");
+        }
+        assert_eq!(std::fs::read(dir.join("child")).unwrap(), b"data");
+    }
+}
+
+#[test]
+fn s3_directory_updates_are_reported_only_after_application() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let server = Server::start("copy-root-marker-owned");
+    for (field, value) in [("mtime", 123), ("uid", foreign_owner().0)] {
+        let temp = crate::test_support::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("output")).unwrap();
+        let entry = serde_json::json!({"src":{"encoding":"utf-8","value":"data"},
+            "dst":{"encoding":"utf-8","value":"output"}, "kind":"dir",
+            "metadata":{field:value}});
+        std::fs::write(temp.path().join("mapping"), entry.to_string()).unwrap();
+        let out = server.cp(
+            temp.path(),
+            &[
+                "--mapping",
+                "mapping",
+                "--from",
+                "s3://source",
+                "--into",
+                ".",
+                "-v",
+                "--results",
+                "results.jsonl",
+            ],
+        );
+        let text = output_text(&out);
+        let applied = field == "mtime";
+        assert_eq!(out.status.success(), applied, "{text}");
+        assert_eq!(text.contains("updated metadata"), applied, "{text}");
+        assert_eq!(
+            text.contains("Updated metadata on 1 object"),
+            applied,
+            "{text}"
+        );
+        assert_eq!(text.contains("Copy incomplete"), !applied, "{text}");
+        // The v0.12.0 operation record precedes finalization even on failure.
+        let records = parsed_results(temp.path());
+        assert!(
+            records
+                .iter()
+                .any(|r| r["action"] == "create_directory" && r["disposition"] == "succeeded"),
+            "{records:?}"
+        );
+    }
+}
+
 /// An owner or group a mapping names for a downloaded directory must be
 /// applied: when the user may not give it, the copy fails, as it does for
 /// a file.
@@ -7685,6 +7973,12 @@ fn s3_mapping_metadata_dry_run_reports_repairs_on_unchanged_download() {
         let records = parsed_results(temp.path());
         let traces: Vec<_> = records.iter().filter(|r| r["type"] == "trace").collect();
         assert_eq!(traces.len(), usize::from(expect_trace), "{records:?}");
+        let summary = match (dry_run, expect_trace) {
+            (true, true) => "Would update metadata on 1 object",
+            (false, _) => "Updated metadata on 1 object",
+            (true, false) => "Up to date",
+        };
+        assert!(output_text(&out).contains(summary), "{}", output_text(&out));
         if expect_trace {
             assert_eq!(traces[0]["reason"], "metadata_differs");
             assert_eq!(traces[0]["src"], entry["src"]);

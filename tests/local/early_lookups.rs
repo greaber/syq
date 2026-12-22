@@ -193,7 +193,7 @@ fn lookups_sent_before_a_directory_was_created_are_repeated() {
     let out = stdout(&output);
     assert!(out.contains("transferred 6,000 files"), "{out}");
     assert!(out.contains("unchanged (12,000 files)"), "{out}");
-    assert!(out.contains("1 dirs created"), "{out}");
+    assert!(out.contains("1 dir created"), "{out}");
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(
         withdrawn + repeated >= 1,
@@ -332,7 +332,7 @@ fn an_early_lookup_naming_unselected_entries_is_repeated() {
     );
     assert_output_ok(&output);
     let out = stdout(&output);
-    assert!(out.contains("transferred 1 files"), "{out}");
+    assert!(out.contains("transferred 1 file"), "{out}");
     assert!(out.contains("unchanged (2,399 files)"), "{out}");
     assert_eq!(read(&t.path("dst/b/g00001")), b"kept");
     fs::remove_file(t.path("dst/b/g00001")).unwrap();

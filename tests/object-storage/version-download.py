@@ -32,6 +32,8 @@ class Source(Handler):
             return self.reply(302, headers={'Location': '/loop'})
         if name == '/get-only' and self.command == 'HEAD':
             return self.reply(403)
+        if name == '/unsized' and self.command == 'HEAD':
+            return self.unsized(b'')
         if name == '/changed' and self.command == 'GET':
             return self.reply(412)
         if name == '/start':
@@ -65,6 +67,10 @@ class Source(Handler):
             return self.reply(200, PAYLOAD, headers)
         if 'list-type' in parse_qs(path.query):
             return self.reply(200, LIST_EMPTY)
+        if name == '/bucket-missing/file' and self.command == 'PUT':
+            return self.reply(404, b'<Error><Code>NoSuchBucket</Code></Error>')
+        if name == '/bucket-denied/file' and self.command == 'HEAD':
+            return self.reply(403)
         if name == '/bucket/copy' and self.command == 'PUT':
             if unquote(self.headers['x-amz-copy-source']).lstrip('/').startswith('bucket/cold'):
                 return self.reply(403, ARCHIVED)
@@ -135,6 +141,7 @@ def check(binary, directory, server, case):
         assert (completed.returncode == 0) == (error is None), completed
         if error is not None:
             assert error in completed.stderr, completed
+        return completed
 
     target = directory / 'out'
     if case == 'http-close':
@@ -144,6 +151,28 @@ def check(binary, directory, server, case):
         assert target.read_bytes() == b'original' and not list(directory.glob('.*syq-tmp*'))
         return
     if case == 'http':
+        private = url + '/start?signature=never-print#private-fragment'
+        preview = cp(private, '-nv', '--as', 'renamed')
+        assert not preview.stdout and 'Would download 18 B → renamed' in preview.stderr, preview
+        assert 'write access not tested' in preview.stderr
+        assert 'never-print' not in preview.stderr and 'private-fragment' not in preview.stderr
+        assert not (directory / 'renamed').exists()
+        assert [method for method, _, _ in server.requests] == ['HEAD', 'HEAD']
+        unsized = cp(url + '/unsized', '-n', '--into', 'new')
+        assert 'Would download → new/unsized · size unknown' in unsized.stderr, unsized
+        assert not (directory / 'new').exists()
+        downloaded = cp(url + '/a%0Ab?secret=value', '-v', '--into', 'downloads')
+        assert r'Downloaded 18 B → "downloads/a\nb"' in downloaded.stderr, downloaded
+        assert 'secret' not in downloaded.stderr and not downloaded.stdout
+        assert (directory / 'downloads' / 'a\nb').read_bytes() == PAYLOAD
+        existing = cp(private, '--as', 'downloads/a\nb', '-n', '--if-exists=keep')
+        assert r'Would skip "downloads/a\nb" · destination already exists' in existing.stderr, existing
+        assert 'never-print' not in existing.stderr
+        quiet = cp(private, '--as', 'downloads/a\nb', '-q', '--if-exists=keep')
+        assert not quiet.stdout and not quiet.stderr
+        refused = cp(url.replace('://', '://user:do-not-print@') + '/plain?private=123',
+                     '--as', target, error='embedded credentials')
+        assert 'do-not-print' not in refused.stderr and 'private=123' not in refused.stderr
         cp(url + '/start', '--as', target)
         assert target.read_bytes() == PAYLOAD and int(target.stat().st_mtime) == 1_600_000_000
         assert server.requests[-1][2]['If-Match'] == '"archive"'
@@ -189,6 +218,19 @@ def check(binary, directory, server, case):
         assert len(copies) == 1
         src, query = copies[0]['x-amz-copy-source'].split('?', 1)
         assert unquote(src).lstrip('/') == 'bucket/' + KEY and parse_qs(query) == {'versionId': [VERSION]}
+        upload = ['out', '--to', 's3://bucket-missing', '--as', 'file']
+        count = len(server.requests)
+        preview = cp(*upload, '-n')
+        assert 'bucket existence and write access' in preview.stdout, preview
+        assert [method for method, _, _ in server.requests[count:]] == ['HEAD']
+        failed = cp(*upload, error='NoSuchBucket')
+        reason = 'S3 upload to s3://bucket-missing failed · bucket does not exist'
+        assert reason in failed.stderr and failed.stderr.index(reason) < failed.stderr.index('NoSuchBucket'), failed
+        assert failed.returncode == 23 and 'Copy incomplete · 1 error' in failed.stdout, failed
+        assert 'Uploaded' not in failed.stdout, failed
+        denied = cp('out', '--to', 's3://bucket-denied', '--as', 'file', '-n', error='HTTP 403')
+        assert 'S3 inspect s3://bucket-denied failed · access denied' in denied.stderr, denied
+        assert 'Preview incomplete · 1 error' in denied.stdout, denied
         cp(*source, '--src-dir', KEY, '--into', 'rejected', error='one exact')
         cp(*source, 'first', 'second', '--into', 'rejected', error='one exact')
         count = len(server.requests)

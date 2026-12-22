@@ -225,7 +225,7 @@ def main():
         print("case: a dry run between two servers does not set restricted copying up", flush=True)
         with running(command("dry", ("--dry-run",))) as (process, output):
             text = finish(process, output, success=False)
-        assert "a dry run does not set up restricted copying on syq@source" in text, text
+        assert "Restricted copying is not set up for syq@source" in text, text
         assert pending() == []
         assert "syq@source" not in enrollments()
 

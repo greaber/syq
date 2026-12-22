@@ -266,7 +266,8 @@ fn s3_respects_aws_ignore_configured_endpoint_urls() {
         let output = ignored.args(copy).capture_output().unwrap();
         assert!(!output.status.success(), "{output:?}");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("inspect a path component"),
+            String::from_utf8_lossy(&output.stderr)
+                .contains("local source: missing-source: No such file or directory"),
             "{output:?}"
         );
     }

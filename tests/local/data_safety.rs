@@ -610,10 +610,23 @@ fn prune_before_removes_extras_before_a_copy_failure() {
         write(&t.path("src/file"), &vec![b'n'; 128 << 10]);
         write(&t.path("dst/file"), b"previous complete file");
         write(&t.path("dst/extra"), b"extra");
+        let prune = if before { "--prune-before" } else { "--prune" };
+        let preview = syq_cp_in(
+            &t.path(""),
+            &[prune, "--srcs-in", "src", "--into", "dst", "-n"],
+            None,
+        );
+        assert_output_ok(&preview);
+        let plan = String::from_utf8(preview.stdout).unwrap();
+        let early = "Will delete 1 entry before copying. A later failure will leave it deleted.";
+        let late = "1 entry planned after a successful copy";
+        assert_eq!(plan.contains(early), before, "{plan}");
+        assert_eq!(plan.contains(late), !before, "{plan}");
+        assert_eq!(read(&t.path("dst/extra")), b"extra");
         let out = Command::new(env!("CARGO_BIN_EXE_syq"))
             .args([
                 "cp",
-                if before { "--prune-before" } else { "--prune" },
+                prune,
                 "--performance-tuning=copy-path=ranges",
                 "--srcs-in",
                 &t.s("src"),

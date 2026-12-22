@@ -100,6 +100,38 @@ fn mv_dry_run_changes_nothing() {
 }
 
 #[test]
+fn mv_preview_labels_source_removal_only_for_copy_then_remove() {
+    let t = Tmp::new();
+    write(&t.path("file"), b"new");
+    write(&t.path("existing"), b"old");
+    for destination in ["existing", "fresh"] {
+        let output = verb(&t, &["mv", "-n", "file", "--as", destination])
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if destination == "existing" {
+            assert!(
+                stdout
+                    .contains("source removal after a successful copy\nsyq: would remove 1 entry "),
+                "{stdout}"
+            );
+        } else {
+            assert!(stdout.contains("would rename"), "{stdout}");
+            assert!(!stdout.contains("source removal"), "{stdout}");
+        }
+    }
+    let quiet = verb(&t, &["mv", "-nq", "file", "--as", "existing"])
+        .run()
+        .unwrap();
+    assert_output_ok(&quiet);
+    assert!(quiet.stdout.is_empty());
+    assert_eq!(read(&t.path("file")), b"new");
+    assert_eq!(read(&t.path("existing")), b"old");
+    assert!(!t.path("fresh").exists());
+}
+
+#[test]
 fn mv_keeps_every_source_when_part_of_the_copy_fails() {
     let t = Tmp::new();
     write(&t.path("tree/a"), b"a");

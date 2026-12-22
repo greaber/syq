@@ -1516,11 +1516,7 @@ impl Worker {
                 });
             }
             self.opts.settled_source_job(j, j.dst_entry.as_deref());
-            if self.opts.itemize {
-                self.progress.println(&self.opts.itemized_job(j, false));
-            } else if self.opts.verbose > 0 {
-                self.progress.println(j.rel());
-            }
+            self.report_completion(j, false);
         }
         Ok(())
     }
@@ -1636,6 +1632,7 @@ impl Worker {
         }
         self.sched.take_receiver_hold(idx);
         self.progress.files_total.fetch_sub(1, Relaxed);
+        self.progress.kept_existing.fetch_add(1, Relaxed);
         self.progress.files_excluded.fetch_add(1, Relaxed);
         if !self.opts.quiet {
             self.progress
@@ -1871,13 +1868,13 @@ impl Worker {
                 anyhow::ensure!(
                     self.opts.if_exists != Some(crate::cli::IfExists::Error),
                     "destination already exists: {} (--if-exists=error)",
-                    job.rel()
+                    self.opts.display_target(&job.dst())
                 );
                 let diff = self.diff_final_and_hold(&job)?;
                 anyhow::ensure!(
                     diff.ranges.is_empty() && diff.held_len == Some(size),
                     "{}",
-                    self.opts.file_difference_message(job.rel())
+                    self.opts.file_difference_message(&job.dst())
                 );
                 // A content-identical file the receiver will not keep is
                 // replaced below, as a changed file is.
@@ -4122,11 +4119,7 @@ impl Worker {
 
     pub(super) fn complete_file(&self, job: WorkerJob, matched: bool) -> Result<()> {
         self.opts.settled_source_job(&job, job.dst_entry.as_deref());
-        if self.opts.itemize {
-            if let Some(line) = self.opts.itemized_completion(&job, matched) {
-                self.progress.println(&line);
-            }
-        }
+        self.report_completion(&job, matched);
         if matched {
             // Every byte of a matched file was counted as unchanged.
             self.progress.files_total.fetch_sub(1, Relaxed);
@@ -4154,10 +4147,63 @@ impl Worker {
                 );
             }
         }
-        if !matched && self.opts.verbose > 0 && !self.opts.itemize {
-            self.progress.println(job.rel());
-        }
         Ok(())
+    }
+
+    /// The receiver may have repaired metadata even though every byte
+    /// matched. Count the same changes that rsync itemizes.
+    pub(super) fn report_completion(&self, job: &WorkerJob, matched: bool) {
+        let opts = &self.opts;
+        if matched {
+            // A hard-link representative can reach the worker for metadata
+            // repair alone. try_expected_match then trusts the quick check.
+            // A protected destination or a declared digest requires checking
+            // the contents even when that same quick check would pass.
+            let quick = opts.hardlinks
+                && job.entry.nlink > 1
+                && !job.compared
+                && !opts.protects_existing_contents()
+                && !opts.has_expected_for(job)
+                && self.quick_match(job);
+            if !quick {
+                self.progress.hash_matches.fetch_add(1, Relaxed);
+            }
+            let Some(destination) = job.dst_entry.as_deref() else {
+                return;
+            };
+            if opts.metadata_fix_flags(job.rel_bytes(), &job.entry, destination) == 0
+                && !opts.inode_metadata_differs(job.rel_bytes(), &job.entry, destination)
+            {
+                if opts.verbose > 0 && !opts.rsync_creation {
+                    self.progress.println(&format!(
+                        "skip {} ({})",
+                        self.opts.display_target(&job.dst()),
+                        if quick {
+                            opts.quick_match_reason()
+                        } else {
+                            "contents matched"
+                        }
+                    ));
+                }
+                return;
+            }
+            self.progress.metadata_updates.fetch_add(1, Relaxed);
+        }
+        if opts.itemize {
+            self.progress.println(&opts.itemized_job(job, matched));
+        } else if opts.verbose > 0 {
+            if !opts.rsync_creation {
+                let target = self.opts.display_target(&job.dst());
+                if matched {
+                    self.progress.println(&format!("updated metadata {target}"));
+                } else {
+                    self.progress
+                        .println(&format!("{} → {target}", opts.display_source(&job.src())));
+                }
+            } else if !matched {
+                self.progress.println(job.rel());
+            }
+        }
     }
 
     // Keep digest reads in workers so one large file cannot stall directory
@@ -4250,17 +4296,19 @@ impl Worker {
         Ok(())
     }
 
+    fn quick_match(&self, job: &WorkerJob) -> bool {
+        self.opts.trusts_size_and_time()
+            && job.dst_entry.as_deref().is_some_and(|destination| {
+                self.opts
+                    .metadata_matches(job.rel_bytes(), &job.entry, destination)
+            })
+    }
+
     pub(super) fn preview_file(&mut self, idx: usize) -> Result<()> {
         let job = self.job(idx);
+        let quick = self.quick_match(&job);
         let result = match job.dst_entry.as_deref() {
-            Some(destination)
-                if self.opts.trusts_size_and_time()
-                    && self
-                        .opts
-                        .metadata_matches(job.rel_bytes(), &job.entry, destination) =>
-            {
-                Ok(true)
-            }
+            _ if quick => Ok(true),
             Some(destination)
                 if destination.kind() == Kind::File && destination.size() == job.entry.size =>
             {
@@ -4280,7 +4328,7 @@ impl Worker {
         anyhow::ensure!(
             contents_match || !self.opts.protects_existing_contents() || job.dst_entry.is_none(),
             "{}",
-            self.opts.file_difference_message(job.rel())
+            self.opts.file_difference_message(&job.dst())
         );
         if self.opts.hardlinks && job.entry.nlink > 1 {
             self.opts.hardlink_completions.lock().unwrap().insert(
@@ -4296,6 +4344,9 @@ impl Worker {
             );
         }
         let (bytes, reason) = if matched {
+            if !quick {
+                self.progress.hash_matches.fetch_add(1, Relaxed);
+            }
             self.progress.files_total.fetch_sub(1, Relaxed);
             self.progress.bytes_total.fetch_sub(job.entry.size, Relaxed);
             self.progress.files_unchanged.fetch_add(1, Relaxed);
@@ -4362,15 +4413,15 @@ impl Worker {
             self.progress.println(&if matched {
                 format!(
                     "update metadata {} (requested file metadata differs)",
-                    display(&job.dst())
+                    self.opts.display_target(&job.dst())
                 )
             } else if contents_match {
                 format!(
                     "replace file {} (requested file metadata differs, and it cannot be changed in place)",
-                    display(&job.dst())
+                    self.opts.display_target(&job.dst())
                 )
             } else {
-                format!("update file {} (contents differ)", display(&job.dst()))
+                format!("update file {} (contents differ)", self.opts.display_target(&job.dst()))
             });
         }
         Ok(())

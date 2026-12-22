@@ -561,6 +561,13 @@ impl FileSession {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum StreamWrite {
+    Skipped,
+    Preview,
+    Written(u64),
+}
+
 /// Stream directly into a local destination using the same placement checks,
 /// private stage and publication path as descriptor downloads.
 pub(crate) fn write_local_stream(
@@ -570,7 +577,7 @@ pub(crate) fn write_local_stream(
     source_meta: Option<crate::proto::Meta>,
     check_cancelled: impl Fn() -> Result<()>,
     write: impl FnOnce(&mut File) -> Result<u64>,
-) -> Result<Option<u64>> {
+) -> Result<StreamWrite> {
     let mut slot = None;
     let mut ops = crate::fsops::FsOps::default();
     let mut metadata = super::metadata::Policy::new(args);
@@ -594,10 +601,14 @@ pub(crate) fn write_local_stream(
         metadata,
         source_meta,
     };
-    if let Response::DescriptorInspected { .. } =
+    if let Response::DescriptorInspected { skipped, .. } =
         FileSession::handle(&mut slot, &open, None, &mut ops, &check_cancelled)?
     {
-        return Ok(None);
+        return Ok(if skipped {
+            StreamWrite::Skipped
+        } else {
+            StreamWrite::Preview
+        });
     }
     let stage = slot.as_mut().context("missing local download stage")?;
     // The replacement is a new file owned by this process. An existing
@@ -616,7 +627,7 @@ pub(crate) fn write_local_stream(
         &mut ops,
         check_cancelled,
     )?;
-    Ok(Some(size))
+    Ok(StreamWrite::Written(size))
 }
 
 /// A destination's final metadata and the flags selecting it: `base`, with

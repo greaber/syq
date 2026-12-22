@@ -76,7 +76,7 @@ impl Engine {
     ) -> Result<()> {
         let ready = prepared.filter_map(|work| match work {
             UploadPreparation::Ready(work) => Some(&**work),
-            UploadPreparation::Skipped | UploadPreparation::Preview(_) => None,
+            UploadPreparation::Finished(_) => None,
         });
         // First the requests that abandon uploads no recovery record keeps,
         // so a failure while signing the rest can still clean those up.

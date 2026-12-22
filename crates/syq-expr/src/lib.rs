@@ -889,6 +889,9 @@ fn binary_type(op: Op, a: Type, b: Type) -> Result<Type> {
     use Op::*;
     use Type::*;
     Ok(match op {
+        Eq | Ne | Lt | Le | Gt | Ge if matches!((a, b), (Size, Number) | (Number, Size)) => {
+            bail!("sizes need a unit. For example, use src.size > 2B or src.size > 2MiB")
+        }
         And | Or => {
             require(a == Bool && b == Bool, "and/or require booleans")?;
             Bool

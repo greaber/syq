@@ -85,6 +85,195 @@ fn source_fd_preflight_accounts_for_independent_ssh_broker_claims() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn pull_scans_queue_only_independent_selected_roots() {
+    for (listed, filtered) in [(false, false), (true, false), (false, true)] {
+        let t = Tmp::new();
+        let mut command = confinement_remote_command(&t, false);
+        command
+            .arg("-rt")
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"));
+        let names: Vec<_> = (0..10).map(|i| format!("dir{i}")).collect();
+        for name in &names {
+            write(&t.path(&format!("src/{name}/nested/file")), name.as_bytes());
+        }
+        write(&t.path("src/outside/file"), b"unselected");
+        if listed {
+            write(&t.path("list"), names.join("\n").as_bytes());
+            command
+                .args(["--files-from", &t.s("list")])
+                .arg(format!("fake:{}/", t.s("src")));
+        } else {
+            if filtered {
+                command.arg("--exclude=dir3/");
+            }
+            command.args(
+                names
+                    .iter()
+                    .map(|name| format!("fake:{}/{name}", t.s("src"))),
+            );
+        }
+        let out = command.arg(t.s("dst/")).run().unwrap();
+        assert_output_ok(&out);
+        for name in &names {
+            if filtered && name == "dir3" {
+                assert!(!t.path("dst/dir3").exists());
+            } else {
+                assert_eq!(
+                    read(&t.path(&format!("dst/{name}/nested/file"))),
+                    name.as_bytes()
+                );
+            }
+        }
+        assert!(!t.path("dst/outside").exists());
+        if filtered {
+            assert!(!t.path("windows").exists());
+        } else {
+            assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "4\n4\n2\n");
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn pull_scans_keep_metadata_filters_and_long_lists_sequential() {
+    for filter in ["--min-size=100", "--max-size=1", "--files-from"] {
+        let t = Tmp::new();
+        for path in ["one/file", "two/file", "parent/child/file"] {
+            write(&t.path(&format!("src/{path}")), b"payload");
+        }
+        write(
+            &t.path("list"),
+            format!("{}one\ntwo\nparent\n", "parent/child\n".repeat(4096)).as_bytes(),
+        );
+        let mut command = confinement_remote_command(&t, false);
+        command.arg("-rt").arg("--dry-run").arg(filter);
+        if filter == "--files-from" {
+            command
+                .arg(t.s("list"))
+                .arg(format!("fake:{}/", t.s("src")));
+        } else {
+            command.args(["one", "two"].map(|p| format!("fake:{}/{}", t.s("src"), p)));
+        }
+        let out = command
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(!t.path("windows").exists(), "{filter}");
+    }
+    let t = Tmp::new();
+    for path in ["one/file", "two/file"] {
+        write(&t.path(&format!("src/{path}")), b"payload");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args([
+            "cp",
+            "--from",
+            "fake",
+            "--where",
+            "src.size > 1B",
+            "--dry-run",
+        ])
+        .args(["src/one", "src/two"].map(|p| t.path(p)))
+        .args(["--into", &t.s("dst"), "--no-tcp", "--no-progress"])
+        .arg("--rsh")
+        .arg(fake_rsh(&t))
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(!t.path("windows").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn pull_scans_do_not_treat_the_remote_home_as_a_sibling() {
+    let t = Tmp::new();
+    write(&t.path("remote-home/child"), b"payload");
+    let out = confinement_remote_command(&t, false)
+        .current_dir(t.path("remote-home"))
+        .args(["-rt", "--dry-run", "fake:~", "fake:child", &t.s("dst/")])
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(!t.path("windows").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn overlapping_pull_list_keeps_ordered_subtree_walks() {
+    let t = Tmp::new();
+    for path in [
+        "one/file",
+        "two/file",
+        "tree/sub/file",
+        "tree/other",
+        "outside/file",
+    ] {
+        write(&t.path(&format!("src/{path}")), path.as_bytes());
+    }
+    write(&t.path("list"), b"one\ntwo\ntree\ntree/sub\n");
+    let out = confinement_remote_command(&t, false)
+        .args(["-rt", "--files-from", &t.s("list")])
+        .arg(format!("fake:{}/", t.s("src")))
+        .arg(t.s("dst/"))
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    for path in ["one/file", "two/file", "tree/sub/file", "tree/other"] {
+        assert_eq!(read(&t.path(&format!("dst/{path}"))), path.as_bytes());
+    }
+    assert!(!t.path("dst/outside").exists());
+    assert!(!t.path("windows").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn queued_pull_scans_reject_a_replaced_leaf_before_applying_any_source() {
+    let t = Tmp::new();
+    let names = ["first", "second", "third", "fourth", "fifth"];
+    for name in names {
+        write(&t.path(&format!("src/{name}")), name.as_bytes());
+    }
+    let ready = t.path("registered");
+    let release = t.path("continue");
+    fs::create_dir_all(t.path("dst")).unwrap();
+    let mut child = confinement_remote_command(&t, false)
+        .arg("-rt")
+        .args(names.map(|name| format!("fake:{}/{name}", t.s("src"))))
+        .arg(t.s("dst/"))
+        .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "remote source registrations");
+    fs::rename(t.path("src/second"), t.path("src/saved")).unwrap();
+    write(&t.path("src/second"), b"substitute");
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("registered source leaf changed identity"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "4\n");
+    assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn confinement_matrix_remote_source_root_is_pinned_for_tcp_and_ssh() {
     for tcp in [true, false] {
         let t = Tmp::new();
@@ -3726,6 +3915,49 @@ fn native_coordinate_at_dst_reverses_the_remote_ssh_edge() {
 }
 
 #[test]
+fn missing_remote_sources_include_the_ssh_account_port_and_path() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    for (verb, option, args) in [
+        ("cp", "--from", &["--into", "out", "--dry-run"][..]),
+        ("map", "--from", &[][..]),
+        ("ls", "--on", &[][..]),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&t.0)
+            .args([verb, "--rsh"])
+            .arg(&ssh)
+            .args([
+                "--syq-path",
+                env!("CARGO_BIN_EXE_syq"),
+                option,
+                "alice@nas:2222",
+                "absent",
+            ])
+            .args(args)
+            .env_remove("SYQ_DEBUG")
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .run()
+            .unwrap();
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(1), "{verb}: {stderr}");
+        assert!(
+            stderr.contains("source on alice@nas:2222: ")
+                && stderr.contains("absent: No such file or directory"),
+            "{verb}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("inspect a path component"),
+            "{verb}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(!t.path("out").exists());
+    }
+}
+
+#[test]
 fn native_target_dry_run_labels_the_real_endpoints_and_ports() {
     let t = Tmp::new();
     let ssh = fake_ssh(&t);
@@ -4855,6 +5087,151 @@ fn named_files_refresh_later_lookups_after_a_metadata_repair() {
     assert_eq!(fs::metadata(t.path("dst/a")).unwrap().mode() & 0o777, 0o600);
     let lookups = fs::read_to_string(t.path("lookups")).unwrap();
     assert_eq!(widest_destination_lookup(&lookups), 3, "{lookups}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_mixed_uploads_share_lookups_but_apply_each_source_in_order() {
+    for rsync in [false, true] {
+        let t = Tmp::new();
+        let names = ["one", "a", "two", "b", "three", "c"].map(String::from);
+        for (i, path) in [
+            "one",
+            "a/child",
+            "two",
+            "b/deeper/child",
+            "three",
+            "c/child",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for side in ["src", "dst"] {
+                let file = t.path(&format!("{side}/{path}"));
+                write(&file, &vec![b'x'; i + 1]);
+                set_mtime(&file, 1_600_000_000);
+            }
+        }
+        fs::remove_file(t.path("dst/b/deeper/child")).unwrap();
+        write(&t.path("src/unselected"), b"keep out");
+        let out = if rsync {
+            confinement_remote_command(&t, false)
+                .arg("-rt")
+                .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+                .arg(format!("fake:{}", t.s("dst")))
+                .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+                .run()
+                .unwrap()
+        } else {
+            named_file_push(&t, &names).run().unwrap()
+        };
+        assert_output_ok(&out);
+        assert_eq!(read(&t.path("dst/b/deeper/child")), b"xxxx");
+        assert!(!t.path("dst/unselected").exists());
+        let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+        assert!(
+            lookups.lines().any(|line| line == "batch 4 6 false"),
+            "{lookups}"
+        );
+        assert_eq!(destination_lookup_count(&lookups), 2, "{lookups}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_batch_files_on_both_sides_of_a_missing_directory() {
+    let t = Tmp::new();
+    let names = ["a", "b", "new", "c", "d", "existing"].map(String::from);
+    for name in ["a", "b", "c", "d", "existing/child"] {
+        for side in ["src", "dst"] {
+            let file = t.path(&format!("{side}/{name}"));
+            write(&file, name.as_bytes());
+            set_mtime(&file, 1_600_000_000);
+        }
+    }
+    write(&t.path("src/new/child"), b"added");
+    let out = named_file_push(&t, &names).run().unwrap();
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path("dst/new/child")), b"added");
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert_eq!(destination_lookup_count(&lookups), 6, "{lookups}");
+    assert!(lookups.contains("batch 1 1 false"), "{lookups}");
+    assert_eq!(
+        lookups.lines().filter(|line| *line == "stat 2").count(),
+        2,
+        "{lookups}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_refresh_a_leaf_after_narrowing_its_parent() {
+    let t = Tmp::new();
+    for (side, mode) in [("src", 0o700), ("dst", 0o755)] {
+        let file = t.path(&format!("{side}/dir/file"));
+        write(&file, b"selected");
+        set_mtime(&file, 1_600_000_000);
+        fs::set_permissions(file.parent().unwrap(), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    write(&t.path("src/other"), b"other");
+    let held = t.path("repair-held");
+    let release = t.path("repair-release");
+    let mut child = named_file_push(&t, &["dir".into(), "other".into()])
+        .arg("--copy-metadata=permissions")
+        .env("SYQ_TEST_DESTINATION_MUTATION_SUFFIX", "/dir")
+        .env("SYQ_TEST_DESTINATION_MUTATION_READY_FILE", &held)
+        .env("SYQ_TEST_DESTINATION_MUTATION_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "early directory permission repair");
+    fs::remove_file(t.path("dst/dir/file")).unwrap();
+    release_confinement_barrier(&release);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert_eq!(read(&t.path("dst/dir/file")), b"selected");
+    assert_eq!(
+        fs::metadata(t.path("dst/dir")).unwrap().mode() & 0o777,
+        0o700
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_recheck_a_directory_after_a_leaf_repair() {
+    let t = Tmp::new();
+    existing_destination_tree(&t, false);
+    for side in ["src", "dst"] {
+        let path = t.path(&format!("{side}/dir/file"));
+        write(&path, b"selected");
+        set_mtime(&path, 1_600_000_000);
+    }
+    fs::set_permissions(t.path("src/a"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(t.path("dst/a"), fs::Permissions::from_mode(0o644)).unwrap();
+    let held = t.path("repair-held");
+    let release = t.path("repair-release");
+    let mut child = named_file_push(&t, &["a".into(), "dir".into()])
+        .arg("--copy-metadata=permissions")
+        .env("SYQ_TEST_QUICK_META_READY_FILE", &held)
+        .env("SYQ_TEST_QUICK_META_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "first file's permission repair");
+    fs::rename(t.path("dst/dir"), t.path("outside")).unwrap();
+    std::os::unix::fs::symlink(t.path("outside"), t.path("dst/dir")).unwrap();
+    release_confinement_barrier(&release);
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        stderr_of(&output).contains("cannot replace non-directory"),
+        "{output:?}"
+    );
+    assert!(t.path("dst/dir").is_symlink());
+    assert_eq!(read(&t.path("outside/file")), b"selected");
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert!(lookups.contains("batch 1 2 false"), "{lookups}");
 }
 
 #[cfg(debug_assertions)]

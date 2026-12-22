@@ -634,8 +634,8 @@ impl Summary {
             )
         };
         let body = match &self.details {
-            Details::Source { source, scopes, permission, max_bytes, max_entries, .. } => format!("{source}\n{permission}\nAt most {max_bytes} bytes and {max_entries} entries\nPaths:\n{}", scopes.iter().map(|scope| format!("  {scope}")).collect::<Vec<_>>().join("\n")),
-            Details::Send { paths, permission, max_bytes, max_entries, .. } => format!("{permission}\nAt most {max_bytes} bytes and {max_entries} entries\nFiles on this machine:\n{}", paths.iter().map(|path| format!("  {path}")).collect::<Vec<_>>().join("\n")),
+            Details::Source { source, scopes, permission, max_bytes, max_entries, .. } => format!("{source}\n{permission}\n{}\nPaths:\n{}", transfer_limits(*max_bytes, *max_entries), scopes.iter().map(|scope| format!("  {scope}")).collect::<Vec<_>>().join("\n")),
+            Details::Send { paths, permission, max_bytes, max_entries, .. } => format!("{permission}\n{}\nFiles on this machine:\n{}", transfer_limits(*max_bytes, *max_entries), paths.iter().map(|path| format!("  {path}")).collect::<Vec<_>>().join("\n")),
             Details::Storage { description, .. } => description.clone(),
             Details::Ssh { destination, permission, .. }
             | Details::ProviderSsh { destination, permission, .. } => format!("{destination}\n{permission}"),
@@ -649,7 +649,13 @@ impl Summary {
                     None => &[],
                 };
                 let warnings: String = warnings.iter().map(|warning| format!("The server {warning}.\n")).collect();
-                format!("Destination: {destination}\n{permission}\nLimits: {max_bytes} bytes, {max_entries} entries; at most {max_delete} deletions.\n{warnings}Source contents have not been inspected by this machine.")
+                let limits = transfer_limits(*max_bytes, *max_entries);
+                let deletions = match max_delete {
+                    0 => "no deletions".to_owned(),
+                    1 => "at most 1 deletion".to_owned(),
+                    n => format!("at most {} deletions", crate::progress::commas(*n)),
+                };
+                format!("Destination: {destination}\n{permission}\n{limits} · {deletions}\n{warnings}Source contents have not been inspected by this machine.")
             }
             Details::Command { argv, cwd, permission, .. } =>
                 format!("Working directory: {cwd}\n{permission}\nScripts and build files used by this command have not been inspected by syq.\nCommand (literal arguments): {}", argv.join(" ")),
@@ -670,47 +676,79 @@ impl Summary {
             Kind::Ssh | Kind::ProviderSsh => "Allow access to this SSH account?",
             Kind::Storage => "Authorize this storage access?",
         };
-        let command = self.approval_command(domain);
-        let approval = match &command {
-            Some(command) => format!("Local command: {command}"),
-            None => format!(
-                "Approve request {} using `syq persist receive approve`, with the same --pscope argument used to list it.",
-                crate::approval_command::display_arg(self.id.as_bytes())
-            ),
-        };
-        let remember = if self.can_remember() {
-            match command {
-                Some(command) => {
-                    format!("\nRemember this account permission: {command} --remember")
+        let commands = match decision_prefix(domain) {
+            Some(prefix) => {
+                let id = shell_words::quote(&self.id);
+                let approve = format!("{prefix} approve {id}");
+                let mut commands = format!("Approve: {approve}\nDeny:    {prefix} deny {id}");
+                if self.can_remember() {
+                    commands.push_str(&format!(
+                        "\nRemember this account permission: {approve} --remember"
+                    ));
                 }
-                None => "\nTo remember this account permission, also pass --remember.".into(),
+                commands
             }
-        } else {
-            String::new()
+            None => {
+                let mut instructions = format!(
+                    "Approve or deny request {} using `syq persist receive approve` or `syq persist receive deny`, with the same --pscope argument used to list it.",
+                    crate::approval_command::display_arg(self.id.as_bytes())
+                );
+                if self.can_remember() {
+                    instructions.push_str("\nTo remember this account permission, also pass --remember when approving.");
+                }
+                instructions
+            }
         };
         format!(
-            "{}\n\n{question}\n{approval}{remember}",
+            "{}\n\n{question}\n{commands}",
             self.details_description(server_input),
         )
     }
 
-    fn approval_command(&self, domain: &crate::persistence::Domain) -> Option<String> {
-        let mut command = "syq persist".to_owned();
-        if let Some(scope) = domain.explicit_path() {
-            // A lossy path could point at another domain. Non-UTF-8 scopes
-            // instead get instructions to repeat the caller's original flag.
-            command.push_str(&format!(
-                " --pscope {}",
-                shell_words::quote(scope.to_str()?)
-            ));
+    pub(crate) fn expiry(&self, now: SystemTime) -> String {
+        let Ok(now) = now.duration_since(UNIX_EPOCH) else {
+            return "Approval time remaining unknown".into();
+        };
+        match self.expires_at.saturating_sub(now.as_secs()) {
+            0 => "Approval deadline reached".into(),
+            seconds @ 1..60 => format!("Expires in {seconds}s"),
+            seconds => format!("Expires in {}m {:02}s", seconds / 60, seconds % 60),
         }
-        command.push_str(&format!(
-            " receive approve {}",
-            shell_words::quote(&self.id)
-        ));
-        Some(command)
     }
 }
+
+fn decision_prefix(domain: &crate::persistence::Domain) -> Option<String> {
+    let mut command = "syq persist".to_owned();
+    if let Some(scope) = domain.explicit_path() {
+        // A lossy path could point at another domain. Non-UTF-8 scopes
+        // instead get instructions to repeat the caller's original flag.
+        command.push_str(&format!(
+            " --pscope {}",
+            shell_words::quote(scope.to_str()?)
+        ));
+    }
+    Some(format!("{command} receive"))
+}
+
+/// Never round an authorization limit. Use a larger unit only when exact.
+fn transfer_limits(mut bytes: u64, entries: u64) -> String {
+    use crate::progress::commas;
+    let mut unit = if bytes == 1 { "byte" } else { "bytes" };
+    for larger in ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] {
+        if bytes == 0 || !bytes.is_multiple_of(1024) {
+            break;
+        }
+        bytes /= 1024;
+        unit = larger;
+    }
+    let noun = if entries == 1 { "entry" } else { "entries" };
+    format!(
+        "Limits: {} {unit} · {} {noun}",
+        commas(bytes),
+        commas(entries)
+    )
+}
+
 /// A server's working directory as sent, escaped here like any other remote
 /// text: quoted with control characters escaped when it is not plain.
 fn shown_directory(cwd: &str) -> String {
@@ -2115,6 +2153,38 @@ mod tests {
     }
 
     #[test]
+    fn pending_shows_exact_limits_and_time_left_without_changing_json() {
+        let mut request = summary();
+        request.expires_at = 300;
+        if let Details::Copy {
+            max_bytes,
+            max_entries,
+            ..
+        } = &mut request.details
+        {
+            *max_bytes = 100 << 30;
+            *max_entries = 1_000_000;
+        }
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["max_bytes"], 107_374_182_400_u64);
+        assert_eq!(json["max_entries"], 1_000_000);
+        assert_eq!(json["expires_at"], 300);
+        let pending: Summary = serde_json::from_value(json).unwrap();
+        let text = pending.description(&crate::persistence::Domain::default(), str::to_owned);
+        assert!(
+            text.contains("Limits: 100 GiB · 1,000,000 entries · no deletions"),
+            "{text}"
+        );
+        assert!(!text.contains("--remember"));
+        assert_eq!(transfer_limits(1025, 1), "Limits: 1,025 bytes · 1 entry");
+        assert_eq!(transfer_limits(1, 0), "Limits: 1 byte · 0 entries");
+        let after = |seconds| pending.expiry(UNIX_EPOCH + Duration::from_secs(seconds));
+        assert_eq!(after(58), "Expires in 4m 02s");
+        assert_eq!(after(299), "Expires in 1s");
+        assert_eq!(after(301), "Approval deadline reached");
+    }
+
+    #[test]
     fn approval_instructions_select_the_listed_domain_and_quote_its_path() {
         use crate::persistence::Domain;
         let mut summary = summary();
@@ -2134,10 +2204,17 @@ mod tests {
             if let Some(scope) = domain.explicit_path() {
                 expected.extend(["--pscope", scope.to_str().unwrap()]);
             }
+            let mut expected_deny = expected.clone();
+            expected_deny.extend(["receive", "deny", "request"]);
+            let deny = description
+                .lines()
+                .find_map(|line| line.strip_prefix("Deny:"))
+                .unwrap();
+            assert_eq!(shell_words::split(deny).unwrap(), expected_deny);
             expected.extend(["receive", "approve", "request"]);
             let approve = description
                 .lines()
-                .find_map(|line| line.strip_prefix("Local command: "))
+                .find_map(|line| line.strip_prefix("Approve: "))
                 .unwrap();
             assert_eq!(shell_words::split(approve).unwrap(), expected);
             if domain.is_default() {
@@ -2158,9 +2235,9 @@ mod tests {
         let path = std::ffi::OsString::from_vec(b"/tmp/non-utf8-\xff".to_vec());
         let domain = crate::persistence::Domain::Explicit(path.into());
         let description = summary().description(&domain, str::to_owned);
-        assert!(description.contains("Approve request request"));
+        assert!(description.contains("Approve or deny request request"));
         assert!(description.contains("same --pscope argument"));
-        assert!(!description.contains("Local command:"));
+        assert!(!description.contains("syq persist receive deny request"));
         assert!(!description.contains("syq persist receive approve request"));
         assert!(!description.contains('\u{fffd}'));
     }
@@ -3519,7 +3596,7 @@ mod tests {
         }
         assert!(!summary.desktop_description(false).contains("deletions"));
         let details = summary.description(&crate::persistence::Domain::default(), str::to_owned);
-        assert!(details.contains("100 bytes, 3 entries; at most 2 deletions"));
+        assert!(details.contains("100 bytes · 3 entries · at most 2 deletions"));
         assert!(details.contains("not been inspected"));
     }
     #[test]

@@ -142,7 +142,7 @@ impl Opts {
         settled.dedup_by(|later, earlier| later.path == earlier.path);
         let roots = removals.roots.get().map(Vec::as_slice).unwrap_or_default();
         for file in settled {
-            let shown = crate::completion_details::display_bytes(&file.path);
+            let shown = crate::output::display_name(&file.path);
             let result = if file.same_file {
                 Err(Refusal::SameFile)
             } else {

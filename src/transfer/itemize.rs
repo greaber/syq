@@ -96,21 +96,6 @@ impl Opts {
         )
     }
 
-    /// The line for a finished regular file, if anything changed: a written
-    /// file, or a `matched` one (its contents already at the destination)
-    /// whose metadata the copy updated.
-    pub(crate) fn itemized_completion(&self, job: &WorkerJob, matched: bool) -> Option<String> {
-        if matched {
-            let destination = job.dst_entry.as_deref()?;
-            let changed = self.metadata_fix_flags(job.rel_bytes(), &job.entry, destination) != 0
-                || self.inode_metadata_differs(job.rel_bytes(), &job.entry, destination);
-            if !changed {
-                return None;
-            }
-        }
-        Some(self.itemized_job(job, matched))
-    }
-
     fn changed_columns(
         &self,
         update: Update,

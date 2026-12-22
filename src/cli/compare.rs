@@ -42,7 +42,8 @@ struct Common {
 #[command(
     name = "syq diff",
     bin_name = "syq diff",
-    about = "Compare files or trees locally, over SSH, or in S3"
+    about = "Compare files or trees locally, over SSH, or in S3.\n\nMatching paths produce no output. For a single file, '.' means the file itself.\nExit status: 0 match, 1 different, 2 error.",
+    before_help = "Examples:\n  syq diff project --into backup --compare hash\n  syq diff report.txt final.txt\n  syq diff project --to s3://bucket --into backup --compare hash,rehash"
 )]
 struct Diff {
     /// Source endpoint ([USER@]HOST[:PORT] or PREFIX://BUCKET[/PATH])
@@ -70,10 +71,17 @@ struct Diff {
     paths: Vec<OsString>,
 }
 
+const MANIFEST_EXAMPLES: &str = "Examples:
+  syq manifest create photos.ndjson photos
+  syq manifest verify photos.ndjson photos
+
+Write a new manifest outside the tree. Verification is silent on a match.";
+
 #[derive(Parser)]
 #[command(
     name = "syq manifest",
     bin_name = "syq manifest",
+    before_help = MANIFEST_EXAMPLES,
     about = "Create or verify a portable file manifest"
 )]
 struct Manifest {
@@ -84,6 +92,7 @@ struct Manifest {
 #[derive(clap::Subcommand)]
 enum Action {
     /// Write a new local manifest of a file or directory tree
+    #[command(before_help = MANIFEST_EXAMPLES)]
     Create {
         /// Digest to record. Add ,rehash to read current S3 bytes
         #[arg(long, default_value="blake3", value_parser=["blake3","sha256","hash","hash,rehash","blake3,rehash","sha256,rehash"])]
@@ -92,6 +101,7 @@ enum Action {
         tree: Tree,
     },
     /// Compare a file or directory tree with a local manifest
+    #[command(before_help = MANIFEST_EXAMPLES)]
     Verify {
         /// Read current S3 bytes using the manifest's digest algorithm
         #[arg(long, value_parser=["rehash","hash,rehash","blake3,rehash","sha256,rehash"])]
@@ -184,13 +194,15 @@ impl Diff {
             .srcs_in
             .take()
             .or_else(|| paths.next())
-            .context("missing source path")?;
+            .context("missing source path. Try syq diff project --into backup --compare hash")?;
         let mut dst = self
             .as_path
             .take()
             .or_else(|| self.into.take())
             .or_else(|| paths.next())
-            .context("missing destination path")?;
+            .context(
+                "missing destination path. Give a second path or use --into DIR or --as PATH",
+            )?;
         anyhow::ensure!(paths.next().is_none(), "unexpected extra path");
         if into && !directory {
             let name = native_basename(src.as_bytes())
