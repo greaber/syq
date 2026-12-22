@@ -416,6 +416,7 @@ async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree(
             None,
             Some((algorithm, part as u64)),
             Some(&mut tree),
+            None,
         )
         .await
         .unwrap();
@@ -430,6 +431,63 @@ async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree(
         subtrees::merge(&tree.finish(), object.size),
         algorithm.hash(&bytes)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_added_bodies_can_enable_the_second_increase() {
+    let engine = super::buffer_tests::planning_engine(&["--s3-retries", "0"]);
+    let ramp = RangeRamp::new(16);
+    let object = Object {
+        key: "object".into(),
+        size: 20 << 20,
+        etag: "\"fixture-v1\"".into(),
+        version: None,
+        metadata: None,
+        checksums: Default::default(),
+        mtime: 0,
+    };
+    let chunk = bytes::Bytes::from(vec![b'x'; 1 << 20]);
+    // Even four complete slow responses cannot open sixteen readers.
+    // Two of the new readers must sustain the earlier rate.
+    assert!(!ramp.sampling(4));
+    for (index, (ms, slots)) in [
+        (10, 4),
+        (10, 8),
+        (10, 8),
+        (10, 8),
+        (20, 8),
+        (10, 8),
+        (20, 8),
+        (10, 16),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let index = index as u64;
+        assert!(ramp.sampling(index));
+        let delay = Duration::from_millis(ms);
+        let body = Body {
+            chunks: VecDeque::from(vec![chunk.clone(); 20]),
+            delay,
+            ready: Box::pin(tokio::time::sleep(delay)),
+            dropped: None,
+        };
+        engine
+            .download_fast_range_into(
+                &object,
+                DownloadSink::Memory(&mut Vec::new()),
+                0,
+                object.size,
+                Some(ByteStream::new(SdkBody::from_body_1_x(body))),
+                None,
+                None,
+                None,
+                Some((&ramp, index)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ramp.slots.available_permits(), slots);
+    }
 }
 
 #[tokio::test(start_paused = true)]

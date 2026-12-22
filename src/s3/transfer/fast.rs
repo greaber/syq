@@ -12,6 +12,94 @@ const MULTIPART_REQUESTS: usize = 64;
 /// upload starts on a far endpoint.
 const FAR_SMALL_REQUESTS: usize = 256;
 
+const LOCAL_PART: u64 = 64 << 20;
+const LOCAL_WORKERS: usize = 4;
+// Stay within the same bound as the parallel writer (8 MiB in active
+// batches, or 16 MiB in direct buffers, plus the queue and SDK buffers).
+const MAX_LOCAL_WORKERS: usize = 16;
+const PROBE_WORKERS: usize = 2 * LOCAL_WORKERS;
+const SAMPLE_BYTES: u64 = 8 << 20;
+
+/// A single object can leave the shared budget idle even when its four
+/// connections spend most of their time waiting for data. Only open more
+/// connections after two of the first four bodies show this independently.
+pub(super) struct RangeRamp {
+    slots: Arc<tokio::sync::Semaphore>,
+    limit: usize,
+    samples: std::sync::Mutex<RangeSamples>,
+}
+
+#[derive(Default)]
+struct RangeSamples {
+    first: Option<Duration>,
+    trial_limit: Option<Duration>,
+    sustained: usize,
+}
+
+impl RangeRamp {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(LOCAL_WORKERS)),
+            limit,
+            samples: Default::default(),
+        }
+    }
+
+    /// Wait before admitting the next range so a failure still stops new
+    /// work. Dropping a finished range frees one slot, even without growth.
+    pub(super) async fn admit(
+        ramp: Option<Arc<Self>>,
+        index: u64,
+    ) -> (u64, Option<tokio::sync::OwnedSemaphorePermit>) {
+        let permit = match ramp {
+            Some(ramp) => Some(
+                ramp.slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("range slots never close"),
+            ),
+            None => None,
+        };
+        (index, permit)
+    }
+
+    /// Sample only the starting ranges and the new ones admitted after
+    /// growth. A replacement admitted at four readers cannot vote for 16.
+    pub(super) fn sampling(&self, index: u64) -> bool {
+        index < LOCAL_WORKERS as u64
+            || (self.limit > PROBE_WORKERS
+                && index < PROBE_WORKERS as u64
+                && self.samples.lock().unwrap().trial_limit.is_some())
+    }
+
+    fn observe(&self, index: u64, waited: Duration) {
+        let mut samples = self.samples.lock().unwrap();
+        if index < LOCAL_WORKERS as u64 {
+            // 8 MiB in 50 ms is 160 MiB/s. Body waits exclude the range's
+            // own hashing and writing, but can include scheduling delays.
+            if waited < Duration::from_millis(50) || samples.trial_limit.is_some() {
+                return;
+            }
+            if let Some(first) = samples.first {
+                let faster = first.min(waited);
+                samples.trial_limit = Some(faster + faster / 3);
+                self.slots
+                    .add_permits(self.limit.min(PROBE_WORKERS) - LOCAL_WORKERS);
+            } else {
+                samples.first = Some(waited);
+            }
+        } else if samples.trial_limit.is_some_and(|limit| waited <= limit) {
+            // A shared bottleneck roughly doubles the wait per range. Require
+            // two added GETs to sustain at least 75% of the earlier rate.
+            samples.sustained += 1;
+            if samples.sustained == 2 {
+                self.slots.add_permits(self.limit - PROBE_WORKERS);
+            }
+        }
+    }
+}
+
 pub(super) enum DownloadSink<'a> {
     Writer(&'a writer::Writer),
     Memory(&'a mut Vec<bytes::Bytes>),
@@ -321,12 +409,55 @@ impl Engine {
                 Route::Upload => 16 * 1024 * 1024,
                 // A few large ranges fill a nearby endpoint's path, and each
                 // range in flight holds several megabytes of buffers.
-                Route::Download if self.tuning.local() => 64 * 1024 * 1024,
+                Route::Download if self.tuning.local() => LOCAL_PART,
                 Route::Download if self.tuning.tigris() => 16 * 1024 * 1024,
                 Route::Download => 8 * 1024 * 1024,
             }
         };
         seed.max(size.div_ceil(10_000).next_multiple_of(1024 * 1024))
+    }
+
+    /// Only a lone object needs to fill the path by itself. Keep existing
+    /// geometry under pacing, fixed part settings or a tight resource budget.
+    pub(super) fn local_download_limit(&self, size: u64, memory: u64) -> Option<usize> {
+        // Leave headroom for the process and socket buffers on small hosts.
+        if memory < 256 << 20
+            || size <= LOCAL_PART
+            || !self.options.automatic_part_size
+            || !self.options.automatic_concurrency
+            || self.bandwidth.is_some()
+            || !self.tuning.local()
+        {
+            return None;
+        }
+        let limit = self
+            .cap_part_workers(MAX_LOCAL_WORKERS)
+            .min(self.tuning.request_limit())
+            // Use the existing socket and descriptor reserve. The payload
+            // cap here accounts for one direct buffer per reader.
+            .min(tuning::small_object_capacity(writer::DIRECT_CHUNK as u64).ok()?);
+        (limit >= LOCAL_WORKERS).then_some(limit)
+    }
+
+    /// Only balance objects that cannot fill four 64 MiB ranges.
+    pub(super) fn balanced_part(&self, size: u64) -> Option<u64> {
+        (self.options.automatic_part_size
+            && size > LOCAL_PART
+            && size < LOCAL_PART * LOCAL_WORKERS as u64)
+            .then(|| {
+                size.div_ceil(LOCAL_WORKERS as u64)
+                    .next_multiple_of(1 << 20)
+            })
+    }
+
+    /// The HEAD needed for recovery can change the latency estimate. Keep
+    /// the original plan outside the window where balancing changes it.
+    pub(super) fn reusable_part(&self, size: u64, planned: u64, saved: u64) -> bool {
+        saved == planned
+            || self.balanced_part(size).is_some_and(|balanced| {
+                (saved == balanced || planned == balanced)
+                    && [8 << 20, 16 << 20, LOCAL_PART, balanced].contains(&saved)
+            })
     }
 
     // On a distant path, halve the round trips for large downloads, leaving
@@ -353,12 +484,16 @@ impl Engine {
                 Route::ServerCopy { .. } => self.tuning.request_capacity(),
                 // The relay's buffer budget bounds the parts in memory.
                 Route::Relay { .. } => 32,
-                Route::Download if self.tuning.local() => 4,
+                Route::Download if self.tuning.local() => LOCAL_WORKERS,
                 Route::Upload if self.tuning.tigris() => 32,
                 // The request limit, not this, bounds parts across objects.
                 Route::Upload | Route::Download => 64,
             }
         };
+        self.cap_part_workers(workers)
+    }
+
+    fn cap_part_workers(&self, workers: usize) -> usize {
         workers.min(
             self.args
                 .transfer
@@ -375,7 +510,7 @@ impl Engine {
     // Keep the usual pacing granularity under a bandwidth cap.
     pub(super) fn parallel_buffered_ranges(&self, workers: usize) -> bool {
         self.tuning.local()
-            && (2..=16).contains(&workers)
+            && (2..=MAX_LOCAL_WORKERS).contains(&workers)
             && self.tuning.request_limit() > 1
             && self.bandwidth.is_none()
     }
@@ -400,6 +535,7 @@ impl Engine {
             initial_slot,
             algorithm.map(|algorithm| (algorithm, length)),
             tree,
+            None,
         )
         .await
         .map(|(hash, _)| hash)
@@ -415,6 +551,7 @@ impl Engine {
         initial_slot: Option<crate::s3::tuning::Permit>,
         hashing: Option<(HashAlgorithm, u64)>,
         mut tree: Option<&mut subtrees::Part>,
+        mut sample: Option<(&RangeRamp, u64)>,
     ) -> Result<(String, Option<String>)> {
         let mut slot = match initial_slot {
             Some(slot) => slot,
@@ -520,6 +657,14 @@ impl Engine {
                     }
                     response.body
                 };
+                let header_wait = waited;
+                let mut observe = |done: u64, waited: Duration| {
+                    if attempt == 0 && done >= SAMPLE_BYTES {
+                        if let Some((ramp, index)) = sample.take() {
+                            ramp.observe(index, waited - header_wait);
+                        }
+                    }
+                };
                 if !output.direct() {
                     let mut body = body;
                     loop {
@@ -575,6 +720,7 @@ impl Engine {
                                 batch_size = 0;
                             }
                         }
+                        observe(done, waited);
                         anyhow::ensure!(!recover(done, waited), SlowRead);
                     }
                     anyhow::ensure!(done == length, "S3 body truncated");
@@ -625,6 +771,7 @@ impl Engine {
                     self.pace(want as u64).await?;
                     buffer = writer.write_direct(buffer, offset + done, padded).await?;
                     done += want as u64;
+                    observe(done, waited);
                     anyhow::ensure!(!recover(done, waited), SlowRead);
                 }
                 let mut extra = [0];

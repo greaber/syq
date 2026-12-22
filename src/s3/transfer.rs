@@ -769,6 +769,15 @@ impl Engine {
                     .await?;
                 }
                 let mut service_times = service_times.into_iter();
+                let local_limit = if let [job] = &plan[..] {
+                    #[cfg(target_os = "linux")]
+                    let memory = crate::resources::Capacity::initial_memory();
+                    #[cfg(not(target_os = "linux"))]
+                    let memory = u64::MAX;
+                    self.local_download_limit(job.size, memory)
+                } else {
+                    None
+                };
                 parallel(plan, workers, |mut job| {
                     let service_time = service_times.next().flatten();
                     let engine = self.clone();
@@ -782,7 +791,10 @@ impl Engine {
                         engine.check_cancelled()?;
                         let result = match prepared {
                             Ok(()) => {
-                                match engine.download(&mut job, &dst, dirs, service_time).await {
+                                match engine
+                                    .download(&mut job, &dst, dirs, service_time, local_limit)
+                                    .await
+                                {
                                     Err(error) => Err(engine.archive_error(&job.key, error).await),
                                     result => result,
                                 }
@@ -2990,6 +3002,7 @@ impl Engine {
         destination: &Destination,
         directories: DirectoryMetadata,
         service_time: Option<(i64, u32)>,
+        local_limit: Option<usize>,
     ) -> Result<Outcome> {
         let known_source = job.source_object.as_deref().map(Object::expression_file);
         let source_facts = known_source.as_ref().map_or(
@@ -3008,8 +3021,13 @@ impl Engine {
         if selected == Some(false) {
             return Ok(Outcome::Skipped("filtered out"));
         }
-        let part_size = self.part_size(job.size);
-        let range_size = self.download_range_size(job.size, part_size);
+        let layout = |size| {
+            let part = local_limit
+                .and_then(|_| self.balanced_part(size))
+                .unwrap_or_else(|| self.part_size(size));
+            (part, self.download_range_size(size, part))
+        };
+        let (part_size, range_size) = layout(job.size);
         let expected_hash = job.mapping.as_ref().and_then(|m| m.expected_hash.as_ref());
         let requires_regular_file = expected_hash.is_some();
         let expected_hash = expected_hash.filter(|_| !self.args.dry_run);
@@ -3154,6 +3172,13 @@ impl Engine {
                         "S3 source disappeared after listing",
                     )
                 })?
+        };
+        // A HEAD can supersede a stale listing. Balance the actual size
+        // then, but keep the original layout for a latency-only change.
+        let (part_size, range_size) = if object.size != job.size {
+            layout(object.size)
+        } else {
+            (part_size, range_size)
         };
         job.kind = object.kind();
         if self.args.selection.expressions.active() {
@@ -3487,7 +3512,7 @@ impl Engine {
             if old.etag != object.etag
                 || old.version != object.version
                 || old.size != object.size
-                || old.part_size != part_size
+                || !self.reusable_part(object.size, part_size, old.part_size)
             {
                 remove_partial(root, old)?;
                 state.clear()?;
@@ -3554,6 +3579,7 @@ impl Engine {
         }
         if let Some((old, Some(donor))) = donor {
             let size = object.size;
+            let part_size = old.part_size;
             let (parts, algorithm) = (old.parts.clone(), old.hash_algorithm);
             let downloaded = recorded_bytes(&parts, size, part_size);
             let new_algorithm = record.hash_algorithm;
@@ -3597,6 +3623,10 @@ impl Engine {
                     Vec::new()
                 }
             };
+            // Only keep the previous boundaries if verified parts survived.
+            if !copied.is_empty() {
+                record.part_size = part_size;
+            }
             for (index, hash) in copied {
                 record.parts.insert(index, hash);
                 seeded.insert(index);
@@ -3614,6 +3644,7 @@ impl Engine {
             ))
         };
         let range_algorithm = record.hash_algorithm;
+        let part_size = record.part_size;
         let reused_partial = !record.parts.is_empty();
         // Fetch only missing parts on resume, even when just one half of
         // a larger GET survived. Recovery precludes an initial GET above.
@@ -3657,9 +3688,14 @@ impl Engine {
         let parts = object.size.div_ceil(part_size);
         let _interval = self.progress.copying_interval();
         let failed = std::sync::atomic::AtomicBool::new(false);
+        let limit = local_limit
+            .filter(|&limit| limit > workers && parts > workers as u64 && !reused_partial)
+            .unwrap_or(workers);
+        let ramp = (limit > workers).then(|| Arc::new(fast::RangeRamp::new(limit)));
         let copied = stream::iter((0..parts).step_by((range_size / part_size) as usize))
+            .then(|index| fast::RangeRamp::admit(ramp.clone(), index))
             .take_while(|_| std::future::ready(!failed.load(Relaxed)))
-            .map(|index| {
+            .map(|(index, range_slot)| {
                 let output = output.clone();
                 let file = file.clone();
                 let record = record.clone();
@@ -3667,6 +3703,12 @@ impl Engine {
                 let engine = self.clone();
                 let state = &state;
                 let initial = if index == 0 { initial.take() } else { None };
+                // The metadata GET can have buffered data while the partial
+                // file was created. Compare only fresh reads with each other.
+                let sample = ramp
+                    .as_ref()
+                    .filter(|r| initial.is_none() && r.sampling(index))
+                    .cloned();
                 let slot = if index == 0 {
                     initial_slot.take()
                 } else {
@@ -3674,6 +3716,7 @@ impl Engine {
                 };
                 let seeded = seeded.contains(&index);
                 async move {
+                    let _range_slot = range_slot;
                     let offset = index * part_size;
                     let length = range_size.min(object.size - offset);
                     if seeded {
@@ -3705,6 +3748,7 @@ impl Engine {
                                 slot,
                                 Some((range_algorithm, part_size)),
                                 tree.as_mut(),
+                                sample.as_deref().map(|r| (r, index)),
                             )
                             .await?;
                         output.flush().await?;
@@ -3736,7 +3780,7 @@ impl Engine {
                     Ok((index, pieces))
                 }
             })
-            .buffer_unordered(workers)
+            .buffer_unordered(limit)
             .inspect(|result| {
                 if result.is_err() {
                     failed.store(true, Relaxed);
@@ -3952,6 +3996,7 @@ impl Engine {
                     initial,
                     initial_slot,
                     algorithm.map(|algorithm| (algorithm, object.size)),
+                    None,
                     None,
                 )
                 .await?
