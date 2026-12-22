@@ -621,25 +621,8 @@ fn one_upload_that_cannot_be_stored_does_not_stop_the_others() {
     std::fs::write(source.join("bad"), vec![b'x'; 40 << 20]).unwrap();
     std::fs::write(source.join("good"), vec![b'x'; SIZE]).unwrap();
     let server = Server::start("recovery-upload-unwritable");
-    // The usual three parts at once would fail too few requests.
-    let usual = server.command(temp.path());
-    let mut command = Command::new(usual.get_program());
-    command
-        .current_dir(temp.path())
-        .args(usual.get_args().map(|arg| {
-            if arg == "s3-parts-per-object=3" {
-                "s3-parts-per-object=8".as_ref()
-            } else {
-                arg
-            }
-        }));
-    for (name, value) in usual.get_envs() {
-        match value {
-            Some(value) => command.env(name, value),
-            None => command.env_remove(name),
-        };
-    }
-    let output = command
+    let output = server
+        .command_with_eight_parts_at_once(temp.path())
         .args(["--s3-endpoint", &server.address])
         .args(["--performance-tuning", "s3-objects=1"])
         .args([

@@ -32,21 +32,21 @@ impl std::fmt::Debug for Requests {
     }
 }
 
-/// How the parts of one object count towards the stop. An object that the
-/// service cannot read or store fails every one of them, which says no more
-/// about the service than one failure does. Once a part was answered the
-/// object is being served, and each part that fails after that counts.
+/// How the parts of one object count towards the stop. The service may be
+/// unable to read or store that object alone, and then all of them fail. So
+/// until it has answered one, they never reach the limit by themselves: it
+/// takes the failure of something else as well.
 #[derive(Debug, Default)]
 pub(crate) struct Parts {
     answered: AtomicBool,
-    counted: AtomicBool,
+    failures: AtomicU32,
 }
 impl Parts {
     pub(crate) fn answered(&self) {
         self.answered.store(true, Relaxed);
     }
     fn counts(&self) -> bool {
-        self.answered.load(Relaxed) || !self.counted.swap(true, Relaxed)
+        self.answered.load(Relaxed) || self.failures.fetch_add(1, Relaxed) + 1 < LIMIT
     }
 }
 
@@ -125,31 +125,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_objects_parts_count_once_until_one_is_answered() {
-        let outage = Outage::default();
-        let failures = || outage.failures.load(Relaxed);
-        // Every part of two objects fails: two failures.
-        for object in [Parts::default(), Parts::default()] {
-            for _ in 0..2 * LIMIT {
-                outage.part_failed(Some(&object), true);
+    fn an_objects_parts_stop_nothing_by_themselves_until_one_is_answered() {
+        let fail = |outage: &Outage, parts: &Parts, count| {
+            for _ in 0..count {
+                outage.part_failed(Some(parts), true);
             }
-        }
-        assert_eq!(failures(), 2);
+            outage.stopped.load(Relaxed)
+        };
+        // However many parts of one object fail, it takes another request.
+        let outage = Outage::default();
+        assert!(!fail(&outage, &Parts::default(), 3 * LIMIT));
+        assert!(fail(&outage, &Parts::default(), 1));
         // The service goes away while it is serving an object.
-        let served = Parts::default();
-        outage.part_failed(Some(&served), true);
+        let (outage, served) = (Outage::default(), Parts::default());
         served.answered();
-        for _ in 0..LIMIT - 4 {
-            outage.part_failed(Some(&served), true);
-        }
-        assert_eq!(failures(), LIMIT - 1);
-        assert!(!outage.stopped.load(Relaxed));
+        assert!(!fail(&outage, &served, LIMIT - 1));
+        assert!(fail(&outage, &served, 1));
         // A refusal is an answer, whichever part it is for.
+        let outage = Outage::default();
+        assert!(!fail(&outage, &Parts::default(), LIMIT - 1));
         outage.part_failed(Some(&Parts::default()), false);
-        assert_eq!(failures(), 0);
-        for _ in 0..LIMIT {
-            outage.part_failed(None, true);
-        }
+        assert!(!fail(&outage, &Parts::default(), LIMIT - 1));
+        // Requests that are not parts always count.
+        outage.part_failed(None, true);
         assert!(outage.stopped.load(Relaxed));
     }
 

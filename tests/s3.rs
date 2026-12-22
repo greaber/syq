@@ -201,6 +201,26 @@ impl Server {
         }
         command
     }
+    /// As `command`, but an object has eight parts in flight, not three:
+    /// enough failures in a row to look like an outage.
+    fn command_with_eight_parts_at_once(&self, temp: &Path) -> Command {
+        let usual = self.command(temp);
+        let mut command = Command::new(usual.get_program());
+        command.current_dir(temp).args(usual.get_args().map(|arg| {
+            if arg == "s3-parts-per-object=3" {
+                "s3-parts-per-object=8".as_ref()
+            } else {
+                arg
+            }
+        }));
+        for (name, value) in usual.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        command
+    }
     fn cp(&self, temp: &Path, args: &[&str]) -> Output {
         self.command(temp)
             .args(["--s3-endpoint", &self.address])
@@ -1983,7 +2003,7 @@ fn serve(
         }
         return;
     }
-    if fault == "unreadable-objects" {
+    if fault == "unreadable-object" {
         let bad = first.contains("/bucket/bad");
         let mut fields = vec![("ETag".into(), "\"fixture\"".into())];
         match method {
@@ -5174,20 +5194,19 @@ fn s3_upload_retries_corrupted_data_with_a_warning_within_the_budget() {
     }
 }
 
-/// Every range of an object that the service cannot read fails, but that is
-/// one failure: nine from three such objects are not an outage, and the
-/// objects after them are still copied.
+/// Every range of an object that the service cannot read fails. By itself that
+/// is no outage: the objects after it are still copied.
 #[test]
-fn a_few_unreadable_objects_do_not_look_like_an_outage() {
-    let server = Server::start("unreadable-objects");
+fn one_object_that_cannot_be_read_does_not_stop_the_others() {
+    let server = Server::start("unreadable-object");
     let temp = crate::test_support::tempdir().unwrap();
     let names = ["good0", "good1", "good2"];
     let output = server
-        .command_with_part_size(temp.path(), 0, true)
+        .command_with_eight_parts_at_once(temp.path())
         .args(["--s3-endpoint", &server.address])
         .args(["--performance-tuning", "s3-objects=1"])
         .args(["--performance-tuning", "s3-requests=64"])
-        .args(["--from", "s3://bucket", "bad0", "bad1", "bad2"])
+        .args(["--from", "s3://bucket", "bad"])
         .args(names)
         .args(["--into", "copies"])
         .capture_output()
@@ -5197,8 +5216,8 @@ fn a_few_unreadable_objects_do_not_look_like_an_outage() {
         let copy = temp.path().join("copies").join(name);
         assert_eq!(std::fs::read(copy).unwrap(), b"good");
     }
-    // Each object's three ranges in flight fail; the ten others send nothing.
-    assert!((3..=9).contains(&server.probes.load(Ordering::Relaxed)));
+    // Its eight ranges in flight fail; the five others send nothing.
+    assert_eq!(server.probes.load(Ordering::Relaxed), 8);
 }
 
 #[test]

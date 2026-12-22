@@ -602,7 +602,8 @@ impl Engine {
         let mut fragments = bytes::BytesMut::new();
         loop {
             self.check_cancelled()?;
-            if attempt == 0 && siblings.is_some_and(|s| s.failed.load(Relaxed)) {
+            let unsent = attempt == 0 && initial.is_none();
+            if unsent && siblings.is_some_and(|s| s.failed.load(Relaxed)) {
                 slot.unused();
                 return Err(Stopped.into());
             }
@@ -615,14 +616,6 @@ impl Engine {
             // Whether this attempt's GET succeeded. A body or local write that
             // fails afterwards is not a sign that the service is down.
             let mut answered = initial.is_some();
-            let served = || {
-                if let Some(siblings) = siblings {
-                    siblings.parts.answered();
-                }
-            };
-            if answered {
-                served();
-            }
             let mut retry_delay = None;
             // Whether the GET failed in a way no resend can fix.
             let mut unanswerable = false;
@@ -685,7 +678,9 @@ impl Engine {
                     )
                     .map_err(|error| Permanent(error.to_string()))?;
                     answered = true;
-                    served();
+                    if let Some(siblings) = siblings {
+                        siblings.parts.answered();
+                    }
                     if response.content_length() != Some(attempt_length as i64)
                         || response.e_tag() != Some(object.etag.as_str())
                         || (length > 0
@@ -896,6 +891,16 @@ pub(super) struct Siblings {
     /// to send a request return [`Stopped`] instead.
     pub failed: std::sync::atomic::AtomicBool,
     parts: crate::s3::outage::Parts,
+}
+impl Siblings {
+    /// `answered` when the first range's response is there already.
+    pub(super) fn new(answered: bool) -> Self {
+        let siblings = Self::default();
+        if answered {
+            siblings.parts.answered();
+        }
+        siblings
+    }
 }
 
 /// A range that sent no request because another of its object had failed.

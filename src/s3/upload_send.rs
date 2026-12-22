@@ -186,10 +186,10 @@ pub(super) mod tests {
         assert_eq!(result.unwrap_err().code(), Some("BadDigest"));
     }
 
-    /// Every part of an upload that the service cannot store fails, which is
-    /// no outage. Once it has stored one, each of the others counts.
+    /// The parts of an upload that the service cannot store all fail, which
+    /// is no outage by itself. Once it has stored one, it can be.
     #[tokio::test(start_paused = true)]
-    async fn an_uploads_parts_count_as_one_failure_until_one_is_stored() {
+    async fn an_uploads_parts_stop_nothing_by_themselves_until_one_is_stored() {
         use super::super::outage::{Outage, Parts, LIMIT};
         use futures_util::FutureExt;
         let (flag, outage) = (AtomicBool::new(false), Outage::default());

@@ -3755,7 +3755,7 @@ impl Engine {
         let object = Arc::new(object);
         let parts = object.size.div_ceil(part_size);
         let _interval = self.progress.copying_interval();
-        let siblings = Arc::new(fast::Siblings::default());
+        let siblings = Arc::new(fast::Siblings::new(initial.is_some()));
         let limit = local_limit
             .filter(|&limit| limit > workers && parts > workers as u64 && !reused_partial)
             .unwrap_or(workers);
