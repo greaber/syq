@@ -476,7 +476,7 @@ fn completion_suppresses_repeats_without_losing_values_or_repeatable_flags() {
     assert_completion_candidates(
         &t,
         &["syq", "cp", "--ignore=*.tmp", "--ignore"],
-        &["--ignore", "--ignore-from"],
+        &["--ignore", "--ignore-from", "--ignore-from-fd"],
     );
     assert_completion_candidates(
         &t,
@@ -489,6 +489,29 @@ fn completion_suppresses_repeats_without_losing_values_or_repeatable_flags() {
         &t,
         &["syq", "persist", "connect", "--timeout=5", "--time"],
         &[],
+    );
+}
+
+#[test]
+fn completion_repeats_ignore_descriptors_and_keeps_mappings_exclusive() {
+    let t = Tmp::new();
+    assert_completion_candidates(
+        &t,
+        &["syq", "cp", "--ignore-from-fd", "3", "--ignore"],
+        &["--ignore", "--ignore-from", "--ignore-from-fd"],
+    );
+    assert_completion_candidates(
+        &t,
+        &["syq", "cp", "--ignore-from-fd", "3", "--mapping"],
+        &[],
+    );
+    for prefix in ["--mapping", "--ignore", "--src", "--as", "--pru"] {
+        assert_completion_candidates(&t, &["syq", "cp", "--mapping-fd", "0", prefix], &[]);
+    }
+    assert_completion_candidates(
+        &t,
+        &["syq", "cp", "--mapping-fd", "0", "--into"],
+        &["--into"],
     );
 }
 
