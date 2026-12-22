@@ -15,7 +15,7 @@ const FAR_SMALL_REQUESTS: usize = 256;
 const LOCAL_PART: u64 = 64 << 20;
 const LOCAL_WORKERS: usize = 4;
 // Stay within the same bound as the parallel writer (8 MiB in active
-// batches, plus the shared queue and the SDK's per-connection buffers).
+// batches, or 16 MiB in direct buffers, plus the queue and SDK buffers).
 const MAX_LOCAL_WORKERS: usize = 16;
 const PROBE_WORKERS: usize = 2 * LOCAL_WORKERS;
 const SAMPLE_BYTES: u64 = 8 << 20;
@@ -26,8 +26,14 @@ const SAMPLE_BYTES: u64 = 8 << 20;
 pub(super) struct RangeRamp {
     slots: Arc<tokio::sync::Semaphore>,
     limit: usize,
-    slow: std::sync::atomic::AtomicUsize,
-    sustained: std::sync::atomic::AtomicUsize,
+    samples: std::sync::Mutex<RangeSamples>,
+}
+
+#[derive(Default)]
+struct RangeSamples {
+    first: Option<Duration>,
+    trial_limit: Option<Duration>,
+    sustained: usize,
 }
 
 impl RangeRamp {
@@ -35,8 +41,7 @@ impl RangeRamp {
         Self {
             slots: Arc::new(tokio::sync::Semaphore::new(LOCAL_WORKERS)),
             limit,
-            slow: Default::default(),
-            sustained: Default::default(),
+            samples: Default::default(),
         }
     }
 
@@ -59,25 +64,38 @@ impl RangeRamp {
         (index, permit)
     }
 
-    // Two 8 MiB samples per starting range. Spending 50 ms waiting for
-    // data caps a GET at 160 MiB/s even before hashing and writing it.
-    fn probe(&self, waited: Duration) -> bool {
-        if waited < Duration::from_millis(50) {
-            return false;
-        }
-        if self.slow.fetch_add(1, Relaxed) == 1 {
-            self.slots
-                .add_permits(self.limit.min(PROBE_WORKERS) - LOCAL_WORKERS);
-        }
-        self.limit > PROBE_WORKERS
+    /// Sample only the starting ranges and the new ones admitted after
+    /// growth. A replacement admitted at four readers cannot vote for 16.
+    pub(super) fn sampling(&self, index: u64) -> bool {
+        index < LOCAL_WORKERS as u64
+            || (self.limit > PROBE_WORKERS
+                && index < PROBE_WORKERS as u64
+                && self.samples.lock().unwrap().trial_limit.is_some())
     }
 
-    fn confirm(&self, first: Duration, next: Duration) {
-        // Doubling the number of readers on a shared bottleneck roughly
-        // doubles the wait per range. Require two ranges to keep at least
-        // three quarters of their rate before doubling again.
-        if next <= first + first / 3 && self.sustained.fetch_add(1, Relaxed) == 1 {
-            self.slots.add_permits(self.limit - PROBE_WORKERS);
+    fn observe(&self, index: u64, waited: Duration) {
+        let mut samples = self.samples.lock().unwrap();
+        if index < LOCAL_WORKERS as u64 {
+            // 8 MiB in 50 ms is 160 MiB/s. Body waits exclude the range's
+            // own hashing and writing, but can include scheduling delays.
+            if waited < Duration::from_millis(50) || samples.trial_limit.is_some() {
+                return;
+            }
+            if let Some(first) = samples.first {
+                let faster = first.min(waited);
+                samples.trial_limit = Some(faster + faster / 3);
+                self.slots
+                    .add_permits(self.limit.min(PROBE_WORKERS) - LOCAL_WORKERS);
+            } else {
+                samples.first = Some(waited);
+            }
+        } else if samples.trial_limit.is_some_and(|limit| waited <= limit) {
+            // A shared bottleneck roughly doubles the wait per range. Require
+            // two added GETs to sustain at least 75% of the earlier rate.
+            samples.sustained += 1;
+            if samples.sustained == 2 {
+                self.slots.add_permits(self.limit - PROBE_WORKERS);
+            }
         }
     }
 }
@@ -414,30 +432,32 @@ impl Engine {
         }
         let limit = self
             .cap_part_workers(MAX_LOCAL_WORKERS)
-            .min(self.tuning.request_limit());
+            .min(self.tuning.request_limit())
+            // Use the existing socket and descriptor reserve. The payload
+            // cap here accounts for one direct buffer per reader.
+            .min(tuning::small_object_capacity(writer::DIRECT_CHUNK as u64).ok()?);
         (limit >= LOCAL_WORKERS).then_some(limit)
     }
 
-    /// Keep 64 MiB ranges on large objects. If that would leave starting
-    /// workers idle or one range much longer, divide the object evenly.
-    pub(super) fn download_part_size(&self, size: u64, balance: bool, saved: Option<u64>) -> u64 {
-        let usual = self.part_size(size);
-        if !self.options.automatic_part_size
-            || size <= LOCAL_PART
-            || size >= LOCAL_PART * LOCAL_WORKERS as u64
-        {
-            return usual;
-        }
-        let balanced = size
-            .div_ceil(LOCAL_WORKERS as u64)
-            .next_multiple_of(1 << 20);
-        // Latency and batch size can change across runs. Keep the saved
-        // boundaries for any automatic layout in this size range.
-        match saved {
-            Some(part) if [8 << 20, 16 << 20, LOCAL_PART, balanced].contains(&part) => part,
-            _ if balance => balanced,
-            _ => usual,
-        }
+    /// Only balance objects that cannot fill four 64 MiB ranges.
+    pub(super) fn balanced_part(&self, size: u64) -> Option<u64> {
+        (self.options.automatic_part_size
+            && size > LOCAL_PART
+            && size < LOCAL_PART * LOCAL_WORKERS as u64)
+            .then(|| {
+                size.div_ceil(LOCAL_WORKERS as u64)
+                    .next_multiple_of(1 << 20)
+            })
+    }
+
+    /// The HEAD needed for recovery can change the latency estimate. Keep
+    /// the original plan outside the window where balancing changes it.
+    pub(super) fn reusable_part(&self, size: u64, planned: u64, saved: u64) -> bool {
+        saved == planned
+            || self.balanced_part(size).is_some_and(|balanced| {
+                (saved == balanced || planned == balanced)
+                    && [8 << 20, 16 << 20, LOCAL_PART, balanced].contains(&saved)
+            })
     }
 
     // On a distant path, halve the round trips for large downloads, leaving
@@ -531,7 +551,7 @@ impl Engine {
         initial_slot: Option<crate::s3::tuning::Permit>,
         hashing: Option<(HashAlgorithm, u64)>,
         mut tree: Option<&mut subtrees::Part>,
-        mut ramp: Option<&RangeRamp>,
+        mut sample: Option<(&RangeRamp, u64)>,
     ) -> Result<(String, Option<String>)> {
         let mut slot = match initial_slot {
             Some(slot) => slot,
@@ -641,21 +661,10 @@ impl Engine {
                     response.body
                 };
                 let header_wait = waited;
-                let mut first_wait = None;
-                let mut sample = |done: u64, waited: Duration| {
-                    if attempt != 0 || done < SAMPLE_BYTES {
-                        return;
-                    }
-                    if let Some(probe) = ramp {
-                        let elapsed = waited - header_wait;
-                        match first_wait {
-                            None if probe.probe(elapsed) => first_wait = Some(elapsed),
-                            Some(_) if done < 2 * SAMPLE_BYTES => (),
-                            Some(first) => {
-                                probe.confirm(first, elapsed - first);
-                                ramp = None;
-                            }
-                            None => ramp = None,
+                let mut observe = |done: u64, waited: Duration| {
+                    if attempt == 0 && done >= SAMPLE_BYTES {
+                        if let Some((ramp, index)) = sample.take() {
+                            ramp.observe(index, waited - header_wait);
                         }
                     }
                 };
@@ -714,7 +723,7 @@ impl Engine {
                                 batch_size = 0;
                             }
                         }
-                        sample(done, waited);
+                        observe(done, waited);
                         anyhow::ensure!(!recover(done, waited), SlowRead);
                     }
                     anyhow::ensure!(done == length, "S3 body truncated");
@@ -765,7 +774,7 @@ impl Engine {
                     self.pace(want as u64).await?;
                     buffer = writer.write_direct(buffer, offset + done, padded).await?;
                     done += want as u64;
-                    sample(done, waited);
+                    observe(done, waited);
                     anyhow::ensure!(!recover(done, waited), SlowRead);
                 }
                 let mut extra = [0];

@@ -2997,7 +2997,9 @@ impl Engine {
         if selected == Some(false) {
             return Ok(Outcome::Skipped("filtered out"));
         }
-        let part_size = self.download_part_size(job.size, local_limit.is_some(), None);
+        let part_size = local_limit
+            .and_then(|_| self.balanced_part(job.size))
+            .unwrap_or_else(|| self.part_size(job.size));
         let range_size = self.download_range_size(job.size, part_size);
         let expected_hash = job.mapping.as_ref().and_then(|m| m.expected_hash.as_ref());
         let requires_regular_file = expected_hash.is_some();
@@ -3454,26 +3456,15 @@ impl Engine {
             Some(recovery) => recovery,
             None => self.open_download_state(root, &object.key, &job.path)?,
         };
-        let matches = saved.as_ref().is_some_and(|old| {
-            old.etag == object.etag && old.version == object.version && old.size == object.size
-        });
-        // A recovery record precludes the initial GET. Keep the saved part
-        // boundaries if the record describes this object and a valid layout.
-        let (part_size, range_size) = if matches || object.size != job.size {
-            let part = self.download_part_size(
-                object.size,
-                local_limit.is_some(),
-                saved.as_ref().filter(|_| matches).map(|old| old.part_size),
-            );
-            (part, self.download_range_size(object.size, part))
-        } else {
-            (part_size, range_size)
-        };
         if let Some(old) = &saved {
             if old.schema != 1 && old.schema != 2 {
                 bail!("unsupported S3 download recovery schema");
             }
-            if !matches || old.part_size != part_size {
+            if old.etag != object.etag
+                || old.version != object.version
+                || old.size != object.size
+                || !self.reusable_part(object.size, part_size, old.part_size)
+            {
                 remove_partial(root, old)?;
                 state.clear()?;
                 saved = None;
@@ -3539,6 +3530,7 @@ impl Engine {
         }
         if let Some((old, Some(donor))) = donor {
             let size = object.size;
+            let part_size = old.part_size;
             let (parts, algorithm) = (old.parts.clone(), old.hash_algorithm);
             let downloaded = recorded_bytes(&parts, size, part_size);
             let new_algorithm = record.hash_algorithm;
@@ -3582,6 +3574,10 @@ impl Engine {
                     Vec::new()
                 }
             };
+            // Only keep the previous boundaries if verified parts survived.
+            if !copied.is_empty() {
+                record.part_size = part_size;
+            }
             for (index, hash) in copied {
                 record.parts.insert(index, hash);
                 seeded.insert(index);
@@ -3599,6 +3595,7 @@ impl Engine {
             ))
         };
         let range_algorithm = record.hash_algorithm;
+        let part_size = record.part_size;
         let reused_partial = !record.parts.is_empty();
         // Fetch only missing parts on resume, even when just one half of
         // a larger GET survived. Recovery precludes an initial GET above.
@@ -3650,7 +3647,6 @@ impl Engine {
             .then(|index| fast::RangeRamp::admit(ramp.clone(), index))
             .take_while(|_| std::future::ready(!failed.load(Relaxed)))
             .map(|(index, range_slot)| {
-                let sample = ramp.as_ref().filter(|_| index < workers as u64).cloned();
                 let output = output.clone();
                 let file = file.clone();
                 let record = record.clone();
@@ -3658,6 +3654,12 @@ impl Engine {
                 let engine = self.clone();
                 let state = &state;
                 let initial = if index == 0 { initial.take() } else { None };
+                // The metadata GET can have buffered data while the partial
+                // file was created. Compare only fresh reads with each other.
+                let sample = ramp
+                    .as_ref()
+                    .filter(|r| initial.is_none() && r.sampling(index))
+                    .cloned();
                 let slot = if index == 0 {
                     initial_slot.take()
                 } else {
@@ -3697,7 +3699,7 @@ impl Engine {
                                 slot,
                                 Some((range_algorithm, part_size)),
                                 tree.as_mut(),
-                                sample.as_deref(),
+                                sample.as_deref().map(|r| (r, index)),
                             )
                             .await?;
                         output.flush().await?;

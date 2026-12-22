@@ -434,7 +434,7 @@ async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree(
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_consistently_slow_bodies_enable_the_second_increase() {
+async fn only_added_bodies_can_enable_the_second_increase() {
     let engine = super::buffer_tests::planning_engine(&["--s3-retries", "0"]);
     let ramp = RangeRamp::new(16);
     let object = Object {
@@ -447,23 +447,27 @@ async fn only_consistently_slow_bodies_enable_the_second_increase() {
         mtime: 0,
     };
     let chunk = bytes::Bytes::from(vec![b'x'; 1 << 20]);
-    // Slow down one of four after the first sample by splitting the
-    // remaining chunks. That body's vote must not count twice.
-    for (ms, split, slots) in [
-        (1, false, 4),
-        (10, true, 4),
-        (10, false, 8),
-        (10, false, 16),
-    ] {
+    // Even four complete slow responses cannot open sixteen readers.
+    // Two of the new readers must sustain the earlier rate.
+    assert!(!ramp.sampling(4));
+    for (index, (ms, slots)) in [
+        (10, 4),
+        (10, 8),
+        (10, 8),
+        (10, 8),
+        (20, 8),
+        (10, 8),
+        (20, 8),
+        (10, 16),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let index = index as u64;
+        assert!(ramp.sampling(index));
         let delay = Duration::from_millis(ms);
-        let mut chunks = VecDeque::from(vec![chunk.clone(); 8]);
-        if split {
-            chunks.extend(std::iter::repeat_n(chunk.slice(..1 << 19), 24));
-        } else {
-            chunks.extend(std::iter::repeat_n(chunk.clone(), 12));
-        }
         let body = Body {
-            chunks,
+            chunks: VecDeque::from(vec![chunk.clone(); 20]),
             delay,
             ready: Box::pin(tokio::time::sleep(delay)),
             dropped: None,
@@ -478,7 +482,7 @@ async fn only_consistently_slow_bodies_enable_the_second_increase() {
                 None,
                 None,
                 None,
-                Some(&ramp),
+                Some((&ramp, index)),
             )
             .await
             .unwrap();

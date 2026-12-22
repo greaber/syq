@@ -344,6 +344,9 @@ fn a_low_open_file_limit_fails_only_small_uploads() {
     limits.rlim_cur = limits.rlim_cur.min(64);
     crate::fsops::set_nofile_limits(&limits).unwrap();
     assert!(tuning::small_object_capacity(1024).is_err());
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(1));
+    assert_eq!(engine.local_download_limit(1 << 30, u64::MAX), None);
     let small = || std::iter::repeat_n(1024u64, 100);
     // Downloads of small objects, few or many, a count the user fixed,
     for count in [2, 100] {
@@ -490,28 +493,32 @@ fn lone_local_downloads_balance_short_objects_and_keep_both_recovery_layouts() {
     const MIB: u64 = 1 << 20;
     let engine = planning_engine(&[]);
     engine.tuning.observe_control(Duration::from_millis(1));
-    let part = |size, saved| engine.download_part_size(size, true, saved);
-    assert_eq!(part(64 * MIB, None), 64 * MIB);
-    assert_eq!(part(64 * MIB + 1, None), 17 * MIB);
-    assert_eq!(part(128 * MIB, None), 32 * MIB);
-    assert_eq!(part(192 * MIB + 1, None), 49 * MIB);
-    assert_eq!(part(256 * MIB, None), 64 * MIB);
-    assert_eq!(part(1024 * MIB, None), 64 * MIB);
-    assert_eq!(part(640_001 * MIB, None), 65 * MIB);
-    for saved in [8, 16, 32, 64] {
-        assert_eq!(part(128 * MIB, Some(saved * MIB)), saved * MIB);
+    assert_eq!(engine.balanced_part(64 * MIB), None);
+    assert_eq!(engine.balanced_part(64 * MIB + 1), Some(17 * MIB));
+    assert_eq!(engine.balanced_part(128 * MIB), Some(32 * MIB));
+    assert_eq!(engine.balanced_part(192 * MIB + 1), Some(49 * MIB));
+    assert_eq!(engine.balanced_part(256 * MIB), None);
+    assert_eq!(engine.balanced_part(1024 * MIB), None);
+    assert_eq!(engine.part_size(640_001 * MIB), 65 * MIB);
+    for other in [8, 16, 64] {
+        assert!(engine.reusable_part(128 * MIB, 32 * MIB, other * MIB));
+        assert!(engine.reusable_part(128 * MIB, other * MIB, 32 * MIB));
     }
-    assert_eq!(part(128 * MIB, Some(29 * MIB)), 32 * MIB);
-    assert_eq!(
-        engine.download_part_size(128 * MIB, false, Some(32 * MIB)),
-        32 * MIB
-    );
-    assert_eq!(engine.download_part_size(128 * MIB, false, None), 64 * MIB);
+    assert!(!engine.reusable_part(128 * MIB, 32 * MIB, 29 * MIB));
     let explicit = planning_engine(&["--performance-tuning=s3-part-size=9M"]);
-    assert_eq!(
-        explicit.download_part_size(128 * MIB, false, Some(32 * MIB)),
-        9 * MIB
-    );
+    assert!(!explicit.reusable_part(128 * MIB, 9 * MIB, 32 * MIB));
+}
+
+#[test]
+fn faster_head_preserves_the_part_size_planned_before_recovery() {
+    let engine = planning_engine(&[]);
+    let size = 1 << 30;
+    engine.tuning.observe_control(Duration::from_millis(5));
+    let planned = engine.part_size(size);
+    engine.tuning.observe_control(Duration::from_millis(1));
+    assert_ne!(planned, engine.part_size(size));
+    assert!(engine.reusable_part(size, planned, 8 << 20));
+    assert!(!engine.reusable_part(size, planned, 64 << 20));
 }
 
 #[test]
@@ -555,12 +562,12 @@ async fn local_ranges_need_two_slow_bodies_and_respect_the_ceiling() {
     let next = RangeRamp::admit(Some(ramp.clone()), 4);
     tokio::pin!(next);
     assert!(futures_util::poll!(&mut next).is_pending());
-    ramp.probe(Duration::from_millis(49));
-    ramp.probe(Duration::from_millis(50));
+    ramp.observe(0, Duration::from_millis(49));
+    ramp.observe(1, Duration::from_millis(50));
     assert!(futures_util::poll!(&mut next).is_pending());
-    ramp.probe(Duration::from_millis(70));
+    ramp.observe(2, Duration::from_millis(70));
     active.push(next.await);
-    ramp.probe(Duration::from_millis(100));
+    ramp.observe(3, Duration::from_millis(100));
     assert_eq!(ramp.slots.available_permits(), 2);
     drop(active);
     assert_eq!(ramp.slots.available_permits(), 7);
