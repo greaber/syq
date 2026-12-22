@@ -621,12 +621,12 @@ impl Planner<'_> {
             || jobs.multiple_files()
             || jobs.destination(0).is_some()
             || !self.directory_restorations.is_empty()
+            // An already-open control may have a smaller reply queue.
+            || self.dst.reply_queue().unwrap_or(0) < crate::transfer_tuning::COMPARE_REQUESTS
             || !opts.ssh_channels.can_lend_control(job.entry.size, capacity)
             || opts.snapshots.enabled()
             || opts.has_expected_for(job)
             || opts.protects_existing_contents()
-            || opts.hardlinks
-            || opts.delete
             || opts.source_removals.is_some()
             || job.inplace
             || job.compare_per_file

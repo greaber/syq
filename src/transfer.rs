@@ -3378,6 +3378,28 @@ fn run_transfer(
         itemize_root_name: srcs.first().map(Location::basename).unwrap_or_default(),
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
     };
+    // A private upload control may become a destination worker. Its reader
+    // is created before planning, so allow the full comparison queue in case
+    // Prepare discovers a partial. Planning still bounds its own lookups and
+    // metadata batches. Never enlarge a scan reader (source or --delete).
+    let may_lend_control = autotune
+        && opts.dst_remote
+        && !opts.src_remote
+        && !opts.delete
+        && !opts.hardlinks
+        && !opts.dry_run
+        && !opts.inplace
+        && !opts.sparse
+        && !opts.block_explicit
+        && opts.reuses_blocks()
+        && args.transfer.tuning_options.is_none()
+        && bwlimit.is_none()
+        && dst_ep.private_ssh_login().is_some();
+    if may_lend_control {
+        if let Endpoint::Remote(spec) = &mut dst_ep {
+            spec.read_ahead = crate::transfer_tuning::COMPARE_REQUESTS;
+        }
+    }
     if let Some(results) = progress.results_writer() {
         results.mapping_metadata(opts.mapping_metadata.clone());
     }
@@ -6131,7 +6153,8 @@ fn run_transfer(
                                 if let Some(&capacity) = opts.capacity.get() {
                                     let available =
                                         args.transfer.connections.min(gate.resource_limit());
-                                    if !destination_results
+                                    if may_lend_control
+                                        && !destination_results
                                         && !destination_path_prepared
                                         && st.lend_upload_control(&jobs, available, capacity)
                                     {
@@ -6347,7 +6370,11 @@ fn run_transfer(
             initial,
             &tune::endpoint_info(&src_ep),
             &tune::endpoint_info(&dst_ep),
-            autotune && args.transfer.tuning_options.is_none(),
+            // A count selected under this single file's ceiling must not
+            // become the starting count for other copies on the same route.
+            autotune
+                && args.transfer.tuning_options.is_none()
+                && opts.ssh_channels.upload_control.get().is_none(),
         );
     }
 

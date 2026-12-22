@@ -3758,17 +3758,8 @@ impl RemoteSpec {
                     ),
                     None => (output, Box::new(input)),
                 };
-            // A private SSH control may later carry an automatic upload.
-            // Buffer a full write window so the helper can answer while
-            // the worker is sending. Keep the planner's depth unchanged.
-            let buffered =
-                if matches!(role, ConnectionRole::Control) && self.ssh_multiplexer.is_some() {
-                    replies.max(crate::transfer_tuning::COMPARE_WINDOW)
-                } else {
-                    replies
-                };
             let reader =
-                spawn_observed_reader(input, buffered, reply_bytes(&role), observation.clone())?;
+                spawn_observed_reader(input, replies, reply_bytes(&role), observation.clone())?;
             anyhow::Ok((output, reader))
         })();
         let (output, (rx, reader, batch_receipts)) = match started {
