@@ -661,11 +661,9 @@ impl Engine {
             DownloadSink::Memory(_) => writer::BUFFERED_CHUNK,
         };
         let mut fragments = bytes::BytesMut::new();
-        // The object can have grown since it was planned.
-        let left = |done| self.progress.bytes_left().max(object.size - offset - done);
         // Settled for all attempts. Direct writes need an alignment that an
         // interrupted buffered attempt can leave.
-        let direct = output.direct(left(0));
+        let direct = output.direct(self.progress.bytes_left());
         loop {
             self.check_cancelled()?;
             let unsent = attempt == 0 && initial.is_none();
@@ -877,7 +875,7 @@ impl Engine {
                     buffer.bytes_mut()[want..padded].fill(0);
                     self.pace(want as u64).await?;
                     buffer = writer
-                        .write_block(buffer, offset + done, padded, left(done))
+                        .write_block(buffer, offset + done, padded, self.progress.bytes_left())
                         .await?;
                     done += want as u64;
                     observe(done, waited);

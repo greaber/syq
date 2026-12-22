@@ -3880,7 +3880,8 @@ impl Engine {
         let output = match self.download_writer(
             file.clone(),
             object.size,
-            !part_size.is_multiple_of(super::writer::direct_alignment())
+            Some(part_size),
+            !part_size.is_multiple_of(4096)
                 || digests
                     .iter()
                     .any(|digest| !stream_blake3 || digest.algorithm != HashAlgorithm::Blake3),
@@ -3963,7 +3964,7 @@ impl Engine {
                             )
                             .await?;
                         output.flush().await?;
-                        output.write_back(offset, length, engine.progress.bytes_left());
+                        output.write_back(offset, length);
                         Ok::<_, anyhow::Error>((hashes, tree.map(subtrees::Part::finish)))
                     };
                     let result = if parallel {
@@ -4094,12 +4095,15 @@ impl Engine {
         &self,
         file: Arc<std::fs::File>,
         size: u64,
+        part_size: Option<u64>,
         readback: bool,
     ) -> Result<super::writer::Writer> {
         let writer = super::writer::Writer::with_readback(file, size, readback)?;
+        // Ranges that are written in different ways may not share a page.
+        let shared = part_size.is_some_and(|size| !size.is_multiple_of(super::writer::page()));
         // A move removes the source next. Do not leave more of what is then
         // the only copy unwritten than necessary.
-        Ok(if self.args.copy_policy.moving {
+        Ok(if shared || self.args.copy_policy.moving {
             writer.without_page_cache()
         } else {
             writer
@@ -4304,7 +4308,7 @@ impl Engine {
         let m = file.metadata()?;
         let identity = (m.dev(), m.ino());
         let mut cleanup = PartialCleanup::new(root, partial.clone(), identity);
-        let output = self.download_writer(file.clone(), object.size, digests.len() > 1)?;
+        let output = self.download_writer(file.clone(), object.size, None, digests.len() > 1)?;
         let copied = self
             .download_fast_range(
                 object,

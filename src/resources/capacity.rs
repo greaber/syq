@@ -552,13 +552,14 @@ mod linux {
         available_within(bytes, hierarchy)
     }
 
-    /// Whether a memory controller of cgroup v1 can limit this process.
+    /// Whether a memory controller of cgroup v1 can limit this process. Its
+    /// path does not tell: a container can see its own limit as the root.
     fn in_old_memory_cgroup(membership: &str) -> bool {
-        membership.lines().any(|line| {
-            let mut fields = line.splitn(3, ':').skip(1);
-            let controllers = fields.next().unwrap_or_default();
-            controllers.split(',').any(|name| name == "memory") && fields.next() != Some("/")
-        })
+        let controllers = |line: &str| line.split(':').nth(1).map(str::to_owned);
+        membership
+            .lines()
+            .filter_map(controllers)
+            .any(|names| names.split(',').any(|name| name == "memory"))
     }
 
     fn available_within(
@@ -711,7 +712,7 @@ mod linux {
         assert_eq!(available_within(Some(1000), hierarchy()), Some(1000));
         for (membership, limited) in [
             ("0::/user.slice", false),
-            ("4:memory:/\n0::/user.slice", false),
+            ("4:memory:/\n0::/user.slice", true),
             ("5:cpu,cpuacct:/a\n4:memory:/docker/1f\n0::/", true),
             ("3:hugetlb,memory:/a:b", true),
             ("3:name=memory:/a", false),

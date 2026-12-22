@@ -532,6 +532,15 @@ fn optional(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// Whether [`write_out`] and [`check_written`] know of all writes to the file.
+/// On overlayfs those reach a file of another filesystem, and NFS reports the
+/// failure of one write to the next.
+pub(crate) fn on_local_disk(file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata()
+        .is_ok_and(|m| Target::on_file(file, m.dev()) == Some(Target::Disk))
+}
+
 /// Write part of a file to the disk and wait for that part. A system that
 /// cannot is no error, but a disk that fails is.
 pub(crate) fn write_out(file: &File, offset: u64, len: u64) -> io::Result<()> {

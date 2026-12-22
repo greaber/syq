@@ -714,9 +714,7 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
             .unwrap(),
     );
     file.set_len(size).unwrap();
-    let output = writer::Writer::with_readback(file.clone(), size, false)
-        .unwrap()
-        .with_cache_room(0);
+    let output = writer::Writer::with_readback(file.clone(), size, false).unwrap();
     // macOS uses the buffered path. Linux exercises the production direct-I/O
     // path when the temporary filesystem supports it.
     let bytes = data();
@@ -731,7 +729,6 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
         mtime: 0,
     };
     let engine = super::buffer_tests::planning_engine(&["--s3-retries", "0"]);
-    engine.progress.bytes_total.store(size, Relaxed);
     // 64 chunks of 1 KiB, 30s apart = 1920s inside one DIRECT_CHUNK read.
     let mut steady = Body::slow(&bytes, false);
     steady.delay = Duration::from_secs(30);
@@ -762,9 +759,7 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
     );
 
     // A stalled direct-I/O read with no peers times out at BODY_IDLE_TIMEOUT.
-    let output = writer::Writer::with_readback(file.clone(), size, false)
-        .unwrap()
-        .with_cache_room(0);
+    let output = writer::Writer::with_readback(file.clone(), size, false).unwrap();
     let mut stalled = Body::slow(&bytes, true);
     stalled.delay = Duration::from_secs(120);
     stalled.ready = Box::pin(tokio::time::sleep(Duration::from_secs(3600)));
