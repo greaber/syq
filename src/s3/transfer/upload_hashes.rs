@@ -78,7 +78,7 @@ pub(super) fn file(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if batch::matches_request(request, part_checksums, whole, comparison) {
         if let Some(engine) = batch::for_file(file, size, part_size) {
-            return batch::hash(size, part_size, engine, open);
+            return batch::hash(size, part_size, engine, comparison.is_some(), open);
         }
     }
     ranges(size, part_size, part_checksums, whole, comparison, open)
