@@ -894,7 +894,7 @@ impl Policy {
     }
 
     fn probe_activity(&self, rate: Option<f64>, sample: Duration, ready_growth: bool) -> u64 {
-        if ready_growth && self.n <= SSH_TAIL_PROBE_LIMIT {
+        if self.ssh_discovery && ready_growth && self.n <= SSH_TAIL_PROBE_LIMIT {
             // Setup has already finished. Leave a full measurement window
             // even if the next doubling doubles throughput again.
             activity_for_samples(rate, self.n, sample, 2.0)
@@ -1948,12 +1948,7 @@ pub fn run_with_interval<S: WorkSource>(
         // offload, skip the measurement ramp and restore the ordinary local
         // starting count before userspace ranges become the bottleneck.
         let requested = sched.take_worker_count_request().min(policy.max);
-        // Check the live readers as soon as setup and scanning allow it.
-        // Waiting for a measurement can miss the first short read groups.
-        let batch_start = if matches!(policy.state, State::Initial)
-            && policy_start.elapsed() >= poll
-            && gate.measurement_ready(active)
-        {
+        let batch_start = if observations.supplied && policy_start.elapsed() >= poll {
             sched.take_batch_start(active).min(policy.max)
         } else {
             0
@@ -2018,11 +2013,17 @@ pub fn run_with_interval<S: WorkSource>(
             );
         if batch_growth {
             // Leave a window to detect a slowdown and another for groups in
-            // flight. At low rates allow at least one issued file and one
-            // runnable file per worker in that second window.
-            let window = activity_for_samples(policy.probe_base(), policy.n, sample, 1.0);
-            let reserve = window.max((policy.n as u64).saturating_mul(2 * FILE_CREDIT));
-            required = required.min(window.saturating_add(reserve));
+            // flight. Check the file count too: a few large files can cover
+            // the activity threshold but leave no runnable work after setup.
+            let work = sched.tuning_work(policy.n, 0, FILE_CREDIT);
+            if work.queued_files + work.unread_batch_files >= policy.n.saturating_mul(4) {
+                required = required.min(activity_for_samples(
+                    policy.probe_base(),
+                    policy.n,
+                    sample,
+                    2.0,
+                ));
+            }
         }
         let connecting_batch = batch_growth && !gate.ready_through(policy.n);
         if policy.n != active

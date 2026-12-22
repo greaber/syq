@@ -1351,7 +1351,10 @@ impl Worker {
         };
         if std::mem::take(&mut self.first_batch) {
             let replacing = jobs.first().is_some_and(|job| job.dst_entry.is_some());
-            if self.sched.start_with_one_file(replacing) {
+            if self
+                .sched
+                .start_with_one_file(replacing, self.gate.active())
+            {
                 self.batch_budget.start_with_one_file();
             }
         }

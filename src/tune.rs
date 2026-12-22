@@ -255,57 +255,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn a_scan_finishing_during_startup_need_not_wait_for_a_rate_sample() {
-        struct Scan {
-            sched: Arc<Sched>,
-            sampled: AtomicBool,
-        }
-        impl Meter for Scan {
-            fn bytes(&self) -> u64 {
-                0
-            }
-            fn files(&self) -> u64 {
-                // Stop at the next snapshot, whether for activation or a poll.
-                if self.sampled.swap(true, Relaxed) {
-                    self.sched.abort();
-                }
-                0
-            }
-            fn set_active(&self, n: usize) {
-                if n == 1 {
-                    // The initial snapshot saw the scan still in progress.
-                    self.sched.scan_done();
-                }
-            }
-        }
-        let sched = Arc::new(Sched::new(32 << 20, 128 << 20));
-        for i in 0..64 {
-            sched.push_file(crate::sched::tests::test_job(
-                format!("f{i}").as_bytes(),
-                4096,
-            ));
-        }
-        sched.set_batch_start(8);
-        let gate = Gate::new(1);
-        gate.mark_ready(0);
-        let meter = Arc::new(Scan {
-            sched: sched.clone(),
-            sampled: Default::default(),
-        });
-        let policy = sched.batch_read(|| {
-            run_with_interval(
-                Policy::new(1, 1, 8).with_transport(TransportProfile::Local),
-                gate.clone(),
-                sched.clone(),
-                meter,
-                |id| gate.mark_ready(id),
-                Duration::from_millis(10),
-            )
-        });
-        assert_eq!(policy.active(), 8);
-    }
-
-    #[test]
     fn slow_local_growth_leaves_work_to_reject_a_slower_probe() {
         struct Flow {
             sched: Arc<Sched>,
@@ -352,17 +301,19 @@ mod integration_tests {
 
         // 180 files cover a window but run out during this slowdown.
         // 240 include the reserve but fall short of the normal three windows.
-        for (slow, remaining, drain, expected) in [
-            (true, 240, false, true),
-            (true, 180, false, false),
-            (false, 240, false, false),
-            (true, 240, true, false),
+        for (slow, remaining, size, drain, expected) in [
+            (true, 240, 4096, false, true),
+            (true, 180, 4096, false, false),
+            (false, 240, 4096, false, false),
+            (true, 240, 4096, true, false),
+            // Two windows of activity but too few runnable files.
+            (true, 110, FILE_CREDIT, false, false),
         ] {
             let sched = Arc::new(Sched::new(32 << 20, 128 << 20));
             for i in 0..remaining {
                 sched.push_file(crate::sched::tests::test_job(
                     format!("f{i}").as_bytes(),
-                    4096,
+                    size,
                 ));
             }
             sched.scan_done();

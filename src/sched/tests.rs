@@ -1185,16 +1185,17 @@ fn tail_gate_combines_bytes_file_credit_and_duration_requirement() {
 #[test]
 fn original_batch_readers_start_small_only_for_eligible_replacements() {
     let sched = Sched::new(64, 128);
-    assert!(!sched.start_with_one_file(true));
+    assert!(!sched.start_with_one_file(true, 32));
     sched.set_batch_start(32);
-    assert!(sched.start_with_one_file(true));
-    assert!(!sched.start_with_one_file(false));
+    assert!(!sched.start_with_one_file(true, 4));
+    assert!(sched.start_with_one_file(true, 32));
+    assert!(!sched.start_with_one_file(false, 32));
     sched.set_batch_start(0);
-    assert!(!sched.start_with_one_file(true));
+    assert!(!sched.start_with_one_file(true, 32));
     sched.set_batch_start(32);
     sched.scan_done();
     sched.batch_read(|| sched.take_batch_start(1));
-    assert!(sched.start_with_one_file(false));
+    assert!(sched.start_with_one_file(false, 32));
 }
 
 #[test]

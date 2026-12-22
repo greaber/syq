@@ -1581,10 +1581,12 @@ impl Sched {
         self.slow_batch_reads.get().is_some()
     }
 
-    /// A local read submits the whole group synchronously. Get the first
-    /// replacement back before committing to a full group on unknown storage.
-    pub fn start_with_one_file(&self, replacing: bool) -> bool {
-        (replacing && self.batch_start.load(Acquire) != 0) || self.slow_batch_reads()
+    /// Shorten the first synchronous read once the selected count is
+    /// active. At a limited start, keep the ordinary group so the startup
+    /// check can still see the readers before they wait on pending writes.
+    pub fn start_with_one_file(&self, replacing: bool, active: usize) -> bool {
+        let target = self.batch_start.load(Acquire);
+        (replacing && target != 0 && active >= target) || self.slow_batch_reads()
     }
 
     pub fn initial_batch(&self, started: Instant) -> bool {

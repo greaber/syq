@@ -305,7 +305,11 @@ fn remaining_work_requirement_scales_with_rate_not_worker_count() {
 
 #[test]
 fn a_strong_local_gain_requires_a_measured_doubling() {
-    let mut policy = Policy::new(32, MIN, 128).with_transport(TransportProfile::Local);
+    let local = Policy::new(32, MIN, 128).with_transport(TransportProfile::Local);
+    // Rechecking a low-rate local probe with connections ready must
+    // not opt it into the shorter prepared SSH limit.
+    assert_eq!(local.probe_activity(Some(20.0), SAMPLE, true), 150);
+    let mut policy = local;
     assert!(!policy.strong_doubling(200.0));
     measure(&mut policy, 100.0);
     assert!(!policy.strong_doubling(149.0));
