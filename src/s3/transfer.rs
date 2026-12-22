@@ -1019,12 +1019,13 @@ impl Engine {
                     let reason = match outcome {
                         Outcome::Copied(_) => "content_differs",
                         Outcome::Metadata(_)
-                        | Outcome::BestEffortOwnership(_)
+                        | Outcome::ConditionalGroup(_)
                         | Outcome::ReplaceLocally(_)
                         | Outcome::ReplaceByDownload(_) => "metadata_differs",
                         Outcome::Matched(_)
                         | Outcome::Skipped(_)
                         | Outcome::ExistingDirectory
+                        | Outcome::OwnershipKept(_)
                         | Outcome::PendingDirectoryMetadata => return bytes,
                     };
                     writer.emit_trace(&crate::results::TraceRecord {
@@ -1034,7 +1035,7 @@ impl Engine {
                         kind: kind.as_str(),
                         bytes,
                         reason,
-                        ownership_conditional: matches!(outcome, Outcome::BestEffortOwnership(_)),
+                        ownership_conditional: matches!(outcome, Outcome::ConditionalGroup(_)),
                     });
                 }
             }
@@ -3262,7 +3263,6 @@ impl Engine {
             let (meta, flags) = local::symlink_metadata(&metadata, &self.args, explicit, !same);
             let prepare = crate::fsops::new_symlink_metadata(root, &meta, flags);
             if let Some(current) = existing.filter(|_| same) {
-                use crate::proto::flags;
                 let change = local::symlink_metadata_change(root, current, &metadata, flags);
                 if change == local::MetadataChange::None {
                     return Ok(Outcome::Matched(MatchBasis::SymlinkTarget));
@@ -3280,7 +3280,10 @@ impl Engine {
                 }
                 // A new link may inherit a group the user cannot set.
                 // Publish only if the staged link actually got that group.
-                if !self.args.dry_run && flags & flags::GROUP != 0 && current.gid != meta.gid {
+                if change == local::MetadataChange::ConditionalGroup {
+                    if self.args.dry_run {
+                        return Ok(Outcome::ConditionalGroup(None));
+                    }
                     directories.before_write(root, &path);
                     if root.try_replace_symlink_with_group(
                         &path,
@@ -3292,7 +3295,7 @@ impl Engine {
                         return Ok(Outcome::Metadata(None));
                     }
                 }
-                return Ok(Outcome::BestEffortOwnership(None));
+                return Ok(Outcome::OwnershipKept(None));
             }
             if !self.args.dry_run {
                 directories.create_missing_parents(root, &path)?;
@@ -3399,7 +3402,8 @@ impl Engine {
             return Ok(match change {
                 local::MetadataChange::None => Outcome::Matched(basis),
                 local::MetadataChange::Updated => Outcome::Metadata(None),
-                local::MetadataChange::BestEffortOwnership => Outcome::BestEffortOwnership(None),
+                local::MetadataChange::ConditionalGroup => Outcome::ConditionalGroup(None),
+                local::MetadataChange::OwnershipKept => Outcome::OwnershipKept(None),
             });
         }
         if self.args.dry_run {

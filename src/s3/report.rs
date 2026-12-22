@@ -63,7 +63,8 @@ pub(super) enum Outcome {
     ReplaceLocally(u64),
     ReplaceByDownload(u64),
     Metadata(Option<u64>),
-    BestEffortOwnership(Option<u64>),
+    ConditionalGroup(Option<u64>),
+    OwnershipKept(Option<u64>),
     PendingDirectoryMetadata,
     Matched(MatchBasis),
     ExistingDirectory,
@@ -76,7 +77,8 @@ impl Outcome {
         match change {
             MetadataChange::None => Self::ExistingDirectory,
             MetadataChange::Updated => Self::Metadata(Some(0)),
-            MetadataChange::BestEffortOwnership => Self::BestEffortOwnership(Some(0)),
+            MetadataChange::ConditionalGroup => Self::ConditionalGroup(Some(0)),
+            MetadataChange::OwnershipKept => Self::OwnershipKept(Some(0)),
         }
     }
 
@@ -93,7 +95,9 @@ impl Outcome {
             Self::Copied(bytes) | Self::ReplaceLocally(bytes) | Self::ReplaceByDownload(bytes) => {
                 Some(bytes)
             }
-            Self::Metadata(bytes) | Self::BestEffortOwnership(bytes) => bytes,
+            Self::Metadata(bytes) | Self::ConditionalGroup(bytes) | Self::OwnershipKept(bytes) => {
+                bytes
+            }
             Self::PendingDirectoryMetadata | Self::ExistingDirectory => Some(0),
             Self::Matched(_) | Self::Skipped(_) => None,
         }
@@ -108,7 +112,7 @@ pub(crate) struct CopyDisplay {
     local_replacements: AtomicU64,
     local_replacement_bytes: AtomicU64,
     downloaded_replacements: AtomicU64,
-    best_effort_ownership: AtomicU64,
+    ownership_kept: AtomicU64,
     matched: AtomicU64,
     first_match: OnceLock<MatchBasis>,
     mixed_matches: AtomicBool,
@@ -187,7 +191,8 @@ impl CopyDisplay {
         let checked = self.copied.load(Relaxed)
             + self.local_replacements.load(Relaxed)
             + p.metadata_updates.load(Relaxed)
-            + self.best_effort_ownership.load(Relaxed)
+            + self.ownership_kept.load(Relaxed)
+            + p.ownership_unconfirmed.load(Relaxed)
             + skipped;
         let total = p.files_total.load(Relaxed);
         let bytes = self.transferred(p);
@@ -301,10 +306,14 @@ impl CopyDisplay {
                     "updated metadata"
                 }
             }
-            Outcome::BestEffortOwnership(_) => {
-                self.best_effort_ownership.fetch_add(1, Relaxed);
+            Outcome::ConditionalGroup(_) => {
+                p.ownership_unconfirmed.fetch_add(1, Relaxed);
+                "ownership depends on permissions"
+            }
+            Outcome::OwnershipKept(_) => {
+                self.ownership_kept.fetch_add(1, Relaxed);
                 if self.preview {
-                    "ownership depends on permissions"
+                    "would keep existing ownership"
                 } else {
                     "kept existing ownership"
                 }
@@ -390,7 +399,8 @@ impl CopyDisplay {
         let downloaded_replacements = self.downloaded_replacements.load(Relaxed);
         let transferred = self.transferred(p);
         let metadata = p.metadata_updates.load(Relaxed);
-        let ownership = self.best_effort_ownership.load(Relaxed);
+        let ownership = self.ownership_kept.load(Relaxed);
+        let conditional = p.ownership_unconfirmed.load(Relaxed);
         let matched = self.matched.load(Relaxed);
         let skipped = self.skipped.load(Relaxed);
         let errors = p.errors.load(Relaxed);
@@ -432,7 +442,7 @@ impl CopyDisplay {
                 "{action} on {} → {target}",
                 count(metadata, "object")
             ));
-        } else if ownership > 0 {
+        } else if ownership > 0 || conditional > 0 {
             parts.push(target);
         } else if code == 0 && removed == 0 && blocked == 0 && matched > 0 && skipped == 0 {
             parts.push(format!("Up to date · {target}"));
@@ -460,9 +470,15 @@ impl CopyDisplay {
         if metadata > 0 && copied + replaced > 0 {
             parts.push(count(metadata, "metadata update"));
         }
+        if conditional > 0 {
+            parts.push(format!(
+                "ownership depends on permissions for {}",
+                count(conditional, "object")
+            ));
+        }
         if ownership > 0 {
             let action = if self.preview {
-                "ownership depends on permissions for"
+                "would keep existing ownership on"
             } else {
                 "kept existing ownership on"
             };
