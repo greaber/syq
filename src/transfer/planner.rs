@@ -546,6 +546,40 @@ pub(super) struct Mapped {
     pub(super) other_stats: Option<std::collections::HashMap<PathBytes, Option<Entry>>>,
 }
 
+impl Mapped {
+    // Only the start of a scan can stand on its own. A continuation
+    // may contain leaves below a directory blocked by an earlier batch.
+    fn plain_root(&self) -> bool {
+        match (self.dirs.first(), self.others.as_slice()) {
+            (None, []) => true,
+            (None, [file]) => file.e.kind == Kind::File && file.e.path.is_empty(),
+            (Some((_, _, root)), files) => {
+                root.path.is_empty() && files.iter().all(|p| p.e.kind == Kind::File)
+            }
+            _ => false,
+        }
+    }
+
+    fn use_leaf_stats(&mut self, stats: &mut impl Iterator<Item = Option<Entry>>) {
+        if !self.others.is_empty() {
+            self.other_stats = Some(
+                self.others
+                    .iter()
+                    .map(|p| p.dst.clone())
+                    .zip(stats)
+                    .collect(),
+            );
+        }
+    }
+}
+
+/// A combined lookup may withhold the leaves until after directory creation
+/// or access preparation. An absent entry within a returned list is different.
+struct BatchStats {
+    dirs: Vec<Option<Entry>>,
+    others: Option<Vec<Option<Entry>>>,
+}
+
 /// What --delete found on the destination that the source doesn't have.
 #[derive(Default)]
 pub(super) struct Deletes {
@@ -2172,21 +2206,14 @@ impl Planner<'_> {
             }
         }
         before_apply();
-        let mut stats = self.named_file_stats(&buffered)?.into_iter();
-        let observed = self.dst.requests_sent();
-        for mut m in buffered {
-            // As with early scan lookups, a control request (in particular
-            // a metadata repair) can invalidate every remaining observation.
-            if let Some(file) = m.others.first() {
-                if let Some(entry) = stats
-                    .next()
-                    .filter(|_| self.dst.requests_sent() == observed)
-                {
-                    m.other_stats =
-                        Some(std::collections::HashMap::from([(file.dst.clone(), entry)]));
-                }
+        let mut buffered = buffered.into_iter();
+        while !buffered.as_slice().is_empty() {
+            let count = self.replay_lookup_len(buffered.as_slice());
+            if count == 1 {
+                self.apply_mapped(buffered.next().unwrap())?;
+                continue;
             }
-            self.apply_mapped(m)?;
+            self.replay_group(&mut buffered, count)?;
         }
         if !self.collision {
             self.finish_hardlink_planning()?;
@@ -2195,11 +2222,10 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// A named file has a scan batch of its own. Once all claims have
-    /// passed, look up their destinations together, keeping replay in source
-    /// order. Only plain stats qualify: strict and rich lookups can fail on
-    /// a later file before an earlier one has had its turn.
-    fn named_file_stats(&mut self, buffered: &[Mapped]) -> Result<Vec<Option<Entry>>> {
+    /// Share a plain destination lookup across consecutive scans, without
+    /// combining their claims, creation policies or application order. Strict
+    /// and rich lookups can fail on a later path before an earlier one's turn.
+    fn replay_lookup_len(&self, buffered: &[Mapped]) -> usize {
         let opts = self.opts;
         if buffered.len() < 2
             || !self.looks_up_batches()
@@ -2208,30 +2234,119 @@ impl Planner<'_> {
             || self.mutation_root_condition != TargetCondition::Any
             || opts.src_remote
             || opts.restricted_receiver
-            || opts.rsync_creation
             || opts.hardlinks
             || opts.inplace
             || opts.expressions.update.is_some()
             || opts.inode_preservation.any()
         {
-            return Ok(Vec::new());
+            return 1;
         }
-        // One entry per source root at most. stat_many also splits
-        // requests by path bytes, including long destination prefixes.
-        let mut paths = Vec::new();
+        // Bound both the paths we clone and the results held for replay.
+        let mut entries = 0;
+        let mut bytes = 0;
+        let mut count = 0;
         for mapped in buffered {
-            match (mapped.dirs.as_slice(), mapped.others.as_slice()) {
-                ([], []) => continue,
-                ([], [file]) if file.e.kind == Kind::File && file.e.path.is_empty() => {
-                    paths.push(file.dst.clone());
-                }
-                _ => return Ok(Vec::new()),
+            entries += mapped.dirs.len() + mapped.others.len();
+            if entries > crate::scan::BATCH || !mapped.plain_root() {
+                break;
             }
+            for path in mapped
+                .dirs
+                .iter()
+                .map(|(p, _, _)| p)
+                .chain(mapped.others.iter().map(|p| &p.dst))
+            {
+                bytes += source_request_bytes(path, None);
+            }
+            if bytes > SOURCE_BATCH_PATH_BYTES {
+                break;
+            }
+            count += 1;
         }
-        if paths.len() < 2 {
-            return Ok(Vec::new());
+        count.max(1)
+    }
+
+    /// The receiver only looks up leaves when all the directories are
+    /// ready. Otherwise, or after a mutation, still batch consecutive
+    /// file-only scans. Never repeat a combined lookup for the same
+    /// suffix, even when every batch needs a repair.
+    fn replay_group(
+        &mut self,
+        buffered: &mut std::vec::IntoIter<Mapped>,
+        count: usize,
+    ) -> Result<()> {
+        let group = &buffered.as_slice()[..count];
+        let directories: Vec<_> = group
+            .iter()
+            .flat_map(|m| &m.dirs)
+            .map(|(path, _, _)| path.clone())
+            .collect();
+        let stats = if directories.is_empty() {
+            None
+        } else {
+            let others: Vec<_> = group
+                .iter()
+                .flat_map(|m| &m.others)
+                .map(|p| p.dst.clone())
+                .collect();
+            if let Some(request) = Request::plan_batch(&directories, &others, false) {
+                let response = self.dst.call(request)?;
+                self.batch_stats(response, directories.len(), others.len())?
+            } else {
+                None
+            }
+        };
+        let mut observed = self.dst.requests_sent();
+        let mut stats =
+            stats.map(|stats| (stats.dirs.into_iter(), stats.others.map(Vec::into_iter)));
+        let mut remaining = count;
+        while remaining != 0 {
+            // Access changes, creation and metadata repairs all go through
+            // this connection. Forget even observations of unrelated paths.
+            if self.dst.requests_sent() != observed {
+                stats = None;
+            }
+            if stats.as_ref().is_none_or(|(_, leaves)| leaves.is_none()) {
+                let plain = buffered.as_slice()[..remaining]
+                    .iter()
+                    .take_while(|m| m.dirs.is_empty())
+                    .count();
+                if plain > 0 {
+                    let paths: Vec<_> = buffered.as_slice()[..plain]
+                        .iter()
+                        .flat_map(|m| &m.others)
+                        .map(|p| p.dst.clone())
+                        .collect();
+                    let expected = paths.len();
+                    let mut files = self.stat_many(paths)?.into_iter();
+                    anyhow::ensure!(files.len() == expected, "destination stat count changed");
+                    // This lookup alone cannot invalidate the directories.
+                    observed = self.dst.requests_sent();
+                    for mut mapped in buffered.by_ref().take(plain) {
+                        if self.dst.requests_sent() == observed {
+                            mapped.use_leaf_stats(&mut files);
+                        }
+                        self.apply_mapped(mapped)?;
+                    }
+                    remaining -= plain;
+                    continue;
+                }
+            }
+            let mut mapped = buffered.next().unwrap();
+            if let Some((dirs, leaves)) = &mut stats {
+                mapped.dir_stats = Some(dirs.by_ref().take(mapped.dirs.len()).collect());
+                if let Some(leaves) = leaves {
+                    mapped.use_leaf_stats(leaves);
+                }
+            } else {
+                // A previous repair invalidated this directory. Look up
+                // just its own batch as in an unbuffered scan.
+                self.inspect_destination_batch(&mut mapped, None)?;
+            }
+            self.apply_mapped(mapped)?;
+            remaining -= 1;
         }
-        self.stat_many(paths)
+        Ok(())
     }
 
     /// Everything after the mapping loop: stat, create directories, filter,
@@ -2297,6 +2412,7 @@ impl Planner<'_> {
         // the same filtered list drives creation, listing and deferred
         // metadata so they can't disagree.
         if !dirs.is_empty() {
+            let observed = self.dst.requests_sent();
             let mut stats = if self.destination_children_known_missing {
                 self.stat_fresh_descendants(
                     root_entry.as_ref(),
@@ -2364,6 +2480,11 @@ impl Planner<'_> {
                 }
                 self.itemize_existing_directories(&planned, dst_root);
                 self.defer_directory_metadata(&planned)?;
+                // Even an existing directory can need an early permission
+                // or group change. Observe its children after that change.
+                if self.dst.requests_sent() != observed {
+                    other_stats = None;
+                }
             }
         }
 
@@ -4475,14 +4596,29 @@ impl Planner<'_> {
                     (directories, others, response)
                 }
             };
+        if let Some(stats) = self.batch_stats(response, directories.len(), others.len())? {
+            mapped.dir_stats = Some(stats.dirs);
+            if let Some(stats) = stats.others {
+                mapped.other_stats = Some(others.into_iter().zip(stats).collect());
+            }
+        }
+        Ok(())
+    }
+
+    fn batch_stats(
+        &mut self,
+        response: Response,
+        directories: usize,
+        others: usize,
+    ) -> Result<Option<BatchStats>> {
         match ok(response, "plan destination batch")? {
             Response::BatchPlan {
                 directories: dir_stats,
                 others: other_stats,
-            } if dir_stats.len() == directories.len()
+            } if dir_stats.len() == directories
                 && other_stats
                     .as_ref()
-                    .is_none_or(|stats| stats.len() == others.len()) =>
+                    .is_none_or(|stats| stats.len() == others) =>
             {
                 self.progress.observe_destination_devices(
                     dir_stats
@@ -4490,11 +4626,10 @@ impl Planner<'_> {
                         .flatten()
                         .chain(other_stats.iter().flatten().flatten()),
                 );
-                mapped.dir_stats = Some(dir_stats);
-                if let Some(stats) = other_stats {
-                    mapped.other_stats = Some(others.into_iter().zip(stats).collect());
-                }
-                Ok(())
+                Ok(Some(BatchStats {
+                    dirs: dir_stats,
+                    others: other_stats,
+                }))
             }
             Response::BatchPlanDeferred => {
                 // A long link target can fill an ordinary reply. The next
@@ -4505,7 +4640,7 @@ impl Planner<'_> {
                     "SYQ_TEST_DESTINATION_LOOKUPS",
                     format_args!("deferred"),
                 );
-                Ok(())
+                Ok(None)
             }
             other => bail!("unexpected response {other:?}"),
         }
