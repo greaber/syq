@@ -12,6 +12,7 @@ mod streaming;
 mod subtrees;
 mod upload_hashes;
 
+use super::seen::Seen;
 use super::{
     admission::parallel,
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
@@ -209,6 +210,8 @@ pub(super) struct Engine {
     empty_destination: OnceLock<String>,
     /// And the planned keys the destination listing has reached.
     discovery: OnceLock<Discovery>,
+    /// What earlier copies learned about the objects this one lists.
+    seen: OnceLock<Arc<Seen>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -562,6 +565,7 @@ impl Engine {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
+            seen: OnceLock::new(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
@@ -577,7 +581,15 @@ impl Engine {
         }))
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
-        let work = self.clone().copy();
+        let engine = self.clone();
+        let work = async move {
+            let result = engine.clone().copy().await;
+            // What was learned holds however the copy ended.
+            if let Some(seen) = engine.seen.get().filter(|_| !engine.args.dry_run) {
+                seen.save();
+            }
+            result
+        };
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, terminate) = &mut *signals;
         tokio::pin!(work);
@@ -663,9 +675,16 @@ impl Engine {
                 self.display().directory.store(true, Relaxed);
             }
             self.check_upload_placement(single_object).await?;
-            self.discover_destination(&mut plan, &prune.scopes, |source| {
-                source.key.as_str().into()
-            })
+            if self.remembers() {
+                let prefixes = self.destination_prefixes()?;
+                let _ = self.seen.set(self.open_seen(&prefixes[0]));
+            }
+            self.discover_remembered(
+                &mut plan,
+                &prune.scopes,
+                |source| source.key.as_str().into(),
+                |source| self.matched_upload(source),
+            )
             .await?;
             let workers = self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
                 self.known(i, &plan[i].key)
@@ -1303,6 +1322,18 @@ impl Engine {
         pruned: &[Vec<u8>],
         key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
     ) -> Result<()> {
+        self.discover_remembered(plan, pruned, key, |_| false).await
+    }
+
+    /// [`Self::discover_destination`], also finding out about the planned
+    /// keys whose objects `matched` when they were last seen.
+    async fn discover_remembered<T>(
+        &self,
+        plan: &mut [T],
+        pruned: &[Vec<u8>],
+        key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
+        matched: impl Fn(&T) -> bool,
+    ) -> Result<()> {
         if plan.len() < 2 {
             return Ok(());
         }
@@ -1368,6 +1399,12 @@ impl Engine {
                 plan.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
                 let keys = discovery::Keys::new(plan.iter().map(&key));
                 let whole = discovery::Segment::whole(prefixes[0].clone(), &keys);
+                let keys = match self.seen.get().filter(|seen| !seen.is_empty()) {
+                    Some(seen) => {
+                        keys.remembering(seen.clone(), plan.iter().map(matched).collect())
+                    }
+                    None => keys,
+                };
                 return self.start_discovery(vec![whole], keys).await;
             }
             // Under signatures, each signed prefix is listed for the planned
@@ -1568,6 +1605,76 @@ impl Engine {
             bail!("S3 destination is a prefix, not an object");
         }
         Ok(())
+    }
+    /// Whether this copy can tell from what an earlier one learned, and the
+    /// listing, that an object needs nothing. Only where that takes the
+    /// metadata stored with it and no more: not its contents, nor a policy
+    /// that judges what is there.
+    fn remembers(&self) -> bool {
+        self.authorization.is_none()
+            && !self.args.copy_policy.moving
+            && !self.args.checksum
+            && !self.args.hashing.transfer_integrity
+            && !self.args.update
+            && !self.args.existing
+            && !self.args.ignore_existing
+            && self.args.selection.expressions.update.is_none()
+            && matches!(
+                self.args.copy_policy.if_exists,
+                None | Some(crate::cli::IfExists::Update)
+            )
+            && self.options.source_version.is_none()
+    }
+    /// Whether an object whose contents match can still need other metadata.
+    fn matches_metadata(&self, explicit: Option<crate::mapping::Metadata>) -> bool {
+        self.args.matching_meta_flags() | explicit.map_or(0, |m| m.apply_flags()) != 0
+    }
+    fn open_seen(&self, prefix: &str) -> Arc<Seen> {
+        Arc::new(Seen::open(
+            self.options.endpoint.as_deref(),
+            &self.options.bucket,
+            prefix,
+        ))
+    }
+    /// Whether `object`, as last seen, needs nothing from `source`.
+    fn upload_matches(&self, source: &Source, object: Option<Object>) -> bool {
+        object.is_some_and(|object| {
+            source.expected_hash.is_none()
+                && self.upload_contents_match(source, object.size, &object)
+                && self.upload_requested_metadata_matches(source, &object)
+        })
+    }
+    /// Whether the object at `source`'s key needed nothing when it was last
+    /// seen.
+    fn matched_upload(&self, source: &Source) -> bool {
+        self.seen.get().is_some_and(|seen| {
+            self.upload_matches(
+                source,
+                seen.object(
+                    &source.key,
+                    source.object_size(),
+                    self.matches_metadata(source.metadata),
+                ),
+            )
+        })
+    }
+    /// The same, where a listing has also shown that it is still there.
+    fn unchanged_upload(&self, source: &Source) -> bool {
+        self.seen.get().is_some_and(|seen| {
+            self.upload_matches(
+                source,
+                seen.current(
+                    &source.key,
+                    source.object_size(),
+                    self.matches_metadata(source.metadata),
+                ),
+            )
+        })
+    }
+    fn learn(&self, object: &Object, clock: i64) {
+        if let Some(seen) = self.seen.get() {
+            seen.learn(object, clock);
+        }
     }
     fn upload_contents_match(&self, source: &Source, size: u64, object: &Object) -> bool {
         object.kind() == source.kind()
@@ -1773,6 +1880,20 @@ impl Engine {
                 &self.args,
             )));
         }
+        let size = source.object_size();
+        if listed == Listed::Present(size) && self.unchanged_upload(&source) {
+            // As below for an object whose metadata a HEAD has just reported.
+            if source.kind() == ObjectKind::File {
+                source.open()?;
+            } else {
+                source.bytes()?;
+            }
+            self.progress.bytes_unchanged.fetch_add(size, Relaxed);
+            return Ok(UploadPreparation::Finished(Outcome::Matched(
+                MatchBasis::quick(source.kind(), self.args.copy_policy.compare),
+            )));
+        }
+        let mut clock = i64::MIN;
         let expected_hash = source.expected_hash.as_ref().filter(|_| !self.args.dry_run);
         // Under --if-exists=keep, only a complete listing or an empty prefix
         // reports a key absent (`discovery::listed`).
@@ -1795,6 +1916,7 @@ impl Engine {
                     && self.args.native.target_existence == Existence::Any
                     && discovery::trusts_absence(&self.args)
             });
+            clock = self.tuning.service_clock();
             self.upload_head(&source.key, ask_checksums, unresolved)
                 .await?
         };
@@ -1802,6 +1924,9 @@ impl Engine {
             .as_ref()
             .map(|head| client::from_head(&source.key, head))
             .transpose()?;
+        if let Some(object) = &existing {
+            self.learn(object, clock);
+        }
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
         {
@@ -1848,11 +1973,6 @@ impl Engine {
                 "destination is newer",
             )));
         }
-        let size = if source.kind() == ObjectKind::Dir {
-            0
-        } else {
-            source.meta.len
-        };
         let protected_existing = self.args.protects_existing_contents()
             && existing.is_some()
             && source.kind() != ObjectKind::Dir;
@@ -2148,10 +2268,11 @@ impl Engine {
             metadata_update: _,
         } = prepared;
         let _interval = self.progress.copying_interval();
-        if size <= part_size || source.kind() != ObjectKind::File {
+        let etag = if size <= part_size || source.kind() != ObjectKind::File {
             let checksum = checksums.first().map(String::as_str);
             let mut slot = self.tuning.requests.acquire().await;
-            self.upload_request(&source.key, None, algorithm, checksum, &slot)
+            let sent = self
+                .upload_request(&source.key, None, algorithm, checksum, &slot)
                 .send(
                     async {
                         let body = request_payload(payload.as_ref(), &source).await?;
@@ -2189,6 +2310,7 @@ impl Engine {
                 .map_err(client::put_error)?;
             slot.completed(size);
             self.progress.add_bytes(size);
+            sent.e_tag
         } else {
             let PreparedMultipart {
                 recorded,
@@ -2211,7 +2333,7 @@ impl Engine {
                 // Its in-memory ID suffices; no process can resume it from disk.
                 State::without_cache()
             };
-            let result: Result<()> = async {
+            let result: Result<Option<String>> = async {
                 // Storage-authorized files reopen after preparation. A reopen failure
                 // here must abort the upload when no recovery record can keep it.
                 let payload = if self.authorization.is_some() {
@@ -2380,7 +2502,8 @@ impl Engine {
                 source.open()?;
                 let mut completed = completed;
                 completed.sort_by_key(|p| p.part_number());
-                self.client
+                let answer = self
+                    .client
                     .complete_multipart_upload()
                     .bucket(&self.options.bucket)
                     .key(&source.key)
@@ -2397,18 +2520,23 @@ impl Engine {
                     .await
                     .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
                     .context("complete multipart upload; rerun the command to recover")?;
-                Ok(())
+                Ok(answer.e_tag)
             }
             .await;
             if result.is_err() && !state.has_record() {
                 self.abort_unrecorded_upload(&source.key, &upload.upload_id)
                     .await;
             }
-            result?;
+            let etag = result?;
             state.clear()?;
-        }
+            etag
+        };
         if source.kind() == ObjectKind::File {
             source.open()?;
+        }
+        if let Some(seen) = self.seen.get() {
+            let clock = self.tuning.service_clock();
+            seen.uploaded(&source.key, size, etag.as_deref(), &metadata, clock);
         }
         Ok(Outcome::Copied(size))
     }
@@ -2744,6 +2872,15 @@ impl Engine {
             Ok(())
         };
         let list = async |prefix: &str, first| {
+            if self.remembers() && self.options.route == Route::Download {
+                self.seen.get_or_init(|| {
+                    let names: Vec<_> = locations
+                        .iter()
+                        .map(|location| String::from_utf8_lossy(&location.path))
+                        .collect();
+                    self.open_seen(&format!("{base}\n{}", names.join("\n")))
+                });
+            }
             client::list_limited(
                 self.source_client(),
                 self.source_endpoint(),
@@ -2755,6 +2892,7 @@ impl Engine {
                     retain_times: self.args.selection.expressions.uses_source_s3_time(),
                     slots: None,
                     first,
+                    seen: self.seen.get().map(Arc::as_ref),
                 },
             )
             .await
@@ -3173,6 +3311,55 @@ impl Engine {
         out.retain(|_| iter.next().unwrap());
         Ok(())
     }
+    /// The object a job names, from what is remembered about it, if that
+    /// shows that the existing file or directory needs nothing from it.
+    fn unchanged_download(
+        &self,
+        job: &Download,
+        existing: Option<crate::rooted::RootMetadata>,
+    ) -> Option<Object> {
+        let existing = existing.filter(|_| job.mapping.is_none())?;
+        let object = self
+            .seen
+            .get()?
+            .current(&job.key, job.size, self.matches_metadata(None))?;
+        let same = match object.kind() {
+            // The directory gets its marker's metadata once it is filled.
+            ObjectKind::Dir => existing.is_dir(),
+            ObjectKind::Symlink => false,
+            ObjectKind::File => {
+                let time = object
+                    .metadata
+                    .as_ref()
+                    .map_or((object.mtime, 0), |m| (m.mtime, m.nsec));
+                let flags = self.args.matching_meta_flags();
+                // A file whose metadata must change can need its object's
+                // contents, which takes what only a request reports.
+                let kept = match &object.metadata {
+                    Some(metadata) => {
+                        local::metadata_change(
+                            metadata,
+                            flags,
+                            existing.mode,
+                            (existing.mtime, existing.mtime_nsec),
+                            (existing.uid, existing.gid),
+                            None,
+                        ) == local::MetadataChange::None
+                    }
+                    None => flags & !crate::proto::flags::TIMES == 0,
+                };
+                let same_time = (existing.mtime, existing.mtime_nsec) == time;
+                existing.is_file()
+                    && existing.len == job.size
+                    && kept
+                    && (same_time
+                        || (self.args.copy_policy.compare == crate::cli::CopyCompare::Size
+                            && flags & crate::proto::flags::TIMES == 0))
+            }
+        };
+        same.then_some(object)
+    }
+
     async fn download(
         self: &Arc<Self>,
         job: &mut Download,
@@ -3306,6 +3493,7 @@ impl Engine {
             None
         };
         let mut initial_slot = None;
+        let clock = self.tuning.service_clock();
         let initial = if get_first {
             let slot = initial_slot.insert(self.tuning.requests.acquire().await);
             let get = self
@@ -3341,6 +3529,8 @@ impl Engine {
             object
         } else if let Some(object) = job.source_object.as_deref() {
             object.clone()
+        } else if let Some(object) = self.unchanged_download(job, existing) {
+            object
         } else {
             // The check is a request like any other, within the same limit;
             // its slot is free again before a transfer takes one.
@@ -3356,6 +3546,9 @@ impl Engine {
                     )
                 })?
         };
+        if !object.etag.is_empty() {
+            self.learn(&object, clock);
+        }
         // A HEAD can supersede a stale listing. Balance the actual size
         // then, but keep the original layout for a latency-only change.
         let (part_size, range_size) = if object.size != job.size {
@@ -5311,6 +5504,7 @@ mod tests {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
+            seen: OnceLock::new(),
             authorization: None,
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),

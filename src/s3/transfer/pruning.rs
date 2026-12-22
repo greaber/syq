@@ -464,6 +464,7 @@ impl Engine {
                     prefix,
                     concurrency,
                     &slots,
+                    self.seen.get().map(Arc::as_ref),
                 )
             })
             .buffer_unordered(discovery::LISTINGS);

@@ -37,6 +37,9 @@ mod metadata_fields;
 #[path = "s3/existing_policy.rs"]
 mod existing_policy;
 
+#[path = "s3/rechecks.rs"]
+mod rechecks;
+
 #[path = "s3/recovery.rs"]
 mod recovery;
 
