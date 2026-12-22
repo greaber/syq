@@ -659,7 +659,7 @@ mod tests {
             let open = |end: u64| {
                 let mut next = (end - 1) / part as u64 * part as u64;
                 let checked = &checked;
-                Ok(move |buffer: &mut [u8], offset| {
+                Ok(move |buffer: &mut [u8], offset: u64| {
                     assert_eq!(offset, next);
                     // Each leftover part fits in one unsplit scratch buffer.
                     if offset >= (size / group * group) as u64 {
