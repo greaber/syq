@@ -1056,7 +1056,10 @@ impl FsOps {
             });
         };
         if let Some(old_size) = basis_size {
-            if old_size > size {
+            // A retry can write directly into the held sidecar without
+            // seeding it. Give sparse stages their full length as on first
+            // creation: a trailing hole need not write anything at EOF.
+            if old_size > size || (self.sparse && old_size < size) {
                 self.set_copy_length(&file, size)?;
             }
         } else {

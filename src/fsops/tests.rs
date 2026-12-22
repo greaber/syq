@@ -8477,6 +8477,56 @@ fn reused_parent_errors_keep_paths_and_os_error_codes() {
 }
 
 #[test]
+fn a_reused_sparse_stage_can_grow_by_a_trailing_hole_without_seeding() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let mut ops = destination_ops(dir.path());
+    ops.sparse = true;
+    let id = [48; 16];
+    let target = || PartialTarget {
+        path: b"file",
+        id: &id,
+    };
+    let mut data = vec![1; 64 << 10];
+    for attempt in 0..=1 {
+        if attempt == 1 {
+            data.resize(128 << 10, 0);
+        }
+        let prepared = ops
+            .prepare(
+                target(),
+                PrepareOptions {
+                    size: data.len() as u64,
+                    inplace: false,
+                    mode: 0o600,
+                    attempt,
+                    create_if_missing: true,
+                    group: None,
+                    update: None,
+                },
+            )
+            .unwrap();
+        if attempt == 1 {
+            assert_eq!(prepared.partial_size, Some(64 << 10));
+        }
+        ops.write_range(target(), false, attempt, 0, content_digest(&data), &data)
+            .unwrap();
+    }
+    let meta = Meta {
+        mode: 0o600,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+        mtime_nsec: 0,
+        inode_metadata: None,
+    };
+    ops.finalize(b"file", false, &id, &meta, 0, TargetCondition::Any)
+        .unwrap();
+    let copied = fs::read(dir.path().join("file")).unwrap();
+    assert_eq!(copied.len(), data.len());
+    assert_eq!(copied, data);
+}
+
+#[test]
 fn sparse_identity_conditioned_publication_keeps_holes_and_replaces_inode() {
     let directory = crate::test_support::tempdir().unwrap();
     let target = directory.path().join("target");

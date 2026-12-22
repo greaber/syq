@@ -108,6 +108,12 @@ fn growing_in_place_ranges_preserve_data_and_end_in_a_hole() {
     let t = Tmp::new();
     let mut data = sparse_data();
     data.resize(12 << 20, 0);
+    // Alternate ranges that end in a hole with ranges full of data.
+    // Punching at EOF on ZFS can truncate a concurrent worker's write.
+    for pair in data[..3 << 20].chunks_exact_mut(512 << 10) {
+        pair[..64 << 10].fill(7);
+        pair[256 << 10..].fill(9);
+    }
     write(&t.path("src"), &data);
     write(&t.path("dst"), &[1; 8192]);
     let inode = fs::metadata(t.path("dst")).unwrap().ino();

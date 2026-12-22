@@ -297,11 +297,6 @@ fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Res
         }
         HoleWrite::Punch => {}
     }
-    if end > file.metadata()?.len() {
-        // Extend with pwrite rather than set_len so concurrent range writes
-        // cannot shrink the file back to a smaller offset.
-        file.write_all_at(&[0], end - 1)?;
-    }
     let block = block_size(file)?;
     let aligned_start = offset
         .checked_next_multiple_of(block)
@@ -314,7 +309,9 @@ fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Res
     if aligned_start > offset {
         write_zeros_at(file, offset, aligned_start - offset)?;
     }
-    punch(file, aligned_start, aligned_end - aligned_start)?;
+    if aligned_start < punch_limit(file)? {
+        punch(file, aligned_start, aligned_end - aligned_start)?;
+    }
     if end > aligned_end {
         write_zeros_at(file, aligned_end, end - aligned_end)?;
     }
@@ -417,6 +414,13 @@ impl Planned<'_> {
         file: &File,
         write: impl Fn(&[u8], u64) -> io::Result<()>,
     ) -> io::Result<u64> {
+        // Ranges do not overlap and the output can only grow during the
+        // writes. One length check covers all holes in this request.
+        let limit = if self.requests.iter().any(|r| matches!(r, Request::Punch(_))) {
+            punch_limit(file)?
+        } else {
+            0
+        };
         let mut written = 0;
         for request in &self.requests {
             match request {
@@ -425,10 +429,10 @@ impl Planned<'_> {
                     written += range.len() as u64;
                 }
                 Request::Punch(range) => {
-                    // APFS also accepts a hole across or beyond EOF. Punch
-                    // it to clear old bytes and delayed zero allocations.
-                    // The caller establishes the final length after writes.
-                    punch(file, self.offset + range.start as u64, range.len() as u64)?
+                    let offset = self.offset + range.start as u64;
+                    if offset < limit {
+                        punch(file, offset, range.len() as u64)?;
+                    }
                 }
             }
         }
@@ -450,6 +454,23 @@ fn block_size(_: &File) -> io::Result<u64> {
 fn block_size(file: &File) -> io::Result<u64> {
     // F_PUNCHHOLE requires filesystem block alignment, unlike Linux fallocate.
     Ok(crate::fsops::file_system_of(file)?.block_size())
+}
+
+/// The first offset where a punch is unnecessary. The caller establishes
+/// the final length separately, including for a trailing hole.
+#[cfg(target_os = "linux")]
+fn punch_limit(file: &File) -> io::Result<u64> {
+    // On OpenZFS a punch starting exactly at EOF can turn into a
+    // zero-length free (truncate), cutting off a concurrent range.
+    // There are no old bytes at or beyond EOF to clear.
+    Ok(file.metadata()?.len())
+}
+
+#[cfg(target_os = "macos")]
+fn punch_limit(_: &File) -> io::Result<u64> {
+    // APFS accepts punches across and beyond EOF. Punch even fresh
+    // ranges to clear delayed zero allocations.
+    Ok(u64::MAX)
 }
 
 fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
@@ -625,11 +646,28 @@ mod tests {
         data[..block].fill(1);
         for old_len in [0, block + 17] {
             std::fs::write(&path, vec![2; old_len]).unwrap();
+            write_at(&file, &data[2 * block..], (2 * block) as u64, true).unwrap();
+            assert_eq!(file.metadata().unwrap().len(), old_len as u64);
             write_at(&file, &data, 0, true).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), data[..old_len.max(block)]);
             set_len(&file, data.len() as u64).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), data);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn planned_and_transmitted_holes_at_eof_make_no_punch_request() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, [1; 4096]).unwrap();
+        // A read-only descriptor makes any actual punch or write fail.
+        let file = File::open(&path).unwrap();
+        for offset in [4096, 8192] {
+            write_at(&file, &[0; 4096], offset, true).unwrap();
+            write_hole_at(&file, offset, 4096, HoleWrite::Punch).unwrap();
+        }
+        assert_eq!(std::fs::read(path).unwrap(), [1; 4096]);
     }
 
     #[test]
