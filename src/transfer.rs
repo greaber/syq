@@ -2866,7 +2866,7 @@ pub(crate) fn uses_remote_coordinator(args: &Args, sources: &[Location], dst: &L
 /// A choice that cannot work for the selected paths. Keep the reason typed
 /// through planning and worker errors, independently of the displayed paths.
 #[derive(Debug)]
-enum CopyProblem {
+pub(crate) enum CopyProblem {
     Conflict(String),
     Usage(String),
 }
@@ -2881,7 +2881,9 @@ impl std::fmt::Display for CopyProblem {
 
 impl std::error::Error for CopyProblem {}
 
-fn copy_error_details(error: &anyhow::Error) -> (Option<&'static str>, Option<&'static str>) {
+pub(crate) fn copy_error_details(
+    error: &anyhow::Error,
+) -> (Option<&'static str>, Option<&'static str>) {
     let os_kind = os_kind_of(error);
     let class = match error.downcast_ref::<CopyProblem>() {
         Some(CopyProblem::Conflict(_)) => Some("conflict"),
@@ -5974,6 +5976,7 @@ fn run_transfer(
         delete_walk_failed: false,
         dst_root: dst_root.clone(),
         shown_dst_root: display_plan_target(dst, &dst_root, &args),
+        exact_destination: args.native.placement == Placement::As,
         exact_condition,
         mutation_root_condition,
         buffer: if defer_destination_mutations {

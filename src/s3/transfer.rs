@@ -27,6 +27,7 @@ use crate::{
     hashing::{Digest, HashAlgorithm},
     progress::Progress,
     rooted::{RelativePath, Root},
+    transfer::CopyProblem,
 };
 use anyhow::{bail, Context, Result};
 use aws_sdk_s3::{
@@ -981,6 +982,7 @@ impl Engine {
         }
         first_error.map_or(Ok(()), Err)
     }
+
     fn settle(
         &self,
         src: &[u8],
@@ -1088,7 +1090,12 @@ impl Engine {
                     "S3 {}: {error:#}",
                     crate::output::display_name(dst.as_bytes())
                 );
-                self.progress.error(&message);
+                let (class, retryable, os_kind) = match failure_details(&self.options, error) {
+                    Some((class, retryable, os_kind)) => (class, Some(retryable), os_kind),
+                    None => ("transport", None, None),
+                };
+                self.progress
+                    .error_classified(&message, Some(class), os_kind);
                 if let Some(writer) = self.progress.results_writer() {
                     writer.emit_operation_mapped(
                         &crate::results::OperationRecord {
@@ -1099,9 +1106,9 @@ impl Engine {
                             disposition: "failed",
                             bytes: None,
                             attempts: None,
-                            retryable: None,
-                            class: Some("transport"),
-                            os_kind: None,
+                            retryable,
+                            class: Some(class),
+                            os_kind,
                             message: Some(&message),
                         },
                         expected,
@@ -1699,8 +1706,10 @@ impl Engine {
             source.kind() == ObjectKind::Dir
                 || existing.is_none()
                 || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
-            "destination already exists: {} (--if-exists=error)",
-            source.key
+            CopyProblem::Conflict(format!(
+                "destination already exists: {} (--if-exists=error)",
+                source.key
+            ))
         );
         if self.args.update
             && source.kind() != ObjectKind::Dir
@@ -1729,8 +1738,10 @@ impl Engine {
                 || existing
                     .as_ref()
                     .is_some_and(|o| o.kind() == source.kind() && o.size == size),
-            "destination contents differ: {} (--if-exists=error-if-different)",
-            source.key
+            CopyProblem::Conflict(format!(
+                "destination contents differ: {} (--if-exists=error-if-different)",
+                source.key
+            ))
         );
         let requested_algorithm = expected_hash.map(|d| d.algorithm).or_else(|| {
             if self.args.hashing.transfer_integrity {
@@ -1876,7 +1887,9 @@ impl Engine {
         } = hashes;
         if let Some(expected) = expected_hash {
             if !whole_digest.eq_ignore_ascii_case(&expected.value) {
-                bail!("source does not match expected hash");
+                bail!(CopyProblem::Conflict(
+                    "source does not match expected hash".into()
+                ));
             }
         }
         let store_hash = source.kind() != ObjectKind::Dir || requested_algorithm.is_some();
@@ -1916,8 +1929,10 @@ impl Engine {
         }
         anyhow::ensure!(
             !protected_existing || same_contents,
-            "destination contents differ: {} (--if-exists=error-if-different)",
-            source.key
+            CopyProblem::Conflict(format!(
+                "destination contents differ: {} (--if-exists=error-if-different)",
+                source.key
+            ))
         );
         if same_contents {
             return self
@@ -2040,8 +2055,7 @@ impl Engine {
                     },
                 )
                 .await?
-                .map_err(|e| e.into_service_error())
-                .context("S3 PUT failed")?;
+                .map_err(client::put_error)?;
             slot.completed(size);
             self.progress.add_bytes(size);
         } else {
@@ -2624,18 +2638,25 @@ impl Engine {
             if self.args.mapping.input.is_some() {
                 // Mapping entries name individual objects. A directory entry
                 // copies its marker, while explicit child entries copy children.
-                let object = exact
-                    .as_ref()
-                    .context("S3 mapping source object or directory marker is missing")?;
+                let object = exact.as_ref().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "S3 mapping source object or directory marker is missing",
+                    )
+                })?;
                 if declared_kind
                     .map(str::parse::<ObjectKind>)
                     .transpose()?
                     .is_some_and(|kind| kind != object.kind())
                 {
-                    bail!("S3 source type does not match mapping");
+                    bail!(CopyProblem::Conflict(
+                        "S3 source type does not match mapping".into()
+                    ));
                 }
                 if expected_hash.is_some() && object.kind() != ObjectKind::File {
-                    bail!("an expected hash requires a regular file");
+                    bail!(CopyProblem::Conflict(
+                        "an expected hash requires a regular file".into()
+                    ));
                 }
             }
             if self.options.source_version.is_some() && exact.is_none() {
@@ -3178,8 +3199,10 @@ impl Engine {
             object.kind() == ObjectKind::Dir
                 || existing.is_none()
                 || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
-            "destination already exists: {} (--if-exists=error)",
-            job.path
+            CopyProblem::Conflict(format!(
+                "destination already exists: {} (--if-exists=error)",
+                job.path
+            ))
         );
         if self.args.update
             && object.kind() != ObjectKind::Dir
@@ -3189,11 +3212,15 @@ impl Engine {
         }
         if let Some(m) = existing {
             if m.is_dir() != (object.kind() == ObjectKind::Dir) {
-                bail!("refusing to replace a directory with a non-directory or the reverse");
+                bail!(CopyProblem::Conflict(
+                    "refusing to replace a directory with a non-directory or the reverse".into()
+                ));
             }
         }
         if requires_regular_file && object.kind() != ObjectKind::File {
-            bail!("an expected hash requires a regular file");
+            bail!(CopyProblem::Conflict(
+                "an expected hash requires a regular file".into()
+            ));
         }
         if object.kind() == ObjectKind::Dir {
             let selected = self.args.matching_meta_flags() | explicit.apply_flags();
@@ -3255,8 +3282,10 @@ impl Engine {
 
             anyhow::ensure!(
                 same || existing.is_none() || !self.args.protects_existing_contents(),
-                "destination contents differ: {} (--if-exists=error-if-different)",
-                job.path
+                CopyProblem::Conflict(format!(
+                    "destination contents differ: {} (--if-exists=error-if-different)",
+                    job.path
+                ))
             );
             // A symlink gets its metadata as it is created, and a later
             // change of it creates it again.
@@ -3338,8 +3367,10 @@ impl Engine {
         }
         anyhow::ensure!(
             unchanged || existing.is_none() || !self.args.protects_existing_contents(),
-            "destination contents differ: {} (--if-exists=error-if-different)",
-            job.path
+            CopyProblem::Conflict(format!(
+                "destination contents differ: {} (--if-exists=error-if-different)",
+                job.path
+            ))
         );
         if unchanged && expected_hash.is_some() {
             match self.verify_expected_local(root, &path, expected_hash).await {
@@ -3855,11 +3886,15 @@ impl Engine {
     ) -> Result<()> {
         if let Some(expected) = expected {
             if object.kind() != ObjectKind::File {
-                bail!("an expected hash requires a regular file");
+                bail!(CopyProblem::Conflict(
+                    "an expected hash requires a regular file".into()
+                ));
             }
             let actual = self.remote_hash_as(object, expected.algorithm).await?;
             if actual != expected.value {
-                bail!("remote object does not match expected hash");
+                bail!(CopyProblem::Conflict(
+                    "remote object does not match expected hash".into()
+                ));
             }
         }
         Ok(())
@@ -4080,18 +4115,14 @@ impl Engine {
             .map_err(|e| {
                 if retryable(&e) {
                     *retry_delay = Some(super::retry::error_delay(attempt, &e));
-                    anyhow::Error::new(e.into_service_error())
+                    client::get_error(e)
                 } else if client::archived(&e) {
                     client::Archived.into()
                 } else if super::retry::permanent(&e) {
                     *unanswerable = true;
-                    anyhow::Error::new(e.into_service_error())
+                    client::get_error(e)
                 } else {
-                    Permanent(format!(
-                        "S3 GET failed: {}",
-                        aws_smithy_types::error::display::DisplayErrorContext(&e)
-                    ))
-                    .into()
+                    client::get_error(e).context(Permanent("object request refused".into()))
                 }
             })?;
         client::check_version(
@@ -4268,7 +4299,9 @@ impl Engine {
             if !matches {
                 anyhow::ensure!(
                     !self.args.protects_existing_contents(),
-                    "destination contents differ: {target} (--if-exists=error-if-different)"
+                    CopyProblem::Conflict(format!(
+                        "destination contents differ: {target} (--if-exists=error-if-different)"
+                    ))
                 );
                 return Ok(LocalReplacement::Differs);
             }
@@ -4458,6 +4491,56 @@ impl std::fmt::Display for Resized {
     }
 }
 impl std::error::Error for Resized {}
+
+/// Only offer a retry when we can identify the failure. A counted error
+/// and its operation record must agree, including for a bodyless response.
+pub(super) fn failure_details(
+    options: &Options,
+    error: &anyhow::Error,
+) -> Option<client::FailureClassification> {
+    if super::state::blocked(error) {
+        return Some(("conflict", "no", None));
+    }
+    let status = error
+        .downcast_ref::<client::RequestFailure>()
+        .and_then(|e| e.status);
+    let service = report::service_error(options, error);
+    if service.is_some() || status.is_some() {
+        let code = service.and_then(|(_, _, code)| code);
+        if code == Some("NoSuchKey") || (code.is_none() && status == Some(404)) {
+            return Some(("io", "unknown", Some("not_found")));
+        }
+        if matches!(status, Some(409 | 412)) {
+            return Some(("conflict", "no", None));
+        }
+        if matches!(code, Some("InvalidToken" | "ExpiredToken")) {
+            return Some(("io", "no", Some("permission_denied")));
+        }
+        let details = client::failure_classification(code, status);
+        if details.1 == "unknown" && fast::permanent(error) {
+            return Some(("transport", "no", None));
+        }
+        return Some(details);
+    }
+    if error.is::<client::BodyStalled>() {
+        return Some(("transport", "yes", None));
+    }
+    if error.is::<Disappeared>() {
+        return Some(("io", "unknown", Some("not_found")));
+    }
+    if fast::permanent(error) {
+        return Some(("transport", "no", None));
+    }
+    let (class, os_kind) = crate::transfer::copy_error_details(error);
+    class.map(|class| {
+        let retry = if matches!(class, "conflict" | "usage") {
+            "no"
+        } else {
+            "unknown"
+        };
+        (class, retry, os_kind)
+    })
+}
 
 /// A copy inside one service found no object at its source key.
 #[derive(Debug)]

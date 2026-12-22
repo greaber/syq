@@ -2196,6 +2196,7 @@ fn serve(
     }
     if method == "GET" {
         if let Some((status, body)) = match fault {
+            "single-get-denied" => Some((403, &b""[..])),
             "single-get-throttle-always" => Some((429, &b""[..])),
             "single-get-transient-always" => Some((503, &b""[..])),
             "single-get-timeout-code-always" => Some((
@@ -4728,6 +4729,62 @@ fn s3_head_failure_reports_http_status_without_a_response_body() {
         "{}",
         output_text(&output)
     );
+}
+
+#[test]
+fn s3_mapping_get_failures_have_matching_retry_details() {
+    for (fault, class, os, retry, count) in [
+        ("single-get-throttle-once", "transport", None, "yes", 1),
+        (
+            "single-get-denied",
+            "io",
+            Some("permission_denied"),
+            "no",
+            2,
+        ),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        let mapping = ["first", "second"]
+            .map(|name| {
+                let path = serde_json::json!({"encoding": "utf-8", "value": name});
+                serde_json::json!({"src": path, "dst": path}).to_string()
+            })
+            .join("\n");
+        std::fs::write(temp.path().join("mapping"), mapping).unwrap();
+        let output = server
+            .command_with_retries(temp.path(), 0)
+            .args([
+                "--s3-endpoint",
+                &server.address,
+                "--mapping",
+                "mapping",
+                "--from",
+                "s3://bucket",
+                "--into",
+                ".",
+                "--results",
+                "results.jsonl",
+            ])
+            .capture_output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        let records = parsed_results(temp.path());
+        let last = records.last().unwrap();
+        assert_eq!(last["errors"], count, "{records:?}");
+        assert_eq!(last["files_transferred"], 2 - count);
+        let error = records.iter().find(|r| r["type"] == "error").unwrap();
+        let failure = records
+            .iter()
+            .find(|r| r["disposition"] == "failed")
+            .unwrap();
+        assert_eq!(error["class"], class, "{records:?}");
+        assert_eq!(failure["class"], error["class"]);
+        assert_eq!(failure["os_kind"], error["os_kind"]);
+        assert_eq!(failure["os_kind"].as_str(), os);
+        assert_eq!(failure["retryable"], retry);
+        assert_eq!(failure["src"], failure["dst"]);
+    }
 }
 
 #[test]

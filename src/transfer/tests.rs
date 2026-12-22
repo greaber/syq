@@ -1469,6 +1469,32 @@ fn captured_results(mut file: std::fs::File) -> String {
 }
 
 #[test]
+fn vanished_small_source_reports_one_consistent_failure() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.push_file(pipeline_job(b"source", 4096));
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState::default()));
+    let dst = Arc::new(Mutex::new(PipelineState::default()));
+    let worker = pipeline_worker(&sched, &src, &dst, false);
+    let results = capture_results(&worker);
+    assert!(matches!(sched.next(), Item::File(0)));
+    worker.retry_changed_small(0, &worker.job(0), None);
+    assert!(sched.is_failed(0));
+    let records = captured_results(results);
+    let records: Vec<serde_json::Value> = records
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0]["type"], "error");
+    assert_eq!(records[0]["class"], "io");
+    assert_eq!(records[1]["type"], "operation_result");
+    assert_eq!(records[1]["class"], records[0]["class"]);
+    assert_eq!(records[1]["os_kind"], records[0]["os_kind"]);
+    assert_eq!(records[1]["retryable"], "yes");
+}
+
+#[test]
 fn changed_source_exhausts_retries_without_publishing() {
     let sched = Arc::new(Sched::new(512, 8192));
     let mut job = pipeline_job(b"source", 4096);

@@ -169,6 +169,28 @@ class RetryMappingTests(unittest.TestCase):
         self.assertEqual((self.root / "backup" / self.entry["dst"]["value"]).read_bytes(), b"recovered")
 
     @unittest.skipUnless(EXECUTABLE, "candidate binary required")
+    def test_missing_source_can_return_as_a_symlink_when_kind_was_omitted(self):
+        src = self.root / "src"
+        src.mkdir()
+        (src / "ok").write_bytes(b"ok")
+        ok = {"encoding": "utf-8", "value": "ok"}
+        missing = {key: self.entry[key] for key in ("src", "dst")}
+        self.manifest.write_text(ndjson({"src": ok, "dst": ok}, missing))
+        self.results.unlink()
+        copy = [EXECUTABLE, "cp", "-C", "src", "--mapping"]
+        initial = subprocess.run(copy + [self.manifest, "--into", "backup", "--results", self.results],
+                                 cwd=self.root, capture_output=True, timeout=30)
+        self.assertEqual(initial.returncode, 23, initial.stderr)
+        prepare(self.manifest, self.results, initial.returncode, self.output)
+        (src / "missing.txt").symlink_to("ok")
+        preview = subprocess.run(copy + [self.output, "--into", "backup", "--dry-run", "--results-fd", "1"],
+                                 cwd=self.root, capture_output=True, timeout=30)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(json.loads(self.output.read_bytes()), missing)
+        self.assertEqual(json.loads(preview.stdout.splitlines()[-1])["symlinks_created"], 1)
+        self.assertFalse((self.root / "backup/missing.txt").is_symlink())
+
+    @unittest.skipUnless(EXECUTABLE, "candidate binary required")
     def test_documented_retry_and_preview_after_a_real_partial_copy(self):
         src = self.root / "src"
         src.mkdir()

@@ -978,6 +978,49 @@ fn native_cp_prune_results_cover_deletions() {
     assert_eq!(last["deletions_blocked"], 1);
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_final_metadata_change_names_the_exact_directory() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("src")).unwrap();
+    fs::create_dir(t.path("dst")).unwrap();
+    set_mtime(&t.path("src"), 1_500_000_000);
+    set_mtime(&t.path("dst"), 1_600_000_000);
+    let ready = t.path("ready");
+    let resume = t.path("continue");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(&t.0)
+        .args([
+            "cp",
+            "src",
+            "--as",
+            "dst",
+            "--copy-metadata=mtime",
+            "--results-fd",
+            "1",
+        ])
+        .env("SYQ_TEST_DIRECTORY_METADATA_READY_FILE", &ready)
+        .env("SYQ_TEST_DIRECTORY_METADATA_CONTINUE_FILE", &resume)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "final directory metadata");
+    fs::rename(t.path("dst"), t.path("moved")).unwrap();
+    fs::create_dir(t.path("dst")).unwrap();
+    set_mtime(&t.path("dst"), 1_700_000_000);
+    release_confinement_barrier(&resume);
+    let records = json_records(&child.wait_with_output().unwrap(), 23);
+    assert_eq!(fs::metadata(t.path("dst")).unwrap().mtime(), 1_700_000_000);
+    assert_eq!(records.last().unwrap()["errors"], 1);
+    let failed = records
+        .iter()
+        .find(|r| r["type"] == "operation_result" && r["disposition"] == "failed")
+        .unwrap_or_else(|| panic!("{records:?}"));
+    assert_eq!(failed["action"], "create_directory");
+    assert_eq!(failed["dst"]["value"], "");
+}
+
 #[test]
 fn native_cp_results_implicit_dir_failure_is_not_a_retry_entry() {
     let t = Tmp::new();

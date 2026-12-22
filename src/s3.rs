@@ -736,7 +736,13 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         if limited {
             progress.eprintln(&format!("syq: {error:#}"));
         } else {
-            progress.error(&format!("syq: {error:#}"));
+            let options = args.storage.options.as_ref().unwrap();
+            let message = format!("syq: {error:#}");
+            if let Some((class, _, os_kind)) = transfer::failure_details(options, &error) {
+                progress.error_classified(&message, Some(class), os_kind);
+            } else {
+                progress.error(&message);
+            }
         }
     }
     if let Some(hint) = unreachable {

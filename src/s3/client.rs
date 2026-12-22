@@ -377,10 +377,42 @@ fn response_region(
         .map(str::to_owned)
 }
 
+/// Error class, retryability and optional OS error kind for results.
+pub(super) type FailureClassification = (&'static str, &'static str, Option<&'static str>);
+
+pub(super) fn failure_classification(
+    code: Option<&str>,
+    status: Option<u16>,
+) -> FailureClassification {
+    match code {
+        Some("AccessDenied" | "InvalidAccessKeyId" | "SignatureDoesNotMatch") => {
+            ("io", "no", Some("permission_denied"))
+        }
+        Some("NoSuchBucket") => ("io", "no", Some("not_found")),
+        Some("InvalidArgument" | "InvalidRequest" | "InvalidBucketName") => {
+            ("usage", "no", Some("invalid_input"))
+        }
+        Some(
+            "SlowDown"
+            | "Throttling"
+            | "ThrottlingException"
+            | "RequestTimeout"
+            | "InternalError"
+            | "ServiceUnavailable"
+            | "503",
+        ) => ("transport", "yes", None),
+        _ => match status {
+            Some(403) => ("io", "no", Some("permission_denied")),
+            Some(429 | 500 | 502 | 503 | 504) => ("transport", "yes", None),
+            _ => ("transport", "unknown", None),
+        },
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct RequestFailure {
     operation: String,
-    status: Option<u16>,
+    pub(super) status: Option<u16>,
     region: Option<String>,
 }
 impl RequestFailure {
@@ -1193,7 +1225,15 @@ pub(super) fn get_error(
     if archived(&error) {
         return Archived.into();
     }
-    anyhow::Error::new(error.into_service_error()).context("S3 GET failed")
+    let detail = failure("S3 GET", &error);
+    anyhow::Error::new(error.into_service_error()).context(detail)
+}
+
+pub(super) fn put_error(
+    error: aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::put_object::PutObjectError>,
+) -> anyhow::Error {
+    let detail = failure("S3 PUT", &error);
+    anyhow::Error::new(error.into_service_error()).context(detail)
 }
 
 pub(super) fn from_head(

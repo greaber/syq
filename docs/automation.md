@@ -123,7 +123,9 @@ arguments. Removal has one source endpoint however many selectors it has.
 
 When `prune` is true, `prune_before` tells you when syq can delete extras.
 With `true`, it can delete them before copying, even if a later copy fails.
-With `false`, it waits for a successful copy. `max_delete` gives the caller's
+With `false`, syq waits for transfers to finish without errors. On a
+filesystem, applying directory metadata can still fail after deletions
+and leave a partial copy. `max_delete` gives the caller's
 limit when specified. An approving machine can set a lower limit. Older
 records can omit both fields. Record sequence alone doesn't tell you the
 order in which a live run will change files.
@@ -484,8 +486,10 @@ For a partial pathname copy (exit 23), install the [Python SDK](python.md)
 and save [retry_mapping.py](https://github.com/greaber/syq/blob/master/sdk/python/examples/retry_mapping.py).
 It prepares a new manifest without running syq. It checks every failure
 against the original source and destination paths, kind, expected hash and
-destination metadata. It keeps the original order and optional fields,
-adding the recorded kind if omitted.
+destination metadata. It keeps the original order and optional fields.
+If you omitted the kind, the script adds it from the result, except for
+`not_found` errors. A missing source can be reported as a file before syq
+knows its type. Check the type in the preview after restoring the source.
 
 For example, suppose the original copy used `--mapping big.ndjson -C src
 --into backup --results r.ndjson`. After investigating the errors and
@@ -501,8 +505,12 @@ python3 retry_mapping.py --exit-code "$syq_status" big.ndjson r.ndjson retry.ndj
 
 The script stops if a failure is marked `retryable: "no"`, lacks a source
 (for example a restricted receiver's report), has conflicting outcomes or
-leaves any error unaccounted for. `unknown` means you must judge whether
-another attempt makes sense. If the script stops, inspect the whole run
+leaves any error unaccounted for. For example, an S3 result can include
+a bucket prefix absent from the mapping. The script requires an exact
+path match and never strips prefixes.
+
+`unknown` means you must judge whether another attempt makes sense.
+If the script stops, inspect the whole run
 and preview the original mapping again. Never pipe a partial list into a
 live copy.
 

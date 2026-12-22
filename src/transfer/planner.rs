@@ -132,6 +132,8 @@ pub(super) struct Planner<'a> {
     pub(super) dst_root: PathBytes,
     /// `dst_root` as errors show it, with the destination's host.
     pub(super) shown_dst_root: String,
+    /// An exact target is an entry with an empty relative path.
+    pub(super) exact_destination: bool,
     pub(super) exact_condition: TargetCondition,
     pub(super) mutation_root_condition: TargetCondition,
     /// A missing retained operator directory: (request prefix, creation
@@ -7283,9 +7285,13 @@ impl Planner<'_> {
                     }
                     Err(error) => {
                         if !quiet {
-                            let dst = (!self.implicit_dirs.contains(path))
-                                .then(|| strip_dst_root(path, &self.dst_root))
-                                .flatten();
+                            let dst = if self.implicit_dirs.contains(path) {
+                                None
+                            } else if self.exact_destination && path == &self.dst_root {
+                                Some(b"".as_slice())
+                            } else {
+                                strip_dst_root(path, &self.dst_root)
+                            };
                             self.report_metadata_failure(dst, DeclaredKind::Dir, &error);
                         }
                         continue;

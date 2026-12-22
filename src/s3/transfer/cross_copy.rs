@@ -653,8 +653,7 @@ impl Engine {
                 }
             })
             .await?
-            .map_err(|error| error.into_service_error())
-            .context("S3 PUT failed")?;
+            .map_err(client::put_error)?;
         slot.completed(size);
         self.progress.add_bytes(size);
         Ok(size)

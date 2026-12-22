@@ -1549,6 +1549,38 @@ fn an_entry_with_metadata_is_copied_with_it_and_reported_with_it() {
 }
 
 #[test]
+fn mapped_failures_preserve_permission_missing_and_conflict_details() {
+    for route in ROUTES {
+        let temp = crate::test_support::tempdir().unwrap();
+        let ends = Ends::new(route, temp.path(), FILES, &[]);
+        ends.source.faults.lock().unwrap().deny_objects = Some("tree/secret/".into());
+        let mapping = line("secret/blocked", serde_json::json!({}))
+            + &line("absent", serde_json::json!({}))
+            + &entry("b/one", "as-dir", serde_json::json!({"kind": "dir"}))
+            + &sized("a", 4);
+        let output = ends.cp(&mapping, false, &["--results", "results.jsonl"]);
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        let records = parsed_results(temp.path());
+        assert_eq!(records.last().unwrap()["errors"], 3, "{records:?}");
+        for (path, class, os, retry) in [
+            ("tree/secret/blocked", "io", Some("permission_denied"), "no"),
+            ("tree/absent", "io", Some("not_found"), "unknown"),
+            ("tree/as-dir", "conflict", None, "no"),
+        ] {
+            let failed = records.iter().find(|r| r["dst"]["value"] == path).unwrap();
+            assert_eq!(failed["disposition"], "failed");
+            assert_eq!(failed["class"], class, "{records:?}");
+            assert_eq!(failed["os_kind"].as_str(), os);
+            assert_eq!(failed["retryable"], retry);
+            assert!(records.iter().any(|r| r["type"] == "error"
+                && r["class"] == class
+                && r["os_kind"] == failed["os_kind"]
+                && r["message"] == failed["message"]));
+        }
+    }
+}
+
+#[test]
 fn a_per_object_denial_during_planning_fails_only_its_entry() {
     let temp = crate::test_support::tempdir().unwrap();
     let files: &[Seed<'_>] = &[
