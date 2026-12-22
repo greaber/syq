@@ -517,8 +517,8 @@ enum Recovery {
 struct Pressure {
     /// First attempts refused while the old permits filled the reduced limit.
     burst: usize,
-    /// Permits admitted and released since that reduction, or since
-    /// the last fresh refusal during a drain.
+    /// Permits admitted and released at the current limit, since the
+    /// last fresh refusal if still draining.
     completed: usize,
     recovery: Recovery,
     /// A first attempt under the current limit was refused.
@@ -600,6 +600,7 @@ impl State {
         if let Some(control) = &mut self.control {
             control.window.start = None;
             control.pressure.crowded = false;
+            control.pressure.completed = 0;
         }
         std::mem::replace(&mut self.limit, after)
     }
@@ -611,8 +612,9 @@ impl State {
         let control = self.control.as_mut()?;
         let pressure = &mut control.pressure;
         if let Recovery::Draining(target) = pressure.recovery {
-            // Do not save up reductions to apply on a healthy path when
-            // delayed retries eventually finish.
+            // If the same limit has worked for several waves, retire
+            // the reduction. Pooling completions across the whole drain
+            // can abandon it midway while the load is still changing.
             if pressure.completed >= 4 * target || now >= self.cut.1 + UNCOVERED_WAIT {
                 *pressure = Pressure::default();
             } else {
@@ -703,7 +705,6 @@ impl State {
             // Include the confirming wave in the drain. Otherwise the
             // reserved slots can all belong to its own sleeping retries.
             pressure.burst = 0;
-            pressure.completed = 0;
             let after = pressure.drain(self.active, limit, target);
             if after != limit {
                 super::diagnostics::request_throttled(limit, after);
@@ -741,7 +742,7 @@ impl State {
         if generation != self.generation {
             self.old = self.old.saturating_sub(1);
         }
-        if self.refused > 0 && generation >= self.cut.0 {
+        if self.refused > 0 && generation == self.generation {
             if let Some(control) = &mut self.control {
                 control.pressure.completed = control.pressure.completed.saturating_add(1);
             }
