@@ -644,36 +644,51 @@ impl Planner<'_> {
     pub(super) fn lend_upload_control(
         &mut self,
         jobs: &crate::sched::Jobs,
+        bytes: u64,
         available: usize,
         capacity: crate::resources::Capacity,
-    ) -> bool {
-        let job = &jobs[0];
+    ) -> Option<usize> {
         let opts = self.opts;
         if available < SHARED_UPLOAD_WORKERS
-            || jobs.multiple_files()
-            || jobs.destination(0).is_some()
+            || jobs.len() > STARTUP_BATCH_FILES + 1
             || !self.directory_restorations.is_empty()
             // An already-open control may have a smaller reply queue.
             || self.dst.reply_queue().unwrap_or(0) < crate::transfer_tuning::COMPARE_REQUESTS
-            || !opts.ssh_channels.can_lend_control(job.entry.size, capacity)
             || opts.snapshots.enabled()
-            || opts.has_expected_for(job)
             || opts.protects_existing_contents()
             || opts.source_removals.is_some()
-            || job.inplace
-            || job.compare_per_file
-            || job.compared
-            || job.attempt != 0
-            || !matches!(job.target_condition, TargetCondition::Any)
         {
-            return false;
+            return None;
+        }
+        // Queued ranges take priority over companions. Bound the work
+        // left at the end to one startup batch of tiny files. Leave a
+        // second resumable file to the ordinary multi-file worker plan.
+        let (idx, main) = jobs
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, job)| job.entry.size)?;
+        if bytes - main.entry.size >= crate::fsops::RESUMABLE_PARTIAL_MIN
+            || !opts
+                .ssh_channels
+                .can_lend_control(main.entry.size, capacity)
+            || jobs.iter().enumerate().any(|(i, job)| {
+                jobs.destination(i).is_some()
+                    || opts.has_expected_for(job)
+                    || job.inplace
+                    || job.compare_per_file
+                    || job.compared
+                    || job.attempt != 0
+                    || !matches!(job.target_condition, TargetCondition::Any)
+            })
+        {
+            return None;
         }
         let control = self.dst.0.take().expect("planning owns the control");
         opts.ssh_channels
             .upload_control
             .set(Mutex::new(Some(control)))
             .unwrap_or_else(|_| unreachable!("one upload plan"));
-        true
+        Some(idx)
     }
 
     /// All workers have joined. Only a clean return permits finalization.
@@ -1442,11 +1457,22 @@ impl Planner<'_> {
                             continue;
                         }
                     }
-                    // A disjoint run cannot skip a later selection as a
-                    // result of completing an earlier one. The paths already
-                    // covered by previous chunks were removed above.
-                    // This disjointness check only covers the current chunk.
-                    let queue_scans = disjoint && read_ahead && lines.len() <= crate::scan::BATCH;
+                    // Only queue roots known to be independent of the entire
+                    // list. A completed ancestor can suppress a child, and a
+                    // partial walk can leave that same child to scan later.
+                    let queue_scans = read_ahead && lines.len() <= crate::scan::BATCH;
+                    let mut overlaps = HashSet::new();
+                    if queue_scans && !disjoint {
+                        for &rel in &current.subtrees {
+                            for ancestor in FilesFromState::ancestors(rel) {
+                                if selected.contains(ancestor) {
+                                    overlaps.insert(ancestor);
+                                    overlaps.insert(rel);
+                                }
+                            }
+                        }
+                    }
+                    let mut queued_until = 0;
                     // Keep the walk and the completion decision for each
                     // root. Only plain files from short walks can share
                     // their destination observations across roots.
@@ -1469,14 +1495,16 @@ impl Planner<'_> {
                         {
                             continue;
                         }
-                        if queue_scans && index.is_multiple_of(crate::server::REQUEST_QUEUE) {
+                        if queue_scans && index >= queued_until && !overlaps.contains(rel) {
                             let scans = current.subtrees[index..]
                                 .iter()
                                 .take(crate::server::REQUEST_QUEUE)
+                                .take_while(|path| !overlaps.contains(**path))
                                 .map(|path| {
                                     Ok((join(src_root, path), state.source_base.join(path)?))
                                 })
-                                .collect::<Result<_>>()?;
+                                .collect::<Result<Vec<_>>>()?;
+                            queued_until = index + scans.len();
                             src.queue_scans(scans)?;
                         }
                         let scan = self.scan_subtree(
@@ -2380,13 +2408,31 @@ impl Planner<'_> {
         }
         before_apply();
         let mut buffered = buffered.into_iter();
+        // An initially empty container establishes absence only for the
+        // first request. A later sibling could appear during that request.
+        // Only switch to fresh lookups if the whole list fits a single
+        // lookup batch. Otherwise large later trees could each cost two
+        // extra requests, more than the first group saved.
+        if self.destination_children_known_missing
+            && buffered.len() >= 2
+            && self.can_replay_plain()
+            && self.can_create_siblings()
+            && Self::replay_lookup_len(buffered.as_slice()) == buffered.len()
+            && self.independent_siblings(buffered.as_slice())
+        {
+            let count = buffered.len().min(Self::MAX_NEW_ROOTS);
+            self.apply_new_roots(&mut buffered, count)?;
+            self.destination_children_known_missing = false;
+        }
         while !buffered.as_slice().is_empty() {
-            let count = self.replay_lookup_len(buffered.as_slice());
-            if count == 1 {
-                self.apply_mapped(buffered.next().unwrap())?;
-                continue;
+            if buffered.len() >= 2 && self.can_share_lookups() {
+                let count = Self::replay_lookup_len(buffered.as_slice());
+                if count > 1 {
+                    self.replay_group(&mut buffered, count)?;
+                    continue;
+                }
             }
-            self.replay_group(&mut buffered, count)?;
+            self.apply_mapped(buffered.next().unwrap())?;
         }
         if !self.collision {
             self.finish_hardlink_planning()?;
@@ -2399,8 +2445,15 @@ impl Planner<'_> {
     /// combining their claims, creation policies or application order. Strict
     /// and rich lookups can fail on a later path before an earlier one's turn.
     fn can_share_lookups(&self) -> bool {
+        !self.destination_children_known_missing && self.can_replay_plain()
+    }
+
+    fn can_replay_plain(&self) -> bool {
         let opts = self.opts;
-        self.looks_up_batches()
+        opts.dst_remote
+            && !opts.dry_run
+            && self.buffer.is_none()
+            && self.container_access.is_none()
             && self.dst.requests_sent().is_some()
             && self.root_access_check.is_none()
             && self.mutation_root_condition == TargetCondition::Any
@@ -2412,10 +2465,33 @@ impl Planner<'_> {
             && !opts.inode_preservation.any()
     }
 
-    fn replay_lookup_len(&self, buffered: &[Mapped]) -> usize {
-        if buffered.len() < 2 || !self.can_share_lookups() {
-            return 1;
-        }
+    /// Only ordinary named uploads can create several sibling trees as one
+    /// batch. Keep access changes, metadata repairs and per-entry reporting
+    /// on the individual paths.
+    fn can_create_siblings(&self) -> bool {
+        let opts = self.opts;
+        !self.stream_directories
+            && !self.mapping_mode
+            && self.exact_condition == TargetCondition::Any
+            && opts.flags & !flags::TIMES == 0
+            && !opts.size_only
+            && !opts.existing
+            && !opts.ignore_existing
+            && !opts.update
+            && matches!(opts.if_exists, None | Some(crate::cli::IfExists::Update))
+            && !opts.new_target
+            && !opts.delete
+            && opts.source_removals.is_none()
+            && !opts.itemize
+            && opts.verbose == 0
+            && self.progress.results_writer().is_none()
+            && self.blocked_directory_paths.is_empty()
+            && opts.access_limited.lock().unwrap().is_empty()
+    }
+
+    const MAX_NEW_ROOTS: usize = 64;
+
+    fn replay_lookup_len(buffered: &[Mapped]) -> usize {
         // Bound both the paths we clone and the results held for replay.
         let mut entries = 0;
         let mut bytes = 0;
@@ -2441,22 +2517,64 @@ impl Planner<'_> {
         count.max(1)
     }
 
-    /// The receiver only looks up leaves when all the directories are
-    /// ready. Otherwise, or after a mutation, still batch consecutive
-    /// file-only scans. Never repeat a combined lookup for the same
-    /// suffix, even when every batch needs a repair.
-    fn replay_group(
+    /// Combining trees can start parallel creation at any depth. Require
+    /// distinct directory paths even on case-insensitive volumes. Keep
+    /// other spellings (including Unicode normalization and short name
+    /// aliases) on the ordered path. Bound the failure reply as well as
+    /// the request so all the mkdirs can fit in one Apply.
+    fn independent_siblings(&self, group: &[Mapped]) -> bool {
+        let mut names = std::collections::HashSet::new();
+        let mut reply_bytes = 0;
+        group.iter().all(|mapped| {
+            let Some((path, name, _)) = mapped.dirs.first() else {
+                return false;
+            };
+            mapped.dst_root == self.dst_root
+                && !name.contains(&b'/')
+                && !self.created_dirs.contains(path)
+                && mapped.dirs.iter().all(|(p, relative, e)| {
+                    reply_bytes += crate::proto::failed_path_hint(p);
+                    reply_bytes <= crate::proto::METADATA_REPLY_BYTES
+                        && e.mode & 0o700 == 0o700
+                        && relative.split(|b| *b == b'/').all(|component| {
+                            !component.is_empty()
+                                && !component.ends_with(b".")
+                                && component
+                                    .iter()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+                        })
+                        && names.insert(relative.to_ascii_lowercase())
+                })
+        })
+    }
+
+    /// The claims are settled and all of these directories were absent
+    /// together. Use the same creation and post-creation leaf lookup as
+    /// one parent scan. As with that scan, an in-flight request may create
+    /// other siblings even if one creation fails or the copy is cancelled.
+    fn apply_new_roots(
         &mut self,
         buffered: &mut std::vec::IntoIter<Mapped>,
         count: usize,
     ) -> Result<()> {
-        let group = &buffered.as_slice()[..count];
+        let mut batch = buffered.next().unwrap();
+        for next in buffered.by_ref().take(count - 1) {
+            batch.dirs.extend(next.dirs);
+            batch.others.extend(next.others);
+        }
+        if !self.destination_children_known_missing {
+            batch.dir_stats = Some(vec![None; batch.dirs.len()]);
+        }
+        self.apply_mapped(batch)
+    }
+
+    fn inspect_replay(&mut self, group: &[Mapped]) -> Result<Option<BatchStats>> {
         let directories: Vec<_> = group
             .iter()
             .flat_map(|m| &m.dirs)
             .map(|(path, _, _)| path.clone())
             .collect();
-        let stats = if directories.is_empty() {
+        Ok(if directories.is_empty() {
             None
         } else {
             let others: Vec<_> = group
@@ -2470,7 +2588,95 @@ impl Planner<'_> {
             } else {
                 None
             }
+        })
+    }
+
+    fn replay_group(
+        &mut self,
+        buffered: &mut std::vec::IntoIter<Mapped>,
+        count: usize,
+    ) -> Result<()> {
+        let group = &buffered.as_slice()[..count];
+        let stats = self.inspect_replay(group)?;
+        let Some(BatchStats { dirs, others: None }) = &stats else {
+            return self.replay_observed(buffered, count, stats);
         };
+        if !self.can_create_siblings() || !self.independent_siblings(group) {
+            return self.replay_observed(buffered, count, stats);
+        }
+
+        // The receiver withheld the leaves. Partition once, keeping only
+        // wholly absent sibling trees together. After a creation these
+        // boundaries are hints only: each run needs fresh observations.
+        let mut rest = dirs.as_slice();
+        let mut missing = Vec::with_capacity(count);
+        for mapped in group {
+            let (part, tail) = rest.split_at(mapped.dirs.len());
+            rest = tail;
+            let absent = part.iter().all(Option::is_none);
+            if !absent
+                && !part.iter().all(|e| {
+                    e.as_ref()
+                        .is_some_and(|e| e.kind == Kind::Dir && e.mode & 0o700 == 0o700)
+                })
+            {
+                // A conflict, access check or partially populated tree.
+                return self.replay_observed(buffered, count, stats);
+            }
+            missing.push(absent);
+        }
+        let observed = self.dst.requests_sent();
+        for run in missing.chunk_by(|a, b| a == b) {
+            let limit = if run[0] {
+                Self::MAX_NEW_ROOTS
+            } else {
+                run.len()
+            };
+            for chunk in run.chunks(limit) {
+                let n = chunk.len();
+                let part = &buffered.as_slice()[..n];
+                if self.dst.requests_sent() == observed {
+                    if chunk[0] {
+                        self.apply_new_roots(buffered, n)?;
+                        continue;
+                    }
+                    if part.iter().all(|m| m.others.is_empty()) {
+                        // A leading run of empty, ready directories needs no request.
+                        let len = part.iter().map(|m| m.dirs.len()).sum::<usize>();
+                        self.replay_observed(
+                            buffered,
+                            n,
+                            Some(BatchStats {
+                                dirs: dirs[..len].to_vec(),
+                                others: None,
+                            }),
+                        )?;
+                        continue;
+                    }
+                }
+                let current = self.inspect_replay(part)?;
+                if chunk[0]
+                    && current
+                        .as_ref()
+                        .is_some_and(|s| s.dirs.iter().all(Option::is_none))
+                {
+                    self.apply_new_roots(buffered, n)?;
+                } else {
+                    self.replay_observed(buffered, n, current)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fall back to the original batches after a mutation inside a run.
+    /// Never repeat a combined lookup for an ever-shrinking suffix.
+    fn replay_observed(
+        &mut self,
+        buffered: &mut std::vec::IntoIter<Mapped>,
+        count: usize,
+        stats: Option<BatchStats>,
+    ) -> Result<()> {
         let mut observed = self.dst.requests_sent();
         let mut stats =
             stats.map(|stats| (stats.dirs.into_iter(), stats.others.map(Vec::into_iter)));

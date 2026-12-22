@@ -334,6 +334,11 @@ impl Worker {
 
     pub(super) fn run_inner(&mut self) -> Result<()> {
         let mut first_item = true;
+        let upload_only = self
+            .opts
+            .ssh_channels
+            .worker_control(self.id)
+            .and_then(|_| self.sched.upload_with_companions());
         loop {
             if !self.gate.allowed(self.id) {
                 // A parked worker keeps no publication waiting, nor a range
@@ -358,7 +363,7 @@ impl Worker {
                 // Take further work while publications are in flight, but
                 // settle them before waiting for work or leaving: settling
                 // can queue a changed file again.
-                match self.sched.try_next() {
+                match self.sched.take(false, upload_only) {
                     Some(Item::Exit) | None => self.settle_between_items(true)?,
                     Some(item) => {
                         let Some(item) = self.take_own_login_before(item)? else {
@@ -375,11 +380,13 @@ impl Worker {
                     .observation
                     .as_ref()
                     .map(|a| a.span(crate::transfer_observations::Stage::AwaitingWork));
-                self.sched.try_next().unwrap_or_else(|| {
+                self.sched.take(false, upload_only).unwrap_or_else(|| {
                     // A worker waiting for work keeps no range read buffer.
                     self.src.release_read_buffer();
                     self.job_access = None;
-                    self.sched.next()
+                    self.sched
+                        .take(true, upload_only)
+                        .expect("waiting for work")
                 })
             };
             if matches!(item, Item::Exit) {
@@ -660,15 +667,22 @@ impl Worker {
                     if let Some(upload) = &upload {
                         batch_bytes = batch_bytes.min(upload.window());
                     }
-                    let active = self.gate.active();
-                    let target = self.sched.begin_fast_batch(active, self.fast_batch_files);
+                    // A shared upload has at most one startup batch of
+                    // companions. Don't split it into more round trips for
+                    // senders that are still busy with the large file.
+                    let peers = if self.sched.is_upload_companion(idx) {
+                        1
+                    } else {
+                        self.gate.active()
+                    };
+                    let target = self.sched.begin_fast_batch(peers, self.fast_batch_files);
                     // Share at most one normal write window across active
                     // workers, even at high rates. A larger first file
                     // still goes alone.
                     if let Some(limit) = &self.bwlimit {
                         let window = FAST_GROUP_BYTES
                             * crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH as u64;
-                        let share = limit.burst_bytes().min(window) / active.max(1) as u64;
+                        let share = limit.burst_bytes().min(window) / peers.max(1) as u64;
                         batch_bytes = batch_bytes.min(share).min(FAST_GROUP_BYTES);
                     }
                     let mut batch = vec![idx];
@@ -971,7 +985,7 @@ impl Worker {
             && !self.inspects_destination(j)
             && jobs.destination(idx).map_or_else(|| {
                 self.streams_new_file(j)
-                    && !self.opts.ssh_channels.split_new_upload.load(Relaxed)
+                    && !self.split_new_upload(idx)
                     && !self.opts.ssh_channels.split_download.load(Relaxed)
             }, |existing| {
                 // An in-place file is written whether or not it is worth
@@ -2042,7 +2056,7 @@ impl Worker {
                 // The one-worker automatic start was only a cheap direct
                 // copy probe. Restore the normal local worker count before
                 // exposing userspace ranges for an unsupported offload.
-                self.sched.request_direct_fallback();
+                self.sched.request_direct_fallback(idx);
             }
             let final_entry = job.dst_entry.as_deref();
             if let Some(f) = &final_entry {
@@ -2130,7 +2144,7 @@ impl Worker {
             let inplace_ranges = inplace_diff.map(|diff| diff.ranges);
 
             if prepared.partial_size.is_some() || prepared.has_candidates || final_is_file {
-                self.sched.request_direct_fallback();
+                self.sched.request_direct_fallback(idx);
             }
             if inplace {
                 let ranges = if reuse_blocks {
@@ -2242,7 +2256,7 @@ impl Worker {
             // Partials, comparisons and source-change retries keep their
             // existing range boundaries.
             if job.attempt == 0 && self.automatic_upload() {
-                if opts.ssh_channels.upload_control.get().is_some() {
+                if self.sched.shares_upload(idx) {
                     // Limit the tuner before publishing the pieces, once
                     // Prepare has ruled out a resume. A partial can still
                     // restore the ordinary number of comparison workers.
@@ -2704,7 +2718,7 @@ impl Worker {
         jobs[idx].compare_ranges = true;
         jobs[idx].compare_final = compare_final;
         drop(jobs);
-        self.sched.request_direct_fallback();
+        self.sched.request_direct_fallback(idx);
         Ok(())
     }
 
@@ -2887,6 +2901,11 @@ impl Worker {
         ))
     }
 
+    fn split_new_upload(&self, idx: usize) -> bool {
+        self.opts.ssh_channels.split_new_upload.load(Relaxed)
+            && !self.sched.is_upload_companion(idx)
+    }
+
     fn prepare_file(
         &mut self,
         idx: usize,
@@ -2897,7 +2916,7 @@ impl Worker {
         // sidecar in its staged mode, the final bits, unless a group change
         // or an ACL keeps either private until finalize.
         let mut flags = self.publication_flags(job);
-        let split_upload = self.opts.ssh_channels.split_new_upload.load(Relaxed)
+        let split_upload = self.split_new_upload(idx)
             && job.dst_entry.is_none()
             && !self.opts.snapshots.enabled()
             && !self.opts.has_expected_for(job)
@@ -3451,7 +3470,9 @@ impl Worker {
         let upload = self.upload_window();
         // Keep the 16-deep window to 4 MiB per sender on the shared
         // upload. The adaptive budget can still choose smaller requests.
-        let request_limit = if self.opts.ssh_channels.whole_upload.load(Relaxed) && job.attempt == 0
+        let request_limit = if self.opts.ssh_channels.whole_upload.load(Relaxed)
+            && self.sched.shares_upload(idx)
+            && job.attempt == 0
         {
             block.min(256 << 10)
         } else {

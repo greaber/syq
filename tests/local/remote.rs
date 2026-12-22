@@ -233,7 +233,83 @@ fn overlapping_pull_list_keeps_ordered_subtree_walks() {
         assert_eq!(read(&t.path(&format!("dst/{path}"))), path.as_bytes());
     }
     assert!(!t.path("dst/outside").exists());
-    assert!(!t.path("windows").exists());
+    // Only one and two are independent of every other listed subtree.
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn overlapping_pull_list_stops_and_restarts_windows_at_every_related_root() {
+    for (first, last) in [("tree", "tree/sub/leaf"), ("tree/sub/leaf", "tree")] {
+        let t = Tmp::new();
+        for path in [
+            "a",
+            "b",
+            "c",
+            "d",
+            "e",
+            "f",
+            "g",
+            "h",
+            "i",
+            "j",
+            "k",
+            "tree",
+            "tree/sub",
+            "tree/sub/leaf",
+            "outside",
+        ] {
+            write(&t.path(&format!("src/{path}/file")), path.as_bytes());
+        }
+        let list = format!("a\nb\nc\n{first}\nd\ne\ntree/sub\nf\ng\nh\ni\nj\nk\n{last}\n");
+        write(&t.path("list"), list.as_bytes());
+        let out = confinement_remote_command(&t, false)
+            .args(["-rt", "--files-from", &t.s("list")])
+            .arg(format!("fake:{}/", t.s("src")))
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(
+            fs::read_to_string(t.path("windows")).unwrap(),
+            "3\n2\n4\n2\n"
+        );
+        for path in list.lines() {
+            assert_eq!(read(&t.path(&format!("dst/{path}/file"))), path.as_bytes());
+        }
+        assert!(!t.path("dst/outside").exists());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn overlapping_pull_list_preserves_a_child_after_a_partial_walk() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root can enumerate the otherwise unreadable parent
+    }
+    let t = Tmp::new();
+    for dir in ["one", "two", "parent/child", "three", "four"] {
+        write(&t.path(&format!("src/{dir}/file")), dir.as_bytes());
+    }
+    write(
+        &t.path("list"),
+        b"one\ntwo\nparent\nthree\nfour\nparent/child\n",
+    );
+    fs::set_permissions(t.path("src/parent"), fs::Permissions::from_mode(0o111)).unwrap();
+    let out = confinement_remote_command(&t, false)
+        .args(["-rt", "--files-from", &t.s("list")])
+        .arg(format!("fake:{}/", t.s("src")))
+        .arg(t.s("dst/"))
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .run()
+        .unwrap();
+    fs::set_permissions(t.path("src/parent"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n2\n");
+    for dir in ["one", "two", "parent/child", "three", "four"] {
+        assert_eq!(read(&t.path(&format!("dst/{dir}/file"))), dir.as_bytes());
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -1821,16 +1897,62 @@ fn shared_ssh_upload_compares_a_discovered_partial_with_a_worker_window() {
         stderr_of(&out).contains("SSH startup limited to 2 workers"),
         "{out:?}"
     );
-    // A partial restores ordinary workers, with no optional channel
-    // whose refusal could cap the rest of the comparison at two.
+    // The control can compare this file on its own. There is no work for
+    // either an optional channel or an independent login.
     let log = fs::read_to_string(t.path("ssh.log")).unwrap();
     assert!(!log.contains("BatchMode=yes"), "{log}");
+    assert!(!log.contains("ControlPath=none"), "{log}");
     assert_eq!(fs::read_to_string(t.path("depth")).unwrap().trim(), "1 256");
     let events = fs::read_to_string(t.path("events")).unwrap();
     assert!(
         events.contains("compare-range 1 0 12582912 12582912"),
         "{events}"
     );
+    assert!(read(&t.path("dst/file")) == contents);
+    assert_earlier_partial_removed_where_possible(&partial);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn shared_ssh_resume_keeps_the_third_comparison_range() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(96 << 20, 6797);
+    write(&t.path("src/file"), &contents);
+    let partial = t.path("dst/.file.syq-tmp.abcdefghijklmnop");
+    write(&partial, &contents[..32 << 20]);
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Keep the basis staged until the third worker has connected. A fast
+    // local copy could otherwise cancel its login before it starts.
+    let release = t.path("release");
+    let mut child = delayed_upload_command(&t, &ssh)
+        .arg(t.path("src/file"))
+        .arg(format!("fake:{}", t.s("dst/file")))
+        .env("SYQ_TEST_STAGED_BASIS_READY_FILE", t.path("staged"))
+        .env("SYQ_TEST_STAGED_BASIS_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for(
+        "the third worker",
+        std::time::Duration::from_secs(30),
+        || {
+            child.try_wait().unwrap().is_some()
+                || fs::read_to_string(t.path("events")).is_ok_and(|s| s.contains("connected 2 0"))
+        },
+    );
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+    // All three 32 MiB shares are useful. The third comparison worker
+    // gets an ordinary login, independent of optional channel admission.
+    assert!(!log.contains("BatchMode=yes"), "{log}");
+    assert_eq!(log.matches("ControlPath=none").count(), 1, "{log}");
+    let events = fs::read_to_string(t.path("events")).unwrap();
+    assert_eq!(events.matches("compare-range ").count(), 3, "{events}");
     assert!(read(&t.path("dst/file")) == contents);
     assert_earlier_partial_removed_where_possible(&partial);
 }
@@ -1990,14 +2112,46 @@ fn shared_ssh_upload_retries_an_ordinary_worker_when_control_cannot_start() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn shared_ssh_upload_retries_a_lost_companion_batch_reply() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(24 << 20, 6791);
+    write(&t.path("src/file"), &contents);
+    write(&t.path("src/note"), b"small");
+    // Let the control drain the large file with the companion still queued.
+    // Only a reconnectable worker should take the batch, even in this order.
+    let marker = t.path("drop");
+    let out = delayed_upload(&t, &ssh)
+        .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", t.path("waiting"))
+        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", t.path("dst/file"))
+        .env("SYQ_TEST_DROP_AFTER_REQUEST", "put-small-batch")
+        .env("SYQ_TEST_DROP_MARKER", &marker)
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(marker.exists(), "{out:?}");
+    let events = fs::read_to_string(t.path("events")).unwrap();
+    assert!(events.contains("range 1 "), "{events}");
+    assert!(!events.contains("batch 1 "), "{events}");
+    assert!(read(&t.path("dst/file")) == contents);
+    assert_eq!(read(&t.path("dst/note")), b"small");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn shared_ssh_upload_respects_worker_limits_and_companions() {
     let contents = prng(24 << 20, 6794);
-    for (companion, limit) in [(false, 2), (true, 8)] {
+    for (companion, limit, split) in [
+        (0, 2, false),
+        (4096, 2, false),
+        (4096, 8, true),
+        (1 << 20, 8, false),
+    ] {
         let t = Tmp::new();
         let ssh = fake_ssh(&t);
         write(&t.path("src/file"), &contents);
-        if companion {
-            write(&t.path("src/other"), &[7; 4096]);
+        if companion > 0 {
+            write(&t.path("src/other"), &vec![7; companion]);
         }
         let out = delayed_upload(&t, &ssh)
             .arg(format!("--resource-limits=workers={limit}"))
@@ -2005,11 +2159,81 @@ fn shared_ssh_upload_respects_worker_limits_and_companions() {
             .unwrap();
         assert_output_ok(&out);
         assert!(read(&t.path("dst/file")) == contents);
-        if companion {
-            assert_eq!(read(&t.path("dst/other")), [7; 4096]);
+        if companion > 0 {
+            assert!(read(&t.path("dst/other")) == vec![7; companion]);
         }
         let events = fs::read_to_string(t.path("events")).unwrap();
-        assert!(!events.lines().any(|e| e.starts_with("range ")), "{events}");
+        assert_eq!(
+            events.lines().any(|e| e.starts_with("range ")),
+            split,
+            "{events}"
+        );
+        if split {
+            assert!(events.lines().any(|e| e.starts_with("batch ")), "{events}");
+            let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+            assert!(!log.contains("ControlPath=none"), "{log}");
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn shared_ssh_upload_bounds_the_companions_together() {
+    let contents = prng(24 << 20, 6798);
+    for (size, split) in [(512 * 1024 - 1, true), (512 * 1024, false)] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        write(&t.path("src/a"), &vec![3; size]);
+        write(&t.path("src/b"), &vec![7; 512 * 1024]);
+        write(&t.path("src/z"), &contents);
+        let out = delayed_upload(&t, &ssh).run().unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/a")) == vec![3; size]);
+        assert!(read(&t.path("dst/b")) == vec![7; 512 * 1024]);
+        assert!(read(&t.path("dst/z")) == contents);
+        let events = fs::read_to_string(t.path("events")).unwrap();
+        assert_eq!(
+            events.lines().any(|e| e.starts_with("range ")),
+            split,
+            "{events}"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn shared_ssh_upload_limits_the_companion_count_even_for_tiny_files() {
+    let contents = prng(24 << 20, 6799);
+    for (count, split) in [(128, true), (129, false)] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        write(&t.path("src/file"), &contents);
+        for i in 0..count {
+            write(&t.path(&format!("src/note-{i}")), &[i]);
+        }
+        let out = delayed_upload(&t, &ssh).run().unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == contents);
+        for i in 0..count {
+            assert_eq!(read(&t.path(&format!("dst/note-{i}"))), [i]);
+        }
+        let events = fs::read_to_string(t.path("events")).unwrap();
+        if split {
+            // Both ordinary workers can claim a note at once. One takes
+            // all remaining notes, but its peer can steal unread groups
+            // later and start more batches.
+            let mut sizes = events
+                .lines()
+                .filter_map(|line| line.strip_prefix("batch "))
+                .map(|batch| batch.split_once(' ').unwrap().1);
+            assert!(sizes.any(|n| matches!(n, "127" | "128")), "{events}");
+            assert!(!events.contains("batch 1 "), "{events}");
+        }
+        assert_eq!(
+            events.lines().any(|e| e.starts_with("range ")),
+            split,
+            "{events}"
+        );
     }
 }
 
@@ -5161,6 +5385,286 @@ fn named_uploads_batch_files_on_both_sides_of_a_missing_directory() {
         2,
         "{lookups}"
     );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_bound_new_sibling_directory_requests() {
+    for (rsync, empty) in [(false, false), (true, false), (false, true)] {
+        let t = Tmp::new();
+        let names: Vec<_> = (0..67).map(|i| format!("dir{i}")).collect();
+        for name in &names {
+            write(&t.path(&format!("src/{name}/sub/file")), name.as_bytes());
+        }
+        fs::create_dir_all(t.path("dst")).unwrap();
+        if !empty {
+            write(&t.path("dst/extra"), b"keep");
+        }
+        let mut command = if rsync {
+            let mut command = confinement_remote_command(&t, false);
+            command
+                .arg("-rt")
+                .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+                .arg(format!("fake:{}", t.s("dst")))
+                .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"));
+            command
+        } else {
+            named_file_push(&t, &names)
+        };
+        let out = command
+            .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        for name in &names {
+            assert_eq!(
+                read(&t.path(&format!("dst/{name}/sub/file"))),
+                name.as_bytes()
+            );
+        }
+        if !empty {
+            assert_eq!(read(&t.path("dst/extra")), b"keep");
+        }
+        assert_eq!(
+            fs::read_to_string(t.path("requests")).unwrap(),
+            "128\n6\n",
+            "rsync={rsync}, empty={empty}"
+        );
+        let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+        assert!(destination_lookup_count(&lookups) <= 5, "{lookups}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_recheck_existing_siblings_after_creating_the_first() {
+    let t = Tmp::new();
+    let names = ["new", "one", "two", "three", "four"].map(String::from);
+    for name in &names {
+        for side in ["src", "dst"] {
+            if side == "dst" && name == "new" {
+                continue;
+            }
+            let file = t.path(&format!("{side}/{name}/file"));
+            write(&file, name.as_bytes());
+            set_mtime(&file, 1_600_000_000);
+        }
+    }
+    let held = t.path("held");
+    let release = t.path("release");
+    let mut child = named_file_push(&t, &names)
+        .env("SYQ_TEST_CREATED_DIRECTORY_SUFFIX", "/new")
+        .env("SYQ_TEST_CREATED_DIRECTORY_READY_FILE", &held)
+        .env("SYQ_TEST_CREATED_DIRECTORY_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "first sibling creation");
+    fs::remove_file(t.path("dst/three/file")).unwrap();
+    release_confinement_barrier(&release);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert_eq!(read(&t.path("dst/three/file")), b"three");
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert!(lookups.contains("batch 4 4 false"), "{lookups}");
+    assert_eq!(destination_lookup_count(&lookups), 4, "{lookups}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_recheck_later_new_roots_after_a_creation_request() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..66).map(|i| format!("d{i}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+    }
+    write(&t.path("dst/keep"), b"untouched");
+    write(&t.path("outside/file"), b"safe");
+    let held = t.path("held");
+    let release = t.path("release");
+    let mut child = named_file_push(&t, &names)
+        .env("SYQ_TEST_CREATED_DIRECTORY_SUFFIX", "/d0")
+        .env("SYQ_TEST_CREATED_DIRECTORY_READY_FILE", &held)
+        .env("SYQ_TEST_CREATED_DIRECTORY_CONTINUE_FILE", &release)
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "first sibling creation request");
+    std::os::unix::fs::symlink(t.path("outside"), t.path("dst/d64")).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("cannot replace non-directory"),
+        "{out:?}"
+    );
+    assert_eq!(read(&t.path("outside/file")), b"safe");
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "64\n1\n");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_recheck_a_previously_empty_container_between_creations() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..66).map(|i| format!("d{i}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+    }
+    fs::create_dir(t.path("dst")).unwrap();
+    let held = t.path("held");
+    let release = t.path("release");
+    let mut child = named_file_push(&t, &names)
+        .arg("--widen-dirs=rsync")
+        .env("SYQ_TEST_CREATED_DIRECTORY_SUFFIX", "/d0")
+        .env("SYQ_TEST_CREATED_DIRECTORY_READY_FILE", &held)
+        .env("SYQ_TEST_CREATED_DIRECTORY_CONTINUE_FILE", &release)
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "initially empty container");
+    write(&t.path("dst/d64/keep"), b"keep");
+    fs::set_permissions(t.path("dst/d64"), fs::Permissions::from_mode(0o500)).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    assert_eq!(
+        fs::metadata(t.path("dst/d64"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o500
+    );
+    assert_eq!(read(&t.path("dst/d64/keep")), b"keep");
+    assert_eq!(read(&t.path("dst/d64/file")), b"d64");
+    assert_eq!(read(&t.path("dst/d65/file")), b"d65");
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "64\n1\n");
+    fs::set_permissions(t.path("dst/d64"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_keep_possible_aliases_out_of_parallel_creations() {
+    for second in ["photo", "é", "name.", "DIRNAM~1"] {
+        let t = Tmp::new();
+        write(&t.path("src/Photo/file"), b"first");
+        write(&t.path(&format!("src/other/{second}/child")), b"second");
+        write(&t.path("dst/extra"), b"keep");
+        let out = named_file_push(&t, &["Photo".into(), format!("other/{second}")])
+            .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        // A case-insensitive receiver finds the first directory on recheck.
+        let requests = fs::read_to_string(t.path("requests")).unwrap();
+        assert!(
+            requests == "1\n1\n" || requests == "1\n",
+            "{second}: {requests}"
+        );
+        assert_eq!(read(&t.path("dst/Photo/file")), b"first");
+        assert_eq!(read(&t.path(&format!("dst/{second}/child"))), b"second");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_keep_the_empty_container_shortcut_for_large_lists() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("dst")).unwrap();
+    let names = ["one", "two", "three", "four", "five"].map(String::from);
+    for name in &names {
+        fs::create_dir_all(t.path(&format!("src/{name}"))).unwrap();
+        for i in 0..820 {
+            fs::write(t.path(&format!("src/{name}/{i}")), b"").unwrap();
+        }
+    }
+    let out = named_file_push(&t, &names).run().unwrap();
+    assert_output_ok(&out);
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert_eq!(destination_lookup_count(&lookups), 1, "{lookups}");
+    for name in &names {
+        assert_eq!(
+            fs::read_dir(t.path(&format!("dst/{name}")))
+                .unwrap()
+                .count(),
+            820
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_check_nested_names_before_combining_trees() {
+    let t = Tmp::new();
+    write(&t.path("src/a/Photo/x/file"), b"first");
+    // On a case-insensitive source the two names would be one directory.
+    let other = if t.path("src/a/photo").exists() {
+        "é"
+    } else {
+        "photo"
+    };
+    write(&t.path(&format!("src/a/{other}/x/child")), b"second");
+    for i in 0..30 {
+        write(&t.path(&format!("src/b/sub/d{i}/file")), b"third");
+    }
+    write(&t.path("dst/keep"), b"keep");
+    let out = named_file_push(&t, &["a".into(), "b".into()])
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "5\n32\n");
+    assert_eq!(read(&t.path("dst/a/Photo/x/file")), b"first");
+    assert_eq!(read(&t.path(&format!("dst/a/{other}/x/child"))), b"second");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_stop_after_the_first_full_creation_request() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..66).map(|i| format!("d{i}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+    }
+    write(&t.path("dst/extra"), b"keep");
+    let out = named_file_push(&t, &names)
+        .env("SYQ_TEST_FAIL_APPLY_ENOSPC", "/d0")
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .run()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("injected capacity failure"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "64\n");
+    assert!(!t.path("dst/d0").exists());
+    assert!(!t.path("dst/d64").exists());
+    assert!(!t.path("dst/d65").exists());
+    assert!(!t.path("dst/d1/file").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_keep_permission_preserving_creations_separate() {
+    let t = Tmp::new();
+    write(&t.path("dst/extra"), b"keep");
+    for name in ["a", "b"] {
+        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+    }
+    let out = named_file_push(&t, &["a".into(), "b".into()])
+        .arg("--copy-metadata=permissions")
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "1\n1\n");
+    assert_eq!(read(&t.path("dst/a/file")), b"a");
+    assert_eq!(read(&t.path("dst/b/file")), b"b");
 }
 
 #[cfg(debug_assertions)]
