@@ -243,8 +243,8 @@ class Tunnel:
         (WORK / "vm").mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=WORK / "vm") as directory:
             directory = Path(directory)
-            cases = [dict(case, id=str(index), program=str(copy.build.program),
-                          preload=str(self.preload)) for index, case in enumerate(copy.cases)]
+            cases = [dict(case, program=str(copy.build.program), preload=str(self.preload))
+                     for case in copy.cases]
             if cases[-1].get("automatic"):
                 cases[-1]["trace"] = "trace"
             (directory / "plan.json").write_text(json.dumps({"runs": cases}), encoding="utf-8")

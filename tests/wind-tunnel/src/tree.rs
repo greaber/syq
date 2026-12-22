@@ -174,10 +174,6 @@ impl FileSet {
         self.sizes.len() as u64
     }
 
-    pub fn bytes(&self) -> u64 {
-        self.sizes.iter().sum()
-    }
-
     pub fn file(&self, index: u64, version: u64) -> SetFile {
         SetFile {
             directory: format!("d{:04}", index / self.per_directory),
@@ -280,7 +276,7 @@ mod tests {
     #[test]
     fn a_new_version_changes_contents_and_time_but_not_the_layout() {
         let files = FileSet::new(&[(90, 4096), (10, 1 << 20)], 25, 3);
-        assert_eq!(files.bytes(), 90 * 4096 + 10 * (1 << 20));
+        assert_eq!(files.sizes.iter().sum::<u64>(), 90 * 4096 + 10 * (1 << 20));
         let mut tree = Tree::new();
         tree.fill(&files, 0);
         let before = tree.nodes.len();

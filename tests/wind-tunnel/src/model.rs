@@ -50,8 +50,8 @@ pub struct Change {
 
 #[derive(Clone, Debug)]
 pub struct Spec {
-    /// A request's own time in nanoseconds, by kind.
-    pub latency: [f64; 6],
+    /// A request's own time in nanoseconds.
+    pub latency: f64,
     /// Spread of a request's own time: the sigma of a log-normal factor
     /// whose mean is 1.
     pub jitter: f64,
@@ -73,7 +73,7 @@ pub struct Spec {
 impl Default for Spec {
     fn default() -> Self {
         Self {
-            latency: [0.0; 6],
+            latency: 0.0,
             jitter: 0.0,
             slow_share: 0.0,
             slow_factor: 1.0,
@@ -104,11 +104,7 @@ impl Spec {
     /// when it was made or by which worker, so two builds copying the same
     /// tree meet the same slow files.
     fn own_time(&self, kind: Kind, file: u64, part: u64) -> f64 {
-        let base = self.latency[kind as usize];
-        if base == 0.0 {
-            return 0.0;
-        }
-        let mut time = base;
+        let mut time = self.latency;
         if self.jitter > 0.0 {
             let hash = mix(self.seed ^ mix(file) ^ mix(part.wrapping_mul(8) + kind as u64));
             let normal =
@@ -356,7 +352,7 @@ mod tests {
 
     fn latency(ms: f64) -> Spec {
         Spec {
-            latency: [ms * 1e6; 6],
+            latency: ms * 1e6,
             ..Spec::default()
         }
     }

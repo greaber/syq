@@ -170,12 +170,12 @@ function details() {
       same: "no real difference"}[change.verdict];
     card.append(element("div", {class: "head"}, element("h3", {}, row.title),
       element("span", {class: "verdict"}, verdict)), element("p", {class: "quiet"}, row.words));
-    const end = Math.max(...builds.map(build => row.builds[build].arrived_s[0]?.at(-1) ?? 0), row.best_arrived_s?.at(-1) ?? 0) * 1.02;
+    const end = Math.max(...builds.map(build => row.builds[build].elapsed_s[0]), row.best_arrived_s?.at(-1) ?? 0) * 1.02;
     const counts = builds.flatMap((build, which) => {
       const trace = row.builds[build].traces[0];
       if (!trace || !trace.workers.length) return [];
       const points = trace.workers.map(([at, count]) => [Math.max(0, at), count]);
-      points.push([row.builds[build].arrived_s[0].at(-1), points.at(-1)[1]]);
+      points.push([row.builds[build].elapsed_s[0], points.at(-1)[1]]);
       return [{label: labels[which], hue: hues[which], points, stepped: true}];
     });
     const progress = [...(row.best_arrived_s ? [{label: "best fixed count", hue: "var(--best)", curve: row.best_arrived_s}] : []),

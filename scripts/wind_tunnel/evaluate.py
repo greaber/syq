@@ -23,9 +23,12 @@ class Runs:
                   for situation, arm, draw in plan]
         for (situation, arm, draw), result in zip(plan, self.tunnel.run(copies, label)):
             name = arm if isinstance(arm, int) else arm.name
-            if "error" in result or not result["correct"]:
+            # A copy that had to be stopped counts as taking that long. A
+            # change that never finishes somewhere is a result, not an error.
+            stopped = result.get("failure", {}).get("timed_out")
+            if "error" in result or not (result["correct"] or stopped):
                 raise ToolError(f"{situation.name} with {name}, draw {draw}, failed:\n"
-                                f"{json.dumps(result, indent=1)[:4000]}")
+                                f"{json.dumps(result | {'arrived_s': None}, indent=1)[:4000]}")
             self.results.setdefault(situation.name, {}).setdefault(name, []).append(result)
 
     def sweep(self, chosen):

@@ -56,6 +56,26 @@ fn unmount(target: &Path) -> io::Result<()> {
     }
 }
 
+/// Bring up the interface that syq reaches its local receiver through. It
+/// starts out down, in a virtual machine as in a new network namespace.
+fn start_loopback() -> io::Result<()> {
+    // SAFETY: an interface request with a zeroed, NUL-terminated name.
+    unsafe {
+        let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        let mut request: libc::ifreq = std::mem::zeroed();
+        request.ifr_name[0] = b'l' as libc::c_char;
+        request.ifr_name[1] = b'o' as libc::c_char;
+        request.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        let result = libc::ioctl(socket, libc::SIOCSIFFLAGS, &request);
+        let error = io::Error::last_os_error();
+        libc::close(socket);
+        if result != 0 {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 /// What an init system would have done for a machine that runs a copy.
 fn prepare_machine(results: &str) -> io::Result<()> {
     mount("proc", "/proc", "proc", "")?;
@@ -66,26 +86,14 @@ fn prepare_machine(results: &str) -> io::Result<()> {
     std::fs::create_dir("/tmp/results")?;
     mount("results", "/tmp/results", "hostfs", results)?;
     std::fs::write("/proc/sys/fs/inotify/max_queued_events", "4194304")?;
-    // SAFETY: an interface request with a zeroed, NUL-terminated name, and
-    // limits passed by reference.
-    unsafe {
-        let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-        let mut request: libc::ifreq = std::mem::zeroed();
-        request.ifr_name[0] = b'l' as libc::c_char;
-        request.ifr_name[1] = b'o' as libc::c_char;
-        request.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-        if libc::ioctl(socket, libc::SIOCSIFFLAGS, &request) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        libc::close(socket);
-        // What systemd gives a login session.
-        let limit = libc::rlimit {
-            rlim_cur: 1024,
-            rlim_max: 524_288,
-        };
-        libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
-    }
-    Ok(())
+    // What systemd gives a login session.
+    let limit = libc::rlimit {
+        rlim_cur: 1024,
+        rlim_max: 524_288,
+    };
+    // SAFETY: the limits are passed by reference to plain data.
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    start_loopback()
 }
 
 fn run_plan(plan: &Path, work: &Path, results: &Path) -> io::Result<()> {
@@ -93,7 +101,7 @@ fn run_plan(plan: &Path, work: &Path, results: &Path) -> io::Result<()> {
     let mut out = std::fs::File::create(results.join("results.ndjson"))?;
     for case in plan["runs"].as_array().into_iter().flatten() {
         let result = run::measure(case, work, results)
-            .unwrap_or_else(|error| json!({"id": case["id"], "error": error.to_string()}));
+            .unwrap_or_else(|error| json!({"error": error.to_string()}));
         writeln!(out, "{result}")?;
     }
     Ok(())
@@ -118,6 +126,7 @@ fn main() {
         "native" => {
             let work = Path::new(results).join("work");
             std::fs::create_dir_all(&work)
+                .and_then(|()| start_loopback())
                 .and_then(|()| mount("work", &work.display().to_string(), "tmpfs", ""))
                 .and_then(|()| run_plan(Path::new(plan), &work, Path::new(results)))
         }

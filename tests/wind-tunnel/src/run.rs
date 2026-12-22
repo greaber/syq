@@ -21,21 +21,13 @@ fn number(value: &Value, default: f64) -> f64 {
     value.as_f64().unwrap_or(default)
 }
 
-/// A volume's timing from its JSON description; times there are in
-/// milliseconds, rates per second.
-fn spec(volume: &Value, seed: u64) -> Spec {
-    let millisecond = 1e6;
-    let mut latency = [number(&volume["latency_ms"], 0.0) * millisecond; KINDS.len()];
-    for (kind, name) in KINDS {
-        if let Some(time) = volume["latency_ms_for"][name].as_f64() {
-            latency[kind as usize] = time * millisecond;
-        }
-    }
+/// A volume's timing from its JSON description.
+fn spec(volume: &Value) -> Spec {
     let channels = |value: &Value| value.as_u64().map_or(usize::MAX, |n| n as usize);
     let per = |rate: &Value, scale: f64| rate.as_f64().map_or(0.0, |rate| 1e9 / (rate * scale));
     let normal = channels(&volume["channels"]);
     Spec {
-        latency,
+        latency: number(&volume["latency_ms"], 0.0) * 1e6,
         jitter: number(&volume["jitter"], 0.0),
         slow_share: number(&volume["slow_share"], 0.0),
         slow_factor: number(&volume["slow_factor"], 1.0),
@@ -58,7 +50,7 @@ fn spec(volume: &Value, seed: u64) -> Spec {
                 },
             })
             .collect(),
-        seed,
+        seed: volume["seed"].as_u64().unwrap_or(1),
     }
 }
 
@@ -93,11 +85,10 @@ impl Place {
         if let Some(version) = version {
             tree.fill(files, version);
         }
-        let seed = volume["seed"].as_u64().unwrap_or(1);
         let mount = Mounted::new(&path, tree, volume["disk"].as_u64())?;
         Ok(Self {
             path,
-            mount: Some((mount, spec(volume, seed))),
+            mount: Some((mount, spec(volume))),
             nfs: false,
         })
     }
@@ -224,7 +215,8 @@ impl Arrivals {
         })
     }
 
-    /// Nanoseconds from `start` until each percent of the files had arrived.
+    /// Seconds from `start` until each percent of the files had arrived, or
+    /// nothing if some never did.
     fn finish(self, start: u64) -> Value {
         drop(self.running);
         let _ = self.thread.join();
@@ -235,7 +227,7 @@ impl Arrivals {
             .map(|at| at.saturating_sub(start))
             .collect();
         arrived.sort_unstable();
-        if !complete || arrived.is_empty() {
+        if !complete || arrived.is_empty() || arrived.len() < times.len() {
             return Value::Null;
         }
         let last = arrived.len() - 1;
@@ -369,24 +361,6 @@ fn wait(child: &std::process::Child, limit: Duration) -> io::Result<bool> {
     }
 }
 
-/// Connections this machine's listeners have refused because their queue of
-/// unaccepted ones was full. TCP retries each after a second.
-fn refused_connections() -> u64 {
-    let counters = fs::read_to_string("/proc/net/netstat").unwrap_or_default();
-    let mut lines = counters
-        .lines()
-        .filter_map(|line| line.strip_prefix("TcpExt: "))
-        .map(str::split_whitespace);
-    let (Some(names), Some(values)) = (lines.next(), lines.next()) else {
-        return 0;
-    };
-    names
-        .zip(values)
-        .find(|(name, _)| *name == "ListenOverflows")
-        .and_then(|(_, value)| value.parse().ok())
-        .unwrap_or(0)
-}
-
 /// Show programs a machine with this much free memory. syq limits its
 /// workers by it, and the virtual machine really has far less.
 fn show_memory(work: &Path, gigabytes: f64) -> io::Result<()> {
@@ -406,174 +380,169 @@ fn show_memory(work: &Path, gigabytes: f64) -> io::Result<()> {
     crate::bind(&file, Path::new("/proc/meminfo"))
 }
 
-/// Run one case under `work`, a directory only this harness uses.
-pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
-    let groups: Vec<(u64, u64)> = case["files"]["groups"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|group| {
-            (
-                group[0].as_u64().unwrap_or(0),
-                group[1].as_u64().unwrap_or(0),
-            )
-        })
-        .collect();
-    let files = FileSet::new(
-        &groups,
-        case["files"]["per_directory"].as_u64().unwrap_or(64),
-        case["files"]["seed"].as_u64().unwrap_or(1),
-    );
-    let version = case["version"].as_u64().unwrap_or(1);
-    let place = work.join("case");
-    fs::create_dir_all(place.join("target"))?;
-    let source = Place::new(place.join("source"), &case["source"], &files, Some(version))?;
-    let update = case["update"] == true;
-    let destination = Place::new(
-        place.join("target/destination"),
-        &case["destination"],
-        &files,
-        update.then(|| version - 1),
-    )?;
-    let far = match &case["link"] {
-        Value::Null => None,
-        link => {
-            // NFS serves the directory above, so that a copy can create its
-            // destination there.
-            let export = [&source, &destination]
-                .into_iter()
-                .find(|place| place.nfs)
-                .map(|place| place.path.parent().unwrap());
+/// The trees of one copy, and the far machine if one of them is there.
+struct Trees {
+    source: Place,
+    destination: Place,
+    far: Option<Far>,
+    /// Where this machine sees what the far one serves over NFS.
+    nfs: PathBuf,
+}
+
+impl Trees {
+    fn new(case: &Value, files: &FileSet, version: u64, work: &Path) -> io::Result<Self> {
+        let root = work.join("case");
+        fs::create_dir_all(&root)?;
+        let update = case["update"] == true;
+        let mut trees = Self {
+            source: Place::new(root.join("source"), &case["source"], files, Some(version))?,
+            destination: Place::new(
+                root.join("destination"),
+                &case["destination"],
+                files,
+                update.then(|| version - 1),
+            )?,
+            far: None,
+            nfs: work.join("nfs"),
+        };
+        if !case["link"].is_null() {
             let ssh = [&case["source"], &case["destination"]]
                 .iter()
                 .any(|place| place["far"] == "ssh");
-            let far = Far::new(link, export, ssh, work)?;
-            if export.is_some() {
-                far.mount_nfs(&work.join("nfs"))?;
+            let nfs = trees.source.nfs || trees.destination.nfs;
+            let far = Far::new(&case["link"], nfs.then_some(&root), ssh, work)?;
+            if nfs {
+                far.mount_nfs(&trees.nfs)?;
             }
-            Some(far)
+            trees.far = Some(far);
         }
-    };
-    let home = work.join("home");
-    fs::create_dir_all(&home)?;
-    let history = work.join(format!(
-        "history-{}.sqlite",
-        case["history"].as_str().unwrap_or("none")
-    ));
-    if case["history"].is_null() {
-        for end in ["", "-wal", "-shm"] {
-            let _ = fs::remove_file(format!("{}{end}", history.display()));
+        Ok(trees)
+    }
+
+    /// Where the program finds a tree.
+    fn seen(&self, place: &Place) -> String {
+        let path = if place.nfs {
+            self.nfs.join(place.path.file_name().unwrap())
+        } else {
+            place.path.clone()
+        };
+        path.display().to_string()
+    }
+
+    fn start(&self, at: u64) {
+        self.source.start(at);
+        self.destination.start(at);
+        if let Some(far) = &self.far {
+            far.start_schedule(at);
         }
     }
-    let program = case["program"].as_str().unwrap_or_default();
-    let seen = |place: &Place| match (place.nfs, place.path.file_name()) {
-        (true, Some(name)) => work.join("nfs").join(name),
-        _ => place.path.clone(),
-    };
-    let place_name = |argument: &str| {
-        argument
-            .replace("{source}", &seen(&source).display().to_string())
-            .replace("{destination}", &seen(&destination).display().to_string())
-            .replace("{program}", program)
-    };
-    let environment = |command: &mut Command| {
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", &home)
-            .env("TMPDIR", work)
-            .env("SYQ_TUNING_HISTORY", &history);
-        for (name, value) in case["environment"].as_object().into_iter().flatten() {
-            command.env(name, value.as_str().unwrap_or_default());
-        }
-        if let Some(preload) = case["preload"].as_str() {
-            command.env("LD_PRELOAD", preload).env(
-                "WIND_TUNNEL_CPUS",
-                case["cpus"].as_u64().unwrap_or(16).to_string(),
-            );
-        }
-    };
+}
+
+impl Drop for Trees {
+    fn drop(&mut self) {
+        let _ = crate::unmount(&self.nfs);
+    }
+}
+
+fn file_set(description: &Value) -> FileSet {
+    let number = |value: &Value| value.as_u64().unwrap_or(0);
+    let groups: Vec<(u64, u64)> = (description["groups"].as_array().into_iter().flatten())
+        .map(|group| (number(&group[0]), number(&group[1])))
+        .collect();
+    FileSet::new(
+        &groups,
+        number(&description["per_directory"]),
+        number(&description["seed"]),
+    )
+}
+
+/// The program under test in a clean environment that several copies share.
+fn program(case: &Value, work: &Path) -> Command {
+    let mut command = Command::new(case["program"].as_str().unwrap_or_default());
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", work.join("home"))
+        .env("TMPDIR", work)
+        .env("SYQ_TUNING_HISTORY", work.join("history.sqlite"))
+        .env("LD_PRELOAD", case["preload"].as_str().unwrap_or_default())
+        .env("WIND_TUNNEL_CPUS", case["cpus"].to_string())
+        .stdin(Stdio::null());
+    command
+}
+
+/// Run one case under `work`, a directory only this harness uses.
+pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
+    let files = file_set(&case["files"]);
+    let version = case["version"].as_u64().unwrap_or(1);
+    let trees = Trees::new(case, &files, version, work)?;
+    fs::create_dir_all(work.join("home"))?;
+    show_memory(work, number(&case["memory_gb"], 64.0))?;
     let cost_file = work.join("costs");
     fs::write(&cost_file, "")?;
-    let mut command = Command::new(program);
-    environment(&mut command);
+    let arguments = (case["arguments"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(|argument| match argument {
+            "{source}" => trees.seen(&trees.source),
+            "{destination}" => trees.seen(&trees.destination),
+            "{program}" => case["program"].as_str().unwrap_or_default().to_owned(),
+            _ => argument.to_owned(),
+        });
+    let mut command = program(case, work);
     command
         .env("WIND_TUNNEL_COSTS", &cost_file)
-        .args(
-            case["arguments"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|argument| argument.as_str().map(place_name)),
-        )
+        .args(arguments)
         .process_group(0)
-        .stdin(Stdio::null())
         .stdout(fs::File::create(work.join("stdout"))?)
         .stderr(fs::File::create(work.join("stderr"))?);
-    show_memory(work, number(&case["memory_gb"], 64.0))?;
-    let arrivals = Arrivals::watch(&destination.path, &files)?;
-    let refused = refused_connections();
+
+    let arrivals = Arrivals::watch(&trees.destination.path, &files)?;
     let started = now();
-    source.start(started);
-    destination.start(started);
-    if let Some(far) = &far {
-        far.start_schedule(started);
-    }
+    trees.start(started);
     let mut child = command.spawn()?;
-    let limit = Duration::from_secs_f64(number(&case["limit_s"], 600.0));
-    let ended = wait(&child, limit)?;
+    let ended = wait(
+        &child,
+        Duration::from_secs_f64(number(&case["limit_s"], 600.0)),
+    )?;
     let elapsed = now() - started;
     if !ended {
         // SAFETY: the group this harness created for its own child.
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     }
     let status = child.wait()?;
-    let (source_load, destination_load) = (source.stop(elapsed), destination.stop(elapsed));
+    let (source, destination) = (trees.source.stop(elapsed), trees.destination.stop(elapsed));
     let arrived = arrivals.finish(started);
-    let (wrong, extra) = verify(&destination.path, &files, version)?;
-    let correct = ended && status.success() && wrong == 0 && extra == 0;
-    let text = |name: &str| {
-        let bytes = fs::read(work.join(name)).unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes);
-        let skip = text.chars().count().saturating_sub(2000);
-        text.chars().skip(skip).collect::<String>()
-    };
+    let (wrong, extra) = verify(&trees.destination.path, &files, version)?;
     if let Some(trace) = case["trace"].as_str() {
-        let mut export = Command::new(program);
-        environment(&mut export);
-        let output = export
+        let export = program(case, work)
             .args(["tuning-cache", "export"])
-            .stdin(Stdio::null())
             .output()?;
-        fs::write(traces.join(trace), output.stdout)?;
+        fs::write(traces.join(trace), export.stdout)?;
     }
+    let correct = ended && status.success() && wrong == 0 && extra == 0;
     let mut result = json!({
-        "id": case["id"],
         "elapsed_s": elapsed as f64 / 1e9,
         "correct": correct,
-        "files": files.count(),
-        "bytes": files.bytes(),
         "arrived_s": arrived,
         "costs": costs(&cost_file),
-        "refused_connections": refused_connections() - refused,
-        "source": source_load,
-        "destination": destination_load,
+        "source": source,
+        "destination": destination,
     });
     if !correct {
+        let last = |name: &str| {
+            let bytes = fs::read(work.join(name)).unwrap_or_default();
+            String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(2000)..]).into_owned()
+        };
         result["failure"] = json!({
             "status": status.to_string(),
             "timed_out": !ended,
             "wrong_files": wrong,
             "extra_entries": extra,
+            "stdout": last("stdout"),
+            "stderr": last("stderr"),
         });
     }
-    if !correct || case["keep_output"] == true {
-        result["output"] = json!({"stdout": text("stdout"), "stderr": text("stderr")});
-    }
-    if far.is_some() {
-        let _ = crate::unmount(&work.join("nfs"));
-    }
-    drop((far, source, destination));
-    fs::remove_dir_all(&place)?;
+    drop(trees);
+    fs::remove_dir_all(work.join("case"))?;
     Ok(result)
 }

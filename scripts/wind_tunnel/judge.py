@@ -186,7 +186,8 @@ def judge(situation, runs, base, new=None):
                          situation.dials) for draw, result in enumerate(results)]
         out["builds"][build] = {
             "s": typical(seconds(results)), "behind": typical(ratios), "worst": max(ratios),
-            "first_s": typical([result["arrived_s"][0] or 1e-3 for result in results]),
+            "first_s": typical([(result["arrived_s"] or [result["elapsed_s"]])[0]
+                                for result in results]),
             "peak_mb": {role: max(cost(result, role, "peak_kb") for result in results) / 1024
                         for role in ("coordinator", "receiver")},
             "cpu_s": {role: sum(cost(result, role, "cpu_s") for result in results) / len(results)
@@ -197,6 +198,7 @@ def judge(situation, runs, base, new=None):
             "lost": {cause: sum(part[cause] / least for part, least in zip(causes, reference))
                      / len(causes) for cause in CAUSES},
             "traces": [result.get("trace") for result in results],
+            "elapsed_s": seconds(results),
             "arrived_s": [result["arrived_s"] for result in results],
         }
     if new:

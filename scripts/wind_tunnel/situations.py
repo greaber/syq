@@ -13,6 +13,9 @@ LARGE_MB = 64
 MOST_REQUESTS = 30_000
 MOST_MB = 300
 MOST_SECONDS = 60
+# A copy is stopped after this many virtual seconds: long enough for two
+# workers where 32 take a minute.
+LIMIT_S = 3000
 
 CALM = {
     "files": 2000,
@@ -234,9 +237,8 @@ def cases(dials, seed, workers):
             "source": volume(step, 2 * seed, 1) if step["slow"] != "destination" else None,
             "destination": volume(step, 2 * seed + 1, 2) if step["slow"] != "source" else None,
             "link": link(step, seed),
-            "cpus": step["cpus"], "memory_gb": step["memory_gb"], "history": "kept",
-            # Long enough for two workers where 32 take a minute.
-            "limit_s": 3000,
+            "cpus": step["cpus"], "memory_gb": step["memory_gb"],
+            "limit_s": LIMIT_S,
         })
     return out
 
@@ -430,8 +432,13 @@ def rough_seconds(dials, workers=32):
     requests = s["files"] * requests_per_file(s) + megabytes
     each = s["request_ms"] / 1000
     rate = s["requests_per_s"] or (s["crowd"][0] / each if s["crowd"] else math.inf)
-    return max(requests * each / min(workers, s["at_once"] or workers), requests / rate,
-               megabytes / (s["link_mb_s"] or math.inf))
+    if s["crowd"] and workers > s["crowd"][0]:
+        rate *= (1 - s["crowd"][1]) ** math.log2(workers / s["crowd"][0])
+    slower = 1
+    if s["change"] and not s["change"].get("for_s") and s["change"]["by"] < 1:
+        slower = 1 / s["change"]["by"]
+    return slower * max(requests * each / min(workers, s["at_once"] or workers),
+                        requests / rate, megabytes / (s["link_mb_s"] or math.inf))
 
 
 def repair(dials):
@@ -450,6 +457,12 @@ def repair(dials):
         s["files"] = int(tidy(max(1, room / each)))
     if s.get("at_once"):
         s["at_once"] = max(1, round(s["at_once"]))
+    limited = any(s.get(dial) for dial in ("at_once", "requests_per_s", "link_mb_s", "crowd"))
+    if s.get("change") and not limited and s["change"].get("of") == "capacity":
+        s["change"] = s["change"] | {"of": "all"}
+    if s.get("change") and s["change"]["by"] == 0:
+        # A pause has to end, and stops everything alike.
+        s["change"] = {"at_s": s["change"]["at_s"], "by": 0, "for_s": s["change"].get("for_s", 1)}
     for _ in range(10):
         # A little more than enough, so that rounding cannot undo it.
         long = 1.2 * rough_seconds(s) / MOST_SECONDS
@@ -463,9 +476,6 @@ def repair(dials):
                                  ("link_mb_s", long)):
                 if s.get(dial):
                     s[dial] = tidy(s[dial] * faster)
-    limited = any(s.get(dial) for dial in ("at_once", "requests_per_s", "link_mb_s", "crowd"))
-    if s.get("change") and not limited and s["change"].get("of") == "capacity":
-        s["change"] = s["change"] | {"of": "all"}
     return s
 
 

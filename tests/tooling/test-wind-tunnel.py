@@ -6,7 +6,8 @@ import random
 import unittest
 
 import support  # noqa: F401  (finds the tooling)
-from wind_tunnel import judge, machine, report, situations
+from tooling import ToolError
+from wind_tunnel import evaluate, judge, machine, report, situations
 from wind_tunnel.search import Hunt
 
 
@@ -169,6 +170,29 @@ class FakeRuns:
             self.copies += draws
             times = [result(self.rule(situations.full(situation.dials), build.name))] * draws
             self.results.setdefault(situation.name, {}).setdefault(build.name, []).extend(times)
+
+
+class Evaluating(unittest.TestCase):
+    def add(self, outcome):
+        class Tunnel:
+            def run(self, copies, _label):
+                return [outcome] * len(copies)
+        runs = evaluate.Runs(Tunnel(), machine.Build("base", "", None))
+        situation = situations.Situation("one", "One", {"files": 10})
+        runs.add([(situation, 8, 1), (situation, runs.base, 2)])
+        return runs.results["one"]
+
+    def test_keeps_results_by_count_and_by_build(self):
+        runs = self.add(result(3))
+        self.assertEqual({name: len(found) for name, found in runs.items()}, {8: 1, "base": 2})
+
+    def test_a_copy_that_never_ends_is_a_result_but_a_wrong_one_is_not(self):
+        stopped = result(3000) | {"correct": False, "failure": {"timed_out": True}}
+        self.assertEqual(judge.seconds(self.add(stopped)["base"]), [3000, 3000])
+        wrong = result(3) | {"correct": False, "failure": {"timed_out": False}}
+        for outcome in (wrong, {"error": "the machine stopped"}):
+            with self.assertRaises(ToolError):
+                self.add(outcome)
 
 
 class Searching(unittest.TestCase):
