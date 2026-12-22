@@ -6366,7 +6366,7 @@ fn run_transfer(
                             }
                             opts.reserve_ssh_ranges(&sched, initial, jobs[0].entry.size);
                         }
-                        if initial < args.transfer.connections {
+                        if initial < fallback {
                             sched.arm_direct_fallback(fallback);
                         }
                         if args.verbose >= 2 && initial < args.transfer.connections {
@@ -6597,7 +6597,7 @@ fn run_transfer(
             initial,
             &tune::endpoint_info(&src_ep),
             &tune::endpoint_info(&dst_ep),
-            // A count selected under this single file's ceiling must not
+            // A count selected under a shared upload's ceiling must not
             // become the starting count for other copies on the same route.
             autotune
                 && args.transfer.tuning_options.is_none()

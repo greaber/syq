@@ -2218,6 +2218,13 @@ fn shared_ssh_upload_limits_the_companion_count_even_for_tiny_files() {
             assert_eq!(read(&t.path(&format!("dst/note-{i}"))), [i]);
         }
         let events = fs::read_to_string(t.path("events")).unwrap();
+        if split {
+            // Both ordinary workers can claim a note at once. Neither
+            // needs to leave a third batch for the borrowed control.
+            let batches = events.lines().filter(|e| e.starts_with("batch ")).count();
+            assert!((1..=2).contains(&batches), "{events}");
+            assert!(!events.contains("batch 1 "), "{events}");
+        }
         assert_eq!(
             events.lines().any(|e| e.starts_with("range ")),
             split,

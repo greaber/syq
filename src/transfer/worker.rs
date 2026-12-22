@@ -667,9 +667,15 @@ impl Worker {
                     if let Some(upload) = &upload {
                         batch_bytes = batch_bytes.min(upload.window());
                     }
-                    let target = self
-                        .sched
-                        .begin_fast_batch(self.gate.active(), self.fast_batch_files);
+                    // A shared upload has at most one startup batch of
+                    // companions. Don't split it into more round trips for
+                    // senders that are still busy with the large file.
+                    let peers = if self.sched.is_upload_companion(idx) {
+                        1
+                    } else {
+                        self.gate.active()
+                    };
+                    let target = self.sched.begin_fast_batch(peers, self.fast_batch_files);
                     let mut batch = vec![idx];
                     // Keep rate-limited batches to one file so a push can't
                     // accumulate locally and then hit the network in a burst.
