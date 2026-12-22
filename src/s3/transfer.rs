@@ -2444,15 +2444,8 @@ impl Engine {
         }
     }
     async fn abort_unrecorded_upload(&self, key: &str, upload_id: &str) {
-        if let Err(error) = self
-            .client
-            .abort_multipart_upload()
-            .bucket(&self.options.bucket)
-            .key(key)
-            .upload_id(upload_id)
-            .send()
-            .await
-        {
+        let abort = super::cancel::abort_upload(&self.client, &self.options.bucket, key, upload_id);
+        if let Err(error) = abort.await {
             if error
                 .raw_response()
                 .is_none_or(|r| r.status().as_u16() != 404)
@@ -2499,15 +2492,13 @@ impl Engine {
                 || old.metadata != *metadata
                 || old.algorithm != algorithm
             {
-                match self
-                    .client
-                    .abort_multipart_upload()
-                    .bucket(&self.options.bucket)
-                    .key(&source.key)
-                    .upload_id(&old.upload_id)
-                    .send()
-                    .await
-                {
+                let abort = super::cancel::abort_upload(
+                    &self.client,
+                    &self.options.bucket,
+                    &source.key,
+                    &old.upload_id,
+                );
+                match abort.await {
                     Ok(_) => {}
                     Err(error)
                         if error
@@ -2601,15 +2592,15 @@ impl Engine {
                 completed: BTreeMap::new(),
             };
             if let Err(error) = state.save(&record) {
-                self.client
-                    .abort_multipart_upload()
-                    .bucket(&self.options.bucket)
-                    .key(&source.key)
-                    .upload_id(&record.upload_id)
-                    .send()
-                    .await
-                    .map_err(|e| client::request_error("S3 AbortMultipartUpload", e))
-                    .context("recovery record could not be saved and aborting the upload failed")?;
+                super::cancel::abort_upload(
+                    &self.client,
+                    &self.options.bucket,
+                    &source.key,
+                    &record.upload_id,
+                )
+                .await
+                .map_err(|e| client::request_error("S3 AbortMultipartUpload", e))
+                .context("recovery record could not be saved and aborting the upload failed")?;
                 return Err(error);
             }
             record
