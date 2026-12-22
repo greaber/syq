@@ -284,7 +284,7 @@ impl Planner<'_> {
                         self.progress.println(&report.line(
                             &self.opts.display_target(&leaf.dst),
                             "file",
-                            &self.opts,
+                            self.opts,
                         ));
                     }
                     self.emit_trace(
