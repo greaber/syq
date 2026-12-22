@@ -83,7 +83,7 @@ impl BatchReceipts {
                 totals(&sizes, results.iter().map(Result::is_ok))
             }
             Response::Applied(errors) if errors.len() == sizes.len() => {
-                totals(&sizes, errors.iter().map(Option::is_none))
+                totals(&sizes, errors.iter().map(Result::is_ok))
             }
             // Invalid or rejected replies are still consumed by the worker,
             // which reports the error. They do not earn any progress credit.
@@ -214,7 +214,11 @@ mod tests {
     fn receipts_credit_only_valid_successes_including_empty_files() {
         for response in [
             Response::PublishedBatch(vec![Ok(None), Err("denied".into()), Ok(Some((1, 2)))]),
-            Response::Applied(vec![None, Some("denied".into()), None]),
+            Response::Applied(vec![
+                Ok(crate::proto::Applied::Done),
+                Err("denied".into()),
+                Ok(crate::proto::Applied::Done),
+            ]),
         ] {
             let receipts = Arc::new(BatchReceipts::default());
             let progress = Progress::new(false, false, None);
@@ -262,7 +266,7 @@ mod tests {
             receipts.request(&test_request(&[32])).unwrap();
         }
         assert_eq!(scope.received_count(), 0);
-        receipts.response(&Response::Applied(vec![None]));
+        receipts.response(&Response::Applied(vec![Ok(crate::proto::Applied::Done)]));
         assert_eq!(scope.received_count(), 1);
         receipts.response(&Response::Err("denied".into()));
         assert_eq!(scope.received_count(), 2);
@@ -270,7 +274,7 @@ mod tests {
         assert_eq!(scope.received_count(), 1);
         scope.consume().unwrap();
         assert_eq!(scope.received_count(), 0, "third write still outstanding");
-        receipts.response(&Response::Applied(vec![None]));
+        receipts.response(&Response::Applied(vec![Ok(crate::proto::Applied::Done)]));
         assert_eq!(scope.received_count(), 1);
         scope.consume().unwrap();
         assert_eq!(scope.received_count(), 0);

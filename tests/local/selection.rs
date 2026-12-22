@@ -2550,6 +2550,55 @@ fn native_only_new_preserves_existing_directory_metadata() {
 }
 
 #[test]
+fn early_pruning_keeps_the_directory_time_accepted_by_the_preview() {
+    let t = Tmp::new();
+    for dir in ["src/sub", "dst/sub"] {
+        fs::create_dir_all(t.path(dir)).unwrap();
+    }
+    write(&t.path("dst/old"), b"remove");
+    write(&t.path("dst/sub/old"), b"remove");
+    for dir in ["src", "src/sub"] {
+        File::open(t.path(dir))
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::new(10, 123_456_789),
+                ),
+            )
+            .unwrap();
+    }
+    for dir in ["dst", "dst/sub"] {
+        set_mtime(&t.path(dir), 10);
+    }
+    for dry in [true, false] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "src",
+                "--as",
+                "dst",
+                "--copy-metadata=mtime",
+                "--prune-before",
+                "--results-fd",
+                "1",
+                if dry { "-nq" } else { "-q" },
+            ],
+            None,
+        );
+        assert_output_ok(&out);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(result["metadata_updates"], 0, "{stdout}");
+        for dir in ["dst", "dst/sub"] {
+            let stat = fs::metadata(t.path(dir)).unwrap();
+            assert_eq!((stat.mtime(), stat.mtime_nsec()), (10, 0), "{dir}");
+            assert_eq!(t.path(dir).join("old").exists(), dry);
+        }
+    }
+}
+
+#[test]
 fn directory_dry_run_uses_destination_timestamp_precision() {
     for (source_ns, destination_ns, differs) in [
         (123_456_789, 120_000_000, false),
@@ -2586,6 +2635,33 @@ fn directory_dry_run_uses_destination_timestamp_precision() {
         assert_output_ok(&out);
         let stderr = String::from_utf8_lossy(&out.stdout);
         assert_eq!(stderr.contains("metadata"), differs, "{stderr}");
+
+        // Finalization must use the same precision, even if it has to
+        // restore the directory time after creating a child.
+        for write_child in [false, true] {
+            if write_child {
+                write(&t.path("src/sub/child"), b"new");
+                File::open(t.path("src/sub"))
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::new(10, source_ns),
+                    ))
+                    .unwrap();
+            }
+            let live = syq_cp_in(
+                &t.path(""),
+                &["src", "--as", "dst", "--copy-metadata=mtime"],
+                None,
+            );
+            assert_output_ok(&live);
+            let after = fs::metadata(t.path("dst/sub")).unwrap();
+            assert_eq!(after.mtime(), 10);
+            assert_eq!(
+                after.mtime_nsec(),
+                i64::from(if differs { source_ns } else { destination_ns })
+            );
+            assert_eq!(t.path("dst/sub/child").exists(), write_child);
+        }
     }
 }
 

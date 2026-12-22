@@ -459,7 +459,7 @@ fn remote_vector_replies_must_match_request_counts() {
                         path: b"file".to_vec(),
                     }],
                 },
-                Response::Applied(vec![None; count]),
+                Response::Applied(vec![Ok(crate::proto::Applied::Done); count]),
             ),
         ];
         for (request, response) in cases {

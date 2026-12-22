@@ -479,7 +479,7 @@ impl Worker {
             };
             // What the receiver holds of a final basis; else what is hashed
             // and not yet used.
-            let held = if job.compare_final {
+            let held = if job.comparison == RangeComparison::Final {
                 flow.retained
             } else {
                 flow.ahead
@@ -570,7 +570,7 @@ impl Worker {
         let differs = match response {
             Response::RangeMatched { off, len } => {
                 validate_range_reply(read.off, read.len, off, len as usize)?;
-                if job.compare_final {
+                if job.comparison == RangeComparison::Final {
                     self.dst.send(Request::ReuseComparedRange {
                         path: job.dst(),
                         copy_id: self.copy_id(),

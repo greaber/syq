@@ -431,7 +431,7 @@ pub(super) fn apply_coordinated(
                 grant_digest: results.digest,
             },
             secret,
-            records: args.output.results.is_some() || args.output.results_fd.is_some(),
+            records: args.output.results.is_some(),
         })),
     }));
     Ok(())

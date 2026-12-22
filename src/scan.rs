@@ -381,7 +381,7 @@ impl DescriptorScan<'_> {
                             String::from_utf8_lossy(&relative)
                         ),
                         path: Some(relative),
-                        error: format!("cannot stat: {error:#}"),
+                        error: crate::fsops::wire_error(&error.context("cannot stat")),
                     }));
                     continue;
                 }
@@ -422,7 +422,7 @@ impl DescriptorScan<'_> {
                                     String::from_utf8_lossy(&relative)
                                 ),
                                 path: Some(relative),
-                                error: format!("{error:#}"),
+                                error: crate::fsops::wire_error(&error),
                             }));
                             continue;
                         }
@@ -508,7 +508,7 @@ fn produce_descriptor_scan(
                                 String::from_utf8_lossy(&label)
                             ),
                             path: Some(label),
-                            error: format!("{error:#}"),
+                            error: crate::fsops::wire_error(&error),
                         })
                 };
                 let steps: Vec<_> = if pool.is_some() {
@@ -1681,7 +1681,7 @@ mod tests {
             ScanEvent::Warning(ScanWarning {
                 message: warning.into(),
                 path: None,
-                error: String::new(),
+                error: "".into(),
             }),
         ];
         chunk.extend((1..entries).map(|_| ScanEvent::Entry(entry())));
@@ -1768,7 +1768,7 @@ mod tests {
                         ScanEvent::Warning(ScanWarning {
                             message: "later".into(),
                             path: None,
-                            error: String::new(),
+                            error: "".into(),
                         })
                     })
                     .collect();

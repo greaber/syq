@@ -42,7 +42,7 @@ pub(super) struct Publication {
     job: WorkerJob,
     /// The destination already holds the file's contents and metadata: only
     /// the source check remains.
-    matched: bool,
+    matched: Option<MetadataOutcome>,
     earlier_partials: bool,
     stage: Stage,
 }
@@ -77,11 +77,11 @@ impl Worker {
     /// in place), `Finalize` it. A failure of this file is reported here;
     /// an error returned means this worker's connection failed, and the
     /// file is queued to be published again.
-    pub(super) fn publish(&mut self, idx: usize, matched: bool) -> Result<()> {
+    pub(super) fn publish(&mut self, idx: usize, matched: Option<MetadataOutcome>) -> Result<()> {
         let room = self.settle_publications(false).and_then(|()| {
-            let limit = if matched
+            let limit = if matched.is_some()
                 && self.overlaps_source_hashes()
-                && self.publications.iter().all(|p| p.matched)
+                && self.publications.iter().all(|p| p.matched.is_some())
             {
                 DEFERRED_MATCHES
             } else {
@@ -95,19 +95,21 @@ impl Worker {
         if let Err(error) = room {
             return self.publication_failed(idx, matched, error);
         }
-        let begun = self.publication_checks(idx, matched).and_then(|checked| {
-            let Some((job, earlier_partials)) = checked else {
-                return Ok(None);
-            };
-            let stat = self.src.send_pending(source_recheck_request(&job))?;
-            Ok(Some(Publication {
-                idx,
-                job,
-                matched,
-                earlier_partials,
-                stage: Stage::Rechecking(stat),
-            }))
-        });
+        let begun = self
+            .publication_checks(idx, matched.is_some())
+            .and_then(|checked| {
+                let Some((job, earlier_partials)) = checked else {
+                    return Ok(None);
+                };
+                let stat = self.src.send_pending(source_recheck_request(&job))?;
+                Ok(Some(Publication {
+                    idx,
+                    job,
+                    matched,
+                    earlier_partials,
+                    stage: Stage::Rechecking(stat),
+                }))
+            });
         match begun {
             Ok(Some(publication)) => self.publications.push_back(publication),
             Ok(None) => return Ok(()),
@@ -155,7 +157,7 @@ impl Worker {
                     .take();
                 if let Some(error) = error {
                     let missing = job.entry.size.saturating_sub(job.done().load(Relaxed));
-                    if !self.source_unchanged(idx, &job, false, now)? {
+                    if !self.source_unchanged(idx, &job, DestinationAtRecheck::Unpublished, now)? {
                         self.progress.bytes_total.fetch_sub(missing, Relaxed);
                         return Ok(None);
                     }
@@ -233,15 +235,22 @@ impl Worker {
                 let response = self.src.take_reply(reply)?;
                 // A copy that failed or was cancelled meanwhile publishes
                 // nothing more, as one that ended before the check.
-                if self.sched.is_failed(idx) || (!matched && self.sched.is_aborted()) {
+                if self.sched.is_failed(idx) || (matched.is_none() && self.sched.is_aborted()) {
                     return Ok(None);
                 }
                 let now = source_recheck_reply(response)?;
-                if !self.source_unchanged(idx, &job, matched || job.inplace, now)? {
+                let destination = if matched.is_some() {
+                    DestinationAtRecheck::Matched
+                } else if job.inplace {
+                    DestinationAtRecheck::WrittenInPlace
+                } else {
+                    DestinationAtRecheck::Unpublished
+                };
+                if !self.source_unchanged(idx, &job, destination, now)? {
                     return Ok(None);
                 }
-                if matched {
-                    self.complete_file(job, true)?;
+                if matched.is_some() {
+                    self.complete_file(job, matched)?;
                     return Ok(None);
                 }
                 let reply = self
@@ -268,7 +277,7 @@ impl Worker {
     fn publication_failed(
         &mut self,
         idx: usize,
-        matched: bool,
+        matched: Option<MetadataOutcome>,
         error: anyhow::Error,
     ) -> Result<()> {
         // The receiver's answer that the destination no longer meets the

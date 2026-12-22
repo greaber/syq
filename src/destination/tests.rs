@@ -2369,7 +2369,7 @@ fn named_workers_refuse_mutations_before_transport_shutdown() {
             };
             assert!(matches!(
                 worker.call(mkdir("source")).unwrap(),
-                Response::Applied(results) if results.len() == 1 && results[0].is_none()
+                Response::Applied(results) if results.len() == 1 && results[0].is_ok()
             ));
             assert!(root.join("source").is_dir());
 

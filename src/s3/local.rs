@@ -738,7 +738,8 @@ impl CreationPermissions {
 pub(super) enum MetadataChange {
     None,
     Updated,
-    BestEffortOwnership,
+    ConditionalGroup,
+    OwnershipKept,
 }
 
 pub(super) fn metadata_change(
@@ -771,8 +772,10 @@ pub(super) fn metadata_change(
         || (gid && applied.is_some_and(|f| f.metadata().is_ok_and(|m| m.gid() == metadata.gid)))
     {
         MetadataChange::Updated
+    } else if gid && applied.is_none() {
+        MetadataChange::ConditionalGroup
     } else {
-        MetadataChange::BestEffortOwnership
+        MetadataChange::OwnershipKept
     }
 }
 

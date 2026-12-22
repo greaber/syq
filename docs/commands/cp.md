@@ -11,8 +11,8 @@ Put the source options (`--from`, `-C` or `--root`, `--src-fd`, selectors,
 and `--mapping`) before `--to` and the placement option. For a name that
 starts with a dash, use `./-receipt` or `--src=-receipt`.
 
-In scripts, use [`--results FILE`](../automation.md#writing-results) with a
-fresh filename for JSON records. `SYQ_CP_OPTIONS` adds arguments through
+For [NDJSON results](../automation.md#writing-results), use `--results-fd 1` for stdout
+or `--results FILE` for a new file. `SYQ_CP_OPTIONS` adds arguments through
 the [environment](../environment.md).
 
 <!-- CLI: cp -->
@@ -153,7 +153,7 @@ syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | Argument / option | Meaning |
 |---|---|
 | `--results <FILE>` | Write NDJSON results to a new FILE, even in a dry run. Existing files are refused. --results=- creates a file named "-". For a separate stream, use --results-fd |
-| `--results-fd <FD>` | Write the result stream to an inherited file descriptor the caller opened (e.g. `--results-fd 3 3>run.ndjson`); must be above 2 |
+| `--results-fd <FD>` | Write NDJSON results to an open descriptor. Use 1 for stdout (messages go to stderr) or a descriptor above 2 for a separate stream |
 | `-n, --dry-run` | Preview without changing files; remote setup may still install syq, and requested results files are still written |
 | `-v, --verbose...` | List files with -v; show connection details with -vv |
 | `-q, --quiet` | Suppress non-error messages |
@@ -239,18 +239,22 @@ account. If an owner or group must match,
 [set it in a mapping](map.md#mapping-format).
 The copy fails for that entry if the receiver can't apply it.
 
-For a local copy, `owner kept` means the receiver left the owner alone.
-The receiver can accept a group request without saying whether it took
-effect. Over SSH, this also applies to the owner. Syq marks these changes
-as unconfirmed even if they succeeded. A confirmed permissions change to
-the same entry still counts as a metadata update.
+For existing files and directories, `owner kept` or `group kept` means the
+receiver left that field unchanged even though the requested value differed.
+Syq counts an entry once if any metadata changed. For example, changing only
+the group counts as an update, as does changing permissions while keeping
+the owner. If the receiver kept both the owner and group and nothing else
+changed, the entry doesn't count as an update.
 
-For a small SSH upload, the receiver can report a repair without naming the
-fields. If you ask for ownership along with permissions or modification
-times, syq may mark the whole metadata change as unconfirmed.
+If a symlink already points to the right target and only ownership differs,
+syq keeps the original link when it can't apply either change. The receiver
+can check the group on a temporary symlink before replacing the original.
+This check needs write access to the parent directory and can change its
+modification time.
 
-Previews predict which files the receiver can update in place. If the
-receiver can't verify that it's safe, it replaces the file instead.
+A preview can mark ownership changes as subject to permissions. It also
+predicts which files the receiver can update in place. If the receiver
+can't verify that it's safe, it replaces the file instead.
 
 By default, a new `--into` directory, and any missing directory above an
 `--into` or `--as` target, gets the mode `mkdir` would give it: `0777` limited

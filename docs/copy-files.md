@@ -377,10 +377,13 @@ syq cp -nv --ignore 'logs/*' --ignore '!logs/keep/' --srcs-in project --into bac
 
 ## Resume an interrupted copy
 
-If an ordinary copy stops, rerun the same command. There's no `--resume`
-option. Leave partial files in place so syq can reuse matching data as
-well as completed files. A preview can show the full size of a missing
-file before syq knows how much it can reuse.
+If an ordinary copy stops, rerun the same command. If you used `--results`,
+give it a fresh filename for each attempt. There's no `--resume` option.
+Leave partial files in place so syq can reuse matching data as well as
+completed files. A preview can show the full size of a missing file before
+syq knows how much it can reuse. Check `bytes_unchanged` in the
+[final result](automation.md#result) to see how much data the receiver
+already had.
 
 For example, if the connection drops while copying a new
 file to or from a server, syq can keep a partial file once it has written

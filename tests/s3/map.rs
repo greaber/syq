@@ -556,6 +556,62 @@ fn existing_link(temp: &Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn s3_symlink_preview_reports_a_conditional_group_repair() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = test_support::tempdir().unwrap();
+    let link = existing_link(temp.path());
+    let before = link.symlink_metadata().unwrap();
+    let server = MapServer::with_owner("syq", before.uid(), foreign_owner().1);
+    server.restore_link(
+        temp.path(),
+        &[
+            "--copy-metadata=ownership",
+            "-nq",
+            "--results",
+            "results.jsonl",
+        ],
+    );
+    let records = super::parsed_results(temp.path());
+    let traces = records
+        .iter()
+        .filter(|r| r["type"] == "trace")
+        .collect::<Vec<_>>();
+    assert_eq!(traces.len(), 1, "{records:?}");
+    assert_eq!(traces[0]["action"], "create_symlink");
+    assert_eq!(traces[0]["reason"], "metadata_differs");
+    assert_eq!(traces[0]["ownership_conditional"], true);
+    // Download paths are relative to the retained destination directory.
+    assert_eq!(traces[0]["dst"]["value"], "link");
+    assert_eq!(records.last().unwrap()["metadata_updates"], 0);
+    assert_eq!(link.symlink_metadata().unwrap().ino(), before.ino());
+}
+
+#[test]
+fn s3_symlink_preview_omits_an_owner_change_it_will_never_attempt() {
+    use std::os::unix::fs::MetadataExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temp = test_support::tempdir().unwrap();
+    let link = existing_link(temp.path());
+    let before = link.symlink_metadata().unwrap();
+    let server = MapServer::with_owner("syq", foreign_owner().0, before.gid());
+    server.restore_link(
+        temp.path(),
+        &[
+            "--copy-metadata=ownership",
+            "-nq",
+            "--results",
+            "results.jsonl",
+        ],
+    );
+    let records = super::parsed_results(temp.path());
+    assert!(!records.iter().any(|r| r["type"] == "trace"), "{records:?}");
+    assert_eq!(records.last().unwrap()["metadata_updates"], 0);
+    assert_eq!(link.symlink_metadata().unwrap().ino(), before.ino());
+}
+
+#[test]
 fn s3_symlink_keeps_its_inode_when_only_ownership_cannot_be_restored() {
     use std::os::unix::fs::MetadataExt;
     let uid = unsafe { libc::geteuid() };
@@ -578,10 +634,10 @@ fn s3_symlink_keeps_its_inode_when_only_ownership_cannot_be_restored() {
                 std::fs::read_dir(temp.path().join("out")).unwrap().count(),
                 1
             );
-            let action = if verbose == "-nv" {
-                "ownership depends on permissions"
-            } else {
-                "kept existing ownership"
+            let action = match verbose {
+                "-nv" if group != before.gid() => "ownership depends on permissions",
+                "-nv" => "would keep existing ownership",
+                _ => "kept existing ownership",
             };
             assert!(
                 text.contains(&format!(
