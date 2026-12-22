@@ -607,6 +607,7 @@ fn pipeline_worker(
         source_base: None,
         source_host: None,
         local_copy_fd_budget: true,
+        snapshot_overlap_workers: 0,
         local_range_workers: Default::default(),
         capacity: Default::default(),
         ssh_channels: Default::default(),
@@ -12551,8 +12552,8 @@ fn streaming_downloads_keep_exact_claims_without_buffered_file_ids() {
 
 fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
     let sched = Arc::new(Sched::new(512, 8192));
-    for name in [b"a", b"b", b"c", b"d"].into_iter().take(files) {
-        sched.push_file(pipeline_job(name, 512));
+    for name in (b'a'..=b'p').take(files) {
+        sched.push_file(pipeline_job(&[name], 512));
     }
     sched.scan_done();
     let src = Arc::new(Mutex::new(PipelineState {
@@ -12606,6 +12607,7 @@ fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
     opts.src_remote = true;
     opts.dst_remote = false;
     opts.snapshots.link_dest.push("previous".into());
+    opts.snapshot_overlap_workers = snapshot_overlap_workers(1, 4096);
     worker.fast_batch_files = 16;
     worker
         .progress
@@ -12641,6 +12643,199 @@ fn snapshot_pull_overlaps_checks_and_reads_but_rechecks_each_miss_after_writing(
     assert!(matches!(dst.requests[9], Request::WriteRange { .. }));
     assert!(matches!(dst.requests[10], Request::Finalize { .. }));
     assert!(matches!(dst.requests[11], Request::Finalize { .. }));
+}
+
+#[test]
+fn snapshot_pull_sends_next_reads_behind_checks_before_waiting() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(11);
+    dst.lock().unwrap().peer = Some(src.clone());
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    let src = src.lock().unwrap();
+    let dst = dst.lock().unwrap();
+    // Two links, then three groups of three misses. No check waits
+    // behind a later read, and only three reads ever await a reply.
+    assert_eq!(src.requests.len(), 20);
+    assert_eq!(src.sent_at_receive[2], 5);
+    assert_eq!(src.sent_at_receive[5], 11);
+    assert_eq!(src.sent_at_receive[11], 17);
+    assert_eq!(src.sent_at_receive[17], 20);
+    let mut held = 0;
+    let mut peak = 0;
+    for (req, &sent) in dst.requests.iter().zip(&dst.peer_sent_at_receive) {
+        match req {
+            Request::Prepare { path, .. } => {
+                held += 1;
+                peak = peak.max(held);
+                let source = path.strip_suffix(b"-dst").unwrap();
+                assert!(!src.requests[..sent]
+                    .iter()
+                    .any(|r| matches!(r, Request::ReadRange {path,..} if path == source)));
+            }
+            Request::WriteRange { path, .. } => {
+                let source = path.strip_suffix(b"-dst").unwrap();
+                assert!(
+                    matches!(&src.requests[sent], Request::StatMany {paths,..} if paths[0] == source)
+                );
+            }
+            Request::Finalize { .. } => held -= 1,
+            _ => {}
+        }
+    }
+    assert_eq!((peak, held), (6, 0));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 11);
+}
+
+#[test]
+fn snapshot_pull_trailing_read_travels_with_the_previous_checks() {
+    let (sched, src, _, mut worker) = snapshot_pull_fixture(6);
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    let src = src.lock().unwrap();
+    // Two links, three reads and their checks, then one read and its check.
+    assert_eq!(src.requests.len(), 10);
+    assert_eq!(src.sent_at_receive[5], 9);
+    assert!(matches!(src.requests[8], Request::ReadRange { .. }));
+    assert!(matches!(src.requests[9], Request::StatMany { .. }));
+}
+
+#[test]
+fn snapshot_pull_keeps_one_group_when_stages_are_tight() {
+    assert_eq!(snapshot_overlap_workers(1, 0), 0);
+    assert_eq!(snapshot_overlap_workers(1, 63), 0);
+    assert_eq!(snapshot_overlap_workers(1, 64), 1);
+    // The test receiver holds at most 16 files, even with ample descriptors.
+    assert_eq!(snapshot_overlap_workers(3, u64::MAX), 1);
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(8);
+    Arc::get_mut(&mut worker.opts)
+        .unwrap()
+        .snapshot_overlap_workers = 0;
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(src.lock().unwrap().sent_at_receive[5], 8);
+    let mut held = 0;
+    for req in &dst.lock().unwrap().requests {
+        match req {
+            Request::Prepare { .. } => held += 1,
+            Request::Finalize { .. } => held -= 1,
+            _ => {}
+        }
+        assert!(held <= 3);
+    }
+    assert_eq!(held, 0);
+}
+
+#[test]
+fn snapshot_pull_full_destination_stops_at_the_next_group() {
+    for (kind, lost) in [
+        (WireIoKind::NoSpace, false),
+        (WireIoKind::QuotaExceeded, false),
+        (WireIoKind::QuotaExceeded, true),
+    ] {
+        let (sched, src, dst, mut worker) = snapshot_pull_fixture(11);
+        let mut answer = dst.lock().unwrap().answer.take().unwrap();
+        let mut prepares = 0;
+        dst.lock().unwrap().answer = Some(Box::new(move |request| {
+            if matches!(request, Request::Prepare { .. }) {
+                prepares += 1;
+                if prepares == 4 {
+                    return Response::EndpointError(WireError {
+                        message: "full destination".into(),
+                        io_kind: Some(kind),
+                        raw_os_error: None,
+                        condition_not_met: false,
+                    });
+                }
+            }
+            answer(request)
+        }));
+        if lost {
+            src.lock().unwrap().fail_receive = Some(6);
+        }
+        let result = worker.process_item(sched.next());
+        if lost {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("injected connection loss"));
+            worker.abandon_publications(&error);
+        } else {
+            result.unwrap();
+        }
+        assert!(sched.is_aborted());
+        assert_eq!(worker.progress.errors.load(Relaxed), 1);
+        assert_eq!(
+            worker.progress.files_done.load(Relaxed),
+            if lost { 2 } else { 5 }
+        );
+        let dst = dst.lock().unwrap();
+        assert_eq!(
+            dst.requests
+                .iter()
+                .filter(|r| matches!(r, Request::Prepare { .. }))
+                .count(),
+            4
+        );
+        assert_eq!(src.lock().unwrap().requests.len(), 8);
+    }
+}
+
+#[test]
+fn snapshot_pull_abort_during_recheck_drains_the_next_reads() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(11);
+    {
+        let mut src = src.lock().unwrap();
+        src.abort_on_receive = Some(sched.clone());
+        src.abort_receive_number = Some(6);
+    }
+    worker.run_inner().unwrap();
+    assert!(sched.is_aborted());
+    let src = src.lock().unwrap();
+    assert_eq!(src.requests.len(), 11);
+    assert!(src.replies.is_empty() && src.deferred.is_empty() && src.arrived.is_empty());
+    let dst = dst.lock().unwrap();
+    assert!(!dst
+        .requests
+        .iter()
+        .any(|r| matches!(r, Request::Finalize { .. })));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 2);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 3 * 512);
+}
+
+#[test]
+fn snapshot_pull_disconnect_during_recheck_retries_only_unwritten_ranges() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(8);
+    src.lock().unwrap().fail_receive = Some(6);
+    let error = worker.process_item(sched.next()).unwrap_err();
+    assert!(error.to_string().contains("injected connection loss"));
+    worker.abandon_publications(&error);
+    assert_eq!(src.lock().unwrap().requests.len(), 11);
+    let (_, replacement, _, _) = snapshot_pull_fixture(0);
+    worker.src = Box::new(PipelineConn(replacement.clone()));
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    let replacement = replacement.lock().unwrap();
+    assert_eq!(
+        replacement
+            .requests
+            .iter()
+            .filter(|r| matches!(r, Request::ReadRange { .. }))
+            .count(),
+        3
+    );
+    let dst = dst.lock().unwrap();
+    for key in b'c'..=b'h' {
+        let mut ops = dst.requests.iter().filter(|r| match r {
+            Request::Prepare { path, .. }
+            | Request::WriteRange { path, .. }
+            | Request::Finalize { path, .. } => path[0] == key,
+            _ => false,
+        });
+        assert!(matches!(ops.next(), Some(Request::Prepare { .. })));
+        assert!(matches!(ops.next(), Some(Request::WriteRange { .. })));
+        assert!(matches!(ops.next(), Some(Request::Finalize { .. })));
+        assert!(ops.next().is_none());
+    }
+    assert_eq!(worker.progress.files_done.load(Relaxed), 8);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 6 * 512);
 }
 
 #[test]

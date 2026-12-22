@@ -27,10 +27,10 @@ use crate::conn::PendingReply;
 /// Publications a worker may have in flight while it starts further work.
 /// Two let a publication that waits on both connections (a remote source's
 /// check, then a remote destination's `Finalize`) overlap the next file's
-/// work in each, and keep at most three files per worker unfinished at the
-/// destination (`fsops::stages`). Snapshot misses can use all three slots
-/// together, draining them before starting any further work.
+/// work in each. Snapshot downloads can check all three files together,
+/// even when the next group is already prepared (`fsops::stages`).
 pub(super) const DEFERRED_PUBLICATIONS: usize = 2;
+pub(super) const SNAPSHOT_GROUP: usize = DEFERRED_PUBLICATIONS + 1;
 
 /// A match retains no stage. Each consumed hash reply can give its slot
 /// to the final metadata check. Leave one slot for the current hash so
@@ -188,8 +188,8 @@ impl Worker {
     }
 
     /// Settle publications in the order they began: each whose reply has
-    /// arrived, or, when `wait`, every one. Settling happens only between
-    /// operations, when neither connection has other requests outstanding.
+    /// arrived, or, when `wait`, every one. A snapshot worker can have
+    /// pending source reads queued behind the checks it settles here.
     pub(super) fn settle_publications(&mut self, wait: bool) -> Result<()> {
         while let Some(oldest) = self.publications.front() {
             let arrived = match &oldest.stage {

@@ -686,6 +686,66 @@ fn snapshot_pull_replaced_exact_source_fails_only_that_miss() {
     }
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn snapshot_pull_retries_a_written_miss_and_respects_a_new_target_in_the_next_group() {
+    let tree = Tmp::new();
+    fs::create_dir(tree.path("old")).unwrap();
+    let names = ["a", "b", "c", "d", "e", "f"];
+    for name in names {
+        fixture(&tree, &format!("src/{name}"), b"good");
+    }
+    let ready = tree.path("ready");
+    let go = tree.path("continue");
+    let mut child = ssh_pull_command(&tree, "--link-dest=old")
+        .args(names.map(|name| tree.path(&format!("src/{name}"))))
+        .args([
+            "--into",
+            "dst",
+            "--performance-tuning=workers=1",
+            "--if-exists=keep",
+        ])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &go)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "first miss awaiting source recheck");
+    let partials = partial_files(&tree.path("dst"));
+    // At a high enough descriptor limit f's stage must already exist.
+    // Its final publication, not a later Prepare, must respect the race.
+    if syq_rooted::limits::nofile_limits().unwrap().rlim_cur >= 4096 {
+        assert!(partials.iter().any(|p| p
+            .file_name()
+            .unwrap()
+            .as_encoded_bytes()
+            .starts_with(b".f.syq-tmp.")));
+    }
+    let first = partials.iter().find(|p| {
+        p.file_name()
+            .unwrap()
+            .as_encoded_bytes()
+            .starts_with(b".a.syq-tmp.")
+    });
+    assert_eq!(
+        read(first.expect("first miss staged before recheck")),
+        b"good"
+    );
+    fixture(&tree, "src/a", b"new!");
+    set_mtime(&tree.path("src/a"), TIME + 1);
+    fixture(&tree, "dst/f", b"mine");
+    release_confinement_barrier(&go);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert_eq!(read(&tree.path("dst/a")), b"new!");
+    assert_eq!(read(&tree.path("dst/f")), b"mine");
+    for name in ["b", "c", "d", "e"] {
+        assert_eq!(read(&tree.path(&format!("dst/{name}"))), b"good");
+    }
+    assert!(partial_files(&tree.path("dst")).is_empty());
+}
+
 #[test]
 fn snapshot_pull_coordinates_a_single_name_reachable_from_two_snapshot_roots() {
     let tree = Tmp::new();
