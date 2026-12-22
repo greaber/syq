@@ -35,7 +35,8 @@ struct Spec {
     straggler_every: usize,
     straggler_us: u64,
     // Extra source service time per full pool of queued readers. A queue
-    // half as large as the pool pays half this percentage.
+    // half as large as the pool pays half this percentage. Sample midway
+    // through ordinary read service. Stragglers and stalls are separate.
     contention_pct: u64,
     // At this wall time, change the reader pool. Existing I/O drains.
     change: Option<(u64, usize)>,
@@ -124,6 +125,8 @@ enum Event {
     Ready(usize),
     Served(Side, usize),
     Delivered(Side, usize),
+    // Sample after arrivals, slot releases and receipts at the same instant.
+    ReadMidpoint { id: usize, base: u64, tail: u64 },
 }
 
 #[derive(Default)]
@@ -409,16 +412,25 @@ impl Transfer {
             let jitter = 100 - spec.jitter_pct + draw % (2 * spec.jitter_pct + 1);
             let at = match side {
                 Side::Read => {
-                    let mut delay = spec.read_us * jitter / 100;
-                    if !pool.waiting.is_empty() {
-                        delay += delay * spec.contention_pct * pool.waiting.len() as u64
-                            / (100 * pool.slots as u64);
-                    }
-                    if spec.straggler_every > 0 && tail.is_multiple_of(spec.straggler_every as u64)
+                    let base = spec.read_us * jitter / 100;
+                    let tail = if spec.straggler_every > 0
+                        && tail.is_multiple_of(spec.straggler_every as u64)
                     {
-                        delay += spec.straggler_us;
+                        spec.straggler_us
+                    } else {
+                        0
+                    };
+                    // An admission snapshot can overcharge a wave of
+                    // simultaneous admissions, or miss a persistent queue
+                    // if every reader requeues just after the slots refill.
+                    if spec.contention_pct != 0 && base > 0 {
+                        self.events.push(Reverse((
+                            spec.read_end(self.now, base / 2),
+                            Event::ReadMidpoint { id, base, tail },
+                        )));
+                        continue;
                     }
-                    spec.read_end(self.now, delay)
+                    spec.read_end(self.now, base + tail)
                 }
                 Side::Write => {
                     // The single-directory calibration stages a whole local
@@ -552,6 +564,20 @@ impl Transfer {
                     if until != u64::MAX && self.scan_request > gate.active() {
                         break;
                     }
+                }
+                Event::ReadMidpoint { id, base, tail } => {
+                    let queued = self.read.waiting.len();
+                    let extra = if queued == 0 {
+                        0
+                    } else {
+                        base * self.spec.contention_pct * queued as u64
+                            / (100 * self.read.slots as u64)
+                    };
+                    let at = self
+                        .spec
+                        .read_end(self.now, base.div_ceil(2) + extra + tail);
+                    self.events
+                        .push(Reverse((at, Event::Served(Side::Read, id))));
                 }
                 Event::Resize => {
                     self.read.slots = self.spec.change.unwrap().1;

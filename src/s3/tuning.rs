@@ -44,10 +44,11 @@
 //! change have finished, so a change is never judged by the requests that
 //! caused it. It ends once as many requests have finished as were in flight
 //! on average, which by Little's law takes a mean response time, and once
-//! the finished requests' time within the window accounts for most of the
-//! window's request-seconds in flight, so that quick checks finishing beside
-//! long transfers do not stand for the transfers. Requests that stay in
-//! flight only bound that wait, to at most `UNCOVERED_WAIT`.
+//! released slots account for most of the window's time in flight, so that
+//! quick checks finishing beside long transfers do not stand for the
+//! transfers. A released slot that needed no request contributes only to
+//! that accounting. It adds no work or completed request. Requests that
+//! stay in flight only bound that wait, to at most `UNCOVERED_WAIT`.
 use super::{Options, Route};
 use pressure::{Change, Next, Pressure};
 use std::{
@@ -81,9 +82,8 @@ const MIN_COMPLETIONS: usize = 16;
 /// windows' time, so that a few slow ones cannot hold back every decision.
 const STRAGGLERS: usize = 16;
 const STRAGGLER_WINDOWS: u32 = 4;
-/// The share of the window's request-seconds in flight that the finished
-/// requests' time within the window must account for before it describes
-/// the limit.
+/// The share of the window's time in flight that released slots must
+/// account for before the window describes the limit.
 const COVERED: f64 = 0.7;
 /// The longest a window that has seen enough requests finish waits for the
 /// rest to account for its time. A request may take hours, so one still in
@@ -125,13 +125,31 @@ pub(super) const HELD_UPLOAD_LIMIT: u64 = 8 << 20;
 /// that hashes each file to the request that sends it.
 pub(super) const UPLOAD_BUFFER_BYTES: u64 = 256 << 20;
 
+struct UploadFiles {
+    retained: Arc<tokio::sync::Semaphore>,
+    readers: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl UploadFiles {
+    fn new(slots: usize, objects: usize) -> Self {
+        // Every multipart file may stay open through its final request.
+        // Only slots that cannot be needed for that are available to hashers.
+        let retained = slots.min(objects);
+        Self {
+            retained: Arc::new(tokio::sync::Semaphore::new(retained)),
+            readers: (slots > retained)
+                .then(|| Arc::new(tokio::sync::Semaphore::new(slots - retained))),
+        }
+    }
+}
+
 pub(super) struct Tuning {
     control: Arc<ControlSamples>,
     tigris: bool,
     upload: bool,
     pub requests: Arc<Budget>,
     pub reads: crate::s3::read_recovery::Recovery,
-    retained_upload_files: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    retained_upload_files: std::sync::OnceLock<UploadFiles>,
     pub upload_buffer_bytes: u64,
     pub upload_buffers: Arc<tokio::sync::Semaphore>,
 }
@@ -194,18 +212,37 @@ impl Tuning {
     /// Keep at most one file per request slot across hashing and sending.
     /// Size this after source selection so its pinned roots count against
     /// descriptor headroom. A full budget just means reopening per request.
+    fn upload_files(&self, objects: usize) -> &UploadFiles {
+        self.retained_upload_files.get_or_init(|| {
+            let slots = small_object_capacity(1)
+                .unwrap_or(0)
+                .min(self.request_limit())
+                .min(32);
+            UploadFiles::new(slots, objects)
+        })
+    }
+    /// Reserve for all planned multipart files, including those whose
+    /// preparation has not started yet. The first call sets both limits.
+    pub fn multipart_files(
+        &self,
+        objects: usize,
+    ) -> (
+        Option<tokio::sync::OwnedSemaphorePermit>,
+        Option<Arc<tokio::sync::Semaphore>>,
+    ) {
+        let files = self.upload_files(if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            objects
+        } else {
+            usize::MAX
+        });
+        (
+            files.retained.clone().try_acquire_owned().ok(),
+            files.readers.clone(),
+        )
+    }
     pub fn retain_upload_file(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.retained_upload_files
-            .get_or_init(|| {
-                let slots = small_object_capacity(1)
-                    .unwrap_or(0)
-                    .min(self.request_limit())
-                    .min(32);
-                Arc::new(tokio::sync::Semaphore::new(slots))
-            })
-            .clone()
-            .try_acquire_owned()
-            .ok()
+        // Storage-authorized uploads only retain files while sending.
+        self.multipart_files(usize::MAX).0
     }
     #[cfg(test)]
     pub fn observe_control(&self, elapsed: Duration) {
@@ -437,9 +474,9 @@ struct Window {
     completed: usize,
     /// The finished requests' response times, in seconds.
     responses: f64,
-    /// The part of those response times since `start`, in seconds: the
-    /// finished requests' share of `area`. A request admitted before the
-    /// window counts only its time within it.
+    /// The share of `area` accounted for by released slots, in seconds.
+    /// Include slots returned unused, so their wait does not look like a
+    /// slow request that is still in flight.
     covered: f64,
     /// The mean time a request spent in flight in the last complete window,
     /// which bounds the wait for stragglers.
@@ -490,12 +527,10 @@ impl Window {
         if (self.completed as f64) < in_flight.max(MIN_COMPLETIONS as f64) {
             return None;
         }
-        // Little's law holds for the requests that finished only once their
-        // time within the window accounts for most of the time requests
-        // spent in flight in it: quick checks finishing beside long
-        // transfers would otherwise stand for the transfers too, and so
-        // would one long transfer from before the window finishing early in
-        // it while the others are still in flight.
+        // Wait for most of the time in flight to be accounted for. Quick
+        // checks finishing beside long transfers would otherwise stand for
+        // the transfers too, as would one long transfer from before the
+        // window finishing early while the others are still in flight.
         let covered = self.covered >= COVERED * self.area;
         // Once the window has waited long enough for its stragglers, those
         // still in flight count as having carried nothing yet, and the rate
@@ -585,9 +620,9 @@ impl State {
         }
         self.limit = after;
     }
-    /// Count a request sent at `started` that finished having moved `bytes`,
-    /// and decide once the window allows.
-    fn finished(&mut self, now: Instant, started: Instant, bytes: u64) {
+    /// Account for the slot of a request sent at `started`, which `permit`
+    /// releases, and decide once the window allows.
+    fn finished(&mut self, now: Instant, started: Instant, permit: &Permit) {
         if self.pressure.is_some() {
             return;
         }
@@ -600,14 +635,17 @@ impl State {
         let Some(start) = window.start.filter(|start| *start != now) else {
             return;
         };
-        window.completed += 1;
-        window.responses += now.saturating_duration_since(started).as_secs_f64();
         window.covered += now
             .saturating_duration_since(started.max(start))
             .as_secs_f64();
+        if permit.unused {
+            return;
+        }
+        window.completed += 1;
+        window.responses += now.saturating_duration_since(started).as_secs_f64();
         window.work = window
             .work
-            .saturating_add(bytes.saturating_add(REQUEST_CREDIT));
+            .saturating_add(permit.bytes.saturating_add(REQUEST_CREDIT));
         let Some((sample, response)) = window.sample(now) else {
             return;
         };
@@ -837,9 +875,14 @@ impl Slot for Permit {
 /// response time, when it is released.
 pub(super) struct Permit {
     turn: Arc<Turn>,
+    unused: bool,
     bytes: u64,
 }
 impl Permit {
+    /// Release a slot without counting a request we no longer need to send.
+    pub fn unused(mut self) {
+        self.unused = true;
+    }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
         self.bytes = self.bytes.saturating_add(bytes);
@@ -872,7 +915,7 @@ impl Permit {
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.turn.budget.release(&self.turn, self.bytes);
+        self.turn.budget.release(self);
     }
 }
 
@@ -1123,6 +1166,7 @@ impl Budget {
                 place: Mutex::new(place),
                 granted: Notify::new(),
             }),
+            unused: false,
             bytes: 0,
         };
         permit.turn.enter_shared().await;
@@ -1183,9 +1227,9 @@ impl Budget {
         let limit = state.limit;
         self.publish(&mut state, limit, Instant::now());
     }
-    fn release(&self, turn: &Turn, bytes: u64) {
+    fn release(&self, permit: &Permit) {
         let mut state = self.state.lock().unwrap();
-        let mut place = turn.place.lock().unwrap();
+        let mut place = permit.turn.place.lock().unwrap();
         let (now, before) = (Instant::now(), state.limit);
         place.shared = None;
         if place.status == Status::Sent {
@@ -1194,7 +1238,7 @@ impl Budget {
             if place.accepted {
                 state.answered(false, &place, now);
             }
-            state.finished(now, place.since, bytes);
+            state.finished(now, place.since, permit);
         } else {
             // It was refused for the last time.
             state.refused -= 1;

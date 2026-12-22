@@ -212,6 +212,31 @@ const UPLOAD: &[&str] = &[
 ];
 
 #[test]
+fn a_separately_authorized_upload_keeps_its_small_file_limit_before_pruning() {
+    let lab = Lab::start("ok");
+    std::fs::File::create(lab.path("server-home/dataset/large"))
+        .unwrap()
+        .set_len(1 << 20)
+        .unwrap();
+    let tuning = [
+        "--performance-tuning",
+        "s3-objects=257,s3-requests=257",
+        "--prune-before",
+    ];
+    let output = lab.run(&[UPLOAD, &tuning].concat());
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("small-upload capacity"), "{text}");
+    let requests = lab.requests();
+    assert!(
+        requests
+            .lines()
+            .all(|line| line.starts_with("GET ") || line.starts_with("HEAD ")),
+        "{requests}"
+    );
+}
+
+#[test]
 fn storage_authorized_recovery_aborts_when_a_prepared_source_disappears() {
     let lab = Lab::start("reopen");
     std::fs::File::create(lab.path("server-home/large"))
