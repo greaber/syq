@@ -1623,8 +1623,7 @@ fn shared_ssh_upload_compares_a_discovered_partial_with_a_worker_window() {
         .arg(t.path("src/file"))
         .arg(format!("fake:{}", t.s("dst/file")))
         .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", t.path("waiting"))
-        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", t.path("prepared"))
-        .env("SYQ_TEST_PARTIAL_READY_FILE", t.path("prepared"))
+        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", t.path("depth"))
         .env("SYQ_TEST_COMPARISON_REQUESTS", t.path("depth"))
         .run()
         .unwrap();
