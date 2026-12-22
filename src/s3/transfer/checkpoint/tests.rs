@@ -676,6 +676,16 @@ fn the_identity_of_a_copy_does_not_change_between_builds() {
 }
 
 #[test]
+fn a_mapping_stream_and_a_file_named_dash_keep_separate_checkpoints() {
+    let stream = copy_identity(&copy(&["--mapping-fd", "0"]));
+    assert_eq!(stream, copy_identity(&copy(&["--mapping-fd", "7"])));
+    let file = copy_identity(&copy(&["--mapping", "-"]));
+    assert_eq!(file, copy_identity(&copy(&["--mapping", "./-"])));
+    assert_ne!(stream, file);
+    assert_ne!(stream, copy_identity(&copy(&[])));
+}
+
+#[test]
 fn every_setting_that_decides_the_copy_changes_its_identity() {
     let plain = copy_identity(&copy(&[]));
     for options in [

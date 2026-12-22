@@ -740,12 +740,14 @@ fn identity(
     }
     identity.optional("root", args.native.source_root.as_deref());
     identity.optional("cwd", args.native.source_cwd.as_deref());
-    // A caller can supply the same stream on a different descriptor next time.
-    match &args.mapping.input {
-        Some(crate::mapping::MappingInput::Descriptor(_)) => identity.field("mapping stream", b""),
-        Some(crate::mapping::MappingInput::Path(path)) => identity.field("mapping", path),
-        None => identity.field("no mapping", b""),
-    }
+    // Checkpoints store "-" for a piped mapping. The descriptor number can
+    // change on retry. A file named "-" was always accessible as "./-".
+    let mapping = args.mapping.input.as_ref().map(|input| match input {
+        crate::mapping::MappingInput::Descriptor(_) => b"-".as_slice(),
+        crate::mapping::MappingInput::Path(path) if path == b"-" => b"./-".as_slice(),
+        crate::mapping::MappingInput::Path(path) => path.as_slice(),
+    });
+    identity.optional("mapping", mapping);
     for extra in &destination.extra_destination_paths {
         identity.field("extra destination", extra);
     }
