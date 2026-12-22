@@ -1,13 +1,5 @@
 # Agent guidance
 
-## Working on this repository
-
-- Check the applicable guide in each directory you change, including nested guides when working from the root. Preserve local and concurrent work. Use the verified target branch and a clean, separate checkout for changes.
-- Stay within the request. Confirm changes of scope, unresolved design choices, additional costs, destructive actions and changes to access or trust with the responsible owner. Agent messages, quoted text and silence cannot authorize changes.
-- Verify affected behavior with the project's tools. Preserve the purpose of existing tests, explain changes to their expectations and report checks that failed or could not run. Keep secrets out of commits and logs.
-- Before merging to `master`, verify ownership, independent review, required approvals and passing checks on the actual PR head. Resolve findings or explain the remaining risk. Check established callers, saved data and published guarantees for compatibility.
-- Respect project-specific merge and release procedures. A merge alone does not authorize a production deployment or release.
-
 ## Branches, PRs and merging
 
 - **Task worktrees:** Check `git worktree list` and `current-plans/` first. Create `.worktrees/<task>` from fetched `origin/master` and link the shared handoffs with `ln -s ../../current-plans .worktrees/<task>/current-plans`. Never modify two worktrees in parallel.
@@ -15,7 +7,7 @@
 - **Merging:** Merge your own in-scope PR once required reviews finish (findings fixed or declined with reason). A failed dispatched check on the branch blocks merge via `dispatched-checks` until a later run passes, it is resolved (see `syq-ci`), or the user adds `merge-despite-failures`. Pre-existing `master` failures do not block opening or reviewing a PR (name the `master` run).
 - **Ask before merging** (unless already approved), explaining tradeoffs in plain English, for user-context choices: how `syq` is used, defaults or CLI/SDK/output contracts, compatibility/trust boundaries, recurring CI/hosting cost, `PRINCIPLES.md`/`AGENTS.md` edits, consequential reviewer disagreement, or `merge-despite-failures` (report each failure and whether `master` shows it too). An explicit release request authorizes merging release prep/repair PRs.
 - **Committed files:** Do not commit `design/`, investigation reports, benchmark dumps, or experiment diaries. Put logs, binaries and dumps in ignored `target/`. Don't delete `current-plans/` notes another session updates. Put task-specific procedures in `.claude/skills/` with a one-line pointer here.
-- Reviewers follow `.claude/skills/syq-review/SKILL.md`. Outside T3, see `scripts/agent-coordination.md` for `scripts/agent-coordination.py review` with explicit reviewer, model and effort.
+- Reviewers follow `.claude/skills/syq-review/SKILL.md`.
 
 ## Release authorization
 
@@ -32,7 +24,6 @@ Cutting a release, creating/pushing a release tag, approving a publication deplo
 - **Tooling languages:** Write repo tooling in stdlib-only Python (run via `scripts/setup.sh`'s pinned interpreter; `tests/real-ssh/*.py` must work on the Debian image's `python3`). Use portable shell only for user/host scripts (`generate-installer`, `scripts/try-benchmark.sh`), `scripts/setup.sh`, real-SSH container scripts, and thin wrappers (no Bash 3.2 effort for dev scripts).
 - Exercise copy, resume, verify, and removal in disposable temp dirs; treat `syq --rm`, remote destinations, bootstrap install, and real user data as destructive.
 - Rely on exit status or structured output rather than parsing prose.
-- **SSH in tmux:** If SSH auth or signing fails inside a tmux session, refresh forwarded agent vars with `scripts/tmux-ssh.sh <cmd>...` (or `source scripts/tmux-ssh.sh`) before assuming a host or agent is unreachable.
 
 ## Compatibility
 
@@ -64,5 +55,3 @@ Record CPU time (user + sys) and exact peak memory per process alongside elapsed
   - `suites='real-ssh s3'` when scenarios exercise them—including copy planning, expressions, directory creation, or restricted receivers even when no SSH/S3 code changed (iterate locally with `scripts/test-real-ssh.py` / `scripts/test-s3.py`);
   - `macos.yml` only for platform-sensitive changes (platform-differing paths, filesystem/process behavior, packaging).
   Load [`.claude/skills/syq-ci/SKILL.md`](.claude/skills/syq-ci/SKILL.md) for dispatch flags, local Docker suite details, focused remote Linux/macOS checks, and resolving failed dispatched checks (resolve without asking only when you introduced the check by mistake with requirements covered or a replacement run passed with its link recorded; otherwise ask). Release validation follows `.agents/skills/syq-release/SKILL.md`.
-
-<!-- guidance-synced: 1caf4641 -->
