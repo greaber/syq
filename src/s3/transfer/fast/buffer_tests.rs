@@ -54,6 +54,11 @@ fn explicit_small_uploads_can_fit_as_a_whole() {
     assert_eq!(fixed.tuning.request_limit(), 257);
     assert!(fixed.object_workers(plan(MIB)).is_err());
 
+    // Extra object workers alone do not raise the automatic request cap.
+    let (objects, _temp) = route_engine("upload", &["--performance-tuning=s3-objects=257"]);
+    assert_eq!(objects.object_workers(plan(MIB - 1)).unwrap().objects, 257);
+    assert_eq!(objects.tuning.request_capacity(), 256);
+
     // A small payload does not waive the per-process object limit.
     let (too_many, _temp) = route_engine("upload", &["--performance-tuning=s3-objects=4097"]);
     assert!(too_many.object_workers(plan(MIB - 1)).is_err());
