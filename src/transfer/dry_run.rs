@@ -20,8 +20,7 @@ pub(super) struct DryRunChanges {
     pub(super) directory_creates: Vec<(PathBytes, &'static str)>,
     pub(super) symlinks: u64,
     pub(super) specials: u64,
-    pub(super) metadata_files: u64,
-    pub(super) metadata_directories: std::collections::HashSet<PathBytes>,
+    pub(super) metadata_directories: std::collections::HashMap<PathBytes, MetadataReport>,
     pub(super) type_replacements: u64,
     /// Hard-link followers a dry run would link: counted as copied files,
     /// as a real copy counts them, but summarized as metadata-only entries
@@ -30,7 +29,7 @@ pub(super) struct DryRunChanges {
 }
 
 impl DryRunChanges {
-    fn summary(&self, deletions: u64) -> String {
+    fn summary(&self, deletions: u64, progress: &Progress) -> String {
         let mut categories = Vec::new();
         for (n, singular, plural) in [
             (self.regular_files, "regular file", "regular files"),
@@ -39,7 +38,7 @@ impl DryRunChanges {
             (self.specials, "special file", "special files"),
             (deletions, "deletion", "deletions"),
             (
-                self.metadata_files + self.metadata_directories.len() as u64,
+                self.linked_files + progress.metadata_updates.load(Relaxed),
                 "metadata-only entry",
                 "metadata-only entries",
             ),
@@ -158,11 +157,22 @@ pub(super) fn print_dry_run_summary(
             mapping.semantics
         );
     }
-    let summary = changes.summary(progress.deletions_completed.load(Relaxed));
+    let summary = changes.summary(progress.deletions_completed.load(Relaxed), progress);
     if !summary.is_empty() {
         crate::output::human_stdout!("  changes: {summary}");
     } else if progress.errors.load(Relaxed) == 0 && progress.deletions_blocked.load(Relaxed) == 0 {
-        crate::output::human_stdout!("  changes: none");
+        if progress.ownership_unconfirmed.load(Relaxed) > 0 {
+            crate::output::human_stdout!("  changes: ownership may change");
+        } else if opts.itemize && progress.owners_kept.load(Relaxed) > 0 {
+            crate::output::human_stdout!("  changes: itemized owner differences will be skipped");
+        } else {
+            crate::output::human_stdout!("  changes: none");
+        }
+    }
+    let mut notes = Vec::new();
+    metadata_report::ownership_notes(progress, opts, &mut notes);
+    for note in notes {
+        crate::output::human_stdout!("  {note}");
     }
 
     match deletes {

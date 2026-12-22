@@ -2603,3 +2603,267 @@ fn new_destination_directories_follow_the_umask() {
         assert_eq!(read(&root.join("file")), b"data");
     }
 }
+
+/// A directory may need write access while it is being filled. The final
+/// mode can match either the original mode or the temporary one.
+#[test]
+fn report_only_permanent_changes_to_widened_directories() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // Root never widens a directory.
+    }
+    for wanted in [0o500, 0o700] {
+        let t = Tmp::new();
+        write(&t.path("src/sub/child"), b"new data");
+        fs::create_dir_all(t.path("dest/sub")).unwrap();
+        let dir = t.path("dest/sub");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(t.path("src/sub"), fs::Permissions::from_mode(wanted)).unwrap();
+        for flag in ["-nv", "-v", "-v"] {
+            let before = permission_bits(&dir);
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .current_dir(&t.0)
+                .args([
+                    "cp",
+                    "src",
+                    "--as",
+                    "dest",
+                    "--copy-metadata=permissions",
+                    "--widen-dirs=all",
+                    flag,
+                ])
+                .run()
+                .unwrap();
+            assert_output_ok(&out);
+            let text = String::from_utf8(out.stdout).unwrap();
+            let preview = flag == "-nv";
+            let changed = before != wanted;
+            let name = if preview {
+                "update metadata dest/sub/"
+            } else {
+                "updated metadata dest/sub/"
+            };
+            let count = if preview {
+                "metadata-only entry"
+            } else {
+                "updated metadata on 1 entry"
+            };
+            assert_eq!(text.contains(name), changed, "{text}");
+            assert_eq!(text.contains(count), changed, "{text}");
+            assert_eq!(permission_bits(&dir), if preview { before } else { wanted });
+            assert_eq!(dir.join("child").exists(), !preview);
+        }
+        assert_eq!(read(&dir.join("child")), b"new data");
+    }
+}
+
+/// Read a system-owned executable as a source to exercise the receiver's
+/// unprivileged ownership policy without requiring root or changing users.
+#[test]
+fn an_unprivileged_owner_request_is_not_a_confirmed_update() {
+    let source = Path::new("/usr/bin/true");
+    let Ok(src) = fs::symlink_metadata(source) else {
+        return;
+    };
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 || !src.is_file() || src.uid() == uid || src.mode() & 0o6000 != 0 {
+        return;
+    }
+    let t = Tmp::new();
+    let dst = t.path("copy");
+    let copy = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .arg("cp")
+            .arg(source)
+            .arg("--as")
+            .arg(&dst)
+            .args(["--copy-metadata=ownership,mtime", "-v"])
+            .args(extra)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    copy(&[]);
+    let inode = fs::metadata(&dst).unwrap().ino();
+    for extra in [
+        &["-n"][..],
+        &[],
+        &["--compare=hash", "-n"],
+        &["--compare=hash"],
+    ] {
+        let text = copy(extra);
+        assert!(text.contains("owner kept on 1 entry"), "{text}");
+        if extra.contains(&"-n") {
+            assert!(!text.contains("unconfirmed"), "{text}");
+        }
+        if !extra.contains(&"-n") && fs::metadata(&dst).unwrap().gid() != src.gid() {
+            assert!(
+                text.contains("group change unconfirmed on 1 entry"),
+                "{text}"
+            );
+        }
+        assert!(
+            !text.contains("updated metadata") && !text.contains("metadata-only entry"),
+            "{text}"
+        );
+        let after = fs::metadata(&dst).unwrap();
+        assert_eq!((after.uid(), after.ino()), (uid, inode));
+    }
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap();
+    let mixed = copy(&["--copy-metadata=permissions"]);
+    assert!(mixed.contains("updated metadata on 1 entry"), "{mixed}");
+    assert!(mixed.contains("owner kept on 1 entry"), "{mixed}");
+    assert_eq!(permission_bits(&dst), src.mode() & 0o7777);
+    assert_eq!(read(&dst), read(source));
+
+    // The SSH reply has no field describing whether chown took effect.
+    // Exercise the small upload shortcut and the ordinary transfer engine.
+    let ssh = fake_ssh(&t);
+    for extra in [&["-n"][..], &[], &["--compare=hash"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([
+                "cp",
+                "--no-tcp",
+                "--syq-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--rsh",
+            ])
+            .arg(&ssh)
+            .arg(source)
+            .args(["--to", "host", "--as"])
+            .arg(&dst)
+            .args(["--copy-metadata=ownership,mtime", "-v"])
+            .args(extra)
+            .env("FAKE_REMOTE_HOME", t.path("home"))
+            .env("FAKE_REMOTE_BIN", t.path("bin"))
+            .env("FAKE_RSH_LOG", t.path("ssh.log"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let text = String::from_utf8(out.stdout).unwrap();
+        let evidence = if extra.contains(&"-n") {
+            "ownership subject to permissions on 1 entry"
+        } else {
+            "ownership unconfirmed on 1 entry"
+        };
+        assert!(text.contains(evidence), "{text}");
+        assert!(
+            !text.contains("updated metadata") && !text.contains("owner kept"),
+            "{text}"
+        );
+        let after = fs::metadata(&dst).unwrap();
+        assert_eq!((after.uid(), after.ino()), (uid, inode));
+    }
+}
+
+#[test]
+fn small_upload_repairs_do_not_name_an_unknown_field() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    write(&t.path("src"), b"small");
+    write(&t.path("dst"), b"small");
+    for name in ["src", "dst"] {
+        set_mtime(&t.path(name), 1_000_000_000);
+    }
+    fs::set_permissions(t.path("src"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(t.path("dst"), fs::Permissions::from_mode(0o644)).unwrap();
+    let run = |metadata: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([
+                "cp",
+                "--no-tcp",
+                "--syq-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--rsh",
+            ])
+            .arg(&ssh)
+            .arg(t.path("src"))
+            .args(["--to", "host", "--as"])
+            .arg(t.path("dst"))
+            .args([metadata, "-v"])
+            .env("FAKE_REMOTE_HOME", t.path("home"))
+            .env("FAKE_REMOTE_BIN", t.path("bin"))
+            .env("FAKE_RSH_LOG", t.path("ssh.log"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (time, metadata) in [
+        (1_000_000_000, "--copy-metadata=permissions,ownership"),
+        (1_100_000_000, "--copy-metadata=mtime,ownership"),
+    ] {
+        set_mtime(&t.path("src"), time);
+        let text = run(metadata);
+        assert!(
+            text.contains("metadata change unconfirmed on 1 entry"),
+            "{text}"
+        );
+        assert!(!text.contains("ownership unconfirmed"), "{text}");
+        assert_eq!(permission_bits(&t.path("dst")), 0o600);
+        assert_eq!(fs::metadata(t.path("dst")).unwrap().mtime(), time);
+        let rerun = run(metadata);
+        assert!(!rerun.contains("unconfirmed"), "{rerun}");
+    }
+}
+
+#[test]
+fn a_group_change_can_succeed_without_field_confirmation() {
+    let Some(group) = another_group() else { return };
+    let t = Tmp::new();
+    fs::create_dir(t.path("src")).unwrap();
+    fs::create_dir(t.path("dst")).unwrap();
+    std::os::unix::fs::chown(t.path("src"), None, Some(group)).unwrap();
+    std::os::unix::fs::chown(t.path("dst"), None, Some(unsafe { libc::getegid() })).unwrap();
+    let preview = syq_cp_in(
+        &t.0,
+        &["src", "--as", "dst", "--copy-metadata=ownership", "-nv"],
+        None,
+    );
+    assert_output_ok(&preview);
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        text.contains("group change subject to permissions for dst/")
+            && !text.contains("unconfirmed"),
+        "{text}"
+    );
+    for first in [true, false] {
+        let out = syq_cp_in(
+            &t.0,
+            &["src", "--as", "dst", "--copy-metadata=ownership", "-v"],
+            None,
+        );
+        assert_output_ok(&out);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            text.contains("group change unconfirmed on 1 entry"),
+            first,
+            "{text}"
+        );
+        assert!(!text.contains("owner kept"), "{text}");
+        assert_eq!(fs::metadata(t.path("dst")).unwrap().gid(), group);
+    }
+}
+
+#[test]
+fn an_itemized_owner_difference_is_explained_when_the_owner_will_be_kept() {
+    let source = "/usr/bin/true";
+    let Ok(src) = fs::symlink_metadata(source) else {
+        return;
+    };
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 || !src.is_file() || src.uid() == uid {
+        return;
+    }
+    let t = Tmp::new();
+    let target = t.s("copy");
+    assert_output_ok(&syq(&["-t", source, &target]));
+    let out = syq(&["-toni", source, &target]);
+    assert_output_ok(&out);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains(".f....o...."), "{text}");
+    assert!(
+        text.contains("owner kept on 1 entry") && !text.contains("changes: none"),
+        "{text}"
+    );
+}

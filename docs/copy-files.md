@@ -191,11 +191,16 @@ Choose how to handle existing files with `--if-exists`.
 | `update` (default) | Update differing contents and apply requested metadata |
 | `update-if-older` | Keep newer destinations; otherwise update differing contents |
 
-Even `error-if-different` accepts a file with the same size and modification
-time by default. When only the time differs, it checks contents before
+`error-if-different` normally accepts a file with the same size and
+modification time. When only the time differs, it checks contents before
 rejecting the file, except [between S3 buckets](object-storage.md#copies-between-s3-buckets).
 Use [`--compare hash`](#check-file-contents) to detect changes that preserve
 both size and time.
+
+When [preserving hard links](#hard-links-acls-and-extended-attributes),
+`error-if-different` checks contents at the first selected name for each
+multiply linked source file. It also checks contents before replacing a file
+to apply metadata. Both checks apply even with `--compare size` and in previews.
 
 `--as-new` and `--into-new` check only the destination you name; `--if-exists`
 applies to every entry the copy writes.

@@ -2275,6 +2275,31 @@ fn removal_entries_accept_only_one_component_names() {
 }
 
 #[test]
+fn conditional_symlink_replacement_checks_the_group_even_without_chown() {
+    let tree = TestDir::new("conditional-symlink");
+    let root = Root::open(tree.path()).unwrap();
+    let link = relative(b"link");
+    root.create_symlink(&link, b"old").unwrap();
+    let old = root.metadata(&link).unwrap();
+    // Both links start with the same group. The new one can already have
+    // the requested group by inheritance, without a successful chown.
+    let replace = |group| {
+        root.try_replace_symlink_with_group(&link, b"new", (old.dev, old.ino), group, |_, _| Ok(()))
+    };
+    assert!(!replace(old.gid.wrapping_add(1)).unwrap());
+    assert_eq!(root.metadata(&link).unwrap().ino, old.ino);
+    assert_eq!(root.read_link(&link).unwrap(), b"old");
+    assert_eq!(sorted_names(tree.path()), ["link"]);
+    assert!(replace(old.gid).unwrap());
+    assert_eq!(root.read_link(&link).unwrap(), b"new");
+    assert!(
+        replace(old.gid).is_err(),
+        "reused a stale destination identity"
+    );
+    assert_eq!(sorted_names(tree.path()), ["link"]);
+}
+
+#[test]
 fn same_type_symlink_and_special_replacement_exchange_the_expected_inode() {
     let tree = TestDir::new("same-type-replacement");
     let root = Root::open(tree.path()).unwrap();

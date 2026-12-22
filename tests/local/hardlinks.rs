@@ -77,15 +77,19 @@ fn hardlinks_reconcile_independent_matching_files_and_preserve_defaults() {
     verify(&t, b"contents");
 }
 
-#[test]
-fn hardlink_representatives_report_the_comparison_actually_made() {
-    let t = Tmp::new();
-    for (tree, data) in [("src", b"yes"), ("dst", b"no!")] {
+fn hardlinks_with_matching_times(t: &Tmp, destination: &[u8]) {
+    for (tree, data) in [("src", b"yes".as_slice()), ("dst", destination)] {
         let path = t.path(&format!("{tree}/a"));
         write(&path, data);
         fs::hard_link(&path, t.path(&format!("{tree}/b"))).unwrap();
         set_mtime(&path, 1_000_000_000);
     }
+}
+
+#[test]
+fn hardlink_representatives_report_the_comparison_actually_made() {
+    let t = Tmp::new();
+    hardlinks_with_matching_times(&t, b"no!");
     let copy = |extra: &[&str]| {
         // Choose the representative in operand order on every filesystem.
         let mut args = vec![
@@ -101,7 +105,7 @@ fn hardlink_representatives_report_the_comparison_actually_made() {
         assert_output_ok(&output);
         String::from_utf8(output.stdout).unwrap()
     };
-    let preview = copy(&["-n", "--if-exists=error-if-different"]);
+    let preview = copy(&["-n"]);
     assert!(
         preview.contains("1 by size and modification time, 1 by hard link"),
         "{preview}"
@@ -121,6 +125,131 @@ fn hardlink_representatives_report_the_comparison_actually_made() {
     assert_eq!(read(&t.path("dst/a")), b"no!");
     assert_eq!(identity(&t.path("dst/a")), identity(&t.path("dst/b")));
     assert_eq!(fs::metadata(t.path("dst/a")).unwrap().mode() & 0o777, 0o644);
+}
+
+#[test]
+fn protected_hardlink_previews_compare_the_representative_before_counting_links() {
+    for (data, compare, code) in [
+        (b"no!", None, 23),
+        (b"no!", Some("--compare=size"), 23),
+        (b"yes", None, 0),
+    ] {
+        let t = Tmp::new();
+        hardlinks_with_matching_times(&t, data);
+        let before = identity(&t.path("dst/a"));
+        for (preview, results) in [(true, "preview.ndjson"), (false, "live.ndjson")] {
+            let mut args = vec![
+                "--copy-metadata=hardlinks",
+                "--if-exists=error-if-different",
+                "--srcs-in",
+                "src",
+                "--into",
+                "dst",
+                "--results",
+                results,
+            ];
+            args.extend(compare);
+            if preview {
+                args.push("-n");
+            }
+            let out = syq_cp_in(&t.0, &args, None);
+            assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+            let records: Vec<serde_json::Value> = fs::read_to_string(t.path(results))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let summary = records.last().unwrap();
+            assert_eq!(summary["type"], "result");
+            assert_eq!(summary["dry_run"], preview);
+            assert_eq!(summary["exit_code"], code);
+            assert_eq!(summary["files_transferred"], 0);
+            assert_eq!(summary["bytes_transferred"], 0);
+            if preview {
+                assert!(!records
+                    .iter()
+                    .any(|r| r["type"] == "operation_result" || r["type"] == "trace"));
+            }
+            if code == 23 {
+                let errors = stderr_of(&out);
+                assert!(errors.contains("destination contents differ"), "{errors}");
+                assert!(
+                    errors.contains("representative did not complete"),
+                    "{errors}"
+                );
+                assert_eq!(records.iter().filter(|r| r["type"] == "error").count(), 2);
+                assert_eq!(summary["status"], "partial");
+                assert_eq!(summary["errors"], 2);
+                assert_eq!(summary["files_unchanged"], 0);
+                assert_eq!(summary["bytes_unchanged"], 0);
+            } else {
+                let stdout = String::from_utf8(out.stdout).unwrap();
+                assert!(stdout.contains("1 by hash, 1 by hard link"), "{stdout}");
+                assert_eq!(summary["status"], "success");
+                assert_eq!(summary["errors"], 0);
+                assert_eq!(summary["files_unchanged"], 2);
+                assert_eq!(summary["bytes_unchanged"], 3);
+            }
+            assert_eq!(listing(&t.path("dst")), ["a", "b"]);
+            for name in ["dst/a", "dst/b"] {
+                assert_eq!(identity(&t.path(name)), before);
+                assert_eq!(read(&t.path(name)), data);
+                assert_eq!(fs::metadata(t.path(name)).unwrap().mtime(), 1_000_000_000);
+            }
+        }
+    }
+}
+
+#[test]
+fn protected_preview_checks_a_linked_destination_that_needs_replacement() {
+    let t = Tmp::new();
+    for (tree, data) in [("src", b"yes"), ("dst", b"no!")] {
+        for name in ["shared", "ordinary"] {
+            let path = t.path(&format!("{tree}/{name}"));
+            write(&path, data);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            set_mtime(&path, 1_000_000_000);
+        }
+    }
+    // Applying permissions to this inode would also change a name outside the copy.
+    fs::hard_link(t.path("dst/shared"), t.path("outside")).unwrap();
+    fs::set_permissions(t.path("dst/shared"), fs::Permissions::from_mode(0o600)).unwrap();
+    for mode in ["-nv", "-v"] {
+        let out = syq_cp_in(
+            &t.0,
+            &[
+                mode,
+                "--copy-metadata=permissions",
+                "--if-exists=error-if-different",
+                "--srcs-in",
+                "src",
+                "--into",
+                "dst",
+            ],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(23), "{out:?}");
+        let errors = stderr_of(&out);
+        assert!(
+            errors.contains("destination contents differ: dst/shared"),
+            "{errors}"
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains("matched by size and modification time"),
+            "{stdout}"
+        );
+        assert_eq!(
+            identity(&t.path("dst/shared")),
+            identity(&t.path("outside"))
+        );
+        assert_eq!(
+            fs::metadata(t.path("outside")).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(read(&t.path("dst/shared")), b"no!");
+        assert_eq!(read(&t.path("dst/ordinary")), b"no!");
+    }
 }
 
 #[test]
@@ -1549,4 +1678,88 @@ fn kept_representatives_with_xattrs_keep_their_attributes_and_recheck_changes() 
         identity(&t.path("dst/g0000")),
         identity(&t.path("dst/g0000.link"))
     );
+}
+
+#[test]
+fn small_ssh_upload_does_not_replace_a_protected_link_on_a_quick_match() {
+    for identical in [false, true] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        let source = t.path("src");
+        let target = t.path("dst");
+        let alias = t.path("outside");
+        let old = if identical { b"yes" } else { b"no!" };
+        write(&source, b"yes");
+        write(&target, old);
+        fs::hard_link(&target, &alias).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+        for path in [&target, &source] {
+            set_mtime(path, 1_000_000_000);
+        }
+        let before = identity(&target);
+        for (flag, results) in [("-nv", "preview"), ("-v", "live")] {
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .args([
+                    "cp",
+                    "--no-tcp",
+                    "--syq-path",
+                    env!("CARGO_BIN_EXE_syq"),
+                    "--rsh",
+                ])
+                .arg(&ssh)
+                .arg(&source)
+                .args(["--to", "host", "--as"])
+                .arg(&target)
+                .args([
+                    "--copy-metadata=permissions",
+                    "--if-exists=error-if-different",
+                    flag,
+                    "--results",
+                ])
+                .arg(t.path(results))
+                .env("FAKE_REMOTE_HOME", t.path("home"))
+                .env("FAKE_REMOTE_BIN", t.path("bin"))
+                .env("FAKE_RSH_LOG", t.path("ssh.log"))
+                .run()
+                .unwrap();
+            let code = if identical { 0 } else { 23 };
+            assert_eq!(out.status.code(), Some(code), "{flag} {out:?}");
+            let records: Vec<serde_json::Value> = fs::read_to_string(t.path(results))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let summary = records.last().unwrap();
+            assert_eq!(summary["type"], "result");
+            assert_eq!(summary["exit_code"], code);
+            if !identical {
+                assert!(
+                    stderr_of(&out).contains("destination contents differ"),
+                    "{out:?}"
+                );
+                assert_eq!(summary["files_transferred"], 0);
+                let operations: Vec<_> = records
+                    .iter()
+                    .filter(|r| r["type"] == "operation_result")
+                    .map(|r| r["disposition"].as_str().unwrap())
+                    .collect();
+                if flag == "-v" {
+                    assert_eq!(operations, ["failed"]);
+                } else {
+                    assert!(operations.is_empty());
+                }
+            }
+            let replaced = identical && flag == "-v";
+            assert_eq!(identity(&target) != before, replaced);
+            assert_eq!(
+                fs::metadata(&target).unwrap().mode() & 0o777,
+                if replaced { 0o644 } else { 0o600 }
+            );
+            assert_eq!(identity(&alias), before);
+            assert_eq!(fs::metadata(&alias).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(read(&alias), old);
+            assert_eq!(read(&target), old);
+        }
+    }
 }

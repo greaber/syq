@@ -658,7 +658,6 @@ fn pipeline_worker(
         skips_unmet_conditions: false,
         unchecked_keep: false,
         dry_run: false,
-        dry_run_metadata_files: AtomicU64::new(0),
         quiet: true,
         verbose: 0,
         copy_id: [0; 16],
