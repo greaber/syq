@@ -6174,6 +6174,134 @@ fn named_uploads_create_separate_directory_runs_around_files() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn named_uploads_batch_directory_runs_in_an_empty_container() {
+    for (rsync, position, requests) in [
+        (false, 0, "64\n6\n"),
+        (false, 63, "63\n7\n"),
+        (false, 70, "64\n6\n"),
+        (true, 35, "35\n35\n"),
+    ] {
+        let t = Tmp::new();
+        fs::create_dir(t.path("dst")).unwrap();
+        let mut names: Vec<_> = (0..70).map(|i| format!("d{i}")).collect();
+        for name in &names {
+            write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+        }
+        write(&t.path("src/note"), b"new");
+        names.insert(position, "note".into());
+        let mut command = if rsync {
+            let mut command = confinement_remote_command(&t, false);
+            command
+                .arg("-rt")
+                .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+                .arg(format!("fake:{}", t.s("dst")))
+                .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"));
+            command
+        } else {
+            named_file_push(&t, &names)
+        };
+        let out = command
+            .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), requests);
+        let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+        assert!(destination_lookup_count(&lookups) <= 7, "{lookups}");
+        assert_eq!(read(&t.path("dst/note")), b"new");
+        for i in 0..70 {
+            let name = format!("d{i}");
+            assert_eq!(read(&t.path(&format!("dst/{name}/file"))), name.as_bytes());
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_keep_empty_container_lookups_off_for_short_or_alternating_runs() {
+    for alternating in [false, true] {
+        let t = Tmp::new();
+        fs::create_dir(t.path("dst")).unwrap();
+        let mut names = Vec::new();
+        for i in 0..if alternating { 16 } else { 2 } {
+            write(&t.path(&format!("src/d{i}/file")), b"file");
+            names.push(format!("d{i}"));
+            if alternating || i == 1 {
+                write(&t.path(&format!("src/note{i}")), b"new");
+                names.push(format!("note{i}"));
+            }
+        }
+        assert_output_ok(&named_file_push(&t, &names).run().unwrap());
+        let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+        assert_eq!(destination_lookup_count(&lookups), 1, "{lookups}");
+        assert_eq!(read(&t.path("dst/d1/file")), b"file");
+        assert_eq!(read(&t.path("dst/note1")), b"new");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_check_aliases_across_a_file_in_an_empty_container() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("dst")).unwrap();
+    let mut names: Vec<_> = (0..12).map(|i| format!("d{i}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+    }
+    write(&t.path("src/note"), b"new");
+    write(&t.path("src/other/D0/child"), b"last");
+    names.extend(["note".into(), "other/D0".into()]);
+    let out = named_file_push(&t, &names)
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    let requests = fs::read_to_string(t.path("requests")).unwrap();
+    assert!(requests.lines().all(|n| n == "1"), "{requests}");
+    assert_eq!(read(&t.path("dst/d0/file")), b"d0");
+    assert_eq!(read(&t.path("dst/D0/child")), b"last");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_recheck_an_empty_container_across_a_file() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("dst")).unwrap();
+    let mut names: Vec<_> = (0..16).map(|i| format!("d{i}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+    }
+    write(&t.path("src/note"), b"new");
+    names.insert(8, "note".into());
+    write(&t.path("outside/file"), b"safe");
+    let held = t.path("held");
+    let release = t.path("release");
+    let mut child = named_file_push(&t, &names)
+        .env("SYQ_TEST_CREATED_DIRECTORY_SUFFIX", "/d0")
+        .env("SYQ_TEST_CREATED_DIRECTORY_READY_FILE", &held)
+        .env("SYQ_TEST_CREATED_DIRECTORY_CONTINUE_FILE", &release)
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "initial directory run");
+    std::os::unix::fs::symlink(t.path("outside"), t.path("dst/d8")).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("cannot replace non-directory"),
+        "{out:?}"
+    );
+    assert_eq!(read(&t.path("outside/file")), b"safe");
+    assert_eq!(read(&t.path("dst/d15/file")), b"d15");
+    let requests = fs::read_to_string(t.path("requests")).unwrap();
+    assert_eq!(requests, format!("8\n{}", "1\n".repeat(7)));
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn named_uploads_report_creation_failures_in_source_order() {
     let t = Tmp::new();
     write(&t.path("src/a/x/file"), b"first");

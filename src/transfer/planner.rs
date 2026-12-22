@@ -2471,11 +2471,20 @@ impl Planner<'_> {
             && self.can_replay_plain()
             && self.can_create_siblings()
             && Self::replay_lookup_len(buffered.as_slice()) == buffered.len()
-            && self.independent_siblings(buffered.as_slice().iter())
         {
-            let count = buffered.len().min(Self::MAX_NEW_ROOTS);
-            self.apply_new_roots(&mut buffered, count)?;
-            self.destination_children_known_missing = false;
+            let group = buffered.as_slice();
+            let leading = group.iter().take_while(|m| !m.dirs.is_empty()).count();
+            if (leading == group.len() || Self::mixed_creation_saves_requests(group))
+                && self.independent_siblings(group.iter().filter(|m| !m.dirs.is_empty()))
+            {
+                // Only the leading trees can use the initial observation.
+                // Let ordinary replay handle the first file and everything
+                // after it, including a fresh check before each later run.
+                if leading > 0 {
+                    self.apply_new_roots(&mut buffered, leading.min(Self::MAX_NEW_ROOTS))?;
+                }
+                self.destination_children_known_missing = false;
+            }
         }
         while !buffered.as_slice().is_empty() {
             if buffered.len() >= 2 && self.can_share_lookups() {
@@ -2543,6 +2552,28 @@ impl Planner<'_> {
     }
 
     const MAX_NEW_ROOTS: usize = 64;
+
+    /// An empty container normally costs just one mkdir request per tree.
+    /// Only give up lookup-free replay for a mixed list when we expect to
+    /// save requests even after rechecking the remaining names.
+    fn mixed_creation_saves_requests(group: &[Mapped]) -> bool {
+        let mut trees = 0;
+        let mut requests = 1; // Initial lookup of the remaining group.
+        for run in group.chunk_by(|a, b| a.dirs.is_empty() == b.dirs.is_empty()) {
+            if run[0].dirs.is_empty() {
+                if run.iter().any(|m| m.others.is_empty()) {
+                    return false;
+                }
+                requests += 1; // One lookup for consecutive standalone files.
+            } else {
+                trees += run.len();
+                // Directory lookup, creation and leaf lookup. Charge even
+                // the leading batch for both lookups it can skip.
+                requests += 3 * run.len().div_ceil(Self::MAX_NEW_ROOTS);
+            }
+        }
+        trees > requests
+    }
 
     fn replay_lookup_len(buffered: &[Mapped]) -> usize {
         // Bound both the paths we clone and the results held for replay.
