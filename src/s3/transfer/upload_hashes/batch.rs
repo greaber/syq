@@ -3,7 +3,10 @@
 //! For uncached sources, keep 1 MiB reads within each part unless the
 //! device reports local PCIe NVMe. Scattered reads can cost much more on
 //! rotating or network storage, even under a local filesystem.
-use super::super::subtrees::{self, Part};
+use super::super::{
+    subtrees::{self, Part},
+    Source,
+};
 use super::{Algorithm, ComparisonAlgorithm, Digest, HashAlgorithm, Hashes, Result};
 use base64::Engine as _;
 use md5_many::{Md5Many, Md5State};
@@ -13,6 +16,7 @@ use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub(super) struct Plan<'a> {
     md5: Option<Md5Many>,
@@ -24,7 +28,63 @@ pub(super) struct Plan<'a> {
 enum Reads<'a> {
     Cached,
     Advise(&'a File),
-    OnDemand,
+    OnDemand(Option<Reopen<'a>>),
+}
+
+#[derive(Clone, Copy)]
+struct Reopen<'a> {
+    source: &'a Source,
+    budget: &'a Semaphore,
+    width: usize,
+}
+
+struct Streams<'a> {
+    source: &'a Source,
+    files: Vec<File>,
+    width: usize,
+    _slots: SemaphorePermit<'a>,
+}
+
+impl Streams<'_> {
+    fn lane(&self, index: usize) -> Option<(&Source, &File)> {
+        Some((self.source, self.files.get(index)?))
+    }
+}
+
+impl<'a> Reopen<'a> {
+    // dup would share Linux's read-ahead state. Open the selected source
+    // again so each stream has its own sequential history. Never wait for
+    // slots held by other files. The last lane can use our original file.
+    fn streams(self) -> Result<Option<Streams<'a>>> {
+        let acquire = |n: usize| {
+            self.budget
+                .try_acquire_many(n as u32)
+                .or_else(|_| self.budget.try_acquire_many(n as u32 - 1))
+                .ok()
+                .map(|slots| (n, slots))
+        };
+        // Even a single sixteen-lane group can reuse eight streams when
+        // another worker or a low file limit leaves fewer than 15 slots.
+        let Some((width, slots)) =
+            acquire(self.width).or_else(|| if self.width == 16 { acquire(8) } else { None })
+        else {
+            return Ok(None);
+        };
+        let mut files = Vec::with_capacity(slots.num_permits());
+        for _ in 0..slots.num_permits() {
+            match self.source.open() {
+                Ok(file) => files.push(file),
+                Err(e) if e.is::<crate::s3::local::SourceChanged>() => return Err(e),
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(Some(Streams {
+            source: self.source,
+            files,
+            width,
+            _slots: slots,
+        }))
+    }
 }
 
 impl Plan<'_> {
@@ -77,13 +137,17 @@ fn group_width(parts: u64, lanes: usize, workers: usize) -> Option<usize> {
         .find(|&width| width <= lanes && parts / width as u64 >= groups)
 }
 
-pub(super) fn for_file(file: &File, size: u64, part_size: u64, need_md5: bool) -> Option<Plan<'_>> {
+pub(super) fn for_file<'a>(
+    source: &'a Source,
+    file: &'a File,
+    part_size: u64,
+    need_md5: bool,
+    readers: Option<&'a Semaphore>,
+) -> Option<Plan<'a>> {
+    let size = source.meta.len;
     let engine = Md5Many::new();
-    let width = group_width(
-        size / part_size,
-        engine.lanes(),
-        rayon::current_num_threads(),
-    )?;
+    let workers = rayon::current_num_threads();
+    let width = group_width(size / part_size, engine.lanes(), workers)?;
     let mount = source_mount(file)?;
     let probe = can_probe();
     // For BLAKE3 alone only the advisory read-ahead helps. Without it
@@ -100,7 +164,18 @@ pub(super) fn for_file(file: &File, size: u64, part_size: u64, need_md5: bool) -
         reads: if probe {
             Reads::Advise(file)
         } else {
-            Reads::OnDemand
+            Reads::OnDemand(readers.map(|budget| Reopen {
+                source,
+                budget,
+                // At most 32 descriptors can be retained across uploads.
+                // With more than two groups running, reuse eight streams
+                // for both halves of a sixteen-lane group.
+                width: if size / part_size / width as u64 > 2 && workers > 2 {
+                    8
+                } else {
+                    width
+                },
+            }))
         },
     })
 }
@@ -265,12 +340,13 @@ fn cached(file: &File, size: u64) -> bool {
     }
 }
 
-// Request at most one window per lane in each round. At 64 KiB per
-// read this overlaps the next window with the second half of this one.
+// Cover the current read and the following one. Eight lanes consume a
+// full window per round, so they need two windows at the start. Sixteen
+// lanes read half a window and keep the same overlap with one initial hint.
 const WINDOW: u64 = 128 << 10;
 
-fn next_window(next: &mut u64, offset: u64, length: u64) -> Option<(u64, u64)> {
-    if *next >= length || *next >= offset + WINDOW {
+fn next_window(next: &mut u64, offset: u64, step: usize, length: u64) -> Option<(u64, u64)> {
+    if *next >= length || *next >= offset + 2 * step as u64 {
         return None;
     }
     let start = *next;
@@ -354,46 +430,84 @@ where
             }
             let mut states = vec![Md5State::new(); parts.len()];
             let mut scratch = crate::s3::file_body::scratch();
-            let mut step = scratch.len() / parts.len();
-            let (prefetch, mut before) = match reads {
+            let lanes = parts.len();
+            let mut step = scratch.len() / lanes;
+            let (prefetch, reopen) = match reads {
                 Reads::Advise(file) if parts.len() > 1 && step as u64 <= WINDOW && can_probe() => {
                     (Some(file), None)
                 }
-                Reads::Cached => (None, None),
-                _ if parts.len() == 8 => (None, read_bytes()),
+                Reads::OnDemand(reopen) if lanes > 1 => (None, reopen),
                 _ => (None, None),
             };
             let mut next = 0;
-            let mut offset = 0;
-            while offset < length {
+            let mut round = |indices: std::ops::Range<usize>,
+                             offset: u64,
+                             step: usize,
+                             streams: Option<&Streams>|
+             -> Result<u64> {
                 if let Some(file) = prefetch {
-                    if let Some((at, len)) = next_window(&mut next, offset, length) {
+                    while let Some((at, len)) = next_window(&mut next, offset, step, length) {
                         for (start, _, _) in &parts {
                             advise(file, start + at, len);
                         }
                     }
                 }
                 let n = (length - offset).min(step as u64) as usize;
-                let mut slices = Vec::with_capacity(parts.len());
-                for ((start, read, tree), chunk) in
-                    parts.iter_mut().zip(scratch.chunks_exact_mut(step))
+                let mut slices = Vec::with_capacity(indices.len());
+                for (lane, ((start, read, tree), chunk)) in parts[indices.clone()]
+                    .iter_mut()
+                    .zip(scratch.chunks_exact_mut(step))
+                    .enumerate()
                 {
-                    read(&mut chunk[..n], *start + offset)?;
+                    if let Some((source, input)) = streams.and_then(|s| s.lane(lane)) {
+                        super::read_part(
+                            source,
+                            input,
+                            *start + length,
+                            &mut chunk[..n],
+                            *start + offset,
+                        )?;
+                    } else {
+                        read(&mut chunk[..n], *start + offset)?;
+                    }
                     tree.update(&chunk[..n]);
                     slices.push(&chunk[..n]);
                 }
                 if let Some(engine) = md5 {
-                    engine.update_many(&mut states, &slices);
+                    engine.update_many(&mut states[indices], &slices);
                 }
-                offset += n as u64;
-                // Without advice, interleaved 128 KiB reads can each block
-                // for the entire read. Shorter reads let the kernel fetch
-                // following pages while we work on the other lanes. Avoid
-                // the extra calls if the first round needed no storage I/O.
-                if let Some(start) = before.take() {
-                    if read_bytes().is_some_and(|end| end > start) {
+                Ok(offset + n as u64)
+            };
+            // Only pay for independent read-ahead when the first round
+            // needed disk I/O and we couldn't give the kernel advice.
+            let mut first = 0;
+            let mut streams = None;
+            let before = if prefetch.is_none()
+                && !matches!(reads, Reads::Cached)
+                && (lanes == 8 || reopen.is_some())
+            {
+                read_bytes()
+            } else {
+                None
+            };
+            if let Some(start) = before {
+                first = round(0..lanes, 0, step, None)?;
+                if first < length && read_bytes().is_some_and(|end| end > start) {
+                    if let Some(reopen) = reopen {
+                        streams = reopen.streams()?;
+                    }
+                    // Shorter reads can overlap the next pages of a shared
+                    // file with hashing on other lanes.
+                    if streams.is_none() && lanes == 8 {
                         step = step.min(32 * 1024);
                     }
+                }
+            }
+            let group = streams.as_ref().map_or(lanes, |s| s.width);
+            for start in (0..lanes).step_by(group) {
+                let mut offset = first;
+                while offset < length {
+                    offset = round(start..start + group, offset, step, streams.as_ref())?;
                 }
             }
             Ok(states
@@ -620,14 +734,15 @@ mod tests {
                 let mut next = 0;
                 let mut covered = 0;
                 for offset in (0..length).step_by(step) {
-                    if let Some((at, len)) = next_window(&mut next, offset, length) {
+                    let through = (offset + 2 * step as u64).min(length);
+                    while let Some((at, len)) = next_window(&mut next, offset, step, length) {
                         assert_eq!(covered, at);
-                        assert!(at >= offset && at < offset + WINDOW);
+                        assert!(at >= offset && at < through);
                         assert!((1..=WINDOW).contains(&len));
                         covered += len;
                         assert!(covered <= length);
                     }
-                    assert!(covered >= (offset + step as u64).min(length));
+                    assert!(covered >= through);
                 }
                 assert_eq!(covered, length);
             }
@@ -686,7 +801,7 @@ mod tests {
         );
         if engine.lanes() > 8 {
             check_parts(engine, 8, Reads::Cached, chunk / 8, unused);
-            check_parts(engine, 16, Reads::OnDemand, chunk / 16, unused);
+            check_parts(engine, 16, Reads::OnDemand(None), chunk / 16, unused);
         }
     }
 
@@ -696,12 +811,105 @@ mod tests {
         let engine = Md5Many::new();
         if engine.lanes() >= 8 {
             let bytes = AtomicU64::new(0);
-            check_parts(engine, 8, Reads::OnDemand, 32 * 1024, || {
+            check_parts(engine, 8, Reads::OnDemand(None), 32 * 1024, || {
                 Some(bytes.fetch_add(4096, Ordering::Relaxed))
             });
-            check_parts(engine, 8, Reads::OnDemand, 128 * 1024, || Some(4096));
-            check_parts(engine, 8, Reads::OnDemand, 128 * 1024, || None);
+            check_parts(engine, 8, Reads::OnDemand(None), 128 * 1024, || Some(4096));
+            check_parts(engine, 8, Reads::OnDemand(None), 128 * 1024, || None);
         }
+    }
+
+    #[test]
+    fn cold_groups_reuse_checked_streams_within_the_file_budget() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let part = 256 << 10;
+        let size = part * 16;
+        let bytes: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        let root = crate::test_support::tempdir().unwrap();
+        let path = root.path().join("input");
+        std::fs::write(&path, &bytes).unwrap();
+        let args = crate::cli::Args::parse_args(
+            &[
+                "cp",
+                path.to_str().unwrap(),
+                "--to",
+                "s3://bucket",
+                "--as",
+                "object",
+            ]
+            .map(std::ffi::OsString::from),
+        )
+        .unwrap();
+        let source = crate::s3::local::upload_plan(&args)
+            .unwrap()
+            .sources
+            .pop()
+            .unwrap();
+        let file = source.open().unwrap();
+        let whole = blake3::hash(&bytes).to_hex().to_string();
+        let checksums: Vec<_> = bytes
+            .chunks(part as usize)
+            .map(|b| Algorithm::Md5.digest(b).unwrap())
+            .collect();
+        // Every lane reads its first 64 KiB from the original file. With
+        // seven spare slots the last lane of each half keeps using it.
+        for (cold, width, slots, shared) in [
+            (false, 8, 8, size),
+            (true, 8, 6, size),
+            (true, 8, 7, (1 << 20) + 2 * (part - (64 << 10))),
+            (true, 8, 8, 1 << 20),
+            (true, 16, 6, size),
+            (true, 16, 7, (1 << 20) + 2 * (part - (64 << 10))),
+            (true, 16, 14, 1 << 20),
+            (true, 16, 15, (1 << 20) + part - (64 << 10)),
+            (true, 16, 16, 1 << 20),
+        ] {
+            let budget = Semaphore::new(slots);
+            let plan = Plan {
+                md5: Some(Md5Many::new()),
+                width: 16,
+                reads: Reads::OnDemand(Some(Reopen {
+                    source: &source,
+                    budget: &budget,
+                    width,
+                })),
+            };
+            let original = AtomicU64::new(0);
+            let open = |end| {
+                let (original, source, file) = (&original, &source, &file);
+                Ok(move |buffer: &mut [u8], offset| {
+                    original.fetch_add(buffer.len() as u64, Ordering::Relaxed);
+                    super::super::read_part(source, file, end, buffer, offset)
+                })
+            };
+            let counter = || {
+                Some(if cold {
+                    original.load(Ordering::Relaxed)
+                } else {
+                    0
+                })
+            };
+            let hashes = hash_with_io(size, part, plan, true, open, counter).unwrap();
+            assert_eq!(original.load(Ordering::Relaxed), shared);
+            assert_eq!(budget.available_permits(), slots);
+            assert!(hashes.concurrent);
+            assert_eq!(hashes.whole, whole);
+            assert_eq!(hashes.comparison.as_ref(), Some(&whole));
+            assert_eq!(hashes.checksums, checksums);
+        }
+        std::fs::write(&path, b"changed").unwrap();
+        let budget = Semaphore::new(8);
+        let reopen = Reopen {
+            source: &source,
+            budget: &budget,
+            width: 8,
+        };
+        let result = reopen.streams();
+        assert!(result.is_err_and(|e| e.is::<crate::s3::local::SourceChanged>()));
+        assert_eq!(budget.available_permits(), 8);
+        std::fs::remove_file(&path).unwrap();
+        assert!(reopen.streams().unwrap().is_none());
+        assert_eq!(budget.available_permits(), 8);
     }
 
     fn check_parts(

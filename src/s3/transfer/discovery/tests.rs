@@ -1447,7 +1447,7 @@ async fn checksum_waiters_use_a_completed_listing_before_sending_their_heads() {
     for (index, source) in plan.into_iter().enumerate() {
         let listing = engine.listed(index, &source.key).await;
         assert_eq!(listing, Listed::Unknown);
-        let mut job = Box::pin(engine.upload(source, listing, index));
+        let mut job = Box::pin(engine.upload(source, listing, 0, index));
         assert!(futures_util::poll!(&mut job).is_pending());
         jobs.push(job);
     }

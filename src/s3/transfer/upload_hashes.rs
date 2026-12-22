@@ -85,25 +85,33 @@ pub(super) fn bytes<'a>(
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod batch;
 
+fn read_part(
+    source: &super::Source,
+    file: &std::fs::File,
+    end: u64,
+    buffer: &mut [u8],
+    offset: u64,
+) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buffer, offset)?;
+    if offset + buffer.len() as u64 == end {
+        source.check(file)?;
+    }
+    Ok(())
+}
+
 pub(super) fn file(
     source: &super::Source,
     file: &std::fs::File,
+    _readers: Option<&tokio::sync::Semaphore>,
     part_size: u64,
     checksums: PartChecksums,
     whole: HashAlgorithm,
     comparison: Option<ComparisonAlgorithm>,
 ) -> Result<Hashes> {
-    use std::os::unix::fs::FileExt;
     let size = source.meta.len;
-    let open = |end| {
-        Ok(move |buffer: &mut [u8], offset| {
-            file.read_exact_at(buffer, offset)?;
-            if offset + buffer.len() as u64 == end {
-                source.check(file)?;
-            }
-            Ok(())
-        })
-    };
+    let open =
+        |end| Ok(move |buffer: &mut [u8], offset| read_part(source, file, end, buffer, offset));
     let part_checksums = checksums.needed(whole, part_size);
     let read = || ranges(size, part_size, part_checksums, whole, comparison, open);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -119,7 +127,7 @@ pub(super) fn file(
     ) {
         Some(batch::Mode::BatchMd5) => {
             let need_md5 = part_checksums == Algorithm::Md5;
-            if let Some(plan) = batch::for_file(file, size, part_size, need_md5) {
+            if let Some(plan) = batch::for_file(source, file, part_size, need_md5, _readers) {
                 return batch::hash(size, part_size, plan, comparison.is_some(), open);
             }
             if !need_md5 {

@@ -94,6 +94,84 @@ fn shared_capacity_does_not_scale_like_independent_delays() {
 }
 
 #[test]
+fn contention_counts_only_reads_still_waiting_at_the_midpoint() {
+    let mut s = spec(4);
+    s.write_us = 0;
+    s.read_slots = 1;
+    s.contention_pct = 100;
+    let at = s.setup_us + s.read_us / 2;
+    // The first read reaches its midpoint as three more slots open.
+    s.change = Some((at, 4));
+    let all = run(&s, 1, 4, 4, None);
+    assert_eq!(all.peak_read_queue, 3);
+    assert_eq!(all.elapsed_us, at + s.read_us);
+
+    // One stays queued through the first three midpoints. Each read pays
+    // one third extra. The final read runs without contention.
+    s.change = Some((at, 3));
+    let partial = run(&s, 1, 4, 4, None);
+    let cost = s.read_us + s.read_us / 3;
+    assert_eq!(partial.first_us, s.setup_us + cost);
+    assert_eq!(partial.p75_us, at + cost);
+    assert_eq!(partial.elapsed_us, s.setup_us + cost + s.read_us);
+    assert_eq!(partial.busy_worker_us, 4 * cost + 2 * s.read_us);
+}
+
+#[test]
+fn synchronized_reads_pay_for_a_persistent_queue() {
+    let mut s = spec(4);
+    s.write_us = 0;
+    s.read_slots = 2;
+    s.contention_pct = 100;
+    // Two wait behind the first pair. Nobody waits behind the second pair.
+    let pairs = run(&s, 1, 4, 4, None);
+    assert_eq!(pairs.first_us, s.setup_us + 2 * s.read_us);
+    assert_eq!(pairs.elapsed_us, s.setup_us + 3 * s.read_us);
+
+    // The single read pays for three waiters. All three are admitted
+    // together when the first read finishes and capacity expands.
+    s.read_slots = 1;
+    s.change = Some((s.setup_us + 4 * s.read_us, 3));
+    let together = run(&s, 1, 4, 4, None);
+    assert_eq!(together.elapsed_us, s.setup_us + 5 * s.read_us);
+
+    let mut busy = spec(4096);
+    busy.read_slots = 32;
+    busy.contention_pct = 50;
+    let elapsed = |n| run(&busy, 4, n, 64, None).elapsed_us;
+    assert!(elapsed(64) > elapsed(32) * 14 / 10);
+}
+
+#[test]
+fn midpoint_keeps_odd_service_times_stalls_and_stragglers_separate() {
+    let mut s = spec(4);
+    s.read_slots = 4;
+    s.write_us = 0;
+    s.read_us += 1;
+    s.straggler_every = 1;
+    s.straggler_us = 45_000;
+    s.stalls = vec![(35_000, 36_555), (38_555, 39_555)];
+    let plain = run(&s, 1, 4, 4, None);
+    s.contention_pct = 100;
+    assert_eq!(run(&s, 1, 4, 4, None), plain);
+    assert_eq!(
+        plain.elapsed_us,
+        s.setup_us + s.read_us + s.straggler_us + 2555
+    );
+
+    // A stall shifts the first sample from 35 to 58 ms. One waiter
+    // arrives at 41 ms and another at 77 ms. Only the first counts,
+    // and the penalty applies to ordinary service alone.
+    s.stalls = vec![(25_000, 48_000)];
+    s.read_slots = 1;
+    s.setup_gap_us = 36_000;
+    assert_eq!(
+        run(&s, 1, 4, 4, None).first_us,
+        s.setup_us + 23_000 + 2 * s.read_us + s.straggler_us
+    );
+}
+
+#[test]
 fn slow_writer_queues_published_work_and_limits_read_ahead() {
     let mut s = spec(4096);
     s.read_us = 100;

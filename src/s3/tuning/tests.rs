@@ -1,6 +1,24 @@
 use super::*;
 use std::{future::Future, task::Context};
 
+#[test]
+fn temporary_checksum_readers_cannot_displace_retained_sources() {
+    for (slots, objects, readers) in [(32, 1, 31), (32, 2, 30), (8, 1, 7), (8, 12, 0), (0, 1, 0)] {
+        let files = UploadFiles::new(slots, objects);
+        let spare = files.readers.as_ref().map(|pool| {
+            assert_eq!(pool.available_permits(), readers);
+            pool.try_acquire_many(readers as u32).unwrap()
+        });
+        assert_eq!(spare.is_some(), readers > 0);
+        let retained = files
+            .retained
+            .try_acquire_many(objects.min(slots) as u32)
+            .unwrap();
+        assert_eq!(retained.num_permits() + readers, slots);
+        assert!(files.retained.try_acquire().is_err());
+    }
+}
+
 fn new_budget(fixed: Option<usize>, ceiling: Option<usize>) -> (Arc<Budget>, Arc<Outage>) {
     let outage = Arc::new(Outage::default());
     let budget = Arc::new(Budget::new(fixed, ceiling));
