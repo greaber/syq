@@ -2112,6 +2112,33 @@ fn shared_ssh_upload_retries_an_ordinary_worker_when_control_cannot_start() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn shared_ssh_upload_retries_a_lost_companion_batch_reply() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(24 << 20, 6791);
+    write(&t.path("src/file"), &contents);
+    write(&t.path("src/note"), b"small");
+    // Let the control drain the large file with the companion still queued.
+    // Only a reconnectable worker should take the batch, even in this order.
+    let marker = t.path("drop");
+    let out = delayed_upload(&t, &ssh)
+        .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", t.path("waiting"))
+        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", t.path("dst/file"))
+        .env("SYQ_TEST_DROP_AFTER_REQUEST", "put-small-batch")
+        .env("SYQ_TEST_DROP_MARKER", &marker)
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(marker.exists(), "{out:?}");
+    let events = fs::read_to_string(t.path("events")).unwrap();
+    assert!(events.contains("range 1 "), "{events}");
+    assert!(!events.contains("batch 1 "), "{events}");
+    assert!(read(&t.path("dst/file")) == contents);
+    assert_eq!(read(&t.path("dst/note")), b"small");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn shared_ssh_upload_respects_worker_limits_and_companions() {
     let contents = prng(24 << 20, 6794);
     for (companion, limit, split) in [
@@ -2173,25 +2200,30 @@ fn shared_ssh_upload_bounds_the_companions_together() {
     }
 }
 
-#[test]
 #[cfg(debug_assertions)]
-fn shared_ssh_upload_leaves_long_queues_of_tiny_files_alone() {
-    let t = Tmp::new();
-    let ssh = fake_ssh(&t);
+#[test]
+fn shared_ssh_upload_limits_the_companion_count_even_for_tiny_files() {
     let contents = prng(24 << 20, 6799);
-    write(&t.path("src/file"), &contents);
-    // More than one startup batch, despite nearly zero companion bytes.
-    for i in 0..129 {
-        write(&t.path(&format!("src/note-{i}")), &[i]);
+    for (count, split) in [(128, true), (129, false)] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        write(&t.path("src/file"), &contents);
+        for i in 0..count {
+            write(&t.path(&format!("src/note-{i}")), &[i]);
+        }
+        let out = delayed_upload(&t, &ssh).run().unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == contents);
+        for i in 0..count {
+            assert_eq!(read(&t.path(&format!("dst/note-{i}"))), [i]);
+        }
+        let events = fs::read_to_string(t.path("events")).unwrap();
+        assert_eq!(
+            events.lines().any(|e| e.starts_with("range ")),
+            split,
+            "{events}"
+        );
     }
-    let out = delayed_upload(&t, &ssh).run().unwrap();
-    assert_output_ok(&out);
-    assert!(read(&t.path("dst/file")) == contents);
-    for i in 0..129 {
-        assert_eq!(read(&t.path(&format!("dst/note-{i}"))), [i]);
-    }
-    let events = fs::read_to_string(t.path("events")).unwrap();
-    assert!(!events.lines().any(|e| e.starts_with("range ")), "{events}");
 }
 
 #[test]

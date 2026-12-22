@@ -802,6 +802,31 @@ fn initial_ranges_preserve_coverage_alignment_and_split_floor() {
 }
 
 #[test]
+fn shared_upload_waits_for_ranges_before_counting_companions_for_tuning() {
+    let sched = Sched::new(4 << 20, 32 << 20);
+    for i in 0..8 {
+        sched.push_file(test_job(format!("note-{i}").as_bytes(), 4096));
+    }
+    let idx = sched.push_file(test_job(b"large", 24 << 20));
+    sched.plan_shared_upload(idx);
+    sched.reserve_initial_ranges(3);
+    sched.scan_done();
+    let only = sched.upload_with_companions();
+    assert_eq!(only, Some(idx));
+    assert!(matches!(sched.take(false, only), Some(Item::File(i)) if i == idx));
+    // While Prepare is outstanding, the queued notes neither justify
+    // extra logins nor give the control a batch it could not retry.
+    assert!(sched.take(false, only).is_none());
+    assert!(!sched.tuning_work(3, 0, 0).sufficient);
+    assert!(matches!(sched.try_next(), Some(Item::File(i)) if i != idx));
+    sched
+        .start_ranges(idx, vec![(0, 24 << 20)], Some(2 << 20))
+        .unwrap();
+    assert!(sched.tuning_work(3, 0, 0).sufficient);
+    assert!(matches!(sched.take(false, only), Some(Item::Range(_))));
+}
+
+#[test]
 fn shared_upload_keeps_its_reservation_across_companion_retries() {
     let sched = Sched::new(4 << 20, 32 << 20);
     sched.plan_shared_upload(1);

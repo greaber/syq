@@ -334,6 +334,11 @@ impl Worker {
 
     pub(super) fn run_inner(&mut self) -> Result<()> {
         let mut first_item = true;
+        let upload_only = self
+            .opts
+            .ssh_channels
+            .worker_control(self.id)
+            .and_then(|_| self.sched.upload_with_companions());
         loop {
             if !self.gate.allowed(self.id) {
                 // A parked worker keeps no publication waiting, nor a range
@@ -358,7 +363,7 @@ impl Worker {
                 // Take further work while publications are in flight, but
                 // settle them before waiting for work or leaving: settling
                 // can queue a changed file again.
-                match self.sched.try_next() {
+                match self.sched.take(false, upload_only) {
                     Some(Item::Exit) | None => self.settle_between_items(true)?,
                     Some(item) => {
                         let Some(item) = self.take_own_login_before(item)? else {
@@ -375,11 +380,13 @@ impl Worker {
                     .observation
                     .as_ref()
                     .map(|a| a.span(crate::transfer_observations::Stage::AwaitingWork));
-                self.sched.try_next().unwrap_or_else(|| {
+                self.sched.take(false, upload_only).unwrap_or_else(|| {
                     // A worker waiting for work keeps no range read buffer.
                     self.src.release_read_buffer();
                     self.job_access = None;
-                    self.sched.next()
+                    self.sched
+                        .take(true, upload_only)
+                        .expect("waiting for work")
                 })
             };
             if matches!(item, Item::Exit) {

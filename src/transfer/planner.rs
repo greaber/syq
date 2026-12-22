@@ -660,9 +660,9 @@ impl Planner<'_> {
         {
             return None;
         }
-        // A startup batch of tiny companions can finish while the main
-        // file is in flight. Leave a second resumable file or a longer
-        // queue to the ordinary multi-file worker plan.
+        // Queued ranges take priority over companions. Bound the work
+        // left at the end to one startup batch of tiny files. Leave a
+        // second resumable file to the ordinary multi-file worker plan.
         let (idx, main) = jobs
             .iter()
             .enumerate()
