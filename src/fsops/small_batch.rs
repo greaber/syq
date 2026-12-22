@@ -1349,9 +1349,8 @@ impl FsOps {
         })?;
         writing.bytes(written);
         drop(writing);
-        ensure_copy_length(file, patch.len)?;
         check_written_file(&target.root, Some(dev), file, &target.label)?;
-        let current = file.metadata()?;
+        let current = self.finish_update_length(target, file, file.metadata()?, patch.len)?;
         finish_updated_metadata(target, file, &current, &patch.meta, patch.flags)?;
         if patch.condition != TargetCondition::Any
             || target.root.link_counts_trusted_on(current.dev(), file)

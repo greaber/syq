@@ -445,18 +445,22 @@ directory and room for a second copy. Use `--in-place` when that cost matters:
 - `--in-place=new` writes new files directly at their final names, which
   saves a temporary name and a rename for each one; existing files are still
   replaced as usual. Readers can see a file before it's complete, and an
-  interruption leaves it incomplete until a rerun finishes it.
+  interruption can leave it incomplete.
 - `--in-place=update` also updates existing files where they are, writing
   only the changed parts, so a small change to a large file needs no second
   copy.
   Anyone who has the file open, or opens it during the copy, can read the new
-  contents, and an interruption leaves a mix of old and new contents until a
-  rerun finishes it. Nothing else should write to the file during the copy.
+  contents, and an interruption can leave a mix of old and new contents.
+  Nothing else should write to the file during the copy.
   `syq rsync --inplace` does the same.
 
 ```sh
 syq cp --in-place=update disk.img --to server --into /vm
 ```
+
+After a failed or interrupted in-place copy, retry with `syq cp --compare hash`
+or `syq rsync --checksum`. An incomplete file can already have the source's
+size and modification time, so the default comparison can skip it.
 
 Syq writes into an existing file only when doing so gives nobody access to
 the new contents that an ordinary copy wouldn't. It replaces other files as

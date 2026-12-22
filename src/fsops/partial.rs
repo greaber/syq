@@ -957,18 +957,18 @@ impl FsOps {
                     if looks_only {
                         return Ok(Preparation::default());
                     }
-                    ensure_copy_length(&held.file, size).with_context(|| {
-                        format!("resize confined file {}", target.label.display())
-                    })?;
+                    if held.created {
+                        ensure_copy_length(&held.file, size).with_context(|| {
+                            format!("resize confined file {}", target.label.display())
+                        })?;
+                    }
                     stages::declare(stages::of(self.stage_scope, &target, copy_id, true), size);
                     (held.file, held.in_use)
                 }
-                Some(InplaceOutput::Updated(file, in_use)) => {
-                    ensure_copy_length(&file, size).with_context(|| {
-                        format!("resize confined file {}", target.label.display())
-                    })?;
-                    (file, in_use)
-                }
+                // Prepare can run ahead of another file's failure. Keep the
+                // old bytes and length until writes arrive. The declared
+                // size still bounds every range, including on a retry.
+                Some(InplaceOutput::Updated(file, in_use)) => (file, in_use),
                 Some(InplaceOutput::Created {
                     file,
                     in_use,
@@ -1056,7 +1056,10 @@ impl FsOps {
             });
         };
         if let Some(old_size) = basis_size {
-            if old_size > size {
+            // A retry can write directly into the held sidecar without
+            // seeding it. Give sparse stages their full length as on first
+            // creation: a trailing hole need not write anything at EOF.
+            if old_size > size || (self.sparse && old_size < size) {
                 self.set_copy_length(&file, size)?;
             }
         } else {
@@ -1965,8 +1968,7 @@ impl FsOps {
         self.uncache_rooted(&destination_root, &target.relative);
         let (mut target_relative, mut target_label) =
             (target.relative.clone(), target.label.clone());
-        // The bytes at the start of the output that hold old contents until
-        // the copy writes over them: an in-place file's, within its new length.
+        // Old bytes must be overwritten even where the source has holes.
         let mut old_len = 0;
         // Whether this copy created the file it writes in place, rather
         // than updating an existing one (`--in-place=update`).
@@ -2006,18 +2008,15 @@ impl FsOps {
                         target_label.display()
                     );
                 }
-                // Never empty the file before its new contents are written:
-                // a copy that fails part way, or a destination that refuses
-                // these writes, then leaves the earlier attempt's data
-                // rather than nothing. Only bytes past the new end go now,
-                // which also lets a clone of a shorter, unaligned source
-                // replace the rest.
-                if metadata.len() > size {
+                // Only shorten our own earlier creation here. A refused
+                // offload can still hand an existing file back to Prepare
+                // without ever having written to it.
+                if created_inplace && metadata.len() > size {
                     file.set_len(size).with_context(|| {
                         format!("shorten confined file {}", target_label.display())
                     })?;
                 }
-                old_len = metadata.len().min(size);
+                old_len = metadata.len();
             }
             file
         } else {
@@ -2092,14 +2091,41 @@ impl FsOps {
             && source_fs.file_system_type == destination_fs.file_system_type
             && (destination_fs.file_system_type == fs_caps::BTRFS_SUPER_MAGIC
                 || destination_fs.file_system_type == libc::OVERLAYFS_SUPER_MAGIC as u32);
-        let cloned = (local_read_ahead || self.sparse || clone_before_pacing)
+        // A partial last block can be cloned at EOF but not over the
+        // interior of a longer file. Share the complete blocks and write
+        // just the tail, leaving the old length until Finalize.
+        let clone_len = if !created_inplace && old_len > size {
+            // Use the source's I/O size as an alignment hint, including
+            // the record size on ZFS.
+            let block = source_metadata.blksize().max(1);
+            size - size % block
+        } else {
+            size
+        };
+        // On ZFS copy_file_range otherwise copies the entire unaligned
+        // file into a longer one, even when whole records can be shared.
+        let clone_records = clone_len < size
+            && source_fs.file_system_type == fs_caps::ZFS_SUPER_MAGIC
+            && destination_fs.file_system_type == fs_caps::ZFS_SUPER_MAGIC;
+        let cloned = (local_read_ahead
+            || self.sparse
+            || clone_before_pacing
+            || (clone_records && source_key == destination_key))
             && !userspace_fallback
-            && crate::local_copy::try_clone(&s, &d, size);
+            && clone_len > 0
+            && crate::local_copy::try_clone(&s, &d, clone_len);
         #[cfg(debug_assertions)]
-        if cloned && size > 0 {
-            record_test_event("SYQ_TEST_COPY_LOCAL_CLONES", format_args!("clone {size}"))?;
+        if cloned {
+            record_test_event(
+                "SYQ_TEST_COPY_LOCAL_CLONES",
+                format_args!("clone {clone_len}"),
+            )?;
         }
-        userspace_fallback |= self.sparse && !cloned;
+        userspace_fallback |= if cloned {
+            clone_len < size
+        } else {
+            self.sparse
+        };
         // Keep server-side copies and successful clones intact. A buffered
         // local copy can consume just as much cache as a remote write.
         let mut pace = if inplace
@@ -2129,7 +2155,12 @@ impl FsOps {
                     &mut source_offset,
                     d.as_raw_fd(),
                     &mut destination_offset,
-                    if pace.is_some() && source_fs.is_nfs && destination_fs.is_nfs {
+                    if clone_records && size - remaining < clone_len {
+                        // ZFS can also share records between datasets in
+                        // one pool via copy_file_range. Send the partial
+                        // last record in a separate call.
+                        (clone_len - (size - remaining)) as usize
+                    } else if pace.is_some() && source_fs.is_nfs && destination_fs.is_nfs {
                         remaining.min(writeback::LOCAL_STEP) as usize
                     } else if read_ahead.is_some() || pace.is_some() {
                         remaining.min(crate::read_ahead::BLOCK) as usize
@@ -2220,8 +2251,9 @@ impl FsOps {
             if cross_fs && previously_ranged {
                 reserve_stream_space(&d, destination_fs, size)?;
             }
-            // The fallback copies from the beginning even if the kernel
-            // already copied a prefix.
+            // Keep every complete block of a successful clone. A refused
+            // offload still restarts from the beginning.
+            let start = if cloned { clone_len } else { 0 };
             if let Some(p) = pace.take() {
                 p.finish(&d)?;
                 pace = writeback::Local::new(destination_fs.file_system_type);
@@ -2231,19 +2263,19 @@ impl FsOps {
                     }
                 }
             }
-            let mut prepared = preparation.range(&s, 0..size);
+            let mut prepared = preparation.range(&s, start..size);
             let mut source = &s;
             let mut destination = &d;
-            source.seek(SeekFrom::Start(0))?;
-            destination.seek(SeekFrom::Start(0))?;
+            source.seek(SeekFrom::Start(start))?;
+            destination.seek(SeekFrom::Start(start))?;
             let nfs_read = cross_fs && nfs_read;
-            let block = if nfs_read {
-                size.min(1 << 20) as usize
+            let mut remaining = size - start;
+            let block = if nfs_read || cloned {
+                remaining.min(1 << 20) as usize
             } else {
                 1 << 20
             };
             let mut buffer = vec![0u8; block];
-            let mut remaining = size;
             while remaining > 0 {
                 let want = remaining.min(buffer.len() as u64) as usize;
                 let before = prepared
@@ -2271,7 +2303,7 @@ impl FsOps {
                 }
                 progress.advance(size - remaining + n as u64)?;
                 #[cfg(debug_assertions)]
-                if remaining == size {
+                if remaining == size - start {
                     test_race_barrier(
                         "SYQ_TEST_COPY_LOCAL_WRITTEN_FILE",
                         "SYQ_TEST_COPY_LOCAL_CONTINUE_FILE",
@@ -2286,7 +2318,9 @@ impl FsOps {
                 prepared.advance_copy(size - remaining, prepare, nfs_read);
             }
             drop(prepared);
-            ensure_copy_length(&d, size)?;
+            if created_inplace {
+                ensure_copy_length(&d, size)?;
+            }
         }
         if let Some(p) = pace {
             p.finish(&d)?;
@@ -3521,6 +3555,40 @@ impl FsOps {
         result
     }
 
+    /// Finish an existing in-place update after checking its writes. A
+    /// sparse write can leave a trailing hole beyond EOF. Keep an old
+    /// suffix until now, then trim it before checking hashes or applying
+    /// metadata. Both need the file at its final length.
+    pub(super) fn finish_update_length(
+        &self,
+        target: &RootedTarget,
+        file: &File,
+        current: fs::Metadata,
+        size: u64,
+    ) -> Result<fs::Metadata> {
+        if current.len() == size {
+            return Ok(current);
+        }
+        anyhow::ensure!(
+            current.len() > size || self.sparse,
+            "incomplete in-place write to {}",
+            target.label.display()
+        );
+        // Checking the writes can block. Read the name and link count
+        // together afterwards, immediately before resizing.
+        let named = target.root.metadata(&target.relative)?;
+        anyhow::ensure!(
+            (named.dev, named.ino) == (current.dev(), current.ino())
+                && named.nlink == 1
+                && named.len == current.len(),
+            "destination {} changed during update",
+            target.label.display()
+        );
+        file.set_len(size)
+            .with_context(|| format!("resize confined file {}", target.label.display()))?;
+        Ok(file.metadata()?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finalize_held(
         &mut self,
@@ -3534,20 +3602,11 @@ impl FsOps {
         expected: Option<&crate::hashing::ExpectedHashes>,
     ) -> Result<Option<(u64, u64)>> {
         if inplace {
-            // The descriptor Prepare opened carries the metadata read then,
-            // before the writes; the condition check, the metadata step and
-            // the identity use it instead of a read after the data, which an
-            // NFS client answers with a request. A file opened without that
-            // read is read as before.
             self.uncache_rooted(&target.root, &target.relative);
             let (file, opened, created) = (held.file, held.opened, held.created);
-            // The file is read at most once here. A fingerprint condition
-            // holds the file's ctime as it is now, after the writes, so that
-            // condition needs fresh metadata; every other condition, the
-            // final identity check and the
-            // reported identity are satisfied by the metadata read at the
-            // open, since writes change neither device nor inode. The
-            // metadata step uses the open-time read when there is one.
+            // Reuse a new file's creation metadata to save a stat on NFS.
+            // An existing file needs its current size and link count, and
+            // a fingerprint condition needs the ctime after the writes.
             // The copy created the file exclusively at its name, so a
             // condition that the name be free was met then.
             let condition = match condition {
@@ -3555,12 +3614,15 @@ impl FsOps {
                 condition => condition,
             };
             let fingerprint = matches!(condition, TargetCondition::MatchesFingerprint { .. });
-            let current = match &opened {
+            let mut current = match &opened {
                 Some(opened) if !fingerprint && created => opened.clone(),
                 _ => file.metadata()?,
             };
             require_open_target_known(&current, &target.label, condition)?;
             check_written_file(&target.root, Some(current.dev()), &file, &target.label)?;
+            if !created {
+                current = self.finish_update_length(target, &file, current, held.declared)?;
+            }
             if let Some(expected) = expected {
                 Self::verify_expected_held(&target.root, &target.relative, &file, expected)?;
             }
