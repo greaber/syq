@@ -4,6 +4,9 @@
 use super::*;
 use std::io::Write as _;
 
+#[path = "../../support/inherit.rs"]
+mod inherit;
+
 /// Lets a debug build take a loopback server to list in documented byte
 /// order, as AWS does.
 const DOCUMENTED: (&str, &str) = ("SYQ_TEST_S3_DIVIDE_LISTINGS", "1");
@@ -544,6 +547,38 @@ fn entries_with_sizes_are_planned_without_asking_the_source() {
             );
         }
     }
+}
+
+#[test]
+fn mapping_fd_reads_once_from_the_inherited_offset() {
+    use std::io::{Seek, SeekFrom};
+
+    let temp = crate::test_support::tempdir().unwrap();
+    let ends = Ends::new(Route::Relay, temp.path(), FILES, &[]);
+    let path = temp.path().join("mapping.ndjson");
+    // A regular mapping path would be rewound for a second pass. This
+    // descriptor starts after a line that cannot be parsed as a mapping.
+    let prefix = "already consumed\n";
+    std::fs::write(&path, format!("{prefix}{}", sizes())).unwrap();
+    let mut input = std::fs::File::open(path).unwrap();
+    input.seek(SeekFrom::Start(prefix.len() as u64)).unwrap();
+    let mut command = ends.command();
+    let fd = inherit::file(&mut command, &input);
+    let output = command
+        .env(WINDOW, "2")
+        .args(["cp", "--no-progress", "--from", "src://data", "-C", "tree"])
+        .args(["--mapping-fd", &fd])
+        .args(["--to", "dst://backup", "--into", "tree"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(ends.copied(), files_copied());
+    // The streaming planner can use the sizes without a preliminary HEAD.
+    assert!(heads(&ends.asked_of_source()).is_empty());
+    assert_eq!(
+        input.stream_position().unwrap(),
+        input.metadata().unwrap().len()
+    );
 }
 
 #[test]
