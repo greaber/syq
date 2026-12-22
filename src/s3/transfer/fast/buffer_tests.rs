@@ -465,7 +465,7 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
     const FAR: u64 = 100;
     let example = "https://storage.example";
     let tigris = "https://t3.storage.dev";
-    // Part size and parts per object for a 32 GiB object; requests in flight
+    // Part size and parts per object for 32 GiB objects; requests in flight
     // when a batch of such objects starts, and when 512 small ones start
     // (`None`: as many as the batch's memory and descriptors allow).
     for (route, endpoint, ms, parts, small) in [
@@ -491,18 +491,26 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
             engine.tuning.observe_control(Duration::from_millis(ms));
             let case = format!("{route} {endpoint} {ms} ms {extra}");
             let fixed = (extra == "s3-requests=128").then_some(128);
-            engine.object_workers([32u64 << 30].into_iter()).unwrap();
-            let workers = match (extra, route) {
-                ("s3-parts-per-object=7", _) => 7,
-                (_, "copy") => fixed.unwrap_or(parts.1),
-                _ => parts.1,
-            };
-            assert_eq!(
-                (engine.part_size(32u64 << 30), engine.part_workers()),
-                (parts.0, workers),
-                "{case}"
-            );
-            assert_eq!(engine.tuning.request_limit(), fixed.unwrap_or(64), "{case}");
+            // A lone object may use the whole ceiling, as four together do,
+            // except where fewer parts measured better.
+            for count in [1, 4] {
+                engine
+                    .object_workers(std::iter::repeat_n(32u64 << 30, count))
+                    .unwrap();
+                let grows = count == 1 && endpoint == example && (route, ms) != ("download", LOCAL);
+                let workers = match (extra, route) {
+                    ("s3-parts-per-object=7", _) => 7,
+                    (_, "copy") => fixed.unwrap_or(parts.1),
+                    _ if grows => fixed.unwrap_or(256).min(tuning::part_room()).max(64),
+                    _ => parts.1,
+                };
+                assert_eq!(
+                    (engine.part_size(32u64 << 30), engine.part_workers()),
+                    (parts.0, workers),
+                    "{count} × {case}"
+                );
+                assert_eq!(engine.tuning.request_limit(), fixed.unwrap_or(64), "{case}");
+            }
             engine.object_workers([1024u64; 512].into_iter()).unwrap();
             let capacity = engine.tuning.request_capacity();
             assert_eq!(
@@ -512,6 +520,34 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
             );
         }
     }
+}
+
+#[test]
+fn small_files_beside_a_large_one_leave_it_the_request_limit() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let lone = tuning::part_room().clamp(64, 256);
+    for (route, usual) in [("upload", 16 * MIB), ("download", 8 * MIB)] {
+        let (engine, _temp) = route_engine(route, &[]);
+        engine.tuning.observe_control(Duration::from_millis(10));
+        let plan = |large: &[u64]| {
+            let small = std::iter::repeat_n(1024, 40);
+            engine
+                .object_workers(large.iter().copied().chain(small))
+                .unwrap();
+            (engine.part_workers(), engine.part_size(large[0]))
+        };
+        assert_eq!(plan(&[8192 * MIB]), (lone, usual), "{route}");
+        assert_eq!(plan(&[8192 * MIB; 4]), (64, usual), "{route}");
+        // The small files' bytes do not count towards the parts either.
+        assert!(plan(&[100 * MIB]).1 < usual, "{route}");
+    }
+    // A nearby server does not limit each connection.
+    let (upload, _temp) = route_engine("upload", &[]);
+    upload.object_workers([100 * MIB].into_iter()).unwrap();
+    assert_eq!(upload.part_size(100 * MIB), 5 * MIB);
+    upload.tuning.observe_control(Duration::from_millis(1));
+    assert_eq!(upload.part_size(100 * MIB), 16 * MIB);
 }
 
 #[test]
@@ -530,9 +566,19 @@ fn lone_local_downloads_balance_short_objects_and_keep_both_recovery_layouts() {
         assert!(engine.reusable_part(128 * MIB, 32 * MIB, other * MIB));
         assert!(engine.reusable_part(128 * MIB, other * MIB, 32 * MIB));
     }
+    for other in 4..=8 {
+        assert!(engine.reusable_part(128 * MIB, 32 * MIB, other * MIB));
+        assert!(engine.reusable_part(128 * MIB, other * MIB, 32 * MIB));
+    }
+    assert!(!engine.reusable_part(128 * MIB, 32 * MIB, 3 * MIB));
     assert!(!engine.reusable_part(128 * MIB, 32 * MIB, 29 * MIB));
+    // The rest of a batch changes how far the usual parts are divided.
+    assert!(engine.reusable_part(1024 * MIB, 8 * MIB, 5 * MIB));
+    assert!(engine.reusable_part(1024 * MIB, 5 * MIB, 8 * MIB));
+    assert!(!engine.reusable_part(1024 * MIB, 8 * MIB, 3 * MIB));
     let explicit = planning_engine(&["--performance-tuning=s3-part-size=9M"]);
     assert!(!explicit.reusable_part(128 * MIB, 9 * MIB, 32 * MIB));
+    assert!(!explicit.reusable_part(128 * MIB, 5 * MIB, 8 * MIB));
 }
 
 #[test]
@@ -921,8 +967,7 @@ fn completed_download_releases_blocking_capacity_for_secondary_hash() {
                         &path,
                         (&metadata, Some(&expected), Default::default()),
                         (None, None),
-                        Some(ByteStream::from(data.clone())),
-                        None,
+                        SingleBody::Request(Some(ByteStream::from(data.clone())), None),
                     ),
                 )
                 .await

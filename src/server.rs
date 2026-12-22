@@ -1077,6 +1077,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     let sending_budget = Arc::new(std::sync::OnceLock::new());
     let disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = disconnected.clone();
+    let lost = disconnected.clone();
     let source_stopped = source_authority.clone();
     let mut w = FrameWriter::new(
         crate::bwlimit::transport::SessionWriter {
@@ -1709,6 +1710,24 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     Err(error) => w.write_msg(&Response::Err(format!("{error:#}")))?,
                 }
             }
+            Request::ReadTree(tree) => {
+                let abandoned = || lost.load(std::sync::atomic::Ordering::Acquire);
+                let result = crate::diff::read(&ops, &tree, &abandoned, &mut |rows| {
+                    write_metadata_batches(
+                        &mut w,
+                        rows,
+                        METADATA_BATCH_BYTES,
+                        crate::diff::row_size,
+                        Response::TreeRows,
+                        Response::TreeRows,
+                    )?;
+                    Ok(())
+                });
+                match result {
+                    Ok(()) => w.write_msg(&Response::ScanDone)?,
+                    Err(error) => w.write_msg(&Response::Err(format!("{error:#}")))?,
+                }
+            }
             Request::NativeRemoveListing(entries) => {
                 for entry in entries {
                     removal_listing.insert(entry);
@@ -1752,7 +1771,6 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             Request::ScanFiles(sources) => {
                 if authority.is_some()
                     || source_permit.is_some()
-                    || ops.comparison
                     || ops.preserving_inode_metadata()
                     || !(1..=MAX_FILE_SCANS).contains(&sources.len())
                 {
@@ -1817,7 +1835,6 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 let wref = std::cell::RefCell::new((&mut w, Vec::new()));
                 let batches = if cfg!(target_os = "linux")
                     && source_scan.is_some()
-                    && !ops.comparison
                     && checker.is_none()
                     && source_permit.is_none()
                     && capacity.is_some_and(|c| c.compact_scan())
@@ -1864,24 +1881,20 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     Ok(())
                 };
                 let res = if let Some(source) = source_scan {
-                    if ops.comparison {
-                        crate::scan::ordered::walk(source, &ignore, &mut sink)
-                    } else {
-                        crate::scan::scan_descriptor_ahead(
-                            source.root,
-                            &source.relative,
-                            source.expected_leaf,
-                            false,
-                            false,
-                            &ignore,
-                            report_ignored,
-                            &mut sink,
-                            batches,
-                            None,
-                            &mut ignored,
-                            &mut |msg| warns.borrow_mut().push(msg),
-                        )
-                    }
+                    crate::scan::scan_descriptor_ahead(
+                        source.root,
+                        &source.relative,
+                        source.expected_leaf,
+                        false,
+                        false,
+                        &ignore,
+                        report_ignored,
+                        &mut sink,
+                        batches,
+                        None,
+                        &mut ignored,
+                        &mut |msg| warns.borrow_mut().push(msg),
+                    )
                 } else {
                     let (destination_root, relative) =
                         destination_scan.expect("checked before the scan");

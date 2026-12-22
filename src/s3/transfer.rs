@@ -211,6 +211,7 @@ pub(super) struct Engine {
     discovery: OnceLock<Discovery>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
+    comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
     copy_tagging_unsupported: std::sync::atomic::AtomicBool,
     tuning: super::tuning::Tuning,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
@@ -348,6 +349,34 @@ struct PreparedMultipart {
     upload: UploadState,
     uploaded: HashMap<i32, (String, Option<String>, Option<u64>)>,
 }
+
+/// Single-request downloads up to this size are checked in memory
+/// before staging. A hash comparison can use the same allowance.
+const INLINE_DOWNLOAD: u64 = 128 * 1024;
+
+// Even with fixed worker counts or a slow bandwidth limit, bound the
+// extra payload kept across comparison, pacing and local placement.
+const COMPARISON_BYTES: usize = 16 << 20;
+struct ComparedBody {
+    bytes: Vec<u8>,
+    _space: tokio::sync::OwnedSemaphorePermit,
+}
+impl AsRef<[u8]> for ComparedBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+enum DownloadCheck {
+    Matched(Hashed, MatchBasis),
+    Different(Option<SingleBody>),
+}
+
+enum SingleBody {
+    Request(Option<ByteStream>, Option<super::tuning::Permit>),
+    Compared(ComparedBody, super::tuning::Permit),
+}
+
 #[derive(Serialize, Deserialize)]
 struct DownloadState {
     schema: u32,
@@ -383,6 +412,33 @@ impl DestinationListing {
             None => self.covers(key).then_some(None),
         }
     }
+}
+
+/// Finish both responses for every directory in a group before walking any
+/// of them. A paused LIST can otherwise fill the HTTP/2 connection window
+/// and block the very continuation that would let us resume reading it.
+/// Each walk then has its usual listing concurrency.
+fn directory_checks<T>(
+    checks: impl Iterator<Item = impl std::future::Future<Output = Result<T>>>,
+    pairs: usize,
+) -> impl futures_util::Stream<Item = Result<T>> {
+    stream::unfold(checks, move |mut checks| async move {
+        let mut group = stream::FuturesOrdered::from_iter(checks.by_ref().take(pairs));
+        if group.is_empty() {
+            return None;
+        }
+        let mut ready = Vec::with_capacity(group.len());
+        while let Some(result) = group.next().await {
+            let stop = result.is_err();
+            ready.push(result);
+            if stop {
+                // Finish earlier walks before reporting this error.
+                break;
+            }
+        }
+        Some((stream::iter(ready), checks))
+    })
+    .flatten()
 }
 
 impl Engine {
@@ -508,6 +564,7 @@ impl Engine {
             discovery: OnceLock::new(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
+            comparison_buffers: Default::default(),
             content_md5: content_md5.into(),
             file_permissions: Default::default(),
             copy_tagging_unsupported: Default::default(),
@@ -573,6 +630,7 @@ impl Engine {
             retries: self.options.retries,
             content_md5: &self.content_md5,
             outage: Some(&self.outage),
+            parts: None,
             slot: Some(slot),
             cancel: Some((&self.cancelled, &self.cancel_wake)),
         }
@@ -795,11 +853,7 @@ impl Engine {
                 }
                 let mut service_times = service_times.into_iter();
                 let local_limit = if let [job] = &plan[..] {
-                    #[cfg(target_os = "linux")]
-                    let memory = crate::resources::Capacity::initial_memory();
-                    #[cfg(not(target_os = "linux"))]
-                    let memory = u64::MAX;
-                    self.local_download_limit(job.size, memory)
+                    self.local_download_limit(job.size, super::tuning::initial_memory())
                 } else {
                     None
                 };
@@ -1845,9 +1899,12 @@ impl Engine {
                 |(algorithm, _)| algorithm,
             )
         });
-        let part_size = self.part_size(size);
+        let mut part_size = self.part_size(size);
         if part_size > 5 * 1024 * 1024 * 1024 {
             bail!("file exceeds the S3 multipart size limit");
+        }
+        if size > part_size && source.kind() == ObjectKind::File && !self.args.dry_run {
+            part_size = self.resumable_part(&source.key, size, part_size);
         }
         let algorithm = Algorithm::for_upload(
             self.options.endpoint.as_deref(),
@@ -2166,6 +2223,7 @@ impl Engine {
                 };
                 // Stop admitting parts on failure, but drain requests already in flight.
                 let failed = std::sync::atomic::AtomicBool::new(false);
+                let parts = super::outage::Parts::default();
                 let results = stream::iter(0..size.div_ceil(part_size))
                     .take_while(|_| std::future::ready(!failed.load(Relaxed)))
                     .map(|index| {
@@ -2175,6 +2233,8 @@ impl Engine {
                         let uploaded = &uploaded;
                         let acknowledged = &acknowledged;
                         let save = &save;
+                        let failed = &failed;
+                        let parts = &parts;
                         // Without request checksums any precomputed value is a
                         // Content-MD5 fallback, not part of the recovery identity.
                         let checksum = checksums.get(index as usize).map(String::as_str);
@@ -2209,16 +2269,24 @@ impl Engine {
                                 }
                             }
                             let mut slot = self.tuning.requests.acquire().await;
+                            if failed.load(Relaxed) {
+                                // The failure is already among the results.
+                                slot.unused();
+                                bail!("another part of this S3 upload failed");
+                            }
                             let payload = request_payload(payload.as_ref(), source).await?;
                             let payload = &payload;
-                            let output = self
-                                .upload_request(
+                            let request = super::upload_send::Upload {
+                                parts: Some(parts),
+                                ..self.upload_request(
                                     &source.key,
                                     Some(number),
                                     algorithm,
                                     checksum,
                                     &slot,
                                 )
+                            };
+                            let output = request
                                 .send(
                                     content_md5(payload, offset, length),
                                     |content_md5| async move {
@@ -2364,6 +2432,22 @@ impl Engine {
                 );
             }
         }
+    }
+    /// The part size to upload `key` with: that of an interrupted upload to
+    /// go on with, or else `planned`. The automatic size depends on the rest
+    /// of the batch, which may have changed since.
+    fn resumable_part(&self, key: &str, size: u64, planned: u64) -> u64 {
+        #[derive(Deserialize)]
+        struct Recorded {
+            part_size: u64,
+        }
+        if !self.options.automatic_part_size {
+            return planned;
+        }
+        State::peek(&self.identity(key, "upload"))
+            .map(|old: Recorded| old.part_size)
+            .filter(|&part| super::tuning::automatic_upload_part(part, size))
+            .unwrap_or(planned)
     }
     async fn prepare_multipart(
         &self,
@@ -2610,42 +2694,115 @@ impl Engine {
             && self.same_storage_service();
         let mut copy_sources = Vec::new();
         let mut copy_targets = Vec::new();
+        let directory = |selection| {
+            matches!(
+                selection,
+                SourceSelection::Contents | SourceSelection::Directory
+            )
+        };
+        let prefix_for = |key: &str| {
+            if key.is_empty() {
+                String::new()
+            } else {
+                format!("{key}/")
+            }
+        };
+        // For a download of several explicitly named directories, overlap
+        // their conflict checks and first LISTs. Leave the rest of each walk
+        // until its turn so we never buffer several entire directory trees.
+        let width = self
+            .source_listing_concurrency()
+            .min(client::LISTING_REQUESTS)
+            .min(self.tuning.request_limit());
+        // Keep at least two rounds so the tuner can measure a response on
+        // a warm connection. Counting only new TLS handshakes can turn a
+        // local download into many more, smaller range requests.
+        let pairs = (width / 2).min(locations.len().div_ceil(2));
+        let ahead = (pairs >= 2
+            && !self.options.route.between_buckets()
+            && self.authorization.is_none()
+            && !self.args.copy_policy.moving
+            && locations
+                .iter()
+                .all(|location| directory(location.selection)))
+        .then(|| super::listing::S3 {
+            client: self.source_client().clone(),
+            bucket: source_bucket.into(),
+            divides: super::listing::lists_in_byte_order(self.source_endpoint(), source_bucket),
+        });
+        let ahead = ahead.as_ref();
+        let check_prefix = async |key: &str| -> Result<()> {
+            if !key.is_empty()
+                && client::head(self.source_client(), source_bucket, key)
+                    .await?
+                    .is_some()
+            {
+                return Err(report::ObjectAtPrefix(key.to_owned()).into());
+            }
+            Ok(())
+        };
+        let list = async |prefix: &str, first| {
+            client::list_limited(
+                self.source_client(),
+                self.source_endpoint(),
+                source_bucket,
+                prefix,
+                self.source_listing_concurrency(),
+                client::ListOptions {
+                    matcher: matcher.as_ref(),
+                    retain_times: self.args.selection.expressions.uses_source_s3_time(),
+                    slots: None,
+                    first,
+                },
+            )
+            .await
+        };
         // Keep selector order for claims, but overlap bounded source metadata reads.
-        let mut selectors = stream::iter(selectors)
-            .map(|selector| async move {
-                self.check_cancelled()?;
-                let selector = selector?;
-                let prefix = self.args.mapping.input.is_none()
-                    && matches!(
-                        selector.2,
-                        SourceSelection::Contents | SourceSelection::Directory
-                    );
-                let mut copy_source = None;
-                let mut exact = None;
-                if !selector.0.is_empty() && !prefix {
-                    // A download compares the exact source with an existing
-                    // file; a server copy reads its checksums later if needed.
-                    let ask_checksums =
-                        !self.options.route.between_buckets() && self.uses_provider_checksums();
-                    let mut source = self.source_head(&selector.0, ask_checksums).await?;
-                    if source.is_none() && self.args.mapping.input.is_some() {
-                        source = self.source_head(&format!("{}/", selector.0), false).await?;
-                    }
-                    if self.options.route.between_buckets() {
-                        exact = source.as_ref().map(|(object, _)| object.clone());
-                        copy_source = source;
-                    } else {
-                        exact = source.map(|(object, _)| object);
-                    }
+        let checks = selectors.map(|selector| async move {
+            self.check_cancelled()?;
+            let selector = selector?;
+            let prefix = self.args.mapping.input.is_none() && directory(selector.2);
+            if let Some(store) = ahead {
+                let path = prefix_for(&selector.0);
+                let ((), first) = tokio::try_join!(
+                    check_prefix(&selector.0),
+                    super::listing::engine::read(store, &path, false, None)
+                )?;
+                return Ok((selector, None, None, Some(first)));
+            }
+            let mut copy_source = None;
+            let mut exact = None;
+            if !selector.0.is_empty() && !prefix {
+                // A download compares the exact source with an existing
+                // file; a server copy reads its checksums later if needed.
+                let ask_checksums =
+                    !self.options.route.between_buckets() && self.uses_provider_checksums();
+                let mut source = self.source_head(&selector.0, ask_checksums).await?;
+                if source.is_none() && self.args.mapping.input.is_some() {
+                    source = self.source_head(&format!("{}/", selector.0), false).await?;
                 }
-                Ok::<_, anyhow::Error>((selector, exact, copy_source))
-            })
-            .buffered(32);
+                if self.options.route.between_buckets() {
+                    exact = source.as_ref().map(|(object, _)| object.clone());
+                    copy_source = source;
+                } else {
+                    exact = source.map(|(object, _)| object);
+                }
+            }
+            Ok::<_, anyhow::Error>((selector, exact, copy_source, None))
+        });
+        let selectors = if ahead.is_some() {
+            directory_checks(checks, pairs).left_stream()
+        } else {
+            stream::iter(checks).buffered(32).right_stream()
+        };
+        tokio::pin!(selectors);
         while let Some(selector) = selectors.next().await {
+            self.check_cancelled()?;
             let (
                 (key, path, selection, declared_kind, expected_hash, metadata),
                 exact,
                 mut copy_source,
+                first,
             ) = selector?;
             let expression_root = if self.args.selection.expressions.active() {
                 key.clone()
@@ -2653,45 +2810,17 @@ impl Engine {
                 String::new()
             };
             let contents = selection == SourceSelection::Contents;
-            let directory = matches!(
-                selection,
-                SourceSelection::Contents | SourceSelection::Directory
-            );
-            let prefix = if key.is_empty() {
-                String::new()
-            } else {
-                format!("{key}/")
-            };
-            let exact = async {
-                let exact = if !key.is_empty() && directory && self.args.mapping.input.is_none() {
-                    client::head(self.source_client(), source_bucket, &key).await?
+            let prefix = prefix_for(&key);
+            let listed = if directory(selection) && self.args.mapping.input.is_none() {
+                if let Some(first) = first {
+                    Some(list(&prefix, Some(first)).await?)
                 } else {
-                    exact
-                };
-                if exact.is_some() && directory && self.args.mapping.input.is_none() {
-                    return Err(report::ObjectAtPrefix(key.clone()).into());
+                    // Start both reads, but validate both before transferring any files.
+                    let ((), listed) = tokio::try_join!(check_prefix(&key), list(&prefix, None))?;
+                    Some(listed)
                 }
-                Ok::<_, anyhow::Error>(exact)
-            };
-            // Explicit prefix selectors need both reads. Start the listing
-            // while checking for a conflicting object, but validate both
-            // results before any file transfer or publication can begin.
-            let (exact, listed) = if directory && self.args.mapping.input.is_none() {
-                let (exact, listed) = tokio::try_join!(
-                    exact,
-                    client::list_with_times(
-                        self.source_client(),
-                        self.source_endpoint(),
-                        source_bucket,
-                        &prefix,
-                        matcher.as_ref(),
-                        self.source_listing_concurrency(),
-                        self.args.selection.expressions.uses_source_s3_time(),
-                    )
-                )?;
-                (exact, Some(listed))
             } else {
-                (exact.await?, None)
+                None
             };
             let from_listing = self.args.mapping.input.is_none() && exact.is_none();
             if from_listing && selection != SourceSelection::File {
@@ -2753,18 +2882,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => {
-                            client::list_with_times(
-                                self.source_client(),
-                                self.source_endpoint(),
-                                source_bucket,
-                                &prefix,
-                                matcher.as_ref(),
-                                self.source_listing_concurrency(),
-                                self.args.selection.expressions.uses_source_s3_time(),
-                            )
-                            .await?
-                        }
+                        None => list(&prefix, None).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");
@@ -3166,7 +3284,11 @@ impl Engine {
                 && existing.is_some_and(|m| m.is_file() && m.len != job.size)
                 && !self.args.update
                 && !self.args.protects_existing_contents());
+        // An object already described, as one named by its key is, needs no
+        // such headers: all its ranges can start at once, each checked
+        // against the known ETag and size.
         let mut get_first = needs_body
+            && (job.source_object.is_none() || job.size <= part_size)
             && !self.args.dry_run
             && !job.key.ends_with('/')
             && selected == Some(true)
@@ -3436,24 +3558,26 @@ impl Engine {
         // The digests the existing file was found to match, and the file
         // as it was before they were computed.
         let mut checked: Option<Hashed> = None;
+        let mut compared = None;
         if let Some(m) = existing.filter(|m| m.is_file() && m.len == object.size) {
+            let same_time = (m.mtime, m.mtime_nsec) == (metadata.mtime, metadata.nsec);
             unchanged = !self.args.checksum
                 && (self.args.copy_policy.compare == crate::cli::CopyCompare::Size
-                    || (explicit.mtime.is_none() && (m.mtime, m.mtime_nsec) == source_time));
+                    || (explicit.mtime.is_none() && same_time));
             let requested = self.args.checksum || self.args.protects_existing_contents();
             if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
-                checked = match self.verify_download(root, &path, &object).await {
-                    Ok(Some((hashed, matched_by))) => {
+                match self.verify_download(root, &path, &object, same_time).await {
+                    Ok(DownloadCheck::Matched(hashed, matched_by)) => {
                         basis = matched_by;
-                        Some(hashed)
+                        checked = Some(hashed);
                     }
-                    Ok(None) => None,
+                    Ok(DownloadCheck::Different(body)) => compared = body,
                     // An automatic check only saves a download: a file it
                     // cannot read, such as one without read permission, is
                     // replaced instead.
-                    Err(_) if !requested => None,
+                    Err(_) if !requested => {}
                     Err(e) => return Err(e),
-                };
+                }
                 unchanged = checked.is_some();
             }
         }
@@ -3554,8 +3678,7 @@ impl Engine {
                         }),
                         replaces,
                     ),
-                    initial,
-                    initial_slot,
+                    compared.unwrap_or(SingleBody::Request(initial, initial_slot)),
                 )
                 .await
                 .map(|size| size.map_or(Outcome::Matched(MatchBasis::Object), downloaded));
@@ -3722,10 +3845,25 @@ impl Engine {
             saved: tokio::time::Instant::now(),
             dirty: false,
         }));
+        // Without a part, as when there is no room for the object or it can be
+        // found but not read, there is no progress for a rerun to keep.
+        let abandon = |record: &DownloadRecord| {
+            if record.state.parts.is_empty() && remove_partial(root, &record.state).is_ok() {
+                let _ = state.clear();
+            }
+        };
         let file = Arc::new(file);
         let allocation = file.clone();
         let size = object.size;
-        tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size)).await??;
+        let allocated =
+            tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|allocated| allocated);
+        if let Err(error) = allocated {
+            abandon(&*record.lock().await);
+            return Err(error);
+        }
         let digests = self.download_digests(&metadata, expected_hash);
         let stream_blake3 = !reused_partial
             && object.size > range_size
@@ -3734,32 +3872,38 @@ impl Engine {
                 .iter()
                 .any(|digest| digest.algorithm == HashAlgorithm::Blake3);
         let workers = self.part_workers();
-        let output = super::writer::Writer::with_readback(
+        let output = match super::writer::Writer::with_readback(
             file.clone(),
             object.size,
             !part_size.is_multiple_of(4096)
                 || digests
                     .iter()
                     .any(|digest| !stream_blake3 || digest.algorithm != HashAlgorithm::Blake3),
-        )?
-        .with_parallel_ranges(self.parallel_buffered_ranges(workers));
+        ) {
+            Ok(output) => output.with_parallel_ranges(self.parallel_buffered_ranges(workers)),
+            Err(error) => {
+                abandon(&*record.lock().await);
+                return Err(error);
+            }
+        };
         let object = Arc::new(object);
         let parts = object.size.div_ceil(part_size);
         let _interval = self.progress.copying_interval();
-        let failed = std::sync::atomic::AtomicBool::new(false);
+        let siblings = Arc::new(fast::Siblings::new(initial.is_some()));
         let limit = local_limit
             .filter(|&limit| limit > workers && parts > workers as u64 && !reused_partial)
             .unwrap_or(workers);
         let ramp = (limit > workers).then(|| Arc::new(fast::RangeRamp::new(limit)));
         let copied = stream::iter((0..parts).step_by((range_size / part_size) as usize))
             .then(|index| fast::RangeRamp::admit(ramp.clone(), index))
-            .take_while(|_| std::future::ready(!failed.load(Relaxed)))
+            .take_while(|_| std::future::ready(!siblings.failed.load(Relaxed)))
             .map(|(index, range_slot)| {
                 let output = output.clone();
                 let file = file.clone();
                 let record = record.clone();
                 let object = object.clone();
                 let engine = self.clone();
+                let siblings = siblings.clone();
                 let state = &state;
                 let initial = if index == 0 { initial.take() } else { None };
                 // The metadata GET can have buffered data while the partial
@@ -3794,7 +3938,9 @@ impl Engine {
                             return Ok::<_, anyhow::Error>((index, None));
                         }
                     }
-                    let parallel = output.parallel_ranges();
+                    // Hash ranges on more than one executor thread, as
+                    // `admission::parallel` does objects.
+                    let parallel = limit > 1;
                     let range = async move {
                         let mut tree = stream_blake3.then(|| subtrees::Part::new(offset, length));
                         let hashes = engine
@@ -3808,19 +3954,25 @@ impl Engine {
                                 Some((range_algorithm, part_size)),
                                 tree.as_mut(),
                                 sample.as_deref().map(|r| (r, index)),
+                                Some(&siblings),
                             )
                             .await?;
                         output.flush().await?;
                         Ok::<_, anyhow::Error>((hashes, tree.map(subtrees::Part::finish)))
                     };
-                    let ((hash, second), pieces) = if parallel {
+                    let result = if parallel {
                         // Dropping a JoinHandle detaches the range. A JoinSet
                         // aborts it if the enclosing download is cancelled.
                         let mut task = tokio::task::JoinSet::new();
                         task.spawn(Box::pin(range));
-                        task.join_next().await.expect("one download range")??
+                        task.join_next().await.expect("one download range")?
                     } else {
-                        range.await?
+                        range.await
+                    };
+                    let ((hash, second), pieces) = match result {
+                        // The range that failed reports why.
+                        Err(error) if error.is::<fast::Stopped>() => return Ok((index, None)),
+                        result => result?,
                     };
                     let mut record = record.lock().await;
                     record.state.parts.insert(index, hash);
@@ -3842,7 +3994,7 @@ impl Engine {
             .buffer_unordered(limit)
             .inspect(|result| {
                 if result.is_err() {
-                    failed.store(true, Relaxed);
+                    siblings.failed.store(true, Relaxed);
                 }
             })
             .collect::<Vec<Result<_>>>()
@@ -3919,6 +4071,7 @@ impl Engine {
         .await;
         if let Err(error) = published {
             let record = record.lock().await;
+            abandon(&record);
             if record.dirty {
                 // Keep the download or publication failure as the reported error.
                 let _ = state.save(&record.state);
@@ -4015,7 +4168,6 @@ impl Engine {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     async fn download_single(
         self: &Arc<Self>,
         object: &Object,
@@ -4023,15 +4175,8 @@ impl Engine {
         path: &RelativePath,
         validation: (&Metadata, Option<&Digest>, crate::mapping::Metadata),
         (replaced, replaces): (Option<crate::fsops::Replaced>, Option<MatchedFile>),
-        initial: Option<ByteStream>,
-        initial_slot: Option<super::tuning::Permit>,
+        body: SingleBody,
     ) -> Result<Option<u64>> {
-        // Objects up to 128 KiB fit within a tight per-download memory bound.
-        // Collecting them in memory first avoids spawning a per-file Writer
-        // task and channels, keeps blocking filesystem calls off async worker
-        // threads, and skips creating a partial file when a GET or digest
-        // check fails.
-        const INLINE_LIMIT: u64 = 128 * 1024;
         let (metadata, expected_hash, explicit) = validation;
         let path_buf = path.to_path_buf();
         let label = path_buf
@@ -4045,26 +4190,42 @@ impl Engine {
         )?;
         let digests = self.download_digests(metadata, expected_hash);
         let algorithm = digests.first().map(|d| d.algorithm);
-        if object.size <= INLINE_LIMIT {
+        // Collecting a small object in memory first avoids a per-file
+        // Writer task and skips creating a partial if a GET or digest fails.
+        if object.size <= INLINE_DOWNLOAD {
             let mut chunks = Vec::new();
-            let hash = if object.size == 0 && initial.is_none() {
-                algorithm
+            let hash = match body {
+                SingleBody::Compared(body, slot) => {
+                    // Hold the GET's request slot through bandwidth pacing,
+                    // just as for a separate download. Its bytes count once.
+                    self.pace(object.size).await?;
+                    drop(slot);
+                    self.progress.add_bytes(object.size);
+                    let hash = algorithm
+                        .map(|a| Digest::hash_bytes(a, &body.bytes).value)
+                        .unwrap_or_default();
+                    chunks.push(bytes::Bytes::from_owner(body));
+                    hash
+                }
+                SingleBody::Request(None, _) if object.size == 0 => algorithm
                     .map(|a| Digest::hash_bytes(a, &[]).value)
-                    .unwrap_or_default()
-            } else {
-                self.download_fast_range_into(
-                    object,
-                    fast::DownloadSink::Memory(&mut chunks),
-                    0,
-                    object.size,
-                    initial,
-                    initial_slot,
-                    algorithm.map(|algorithm| (algorithm, object.size)),
-                    None,
-                    None,
-                )
-                .await?
-                .0
+                    .unwrap_or_default(),
+                SingleBody::Request(initial, initial_slot) => {
+                    self.download_fast_range_into(
+                        object,
+                        fast::DownloadSink::Memory(&mut chunks),
+                        0,
+                        object.size,
+                        initial,
+                        initial_slot,
+                        algorithm.map(|algorithm| (algorithm, object.size)),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?
+                    .0
+                }
             };
             if digests
                 .first()
@@ -4115,6 +4276,9 @@ impl Engine {
             .await??;
             return Ok(Some(size));
         }
+        let SingleBody::Request(initial, initial_slot) = body else {
+            unreachable!("only inline downloads retain a comparison body");
+        };
         let file = Arc::new(root.create_file(&partial, 0o600)?);
         let m = file.metadata()?;
         let identity = (m.dev(), m.ino());
@@ -4191,7 +4355,6 @@ impl Engine {
         getrandom::fill(&mut random)?;
         let partial = local::join(parent, &super::prune::partial_name(&random));
         let file = root.create_file(&RelativePath::new(partial.as_bytes())?, 0o600)?;
-        file.set_len(object.size)?;
         let m = file.metadata()?;
         crate::rooted::note_created_owner(m.dev(), m.uid());
         let record = DownloadState {
@@ -4206,6 +4369,10 @@ impl Engine {
             parts: BTreeMap::new(),
             hash_algorithm: self.args.hashing.algorithm,
         };
+        if let Err(error) = file.set_len(object.size) {
+            let _ = remove_partial(root, &record);
+            return Err(error.into());
+        }
         if save {
             state.save(&record)?;
         }
@@ -4327,45 +4494,69 @@ impl Engine {
             }
         }
     }
+    /// Never queue a comparison for memory. When busy, stream the
+    /// comparison and get the object again only if it differs.
+    fn comparison_space(
+        &self,
+        size: u64,
+        retain: bool,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        // A move removes the source after copying. Keep its second,
+        // conditional GET so it can still catch a replacement.
+        if !retain
+            || self.args.copy_policy.moving
+            || size > INLINE_DOWNLOAD
+            || self.args.dry_run
+            || self.args.protects_existing_contents()
+        {
+            return None;
+        }
+        self.comparison_buffers
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(COMPARISON_BYTES)))
+            .clone()
+            .try_acquire_many_owned(size as u32)
+            .ok()
+    }
+
     /// Compare the existing file at `path` with `object` by their hashes,
     /// and return its digest if they match, with the file as it was before
-    /// it was read.
+    /// it was read. For a mismatch, return the body if we kept it.
     async fn verify_download(
         &self,
         root: &Root,
         path: &RelativePath,
         object: &Object,
-    ) -> Result<Option<(Hashed, MatchBasis)>> {
+        same_time: bool,
+    ) -> Result<DownloadCheck> {
         let file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
         let stored = self.stored_comparison_hash(object);
-        let algorithm = stored.map_or(
-            ComparisonAlgorithm::Hash(self.args.hashing.algorithm),
-            |(algorithm, _)| algorithm,
-        );
+        let requested = self.args.hashing.algorithm;
+        let algorithm = stored.map_or(ComparisonAlgorithm::Hash(requested), |(algorithm, _)| {
+            algorithm
+        });
         let expected =
             tokio::task::spawn_blocking(move || local::hash_file_as(file, algorithm)).await??;
-        let actual = match stored {
-            Some((_, hash)) => hash.to_owned(),
-            None => match algorithm {
-                ComparisonAlgorithm::Hash(algorithm) => {
-                    self.remote_hash_as(object, algorithm).await?
-                }
-                ComparisonAlgorithm::Crc64Nvme => {
-                    unreachable!("CRC64NVME is only chosen from a provider checksum")
-                }
-            },
+        let (actual, body) = if let Some((_, hash)) = stored {
+            (hash.to_owned(), None)
+        } else {
+            // Different times suggest an update. Always compare hashes.
+            self.read_for_hash(object, requested, !same_time).await?
         };
-        Ok(actual.eq_ignore_ascii_case(&expected).then(|| {
-            let hashed = Hashed {
-                state,
-                digests: vec![ComparisonDigest {
-                    algorithm,
-                    value: expected.to_ascii_lowercase(),
-                }],
-            };
-            (hashed, MatchBasis::digest(algorithm, stored.is_some()))
-        }))
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Ok(DownloadCheck::Different(body));
+        }
+        let hashed = Hashed {
+            state,
+            digests: vec![ComparisonDigest {
+                algorithm,
+                value: expected.to_ascii_lowercase(),
+            }],
+        };
+        Ok(DownloadCheck::Matched(
+            hashed,
+            MatchBasis::digest(algorithm, stored.is_some()),
+        ))
     }
     /// Replace the existing file at `path`, found unchanged, with a copy of
     /// itself that gets `metadata`, without downloading anything: the receiver cannot change that file's metadata
@@ -4535,6 +4726,15 @@ impl Engine {
             })
     }
     async fn remote_hash_as(&self, object: &Object, algorithm: HashAlgorithm) -> Result<String> {
+        Ok(self.read_for_hash(object, algorithm, false).await?.0)
+    }
+
+    async fn read_for_hash(
+        &self,
+        object: &Object,
+        algorithm: HashAlgorithm,
+        retain: bool,
+    ) -> Result<(String, Option<SingleBody>)> {
         let mut slot = self.tuning.requests.acquire().await;
         let mut attempt = 0;
         loop {
@@ -4542,7 +4742,7 @@ impl Engine {
             let mut answered = false;
             let mut retry_delay = None;
             let mut unanswerable = false;
-            let result: Result<(u64, String)> = async {
+            let result: Result<(String, Option<ComparedBody>)> = async {
                 let mut body = slot
                     .run(self.get_pinned_body(
                         object,
@@ -4552,6 +4752,14 @@ impl Engine {
                         &mut unanswerable,
                     ))
                     .await?;
+                // Only reserve memory once the pinned response has arrived.
+                // A failed attempt drops its bytes before the retry.
+                let mut saved =
+                    self.comparison_space(object.size, retain)
+                        .map(|space| ComparedBody {
+                            bytes: Vec::with_capacity(object.size as usize),
+                            _space: space,
+                        });
                 let mut hash = algorithm.hasher();
                 let mut n = 0u64;
                 while let Some(chunk) = next_body_chunk(&mut body).await? {
@@ -4562,19 +4770,22 @@ impl Engine {
                         .into());
                     }
                     hash.update(&chunk);
+                    if let Some(saved) = &mut saved {
+                        saved.bytes.extend_from_slice(&chunk);
+                    }
                     n += chunk.len() as u64;
                 }
                 if n != object.size {
                     bail!("S3 response was truncated or exceeded its advertised size");
                 }
-                Ok((n, Digest::from_hash(algorithm, &hash.finalize()).value))
+                Ok((Digest::from_hash(algorithm, &hash.finalize()).value, saved))
             }
             .await;
             match result {
-                Ok((n, digest)) => {
-                    slot.completed(n);
+                Ok((digest, saved)) => {
+                    slot.completed(object.size);
                     self.outage.responded();
-                    return Ok(digest);
+                    return Ok((digest, saved.map(|body| SingleBody::Compared(body, slot))));
                 }
                 Err(e)
                     if attempt < self.options.retries && !unanswerable && !fast::permanent(&e) =>
@@ -5101,6 +5312,7 @@ mod tests {
             authorization: None,
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
+            comparison_buffers: Default::default(),
             content_md5: Default::default(),
             file_permissions: Default::default(),
             copy_tagging_unsupported: Default::default(),
@@ -5114,6 +5326,27 @@ mod tests {
             cancel_wake: Default::default(),
             uploads: Default::default(),
         }
+    }
+
+    #[test]
+    fn download_comparison_space_is_shared_until_the_last_body_reference_drops() {
+        let engine = engine(&["cp", "--from", "s3://bucket", "object", "--as", "local"]);
+        assert!(engine.comparison_space(INLINE_DOWNLOAD + 1, true).is_none());
+        assert!(engine.comparison_space(1, false).is_none());
+        let pool = engine.comparison_space(INLINE_DOWNLOAD, true).unwrap();
+        let data = bytes::Bytes::from_owner(ComparedBody {
+            bytes: vec![0; INLINE_DOWNLOAD as usize],
+            _space: pool,
+        });
+        let saved = data.clone();
+        let rest = (1..COMPARISON_BYTES / INLINE_DOWNLOAD as usize)
+            .map(|_| engine.comparison_space(INLINE_DOWNLOAD, true).unwrap())
+            .collect::<Vec<_>>();
+        drop(data);
+        assert!(engine.comparison_space(1, true).is_none());
+        drop(saved);
+        assert!(engine.comparison_space(INLINE_DOWNLOAD, true).is_some());
+        drop(rest);
     }
 
     /// Refuses the first request, and finds nothing for the others.
@@ -5131,6 +5364,41 @@ mod tests {
                 ))
             })
         }
+    }
+
+    #[tokio::test]
+    async fn directory_checks_drain_the_group_before_any_continuation() {
+        // A ready first directory needs a continuation. A slower response
+        // in the same group could fill a shared HTTP/2 connection window.
+        let started = std::cell::Cell::new(0);
+        let release = tokio::sync::Notify::new();
+        let checks = (0..5).map(|i| {
+            let release = &release;
+            started.set(started.get() + 1);
+            async move {
+                match i {
+                    1 => release.notified().await,
+                    2 => bail!("third directory"),
+                    3 => std::future::pending().await,
+                    _ => {}
+                }
+                Ok(i)
+            }
+        });
+        let groups = directory_checks(checks, 2);
+        tokio::pin!(groups);
+        assert!(futures_util::poll!(groups.next()).is_pending());
+        assert_eq!(started.get(), 2);
+        release.notify_one();
+        assert_eq!(groups.next().await.unwrap().unwrap(), 0);
+        assert_eq!(groups.next().await.unwrap().unwrap(), 1);
+        assert_eq!(started.get(), 2);
+        // No need to wait for a later response on failure.
+        assert_eq!(
+            groups.next().await.unwrap().unwrap_err().to_string(),
+            "third directory"
+        );
+        assert_eq!(started.get(), 4);
     }
 
     /// Uploads wait in their slots for the first one's checksum HEAD, so that
