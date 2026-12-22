@@ -90,6 +90,26 @@ fn profile_serializes_writes(_file: &File) -> bool {
     true
 }
 
+/// All descriptors of a held output share this token, even across connections.
+pub(crate) type InUse = std::sync::Arc<FileWrites>;
+
+#[derive(Debug, Default)]
+pub(crate) struct FileWrites {
+    #[cfg(target_os = "macos")]
+    growth: OnceLock<Box<crate::sparse::Growth>>,
+}
+
+#[cfg(target_os = "macos")]
+impl FileWrites {
+    pub(crate) fn growing(&self) {
+        self.growth.get_or_init(Default::default);
+    }
+
+    pub(crate) fn redeclare(&self) {
+        self.growth.get_or_init(Default::default).reset();
+    }
+}
+
 pub(crate) struct CachedFile {
     file: File,
     /// The file's write gate, or `None` where writes are not serialized.
@@ -97,7 +117,7 @@ pub(crate) struct CachedFile {
     gate: OnceLock<Option<Arc<Mutex<()>>>>,
     /// For a file the receiver holds for a copy, a share of its use count,
     /// which keeps it held while this descriptor is cached.
-    _in_use: Option<std::sync::Arc<()>>,
+    _in_use: Option<InUse>,
     /// For such a file, the size declared for it (`fsops::stages`).
     declared: Option<u64>,
     source_extents: crate::sparse::SourceExtents,
@@ -131,7 +151,7 @@ impl CachedFile {
 
     /// A descriptor of a file the receiver holds, `declared` bytes long,
     /// with a share of its use count.
-    pub(crate) fn held(file: File, in_use: std::sync::Arc<()>, declared: u64) -> Self {
+    pub(crate) fn held(file: File, in_use: InUse, declared: u64) -> Self {
         Self {
             _in_use: Some(in_use),
             declared: Some(declared),
@@ -186,9 +206,31 @@ impl CachedFile {
         #[cfg(any(target_os = "linux", test))]
         let _writer = gate.map(|gate| gate.lock().unwrap());
         match planned {
-            Some(planned) => planned.apply(&self.file),
+            Some(planned) => self.write_request(
+                crate::sparse::HoleWrite::Punch,
+                offset,
+                data.len() as u64,
+                |writer| writer.write_plan(&planned).map(drop),
+            ),
             None => self.file.write_all_at(data, offset),
         }
+    }
+
+    fn write_request<T>(
+        &self,
+        mode: crate::sparse::HoleWrite,
+        _offset: u64,
+        _len: u64,
+        apply: impl FnOnce(&mut crate::sparse::RangeWriter<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut writer = mode.writer(&self.file);
+        #[cfg(target_os = "macos")]
+        if matches!(mode, crate::sparse::HoleWrite::Punch) {
+            if let Some(growth) = self._in_use.as_ref().and_then(|held| held.growth.get()) {
+                return growth.write(&mut writer, _offset.._offset + _len, apply);
+            }
+        }
+        apply(&mut writer)
     }
 
     #[cfg(target_os = "linux")]
@@ -261,27 +303,28 @@ impl CachedFile {
             }
             return Ok(dirty);
         }
-        let mut writer = hole_mode.writer(&self.file);
-        let mut dirty = 0;
-        let mut cursor = 0u64;
-        for (index, extent) in extents.iter().enumerate() {
-            let start = u64::from(extent.off);
-            if start > cursor {
-                dirty += writer.gap(offset + cursor, start - cursor)?;
-            }
-            dirty += match &planned {
-                Some(plans) => writer.write_plan(&plans[index])?,
-                None => {
-                    self.file.write_all_at(&extent.data, offset + start)?;
-                    extent.data.len() as u64
+        self.write_request(hole_mode, offset, len, |writer| {
+            let mut dirty = 0;
+            let mut cursor = 0u64;
+            for (index, extent) in extents.iter().enumerate() {
+                let start = u64::from(extent.off);
+                if start > cursor {
+                    dirty += writer.gap(offset + cursor, start - cursor)?;
                 }
-            };
-            cursor = start + extent.data.len() as u64;
-        }
-        if cursor < len {
-            dirty += writer.gap(offset + cursor, len - cursor)?;
-        }
-        Ok(dirty)
+                dirty += match &planned {
+                    Some(plans) => writer.write_plan(&plans[index])?,
+                    None => {
+                        self.file.write_all_at(&extent.data, offset + start)?;
+                        extent.data.len() as u64
+                    }
+                };
+                cursor = start + extent.data.len() as u64;
+            }
+            if cursor < len {
+                dirty += writer.gap(offset + cursor, len - cursor)?;
+            }
+            Ok(dirty)
+        })
     }
 }
 

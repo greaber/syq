@@ -7,6 +7,11 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt},
 };
 
+#[cfg(target_os = "macos")]
+mod growth;
+#[cfg(target_os = "macos")]
+pub(crate) use growth::Growth;
+
 /// Smallest read length worth probing with `SEEK_DATA`/`SEEK_HOLE`.
 pub(crate) const MIN_SPARSE_PROBE_BYTES: u64 = 4096;
 /// Maximum number of data spans on the wire and in the source read plan.

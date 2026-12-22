@@ -480,7 +480,7 @@ impl FsOps {
         update: &InPlaceUpdate,
         compared: Option<&HeldBasis>,
         declared: u64,
-    ) -> Result<Option<(File, Arc<()>)>> {
+    ) -> Result<Option<(File, crate::write_gate::InUse)>> {
         let Some((file, opened)) = self.open_to_update(target, &update.meta, update.flags)? else {
             return Ok(None);
         };
@@ -525,6 +525,8 @@ impl FsOps {
                 refused,
             ));
         }
+        #[cfg(target_os = "macos")]
+        let sparse_growth = self.sparse && opened.len() < declared;
         let in_use = stages::hold(
             stages::of(self.stage_scope, target, copy_id, true),
             &target.relative,
@@ -533,6 +535,10 @@ impl FsOps {
             false,
             declared,
         )?;
+        #[cfg(target_os = "macos")]
+        if sparse_growth {
+            in_use.growing();
+        }
         Ok(Some((file, in_use)))
     }
 
@@ -961,6 +967,10 @@ impl FsOps {
                         ensure_copy_length(&held.file, size).with_context(|| {
                             format!("resize confined file {}", target.label.display())
                         })?;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if self.sparse && !held.created && size != held.declared {
+                        held.in_use.redeclare();
                     }
                     stages::declare(stages::of(self.stage_scope, &target, copy_id, true), size);
                     (held.file, held.in_use)
@@ -6036,12 +6046,12 @@ pub(super) enum InplaceOutput {
     /// The file this copy already holds for the request.
     Held(stages::Got),
     /// The existing file, updated where it is (`--in-place=update`).
-    Updated(File, Arc<()>),
+    Updated(File, crate::write_gate::InUse),
     /// A new file at the target's name, or, when the name held a file, a
     /// new stage beside it at `stage`.
     Created {
         file: File,
-        in_use: Arc<()>,
+        in_use: crate::write_gate::InUse,
         stage: Option<RelativePath>,
     },
 }
