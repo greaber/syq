@@ -1280,10 +1280,14 @@ impl Budget {
 // this is not a total process-memory bound. Upload buffers have a separate budget.
 fn small_capacity(soft: u64, open: usize, largest: u64) -> usize {
     let descriptors = soft.saturating_sub(open as u64).saturating_sub(64) / 4;
-    descriptors.min(small_payload_capacity(largest) as u64) as usize
+    let payloads = (256 * 1024 * 1024u64) / largest.max(1);
+    descriptors.min(payloads).min(4096) as usize
 }
-pub(super) fn small_payload_capacity(largest: u64) -> usize {
-    (UPLOAD_BUFFER_BYTES / largest.max(1)).min(4096) as usize
+/// The most workers that could fit even if all pooled sockets closed.
+/// Use this to identify counts that could never pass the usual check.
+pub(super) fn small_object_ceiling(largest: u64) -> anyhow::Result<usize> {
+    let limits = crate::fsops::nofile_limits()?;
+    Ok(small_capacity(limits.rlim_cur as u64, 0, largest))
 }
 pub(super) fn small_object_capacity(largest: u64) -> anyhow::Result<usize> {
     small_object_capacity_reserving(largest, 0)

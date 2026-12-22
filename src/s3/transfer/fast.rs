@@ -195,9 +195,10 @@ impl Engine {
         self.plan_batch(sizes, listed, 0)
     }
 
-    /// A signed upload checks its workers again after preparation. If it
-    /// needs the whole-batch allowance at either check, do the second one
-    /// before pruning, with room for connections the DELETEs can leave open.
+    /// Recheck a fixed count before deleting if the original or remaining
+    /// small batch needs the whole-batch allowance, or if the count cannot
+    /// possibly fit the descriptor limit. Other batches keep the check
+    /// after pruning, when we know how many sockets were actually reused.
     pub(super) fn workers_before_pruning(
         &self,
         largest: u64,
@@ -213,11 +214,14 @@ impl Engine {
             return Ok(None);
         };
         // A larger file that was skipped can leave a small batch.
-        let needs_check =
-            |size| size <= SMALL_UPLOAD && workers > tuning::small_payload_capacity(size);
-        if needs_check(largest)
-            || (largest > SMALL_UPLOAD && prepared.clone().max().is_some_and(needs_check))
-        {
+        let largest = if largest <= SMALL_UPLOAD {
+            largest
+        } else if let Some(size) = prepared.clone().max() {
+            size
+        } else {
+            return Ok(None);
+        };
+        if largest <= SMALL_UPLOAD && workers > tuning::small_object_ceiling(largest)? {
             return self
                 .plan_batch(prepared, |_| Some(Listed::Unknown), deletes)
                 .map(Some);

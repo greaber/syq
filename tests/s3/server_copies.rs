@@ -293,10 +293,15 @@ fn a_separately_authorized_upload_can_fit_the_whole_small_batch_before_pruning()
     );
 }
 
-fn upload_with_limited_descriptors(lab: &Lab, options: &[&str]) -> Output {
+fn upload_with_limited_descriptors(
+    lab: &Lab,
+    options: &[&str],
+    size: u64,
+    limit: libc::rlim_t,
+) -> Output {
     std::fs::File::create(lab.path("server-home/dataset/large"))
         .unwrap()
-        .set_len(1 << 20)
+        .set_len(size)
         .unwrap();
     let mut command = lab.command(Path::new(env!("CARGO_BIN_EXE_syq")));
     command.args(UPLOAD).args([
@@ -304,16 +309,16 @@ fn upload_with_limited_descriptors(lab: &Lab, options: &[&str]) -> Output {
         "s3-objects=257,s3-requests=257",
         "--prune-before",
     ]);
-    // 1,200 descriptors allow the 257 workers and the usual headroom,
-    // but not the 192 connections that can stay open after deletion.
-    nofile::set_child_nofile_limit(&mut command, 1200);
+    nofile::set_child_nofile_limit(&mut command, limit);
     command.args(options).capture_output().unwrap()
 }
 
 #[test]
 fn a_separately_authorized_upload_leaves_room_for_delete_connections() {
+    // 1,200 descriptors allow the 257 workers and the usual headroom,
+    // but not the 192 connections that can stay open after deletion.
     let lab = Lab::start("prune-many");
-    let output = upload_with_limited_descriptors(&lab, &[]);
+    let output = upload_with_limited_descriptors(&lab, &[], 1 << 20, 1200);
     let text = output_text(&output);
     assert!(!output.status.success(), "{text}");
     assert!(text.contains("capacity before pruning"), "{text}");
@@ -333,7 +338,7 @@ fn a_separately_authorized_upload_leaves_room_for_delete_connections() {
 #[test]
 fn a_separately_authorized_upload_needs_no_delete_connections_after_a_conflict() {
     let lab = Lab::start("prune-conflict");
-    let output = upload_with_limited_descriptors(&lab, &["--if-exists=error"]);
+    let output = upload_with_limited_descriptors(&lab, &["--if-exists=error"], 1 << 20, 1200);
     let text = output_text(&output);
     assert!(!output.status.success(), "{text}");
     assert!(
@@ -356,7 +361,7 @@ fn a_separately_authorized_upload_needs_no_delete_connections_after_a_conflict()
 #[test]
 fn a_separately_authorized_upload_needs_no_connections_for_blocked_deletes() {
     let lab = Lab::start("prune-many");
-    let output = upload_with_limited_descriptors(&lab, &["--max-delete=1"]);
+    let output = upload_with_limited_descriptors(&lab, &["--max-delete=1"], 1 << 20, 1200);
     let text = output_text(&output);
     assert_eq!(output.status.code(), Some(25), "{text}");
     assert!(text.contains("--max-delete"), "{text}");
@@ -371,16 +376,27 @@ fn a_separately_authorized_upload_needs_no_connections_for_blocked_deletes() {
 fn a_separately_authorized_upload_checks_the_remaining_files_before_pruning() {
     // The full plan isn't a small upload. Keeping a larger file can leave
     // just the small files for the second check.
-    for (case, fits) in [("prune-skip", true), ("prune-skip-many", false)] {
+    for (case, size, limit, fits) in [
+        ("prune-skip", 1 << 20, 1200, true),
+        ("prune-skip-many", 1 << 20, 1200, false),
+        // The small files fit in memory, but even with no open files
+        // 1,024 descriptors could only admit 240 workers.
+        ("prune-skip", 4096, 1024, false),
+        ("prune-skip", 4096, 1200, true),
+    ] {
         let lab = Lab::start(case);
         std::fs::File::create(lab.path("server-home/dataset/a"))
             .unwrap()
             .set_len(2 << 20)
             .unwrap();
-        let output = upload_with_limited_descriptors(&lab, &["--if-exists=keep"]);
+        let output = upload_with_limited_descriptors(&lab, &["--if-exists=keep"], size, limit);
         let text = output_text(&output);
         let requests = lab.requests();
-        assert_eq!(output.status.success(), fits, "{text}\n{requests}");
+        assert_eq!(
+            output.status.success(),
+            fits,
+            "{case} size={size} limit={limit}\n{text}\n{requests}"
+        );
         assert!(!requests.contains("PUT /bucket/backup/a"), "{requests}");
         if fits {
             assert!(
