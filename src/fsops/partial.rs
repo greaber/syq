@@ -2102,9 +2102,12 @@ impl FsOps {
         // On ZFS copy_file_range otherwise copies the entire unaligned
         // file into a longer one, even when whole records can be shared.
         let clone_records = clone_len < size
-            && source_key == destination_key
-            && source_fs.file_system_type == fs_caps::ZFS_SUPER_MAGIC;
-        let cloned = (local_read_ahead || self.sparse || clone_before_pacing || clone_records)
+            && source_fs.file_system_type == fs_caps::ZFS_SUPER_MAGIC
+            && destination_fs.file_system_type == fs_caps::ZFS_SUPER_MAGIC;
+        let cloned = (local_read_ahead
+            || self.sparse
+            || clone_before_pacing
+            || (clone_records && source_key == destination_key))
             && !userspace_fallback
             && clone_len > 0
             && crate::local_copy::try_clone(&s, &d, clone_len);
@@ -2149,7 +2152,12 @@ impl FsOps {
                     &mut source_offset,
                     d.as_raw_fd(),
                     &mut destination_offset,
-                    if pace.is_some() && source_fs.is_nfs && destination_fs.is_nfs {
+                    if clone_records && size - remaining < clone_len {
+                        // ZFS can also share records between datasets in
+                        // one pool via copy_file_range. Send the partial
+                        // last record in a separate call.
+                        (clone_len - (size - remaining)) as usize
+                    } else if pace.is_some() && source_fs.is_nfs && destination_fs.is_nfs {
                         remaining.min(writeback::LOCAL_STEP) as usize
                     } else if read_ahead.is_some() || pace.is_some() {
                         remaining.min(crate::read_ahead::BLOCK) as usize

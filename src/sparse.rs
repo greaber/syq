@@ -409,28 +409,34 @@ impl Planned<'_> {
     }
 
     pub(crate) fn apply_counted(&self, file: &File) -> io::Result<u64> {
-        // APFS requires EOF to cover the holes before punching them.
-        // Extend only as far as the last hole. A later write can still
-        // fail, and another range may be extending the file concurrently.
+        self.apply_with(file, |data, offset| file.write_all_at(data, offset))
+    }
+
+    fn apply_with(
+        &self,
+        file: &File,
+        write: impl Fn(&[u8], u64) -> io::Result<()>,
+    ) -> io::Result<u64> {
         #[cfg(target_os = "macos")]
-        if let Some(Request::Punch(hole)) = self
-            .requests
-            .iter()
-            .rfind(|request| matches!(request, Request::Punch(_)))
-        {
-            let end = self.offset + hole.end as u64;
-            if end > file.metadata()?.len() {
-                file.write_all_at(&[0], end - 1)?;
-            }
-        }
+        let initial_len = file.metadata()?.len();
         let mut written = 0;
         for request in &self.requests {
             match request {
                 Request::Write(range) => {
-                    file.write_all_at(&self.data[range.clone()], self.offset + range.start as u64)?;
+                    write(&self.data[range.clone()], self.offset + range.start as u64)?;
                     written += range.len() as u64;
                 }
                 Request::Punch(range) => {
+                    // APFS needs EOF to cover this hole. Extend only after
+                    // earlier writes succeeded, without cutting off another
+                    // range that has already extended the file.
+                    #[cfg(target_os = "macos")]
+                    {
+                        let end = self.offset + range.end as u64;
+                        if end > initial_len {
+                            file.write_all_at(&[0], end - 1)?;
+                        }
+                    }
                     punch(file, self.offset + range.start as u64, range.len() as u64)?
                 }
             }
@@ -593,6 +599,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn failing_before_a_trailing_hole_does_not_extend_the_file() {
+        let directory = crate::test_support::tempdir().unwrap();
+        let path = directory.path().join("file");
+        std::fs::write(&path, b"old contents").unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        let block = block_size(&file).unwrap() as usize;
+        let mut data = vec![1; block * 2];
+        data[block..].fill(0);
+        let planned = plan(&file, &data, 0, true).unwrap();
+        assert!(matches!(
+            planned.requests.as_slice(),
+            [Request::Write(_), Request::Punch(_)]
+        ));
+        let error = planned
+            .apply_with(&file, |_, _| {
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            })
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(std::fs::read(path).unwrap(), b"old contents");
     }
 
     #[test]
