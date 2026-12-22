@@ -3451,7 +3451,11 @@ impl Planner<'_> {
                 && !self.opts.dst_remote
                 && crate::fsops::is_superuser())
         {
-            let report = MetadataReport::new(ownership, atime_differs, self.opts.dst_remote);
+            let report = MetadataChanges {
+                flags: ownership,
+                other: atime_differs,
+            }
+            .preview(self.opts);
             report.count(self.progress);
             if atime_differs {
                 self.emit_trace("create_symlink", rel, "symlink", None, "metadata_differs");
