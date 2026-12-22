@@ -76,7 +76,9 @@ async fn found(service: &mut Service, expected: &[String]) -> (usize, usize) {
     let mut keys: Vec<_> = expected.iter().map(String::as_str).collect();
     keys.sort_unstable();
     service.asked.get_mut().unwrap().clear();
-    read(service, "p/", &keys, &seen, 4).await.unwrap();
+    read(service, "p/", &keys, &seen, (4, &AtomicBool::new(false)))
+        .await
+        .unwrap();
     let found = keys.iter().filter(|key| seen.current(key, true).is_some());
     (found.count(), service.asked.lock().unwrap().len())
 }

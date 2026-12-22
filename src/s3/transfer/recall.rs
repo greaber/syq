@@ -20,9 +20,12 @@ use super::super::{
 };
 use super::{discovery::predecessor, Download, Engine, Object, ObjectKind};
 use crate::cli::{CopyCompare, IfExists, Location};
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
-use std::sync::{atomic::Ordering::Relaxed, Arc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering::Relaxed},
+    Arc,
+};
 
 /// The most keys on a page.
 const PAGE: usize = 1000;
@@ -61,7 +64,12 @@ impl Engine {
     }
     fn open_seen(&self, names: &str, plan: Option<usize>) -> Seen {
         let endpoint = self.options.endpoint.as_deref();
-        Seen::open(endpoint, &self.options.bucket, names, plan)
+        // Records of uploads and downloads differ in what they can show.
+        let names = match self.options.route {
+            Route::Download => format!("from {names}"),
+            _ => format!("to {names}"),
+        };
+        Seen::open(endpoint, &self.options.bucket, &names, plan)
     }
     /// Remember what a request reported. `clock` is the service's time
     /// before the request was sent.
@@ -102,14 +110,16 @@ impl Engine {
         let requests = self
             .destination_listing_concurrency()
             .clamp(1, client::LISTING_REQUESTS);
-        let listed = read(&store, prefix, &keys, seen, requests).await;
-        if let Err(error) = &listed {
-            // The copy itself reports a destination that cannot be listed.
-            self.progress.warning(&format!(
-                "S3 destination listing stopped; each destination key it did not reach is checked with its own request: {error:#}"
-            ));
-        }
-        Ok(listed.is_ok())
+        let stop = &self.cancelled;
+        let Err(error) = read(&store, prefix, &keys, seen, (requests, stop)).await else {
+            return Ok(true);
+        };
+        let warning = format!(
+            "S3 destination listing stopped; each destination key it did not reach is checked with its own request: {error:#}"
+        );
+        self.optional_listing(Err(error))?;
+        self.progress.warning(&warning);
+        Ok(false)
     }
     /// Whether the object that `find` gives for `source` needs nothing from it.
     fn upload_matches(
@@ -222,21 +232,22 @@ impl Engine {
 }
 
 /// Read the pages under `prefix` that would show `keys`, which are sorted,
-/// and note in `seen` what they do show. Sends `requests` at a time.
+/// and note in `seen` what they do show. Sends `requests` at a time
+/// until told to `stop`.
 async fn read(
     store: &impl Store,
     prefix: &str,
     keys: &[&str],
     seen: &Seen,
-    requests: usize,
+    (requests, stop): (usize, &AtomicBool),
 ) -> Result<()> {
     // These list in no useful order, and refuse to start after a key.
     if store.slash_only() {
-        return walk(store, prefix, None, keys, seen).await;
+        return walk(store, prefix, None, keys, seen, stop).await;
     }
     let pages = keys.len().saturating_sub(ROOM).div_ceil(PAGE - ROOM);
     stream::iter(keys.chunks(keys.len().div_ceil(pages.max(1))))
-        .map(|keys| walk(store, prefix, Some(predecessor(keys[0])), keys, seen))
+        .map(|keys| walk(store, prefix, Some(predecessor(keys[0])), keys, seen, stop))
         .buffer_unordered(requests)
         .try_collect()
         .await
@@ -249,10 +260,12 @@ async fn walk(
     after: Option<String>,
     keys: &[&str],
     seen: &Seen,
+    stop: &AtomicBool,
 ) -> Result<()> {
     let mut missing = keys.len();
     let mut token: Option<String> = None;
     for _ in 0..keys.len().div_ceil(DENSE) {
+        ensure!(!stop.load(Relaxed), "S3 copy cancelled");
         let start = after.as_deref().filter(|_| token.is_none());
         let page = store.page(prefix, false, token.as_deref(), start).await?;
         let mut found = 0;

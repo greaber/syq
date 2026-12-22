@@ -360,6 +360,9 @@ impl Seen {
     }
     /// The position of the record about `key`.
     fn find(&self, key: &str) -> Option<usize> {
+        if self.is_empty() {
+            return None;
+        }
         self.find_id(key_id(key))
     }
     fn find_id(&self, id: KeyId) -> Option<usize> {

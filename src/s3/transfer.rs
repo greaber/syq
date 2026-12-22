@@ -842,9 +842,8 @@ impl Engine {
                 if self.args.copy_policy.prune_before {
                     self.prune(std::mem::take(&mut prune), None).await?;
                 }
-                self.settle_unchanged(unchanged).await?;
                 let mut position = 0..;
-                parallel(plan, workers, |source| {
+                let copied = parallel(plan, workers, |source| {
                     let index = position.next().unwrap();
                     let listed = self.listed(index, &source.key);
                     let engine = self.clone();
@@ -861,8 +860,11 @@ impl Engine {
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
-                })
-                .await?;
+                });
+                // Changed files need not wait for the others to be opened.
+                let (settled, copied) = tokio::join!(self.settle_unchanged(unchanged), copied);
+                settled?;
+                copied?;
             }
             self.progress.finish_transfer();
             if !self.args.copy_policy.prune_before {
@@ -2251,7 +2253,8 @@ impl Engine {
             metadata_update: _,
         } = prepared;
         let _interval = self.progress.copying_interval();
-        let mut sending = self.tuning.service_clock();
+        // The service's time just before the request that stores the object.
+        let sending;
         let etag = if size <= part_size || source.kind() != ObjectKind::File {
             let checksum = checksums.first().map(String::as_str);
             let mut slot = self.tuning.requests.acquire().await;
@@ -2318,7 +2321,7 @@ impl Engine {
                 // Its in-memory ID suffices; no process can resume it from disk.
                 State::without_cache()
             };
-            let result: Result<Option<String>> = async {
+            let result: Result<(Option<String>, i64)> = async {
                 // Storage-authorized files reopen after preparation. A reopen failure
                 // here must abort the upload when no recovery record can keep it.
                 let payload = if self.authorization.is_some() {
@@ -2548,6 +2551,7 @@ impl Engine {
                 source.open()?;
                 let mut completed = completed;
                 completed.sort_by_key(|p| p.part_number());
+                let completing = self.tuning.service_clock();
                 let answer = self
                     .client
                     .complete_multipart_upload()
@@ -2566,15 +2570,16 @@ impl Engine {
                     .await
                     .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
                     .context("complete multipart upload; rerun the command to recover")?;
-                Ok(answer.e_tag)
+                Ok((answer.e_tag, completing))
             }
             .await;
             if result.is_err() && !state.has_record() {
                 self.abort_unrecorded_upload(&source.key, &upload.upload_id)
                     .await;
             }
-            let etag = result?;
+            let (etag, completing) = result?;
             state.clear()?;
+            sending = completing;
             etag
         };
         if source.kind() == ObjectKind::File {
