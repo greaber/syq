@@ -84,12 +84,11 @@ fn source_fd_preflight_accounts_for_independent_ssh_broker_claims() {
 }
 
 #[cfg(debug_assertions)]
-fn named_file_pull(t: &Tmp, names: &[String]) -> Command {
+fn named_file_pull(t: &Tmp) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command
         .args(["cp", "--from", "fake"])
-        .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
-        .args(["--into", &t.s("dst"), "--no-tcp", "--no-progress"])
+        .args(["--no-tcp", "--no-progress"])
         .arg("--rsh")
         .arg(fake_rsh(t))
         .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
@@ -117,7 +116,12 @@ fn named_file_pulls_validate_only_regular_operands_in_batches() {
                 write(&t.path(&format!("src/{name}")), name.as_bytes());
             }
         }
-        let out = named_file_pull(&t, &names).arg("--dry-run").run().unwrap();
+        let out = named_file_pull(&t)
+            .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+            .args(["--into", &t.s("dst")])
+            .arg("--dry-run")
+            .run()
+            .unwrap();
         assert_output_ok(&out);
         let stats = fs::read_to_string(t.path("stats")).unwrap();
         assert_eq!(
@@ -137,7 +141,7 @@ fn named_file_pulls_validate_only_regular_operands_in_batches() {
 fn named_file_pulls_keep_the_first_selector_error_before_a_later_stat_failure() {
     let t = Tmp::new();
     let names = ["first", "second", "third", "fourth", "fifth"];
-    let mut command = named_file_pull(&t, &[]);
+    let mut command = named_file_pull(&t);
     for name in names {
         let path = t.path(&format!("src/{name}"));
         write(&path, name.as_bytes());
@@ -152,6 +156,7 @@ fn named_file_pulls_keep_the_first_selector_error_before_a_later_stat_failure() 
     let ready = t.path("registered");
     let release = t.path("continue");
     let mut child = command
+        .args(["--into", &t.s("dst")])
         .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
         .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
         .stdout(Stdio::piped())
@@ -177,7 +182,9 @@ fn named_file_pulls_validate_held_leaves_before_creating_the_destination() {
     }
     let ready = t.path("registered");
     let release = t.path("continue");
-    let mut child = named_file_pull(&t, &names)
+    let mut child = named_file_pull(&t)
+        .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+        .args(["--into", &t.s("dst")])
         .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
         .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
         .stdout(Stdio::piped())
