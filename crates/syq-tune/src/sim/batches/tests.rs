@@ -158,6 +158,17 @@ fn midpoint_keeps_odd_service_times_stalls_and_stragglers_separate() {
         plain.elapsed_us,
         s.setup_us + s.read_us + s.straggler_us + 2555
     );
+
+    // A stall shifts the first sample from 35 to 58 ms. One waiter
+    // arrives at 41 ms and another at 77 ms. Only the first counts,
+    // and the penalty applies to ordinary service alone.
+    s.stalls = vec![(25_000, 48_000)];
+    s.read_slots = 1;
+    s.setup_gap_us = 36_000;
+    assert_eq!(
+        run(&s, 1, 4, 4, None).first_us,
+        s.setup_us + 23_000 + 2 * s.read_us + s.straggler_us
+    );
 }
 
 #[test]
