@@ -34,7 +34,7 @@ impl Concurrency {
     pub fn limit(&self) -> usize {
         match &self.requests {
             Some(requests) => {
-                let limit = requests.limit();
+                let limit = requests.room();
                 limit
                     .saturating_mul(OBJECTS_PER_REQUEST)
                     .min(self.ready)

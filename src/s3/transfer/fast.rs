@@ -631,6 +631,7 @@ impl Engine {
                         .customize()
                         .config_override(crate::s3::client::without_sdk_retries())
                         .send();
+                    let send = slot.run(send);
                     let response = read_body(send, &mut waited, |elapsed| recover(done, elapsed))
                         .await?
                         .map_err(|e| {
@@ -824,7 +825,7 @@ impl Engine {
                         fragments.clear();
                         batch_size = 0;
                         output.reset();
-                        tokio::time::sleep(
+                        slot.back_off(
                             retry_delay.unwrap_or_else(|| crate::s3::retry::delay(attempt, false)),
                         )
                         .await;
