@@ -886,13 +886,16 @@ impl Policy {
                         && base > 0.0 && score >= 1.5 * base)
     }
 
-    // The first complete reading back at the original count can show that
-    // both counts slowed together. A recovery during a downward probe could
-    // then look like a win for fewer workers. Give the rate time to settle,
-    // leaving half the gap for a reduction before the next upward probe.
-    // Use the collapse threshold from early rollback, and require the
-    // two low rates to agree within 20% of the faster one.
-    fn defer_ssh_reduction(&mut self, rate: f64, full_ssh_window: impl FnOnce() -> bool) {
+    // When the failed doubling and the first full measurement after
+    // rollback both show the same sharp drop, a recovering link can
+    // make fewer workers look faster. Prefer the normal upward retry
+    // if there is enough work to wait for it and still run a full probe.
+    fn defer_ssh_reduction(
+        &mut self,
+        rate: f64,
+        sample: Duration,
+        can_wait: impl FnOnce(usize, u64) -> bool,
+    ) {
         let down = Direction::Down.index();
         let up = Direction::Up.index();
         if !self.ssh_discovery
@@ -910,14 +913,19 @@ impl Policy {
             && self.n.checked_mul(STARTUP_STEP) == Some(higher)
             && higher <= SSH_TAIL_PROBE_LIMIT
             && previous > 0.0
+            && rate > 0.0
             && previous.min(rate) >= 0.8 * previous.max(rate)
             && self.points.get(&self.n).is_some_and(|baseline| {
                 self.tick.saturating_sub(baseline.measured_at) <= EVIDENCE_MAX_AGE
                     && previous.max(rate) < 0.5 * baseline.score
             })
-            && full_ssh_window()
         {
-            self.due[down] = self.due[down].midpoint(self.due[up]);
+            let samples = (self.due[up] - self.tick) as f64 + MEASUREMENT_SAMPLES;
+            let needed = activity_for_samples(Some(rate), higher, sample, samples);
+            if can_wait(higher, needed) {
+                // Up wins a tie without moving its deadline.
+                self.due[down] = self.due[up];
+            }
         }
     }
 
@@ -1786,6 +1794,8 @@ pub trait Meter: Send + Sync {
     /// Allow a shorter first measurement on an SSH transfer only when no
     /// part of it uses TCP data sockets. Mixed routes still need an ordinary
     /// congestion window, including a TCP connection to a local receiver.
+    /// This also lets the tuner wait before trying fewer workers when a
+    /// full measurement after rollback confirms the same sharp slowdown.
     fn allows_short_ssh_sample(&self) -> bool {
         false
     }
@@ -2138,10 +2148,11 @@ pub fn run_with_interval<S: WorkSource>(
             sample,
         ) {
             if active == policy.n {
-                policy.defer_ssh_reduction(score.rate, || {
+                policy.defer_ssh_reduction(score.rate, sample, |workers, needed| {
                     score.seconds >= sample.as_secs_f64()
                         && congestion.is_none()
                         && meter.allows_short_ssh_sample()
+                        && sched.work_left_for(workers, needed, FILE_CREDIT)
                 });
                 short_ssh_probe = policy.ssh_discovery
                     && matches!(policy.state, State::Initial)

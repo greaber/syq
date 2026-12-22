@@ -335,26 +335,48 @@ fn shared_ssh_slowdown_delays_only_the_next_reduction() {
     assert_eq!([down, up], [8, 14]);
 
     policy.advance_time(SAMPLE * 8, SAMPLE);
-    for (rate, pure) in [(0.0, true), (99.0, true), (200.0, true), (125.0, false)] {
+    for (rate, pure) in [(0.0, true), (99.0, true), (157.0, true), (125.0, false)] {
         let mut unchanged = policy.clone();
-        unchanged.defer_ssh_reduction(rate, || pure);
+        unchanged.defer_ssh_reduction(rate, SAMPLE, |_, _| pure);
         measure(&mut unchanged, rate);
         assert_eq!(unchanged.active(), 6);
     }
 
-    policy.defer_ssh_reduction(100.0, || true);
+    // At either end of the agreement range the lower reading is 80%
+    // of the higher one. A later reduction must never be brought forward.
+    let mut upper = policy.clone();
+    upper.defer_ssh_reduction(156.25, SAMPLE, |_, _| true);
+    assert_eq!(upper.due, [up, up]);
+    let mut later = policy.clone();
+    later.due = [up + 1, up];
+    later.defer_ssh_reduction(100.0, SAMPLE, |_, _| unreachable!());
+    assert_eq!(later.due, [up + 1, up]);
+
+    // Six intervals to the upward retry and three for the probe, at
+    // 100 units per second over 2.5 seconds per interval.
+    let mut short = policy.clone();
+    short.defer_ssh_reduction(100.0, SAMPLE, |_, needed| 2249 >= needed);
+    measure(&mut short, 100.0);
+    assert_eq!(short.active(), 6);
+
+    policy.defer_ssh_reduction(100.0, SAMPLE, |workers, needed| {
+        assert_eq!((workers, needed), (16, 2250));
+        2250 >= needed
+    });
     measure(&mut policy, 100.0);
-    assert_eq!(policy.due, [11, up]);
+    assert_eq!(policy.due, [up, up]);
     assert_eq!(policy.active(), 8);
     for rate in [100.0, 400.0] {
         let mut copy = policy.clone();
-        for tick in 9..=11 {
+        for tick in 9..=14 {
             copy.advance_time(SAMPLE * tick, SAMPLE);
-            copy.defer_ssh_reduction(rate, || unreachable!());
+            copy.defer_ssh_reduction(rate, SAMPLE, |_, _| unreachable!());
             measure(&mut copy, rate);
-            assert_eq!(copy.due, [11, up]);
-            assert_eq!(copy.active(), if tick == 11 { 6 } else { 8 });
+            if tick < 14 {
+                assert_eq!(copy.active(), 8);
+            }
         }
+        assert!(copy.active() > 8);
     }
 }
 
@@ -372,7 +394,7 @@ fn only_a_recent_first_ssh_doubling_can_delay_a_reduction() {
         measure(&mut policy, 400.0);
         measure(&mut policy, 100.0);
         let before = policy.due;
-        policy.defer_ssh_reduction(100.0, || unreachable!());
+        policy.defer_ssh_reduction(100.0, SAMPLE, |_, _| unreachable!());
         assert_eq!(policy.due, before);
     }
 
@@ -383,7 +405,7 @@ fn only_a_recent_first_ssh_doubling_can_delay_a_reduction() {
         copy.fails[Direction::Up.index()] = failures - 1;
         measure(&mut copy, rate);
         let before = copy.due;
-        copy.defer_ssh_reduction(rate, || unreachable!());
+        copy.defer_ssh_reduction(rate, SAMPLE, |_, _| unreachable!());
         assert_eq!(copy.due, before);
     }
 
@@ -392,14 +414,11 @@ fn only_a_recent_first_ssh_doubling_can_delay_a_reduction() {
     policy.advance_time(SAMPLE * EVIDENCE_MAX_AGE as u32, SAMPLE);
     measure(&mut policy, 100.0);
     let [down, up] = policy.due;
-    for (age, expected) in [
-        (EVIDENCE_MAX_AGE, down.midpoint(up)),
-        (EVIDENCE_MAX_AGE + 1, down),
-    ] {
+    for (age, expected) in [(EVIDENCE_MAX_AGE, up), (EVIDENCE_MAX_AGE + 1, down)] {
         let mut copy = policy.clone();
         let first = copy.points[&8].measured_at;
         copy.advance_time(SAMPLE * (first + age) as u32, SAMPLE);
-        copy.defer_ssh_reduction(100.0, || true);
+        copy.defer_ssh_reduction(100.0, SAMPLE, |_, _| true);
         assert_eq!(copy.due, [expected, up]);
     }
 }
