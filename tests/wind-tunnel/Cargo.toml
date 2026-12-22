@@ -1,0 +1,29 @@
+[package]
+name = "syq-wind-tunnel"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.94"
+description = "Storage with programmable timing, and the guest that runs syq against it"
+license = "MIT"
+publish = false
+
+# Its own workspace: nothing here is part of syq's build or its identity.
+[workspace]
+
+[lib]
+name = "wind_tunnel_preload"
+path = "src/preload.rs"
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "wind-tunnel"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+
+[lints.clippy]
+# The product's restrictions on subprocesses and stderr are not for tests.
+disallowed_methods = "allow"
+disallowed_macros = "allow"

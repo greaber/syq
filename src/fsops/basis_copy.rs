@@ -56,6 +56,12 @@ pub(super) fn seed_stage(
         return Ok(());
     }
     prepare_copy()?;
+    // The donor's next data extent may follow an arbitrarily large hole.
+    // Size the private output before APFS sees a write across that gap.
+    #[cfg(target_os = "macos")]
+    if output.metadata()?.len() < len {
+        output.set_len(len)?;
+    }
     let probe = crate::sparse::reliable_extent_map(input, &metadata);
     let mut copy = DonorCopy::new(input, output);
     #[cfg(target_os = "linux")]
@@ -345,6 +351,24 @@ mod tests {
             assert_eq!(&bytes[..4096], &[7; 4096]);
             assert_eq!(&bytes[4096..], &[0; 4096]);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seeding_across_a_short_donor_hole_keeps_it_sparse_after_sync() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let path = tree.path().join("input");
+        let input = File::create(&path).unwrap();
+        let end = 2 << 20;
+        input.set_len(end + 4).unwrap();
+        input.write_all_at(b"head", 0).unwrap();
+        input.write_all_at(b"tail", end).unwrap();
+        input.sync_all().unwrap();
+        let output = File::create(tree.path().join("output")).unwrap();
+        seed(&File::open(&path).unwrap(), &output, end + 4, || Ok(())).unwrap();
+        output.sync_all().unwrap();
+        assert!(output.metadata().unwrap().blocks() * 512 < end / 4);
+        assert!(std::fs::read(tree.path().join("output")).unwrap() == std::fs::read(path).unwrap());
     }
 
     #[test]

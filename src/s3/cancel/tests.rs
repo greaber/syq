@@ -1,4 +1,5 @@
 use super::*;
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
@@ -293,13 +294,7 @@ async fn multipart_aborts_still_go_out_for_a_while_after_cancellation() {
                 .http_client(client(transport, cancellation.clone()))
                 .build(),
         );
-    let abort = |key: &'static str| {
-        sdk.abort_multipart_upload()
-            .bucket("bucket")
-            .key(key)
-            .upload_id("upload")
-            .send()
-    };
+    let abort = |key: &'static str| abort_upload(&sdk, "bucket", key, "upload");
     let cancelled = tokio::time::Instant::now();
     cancellation.cancel();
     abort("answered").await.unwrap();
@@ -341,9 +336,176 @@ async fn multipart_aborts_still_go_out_for_a_while_after_cancellation() {
     server.abort();
 }
 
+/// A service can ask for a wait before the next attempt. Cancellation ends it,
+/// and the request is not sent again. An abort still goes out when it should,
+/// but its grace ends the waits of one that is refused time and again.
+#[tokio::test(start_paused = true)]
+async fn cancellation_ends_waits_between_attempts() {
+    #[derive(Clone, Debug, Default)]
+    struct Busy(Arc<Mutex<Vec<String>>>);
+    impl HttpConnector for Busy {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let answered = self.0.clone();
+            HttpConnectorFuture::new(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let key = request.uri().split(['?', '/']).nth(3).unwrap();
+                let line = format!("{} {key}", request.method());
+                let mut answered = answered.lock().unwrap();
+                let accepted = key == "once" && answered.contains(&line);
+                let mut response = HttpResponse::new(
+                    if accepted { 204 } else { 429 }.try_into().unwrap(),
+                    aws_smithy_types::body::SdkBody::empty(),
+                );
+                response.headers_mut().insert("retry-after", "3");
+                answered.push(line);
+                Ok(response)
+            })
+        }
+    }
+    let service = Busy::default();
+    let cancellation = Arc::new(Cancellation::default());
+    let sdk =
+        crate::s3::client::throttling_tests::cancellable(service.clone(), cancellation.clone());
+    let head = sdk.head_object().bucket("bucket").key("once").send();
+    let once = abort_upload(&sdk, "bucket", "once", "upload");
+    let always = abort_upload(&sdk, "bucket", "always", "upload");
+    tokio::pin!(head, once, always);
+    let all = async { tokio::join!(&mut head, &mut once, &mut always) };
+    let waited = tokio::time::timeout(Duration::from_secs(1), all).await;
+    assert!(waited.is_err());
+
+    let cancelled = tokio::time::Instant::now();
+    cancellation.cancel();
+    assert!(head.await.is_err());
+    assert_eq!(cancelled.elapsed(), Duration::ZERO);
+    // One of the three seconds had passed.
+    let once = async {
+        assert!(once.await.is_ok());
+        assert_eq!(cancelled.elapsed().as_secs(), 2);
+    };
+    let always = async {
+        assert!(always.await.is_err());
+        let late = cancelled.elapsed().checked_sub(ABORT_GRACE).unwrap();
+        assert!(late < Duration::from_millis(5), "{late:?}");
+    };
+    tokio::join!(once, always);
+    let mut answered = service.0.lock().unwrap().clone();
+    answered.sort();
+    assert_eq!(
+        answered,
+        [
+            "DELETE always",
+            "DELETE always",
+            "DELETE once",
+            "DELETE once",
+            "HEAD once"
+        ]
+    );
+}
+
+/// The SDK retries a request whose answer breaks off. Cancellation breaks
+/// answers off as well, and ends the wait before that retry too.
+#[tokio::test(start_paused = true)]
+async fn a_request_does_not_wait_to_retry_an_answer_that_cancellation_broke_off() {
+    #[derive(Clone, Debug, Default)]
+    struct Unfinished(Arc<Mutex<usize>>);
+    impl HttpConnector for Unfinished {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            let sent = self.0.clone();
+            HttpConnectorFuture::new(async move {
+                *sent.lock().unwrap() += 1;
+                let body = http_body_util::StreamBody::new(futures_util::stream::pending::<
+                    io::Result<http_body::Frame<bytes::Bytes>>,
+                >());
+                let body = aws_smithy_types::body::SdkBody::from_body_1_x(body);
+                Ok(HttpResponse::new(200.try_into().unwrap(), body))
+            })
+        }
+    }
+    let service = Unfinished::default();
+    let cancellation = Arc::new(Cancellation::default());
+    let sdk =
+        crate::s3::client::throttling_tests::cancellable(service.clone(), cancellation.clone());
+    let complete = sdk
+        .complete_multipart_upload()
+        .bucket("bucket")
+        .key("key")
+        .upload_id("upload")
+        .send();
+    tokio::pin!(complete);
+    let waited = tokio::time::timeout(Duration::from_secs(1), &mut complete).await;
+    assert!(waited.is_err());
+    let cancelled = tokio::time::Instant::now();
+    cancellation.cancel();
+    assert!(complete.await.is_err());
+    assert_eq!(cancelled.elapsed(), Duration::ZERO);
+    assert_eq!(*service.0.lock().unwrap(), 1);
+}
+
+/// All requests wait together for credentials that expired, which an external
+/// helper may load. Cancellation does not make them ask for them again, and an
+/// abort can still use them, unless they take longer than its grace.
+#[tokio::test(start_paused = true)]
+async fn credentials_that_are_being_loaded_outlast_cancellation() {
+    use aws_credential_types::provider::{future, ProvideCredentials};
+    #[derive(Clone, Debug)]
+    struct Slow(Duration, Arc<Mutex<usize>>);
+    impl ProvideCredentials for Slow {
+        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            *self.1.lock().unwrap() += 1;
+            future::ProvideCredentials::new(async {
+                tokio::time::sleep(self.0).await;
+                Ok(aws_credential_types::Credentials::new(
+                    "test", "test", None, None, "fixture",
+                ))
+            })
+        }
+    }
+    #[derive(Clone, Debug)]
+    struct Accepts;
+    impl HttpConnector for Accepts {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            let body = aws_smithy_types::body::SdkBody::empty();
+            HttpConnectorFuture::ready(Ok(HttpResponse::new(204.try_into().unwrap(), body)))
+        }
+    }
+    for (seconds, ends) in [(8, 4), (60, ABORT_GRACE.as_secs())] {
+        let slow = Slow(Duration::from_secs(seconds), Default::default());
+        let cancellation = Arc::new(Cancellation::default());
+        let sdk = crate::s3::client::throttling_tests::cancellable(Accepts, cancellation.clone());
+        // The SDK derives its limit from the attempts and the time to connect.
+        let config = sdk
+            .config()
+            .to_builder()
+            .credentials_provider(slow.clone())
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(1))
+            .timeout_config(crate::s3::client::request_timeouts());
+        let sdk = aws_sdk_s3::Client::from_conf(config.build());
+        let heads = futures_util::future::join_all((0..4).map(|key| {
+            let head = sdk.head_object().bucket("bucket").key(key.to_string());
+            head.send()
+        }));
+        tokio::pin!(heads);
+        let waited = tokio::time::timeout(Duration::from_secs(4), &mut heads).await;
+        assert!(waited.is_err());
+
+        let cancelled = tokio::time::Instant::now();
+        cancellation.cancel();
+        let (heads, abort) = tokio::join!(heads, abort_upload(&sdk, "bucket", "key", "upload"));
+        assert_eq!(cancelled.elapsed().as_secs(), ends);
+        assert!(heads.iter().all(Result::is_err));
+        assert_eq!(abort.is_ok(), seconds == 8);
+        if abort.is_ok() {
+            assert_eq!(*slow.1.lock().unwrap(), 1);
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn response_body_times_out_when_idle_but_not_when_paced_or_trickling() {
-    use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
     use aws_smithy_types::body::SdkBody;
     use std::collections::VecDeque;
 
