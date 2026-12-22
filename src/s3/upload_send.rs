@@ -21,6 +21,9 @@ pub(super) struct Upload<'a> {
     pub outage: Option<&'a super::outage::Outage>,
     /// Shared by the parts of one upload, for `outage`.
     pub parts: Option<&'a super::outage::Parts>,
+    /// The request's slot, if it needs one. A refused request waits for its
+    /// turn to take another.
+    pub slot: Option<&'a super::tuning::Permit>,
     /// The copy's cancellation flag and the notice that sets it: a wait
     /// before the next attempt ends early once the copy is cancelled, so the
     /// copy can still abort its uploads.
@@ -31,8 +34,14 @@ impl Upload<'_> {
     /// Wait `delay` before the next attempt, or less once the copy is
     /// cancelled.
     async fn wait(&self, delay: std::time::Duration) {
+        let sleep = async {
+            match self.slot {
+                Some(slot) => slot.back_off(delay).await,
+                None => tokio::time::sleep(delay).await,
+            }
+        };
         let Some((cancelled, notice)) = self.cancel else {
-            return tokio::time::sleep(delay).await;
+            return sleep.await;
         };
         let notified = notice.notified();
         tokio::pin!(notified);
@@ -41,7 +50,7 @@ impl Upload<'_> {
             return;
         }
         tokio::select! {
-            () = tokio::time::sleep(delay) => {}
+            () = sleep => {}
             () = notified => {}
         }
     }
@@ -80,7 +89,12 @@ impl Upload<'_> {
                 .algorithm
                 .header(Algorithm::Md5, self.checksum)
                 .or_else(|| fallback.clone());
-            match send(header).await? {
+            let call = send(header);
+            let result = match self.slot {
+                Some(slot) => slot.run(call).await?,
+                None => call.await?,
+            };
+            match result {
                 Ok(output) => {
                     if let Some(parts) = self.parts {
                         parts.answered();
@@ -158,6 +172,7 @@ pub(super) mod tests {
             content_md5: flag,
             outage: Some(outage),
             parts: None,
+            slot: None,
             cancel: None,
         }
     }

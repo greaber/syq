@@ -120,6 +120,11 @@ If 8 requests in a row still fail, syq stops; rerun the command once the
 service is back. In an upload or a download, one object that the service can't
 store or read doesn't stop the others by itself, however many parts it has.
 
+When a service refuses requests because there are too many (HTTP 429 or 503),
+syq finds how many it accepts, keeps to about that many, and tries a few more
+from time to time. A fixed [request count](tuning.md#s3-copies) doesn't adapt,
+so leave it automatic for a service that does this.
+
 ### Listing large prefixes
 
 Before copying or removing a prefix, for `--prune`, and for `syq find` without

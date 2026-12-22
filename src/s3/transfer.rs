@@ -475,7 +475,7 @@ impl Engine {
             }
             None => None,
         };
-        let tuning = super::tuning::Tuning::new(&options, &args, control, outage.clone());
+        let tuning = super::tuning::Tuning::new(&options, &args, control);
         // The two services' requests count against one ceiling together.
         if let (Some(source), Some(ceiling)) = (
             &source,
@@ -563,6 +563,7 @@ impl Engine {
         part: Option<i32>,
         algorithm: Algorithm,
         checksum: Option<&'a str>,
+        slot: &'a super::tuning::Permit,
     ) -> super::upload_send::Upload<'a> {
         super::upload_send::Upload {
             key,
@@ -573,6 +574,7 @@ impl Engine {
             content_md5: &self.content_md5,
             outage: Some(&self.outage),
             parts: None,
+            slot: Some(slot),
             cancel: Some((&self.cancelled, &self.cancel_wake)),
         }
     }
@@ -1549,13 +1551,15 @@ impl Engine {
         let desired = source.metadata(None);
         let flags =
             self.args.matching_meta_flags() | source.metadata.map_or(0, |m| m.apply_flags());
-        let _slot = self.tuning.requests.acquire().await;
+        let slot = self.tuning.requests.acquire().await;
         // A metadata-only replacement may leave the ETag unchanged while
         // comparison reads the file. Preserve the current attributes.
         let refreshed;
         let current;
         let (object, head) = if refresh_head {
-            refreshed = client::head_output(&self.client, &self.options.bucket, &source.key, None)
+            let head = client::head_output(&self.client, &self.options.bucket, &source.key, None);
+            refreshed = slot
+                .run(head)
                 .await?
                 .context("destination disappeared during comparison")?;
             current = client::from_head(&source.key, &refreshed)?;
@@ -1611,9 +1615,9 @@ impl Engine {
             fields,
             self.part_size(size),
             self.copy_request_limit(size),
-        )
-        .await?;
-        drop(_slot);
+        );
+        let update = slot.run(update).await?;
+        drop(slot);
         Ok(UploadPreparation::Ready(Box::new(PreparedUpload {
             source,
             size,
@@ -1648,6 +1652,8 @@ impl Engine {
         };
         // On an upload-only role, let the first comparison discover whether it
         // can read checksums before a batch of uploads all try the same probe.
+        // It keeps its slot even if it is refused, because the others hold all
+        // the other slots while they wait for it.
         if ask_checksums && !self.first_upload_checksum_head.initialized() {
             let mut first = None;
             self.first_upload_checksum_head
@@ -1666,7 +1672,7 @@ impl Engine {
             permit.unused();
             return Ok(None);
         }
-        head().await
+        permit.run(head()).await
     }
 
     async fn reserve_upload_buffer(
@@ -2077,7 +2083,7 @@ impl Engine {
         if size <= part_size || source.kind() != ObjectKind::File {
             let checksum = checksums.first().map(String::as_str);
             let mut slot = self.tuning.requests.acquire().await;
-            self.upload_request(&source.key, None, algorithm, checksum)
+            self.upload_request(&source.key, None, algorithm, checksum, &slot)
                 .send(
                     async {
                         let body = request_payload(payload.as_ref(), &source).await?;
@@ -2220,6 +2226,7 @@ impl Engine {
                                     Some(number),
                                     algorithm,
                                     checksum,
+                                    &slot,
                                 )
                             };
                             let output = request
@@ -3207,24 +3214,20 @@ impl Engine {
         };
         let mut initial_slot = None;
         let initial = if get_first {
-            initial_slot = Some(self.tuning.requests.acquire().await);
-            Some(
-                self.client
-                    .get_object()
-                    .bucket(&self.options.bucket)
-                    .key(&job.key)
-                    .set_version_id(
-                        job.source_object
-                            .as_ref()
-                            .and_then(|object| object.version.clone()),
-                    )
-                    .set_range(
-                        (job.size > range_size).then(|| format!("bytes=0-{}", range_size - 1)),
-                    )
-                    .send()
-                    .await
-                    .map_err(client::get_error)?,
-            )
+            let slot = initial_slot.insert(self.tuning.requests.acquire().await);
+            let get = self
+                .client
+                .get_object()
+                .bucket(&self.options.bucket)
+                .key(&job.key)
+                .set_version_id(
+                    job.source_object
+                        .as_ref()
+                        .and_then(|object| object.version.clone()),
+                )
+                .set_range((job.size > range_size).then(|| format!("bytes=0-{}", range_size - 1)))
+                .send();
+            Some(slot.run(get).await.map_err(client::get_error)?)
         } else {
             None
         };
@@ -3943,8 +3946,13 @@ impl Engine {
             }
             // Fresh ranges validate the ETag, range, and total length.
             if object.version.is_none() && reused_partial {
-                let _slot = self.tuning.requests.acquire().await;
-                let final_object = client::head(&self.client, &self.options.bucket, &object.key)
+                let slot = self.tuning.requests.acquire().await;
+                let final_object = slot
+                    .run(client::head(
+                        &self.client,
+                        &self.options.bucket,
+                        &object.key,
+                    ))
                     .await?
                     .context("source disappeared during download")?;
                 if final_object.etag != object.etag || final_object.size != object.size {
@@ -4336,13 +4344,13 @@ impl Engine {
                 let mut body = match initial.take() {
                     Some(body) => body,
                     None => {
-                        self.get_pinned_body(
+                        slot.run(self.get_pinned_body(
                             object,
                             attempt,
                             &mut answered,
                             &mut retry_delay,
                             &mut unanswerable,
-                        )
+                        ))
                         .await?
                     }
                 };
@@ -4368,7 +4376,8 @@ impl Engine {
                 Err(e)
                     if attempt < self.options.retries && !unanswerable && !fast::permanent(&e) =>
                 {
-                    self.wait_unless_cancelled(
+                    self.back_off(
+                        &slot,
                         retry_delay.unwrap_or_else(|| super::retry::delay(attempt, false)),
                     )
                     .await;
@@ -4599,14 +4608,14 @@ impl Engine {
             let mut retry_delay = None;
             let mut unanswerable = false;
             let result: Result<(u64, String)> = async {
-                let mut body = self
-                    .get_pinned_body(
+                let mut body = slot
+                    .run(self.get_pinned_body(
                         object,
                         attempt,
                         &mut answered,
                         &mut retry_delay,
                         &mut unanswerable,
-                    )
+                    ))
                     .await?;
                 let mut hash = algorithm.hasher();
                 let mut n = 0u64;
@@ -4635,7 +4644,8 @@ impl Engine {
                 Err(e)
                     if attempt < self.options.retries && !unanswerable && !fast::permanent(&e) =>
                 {
-                    self.wait_unless_cancelled(
+                    self.back_off(
+                        &slot,
                         retry_delay.unwrap_or_else(|| super::retry::delay(attempt, false)),
                     )
                     .await;
@@ -5116,6 +5126,11 @@ impl Drop for PartialCleanup<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_smithy_runtime_api::client::{
+        http::{HttpConnector, HttpConnectorFuture},
+        orchestrator::{HttpRequest, HttpResponse},
+    };
+    use futures_util::FutureExt;
 
     /// An engine for `argv`, a `syq` command line, that sends nothing.
     pub(super) fn engine(argv: &[&str]) -> Engine {
@@ -5131,13 +5146,8 @@ mod tests {
         let options = args.storage.options.clone().unwrap();
         let outage = Arc::new(crate::s3::outage::Outage::default());
         // Hold the memory budget constant across test hosts.
-        let tuning = crate::s3::tuning::Tuning::with_memory(
-            &options,
-            &args,
-            Arc::default(),
-            outage.clone(),
-            || u64::MAX,
-        );
+        let tuning =
+            crate::s3::tuning::Tuning::with_memory(&options, &args, Arc::default(), || u64::MAX);
         let config = aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
             .region(aws_sdk_s3::config::Region::new("us-east-1"))
@@ -5169,6 +5179,55 @@ mod tests {
             cancel_wake: Default::default(),
             uploads: Default::default(),
         }
+    }
+
+    /// Refuses the first request, and finds nothing for the others.
+    #[derive(Debug, Clone, Default)]
+    struct RefusesFirst(Arc<std::sync::atomic::AtomicUsize>);
+    impl HttpConnector for RefusesFirst {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            let first = self.0.fetch_add(1, Relaxed) == 0;
+            HttpConnectorFuture::new(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let status = if first { 503u16 } else { 404 };
+                Ok(HttpResponse::new(
+                    status.try_into().unwrap(),
+                    aws_smithy_types::body::SdkBody::empty(),
+                ))
+            })
+        }
+    }
+
+    /// Uploads wait in their slots for the first one's checksum HEAD, so that
+    /// the request limit sees them. The first one must not need another slot
+    /// then, even if it is refused.
+    #[tokio::test(start_paused = true)]
+    async fn uploads_wait_for_a_first_checksum_head_that_is_refused() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("source");
+        std::fs::write(&path, b"selected").unwrap();
+        let mut engine = engine(&[
+            "cp",
+            path.to_str().unwrap(),
+            "--to",
+            "s3://bucket",
+            "--as",
+            "object",
+            "--resource-limits=s3-requests=4",
+        ]);
+        let service = RefusesFirst::default();
+        engine.client = client::throttling_tests::client(service.clone());
+        let heads = ["a", "b", "c", "d"].map(|key| engine.upload_head(key, true, None));
+        let heads = futures_util::future::join_all(heads);
+        tokio::pin!(heads);
+        assert!(futures_util::poll!(&mut heads).is_pending());
+        assert_eq!(service.0.load(Relaxed), 1);
+        let fifth = engine.tuning.requests.acquire().now_or_never();
+        assert!(fifth.is_none(), "the four hold their slots");
+        for head in heads.await {
+            assert!(head.unwrap().is_none());
+        }
+        assert_eq!(service.0.load(Relaxed), 5);
     }
 
     #[tokio::test]

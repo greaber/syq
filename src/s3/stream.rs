@@ -146,6 +146,7 @@ impl Session {
             // A stream is one object; a failing request already ends it.
             outage: None,
             parts: None,
+            slot: None,
             cancel: None,
         }
     }

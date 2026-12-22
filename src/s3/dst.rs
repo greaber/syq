@@ -1,4 +1,9 @@
-use super::{checksum::Algorithm, outage::Outage, tuning::Budget, upload_send::Upload};
+use super::{
+    checksum::Algorithm,
+    outage::Outage,
+    tuning::{attempted, Budget},
+    upload_send::Upload,
+};
 use crate::dst::{run, Events, Sim};
 use aws_sdk_s3::{
     error::{ErrorMetadata, SdkError},
@@ -9,7 +14,6 @@ use aws_smithy_types::body::SdkBody;
 use futures_util::FutureExt;
 use std::{
     cell::Cell,
-    future::ready,
     sync::{atomic::AtomicBool, Arc},
     task::Poll,
     time::Duration,
@@ -66,17 +70,27 @@ async fn load(sim: &mut Sim, budget: &Arc<Budget>, total: usize, stalls: bool) -
     peak
 }
 
+/// Production retry jitter is at most 20 seconds. Poll only at the next
+/// service tick, so entropy cannot select the event order.
+async fn tick(sim: &mut Sim) {
+    tokio::time::advance(Duration::from_secs(21)).await;
+    // The budget's task sees the time pass once this one yields.
+    tokio::task::yield_now().await;
+    sim.advance_to(sim.now + 21_000);
+}
+
 async fn service(sim: &mut Sim) {
     let ceiling = 8 + sim.rng.below(12) as usize;
-    let budget = Arc::new(Budget::new(None, Some(ceiling)));
+    let retries = 1 + sim.rng.below(5) as u32;
+    let budget = Arc::new(Budget::new(None, Some(ceiling)).retries(retries));
     budget.configure(ceiling, ceiling, false);
     assert_eq!(budget.capacity(), ceiling);
     let outage = Outage::default();
-    outage.slow_down(&budget);
     load(sim, &budget, 80, true).await;
 
     // All slots are occupied when the service starts refusing requests. Some
-    // have stalled. The two that answer keep their places across their retries.
+    // have stalled. The two that answer wait outside their slots to be sent
+    // again.
     let before = budget.limit();
     assert!(before >= 2);
     let mut held: Vec<_> = (0..before)
@@ -84,7 +98,7 @@ async fn service(sim: &mut Sim) {
         .collect();
     let mut lowest = before;
     for exhaust in [true, false] {
-        let retries = 1 + sim.rng.below(5) as u32;
+        let permit = held.pop().unwrap();
         let failures = if exhaust {
             retries + 1
         } else {
@@ -104,14 +118,13 @@ async fn service(sim: &mut Sim) {
             content_md5: &flag,
             outage: Some(&outage),
             parts: None,
+            slot: Some(&permit),
             cancel: None,
         };
         let mut send = std::pin::pin!(upload.send(async { unreachable!() }, |_| {
             let n = attempts.get();
             attempts.set(n + 1);
-            // Deliver the signal the client's response interceptor passes to Outage.
             let reply = if let Some(&code) = codes.get(n) {
-                outage.throttled();
                 let error =
                     PutObjectError::generic(ErrorMetadata::builder().code("SlowDown").build());
                 let response =
@@ -120,33 +133,40 @@ async fn service(sim: &mut Sim) {
             } else {
                 Ok(())
             };
-            ready(Ok(reply))
+            let status = codes.get(n).copied().unwrap_or(200);
+            async move {
+                // Deliver the signal the client's response interceptor does.
+                attempted(Some(status), Duration::ZERO);
+                Ok(reply)
+            }
         }));
-        for n in 0..=retries {
-            sim.event(format_args!(
-                "attempt {n}/{retries} status={:?}",
-                codes.get(n as usize)
-            ));
+        let (mut seen, mut ticks) = (0, 0);
+        loop {
+            // The service may accept others in the same tick, which lets the
+            // request go again at once.
             let result = futures_util::poll!(&mut send);
-            assert_eq!(attempts.get(), n as usize + 1);
+            for n in std::mem::replace(&mut seen, attempts.get())..attempts.get() {
+                sim.event(format_args!(
+                    "attempt {n}/{retries} status={:?}",
+                    codes.get(n)
+                ));
+            }
             let limit = budget.limit();
             assert!((1..=ceiling).contains(&limit));
             lowest = lowest.min(limit);
-            if n == retries || n == failures {
-                let Poll::Ready(result) = result else {
-                    panic!("retry did not terminate")
-                };
+            if let Poll::Ready(result) = result {
                 assert_eq!(result.unwrap().is_err(), exhaust);
                 break;
             }
-            assert!(result.is_pending());
-            assert!(held.len() >= limit && budget.acquire().now_or_never().is_none());
-            // Production retry jitter is at most 20 seconds. Poll only at the
-            // next service tick, so entropy cannot select the event order.
-            tokio::time::advance(Duration::from_secs(21)).await;
-            sim.advance_to(sim.now + 21_000);
+            // A new request never takes the slot of one still in flight.
+            assert!(budget.acquire().now_or_never().is_none() || held.len() < limit);
+            // The stalled requests hold every slot that is left. The refused
+            // one goes when a quiet round tries one more, ever less often.
+            ticks += 1;
+            assert!(ticks < 64 * (retries + 1), "the request waits forever");
+            tick(sim).await;
         }
-        drop(held.pop().unwrap());
+        assert_eq!(seen as u32, failures + u32::from(!exhaust));
     }
     assert!(lowest < before);
     drop(held);

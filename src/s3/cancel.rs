@@ -183,6 +183,8 @@ impl HttpConnector for Connector {
 }
 
 /// The SDK's sleeps, such as its retry backoff, for a client this cancels.
+/// A request that was refused may be sent again before or after that time,
+/// when its turn comes.
 /// After cancellation none lasts past the abort grace, so an abort that the
 /// server asks to retry later cannot hold up cancellation; its next attempt
 /// is then refused.
@@ -191,9 +193,10 @@ pub(in crate::s3) struct Sleep(pub Arc<Cancellation>);
 impl aws_sdk_s3::config::AsyncSleep for Sleep {
     fn sleep(&self, duration: Duration) -> aws_sdk_s3::config::Sleep {
         let stopped = self.0.clone().stopped(Some(ABORT_GRACE));
+        let sleep = super::tuning::back_off(duration);
         aws_sdk_s3::config::Sleep::new(async move {
             tokio::select! {
-                () = tokio::time::sleep(duration) => {}
+                () = sleep => {}
                 () = stopped => {}
             }
         })

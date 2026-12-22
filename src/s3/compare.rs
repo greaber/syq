@@ -108,15 +108,16 @@ impl Stored {
         // version. HEAD is useful only when its answer can avoid that read
         // (metadata-only checks, or objects larger than a single GET range).
         let (info, first) = if !rehash && (mode != Mode::Content || size > part_size) {
-            let _slot = s.budget.acquire().await;
-            let info = client::head_with_checksums(
+            let slot = s.budget.acquire().await;
+            let head = client::head_with_checksums(
                 &s.client,
                 &s.bucket,
                 &self.object.key,
                 ask.then_some(&s.checksum_unsupported),
-            )
-            .await?
-            .with_context(|| format!("object disappeared after listing: {:?}", self.object.key))?;
+            );
+            let info = slot.run(head).await?.with_context(|| {
+                format!("object disappeared after listing: {:?}", self.object.key)
+            })?;
             (info, None)
         } else {
             reservation = Some(reserve().await?);
@@ -215,7 +216,7 @@ impl Stored {
         let expected_range = ranged.then(|| format!("bytes {offset}-{}/{size}", offset + len - 1));
         let mut attempt = 0;
         loop {
-            let sent = s
+            let send = s
                 .client
                 .get_object()
                 .bucket(&s.bucket)
@@ -224,12 +225,12 @@ impl Stored {
                 .set_range(range.clone())
                 .customize()
                 .config_override(client::without_sdk_retries())
-                .send()
-                .await;
-            let mut reply = match sent {
+                .send();
+            let mut reply = match slot.run(send).await {
                 Ok(reply) => reply,
                 Err(error) if attempt < s.retries && super::transfer::retryable(&error) => {
-                    tokio::time::sleep(super::retry::error_delay(attempt, &error)).await;
+                    slot.back_off(super::retry::error_delay(attempt, &error))
+                        .await;
                     attempt += 1;
                     continue;
                 }
@@ -277,7 +278,7 @@ impl Stored {
             if attempt >= s.retries {
                 return Err(failure);
             }
-            tokio::time::sleep(super::retry::delay(attempt, false)).await;
+            slot.back_off(super::retry::delay(attempt, false)).await;
             attempt += 1;
         }
     }
@@ -354,8 +355,13 @@ impl Scan<'_> {
         match self.policy.selects_known(facts, selected)? {
             Some(false) => return Ok(None),
             None => {
-                let _slot = self.storage.budget.acquire().await;
-                let info = client::head(&self.storage.client, &self.storage.bucket, &o.key)
+                let slot = self.storage.budget.acquire().await;
+                let info = slot
+                    .run(client::head(
+                        &self.storage.client,
+                        &self.storage.bucket,
+                        &o.key,
+                    ))
                     .await?
                     .context("object disappeared after listing")?;
                 ensure!(
@@ -518,8 +524,7 @@ pub(crate) fn scan(
     let path = &args.native.locations[0].path;
     runtime.block_on(async {
         let outage = Arc::<super::outage::Outage>::default();
-        let budget = Arc::new(Budget::new(None, Some(64)));
-        outage.slow_down(&budget);
+        let budget = Arc::new(Budget::new(None, Some(64)).retries(options.retries));
         let (client, note, _) = client::connect_authorized(
             &mut options,
             Arc::default(),
