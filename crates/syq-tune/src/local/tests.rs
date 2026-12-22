@@ -294,11 +294,11 @@ fn defer_the_last_long_comparison_at_a_lower_worker_limit() {
 fn an_early_doubling_keeps_the_late_receipt_filter_for_delivery_scores() {
     let mut copy = Copy::new();
     copy.propose();
-    assert!(!copy.policy.filter_initial_receipts);
+    assert!(!copy.policy.exclude_initial_receipt());
     copy.activate();
-    assert!(copy.policy.filter_initial_receipts);
+    assert!(copy.policy.exclude_initial_receipt());
     assert_eq!(copy.policy.observe(100.0), 16);
-    assert!(copy.policy.filter_initial_receipts);
+    assert!(copy.policy.exclude_initial_receipt());
 }
 
 #[test]
@@ -342,7 +342,7 @@ fn publications_during_the_scan_do_not_disarm_the_receipt_filter() {
     }
     copy.propose();
     copy.activate();
-    assert!(copy.policy.filter_initial_receipts);
+    assert!(copy.policy.exclude_initial_receipt());
 }
 
 #[test]
@@ -381,6 +381,8 @@ fn a_collapse_with_few_new_receipts_checks_half_the_original_count() {
     copy.policy.activated();
     assert!(copy.policy.exclude_initial_receipt());
     assert_eq!(copy.policy.observe(0.0), 4);
+    // Both directions are due by the time the first clean score arrives.
+    copy.policy.tick = copy.policy.due[Direction::Up.index()];
     assert_eq!(copy.policy.observe(0.0), 4);
     assert_eq!(copy.policy.observe(100.0), 2);
     assert!(copy.growth.delivery_comparison(&copy.policy));
@@ -388,6 +390,22 @@ fn a_collapse_with_few_new_receipts_checks_half_the_original_count() {
     assert!(copy.policy.exclude_initial_receipt());
     assert_eq!(copy.policy.observe(50.0), 4);
     assert!(!copy.growth.delivery_comparison(&copy.policy));
+}
+
+#[test]
+fn a_recovery_wait_cannot_start_a_comparison_against_zero() {
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.activate();
+    assert_eq!(copy.window(0, 0), Some("local_read_retreat"));
+    copy.gate.set_active(4);
+    copy.policy.activated();
+    copy.policy.tick = PROBE_EVERY;
+    assert!(!copy.policy.local_discovery);
+    assert!(copy.policy.exclude_initial_receipt());
+    assert_eq!(copy.policy.observe(0.0), 4);
+    assert_eq!(copy.policy.observe(100.0), 3);
+    assert!(copy.policy.exclude_initial_receipt());
 }
 
 #[test]
@@ -423,6 +441,7 @@ fn an_opening_burst_does_not_prevent_one_retry_after_the_readers_drain() {
     copy.poll();
     assert_eq!(copy.window(10, 10), None);
     assert!(!copy.growth.preparing());
+    assert_eq!(copy.policy.observe(100.0), 2);
 }
 
 #[test]

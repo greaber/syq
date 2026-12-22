@@ -438,18 +438,18 @@ impl Growth {
                 else {
                     unreachable!()
                 };
-                let first = !self.resumed && self.confirmed.is_none() && window.outstanding <= n;
+                let at_start = self.confirmed.is_none() && window.outstanding <= n;
                 let reason = self.retreat(policy);
-                if first && (paused_or_delivered || window.participating) {
+                if at_start && !self.resumed && (paused_or_delivered || window.participating) {
                     // A pause or an opening burst can make a short trial
                     // look flat. Allow one retry if a fresh window at the
                     // original count sustains over half the opening rate.
                     self.phase = Phase::Watch {
                         threshold: base / 2.0,
                     };
-                } else if first && rate < COLLAPSE * base {
-                    // The new readers barely delivered. Once the original
-                    // count has a fresh score, check for contention below it.
+                } else if at_start && rate < COLLAPSE * base {
+                    // Few new readers delivered, or the retry also collapsed.
+                    // Check for contention below the original count.
                     policy.local_discovery = true;
                     policy.due[Direction::Down.index()] = policy.tick + 1;
                     self.delivery_target = Some(policy.n.div_ceil(2).max(policy.min));
@@ -515,7 +515,7 @@ impl Growth {
         // A pre-detection group can still be in flight even if every
         // worker published other groups during the scan. Use the actual
         // receipt markers for every early trial.
-        policy.filter_initial_receipts = true;
+        policy.local_read_trial = true;
         self.phase = Phase::Trial {
             base,
             last_progress: (now, snapshot.files.iter().map(|(r, _)| r).sum()),

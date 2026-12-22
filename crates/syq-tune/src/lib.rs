@@ -651,7 +651,9 @@ pub struct Policy {
     tick: usize,
     wall_clock: bool,
     last_observation: Option<(usize, f64)>,
-    filter_initial_receipts: bool,
+    empty_start: bool,
+    // Unlike local_discovery, this survives rollback and recovery waits.
+    local_read_trial: bool,
     // Compare each indicator against the cleanest recent window for that
     // indicator. RTT, marks and loss need not reach their minima together.
     congestion_windows: VecDeque<(usize, CongestionSignal)>,
@@ -692,7 +694,8 @@ impl Policy {
             tick: 0,
             wall_clock: false,
             last_observation: None,
-            filter_initial_receipts: false,
+            empty_start: false,
+            local_read_trial: false,
             congestion_windows: VecDeque::new(),
             last_congestion_rejection: None,
             comparisons: 0,
@@ -1163,12 +1166,12 @@ impl Policy {
     // After an early read trial rolls back, the first delivery comparison
     // can go down. It needs the same clean, positive baseline as growth.
     fn first_local_comparison(&self) -> bool {
-        self.filter_initial_receipts && self.local_discovery && self.comparisons == 0
+        self.local_read_trial && self.comparisons == 0
     }
 
     fn exclude_initial_receipt(&self) -> bool {
         self.first_local_comparison()
-            || (self.filter_initial_receipts
+            || ((self.empty_start || self.local_read_trial)
                 && matches!(
                     self.state,
                     State::Initial
@@ -1185,9 +1188,12 @@ impl Policy {
         }
         let down = self.due[Direction::Down.index()] <= self.tick && self.n > self.min;
         let up = self.due[Direction::Up.index()] <= self.tick && self.n < self.max;
-        // Up is the deterministic tie-break. It is a prior, not an invariant:
-        // a failed upward probe backs off independently, allowing down to win.
+        // The first clean score after a collapse can arrive after both
+        // deadlines. Honor the requested reduction before the usual tie-break.
         let direction = match (down, up) {
+            (true, _) if self.first_local_comparison() && self.local_discovery => {
+                Some(Direction::Down)
+            }
             (_, true) => Some(Direction::Up),
             (true, false) => Some(Direction::Down),
             (false, false) => None,
@@ -1241,7 +1247,7 @@ impl Policy {
         self.record(self.n, score);
         match self.state {
             State::Initial => {
-                self.filter_initial_receipts |= score == 0.0 && self.n < self.max;
+                self.empty_start |= score == 0.0 && self.n < self.max;
                 if score > 0.0 && !self.begin(Direction::Up, score, congestion) {
                     self.begin(Direction::Down, score, congestion);
                 }
