@@ -355,6 +355,7 @@ impl Conn for LocalConn {
             &scan_root.relative,
             selections,
             &mut capture,
+            self.batches,
             upcoming,
             warn,
         )?;

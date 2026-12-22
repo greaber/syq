@@ -3,7 +3,7 @@
 pub(crate) mod ahead;
 pub(crate) mod ordered;
 
-use self::ahead::{Contents, Directory, Found, Order, Reader, Reading};
+use self::ahead::{Contents, Directory, Found, Order, Reader, Reading, Wide};
 use crate::fsops::{
     join, require_source_leaf_identity, rooted_entry_in_directory, rooted_source_entry,
 };
@@ -89,9 +89,10 @@ const fn queued_chunks(ahead: bool) -> usize {
 }
 const DESCRIPTOR_STAT_THREADS: usize = 8;
 const DESCRIPTOR_STAT_PAR_MIN: usize = 32;
-/// How many directories a scan takes before it goes on to those in them. The
-/// order of results follows from this, and which name of a file with several
-/// is copied, so a change would show.
+/// How many directories a scan takes, or parts of large ones, before it goes
+/// on to those in them. The order of entries follows from this and from the
+/// size of a part. It decides which name of a file with several comes first,
+/// and that is the one whose destination is checked and written.
 const DIRECTORIES_TOGETHER: usize = 8;
 
 /// Build a gitignore-style matcher from `lines` (the lines of a virtual .gitignore
@@ -242,12 +243,29 @@ fn hold_descriptor_directory_for_test(_relative: &[u8], _source: bool) -> Result
     Ok(())
 }
 
+/// How chunks get from a scan's producer to its consumer, which holds batches
+/// `ahead` or not.
+fn scan_channel(batches: Batching, ahead: bool) -> (SyncSender<ScanChunk>, Receiver<ScanChunk>) {
+    mpsc::sync_channel(if batches != Batching::Normal && !ahead {
+        1
+    } else {
+        queued_chunks(ahead)
+    })
+}
+
 /// A walk of a source or destination tree, from each of the directories in
 /// `starts`.
 struct Scan {
     reading: Reading,
     batches: Batching,
     starts: Vec<(PathBytes, RootMetadata)>,
+}
+
+/// What a scan has yet to do.
+enum Work {
+    Directory(Arc<Directory>),
+    /// What is left of a large directory.
+    Rest(Box<Wide>),
 }
 
 /// The events of a scan on their way to its consumer.
@@ -342,43 +360,60 @@ impl Scan {
         let mut reader = Reader::for_scan(self.reading, self.batches);
         let starts = self.starts.into_iter();
         let mut pending: Vec<_> = starts
-            .map(|(path, seen)| reader.start(&path, seen))
+            .map(|(path, seen)| Work::Directory(reader.start(&path, seen)))
             .collect();
         pending.reverse();
         while !pending.is_empty() {
-            let next = pending.split_off(pending.len().saturating_sub(together));
-            let mut below = Vec::new();
-            for directory in next.into_iter().rev() {
-                let mut contents = Some(reader.take(&directory));
-                let mut wide = None;
-                while let Some(found) = contents {
-                    match found {
-                        Contents::Listed {
-                            entries,
-                            ignored,
-                            left_out,
-                        } => {
-                            *ignored_count += ignored;
-                            events.push_listed(entries, left_out, &mut below)?;
-                        }
-                        Contents::Wide(found) => wide = Some(found),
-                        Contents::Failed(error) => {
-                            let path = reader.path(&directory);
-                            events.push(ScanEvent::Warning(ScanWarning {
-                                message: format!(
-                                    "scan: {}: {error:#}",
-                                    String::from_utf8_lossy(&path)
-                                ),
-                                path: Some(path),
-                                error: crate::fsops::wire_error(&error),
-                            }))?;
-                        }
+            let mut next = pending.split_off(pending.len().saturating_sub(together));
+            next.reverse();
+            if self.batches == Batching::Normal {
+                for work in &mut next {
+                    match work {
+                        Work::Directory(directory) => reader.hurry(directory),
+                        Work::Rest(wide) => reader.begin_part(wide),
                     }
-                    contents = wide.as_mut().and_then(|wide| reader.take_part(wide));
                 }
             }
-            below.reverse();
-            pending.append(&mut below);
+            let (mut below, mut rest) = (Vec::new(), Vec::new());
+            for work in next {
+                let (directory, mut contents, mut wide) = match work {
+                    Work::Directory(directory) => {
+                        let contents = reader.take(&directory);
+                        (directory, Some(contents), None)
+                    }
+                    Work::Rest(mut wide) => {
+                        let contents = reader.take_part(&mut wide);
+                        (wide.directory().clone(), contents, Some(wide))
+                    }
+                };
+                if let Some(Contents::Wide(found)) = contents {
+                    contents = reader.take_part(wide.insert(found));
+                }
+                match contents {
+                    Some(Contents::Listed {
+                        entries,
+                        ignored,
+                        left_out,
+                    }) => {
+                        *ignored_count += ignored;
+                        events.push_listed(entries, left_out, &mut below)?;
+                    }
+                    Some(Contents::Failed(error)) => {
+                        let path = reader.path(&directory);
+                        events.push(ScanEvent::Warning(ScanWarning {
+                            message: format!("scan: {}: {error:#}", String::from_utf8_lossy(&path)),
+                            path: Some(path),
+                            error: crate::fsops::wire_error(&error),
+                        }))?;
+                    }
+                    Some(Contents::Wide(_)) | None => {}
+                }
+                rest.extend(wide.filter(|wide| !wide.is_done()).map(Work::Rest));
+            }
+            // What is left of large directories comes first, so that few of
+            // their names wait at once.
+            pending.extend(below.into_iter().rev().map(Work::Directory));
+            pending.extend(rest.into_iter().rev());
         }
         events.send()
     }
@@ -661,11 +696,7 @@ pub(crate) fn scan_descriptor_ahead(
     let scan_started = Instant::now();
     batch.push(root_entry);
     let mut ignored_batch = Vec::new();
-    let (tx, rx) = mpsc::sync_channel(if batches != Batching::Normal && upcoming.is_none() {
-        1
-    } else {
-        queued_chunks(upcoming.is_some())
-    });
+    let (tx, rx) = scan_channel(batches, upcoming.is_some());
     let scan = Scan {
         reading: Reading {
             root,
@@ -711,21 +742,31 @@ pub(crate) fn scan_descriptor_selected(
     scan_root: &[u8],
     selections: &[PathBytes],
     sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
+    batches: Batching,
     upcoming: Option<Upcoming<'_>>,
     warn: &mut dyn FnMut(ScanWarning),
 ) -> Result<()> {
-    let minimum = crate::fsops::parallel_minimum(root.on_network_file_system());
-    let found = crate::fsops::parallel_map_from(minimum, selections, |relative| {
+    let look_up = |relative: &PathBytes| -> Result<RootMetadata> {
         root.metadata(&RelativePath::new(&join(scan_root, relative))?)
-    });
+    };
+    let minimum = crate::fsops::parallel_minimum(root.on_network_file_system());
+    let found = crate::fsops::parallel_map_from(minimum, selections, look_up);
     let mut directories = Vec::with_capacity(selections.len());
     for (relative, metadata) in selections.iter().zip(found) {
-        let metadata = metadata?;
+        let metadata = metadata.or_else(|error| {
+            // Each lookup holds a descriptor, so together they can need more
+            // than there are.
+            if crate::resources::exhausted(&error) {
+                look_up(relative)
+            } else {
+                Err(error)
+            }
+        })?;
         if metadata.is_dir() {
             directories.push((relative.clone(), metadata));
         }
     }
-    let (tx, rx) = mpsc::sync_channel(queued_chunks(upcoming.is_some()));
+    let (tx, rx) = scan_channel(batches, upcoming.is_some());
     let scan = Scan {
         reading: Reading {
             root,
@@ -737,7 +778,7 @@ pub(crate) fn scan_descriptor_selected(
             order: Order::Nested,
             hold: Some(true),
         },
-        batches: Batching::Normal,
+        batches,
         starts: directories,
     };
     let scan_started = Instant::now();
@@ -748,7 +789,7 @@ pub(crate) fn scan_descriptor_selected(
     let mut ignored_batch = Vec::new();
     let received = receive_scan(
         &rx,
-        BATCH,
+        batches.batch(),
         scan_started,
         &mut batch,
         &mut ignored_batch,
@@ -1241,47 +1282,74 @@ mod tests {
         assert_eq!(scans[0], scans[1]);
     }
 
-    /// Every way to scan gives the same events: what a directory holds by
-    /// name, however much that is, then what the directories in it hold. All
-    /// but one take eight directories before those in them.
-    #[test]
-    fn scans_of_every_batching_agree_through_directories_of_every_width() {
-        let temp = crate::test_support::tempdir().unwrap();
-        let mut held = Vec::new();
-        let mut directories = Vec::new();
-        for index in 0..6000 {
-            let name = format!("wide/{index:04}");
-            let kept = index % 5 != 0;
-            if index % 400 == 7 {
-                fs::create_dir_all(temp.path().join(&name).join("in")).unwrap();
-                fs::write(temp.path().join(&name).join("in/file"), b"").unwrap();
-                fs::write(temp.path().join(&name).join("left.tmp"), b"").unwrap();
-                held.push((true, name.clone()));
-                directories.push(name);
-            } else {
-                let name = if kept { name } else { format!("{name}.tmp") };
-                fs::create_dir_all(temp.path().join("wide")).unwrap();
-                fs::write(temp.path().join(&name), b"").unwrap();
-                held.push((kept, name));
-            }
-        }
-        assert_eq!(directories.len(), 15);
-        let root = Arc::new(Root::open(temp.path()).unwrap());
-        for (batches, together) in [
-            (Batching::Normal, 8),
-            (Batching::Remote, 8),
-            (Batching::Compact, 8),
-            (Batching::Minimal, 1),
-        ] {
-            let mut expected = vec![(true, String::new()), (true, "wide".to_owned())];
-            expected.extend(held.iter().cloned());
-            for names in directories.chunks(together) {
+    /// What a scan gives: whether each path is kept or ignored, in order. It
+    /// takes `together` directories, or `part` names of a large one, before it
+    /// goes on to those in them, with what is left of large ones first.
+    fn events_in_order(root: &Path, together: usize, part: usize) -> Vec<(bool, String)> {
+        let list = |path: &str| {
+            let entries = fs::read_dir(root.join(path)).unwrap();
+            let mut names: Vec<_> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let mut events = vec![(true, String::new())];
+        let mut pending = vec![(String::new(), list(""))];
+        while !pending.is_empty() {
+            let next = pending.split_off(pending.len().saturating_sub(together));
+            let (mut below, mut rest) = (Vec::new(), Vec::new());
+            for (path, mut names) in next.into_iter().rev() {
+                let left = names.split_off(part.min(names.len()));
                 for name in names {
-                    expected.push((true, format!("{name}/in")));
-                    expected.push((false, format!("{name}/left.tmp")));
+                    let name = [path.as_str(), &name].join("/");
+                    let name = name.trim_start_matches('/').to_owned();
+                    let kept = !name.ends_with(".tmp");
+                    if kept && root.join(&name).is_dir() {
+                        below.push((name.clone(), list(&name)));
+                    }
+                    events.push((kept, name));
                 }
-                expected.extend(names.iter().map(|name| (true, format!("{name}/in/file"))));
+                if !left.is_empty() {
+                    rest.push((path, left));
+                }
             }
+            pending.extend(below.into_iter().rev());
+            pending.extend(rest.into_iter().rev());
+        }
+        events
+    }
+
+    /// The order of entries stays the same however directories are read. It
+    /// decides which name of a file with several is checked and written.
+    #[test]
+    fn scans_give_entries_in_the_same_order_however_they_read_directories() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let create = |path: &str, files: usize, ignored: usize| {
+            fs::create_dir_all(temp.path().join(path)).unwrap();
+            for index in 0..files {
+                let name = if index < ignored { ".tmp" } else { "" };
+                let name = format!("{path}/{index:04}{name}");
+                fs::write(temp.path().join(name), b"").unwrap();
+            }
+        };
+        // The first is large only with what is ignored in it.
+        create("a", FIRST_BATCH + 1, FIRST_BATCH);
+        create("b", 3 * FIRST_BATCH + 5, FIRST_BATCH / 2);
+        create("c", 2 * FIRST_BATCH, 0);
+        for index in 0..30 {
+            create(&format!("b/{:04}-in/deep/er", 97 * index), index, index / 3);
+            create(&format!("d/e{index}/f"), SMALL_BATCH - 15 + index, 3);
+            create(&format!("e{index}"), index % 4, 1);
+        }
+        let root = Arc::new(Root::open(temp.path()).unwrap());
+        for (batches, together, part) in [
+            (Batching::Normal, 8, FIRST_BATCH),
+            (Batching::Remote, 8, FIRST_BATCH),
+            (Batching::Compact, 8, FIRST_BATCH),
+            (Batching::Minimal, 1, SMALL_BATCH),
+        ] {
+            let expected = events_in_order(temp.path(), together, part);
             let events = std::cell::RefCell::new(Vec::new());
             let push = |kept: bool, path: PathBytes| {
                 let path = String::from_utf8(path).unwrap();

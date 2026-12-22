@@ -478,7 +478,7 @@ enum Work {
 struct Children {
     directory: Arc<Directory>,
     /// The directory, while it stays open (`RETAINED_DIRECTORIES`).
-    file: Option<std::fs::File>,
+    file: Option<Arc<std::fs::File>>,
     path: PathBytes,
     entries: std::vec::IntoIter<crate::rooted::RootDirectoryEntry>,
 }
@@ -733,7 +733,7 @@ impl<W: Sink> Walk<'_, W> {
         let entries = match contents {
             Contents::Listed { entries, .. } => entries,
             Contents::Wide(wide) => {
-                pending.push(Work::Wide(Box::new(wide)));
+                pending.push(Work::Wide(wide));
                 return Ok(());
             }
             Contents::Failed(error) => {
@@ -813,7 +813,7 @@ impl<W: Sink> Walk<'_, W> {
         &mut self,
         selection: &Selection,
         reading: &Reading,
-        file: std::fs::File,
+        file: Arc<std::fs::File>,
         mut children: Children,
         pending: &mut Vec<Work>,
     ) -> Result<()> {

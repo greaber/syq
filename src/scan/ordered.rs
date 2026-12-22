@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 struct Level {
     ready: VecDeque<(Entry, Option<Arc<Directory>>)>,
     // What is left of a wide directory.
-    rest: Option<Wide>,
+    rest: Option<Box<Wide>>,
     // Directories in this one whose own contents are still to come.
     descend: BTreeSet<ByPlace>,
 }
