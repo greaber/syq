@@ -809,6 +809,10 @@ impl Policy {
     /// deadline even when a down probe might happen first, conservatively.
     fn connection_forecast(&self) -> (usize, Option<(usize, usize)>) {
         let required = self.n.max(self.active).max(self.settled());
+        // A count in doubt is about to be confirmed or dropped, not raised.
+        if (self.remembered.as_ref()).is_some_and(|known| known.doubt.is_some()) {
+            return (required, None);
+        }
         let ticks = match self.state {
             State::Initial
             | State::Explore {
@@ -1285,7 +1289,9 @@ impl Policy {
         self.record(self.n, score);
         match self.state {
             State::Initial => {
-                self.empty_start |= score == 0.0 && self.n < self.max;
+                // A remembered count can still give way to smaller ones.
+                self.empty_start |=
+                    score == 0.0 && (self.n < self.max || self.remembered.is_some());
                 if score > 0.0 && !self.begin(Direction::Up, score, congestion) {
                     self.begin(Direction::Down, score, congestion);
                 }
@@ -2218,14 +2224,12 @@ pub fn run_with_interval<S: WorkSource>(
         ) {
             if active == policy.n {
                 let Some(rate) = policy.check_remembered(score.rate, observations.scored) else {
-                    trace.transition(
-                        &policy,
-                        if policy.n == active {
-                            "remembered_count_doubted"
-                        } else {
-                            "remembered_count_dropped"
-                        },
-                    );
+                    let reason = if policy.n == active {
+                        "remembered_count_doubted"
+                    } else {
+                        "remembered_count_dropped"
+                    };
+                    trace.decision(&policy, score.rate, reason);
                     continue;
                 };
                 let score = evidence::Score { rate, ..score };

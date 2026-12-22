@@ -308,3 +308,44 @@ fn a_history_helps_while_it_fits_and_costs_little_once_it_does_not() {
     let (time, workers) = after(&[&large], &small);
     assert!(time < 0.8 && workers == 128, "{time} with {workers}");
 }
+
+#[test]
+fn the_history_shows_why_a_remembered_count_was_dropped() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let path = tmp.path().join("history.sqlite");
+    let fast = Spec {
+        files: 8192,
+        sizes: vec![4096],
+        read_us: 115_000,
+        ..Spec::default()
+    };
+    let crowded = Spec {
+        files: 2048,
+        read_slots: 16,
+        contention_pct: 85,
+        ..fast.clone()
+    };
+    for spec in [&fast, &crowded] {
+        run(spec, 1, 0, 256, Some(&path));
+    }
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let list = |query: &str| -> Vec<String> {
+        let mut rows = db.prepare(query).unwrap();
+        let rows = rows.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let reasons = list(
+        "SELECT json_extract(data,'$.data.reason') FROM events
+         WHERE run=2 AND json_extract(data,'$.kind')='decision' ORDER BY sequence LIMIT 2",
+    );
+    assert_eq!(
+        reasons,
+        ["remembered_count_doubted", "remembered_count_dropped"]
+    );
+    // The doubt does not end the measurement of the count.
+    let segments = list(
+        "SELECT CAST(COUNT(DISTINCT segment) AS TEXT) FROM measurements
+         WHERE run=2 AND workers=128 AND usable",
+    );
+    assert_eq!(segments, ["1"]);
+}

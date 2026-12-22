@@ -551,7 +551,11 @@ fn score(p: &mut Policy, files: f64) {
 
 #[test]
 fn a_count_remembered_from_much_faster_storage_is_dropped() {
-    for start in [Policy::new(128, MIN, 256), Policy::refine(128, MIN, 256)] {
+    for start in [
+        Policy::new(128, MIN, 256),
+        Policy::refine(128, MIN, 256),
+        Policy::new(128, MIN, 128),
+    ] {
         let mut p = remembering(start);
         // Nothing arrived yet, which says nothing. Nor is one measurement
         // enough, but it puts off trying even more workers.
@@ -559,6 +563,8 @@ fn a_count_remembered_from_much_faster_storage_is_dropped() {
             score(&mut p, rate);
             assert_eq!(p.n, 128);
         }
+        // Nor is it time to connect them.
+        assert_eq!(p.connection_forecast(), (128, None));
         score(&mut p, 249.);
         assert_eq!((p.active(), p.n, p.peak, p.settled()), (128, 32, 128, 32));
         // The first files can still arrive, and must not count for 32 workers.
