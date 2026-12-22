@@ -207,7 +207,7 @@ impl Moving {
         };
         let first = *moved.first.get_or_insert(mark);
         let then = moved.trail.back(mark, span)?;
-        if rest == 0 || moved.again {
+        if rest == 0 || moved.again || pace.rate == 0.0 {
             return None;
         }
         let rate = if pace.busy {
