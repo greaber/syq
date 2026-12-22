@@ -34,10 +34,12 @@ elif args[:2] == ["pr", "view"]:
 elif args[:2] == ["run", "list"]:
     runs = json.loads((data / "runs.json").read_text()).get(option("--workflow"), [])
     print(json.dumps([run for run in runs if run["headBranch"] == option("--branch")]))
-elif args[:2] == ["run", "view"]:
-    path = data / f"jobs-{args[2]}.json"
+elif args[0] == "api" and "/actions/runs/" in args[1]:
+    run = args[1].split("/runs/")[1].split("/")[0]
+    path = data / f"jobs-{run}.json"
     if not path.exists():
-        sys.exit(f"simulated failure reading run {args[2]}")
+        sys.exit(f"simulated failure reading run {run}")
+    assert "/attempts/1/jobs" in args[1] and "--paginate" in args and "--slurp" in args
     print(path.read_text())
 elif args[:3] == ["api", "--method", "POST"]:
     fields = dict(value.split("=", 1) for value in args[5::2])
@@ -86,13 +88,13 @@ class DispatchedChecksStatusTests(unittest.TestCase):
         conclusion = ("" if status != "completed" else "cancelled" if "cancelled" in conclusions
                       else "failure" if "failure" in conclusions else "success")
         self.runs.setdefault("ci.yml", []).append({
-            "databaseId": run_id, "headBranch": branch, "headSha": "b" * 40,
+            "databaseId": run_id, "attempt": 1, "headBranch": branch, "headSha": "b" * 40,
             "createdAt": created, "status": status, "conclusion": conclusion,
             "url": f"https://example.invalid/runs/{run_id}"})
-        (self.data / f"jobs-{run_id}.json").write_text(json.dumps({"jobs": [
-            {"name": name, "conclusion": conclusion, "databaseId": run_id * 100 + index,
-             "url": f"https://example.invalid/runs/{run_id}/{name}"}
-            for index, (name, conclusion) in enumerate(jobs.items())]}))
+        (self.data / f"jobs-{run_id}.json").write_text(json.dumps([{"jobs": [
+            {"name": name, "conclusion": conclusion, "id": run_id * 100 + index,
+             "html_url": f"https://example.invalid/runs/{run_id}/{name}"}
+            for index, (name, conclusion) in enumerate(jobs.items())]}]))
 
     def post(self, *args, event=None, expected=0):
         (self.data / "prs.json").write_text(json.dumps(self.prs))
@@ -196,7 +198,7 @@ class DispatchedChecksStatusTests(unittest.TestCase):
         self.assertIn("1 resolved", gate["description"])
         # Later gate evaluations retain the resolution without changing the job.
         self.assertEqual(self.post("7")[0]["state"], "success")
-        self.assertEqual(json.loads((self.data / "jobs-80.json").read_text())["jobs"][0]
+        self.assertEqual(json.loads((self.data / "jobs-80.json").read_text())[0]["jobs"][0]
                          ["conclusion"], "failure")
         # Other failures remain blocking.
         self.dispatch(81, "2026-02-02T00:00:00Z", {"rust": "failure"})

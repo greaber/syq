@@ -33,6 +33,12 @@ path.write_text(json.dumps(pages))
 print("{}")
 FAKE_POST
     ;;
+  api:repos/*/actions/runs/*/attempts/*/jobs*)
+    attempt=${2#*/runs/}
+    attempt=${attempt%/jobs*}
+    printf '%s\\n' "$attempt" >> "$SYQ_TEST_RUNS_DIR/job-requests"
+    cat "$SYQ_TEST_RUNS_DIR/jobs-${attempt%%/*}-${attempt##*/}.json"
+    ;;
   api:repos/*/commits/*)
     if [ -f "$SYQ_TEST_RUNS_DIR/fail-status-read" ]; then
       echo 'simulated status read failure' >&2
@@ -69,10 +75,6 @@ FAKE_POST
     else
       cat "$file"
     fi
-    ;;
-  run:view)
-    printf '%s\\n' "$3" >> "$SYQ_TEST_RUNS_DIR/view-requests"
-    cat "$SYQ_TEST_RUNS_DIR/jobs-$3.json"
     ;;
   pr:view)
     printf '%s\n' "$SYQ_TEST_PR_JSON"
@@ -131,7 +133,7 @@ class BranchStatusTests(unittest.TestCase):
             self.set_run(workflow, "completed", "success")
             self.set_run(workflow, "completed", "success", "schedule")
         # The master runs above are not full-suite runs.
-        (self.runs / "jobs-1.json").write_text('{"jobs": []}')
+        (self.runs / "jobs-1-1.json").write_text('[{"jobs": []}]')
         self.pr = {
             "number": 7, "url": "https://example.invalid/pull/7", "state": "OPEN",
             "isDraft": False, "baseRefName": "master", "headRefOid": self.head,
@@ -176,11 +178,15 @@ class BranchStatusTests(unittest.TestCase):
             "url": f"https://example.invalid/runs/{run_id}"})
         (self.runs / f"{workflow}.workflow_dispatch.json").write_text(
             json.dumps(self.dispatched[workflow]))
-        (self.runs / f"jobs-{run_id}.json").write_text(json.dumps({
-            "databaseId": run_id, "attempt": attempt, "status": status, "jobs": [
-                {"name": name, "conclusion": conclusion, "databaseId": run_id * 100 + index,
-                 "url": f"https://example.invalid/runs/{run_id}/{name}"}
-                for index, (name, conclusion) in enumerate(jobs.items())]}))
+        self.set_jobs(run_id, attempt, jobs)
+
+    def set_jobs(self, run_id, attempt, jobs):
+        """Serve an attempt's jobs one per page; a rerun's jobs have new IDs."""
+        (self.runs / f"jobs-{run_id}-{attempt}.json").write_text(json.dumps([{"jobs": [
+            {"name": name, "conclusion": conclusion,
+             "id": (run_id + 1000 * (attempt - 1)) * 100 + index,
+             "html_url": f"https://example.invalid/runs/{run_id}/{name}"}]}
+            for index, (name, conclusion) in enumerate(jobs.items())]))
 
     def full_run(self, workflow, run_id, created, event="schedule", jobs=None):
         """Add a successful run on master with the given (default certified) jobs,
@@ -188,12 +194,11 @@ class BranchStatusTests(unittest.TestCase):
         path = self.runs / f"{workflow}.{event}.json"
         runs = json.loads(path.read_text()) if path.exists() else []
         path.write_text(json.dumps(runs + [{
-            "databaseId": run_id, "headSha": self.master, "createdAt": created,
+            "databaseId": run_id, "attempt": 1, "headSha": self.master, "createdAt": created,
             "status": "completed", "conclusion": "success",
             "url": f"https://example.invalid/runs/{run_id}"}]))
         jobs = jobs or {"rust": "success", "release-certification": "success"}
-        (self.runs / f"jobs-{run_id}.json").write_text(json.dumps({"jobs": [
-            {"name": name, "conclusion": conclusion} for name, conclusion in jobs.items()]}))
+        self.set_jobs(run_id, 1, jobs)
 
     def status(self, *args, pr=None, expected=0, split=False, script=STATUS):
         result = subprocess.run(
@@ -662,37 +667,41 @@ class BranchStatusTests(unittest.TestCase):
         self.assertEqual([run["databaseId"] for run in report["running"]], [63])
         self.assertEqual(report["exit_status"], 1)
 
-    def viewed_runs(self):
-        """The runs whose jobs were read from GitHub since the last call."""
-        requests = self.runs / "view-requests"
-        viewed = requests.read_text().split() if requests.exists() else []
+    def job_requests(self):
+        """The run attempts whose jobs were read from GitHub since the last call."""
+        requests = self.runs / "job-requests"
+        attempts = requests.read_text().split() if requests.exists() else []
         requests.unlink(missing_ok=True)
-        return sorted(viewed)
+        return sorted(attempts)
 
     def test_finished_jobs_are_read_from_github_once(self):
         self.dispatch("ci.yml", 65, "2026-02-01T00:00:00Z", {"s3": "failure"})
         self.dispatch("macos.yml", 66, "2026-02-02T00:00:00Z", {"macos": None},
                       status="in_progress")
         first = self.pr_checks(expected=1)
-        self.assertEqual(self.viewed_runs(), ["65", "66"])
+        self.assertEqual(self.job_requests(), ["65/attempts/1", "66/attempts/1"])
         # Another command reuses the finished run's jobs; the unfinished run is read again.
         self.assertIn("ci.yml s3 failure", self.status(pr=self.pr, expected=1))
         self.assertEqual(self.pr_checks(expected=1), first)
-        self.assertEqual(self.viewed_runs(), ["66", "66"])
-        # A rerun is a new attempt of the same run.
-        self.dispatched["ci.yml"].clear()
-        self.dispatch("ci.yml", 65, "2026-02-01T00:00:00Z", {"s3": "success"}, attempt=2)
-        self.assertIn("  passed   ci.yml s3", self.pr_checks())
-        self.assertEqual(self.viewed_runs(), ["65", "66"])
+        self.assertEqual(self.job_requests(), ["66/attempts/1"] * 2)
 
-    def test_a_rerun_started_after_the_listing_is_not_kept_as_the_old_attempt(self):
+    def test_a_rerun_replaces_kept_jobs_and_their_resolution(self):
         self.dispatch("ci.yml", 67, "2026-02-01T00:00:00Z", {"s3": "failure"})
-        jobs = self.runs / "jobs-67.json"
-        finished = jobs.read_text()
-        jobs.write_text(json.dumps({"databaseId": 67, "attempt": 2, "status": "in_progress",
-                                    "jobs": [{"name": "s3", "conclusion": None}]}))
-        self.pr_checks()
-        jobs.write_text(finished)
+        (self.runs / "statuses.json").write_text(json.dumps([[{
+            "context": "dispatched-resolution/7/6700", "state": "success",
+            "description": "Mistaken runner setup"}]]))
+        self.assertIn("  resolved ci.yml s3", self.pr_checks())
+        self.dispatched["ci.yml"].clear()
+        self.dispatch("ci.yml", 67, "2026-02-01T00:00:00Z", {"s3": "failure"}, attempt=2)
+        self.assertIn("  failed   ci.yml s3", self.pr_checks(expected=1))
+        self.assertEqual(self.job_requests(), ["67/attempts/1", "67/attempts/2"])
+
+    def test_jobs_missing_from_a_finished_run_are_read_again(self):
+        self.dispatch("ci.yml", 69, "2026-02-01T00:00:00Z", {"s3": "failure"})
+        for incomplete in ({}, {"s3": None}):
+            self.set_jobs(69, 1, incomplete)
+            self.pr_checks()
+        self.set_jobs(69, 1, {"s3": "failure"})
         self.assertIn("  failed   ci.yml s3", self.pr_checks(expected=1))
 
     def test_an_unusable_cache_does_not_change_the_report(self):

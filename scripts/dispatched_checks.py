@@ -59,36 +59,30 @@ def merged_from_branch(repository, branch):
         status=2) if not pr.get("isCrossRepository")]
 
 
-def cached_jobs_path(repository, run):
-    cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
-    return Path(cache, "syq", "run-jobs", repository,
-                f"{run.get('databaseId')}-{run.get('attempt')}.json")
-
-
 def run_jobs(repository, run):
-    """The jobs of a run's latest attempt. A finished attempt's jobs never
-    change, so each is read from GitHub once and kept for every checkout:
-    reading one takes three requests from an hourly quota that all agents on
-    the account share."""
-    if run.get("status") == "completed" and run.get("attempt"):
+    """The jobs of a listed run attempt. A finished attempt's jobs never change,
+    so they are read from GitHub once and kept for every checkout; all agents on
+    the account share one hourly request quota."""
+    run_id, attempt = run.get("databaseId"), run.get("attempt")
+    finished = run.get("status") == "completed"
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache",
+                 "syq", "run-jobs", repository, f"{run_id}-{attempt}.json")
+    if finished:
         try:
-            return json.loads(cached_jobs_path(repository, run).read_text(encoding="utf-8"))
+            return json.loads(cache.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
-    # A rerun can start after the run was listed, so file the jobs under the
-    # attempt they came from.
-    run = json_output("gh", "run", "view", str(run.get("databaseId")), "--repo", repository,
-                      "--json", "attempt,databaseId,jobs,status", status=2)
-    jobs = [{key: job.get(key) for key in ("name", "conclusion", "databaseId", "url")}
-            for job in run.get("jobs") or []]
-    if (run.get("status") == "completed" and run.get("attempt")
-            and all(job["conclusion"] for job in jobs)):
-        path = cached_jobs_path(repository, run)
-        partial = path.with_name(f"{path.name}.{os.getpid()}")
+    pages = json_output("gh", "api", f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}"
+                        "/jobs?per_page=100", "--paginate", "--slurp", status=2)
+    jobs = [{"name": job.get("name"), "conclusion": job.get("conclusion"),
+             "databaseId": job.get("id"), "url": job.get("html_url")}
+            for page in pages for job in page["jobs"]]
+    if finished and jobs and all(job["conclusion"] for job in jobs):
+        partial = cache.with_name(f"{cache.name}.{os.getpid()}")
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            cache.parent.mkdir(parents=True, exist_ok=True)
             partial.write_text(json.dumps(jobs), encoding="utf-8")
-            partial.replace(path)
+            partial.replace(cache)
         except OSError:
             pass  # The cache only saves requests.
     return jobs
