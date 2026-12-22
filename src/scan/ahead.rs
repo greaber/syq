@@ -15,7 +15,8 @@ use crate::rooted::{Listing, RelativePath, Root, RootDirectoryEntry, RootMetadat
 use crate::sys::MODE_DIRECTORY;
 use anyhow::Result;
 use ignore::gitignore::Gitignore;
-use std::collections::{BTreeMap, VecDeque};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::ops::Range;
@@ -34,6 +35,10 @@ const PATIENCE: Duration = Duration::from_micros(500);
 /// descriptors, and each wide directory read ahead holds one.
 const LOCAL_THREADS: usize = 8;
 const NETWORK_THREADS: usize = 32;
+/// With a limit of so many descriptors, it does not matter how many are open.
+/// A copy of many named directories has two for each and scans each by itself,
+/// so counting them for every scan would take longer than small ones do.
+const PLENTY: u64 = 1 << 14;
 
 /// How much to read ahead.
 #[derive(Clone, Copy)]
@@ -76,25 +81,107 @@ pub(crate) struct Reading {
     /// Give the paths of ignored entries, not only their number.
     pub report_ignored: bool,
     pub link_targets: bool,
-    /// The deepest level to read; direct children of the start are level 1.
+    /// The deepest level to read; direct children of a start are level 1.
     pub depth: Option<u32>,
-    /// A directory's place in the walk: the walk takes them in this order.
-    pub place: fn(&[u8]) -> Vec<u8>,
+    pub order: Order,
     /// Let tests hold the reading of a directory, of a source or not.
     pub hold: Option<bool>,
 }
 
-/// The place in a walk where a directory's contents follow it and siblings
-/// are in byte order. No name contains a NUL.
-pub(crate) fn nested(path: &[u8]) -> Vec<u8> {
-    let separated = |byte: &u8| if *byte == b'/' { 0 } else { *byte };
-    path.iter().map(separated).collect()
+/// The order in which a walk mostly takes directories, and threads read them.
+#[derive(Clone, Copy)]
+pub(crate) enum Order {
+    /// What is in a directory follows it, and siblings are in byte order.
+    Nested,
+    /// By the bytes of whole paths: "a-" comes between "a" and "a/b".
+    ByPath,
 }
 
-/// An entry, or the path of one that could not be inspected, beneath the
-/// start. A directory the walk enters comes with its metadata, so that the
-/// walk enters no other.
-pub(crate) type Found = Result<(Entry, Option<Box<RootMetadata>>), (PathBytes, anyhow::Error)>;
+/// The number of a directory's start precedes its path in its place.
+const START: usize = size_of::<u32>();
+
+impl Order {
+    /// The bytes by which the directory at `path` beneath a start is sorted.
+    fn place(self, start: &[u8], path: &[u8]) -> Vec<u8> {
+        let mut place = Vec::with_capacity(START + path.len() + 1);
+        place.extend_from_slice(start);
+        match self {
+            // No name contains a NUL.
+            Self::Nested => place.extend(path.iter().map(|&b| if b == b'/' { 0 } else { b })),
+            Self::ByPath => {
+                place.extend_from_slice(path);
+                place.push(b'/');
+            }
+        }
+        place
+    }
+
+    fn path(self, place: &[u8]) -> PathBytes {
+        let path = &place[START..];
+        match self {
+            Self::Nested => path
+                .iter()
+                .map(|&b| if b == 0 { b'/' } else { b })
+                .collect(),
+            Self::ByPath => path[..path.len() - 1].to_vec(),
+        }
+    }
+}
+
+/// A directory seen in another, or one that a walk starts from. The walk and
+/// the threads share it.
+pub(crate) struct Directory {
+    /// Where it comes in the walk, which also tells its path (`Order`).
+    place: Vec<u8>,
+    /// Its metadata, so that no other is entered in its place.
+    seen: RootMetadata,
+    level: u32,
+}
+
+impl Directory {
+    /// How many levels this is below its start.
+    pub fn level(&self) -> u32 {
+        self.level
+    }
+
+    /// Whether what this holds comes before `path` in `Order::ByPath`.
+    pub fn comes_before(&self, path: &[u8]) -> bool {
+        &self.place[START..] < path
+    }
+}
+
+/// A directory as a key, sorted by its place.
+pub(super) struct ByPlace(pub Arc<Directory>);
+
+impl Borrow<[u8]> for ByPlace {
+    fn borrow(&self) -> &[u8] {
+        &self.0.place
+    }
+}
+
+impl Ord for ByPlace {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.place.cmp(&other.0.place)
+    }
+}
+
+impl PartialOrd for ByPlace {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for ByPlace {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for ByPlace {}
+
+/// An entry, or the path of one that could not be inspected, beneath the base
+/// of the reading. One that the walk enters comes with its directory.
+pub(crate) type Found = Result<(Entry, Option<Arc<Directory>>), (PathBytes, anyhow::Error)>;
 
 pub(crate) enum Contents {
     /// Entries by name, apart from ignored ones, in pieces as threads
@@ -114,7 +201,7 @@ pub(crate) enum Contents {
 /// A directory with too many names to inspect them all at once. It holds no
 /// descriptor once the walk has it: such directories can be nested.
 pub(crate) struct Wide {
-    directory: Directory,
+    directory: Arc<Directory>,
     /// What a thread has read of it, until the walk reads the rest.
     listing: Option<Listing>,
     /// The names not inspected yet, sorted, each once.
@@ -124,8 +211,8 @@ pub(crate) struct Wide {
 }
 
 impl Wide {
-    pub fn path(&self) -> &[u8] {
-        &self.directory.path
+    pub fn directory(&self) -> &Arc<Directory> {
+        &self.directory
     }
 
     fn set_names(&mut self, names: Vec<RootDirectoryEntry>) {
@@ -148,11 +235,33 @@ impl Wide {
     }
 }
 
+/// Names in a directory that are left after what its listing shows to be
+/// ignored is taken out.
+struct Names {
+    kept: Vec<RootDirectoryEntry>,
+    ignored: u64,
+    left_out: Vec<PathBytes>,
+}
+
 impl Reading {
-    /// Open the directory at `path`, which must be the one the walk saw.
-    pub fn open(&self, path: &[u8], expected: &RootMetadata) -> Result<File> {
-        let path = RelativePath::new(&join(&self.base, path))?;
-        self.root.open_directory_verified(&path, *expected)
+    /// The start with that number, at `path` beneath `base`.
+    pub fn start(&self, number: u32, path: &[u8], seen: RootMetadata) -> Arc<Directory> {
+        Arc::new(Directory {
+            place: self.order.place(&number.to_be_bytes(), path),
+            seen,
+            level: 0,
+        })
+    }
+
+    /// The path of a directory beneath `base`.
+    pub fn path(&self, directory: &Directory) -> PathBytes {
+        self.order.path(&directory.place)
+    }
+
+    /// Open a directory, which must be the one that was seen.
+    pub fn open(&self, directory: &Directory) -> Result<File> {
+        let path = RelativePath::new(&join(&self.base, &self.path(directory)))?;
+        self.root.open_directory_verified(&path, directory.seen)
     }
 
     fn starts_on_network(&self) -> bool {
@@ -166,37 +275,30 @@ impl Reading {
         })
     }
 
-    /// Whether the walk enters the directories in one on `level`.
-    fn enters(&self, level: u32) -> bool {
-        self.depth.is_none_or(|most| level + 1 < most)
-    }
-
-    /// Inspect `names` in `directory` on `level`, whose path beneath the
-    /// start is `parent`.
+    /// Inspect `names` in `directory`, which is open as `file` and has `path`.
     pub fn entries(
         &self,
-        directory: &File,
-        (parent, level): (&[u8], u32),
+        file: &File,
+        (directory, path): (&Directory, &[u8]),
         names: &[RootDirectoryEntry],
         parallel: bool,
     ) -> Vec<Found> {
-        inspect_descriptor_entries(
-            &self.root,
-            directory,
-            parent,
-            names,
-            parallel,
-            self.link_targets,
-        )
-        .into_iter()
-        .map(|(path, found)| match found {
-            Ok((entry, seen)) => {
-                let enters = entry.kind == Kind::Dir && self.enters(level);
-                Ok((entry, enters.then(|| Box::new(seen))))
-            }
-            Err(error) => Err((path, error)),
-        })
-        .collect()
+        let start = &directory.place[..START];
+        let level = directory.level + 1;
+        let enters = self.depth.is_none_or(|most| level < most);
+        inspect_descriptor_entries(&self.root, file, path, names, parallel, self.link_targets)
+            .into_iter()
+            .map(|(path, found)| match found {
+                Ok((entry, seen)) => {
+                    let below = (enters && entry.kind == Kind::Dir).then(|| {
+                        let place = self.order.place(start, &path);
+                        Arc::new(Directory { place, seen, level })
+                    });
+                    Ok((entry, below))
+                }
+                Err(error) => Err((path, error)),
+            })
+            .collect()
     }
 
     /// Remove names in the directory at `parent` that the patterns leave out,
@@ -224,6 +326,16 @@ impl Reading {
         left_out
     }
 
+    fn sift(&self, parent: &[u8], mut names: Vec<RootDirectoryEntry>) -> Names {
+        let listed = names.len();
+        let left_out = self.drop_ignored(parent, &mut names);
+        Names {
+            ignored: (listed - names.len()) as u64,
+            kept: names,
+            left_out,
+        }
+    }
+
     /// Whether the patterns leave out `entry`, listed as `name`, where the
     /// listing did not tell or it has changed since.
     pub fn ignores_found(&self, name: &RootDirectoryEntry, entry: &Entry) -> bool {
@@ -242,22 +354,13 @@ impl Reading {
     }
 }
 
-#[derive(Clone)]
-struct Directory {
-    path: PathBytes,
-    /// What the walk saw of it.
-    expected: Box<RootMetadata>,
-    level: u32,
-}
-
 /// Names in one directory that several threads may inspect.
 struct Open {
-    place: Vec<u8>,
-    directory: Directory,
-    file: Arc<File>,
+    directory: Arc<Directory>,
+    path: PathBytes,
+    file: File,
     names: Vec<RootDirectoryEntry>,
     ignored: u64,
-    left_out: Vec<PathBytes>,
     inspected: Mutex<Inspected>,
 }
 
@@ -266,34 +369,36 @@ struct Open {
 struct Inspected {
     shares: BTreeMap<usize, Vec<Found>>,
     names: usize,
+    left_out: Vec<PathBytes>,
 }
 
 enum Job {
-    Read(Vec<u8>, Directory),
+    /// Read a directory, which the walk may need now.
+    Read(Arc<Directory>, bool),
     /// Inspect a share of the names.
     Inspect(Arc<Open>, Range<usize>),
 }
 
 /// What a job came to.
 enum Done {
-    /// The contents of the directory at a place, and those to read next.
-    Contents(Vec<u8>, Contents, Vec<(Vec<u8>, Directory)>),
+    /// The contents of a directory, and those to read next.
+    Contents(Arc<Directory>, Contents, Vec<Arc<Directory>>),
     /// Shares of names for several threads to inspect.
     Open(Arc<Open>, Vec<Range<usize>>),
     /// Some of a directory's names, while others are being inspected.
     Share,
     /// Nothing, for want of descriptors or memory that others may hold.
-    Short(Vec<u8>, anyhow::Error),
+    Short(Arc<Directory>, anyhow::Error),
 }
 
 struct State {
     extent: Extent,
-    /// Directories found and not yet read, by their place in the walk.
-    wanted: BTreeMap<Vec<u8>, Directory>,
+    /// Directories found and not yet read, while threads may read them.
+    wanted: BTreeSet<ByPlace>,
     /// Shares of the names in directories already opened.
     shares: VecDeque<(Arc<Open>, Range<usize>)>,
     /// Directories the walk has not taken, `None` while they are read.
-    read: BTreeMap<Vec<u8>, Option<Contents>>,
+    read: BTreeMap<ByPlace, Option<Contents>>,
     /// Entries in `read`, and how many directories there are still being read.
     held: usize,
     underway: usize,
@@ -305,8 +410,13 @@ struct State {
     threads: usize,
     idle: usize,
     called: usize,
+    /// More descriptors than this have to be free for the threads that
+    /// network storage keeps busy. `None` once it is known how many are.
+    unasked: Option<u64>,
+    /// There can be that many threads, if this is network storage.
+    may_be_network: bool,
     /// The directory the walk waits for while a thread reads it.
-    awaited: Option<Vec<u8>>,
+    awaited: Option<Arc<Directory>>,
     /// The walk waits until the threads have ended.
     stopping: bool,
     closed: bool,
@@ -320,10 +430,10 @@ struct Ahead {
     work: Condvar,
     /// The walk can go on, or inspect names.
     arrived: Condvar,
-    /// There may be more threads if the storage is a network's.
-    unasked: AtomicBool,
-    /// There are no threads, but the stat pool opens nothing.
-    pooled: bool,
+    /// There are to be no threads, so the walk divides no work. The stat pool
+    /// may still help it, since that opens nothing.
+    alone: AtomicBool,
+    pool: bool,
     /// How many nanoseconds looking a name up took lately, and a whole job.
     pace: AtomicU64,
     job_pace: AtomicU64,
@@ -345,6 +455,7 @@ pub(crate) struct Reader {
     ahead: Arc<Ahead>,
     /// What is left of `PATIENCE`.
     patience: Duration,
+    starts: u32,
 }
 
 impl Drop for Reader {
@@ -363,76 +474,53 @@ impl Drop for Reader {
 
 impl Reader {
     pub fn new(reading: Reading) -> Self {
-        Self::with_free(reading, 1000)
-    }
-
-    /// `new`, which starts many threads on network storage if there are at
-    /// least so many descriptors free.
-    fn with_free(reading: Reading, enough: u64) -> Self {
-        // Leave most descriptors to others, as to a second walk or to the
-        // reading of attributes.
-        let limit = crate::fsops::nofile_limits().map_or(u64::MAX, |limits| limits.rlim_cur);
-        let open = crate::fsops::listed_open_descriptor_count(limit).or_else(|| {
-            // Without a list, take the lowest free one as their number.
-            let start = RelativePath::new(b"").ok()?;
-            let next = reading.root.open_directory(&start).ok()?;
-            usize::try_from(next.as_raw_fd()).ok()
-        });
-        let free = open.map_or(0, |open| limit.saturating_sub(open as u64));
-        let threads = if free < 200 { 0 } else { LOCAL_THREADS };
-        let reader = Self::with(reading, threads, PATIENCE, EXTENT);
-        reader.ahead.unasked.store(free >= enough, Relaxed);
-        reader
+        Self::with(reading, LOCAL_THREADS, PATIENCE, EXTENT, true).asking(1000)
     }
 
     /// A reader for a copy's scan, which hands on entries in such batches.
     pub fn for_scan(reading: Reading, batches: Batching) -> Self {
-        // The copy's workers need descriptors too.
-        const ENOUGH: u64 = 4000;
+        // Those besides `Normal` are for when memory is short.
+        let short = |size| Extent {
+            held: size,
+            wide: size,
+            part: size,
+            trims: true,
+        };
         match batches {
-            Batching::Normal => Self::with_free(reading, ENOUGH),
+            Batching::Normal => {
+                // The copy's workers need descriptors too.
+                Self::with(reading, LOCAL_THREADS, PATIENCE, EXTENT, true).asking(4000)
+            }
             Batching::Remote | Batching::Compact => {
-                let mut reader = Self::with_free(reading, ENOUGH);
-                // These are for when memory is short.
-                reader.shrink(Extent {
-                    held: PART,
-                    wide: PART,
-                    part: PART,
-                    trims: true,
-                });
-                reader
+                let extent = short(PART);
+                // Many threads would hold more than that by themselves.
+                Self::with(reading, LOCAL_THREADS, PATIENCE, extent, true).asking(u64::MAX)
             }
-            Batching::Minimal => {
-                let extent = Extent {
-                    held: 0,
-                    wide: super::SMALL_BATCH,
-                    part: super::SMALL_BATCH,
-                    trims: true,
-                };
-                let mut reader = Self::with(reading, 0, Duration::MAX, extent);
-                let ahead = Arc::get_mut(&mut reader.ahead).expect("no thread has started");
-                ahead.pooled = false;
-                reader
-            }
+            Batching::Minimal => Self::with(reading, 0, PATIENCE, short(super::SMALL_BATCH), false),
         }
     }
 
-    /// Change how much to read ahead before anything is.
-    fn shrink(&mut self, extent: Extent) {
-        let ahead = Arc::get_mut(&mut self.ahead).expect("no thread has started");
-        ahead.extent = extent;
-        let state = ahead.state.get_mut().expect("nothing has panicked");
-        state.extent = extent;
-        state.usual = extent.held / 8;
+    /// Before the first thread starts, ask how many descriptors are free, and
+    /// have many threads on network storage only if there are more than
+    /// `enough`.
+    fn asking(self, enough: u64) -> Self {
+        self.ahead.lock().unasked = Some(enough);
+        self
     }
 
-    fn with(reading: Reading, most_threads: usize, patience: Duration, extent: Extent) -> Self {
+    fn with(
+        reading: Reading,
+        most_threads: usize,
+        patience: Duration,
+        extent: Extent,
+        pool: bool,
+    ) -> Self {
         let ahead = Ahead {
             reading,
             extent,
             state: Mutex::new(State {
                 extent,
-                wanted: BTreeMap::new(),
+                wanted: BTreeSet::new(),
                 shares: VecDeque::new(),
                 read: BTreeMap::new(),
                 held: 0,
@@ -443,36 +531,45 @@ impl Reader {
                 threads: 0,
                 idle: 0,
                 called: 0,
+                unasked: None,
+                may_be_network: false,
                 awaited: None,
                 stopping: false,
                 closed: false,
             }),
             work: Condvar::new(),
             arrived: Condvar::new(),
-            unasked: AtomicBool::new(false),
-            pooled: most_threads == 0,
+            alone: AtomicBool::new(most_threads == 0),
+            pool,
             pace: AtomicU64::new(0),
             job_pace: AtomicU64::new(0),
         };
         Self {
             ahead: Arc::new(ahead),
             patience,
+            starts: 0,
         }
     }
 
-    /// The contents of the directory at `path`, which is on level `level`.
-    /// `expected` is its metadata as the walk saw it. The walk takes each
-    /// directory once, in the order of their places.
-    pub fn take(&mut self, path: &[u8], expected: &RootMetadata, level: u32) -> Contents {
-        let directory = Directory {
-            path: path.to_vec(),
-            expected: Box::new(*expected),
-            level,
-        };
-        let place = (self.ahead.reading.place)(path);
+    /// Start the walk at `path` beneath the base of the reading, or also
+    /// there. The walk takes its starts in the order they are given.
+    pub fn start(&mut self, path: &[u8], seen: RootMetadata) -> Arc<Directory> {
+        let start = self.ahead.reading.start(self.starts, path, seen);
+        self.starts += 1;
+        self.ahead.lock().want([start.clone()]);
+        start
+    }
+
+    pub fn path(&self, directory: &Directory) -> PathBytes {
+        self.ahead.reading.path(directory)
+    }
+
+    /// The contents of a directory. The walk takes each once, mostly in the
+    /// order of the reading.
+    pub fn take(&mut self, directory: &Arc<Directory>) -> Contents {
         let ahead = self.ahead.clone();
         let result = self.with_descriptors(|reader| {
-            let mut contents = reader.wait_for(&place, Some(&directory));
+            let mut contents = reader.wait_for(directory);
             if let Contents::Wide(wide) = &mut contents {
                 if let Some(listing) = wide.listing.take() {
                     let started = Instant::now();
@@ -504,19 +601,15 @@ impl Reader {
         })
     }
 
-    /// What `take` gives for the start if it holds `names`.
+    /// What `take` gives for a start if it holds `names`.
     #[cfg(test)]
     pub(super) fn take_names(&self, names: Vec<RootDirectoryEntry>) -> Contents {
-        let start = RelativePath::new(b"").unwrap();
-        let root = &self.ahead.reading.root;
-        let directory = Directory {
-            path: Vec::new(),
-            expected: Box::new(root.metadata(&start).unwrap()),
-            level: 0,
-        };
-        let file = root.open_directory(&start).unwrap();
-        let done = self.ahead.share_out(Vec::new(), directory, file, names);
-        let Done::Contents(_, contents, _) = done else {
+        let reading = &self.ahead.reading;
+        let path = RelativePath::new(b"").unwrap();
+        let start = reading.start(0, b"", reading.root.metadata(&path).unwrap());
+        let file = reading.open(&start).unwrap();
+        let names = reading.sift(b"", names);
+        let Done::Contents(_, contents, _) = self.ahead.share_out(start, file, names) else {
             panic!("the names are shared with threads");
         };
         contents
@@ -529,28 +622,32 @@ impl Reader {
         if part.is_empty() {
             return None;
         }
-        let directory = &wide.directory;
         let ahead = self.ahead.clone();
-        let open = || ahead.reading.open(&directory.path, &directory.expected);
-        let file = match self.with_descriptors(|_| open()) {
+        let directory = wide.directory.clone();
+        let names = ahead.reading.sift(&ahead.reading.path(&directory), part);
+        if names.kept.is_empty() {
+            return Some(Contents::Listed {
+                entries: Vec::new(),
+                ignored: names.ignored,
+                left_out: names.left_out,
+            });
+        }
+        let file = match self.with_descriptors(|_| ahead.reading.open(&directory)) {
             Ok(file) => file,
             Err(error) => {
                 wide.set_names(Vec::new());
                 return Some(Contents::Failed(error));
             }
         };
-        let place = (self.ahead.reading.place)(&directory.path);
-        self.ahead.lock().begin(place.clone());
-        let done = self
-            .ahead
-            .share_out(place.clone(), directory.clone(), file, part);
-        self.settle(done);
-        Some(self.wait_for(&place, None))
+        ahead.lock().begin(&directory);
+        self.settle(ahead.share_out(directory.clone(), file, names));
+        Some(self.wait_for(&directory))
     }
 
-    /// Take the contents of the directory at `place` once they are there. The
-    /// walk reads `directory` itself if no thread has started on it.
-    fn wait_for(&mut self, place: &[u8], directory: Option<&Directory>) -> Contents {
+    /// Take the contents of a directory once they are there. The walk reads
+    /// it itself if no thread has started on it.
+    fn wait_for(&mut self, directory: &Arc<Directory>) -> Contents {
+        let place = directory.place.as_slice();
         loop {
             let mut state = self.ahead.lock();
             let job = match state.read.get_mut(place) {
@@ -576,12 +673,12 @@ impl Reader {
                 }
                 None => {
                     state.wanted.remove(place);
-                    let directory = directory.expect("a part is being read").clone();
-                    Some(state.start(place.to_vec(), directory))
+                    state.begin(directory);
+                    Some(Job::Read(directory.clone(), true))
                 }
             };
             let Some(job) = job else {
-                state.awaited = Some(place.to_vec());
+                state.awaited = Some(directory.clone());
                 let mut state = self.ahead.arrived.wait(state).unwrap();
                 state.awaited = None;
                 continue;
@@ -596,7 +693,9 @@ impl Reader {
         let started = Instant::now();
         let done = match self.ahead.run(job) {
             // Tell the walk. A thread would leave the directory to it.
-            Done::Short(place, error) => Done::Contents(place, Contents::Failed(error), Vec::new()),
+            Done::Short(directory, error) => {
+                Done::Contents(directory, Contents::Failed(error), Vec::new())
+            }
             done => done,
         };
         self.patience = self.patience.saturating_sub(started.elapsed());
@@ -612,8 +711,7 @@ impl Reader {
     fn stop_threads(&mut self) {
         let ahead = self.ahead.clone();
         let mut state = ahead.lock();
-        state.most_threads = 0;
-        ahead.work.notify_all();
+        ahead.end_threads(&mut state);
         loop {
             if let Some(share) = state.take_share() {
                 drop(state);
@@ -641,25 +739,33 @@ impl State {
         Some(Job::Inspect(open, names))
     }
 
-    fn begin(&mut self, place: Vec<u8>) {
-        self.read.insert(place, None);
+    /// Have threads read these directories, if there may be any.
+    fn want(&mut self, directories: impl IntoIterator<Item = Arc<Directory>>) {
+        if self.most_threads > 0 {
+            self.wanted.extend(directories.into_iter().map(ByPlace));
+        }
+    }
+
+    fn begin(&mut self, directory: &Arc<Directory>) {
+        self.read.insert(ByPlace(directory.clone()), None);
         self.underway += 1;
     }
 
-    fn start(&mut self, place: Vec<u8>, directory: Directory) -> Job {
-        self.begin(place.clone());
-        Job::Read(place, directory)
-    }
-
-    fn keep(&mut self, place: Vec<u8>, contents: Contents) {
+    fn keep(&mut self, directory: &Directory, contents: Contents) {
         // Threads can fail on the same directory. The first tells the walk.
-        if let Some(read @ None) = self.read.get_mut(&place) {
+        if let Some(read @ None) = self.read.get_mut(directory.place.as_slice()) {
             let entries = contents.held(&self.extent);
             *read = Some(contents);
             self.held += entries;
             self.underway -= 1;
             self.usual = (self.usual + entries).div_ceil(2);
         }
+    }
+
+    /// Whether the walk waits for this directory.
+    fn awaits(&self, directory: &Directory) -> bool {
+        let awaited = self.awaited.as_ref();
+        awaited.is_some_and(|awaited| awaited.place == directory.place)
     }
 
     /// Entries in `read` once every directory there has been read.
@@ -671,11 +777,11 @@ impl State {
     fn free(&self) -> usize {
         // What comes later in the walk must not keep threads from what comes
         // sooner.
-        let first = self.wanted.first_key_value();
+        let first = self.wanted.first();
         let last = self.read.last_key_value();
         let sooner = first
             .zip(last)
-            .is_some_and(|((first, _), (last, _))| first < last);
+            .is_some_and(|(first, (last, _))| first < last);
         let most = self.extent.held << usize::from(sooner);
         most.saturating_sub(self.expected())
     }
@@ -702,8 +808,9 @@ impl State {
             if self.room() == 0 {
                 return None;
             }
-            let (place, directory) = self.wanted.pop_first()?;
-            Some(self.start(place, directory))
+            let ByPlace(directory) = self.wanted.pop_first()?;
+            self.begin(&directory);
+            Some(Job::Read(directory, false))
         })
     }
 
@@ -783,6 +890,14 @@ impl Ahead {
         }
     }
 
+    /// Have the threads end. The walk reads the rest.
+    fn end_threads(&self, state: &mut State) {
+        state.most_threads = 0;
+        state.wanted.clear();
+        self.alone.store(true, Relaxed);
+        self.work.notify_all();
+    }
+
     /// Keep what a job came to, and take a `next` one. This wakes the walk if
     /// it waited for that, calls threads for the jobs there are, and may
     /// `start` threads that are missing.
@@ -798,10 +913,10 @@ impl Ahead {
         }
         let mut arrived = false;
         match done {
-            Done::Contents(place, contents, found) => {
-                arrived = state.awaited.as_ref() == Some(&place);
-                state.keep(place, contents);
-                state.wanted.extend(found);
+            Done::Contents(directory, contents, found) => {
+                arrived = state.awaits(&directory);
+                state.keep(&directory, contents);
+                state.want(found);
             }
             Done::Open(open, shares) => {
                 // The walk can help.
@@ -810,26 +925,51 @@ impl Ahead {
                 state.shares.extend(shares);
             }
             Done::Share => {}
-            Done::Short(place, _) => {
-                arrived = state.awaited.as_ref() == Some(&place);
-                state.read.remove(&place);
+            Done::Short(directory, _) => {
+                arrived = state.awaits(&directory);
+                state.read.remove(directory.place.as_slice());
                 state.underway -= 1;
-                state.most_threads = 0;
-                self.work.notify_all();
+                self.end_threads(&mut state);
             }
         }
         let job = next(&mut state);
-        let jobs = state.shares.len() + state.room();
+        // How many jobs there are, and threads they would keep busy.
+        let demand = |state: &State| {
+            let jobs = state.shares.len() + state.room();
+            let time = jobs as u64 * self.job_pace.load(Relaxed);
+            let worth = time / SHARE.as_nanos() as u64;
+            (jobs, usize::try_from(worth).unwrap_or(usize::MAX))
+        };
+        let (mut jobs, mut worth) = demand(&state);
+        if start && jobs.min(worth) > 0 {
+            if let Some(enough) = state.unasked.take() {
+                // Counting them can take longer than reading a small tree, so
+                // do it only now that threads would start. There are none yet
+                // that could need the lock.
+                drop(state);
+                let free = self.free_descriptors();
+                state = self.lock();
+                state.may_be_network = free > enough;
+                // Leave most to others, as to a second walk or to the reading
+                // of attributes.
+                if free < 200 {
+                    self.end_threads(&mut state);
+                }
+                (jobs, worth) = demand(&state);
+            }
+        }
         let called = state.call(jobs);
         let missing = state.most_threads.saturating_sub(state.threads);
-        let time = jobs as u64 * self.job_pace.load(Relaxed);
-        let worth = usize::try_from(time / SHARE.as_nanos() as u64).unwrap_or(usize::MAX);
         let started = if start {
             (jobs - called).min(missing).min(worth)
         } else {
             0
         };
         state.threads += started;
+        // Asking can take as long as reading a directory, so do it only when
+        // there is work for more threads. The next to come here starts them.
+        let ask = start && state.may_be_network && jobs.min(worth) > called + started;
+        state.may_be_network &= !ask;
         drop(state);
         if arrived {
             self.arrived.notify_one();
@@ -844,15 +984,15 @@ impl Ahead {
                 // The walk and the threads there are read everything.
                 let mut state = self.lock();
                 state.threads -= started - index;
+                state.may_be_network = false;
                 state.most_threads = state.most_threads.min(state.threads);
-                self.unasked.store(false, Relaxed);
-                break;
+                if state.most_threads == 0 {
+                    self.end_threads(&mut state);
+                }
+                return job;
             }
         }
-        // Asking can take as long as reading a directory, so do it only when
-        // there is work for more threads. The next to come here starts them.
-        let lack = start && jobs.min(worth) > called + started;
-        if lack && self.unasked.swap(false, Relaxed) && self.reading.starts_on_network() {
+        if ask && self.reading.starts_on_network() {
             let mut state = self.lock();
             if state.most_threads > 0 {
                 state.most_threads = NETWORK_THREADS;
@@ -861,69 +1001,86 @@ impl Ahead {
         job
     }
 
+    /// How many descriptors can still be opened, or more if that is plenty.
+    fn free_descriptors(&self) -> u64 {
+        let limit = crate::fsops::nofile_limits().map_or(u64::MAX, |limits| limits.rlim_cur);
+        if limit >= PLENTY {
+            return limit;
+        }
+        let open = crate::fsops::listed_open_descriptor_count(limit).or_else(|| {
+            // Without a list, take the lowest free one as their number.
+            let start = RelativePath::new(b"").ok()?;
+            let next = self.reading.root.open_directory(&start).ok()?;
+            usize::try_from(next.as_raw_fd()).ok()
+        });
+        open.map_or(0, |open| limit.saturating_sub(open as u64))
+    }
+
     fn run(&self, job: Job) -> Done {
-        let place = match &job {
-            Job::Read(place, _) => place.clone(),
-            Job::Inspect(open, _) => open.place.clone(),
+        let directory = match &job {
+            Job::Read(directory, _) => directory.clone(),
+            Job::Inspect(open, _) => open.directory.clone(),
         };
         let started = Instant::now();
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
-            Job::Read(place, directory) => self.read(place, directory),
+            Job::Read(directory, now) => self.read(directory, now),
             Job::Inspect(open, names) => Ok(self.inspect_share(&open, names)),
         }));
         keep_pace(&self.job_pace, started.elapsed().as_nanos() as u64);
         // The walk waits for the directory, so it must get an answer.
         match done.unwrap_or_else(|_| Err(anyhow::anyhow!("reading the directory panicked"))) {
             Ok(done) => done,
-            Err(error) if crate::resources::exhausted(&error) => Done::Short(place, error),
-            Err(error) => Done::Contents(place, Contents::Failed(error), Vec::new()),
+            Err(error) if crate::resources::exhausted(&error) => Done::Short(directory, error),
+            Err(error) => Done::Contents(directory, Contents::Failed(error), Vec::new()),
         }
     }
 
-    fn read(&self, place: Vec<u8>, directory: Directory) -> Result<Done> {
+    /// Read a directory. What the walk needs `now` comes in parts if it has
+    /// more names than two parts, so that the first are there soon.
+    fn read(&self, directory: Arc<Directory>, now: bool) -> Result<Done> {
         let root = &self.reading.root;
+        let path = self.reading.path(&directory);
         if let Some(source) = self.reading.hold {
-            super::hold_descriptor_directory_for_test(&directory.path, source)?;
+            super::hold_descriptor_directory_for_test(&path, source)?;
         }
-        let file = self.reading.open(&directory.path, &directory.expected)?;
+        #[cfg(test)]
+        assert!(!path.ends_with(b"/panics"), "a test asks for this");
+        let file = self.reading.open(&directory)?;
         let listing = root.start_listing(&file, self.extent.wide)?;
-        if listing.is_finished() && listing.count() <= 2 * self.extent.wide {
+        let Extent { part, wide, .. } = self.extent;
+        let most = if now { 2 * part } else { 2 * wide };
+        if listing.is_finished() && listing.count() <= most {
             let names = sorted_directory_entries(root.finish_listing(listing)?);
-            return Ok(self.share_out(place, directory, file, names));
+            let names = self.reading.sift(&path, names);
+            return Ok(self.share_out(directory, file, names));
         }
         let wide = Wide {
-            directory,
+            directory: directory.clone(),
             listing: Some(listing),
             names: Vec::new().into_iter(),
             room: 0,
         };
-        Ok(Done::Contents(place, Contents::Wide(wide), Vec::new()))
+        Ok(Done::Contents(directory, Contents::Wide(wide), Vec::new()))
     }
 
     /// Divide `names` in `directory` between threads, or inspect them here
     /// when that takes less time.
-    fn share_out(
-        &self,
-        place: Vec<u8>,
-        directory: Directory,
-        file: File,
-        mut names: Vec<RootDirectoryEntry>,
-    ) -> Done {
-        let listed = names.len();
-        let left_out = self.reading.drop_ignored(&directory.path, &mut names);
+    fn share_out(&self, directory: Arc<Directory>, file: File, names: Names) -> Done {
         let open = Open {
-            place,
+            path: self.reading.path(&directory),
             directory,
-            file: Arc::new(file),
-            ignored: (listed - names.len()) as u64,
-            left_out,
-            names,
+            file,
+            names: names.kept,
+            ignored: names.ignored,
             inspected: Mutex::default(),
         };
         let count = open.names.len();
-        let mut inspected = Inspected::default();
+        let mut inspected = Inspected {
+            left_out: names.left_out,
+            ..Inspected::default()
+        };
         // Until it is known how long a lookup takes, do a few here.
-        if self.pace.load(Relaxed) == 0 && !self.pooled {
+        if self.pace.load(Relaxed) == 0 && !self.alone.load(Relaxed) {
             let lookups = (0..count).filter(|name| self.lookups(&open, *name..name + 1) > 0);
             inspected.names = lookups.take(SAMPLE).last().map_or(0, |last| last + 1);
             for names in pieces(0..inspected.names, PIECE) {
@@ -935,9 +1092,11 @@ impl Ahead {
         let (here, share) = self.division(&open, rest.clone());
         let shares = pieces(rest, share);
         if here {
-            let mut entries: Vec<_> = inspected.shares.into_values().collect();
-            entries.extend(shares.map(|names| self.inspect(&open, names)));
-            return self.finish(&open, entries);
+            for names in shares {
+                let first = names.start;
+                inspected.shares.insert(first, self.inspect(&open, names));
+            }
+            return self.finish(&open, inspected);
         }
         let shares = shares.collect();
         *open.inspected.lock().unwrap() = inspected;
@@ -955,7 +1114,7 @@ impl Ahead {
     fn division(&self, open: &Open, names: Range<usize>) -> (bool, usize) {
         let time = self.lookups(open, names.clone()) as u64 * self.pace.load(Relaxed);
         let shares = time.div_ceil(SHARE.as_nanos() as u64) as usize;
-        if self.pooled || shares <= 1 || names.len() <= 1 {
+        if self.alone.load(Relaxed) || shares <= 1 || names.len() <= 1 {
             return (true, PIECE);
         }
         (false, names.len().div_ceil(shares).clamp(1, PIECE))
@@ -970,35 +1129,37 @@ impl Ahead {
         if inspected.names < open.names.len() {
             return Done::Share;
         }
-        let shares = std::mem::take(&mut inspected.shares);
-        drop(inspected);
-        self.finish(open, shares.into_values().collect())
+        let inspected = std::mem::take(&mut *inspected);
+        self.finish(open, inspected)
     }
 
     fn inspect(&self, open: &Open, names: Range<usize>) -> Vec<Found> {
         let lookups = self.lookups(open, names.clone()) as u64;
         let started = Instant::now();
-        let directory = (&*open.directory.path, open.directory.level);
+        let directory = (&*open.directory, &*open.path);
+        let parallel = self.pool && self.alone.load(Relaxed);
         let found = self
             .reading
-            .entries(&open.file, directory, &open.names[names], self.pooled);
+            .entries(&open.file, directory, &open.names[names], parallel);
         if let Some(each) = (started.elapsed().as_nanos() as u64).checked_div(lookups) {
             keep_pace(&self.pace, each);
         }
         found
     }
 
-    /// Drop what turned out to be ignored among the `entries` of a directory,
+    /// Drop what turned out to be ignored among the entries of a directory,
     /// and want the directories.
-    fn finish(&self, open: &Open, mut entries: Vec<Vec<Found>>) -> Done {
+    fn finish(&self, open: &Open, inspected: Inspected) -> Done {
         let mut ignored = open.ignored;
-        let mut left_out = open.left_out.clone();
+        let mut left_out = inspected.left_out;
+        let listed = left_out.len();
+        let mut entries: Vec<_> = inspected.shares.into_values().collect();
         let mut directories = Vec::new();
         let mut names = open.names.iter();
         for share in &mut entries {
             share.retain(|found| {
                 let name = names.next().expect("each name was inspected");
-                let Ok((entry, seen)) = found else {
+                let Ok((entry, below)) = found else {
                     return true;
                 };
                 if self.reading.ignores_found(name, entry) {
@@ -1008,14 +1169,7 @@ impl Ahead {
                     }
                     return false;
                 }
-                if let Some(seen) = seen {
-                    let directory = Directory {
-                        path: entry.path.clone(),
-                        expected: seen.clone(),
-                        level: open.directory.level + 1,
-                    };
-                    directories.push(((self.reading.place)(&entry.path), directory));
-                }
+                directories.extend(below.clone());
                 true
             });
             share.shrink_to_fit();
@@ -1023,13 +1177,15 @@ impl Ahead {
         // Only what is left counts for `State::held`.
         entries.retain(|share| !share.is_empty());
         entries.shrink_to_fit();
-        left_out.sort_unstable();
+        if left_out.len() > listed {
+            left_out.sort_unstable();
+        }
         let contents = Contents::Listed {
             entries,
             ignored,
             left_out,
         };
-        Done::Contents(open.place.clone(), contents, directories)
+        Done::Contents(open.directory.clone(), contents, directories)
     }
 }
 
@@ -1047,14 +1203,9 @@ mod tests {
 
     /// A reader that starts threads however fast the storage is.
     fn reader_with(reading: Reading, threads: usize, patience: Duration, extent: Extent) -> Reader {
-        let reader = Reader::with(reading, threads, patience, extent);
+        let reader = Reader::with(reading, threads, patience, extent, true);
         reader.ahead.job_pace.store(1 << 40, Relaxed);
         reader
-    }
-
-    /// The order of `diff`: by the bytes of whole paths.
-    fn by_path(path: &[u8]) -> Vec<u8> {
-        [path, b"/"].concat()
     }
 
     fn reading(root: &Path) -> Reading {
@@ -1065,22 +1216,25 @@ mod tests {
             report_ignored: false,
             link_targets: true,
             depth: None,
-            place: nested,
+            order: Order::Nested,
             hold: None,
         }
     }
 
-    impl Reading {
-        fn seen(&self, path: &[u8]) -> RootMetadata {
-            let path = RelativePath::new(path).unwrap();
-            self.root.metadata(&path).unwrap()
+    impl Reader {
+        /// A walk's start at `path`, as that is now.
+        fn start_at(&mut self, path: &str) -> Arc<Directory> {
+            let seen = RelativePath::new(path.as_bytes()).unwrap();
+            let seen = self.ahead.reading.root.metadata(&seen).unwrap();
+            self.start(path.as_bytes(), seen)
         }
 
-        fn directory(&self, path: &[u8]) -> Directory {
-            Directory {
-                path: path.to_vec(),
-                expected: Box::new(self.seen(path)),
-                level: 1,
+        /// The entries of a directory that is not wide.
+        fn entries(&mut self, directory: &Arc<Directory>) -> Vec<Found> {
+            match self.take(directory) {
+                Contents::Listed { entries, .. } => all(entries),
+                Contents::Wide(_) => panic!("the directory is wide"),
+                Contents::Failed(error) => panic!("{error:#}"),
             }
         }
     }
@@ -1119,6 +1273,12 @@ mod tests {
         entries.into_iter().flatten().collect()
     }
 
+    /// The directories in `entries`.
+    fn below(entries: Vec<Found>) -> Vec<Arc<Directory>> {
+        let found = entries.into_iter().map(Result::unwrap);
+        found.filter_map(|(_, directory)| directory).collect()
+    }
+
     /// What the threads have read when all of them have found no more to do.
     fn once_idle(reader: &Reader) -> MutexGuard<'_, State> {
         let started = Instant::now();
@@ -1144,42 +1304,46 @@ mod tests {
         patience: Duration,
         extent: Extent,
     ) -> Vec<String> {
-        let (place, depth) = (reading.place, reading.depth);
-        let start = (Vec::new(), Box::new(reading.seen(b"")), 0);
+        let depth = reading.depth;
         let mut reader = reader_with(reading, threads, patience, extent);
         let mut lines = Vec::new();
-        let mut next = BTreeMap::from([(place(b""), start)]);
-        while let Some((_, (path, expected, level))) = next.pop_first() {
+        let mut next = BTreeSet::from([ByPlace(reader.start_at(""))]);
+        while let Some(ByPlace(directory)) = next.pop_first() {
+            let path = reader.path(&directory);
             let shown = String::from_utf8_lossy(&path).into_owned();
-            let mut taken = Some(reader.take(&path, &expected, level));
+            let mut taken = Some(reader.take(&directory));
             let mut wide = None;
+            let mut listed = [0; 2];
             while let Some(contents) = taken {
                 match contents {
                     Contents::Listed {
                         entries, ignored, ..
                     } => {
-                        let entries = all(entries);
-                        lines.push(format!("{shown}: {} and {ignored}", entries.len()));
-                        for found in entries {
-                            let (entry, seen) = found.unwrap();
+                        for found in entries.into_iter().flatten() {
+                            let (entry, below) = found.unwrap();
                             let shown = String::from_utf8_lossy(&entry.path);
                             lines.push(format!("{shown} {:?}", entry.kind));
-                            let enters = depth.is_none_or(|most| level + 1 < most);
-                            assert_eq!(seen.is_some(), entry.kind == Kind::Dir && enters);
-                            if let Some(seen) = seen {
-                                next.insert(place(&entry.path), (entry.path, seen, level + 1));
+                            let level = directory.level() + 1;
+                            let enters = depth.is_none_or(|most| level < most);
+                            assert_eq!(below.is_some(), entry.kind == Kind::Dir && enters);
+                            if let Some(below) = below {
+                                assert_eq!(below.level(), level);
+                                assert_eq!(reader.path(&below), entry.path);
+                                next.insert(ByPlace(below));
                             }
+                            listed[0] += 1;
                         }
+                        listed[1] += ignored;
                     }
                     Contents::Wide(found) => {
-                        assert_eq!(found.path(), path);
-                        lines.push(format!("{shown}: wide"));
+                        assert!(Arc::ptr_eq(found.directory(), &directory));
                         wide = Some(found);
                     }
                     Contents::Failed(error) => lines.push(format!("{shown}: {error:#}")),
                 }
                 taken = wide.as_mut().and_then(|wide| reader.take_part(wide));
             }
+            lines.push(format!("{shown}: {} and {}", listed[0], listed[1]));
         }
         lines
     }
@@ -1190,17 +1354,17 @@ mod tests {
         tree(directory.path());
         let ignore = super::super::build_ignore(&["e3".into(), "*/f1*".into()]).unwrap();
         let ignore = ignore.map(Arc::new);
-        for place in [nested, by_path as fn(&[u8]) -> Vec<u8>] {
+        for order in [Order::Nested, Order::ByPath] {
             let ignore = ignore.clone();
             for (ignore, depth) in [(None, None), (ignore.clone(), None), (ignore, Some(3))] {
                 let reading = || Reading {
-                    place,
+                    order,
                     ignore: ignore.clone(),
                     depth,
                     ..reading(directory.path())
                 };
                 let alone = walked(reading(), 0, Duration::MAX);
-                assert!(alone.iter().any(|line| line == "wide: wide"));
+                assert!(alone.contains(&format!("wide: {} and 0", 2 * WIDE)));
                 let deep = alone
                     .iter()
                     .any(|line| line == "wide/8007/below: 0 and 0" || line.contains("deep-8/x "));
@@ -1216,6 +1380,59 @@ mod tests {
     }
 
     #[test]
+    fn a_place_tells_the_path_and_keeps_starts_apart() {
+        for (order, sorted) in [
+            (Order::Nested, ["a", "a/b", "a/b/c", "a-", "a-/b"]),
+            (Order::ByPath, ["a-", "a-/b", "a", "a/b", "a/b/c"]),
+        ] {
+            let place = |start: u32, path: &str| {
+                let place = order.place(&start.to_be_bytes(), path.as_bytes());
+                assert_eq!(order.path(&place), path.as_bytes());
+                place
+            };
+            assert!(sorted.map(|path| place(0, path)).is_sorted());
+            assert!(place(255, "") < place(255, "z"));
+            assert!(place(255, "z") < place(256, ""));
+        }
+    }
+
+    /// Threads read the starts that come next, and what is in them.
+    #[test]
+    fn every_start_is_read_ahead_in_turn() {
+        let directory = crate::test_support::tempdir().unwrap();
+        // They come in the order given, not in that of their names.
+        let starts: Vec<_> = (0..300).rev().map(|index| format!("s{index}/in")).collect();
+        for (index, start) in starts.iter().enumerate() {
+            let below = directory.path().join(start).join("below");
+            fs::create_dir_all(&below).unwrap();
+            for file in 0..index % 5 {
+                fs::write(below.join(format!("f{file}")), b"").unwrap();
+            }
+        }
+        for threads in [0, 4] {
+            let mut reader = reader(reading(directory.path()), threads, Duration::ZERO);
+            let begun: Vec<_> = starts.iter().map(|path| reader.start_at(path)).collect();
+            assert!(begun.is_sorted_by(|a, b| a.place < b.place));
+            // Nothing is kept for threads that there will not be.
+            let wanted = reader.ahead.lock().wanted.len();
+            assert_eq!(wanted, if threads > 0 { starts.len() } else { 0 });
+            for (index, start) in begun.iter().enumerate() {
+                let [below] = below(reader.entries(start)).try_into().ok().unwrap();
+                let path = format!("{}/below", starts[index]);
+                assert_eq!(reader.path(&below), path.as_bytes());
+                if index == 0 && threads > 0 {
+                    // The rest of the starts, and one directory in each.
+                    let state = once_idle(&reader);
+                    assert_eq!(state.read.len(), 2 * starts.len() - 1);
+                }
+                assert_eq!(reader.entries(&below).len(), index % 5);
+            }
+            let state = reader.ahead.lock();
+            assert_eq!((state.read.len(), state.held), (0, 0));
+        }
+    }
+
+    #[test]
     fn names_keep_their_order_while_their_memory_shrinks() {
         let directory = crate::test_support::tempdir().unwrap();
         for batches in [
@@ -1224,36 +1441,38 @@ mod tests {
             Batching::Remote,
             Batching::Normal,
         ] {
-            let reading = reading(directory.path());
+            let mut reader = Reader::for_scan(reading(directory.path()), batches);
             let mut wide = Wide {
-                directory: reading.directory(b""),
+                directory: reader.start_at(""),
                 listing: None,
                 names: Vec::new().into_iter(),
                 room: 0,
             };
-            let extent = Reader::for_scan(reading, batches).ahead.extent;
+            let extent = reader.ahead.extent;
             let count = 4 * super::super::BATCH + 1;
             let name = |index: usize| format!("name-{index:08}").into_bytes();
+            let kind = Some(crate::sys::MODE_REGULAR);
             let names = (0..count).rev().map(name);
-            let names = names.map(|name| RootDirectoryEntry::from_name(name, None));
+            let names = names.map(|name| RootDirectoryEntry::from_name(name, kind));
             wide.set_names(sorted_directory_entries(names.collect()));
             let (mut next, mut shrinks) = (0, 0);
             while next < count {
                 let before = wide.room;
                 let part = wide.next_names(&extent);
                 if wide.room < before {
-                    assert!(wide.room <= before / 2);
+                    assert!(wide.names.len() <= before / 2);
                     shrinks += 1;
                 }
                 assert_eq!(part.len(), extent.part.min(count - next));
                 for entry in part {
                     assert_eq!(entry.name, name(next));
+                    assert_eq!(entry.file_type, kind);
                     next += 1;
                 }
+                assert_eq!(wide.names.len(), count - next);
             }
             assert!(wide.next_names(&extent).is_empty());
-            // Half of that is small enough.
-            assert_eq!(shrinks, u32::from(batches != Batching::Normal));
+            assert_eq!(shrinks > 0, batches != Batching::Normal);
         }
     }
 
@@ -1262,17 +1481,9 @@ mod tests {
         let directory = crate::test_support::tempdir().unwrap();
         tree(directory.path());
         for threads in [0, 5] {
-            let reading = reading(directory.path());
-            let start = reading.seen(b"wide");
-            let below = |path: &[u8]| {
-                let path = RelativePath::new(path).unwrap();
-                Root::open(directory.path())
-                    .unwrap()
-                    .metadata(&path)
-                    .unwrap()
-            };
-            let mut reader = reader(reading, threads, Duration::ZERO);
-            let Contents::Wide(mut wide) = reader.take(b"wide", &start, 1) else {
+            let mut reader = reader(reading(directory.path()), threads, Duration::ZERO);
+            let start = reader.start_at("wide");
+            let Contents::Wide(mut wide) = reader.take(&start) else {
                 panic!("the directory is not wide");
             };
             // It holds no descriptor.
@@ -1294,11 +1505,9 @@ mod tests {
                 for (name, found) in part.iter().zip(entries) {
                     let expected = [b"wide/", name.name.as_slice()].concat();
                     match found {
-                        Ok((entry, _)) => {
+                        Ok((entry, below)) => {
                             assert_eq!(entry.path, expected);
-                            if entry.kind == Kind::Dir {
-                                directories.push(entry.path);
-                            }
+                            directories.extend(below);
                         }
                         Err((path, _)) => {
                             assert_eq!(path, expected);
@@ -1314,14 +1523,11 @@ mod tests {
                     assert_eq!(state.read.len(), 2 * directories.len());
                     assert!(state.read.values().all(Option::is_some));
                 }
-                for path in directories {
-                    for (path, held) in [(path.clone(), 1), (join(&path, b"below"), 0)] {
-                        let Contents::Listed { entries, .. } = reader.take(&path, &below(&path), 2)
-                        else {
-                            panic!("the directory was not read");
-                        };
-                        assert_eq!(all(entries).len(), held);
-                    }
+                for directory in directories {
+                    let held = below(reader.entries(&directory));
+                    assert_eq!(held.len(), 1);
+                    assert!(reader.path(&held[0]).ends_with(b"/below"));
+                    assert!(reader.entries(&held[0]).is_empty());
                 }
             }
             assert_eq!(found_below, (2 * WIDE).div_ceil(100));
@@ -1329,41 +1535,63 @@ mod tests {
         }
     }
 
+    /// The walk gets the first entries of a directory it waits for without
+    /// the rest, while threads read as much of one as they may ahead.
+    #[test]
+    fn a_directory_the_walk_needs_comes_in_smaller_parts() {
+        let directory = crate::test_support::tempdir().unwrap();
+        for (name, files) in [("a", 0), ("b", 2 * PART + 1), ("c", 2 * PART)] {
+            fs::create_dir(directory.path().join(name)).unwrap();
+            for file in 0..files {
+                fs::write(directory.path().join(format!("{name}/{file}")), b"").unwrap();
+            }
+        }
+        let mut alone = reader(reading(directory.path()), 0, Duration::MAX);
+        let [b, c] = ["b", "c"].map(|name| alone.start_at(name));
+        let Contents::Wide(mut wide) = alone.take(&b) else {
+            panic!("the walk did not get a part");
+        };
+        for held in [PART, PART, 1] {
+            let part = alone.take_part(&mut wide).unwrap();
+            assert_eq!(part.held(&EXTENT), held + 1);
+        }
+        assert!(alone.take_part(&mut wide).is_none());
+        assert_eq!(alone.entries(&c).len(), 2 * PART);
+
+        let mut helped = reader(reading(directory.path()), 2, Duration::ZERO);
+        let start = helped.start_at("");
+        let found = below(helped.entries(&start));
+        drop(once_idle(&helped));
+        assert_eq!(helped.entries(&found[1]).len(), 2 * PART + 1);
+    }
+
     /// Threads stop reading ahead of a walk that does not go on.
     #[test]
     fn what_is_read_ahead_is_bounded() {
         let directory = crate::test_support::tempdir().unwrap();
-        let directories: Vec<_> = (0..HELD / 8).map(|index| format!("d{index:05}")).collect();
-        for name in &directories {
-            let below = directory.path().join(name);
+        let count = HELD / 8;
+        for index in 0..count {
+            let below = directory.path().join(format!("d{index:05}"));
             fs::create_dir(&below).unwrap();
             for file in 0..15 {
                 fs::write(below.join(format!("f{file}")), b"").unwrap();
             }
         }
-        let reading = reading(directory.path());
-        let seen: Vec<_> = directories
-            .iter()
-            .map(|name| reading.seen(name.as_bytes()))
-            .collect();
         let threads = 4;
-        let start = reading.seen(b"");
-        let mut reader = reader(reading, threads, Duration::ZERO);
-        let taken = reader.take(b"", &start, 0);
-        assert_eq!(taken.held(&EXTENT), directories.len() + 1);
+        let mut reader = reader(reading(directory.path()), threads, Duration::ZERO);
+        let start = reader.start_at("");
+        let directories = below(reader.entries(&start));
+        assert_eq!(directories.len(), count);
         let state = once_idle(&reader);
         // They stop at the most, or found it reached while the start was
         // there as well.
         let most = HELD + 16 * threads;
-        assert!(state.held <= most && state.held + directories.len() >= HELD);
+        assert!(state.held <= most && state.held + count >= HELD);
         assert!(!state.wanted.is_empty());
         let before = state.read.len();
         drop(state);
-        for (index, name) in directories.iter().enumerate() {
-            assert_eq!(
-                reader.take(name.as_bytes(), &seen[index], 1).held(&EXTENT),
-                16
-            );
+        for (index, directory) in directories.iter().enumerate() {
+            assert_eq!(reader.take(directory).held(&EXTENT), 16);
             // They go on once the walk has taken half of that.
             let taken = index + 1;
             if taken == before / 2 + 8 {
@@ -1382,57 +1610,69 @@ mod tests {
             fs::create_dir_all(directory.path().join(path)).unwrap();
         }
         let extent = Extent { wide: 3, ..EXTENT };
-        let reading = reading(directory.path());
-        let [start, wide] = [b"".as_slice(), b"wide"].map(|path| reading.seen(path));
-        let mut reader = reader_with(reading, 3, Duration::ZERO, extent);
-        assert_eq!(reader.take(b"", &start, 0).held(&extent), 3);
+        let mut reader = reader_with(reading(directory.path()), 3, Duration::ZERO, extent);
+        let start = reader.start_at("");
+        let [a, wide] = below(reader.entries(&start)).try_into().ok().unwrap();
         let state = once_idle(&reader);
-        let held = |path: &[u8]| state.read[path].as_ref().unwrap().held(&extent);
+        let held = |directory: &Directory| {
+            let contents = &state.read[directory.place.as_slice()];
+            contents.as_ref().unwrap().held(&extent)
+        };
         // A listing holds a descriptor however few names it has read.
-        assert_eq!([held(b"a"), held(b"wide")], [2, extent.wide]);
-        assert_eq!(state.held, held(b"a") + held(b"a\0below") + extent.wide);
+        assert_eq!([held(&a), held(&wide)], [2, extent.wide]);
+        // The directory in "a" is there as well.
+        assert_eq!(state.held, 2 + extent.wide + 1);
         drop(state);
         reader.stop_threads();
         let state = reader.ahead.lock();
         assert_eq!((state.threads, state.underway, state.held), (0, 0, 3));
-        assert!(!state.read.contains_key(b"wide".as_slice()));
+        assert!(!state.read.contains_key(wide.place.as_slice()));
         drop(state);
         // The walk reads the rest itself.
-        let Contents::Wide(mut found) = reader.take(b"wide", &wide, 1) else {
+        let Contents::Wide(mut found) = reader.take(&wide) else {
             panic!("the directory is not wide");
         };
         assert_eq!(reader.take_part(&mut found).unwrap().held(&extent), 5);
         assert!(reader.take_part(&mut found).is_none());
-        assert_eq!(reader.ahead.lock().threads, 0);
+        let state = reader.ahead.lock();
+        assert_eq!((state.threads, state.wanted.len()), (0, 0));
     }
 
     #[test]
     fn the_budget_favors_what_comes_sooner_and_counts_each_directory_once() {
         let directory = crate::test_support::tempdir().unwrap();
-        let reading = reading(directory.path());
-        let any = reading.directory(b"");
-        let reader = reader(reading, 4, Duration::ZERO);
+        let mut reader = reader(reading(directory.path()), 4, Duration::ZERO);
+        let start = reader.start_at("");
+        let at = |path: &[u8]| {
+            Arc::new(Directory {
+                place: Order::Nested.place(&[0; START], path),
+                seen: start.seen,
+                level: 1,
+            })
+        };
+        let [b, m, z] = [b"b", b"m", b"z"].map(|path| at(path));
         let mut state = reader.ahead.lock();
+        state.wanted.clear();
         // Too much is held, but that comes later in the walk than "b".
-        state.begin(b"m".to_vec());
+        state.begin(&m);
         state.held = HELD;
-        state.wanted.insert(b"z".to_vec(), any.clone());
+        state.want([z]);
         assert_eq!(state.room(), 0);
-        state.wanted.insert(b"b".to_vec(), any);
+        state.want([b]);
         assert!(state.room() > 0);
         state.held = 2 * HELD;
         assert_eq!(state.room(), 0);
         // Two threads that fail on one directory give one answer.
         let failed = || Contents::Failed(anyhow::anyhow!("twice"));
         state.held = 0;
-        state.keep(b"m".to_vec(), failed());
-        state.keep(b"m".to_vec(), failed());
+        state.keep(&m, failed());
+        state.keep(&m, failed());
         assert_eq!((state.underway, state.held), (0, 1));
         assert!(matches!(
-            state.read.remove(b"m".as_slice()),
+            state.read.remove(m.place.as_slice()),
             Some(Some(Contents::Failed(_)))
         ));
-        state.keep(b"m".to_vec(), failed());
+        state.keep(&m, failed());
         assert!(state.read.is_empty());
         assert_eq!((state.underway, state.held), (0, 1));
     }
@@ -1449,20 +1689,19 @@ mod tests {
             fs::write(directory.path().join("d").join(&names[index + 2]), b"").unwrap();
         }
         let ignore = super::super::build_ignore(&["*.tmp".into()]).unwrap();
-        for depth in [None, Some(2)] {
+        for depth in [None, Some(1)] {
             let reading = Reading {
                 depth,
                 ignore: ignore.clone().map(Arc::new),
                 ..reading(directory.path())
             };
-            let below = reading.directory(b"d");
-            let file = reading.open(b"d", &below.expected).unwrap();
+            let mut reader = reader(reading.clone(), 0, Duration::MAX);
+            let start = reader.start_at("d");
+            let file = reading.open(&start).unwrap();
             let names = names.iter().map(|name| name.clone().into_bytes());
             let names = names.map(|name| RootDirectoryEntry::from_name(name, None));
-            let reader = reader(reading, 0, Duration::MAX);
-            let done = reader
-                .ahead
-                .share_out(b"d".to_vec(), below, file, names.collect());
+            let names = reading.sift(b"d", names.collect());
+            let done = reader.ahead.share_out(start, file, names);
             let Done::Contents(_, contents, directories) = done else {
                 panic!("no thread is there to help");
             };
@@ -1486,36 +1725,94 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_that_fails_or_panics_is_reported_in_its_place() {
-        fn place(path: &[u8]) -> Vec<u8> {
-            assert!(!path.ends_with(b"/panics"), "test panic");
-            nested(path)
+    fn a_part_with_only_ignored_names_opens_nothing() {
+        let directory = crate::test_support::tempdir().unwrap();
+        for index in 0..24 {
+            let kind = if index < 16 { "tmp" } else { "kept" };
+            let path = format!("wide/{index:02}.{kind}");
+            fs::create_dir_all(directory.path().join(path)).unwrap();
         }
+        let ignore = super::super::build_ignore(&["*.tmp".into()]).unwrap();
+        let reading = Reading {
+            ignore: ignore.map(Arc::new),
+            report_ignored: true,
+            ..reading(directory.path())
+        };
+        let extent = Extent {
+            wide: 8,
+            part: 8,
+            ..EXTENT
+        };
+        let mut reader = reader_with(reading, 0, Duration::ZERO, extent);
+        let start = reader.start_at("wide");
+        let Contents::Wide(mut wide) = reader.take(&start) else {
+            panic!("the directory is not wide");
+        };
+        // From here on, opening it fails.
+        let moved = directory.path().join("moved");
+        fs::rename(directory.path().join("wide"), moved).unwrap();
+        for _ in 0..2 {
+            let Some(Contents::Listed {
+                entries,
+                ignored,
+                left_out,
+            }) = reader.take_part(&mut wide)
+            else {
+                panic!("the part was not taken");
+            };
+            assert_eq!((entries.len(), ignored, left_out.len()), (0, 8, 8));
+        }
+        let part = reader.take_part(&mut wide);
+        assert!(matches!(part, Some(Contents::Failed(_))));
+        assert!(reader.take_part(&mut wide).is_none());
+    }
+
+    #[test]
+    fn a_directory_that_fails_or_panics_is_reported_in_its_place() {
         let directory = crate::test_support::tempdir().unwrap();
         for path in ["a", "b/panics", "c"] {
             fs::create_dir_all(directory.path().join(path)).unwrap();
         }
         for threads in [0, 2] {
-            let reading = Reading {
-                place,
-                ..reading(directory.path())
-            };
-            let seen = |path: &[u8]| reading.seen(path);
-            let known = [b"".as_slice(), b"a", b"b", b"c"].map(|path| (path, seen(path)));
-            let mut reader = reader(reading.clone(), threads, Duration::ZERO);
-            let mut taken = |path: &[u8], seen: usize| match reader.take(path, &known[seen].1, 0) {
-                Contents::Listed { entries, .. } => all(entries).len().to_string(),
-                Contents::Wide(_) => "wide".into(),
+            let mut reader = reader(reading(directory.path()), threads, Duration::ZERO);
+            let start = reader.start_at("");
+            let [a, b, _] = below(reader.entries(&start)).try_into().ok().unwrap();
+            let [panics] = below(reader.entries(&b)).try_into().ok().unwrap();
+            assert!(reader.entries(&a).is_empty());
+            let mut failed = |directory: &Arc<Directory>| match reader.take(directory) {
                 Contents::Failed(error) => format!("{error:#}"),
+                _ => panic!("the directory was read"),
             };
-            assert_eq!(taken(b"", 0), "3");
-            assert_eq!(taken(b"a", 1), "0");
-            assert_eq!(taken(b"b", 2), "reading the directory panicked");
-            assert!(taken(b"beyond", 2).contains("No such file"));
+            assert_eq!(failed(&panics), "reading the directory panicked");
             // The walk does not enter another directory than it saw.
-            if threads == 0 {
-                assert!(taken(b"c", 1).contains("changed identity"));
+            let other = |path: &[u8]| {
+                Arc::new(Directory {
+                    place: Order::Nested.place(&[1; START], path),
+                    seen: a.seen,
+                    level: 1,
+                })
+            };
+            assert!(failed(&other(b"beyond")).contains("No such file"));
+            assert!(failed(&other(b"c")).contains("changed identity"));
+        }
+    }
+
+    /// Descriptors are counted once threads would start, and not before.
+    #[test]
+    fn descriptors_are_counted_before_the_first_thread_starts() {
+        let directory = crate::test_support::tempdir().unwrap();
+        for index in 0..20 {
+            fs::create_dir(directory.path().join(format!("d{index}"))).unwrap();
+        }
+        for patience in [Duration::MAX, Duration::ZERO] {
+            let mut reader = reader(reading(directory.path()), 2, patience).asking(1);
+            let start = reader.start_at("");
+            for directory in below(reader.entries(&start)) {
+                assert!(reader.entries(&directory).is_empty());
             }
+            let state = reader.ahead.lock();
+            assert_eq!(state.unasked.is_some(), patience == Duration::MAX);
+            assert_eq!(state.threads > 0, patience.is_zero());
         }
     }
 
@@ -1554,9 +1851,10 @@ mod tests {
             trims: true,
         };
         let reading = reading(directory.path());
-        let start = reading.seen(b"");
+        let mut starting = reader_with(reading.clone(), 16, Duration::ZERO, extent);
+        let start = starting.start_at("");
         let expected = walked_with(reading.clone(), 0, Duration::MAX, extent);
-        assert!(expected.iter().any(|line| line == "d39/e4: wide"));
+        assert!(expected.contains(&"d39/e4: 20 and 0".to_owned()));
         let mut limits = crate::fsops::nofile_limits().unwrap();
         limits.rlim_cur = 256;
         crate::fsops::set_nofile_limits(&limits).unwrap();
@@ -1577,11 +1875,10 @@ mod tests {
         while let Ok(other) = File::open("/dev/null") {
             others.push(other);
         }
-        let mut reader = reader_with(reading, 16, Duration::ZERO, extent);
-        let Contents::Failed(error) = reader.take(b"", &start, 0) else {
+        let Contents::Failed(error) = starting.take(&start) else {
             panic!("a directory was read without a descriptor");
         };
         assert!(crate::resources::exhausted(&error), "{error:#}");
-        assert_eq!(reader.ahead.lock().most_threads, 0);
+        assert_eq!(starting.ahead.lock().most_threads, 0);
     }
 }

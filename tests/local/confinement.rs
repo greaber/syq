@@ -1644,6 +1644,7 @@ fn destination_prune_scan_refuses_descendant_symlink_swap() {
         let t = Tmp::new();
         fs::create_dir_all(t.path("src/victim")).unwrap();
         write(&t.path("dst/victim/extra"), b"extra");
+        write(&t.path("dst/unrelated"), b"unrelated");
         write(&t.path("outside/sentinel"), b"outside");
         let ready = t.path("scan-ready");
         let continuation = t.path("continue");
@@ -1692,6 +1693,7 @@ fn destination_prune_scan_refuses_descendant_symlink_swap() {
         }
         assert_eq!(read(&t.path("outside/sentinel")), b"outside");
         assert_eq!(read(&t.path("displaced-victim/extra")), b"extra");
+        assert_eq!(read(&t.path("dst/unrelated")), b"unrelated");
         assert!(fs::symlink_metadata(t.path("dst/victim"))
             .unwrap()
             .file_type()

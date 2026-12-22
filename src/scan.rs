@@ -3,7 +3,7 @@
 pub(crate) mod ahead;
 pub(crate) mod ordered;
 
-use self::ahead::{nested, Contents, Found, Reader, Reading, Wide};
+use self::ahead::{Contents, Directory, Found, Order, Reader, Reading};
 use crate::fsops::{
     join, require_source_leaf_identity, rooted_entry_in_directory, rooted_source_entry,
 };
@@ -89,6 +89,10 @@ const fn queued_chunks(ahead: bool) -> usize {
 }
 const DESCRIPTOR_STAT_THREADS: usize = 8;
 const DESCRIPTOR_STAT_PAR_MIN: usize = 32;
+/// How many directories a scan takes before it goes on to those in them. The
+/// order of results follows from this, and which name of a file with several
+/// is copied, so a change would show.
+const DIRECTORIES_TOGETHER: usize = 8;
 
 /// Build a gitignore-style matcher from `lines` (the lines of a virtual .gitignore
 /// anchored at the scan root). Returns None when there is nothing to match.
@@ -238,20 +242,12 @@ fn hold_descriptor_directory_for_test(_relative: &[u8], _source: bool) -> Result
     Ok(())
 }
 
-/// A walk of a source or destination tree, from the directories in `starts`,
-/// the last first.
+/// A walk of a source or destination tree, from each of the directories in
+/// `starts`.
 struct Scan {
     reading: Reading,
     batches: Batching,
     starts: Vec<(PathBytes, RootMetadata)>,
-}
-
-/// What a scan has yet to do.
-enum Work {
-    Directory(PathBytes, Box<RootMetadata>),
-    /// What is left of a wide directory, and the directories in it, which
-    /// come after it.
-    Wide(Wide, Vec<Work>),
 }
 
 /// The events of a scan on their way to its consumer.
@@ -283,12 +279,12 @@ impl Events {
     }
 
     /// Push what a directory holds in byte order, ignored paths included, and
-    /// put the directories in it in `children`.
+    /// add the directories in it to `below`.
     fn push_listed(
         &mut self,
         entries: Vec<Vec<Found>>,
         left_out: Vec<PathBytes>,
-        children: &mut Vec<Work>,
+        below: &mut Vec<Arc<Directory>>,
     ) -> Result<(), Gone> {
         let mut left_out = left_out.into_iter().peekable();
         for found in entries.into_iter().flatten() {
@@ -300,8 +296,8 @@ impl Events {
                 self.push(ScanEvent::Ignored(ignored))?;
             }
             self.push(match found {
-                Ok((entry, seen)) => {
-                    children.extend(seen.map(|seen| Work::Directory(entry.path.clone(), seen)));
+                Ok((entry, directory)) => {
+                    below.extend(directory);
                     ScanEvent::Entry(entry)
                 }
                 Err((path, error)) => ScanEvent::Warning(ScanWarning {
@@ -339,50 +335,50 @@ impl Scan {
 
     /// Send what each directory holds, before what the directories in it do.
     fn walk(self, events: &mut Events, ignored_count: &mut u64) -> Result<(), Gone> {
+        let together = match self.batches {
+            Batching::Minimal => 1,
+            _ => DIRECTORIES_TOGETHER,
+        };
         let mut reader = Reader::for_scan(self.reading, self.batches);
         let starts = self.starts.into_iter();
         let mut pending: Vec<_> = starts
-            .map(|(path, seen)| Work::Directory(path, Box::new(seen)))
+            .map(|(path, seen)| reader.start(&path, seen))
             .collect();
-        while let Some(work) = pending.pop() {
-            let mut children = Vec::new();
-            let (path, contents, wide) = match work {
-                Work::Directory(path, seen) => {
-                    let contents = reader.take(&path, &seen, 0);
-                    (path, contents, None)
+        pending.reverse();
+        while !pending.is_empty() {
+            let next = pending.split_off(pending.len().saturating_sub(together));
+            let mut below = Vec::new();
+            for directory in next.into_iter().rev() {
+                let mut contents = Some(reader.take(&directory));
+                let mut wide = None;
+                while let Some(found) = contents {
+                    match found {
+                        Contents::Listed {
+                            entries,
+                            ignored,
+                            left_out,
+                        } => {
+                            *ignored_count += ignored;
+                            events.push_listed(entries, left_out, &mut below)?;
+                        }
+                        Contents::Wide(found) => wide = Some(found),
+                        Contents::Failed(error) => {
+                            let path = reader.path(&directory);
+                            events.push(ScanEvent::Warning(ScanWarning {
+                                message: format!(
+                                    "scan: {}: {error:#}",
+                                    String::from_utf8_lossy(&path)
+                                ),
+                                path: Some(path),
+                                error: crate::fsops::wire_error(&error),
+                            }))?;
+                        }
+                    }
+                    contents = wide.as_mut().and_then(|wide| reader.take_part(wide));
                 }
-                Work::Wide(mut wide, mut found) => {
-                    let Some(contents) = reader.take_part(&mut wide) else {
-                        found.reverse();
-                        pending.append(&mut found);
-                        continue;
-                    };
-                    children = found;
-                    (wide.path().to_vec(), contents, Some(wide))
-                }
-            };
-            match contents {
-                Contents::Listed {
-                    entries,
-                    ignored,
-                    left_out,
-                } => {
-                    *ignored_count += ignored;
-                    events.push_listed(entries, left_out, &mut children)?;
-                }
-                Contents::Wide(wide) => pending.push(Work::Wide(wide, Vec::new())),
-                Contents::Failed(error) => events.push(ScanEvent::Warning(ScanWarning {
-                    message: format!("scan: {}: {error:#}", String::from_utf8_lossy(&path)),
-                    path: Some(path),
-                    error: crate::fsops::wire_error(&error),
-                }))?,
             }
-            if let Some(wide) = wide {
-                pending.push(Work::Wide(wide, children));
-            } else {
-                children.reverse();
-                pending.append(&mut children);
-            }
+            below.reverse();
+            pending.append(&mut below);
         }
         events.send()
     }
@@ -678,7 +674,7 @@ pub(crate) fn scan_descriptor_ahead(
             report_ignored,
             link_targets: true,
             depth: None,
-            place: nested,
+            order: Order::Nested,
             hold: Some(!hold_destination_for_test),
         },
         batches,
@@ -718,14 +714,17 @@ pub(crate) fn scan_descriptor_selected(
     upcoming: Option<Upcoming<'_>>,
     warn: &mut dyn FnMut(ScanWarning),
 ) -> Result<()> {
+    let minimum = crate::fsops::parallel_minimum(root.on_network_file_system());
+    let found = crate::fsops::parallel_map_from(minimum, selections, |relative| {
+        root.metadata(&RelativePath::new(&join(scan_root, relative))?)
+    });
     let mut directories = Vec::with_capacity(selections.len());
-    for relative in selections {
-        let metadata = root.metadata(&RelativePath::new(&join(scan_root, relative))?)?;
+    for (relative, metadata) in selections.iter().zip(found) {
+        let metadata = metadata?;
         if metadata.is_dir() {
             directories.push((relative.clone(), metadata));
         }
     }
-    directories.reverse();
     let (tx, rx) = mpsc::sync_channel(queued_chunks(upcoming.is_some()));
     let scan = Scan {
         reading: Reading {
@@ -735,7 +734,7 @@ pub(crate) fn scan_descriptor_selected(
             report_ignored: false,
             link_targets: true,
             depth: None,
-            place: nested,
+            order: Order::Nested,
             hold: Some(true),
         },
         batches: Batching::Normal,
@@ -1115,7 +1114,7 @@ mod tests {
                 report_ignored: true,
                 link_targets: true,
                 depth: None,
-                place: nested,
+                order: Order::Nested,
                 hold: None,
             },
             Batching::Minimal,
@@ -1238,13 +1237,14 @@ mod tests {
         assert_eq!(scans[0], scans[1]);
     }
 
-    /// Every way to scan gives the same events in the same order: what a
-    /// directory holds by name, then what the directories in it hold.
+    /// Every way to scan gives the same events: what a directory holds by
+    /// name, however much that is, then what the directories in it hold. All
+    /// but one take eight directories before those in them.
     #[test]
     fn scans_of_every_batching_agree_through_directories_of_every_width() {
         let temp = crate::test_support::tempdir().unwrap();
         let mut held = Vec::new();
-        let mut below = Vec::new();
+        let mut directories = Vec::new();
         for index in 0..6000 {
             let name = format!("wide/{index:04}");
             let kept = index % 5 != 0;
@@ -1253,9 +1253,7 @@ mod tests {
                 fs::write(temp.path().join(&name).join("in/file"), b"").unwrap();
                 fs::write(temp.path().join(&name).join("left.tmp"), b"").unwrap();
                 held.push((true, name.clone()));
-                below.push((true, format!("{name}/in")));
-                below.push((false, format!("{name}/left.tmp")));
-                below.push((true, format!("{name}/in/file")));
+                directories.push(name);
             } else {
                 let name = if kept { name } else { format!("{name}.tmp") };
                 fs::create_dir_all(temp.path().join("wide")).unwrap();
@@ -1263,15 +1261,23 @@ mod tests {
                 held.push((kept, name));
             }
         }
-        let start = [(true, String::new()), (true, "wide".to_owned())];
-        let expected: Vec<_> = start.into_iter().chain(held).chain(below).collect();
+        assert_eq!(directories.len(), 15);
         let root = Arc::new(Root::open(temp.path()).unwrap());
-        for batches in [
-            Batching::Normal,
-            Batching::Remote,
-            Batching::Compact,
-            Batching::Minimal,
+        for (batches, together) in [
+            (Batching::Normal, 8),
+            (Batching::Remote, 8),
+            (Batching::Compact, 8),
+            (Batching::Minimal, 1),
         ] {
+            let mut expected = vec![(true, String::new()), (true, "wide".to_owned())];
+            expected.extend(held.iter().cloned());
+            for names in directories.chunks(together) {
+                for name in names {
+                    expected.push((true, format!("{name}/in")));
+                    expected.push((false, format!("{name}/left.tmp")));
+                }
+                expected.extend(names.iter().map(|name| (true, format!("{name}/in/file"))));
+            }
             let events = std::cell::RefCell::new(Vec::new());
             let push = |kept: bool, path: PathBytes| {
                 let path = String::from_utf8(path).unwrap();

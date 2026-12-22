@@ -3730,7 +3730,7 @@ fn scoped_chunks<T: Sync, R: Send>(items: &[T], work: impl Fn(&[T]) -> Vec<R> + 
 /// The fewest operations that run in parallel. On a network filesystem each
 /// one waits a round trip, so even two finish sooner together; locally a
 /// short batch is faster on the calling thread.
-fn parallel_minimum(network: bool) -> usize {
+pub(crate) fn parallel_minimum(network: bool) -> usize {
     if network {
         2
     } else {
@@ -3745,7 +3745,7 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
 
 /// `f` for each of `items`, in order, on the metadata pool when there are at
 /// least `minimum`.
-fn parallel_map_from<T: Sync, R: Send>(
+pub(crate) fn parallel_map_from<T: Sync, R: Send>(
     minimum: usize,
     items: &[T],
     f: impl Fn(&T) -> R + Sync,

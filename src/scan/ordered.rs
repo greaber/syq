@@ -1,38 +1,29 @@
 //! Directory names and their contents have separate sort positions:
 //! "a" precedes "a-", which precedes "a/b". Entries wait here until their
 //! positions come up, those of a very wide directory part by part.
-use super::ahead::{Contents, Reader, Reading, Wide};
+use super::ahead::{ByPlace, Contents, Directory, Order, Reader, Reading, Wide};
 use super::*;
 use crate::fsops::SourceScanRoot;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
-struct Directory {
-    ready: VecDeque<(Entry, Option<Box<RootMetadata>>)>,
+/// A directory on the way to where the walk is.
+struct Level {
+    ready: VecDeque<(Entry, Option<Arc<Directory>>)>,
     // What is left of a wide directory.
     rest: Option<Wide>,
-    // Sort positions ending in '/' at which to visit a discovered directory.
-    descend: BTreeMap<Vec<u8>, Box<RootMetadata>>,
+    // Directories in this one whose own contents are still to come.
+    descend: BTreeSet<ByPlace>,
 }
 
-/// A directory's sort position, which its contents follow.
-fn place(path: &[u8]) -> Vec<u8> {
-    [path, b"/"].concat()
-}
-
-impl Directory {
-    fn open(
-        reader: &mut Reader,
-        path: &[u8],
-        metadata: &RootMetadata,
-        skipped: &mut u64,
-    ) -> Result<Self> {
-        let mut directory = Self {
+impl Level {
+    fn open(reader: &mut Reader, directory: &Arc<Directory>, skipped: &mut u64) -> Result<Self> {
+        let mut level = Self {
             ready: VecDeque::new(),
             rest: None,
-            descend: BTreeMap::new(),
+            descend: BTreeSet::new(),
         };
-        directory.add(reader.take(path, metadata, 0), skipped)?;
-        Ok(directory)
+        level.add(reader.take(directory), skipped)?;
+        Ok(level)
     }
 
     fn add(&mut self, contents: Contents, skipped: &mut u64) -> Result<()> {
@@ -85,31 +76,30 @@ pub(crate) fn walk(
         report_ignored: false,
         link_targets: true,
         depth: None,
-        place,
+        order: Order::ByPath,
         hold: None,
     });
     let mut skipped = 0;
-    let mut stack = vec![Directory::open(&mut reader, b"", &meta, &mut skipped)?];
+    let start = reader.start(b"", meta);
+    let mut stack = vec![Level::open(&mut reader, &start, &mut skipped)?];
     let mut batch = vec![entry];
-    while let Some(dir) = stack.last_mut() {
-        dir.fill(&mut reader, &mut skipped)?;
-        if dir
+    while let Some(level) = stack.last_mut() {
+        level.fill(&mut reader, &mut skipped)?;
+        let next = level.ready.front().map(|(entry, _)| &entry.path);
+        if level
             .descend
-            .first_key_value()
-            .is_some_and(|(key, _)| dir.ready.front().is_none_or(|(e, _)| key < &e.path))
+            .first()
+            .is_some_and(|below| next.is_none_or(|path| below.0.comes_before(path)))
         {
-            let (mut path, meta) = dir.descend.pop_first().unwrap();
-            path.pop();
-            stack.push(Directory::open(&mut reader, &path, &meta, &mut skipped)?);
+            let ByPlace(below) = level.descend.pop_first().unwrap();
+            stack.push(Level::open(&mut reader, &below, &mut skipped)?);
             continue;
         }
-        let Some((entry, meta)) = dir.ready.pop_front() else {
+        let Some((entry, directory)) = level.ready.pop_front() else {
             stack.pop();
             continue;
         };
-        if let Some(meta) = meta {
-            dir.descend.insert(place(&entry.path), meta);
-        }
+        level.descend.extend(directory.map(ByPlace));
         batch.push(entry);
         if batch.len() >= FIRST_BATCH {
             sink(std::mem::take(&mut batch))?;
