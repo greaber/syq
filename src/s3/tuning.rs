@@ -807,11 +807,10 @@ impl State {
             }
         }
     }
-    /// When `keep_time` has to look next, for as long as the service refuses
-    /// requests.
+    /// When `keep_time` has to look next, if it does.
     fn wake(&self, now: Instant) -> Option<Instant> {
-        let at = self.pressure.as_ref()?.alarm(now);
-        Some(self.early.alarm(now).map_or(at, |early| early.min(at)))
+        let pressure = self.pressure.as_ref().map(|pressure| pressure.alarm(now));
+        pressure.into_iter().chain(self.early.alarm(now)).min()
     }
     /// Who may be sent now.
     fn next(&self, now: Instant) -> Next {
@@ -1202,8 +1201,8 @@ impl Budget {
             state.room = room;
             self.room.send_replace(room);
         }
-        if let (Some(at), Some(alarm)) = (state.wake(now), state.alarm) {
-            if at < alarm {
+        if let Some(alarm) = state.alarm {
+            if state.wake(now).is_some_and(|at| at < alarm) {
                 self.earlier.notify_one();
             }
         }
@@ -1334,15 +1333,15 @@ impl Budget {
                 .early
                 .remove(place.skipped, |early| Arc::ptr_eq(early, turn)),
         }
-        let skipped = place.skipped;
+        let (skipped, now) = (place.skipped, Instant::now());
         drop(place);
         if due {
             state.due.push_back(turn.clone());
         } else {
-            state.early.push(turn.clone(), skipped);
+            state.early.push(turn.clone(), skipped, now);
         }
         let limit = state.limit;
-        self.publish(&mut state, limit, Instant::now());
+        self.publish(&mut state, limit, now);
     }
     fn release(&self, permit: &Permit) {
         let mut state = self.state.lock().unwrap();
@@ -1364,8 +1363,8 @@ impl Budget {
         drop(place);
         self.publish(&mut state, before, now);
     }
-    /// End pauses and quiet rounds, which no answer does, for as long as the
-    /// service refuses requests.
+    /// End pauses and quiet rounds, which no answer does, for as long as there
+    /// are any.
     async fn keep_time(budget: std::sync::Weak<Self>, earlier: Arc<Notify>) {
         while let Some(at) = budget.upgrade().and_then(|budget| budget.tick()) {
             tokio::select! {

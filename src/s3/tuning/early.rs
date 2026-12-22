@@ -15,27 +15,28 @@
 //! - Requests that have gone early twice are judged apart from the others. There,
 //!   those that are refused for what they ask are soon among themselves, however
 //!   well the others fare.
-//! - A request that has gone early five times does so again only while those
-//!   judged with it fare well.
+//! - Unless those fare well, each of them also rests before it goes early again,
+//!   five times as long each time. After a few times its backoff ends before
+//!   that, which keeps some of its retries for later.
 use std::{collections::VecDeque, time::Duration};
 use tokio::time::Instant;
 
 /// Requests that have gone early this often are judged apart.
-const OFTEN: u32 = 2;
-/// As often as this, they no longer go early to find out whether it works.
-const TOO_OFTEN: u32 = 5;
+const OFTEN: usize = 2;
 /// How many may go at once at first, of those judged together and apart.
 const START: [usize; 2] = [8, 2];
 /// The shortest and longest pause.
 const SHORTEST_PAUSE: Duration = Duration::from_millis(50);
 const LONGEST_PAUSE: Duration = Duration::from_secs(2);
+/// How long a request rests that has gone early `OFTEN` times.
+const REST: Duration = Duration::from_millis(100);
 
-/// Refused requests in line for an early try, each in the order of refusal.
+/// Refused requests in line for an early try.
 pub(super) struct Early<T> {
-    /// Those that have gone early less than `OFTEN` times, less than
-    /// `TOO_OFTEN` times, and the others.
-    lines: [VecDeque<T>; 3],
-    /// How the tries of the first line fare, and of the other two.
+    /// Those that have gone early as often as the index says, in the order of
+    /// refusal, each with the end of its rest.
+    lines: Vec<VecDeque<(T, Instant)>>,
+    /// How the tries fare of those judged together and apart.
     tries: [Tries; 2],
 }
 
@@ -51,7 +52,7 @@ struct Tries {
 impl<T> Default for Early<T> {
     fn default() -> Self {
         Self {
-            lines: Default::default(),
+            lines: Vec::new(),
             tries: START.map(|most| Tries {
                 most,
                 sent: 0,
@@ -62,34 +63,38 @@ impl<T> Default for Early<T> {
     }
 }
 
-fn line(tries: u32) -> usize {
-    usize::from(tries >= OFTEN) + usize::from(tries >= TOO_OFTEN)
-}
-
 impl<T> Early<T> {
-    /// Add a refused `request`, which has gone early `tries` times.
-    pub fn push(&mut self, request: T, tries: u32) {
-        self.lines[line(tries)].push_back(request);
+    /// Add a `request` refused just now, which has gone early `tries` times.
+    pub fn push(&mut self, request: T, tries: u32, now: Instant) {
+        let line = tries as usize;
+        if self.lines.len() <= line {
+            self.lines.resize_with(line + 1, VecDeque::new);
+        }
+        let rest = match line.checked_sub(OFTEN) {
+            Some(more) => REST * 5u32.saturating_pow(more as u32),
+            None => Duration::ZERO,
+        };
+        self.lines[line].push_back((request, now + rest));
     }
     /// Take the request out for which `is` holds, which has gone early `tries`
     /// times.
     pub fn remove(&mut self, tries: u32, is: impl Fn(&T) -> bool) {
-        self.lines[line(tries)].retain(|request| !is(request));
+        if let Some(line) = self.lines.get_mut(tries as usize) {
+            line.retain(|(request, _)| !is(request));
+        }
     }
     /// The next request to go early, if `ready` holds for it, and the number to
     /// report the end of the try with.
     pub fn next(&mut self, now: Instant, ready: impl Fn(&T) -> bool) -> Option<(T, usize)> {
-        let proven = self.tries[1].most > START[1];
+        let well = self.tries[1].most > START[1];
+        let goes = |(request, rested): &(T, Instant)| (well || now >= *rested) && ready(request);
         for (i, line) in self.lines.iter_mut().enumerate() {
-            let tries = &mut self.tries[i.min(1)];
+            let apart = usize::from(i >= OFTEN);
+            let tries = &mut self.tries[apart];
             let paused = tries.until.is_some_and(|until| now < until);
-            if tries.sent < tries.most
-                && !paused
-                && (i < 2 || proven)
-                && line.front().is_some_and(&ready)
-            {
+            if tries.sent < tries.most && !paused && line.front().is_some_and(&goes) {
                 tries.sent += 1;
-                return line.pop_front().map(|request| (request, i.min(1)));
+                return line.pop_front().map(|(request, _)| (request, apart));
             }
         }
         None
@@ -114,13 +119,13 @@ impl<T> Early<T> {
             None => {}
         }
     }
-    /// When the first pause ends that a request in line waits for.
+    /// When the first request in line may go that has to wait for that.
     pub fn alarm(&self, now: Instant) -> Option<Instant> {
-        (0..3)
-            .filter(|i| !self.lines[*i].is_empty())
-            .filter_map(|i| self.tries[i.min(1)].until)
-            .filter(|until| *until > now)
-            .min()
+        let ends = self.lines.iter().enumerate().filter_map(|(i, line)| {
+            let (_, rested) = line.front()?;
+            self.tries[usize::from(i >= OFTEN)].until.max(Some(*rested))
+        });
+        ends.filter(|end| *end > now).min()
     }
     /// Whether no request is in line and no try in flight.
     #[cfg(test)]
@@ -144,8 +149,8 @@ mod tests {
     fn all(early: &mut Early<u32>, now: Instant) -> Vec<(u32, usize)> {
         std::iter::from_fn(|| early.next(now, |_| true)).collect()
     }
-    fn line_up(early: &mut Early<u32>, count: u32, tries: u32) {
-        (0..count).for_each(|_| early.push(tries, tries));
+    fn line_up(early: &mut Early<u32>, count: u32, tries: u32, now: Instant) {
+        (0..count).for_each(|_| early.push(tries, tries, now));
     }
 
     #[test]
@@ -153,7 +158,7 @@ mod tests {
         let now = Instant::now();
         for (accepted, many) in [(70, true), (60, false)] {
             let mut early = Early::default();
-            line_up(&mut early, 1000, 0);
+            line_up(&mut early, 1000, 0, now);
             let mut ended = 0;
             for _ in 0..20 {
                 for (_, tries) in all(&mut early, now) {
@@ -163,7 +168,7 @@ mod tests {
                     ended += 1;
                 }
             }
-            line_up(&mut early, 1000, 0);
+            line_up(&mut early, 1000, 0, now);
             let at_once = all(&mut early, now).len();
             assert_eq!(at_once > 8, many, "{at_once} at once with {accepted}%");
         }
@@ -173,19 +178,19 @@ mod tests {
     fn no_more_go_than_can_be_in_flight() {
         let (mut early, now) = (Early::default(), Instant::now());
         for _ in 0..9 {
-            line_up(&mut early, 20, 0);
+            line_up(&mut early, 20, 0, now);
             for (_, tries) in all(&mut early, now) {
                 early.ended(tries, Some(false), 12, now);
             }
         }
-        line_up(&mut early, 20, 0);
+        line_up(&mut early, 20, 0, now);
         assert_eq!(all(&mut early, now).len(), 12);
     }
 
     #[test]
     fn a_pause_follows_when_the_only_one_is_refused() {
         let (mut early, mut now) = (Early::default(), Instant::now());
-        line_up(&mut early, 100, 0);
+        line_up(&mut early, 100, 0, now);
         for (_, tries) in all(&mut early, now) {
             early.ended(tries, Some(true), 4096, now);
         }
@@ -223,89 +228,128 @@ mod tests {
     }
 
     #[test]
+    fn requests_rest_longer_each_time() {
+        let (mut early, now) = (Early::default(), Instant::now());
+        let mut rests = Vec::new();
+        for tries in 0..7 {
+            early.push(tries, tries, now);
+            let rested = early.alarm(now).unwrap_or(now);
+            if rested > now {
+                let just_before = rested - Duration::from_millis(1);
+                assert_eq!(early.next(just_before, |_| true), None);
+            }
+            let (_, group) = early.next(rested, |_| true).unwrap();
+            early.ended(group, None, 4096, rested);
+            rests.push((rested - now).as_millis());
+        }
+        assert_eq!(rests, [0, 0, 100, 500, 2500, 12_500, 62_500]);
+        // However often that was, it is still a time that can be told.
+        early.push(1000, 1000, now);
+        assert_eq!(early.alarm(now), Some(now + REST * u32::MAX));
+        // The first that has rested may go first.
+        early.push(3, 3, now);
+        early.push(2, 2, now);
+        assert_eq!(early.alarm(now), Some(now + REST));
+    }
+
+    #[test]
+    fn requests_do_not_rest_while_those_judged_with_them_fare_well() {
+        let (mut early, now) = (Early::default(), Instant::now());
+        // How others fare says nothing about them.
+        line_up(&mut early, 8, 0, now);
+        for (_, tries) in all(&mut early, now) {
+            early.ended(tries, Some(false), 4096, now);
+        }
+        early.push(5, 5, now);
+        assert_eq!(all(&mut early, now), []);
+        let rested = early.alarm(now).unwrap();
+        assert_eq!(all(&mut early, rested), [(5, 1)]);
+        early.ended(1, Some(false), 4096, rested);
+        line_up(&mut early, 4, 5, rested);
+        assert_eq!(all(&mut early, rested).len(), 3);
+    }
+
+    #[test]
     fn a_request_that_is_not_ready_holds_only_its_line_up() {
         let (mut early, now) = (Early::default(), Instant::now());
-        early.push(0, 0);
-        early.push(2, 2);
-        assert_eq!(early.next(now, |_| false), None);
-        assert_eq!(early.next(now, |tries| *tries == 2), Some((2, 1)));
-        assert_eq!(early.next(now, |_| true), Some((0, 0)));
+        for tries in 0..3 {
+            early.push(tries, tries, now);
+        }
+        let rested = now + REST;
+        assert_eq!(early.next(rested, |_| false), None);
+        assert_eq!(early.next(rested, |tries| *tries == 2), Some((2, 1)));
+        assert_eq!(early.next(rested, |_| true), Some((0, 0)));
     }
 
     #[test]
     fn requests_refused_time_and_again_are_judged_apart() {
-        let (mut early, now) = (Early::default(), Instant::now());
+        let (mut early, mut now) = (Early::default(), Instant::now());
         // Most are accepted when they go early, but not those that were
         // refused twice after that.
         for _ in 0..4 {
-            line_up(&mut early, 10, 0);
-            line_up(&mut early, 1, 2);
+            line_up(&mut early, 10, 0, now);
+            line_up(&mut early, 1, 2, now);
+            now += REST;
             for (skipped, tries) in all(&mut early, now) {
                 early.ended(tries, Some(skipped == 2), 4096, now);
             }
         }
-        line_up(&mut early, 20, 0);
-        line_up(&mut early, 20, 2);
+        line_up(&mut early, 20, 0, now);
+        line_up(&mut early, 20, 2, now);
+        now += REST;
         let next = all(&mut early, now);
         assert_eq!(next.len(), 20, "none of the others while a pause lasts");
         assert!(next.iter().all(|(skipped, _)| *skipped == 0));
-        let later = now + LONGEST_PAUSE;
-        assert_eq!(all(&mut early, later), [(2, 1)]);
+        assert_eq!(all(&mut early, now + LONGEST_PAUSE), [(2, 1)]);
         // Going early once is not often.
         let mut early = Early::default();
-        early.push(1, 1);
+        early.push(1, 1, now);
         assert_eq!(all(&mut early, now), [(1, 0)]);
-    }
-
-    #[test]
-    fn a_request_goes_early_ever_again_only_if_that_works_for_others() {
-        let (mut early, now) = (Early::default(), Instant::now());
-        line_up(&mut early, 2, 5);
-        assert_eq!(all(&mut early, now), []);
-        line_up(&mut early, 2, 4);
-        for (_, tries) in all(&mut early, now) {
-            early.ended(tries, Some(false), 4096, now);
-        }
-        assert_eq!(all(&mut early, now), [(5, 1), (5, 1)]);
     }
 
     #[test]
     fn a_try_that_ends_without_an_answer_says_nothing() {
         let (mut early, now) = (Early::default(), Instant::now());
         for _ in 0..30 {
-            line_up(&mut early, 8, 0);
+            line_up(&mut early, 8, 0, now);
             for (_, tries) in all(&mut early, now) {
                 early.ended(tries, None, 4096, now);
             }
         }
         assert!(early.is_idle());
-        line_up(&mut early, 20, 0);
+        line_up(&mut early, 20, 0, now);
         assert_eq!(all(&mut early, now).len(), 8);
     }
 
     #[test]
     fn a_new_batch_starts_afresh() {
         let (mut early, now) = (Early::default(), Instant::now());
+        line_up(&mut early, 8, 0, now);
+        line_up(&mut early, 20, 2, now);
         // Many are allowed of one kind, and of the other a pause is on.
-        line_up(&mut early, 8, 0);
-        line_up(&mut early, 2, 2);
+        let now = now + REST;
         for (skipped, tries) in all(&mut early, now) {
             early.ended(tries, Some(skipped == 2), 4096, now);
         }
         early.restart();
-        line_up(&mut early, 20, 0);
-        line_up(&mut early, 20, 2);
+        line_up(&mut early, 20, 0, now);
         assert_eq!(early.alarm(now), None);
         assert_eq!(all(&mut early, now).len(), START[0] + START[1]);
     }
 
     #[test]
     fn requests_leave_the_line_they_are_in() {
-        let mut early = Early::default();
+        let (mut early, now) = (Early::default(), Instant::now());
         for tries in [0, 1, 2, 4, 5, 9] {
-            early.push(tries, tries);
+            early.push(tries, tries, now);
             early.remove(tries, |request| *request == tries);
             assert!(early.is_idle(), "{tries}");
         }
+        // The others stay, in the order in which they came.
+        for request in 1..=4 {
+            early.push(request, 0, now);
+        }
+        early.remove(0, |request| *request == 2);
+        assert_eq!(all(&mut early, now), [(1, 0), (3, 0), (4, 0)]);
     }
 }

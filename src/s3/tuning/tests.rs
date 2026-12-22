@@ -352,40 +352,70 @@ fn accept_others(budget: &Arc<Budget>) -> tokio::task::JoinSet<()> {
     others
 }
 
+/// Refuse `request` time and again, each time with a backoff of five seconds.
+/// It takes the next slot twice, then rests longer each time, and in the end
+/// waits its backoffs out.
+async fn refuse_time_and_again(mut request: Permit) {
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        tokio::time::sleep(ROUND_TRIP).await;
+        answer(&request, 503);
+        let start = Instant::now();
+        request = back_off(request, Duration::from_secs(5)).await.unwrap();
+        waits.push(start.elapsed().as_secs_f64());
+    }
+    for (wait, least) in waits.iter().zip([0.0, 0.0, 0.1, 0.5, 2.5, 5.0, 5.0]) {
+        assert!((least..least + 0.2).contains(wait), "{waits:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_request_refused_time_and_again_waits_out_its_backoffs() {
     let budget = new_budget(None, None);
     budget.configure(8, 4096, false);
-    let mut unlucky = budget.acquire().await;
+    let unlucky = budget.acquire().await;
     let _others = accept_others(&budget);
-    for refusal in 1..=6 {
-        tokio::time::sleep(ROUND_TRIP).await;
-        answer(&unlucky, 503);
-        let start = Instant::now();
-        unlucky = back_off(unlucky, Duration::from_secs(5)).await.unwrap();
-        let early = start.elapsed() < Duration::from_secs(1);
-        assert_eq!(early, refusal <= 5, "refusal {refusal}");
-        assert!(start.elapsed() < Duration::from_secs(6));
-    }
+    refuse_time_and_again(unlucky).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn early_turns_are_counted_while_most_requests_are_refused() {
     let budget = new_budget(None, None);
     budget.configure(8, 4096, false);
-    let (other, mut request) = (budget.acquire().await, budget.acquire().await);
+    let (other, request) = (budget.acquire().await, budget.acquire().await);
     answer(&request, 503);
     // The service accepts one, and then nothing for a while.
     answer(&other, 200);
     drop(other);
-    let mut early = 0;
-    for _ in 0..8 {
-        let start = Instant::now();
-        request = back_off(request, Duration::from_secs(5)).await.unwrap();
-        early += u32::from(start.elapsed() < Duration::from_secs(1));
-        answer(&request, 503);
+    refuse_time_and_again(request).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_is_not_forgotten_once_the_service_accepts_all_others() {
+    let budget = new_budget(None, None);
+    budget.configure(2, 4096, false);
+    let accept_another = || async {
+        let other = budget.acquire().await;
+        answer(&other, 200);
+    };
+    let mut unlucky = budget.acquire().await;
+    for _ in 0..4 {
+        answer(&unlucky, 503);
+        accept_another().await;
+        unlucky = back_off(unlucky, Duration::from_secs(5)).await.unwrap();
     }
-    assert_eq!(early, 5);
+    answer(&unlucky, 503);
+    let start = Instant::now();
+    let rests = back_off(unlucky, Duration::from_secs(5));
+    tokio::task::yield_now().await;
+    // The limit is back where it was long before the request has rested, and
+    // nothing else is in flight then.
+    while budget.state.lock().unwrap().pressure.is_some() {
+        accept_another().await;
+    }
+    assert!(start.elapsed() < Duration::from_secs(1));
+    rests.await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(3));
 }
 
 #[tokio::test(start_paused = true)]
