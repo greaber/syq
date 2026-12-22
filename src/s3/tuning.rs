@@ -1397,14 +1397,27 @@ impl Budget {
 // this is not a total process-memory bound. Upload buffers have a separate budget.
 fn small_capacity(soft: u64, open: usize, largest: u64) -> usize {
     let descriptors = soft.saturating_sub(open as u64).saturating_sub(64) / 4;
-    let payloads = (256 * 1024 * 1024u64) / largest.max(1);
+    let payloads = UPLOAD_BUFFER_BYTES / largest.max(1);
     descriptors.min(payloads).min(4096) as usize
 }
 pub(super) fn small_object_capacity(largest: u64) -> anyhow::Result<usize> {
+    small_object_capacity_reserving(largest, 0)
+}
+pub(super) fn small_object_capacity_reserving(
+    largest: u64,
+    reserve: usize,
+) -> anyhow::Result<usize> {
     use anyhow::Context;
     let limits = crate::fsops::nofile_limits().context("read S3 descriptor limit")?;
     let open = crate::fsops::current_open_descriptor_count(limits.rlim_cur)?;
-    let capacity = small_capacity(limits.rlim_cur as u64, open, largest);
+    let capacity = small_capacity(
+        limits.rlim_cur as u64,
+        open.saturating_add(reserve),
+        largest,
+    );
+    if reserve > 0 && capacity == 0 {
+        anyhow::bail!("insufficient file descriptors for S3 objects with {reserve} pending deletions. Prune after the copy or increase the open-file limit");
+    }
     anyhow::ensure!(capacity > 0, "insufficient file descriptors for S3 objects; raise the open-file limit or reduce source selectors");
     Ok(capacity)
 }
