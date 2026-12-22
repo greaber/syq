@@ -467,9 +467,16 @@ directory and room for a second copy. Use `--in-place` when that cost matters:
 syq cp --in-place=update disk.img --to server --into /vm
 ```
 
+Even a shrinking file can need free space. If syq has to write data into a
+hole in a sparse file, it may need to allocate blocks before it can safely
+shorten the file.
+
 After a failed or interrupted in-place copy, retry with `syq cp --compare hash`
 or `syq rsync --checksum`. An incomplete file can already have the source's
-size and modification time, so the default comparison can skip it.
+size and modification time. By default, `syq cp` can skip such a file.
+So can `syq rsync` with `-t` or `-a`, and with
+[`--remove-source-files`](rsync-compat.md#remove-source-files) it can then
+delete the source.
 
 Syq writes into an existing file only when doing so gives nobody access to
 the new contents that an ordinary copy wouldn't. It replaces other files as

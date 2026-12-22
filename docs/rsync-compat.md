@@ -109,6 +109,17 @@ that path as an error instead, and copies the rest.
 
 ### Remove source files
 
+**Use `--checksum` with `--remove-source-files` if you need to verify
+existing files before deleting the originals.** With `-t` or `-a`, syq can
+count a file as up to date if its size matches and its modification time
+matches to the second.
+An interrupted `--inplace` copy can leave a file that passes this check
+even though some bytes are missing or wrong. A retry can then delete the
+good source, even if you leave off `--inplace`.
+
+For a move, [`syq mv`](commands/mv.md#how-syq-moves) compares the contents
+of existing files by default.
+
 `--remove-source-files` removes each regular source file that the copy wrote
 to the destination or found already up to date there, as rsync does. Syq
 removes them once the whole copy has finished, and none if the copy stopped on
@@ -160,9 +171,10 @@ and its octal value, rsync's escape, so a name can't start a line of its own.
 
 ### Comparison
 
-Like rsync, `syq rsync` skips files whose size and modification time match to
-the whole second ([details](integrity-checking.md#comparison)), and `-c`
-compares their contents too. `-I` (`--ignore-times`) also stops trusting size
+When you preserve modification times with `-t` or `-a`, `syq rsync` skips
+files whose size and modification time match to the whole second
+([details](integrity-checking.md#comparison)). Use `-c` to compare their
+contents too. `-I` (`--ignore-times`) also stops trusting size
 and time, but compares only the files block reuse would compare (by default,
 every file in a remote copy) and copies the rest whole, so files that already
 match can be rewritten. `-c` wins when both are given.
