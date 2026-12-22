@@ -638,7 +638,7 @@ async fn a_part_does_not_wait_to_go_again_once_another_has_failed() {
         let state = copy.budget.state.lock().unwrap();
         (state.active, state.refused, state.due.len())
     };
-    let (result, ()) = futures_util::join!(upload, async {
+    let fail = async {
         {
             let mut state = copy.budget.state.lock().unwrap();
             let moving = state.overdue.moving[0].clone();
@@ -647,7 +647,10 @@ async fn a_part_does_not_wait_to_go_again_once_another_has_failed() {
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!((calls.get(), count()), (1, (FEW, 1, 1)));
         failed.send_replace(true);
-    });
+    };
+    let both = async { futures_util::join!(upload, fail) };
+    let ended = tokio::time::timeout(Duration::from_secs(120), both).await;
+    let (result, ()) = ended.expect("the part still waits");
     assert_eq!(result.unwrap_err().to_string(), "another part failed");
     drop(permit);
     assert_eq!((calls.get(), count()), (2, (FEW, 0, 0)));
