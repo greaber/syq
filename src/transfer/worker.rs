@@ -1,5 +1,7 @@
 use super::*;
 
+mod snapshots;
+
 /// State of the final name when rechecking the source.
 pub(super) enum DestinationAtRecheck {
     Unpublished,
@@ -661,7 +663,9 @@ impl Worker {
                 }
                 let progress = self.progress.clone();
                 let _copying = progress.copying_interval();
-                if self.look_ahead_hash(idx) {
+                if self.snapshot_candidate(idx) {
+                    self.snapshot_batch(idx)?;
+                } else if self.look_ahead_hash(idx) {
                     self.compare_whole_files(idx)?;
                 } else if self.compare_candidate(idx) {
                     self.compare_small_batch(idx)?;
@@ -1858,7 +1862,7 @@ impl Worker {
         // The current file would be hashed even without look-ahead.
         for other in self
             .sched
-            .take_hash_peers(idx, self.gate.active(), count, budget)
+            .take_probe_peers(idx, self.gate.active(), count, budget)
         {
             if self.look_ahead_hash(other) {
                 files.push(other);
@@ -1891,7 +1895,7 @@ impl Worker {
                 // A worker can retire or another can join while earlier
                 // files are being handled. Each file has its own data window.
                 self.select_windows();
-                self.handle_with_hash(i, &mut hash)
+                self.handle_with_hash(i, &mut hash, false)
                     .or_else(|e| self.file_error(i, e))
             };
             // Preparation can choose another route before the source hashes
@@ -1908,13 +1912,14 @@ impl Worker {
     }
 
     pub(super) fn handle_file(&mut self, idx: usize) -> Result<()> {
-        self.handle_with_hash(idx, &mut None)
+        self.handle_with_hash(idx, &mut None, false)
     }
 
     fn handle_with_hash(
         &mut self,
         idx: usize,
         hash: &mut Option<crate::conn::PendingReply>,
+        snapshot_checked: bool,
     ) -> Result<()> {
         /// How the file is completed once planned.
         enum Plan {
@@ -1988,7 +1993,8 @@ impl Worker {
                 }
             }
 
-            if opts.snapshots.enabled()
+            if !snapshot_checked
+                && opts.snapshots.enabled()
                 && !job.compare_per_file
                 && !self.sched.is_aborted()
                 && opts.expected_hashes_for(&job).is_none()
@@ -2007,24 +2013,9 @@ impl Worker {
                         return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                     }
                 }
-                match self.try_snapshot(&job)? {
-                    SnapshotReply::Linked {
-                        dev,
-                        ino,
-                        partials_remain,
-                    } => {
-                        if partials_remain {
-                            self.progress
-                                .earlier_partials
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .insert(idx);
-                        }
-                        self.record_hardlink_identity(idx, &job, Some((dev, ino)))?;
-                        return Ok(Plan::Linked);
-                    }
-                    SnapshotReply::Unused => {}
-                    other => bail!("unexpected snapshot reply {other:?}"),
+                let reply = self.try_snapshot(&job)?;
+                if self.snapshot_linked(idx, &job, reply)? {
+                    return Ok(Plan::Linked);
                 }
             }
 
@@ -2284,6 +2275,11 @@ impl Worker {
         let plan = match planned {
             Ok(plan) => plan,
             Err(e) => {
+                if snapshot_checked && self.transport_dead() {
+                    // This individual copy already rejected its donor. Keep
+                    // that decision if Prepare itself lost its reply.
+                    self.sched.jobs.lock().unwrap()[idx].compare_per_file = true;
+                }
                 if self.end_failed_probe(idx, &e) {
                     return Ok(());
                 }
@@ -2302,13 +2298,7 @@ impl Worker {
             }
             Plan::Send(ranges) => (ranges, None),
             Plan::Matched(outcome) => (Vec::new(), Some(outcome)),
-            Plan::Linked => {
-                self.sched.ranges_ready(idx, vec![]);
-                job.done().store(size, Relaxed);
-                self.progress.bytes_total.fetch_sub(size, Relaxed);
-                self.progress.bytes_unchanged.fetch_add(size, Relaxed);
-                return self.complete_file(job, None);
-            }
+            Plan::Linked => return self.complete_link(idx, job),
             Plan::Copied => {
                 self.sched.ranges_ready(idx, vec![]);
                 return self.publish(idx, None);
@@ -2347,12 +2337,10 @@ impl Worker {
         Ok(())
     }
 
-    /// Link a matching snapshot file. Hash the source only when a candidate
-    /// has passed the metadata checks and the copy requires equal contents.
-    fn try_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
+    fn snapshot_plan(&self, job: &WorkerJob) -> SnapshotPlan {
         let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         meta.mode = self.create_mode(job);
-        let mut plan = SnapshotPlan {
+        SnapshotPlan {
             size: job.entry.size,
             source_time: (job.entry.mtime, job.entry.mtime_nsec),
             meta,
@@ -2367,7 +2355,13 @@ impl Worker {
                 || (self.opts.protects_existing_contents() && job.dst_entry.is_some()),
             hash: None,
             source: (!self.opts.src_remote).then_some((job.entry.dev, job.entry.ino)),
-        };
+        }
+    }
+
+    /// Link a matching snapshot file. Hash the source only when a candidate
+    /// has passed the metadata checks and the copy requires equal contents.
+    fn try_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
+        let mut plan = self.snapshot_plan(job);
         let mut reply = self.snapshot_request(Request::TrySnapshot {
             path: job.dst(),
             plan: Box::new(plan.clone()),
@@ -2406,6 +2400,10 @@ impl Worker {
         if self.sched.is_aborted() || source_changed(&job.entry, now.as_ref()) {
             return Ok(SnapshotReply::Unused);
         }
+        self.publish_snapshot(job)
+    }
+
+    fn publish_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
         // As in `publication_checks`: a source file this copy writes named
         // as one of this file's partials is not an earlier copy's.
         let dst = job.dst();
@@ -3459,6 +3457,58 @@ impl Worker {
         );
     }
 
+    /// Check the reply against its request before reserving bandwidth or
+    /// sending bytes. Both block types must cover exactly the requested range.
+    fn range_write_request(
+        &self,
+        job: &WorkerJob,
+        expected_off: u64,
+        expected_len: u64,
+        response: Response,
+    ) -> Result<Request> {
+        Ok(match response {
+            Response::Block { off, hash, data } => {
+                validate_range_reply(expected_off, expected_len, off, data.len())?;
+                Request::WriteRange {
+                    path: job.dst(),
+                    inplace: job.inplace,
+                    copy_id: self.copy_id(),
+                    attempt: job.attempt,
+                    off,
+                    hash,
+                    data,
+                }
+            }
+            Response::SparseBlock {
+                off,
+                len,
+                hash,
+                extents,
+            } => {
+                validate_sparse_reply(expected_off, expected_len, off, len, &extents)?;
+                Request::WriteSparseRange {
+                    path: job.dst(),
+                    inplace: job.inplace,
+                    copy_id: self.copy_id(),
+                    attempt: job.attempt,
+                    off,
+                    len,
+                    hash,
+                    extents,
+                }
+            }
+            other => bail!("unexpected response {other:?}"),
+        })
+    }
+
+    /// The caller collects the write reply.
+    fn send_range_write(&mut self, write: Request) -> Result<()> {
+        if let Some(buffer) = self.dst.send_recycling(write)? {
+            self.src.reuse_read_buffer(buffer);
+        }
+        Ok(())
+    }
+
     pub(super) fn transfer_range_pipeline(
         &mut self,
         job: &WorkerJob,
@@ -3627,53 +3677,14 @@ impl Worker {
                 };
 
                 let response = self.src.recv();
-                let n = match ok(response?, "read").inspect_err(|_| read_failed = true)? {
-                    Response::Block { off, hash, data } => {
-                        validate_range_reply(expected_off, expected_len, off, data.len())?;
-                        let n = data.len() as u64;
-                        self.limit_local_write(n);
-                        if self.local_write_cancelled() {
-                            break;
-                        }
-                        if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
-                            path: job.dst(),
-                            inplace: job.inplace,
-                            copy_id: self.copy_id(),
-                            attempt: job.attempt,
-                            off,
-                            hash,
-                            data,
-                        })? {
-                            self.src.reuse_read_buffer(buffer);
-                        }
-                        n
-                    }
-                    Response::SparseBlock {
-                        off,
-                        len,
-                        hash,
-                        extents,
-                    } => {
-                        validate_sparse_reply(expected_off, expected_len, off, len, &extents)?;
-                        self.limit_local_write(u64::from(len));
-                        if self.local_write_cancelled() {
-                            break;
-                        }
-                        self.dst.send(Request::WriteSparseRange {
-                            path: job.dst(),
-                            inplace: job.inplace,
-                            copy_id: self.copy_id(),
-                            attempt: job.attempt,
-                            off,
-                            len,
-                            hash,
-                            extents,
-                        })?;
-                        u64::from(len)
-                    }
-                    other => bail!("unexpected response {other:?}"),
-                };
-                pending_writes.push_back((slot, n, started));
+                let response = ok(response?, "read").inspect_err(|_| read_failed = true)?;
+                let write = self.range_write_request(job, expected_off, expected_len, response)?;
+                self.limit_local_write(expected_len);
+                if self.local_write_cancelled() {
+                    break;
+                }
+                self.send_range_write(write)?;
+                pending_writes.push_back((slot, expected_len, started));
                 while pending_writes.len() >= write_window
                     || upload.as_ref().is_some_and(|upload| {
                         pending_writes.iter().map(|(_, n, _)| *n).sum::<u64>() >= upload.window()

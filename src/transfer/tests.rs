@@ -6437,6 +6437,50 @@ fn local_capacity_error_survives_connection_loss_during_drain() {
 }
 
 #[test]
+fn capped_local_range_cancelled_on_read_submits_and_credits_neither_block_type() {
+    for sparse in [false, true] {
+        let (sched, range, job) = pipeline_ranges(&[(0, 512)]);
+        let hash = content_digest(&[0; 512]);
+        let reply = if sparse {
+            Response::SparseBlock {
+                off: 0,
+                len: 512,
+                hash,
+                extents: vec![],
+            }
+        } else {
+            Response::Block {
+                off: 0,
+                hash,
+                data: vec![0; 512].into(),
+            }
+        };
+        let src = Arc::new(Mutex::new(PipelineState {
+            replies: [reply].into(),
+            abort_on_receive: Some(sched.clone()),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.same_host = true;
+        opts.dst_remote = false;
+        opts.sparse = sparse;
+        worker.bwlimit = Some(Arc::new(BandwidthLimit::new(4096)));
+        let mut credited = 0;
+        worker
+            .transfer_range_pipeline(&job, &range, &mut credited, 512, 1, 1)
+            .unwrap();
+        assert!(sched.is_aborted());
+        assert!(src.lock().unwrap().replies.is_empty());
+        assert!(dst.lock().unwrap().requests.is_empty());
+        assert_eq!(credited, 0);
+        assert_eq!(job.done().load(Relaxed), 0);
+        assert_eq!(worker.progress.bytes_done.load(Relaxed), 0);
+    }
+}
+
+#[test]
 fn an_aborted_capped_local_stream_does_not_submit_the_claimed_block() {
     let (sched, range, _) = pipeline_ranges(&[(0, 512)]);
     let src = Arc::new(Mutex::new(PipelineState {
@@ -12448,5 +12492,261 @@ fn streaming_downloads_keep_exact_claims_without_buffered_file_ids() {
                 assert_eq!(seen.record(name, first), Contested);
             }
         }
+    }
+}
+
+fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
+    let sched = Arc::new(Sched::new(512, 8192));
+    for name in [b"a", b"b", b"c", b"d"].into_iter().take(files) {
+        sched.push_file(pipeline_job(name, 512));
+    }
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState {
+        defers: true,
+        answer: Some(Box::new(|request| match request {
+            Request::ReadRange {
+                source: Some(_),
+                off: 0,
+                len: 512,
+                path,
+                ..
+            } if path[0] >= b'c' => block_reply(),
+            Request::StatMany {
+                paths,
+                sources: Some(sources),
+                follow: false,
+            } if paths.len() == 1 && sources.len() == 1 => Response::Stats(vec![Some(
+                pipeline_job(&paths[0], 512).data.entry.to_entry(),
+            )]),
+            other => panic!("unexpected source request {other:?}"),
+        })),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        answer: Some(Box::new(|request| match request {
+            Request::TrySnapshotAhead { path, .. } => Response::Snapshot(if path[0] < b'c' {
+                SnapshotReply::Ready
+            } else {
+                SnapshotReply::Unused
+            }),
+            Request::PublishSnapshot { path, .. } => {
+                assert!(path[0] < b'c');
+                Response::Snapshot(SnapshotReply::Linked {
+                    dev: 1,
+                    ino: path[0].into(),
+                    partials_remain: false,
+                })
+            }
+            Request::Prepare { path, .. } if path[0] >= b'c' => prepared_reply(),
+            Request::WriteRange { path, .. } | Request::Finalize { path, .. }
+                if path[0] >= b'c' =>
+            {
+                Response::Ok
+            }
+            other => panic!("unexpected snapshot request {other:?}"),
+        })),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    opts.snapshots.link_dest.push("previous".into());
+    worker.fast_batch_files = 16;
+    worker
+        .progress
+        .bytes_total
+        .store(files as u64 * 512, Relaxed);
+    (sched, src, dst, worker)
+}
+
+#[test]
+fn snapshot_pull_overlaps_checks_and_reads_but_rechecks_each_miss_after_writing() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+    assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 1024);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 1024);
+    let src = src.lock().unwrap();
+    assert_eq!(src.sent_at_receive[0], 2);
+    assert_eq!(src.requests.len(), 6);
+    assert_eq!(src.sent_at_receive[2], 4);
+    assert_eq!(src.sent_at_receive[4], 6);
+    for req in &src.requests[..2] {
+        assert!(matches!(req, Request::StatMany { paths, .. } if paths[0][0] < b'c'));
+    }
+    for (read, check) in src.requests[2..4].iter().zip(&src.requests[4..]) {
+        assert!(
+            matches!((read,check), (Request::ReadRange {path,..}, Request::StatMany {paths,..}) if *path == paths[0])
+        );
+    }
+    let dst = dst.lock().unwrap();
+    assert_eq!(dst.requests.len(), 12);
+    assert!(matches!(dst.requests[8], Request::WriteRange { .. }));
+    assert!(matches!(dst.requests[9], Request::WriteRange { .. }));
+    assert!(matches!(dst.requests[10], Request::Finalize { .. }));
+    assert!(matches!(dst.requests[11], Request::Finalize { .. }));
+}
+
+#[test]
+fn snapshot_pull_drains_after_abort_without_linking_or_reading_misses() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+    src.lock().unwrap().abort_on_receive = Some(sched.clone());
+    worker.run_inner().unwrap();
+    assert!(sched.is_aborted());
+    let src = src.lock().unwrap();
+    assert_eq!(src.requests.len(), 2);
+    assert!(src.replies.is_empty() && src.deferred.is_empty() && src.arrived.is_empty());
+    assert!(dst
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .all(|r| matches!(r, Request::TrySnapshotAhead { .. })));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 0);
+}
+
+#[test]
+fn snapshot_pull_aborted_during_reads_drains_without_publishing_misses() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+    {
+        let mut src = src.lock().unwrap();
+        src.abort_on_receive = Some(sched.clone());
+        src.abort_receive_number = Some(3);
+    }
+    worker.run_inner().unwrap();
+    assert!(sched.is_aborted());
+    let src = src.lock().unwrap();
+    assert_eq!(src.requests.len(), 4);
+    assert!(src.replies.is_empty() && src.deferred.is_empty() && src.arrived.is_empty());
+    assert!(!dst
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .any(|r| matches!(r, Request::WriteRange { .. } | Request::Finalize { .. })));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 2);
+}
+
+#[test]
+fn snapshot_pull_parking_during_discovery_keeps_link_eligibility() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
+    worker.gate = Gate::new(2);
+    worker.gate.mark_ready(0);
+    worker.gate.mark_ready(1);
+    worker.id = 1;
+    {
+        let mut dst = dst.lock().unwrap();
+        dst.gate_changes.push((1, worker.gate.clone(), 1));
+        let mut answer = dst.answer.take().unwrap();
+        dst.answer = Some(Box::new(move |request| match request {
+            Request::TrySnapshotAhead {
+                path,
+                reserved: None,
+                ..
+            } => Response::Snapshot(SnapshotReply::Shared((1, path[0].into()))),
+            other => answer(other),
+        }));
+    }
+    worker.process_item(sched.next()).unwrap();
+    assert!(!worker.gate.allowed(1));
+    assert!(src.lock().unwrap().requests.is_empty());
+    worker.id = 0;
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 1024);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 2);
+}
+
+#[test]
+fn snapshot_pull_empty_miss_leaves_a_single_read_publication_deferred() {
+    let (sched, src, _, mut worker) = snapshot_pull_fixture(4);
+    sched.jobs.lock().unwrap()[3].entry.size = 0;
+    {
+        let mut src = src.lock().unwrap();
+        let mut answer = src.answer.take().unwrap();
+        src.answer = Some(Box::new(move |request| match &request {
+            Request::StatMany { paths, .. } if paths[0][0] == b'd' => {
+                Response::Stats(vec![Some(pipeline_job(b"d", 0).data.entry.to_entry())])
+            }
+            _ => answer(request),
+        }));
+    }
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(worker.publications.len(), 2);
+    worker.settle_publications(true).unwrap();
+    assert!(sched.finished());
+    assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 512);
+}
+
+#[test]
+fn snapshot_pull_requeues_only_unfinished_probes_after_a_lost_reply() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+    src.lock().unwrap().fail_receive = Some(2);
+    let first = sched.next();
+    assert!(worker.process_item(first).is_err());
+    let destination = dst.lock().unwrap();
+    let Some(Request::PublishSnapshot { path, .. }) = destination.requests.last() else {
+        panic!("one link should be complete")
+    };
+    assert_eq!(worker.progress.files_done.load(Relaxed), 1);
+    for _ in 0..3 {
+        let Item::File(i) = sched.next() else {
+            panic!("expected unfinished file")
+        };
+        assert_ne!(&worker.job(i).dst(), path);
+        sched.ranges_ready(i, vec![]);
+    }
+    assert!(sched.finished());
+}
+
+#[test]
+fn snapshot_pull_error_in_one_check_cannot_authorize_its_link_or_stop_a_peer() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
+    {
+        let mut src = src.lock().unwrap();
+        src.answer = None;
+        src.replies
+            .push_back(Response::Err("cannot stat source".into()));
+        src.replies.push_back(Response::Stats(vec![Some(
+            pipeline_job(b"b", 512).data.entry.to_entry(),
+        )]));
+    }
+    worker.process_item(sched.next()).unwrap();
+    assert!(sched.finished());
+    let src = src.lock().unwrap();
+    let confirmed = match &src.requests[1] {
+        Request::StatMany { paths, .. } => &paths[0],
+        _ => panic!("expected second source check"),
+    };
+    let dst = dst.lock().unwrap();
+    assert_eq!(dst.requests.len(), 3);
+    assert!(
+        matches!(&dst.requests[2], Request::PublishSnapshot { path, .. }
+        if path.starts_with(confirmed))
+    );
+    assert_eq!(worker.progress.files_done.load(Relaxed), 1);
+    assert_eq!(worker.progress.errors.load(Relaxed), 1);
+}
+
+#[test]
+fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
+    let (_, _, _, worker) = snapshot_pull_fixture(4);
+    assert!(worker.snapshot_candidate(0));
+    for set in [
+        (|o: &mut Opts| o.checksum = true) as fn(&mut Opts),
+        |o| o.hash_or_copy = true,
+        |o| o.snapshots.dedupe = true,
+        |o| o.restricted_receiver = true,
+        |o| o.restricted_source = true,
+        |o| o.hardlinks = true,
+        |o| o.dst_remote = true,
+        |o| o.src_remote = false,
+    ] {
+        let (_, _, _, mut worker) = snapshot_pull_fixture(4);
+        set(Arc::get_mut(&mut worker.opts).unwrap());
+        assert!(!worker.snapshot_candidate(0));
     }
 }

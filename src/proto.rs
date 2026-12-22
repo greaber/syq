@@ -1792,6 +1792,16 @@ pub enum WireRequest<Data> {
     /// Scan exact registered regular files in order. Each has the usual
     /// ScanBatch and ScanDone replies. The first error ends the request.
     ScanFiles(Vec<RegisteredPath>),
+    /// Like TrySnapshot, on the local receiver only. Keep the other
+    /// candidates of this group open, starting a new group at `first`.
+    /// PublishSnapshot consumes a candidate by its rooted destination.
+    TrySnapshotAhead {
+        path: PathBytes,
+        plan: Box<SnapshotPlan>,
+        first: bool,
+        /// Coordinate aliases across local workers before holding a donor.
+        reserved: Option<(u64, u64)>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1830,6 +1840,10 @@ pub enum SnapshotReply {
         ino: u64,
         partials_remain: bool,
     },
+    /// Try this file individually once the other candidates have settled.
+    TryAlone,
+    /// Recheck this potentially shared donor after reserving its identity.
+    Shared((u64, u64)),
 }
 
 /// A non-fatal scan problem. `path` is where it happened, relative to the

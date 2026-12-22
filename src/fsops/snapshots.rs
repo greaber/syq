@@ -145,8 +145,17 @@ pub(super) struct PendingLink {
     passed_over: u8,
 }
 
+impl PendingLink {
+    fn targets(&self, target: &RootedTarget) -> bool {
+        self.target.root.identity() == target.root.identity()
+            && self.target.relative == target.relative
+    }
+}
+
 /// What a same-name snapshot file offers.
 enum Candidate {
+    /// Coordinate with workers linking another name before validating it.
+    Shared((u64, u64)),
     /// It can be linked, as `RootMetadata` showed it.
     Link(RootMetadata),
     /// Its contents are all that is left to compare.
@@ -163,15 +172,13 @@ impl FsOps {
         path: &[u8],
         remove_partials: bool,
     ) -> Result<Response> {
-        let pending = self
-            .snapshot_link
-            .take()
-            .context("no snapshot link prepared")?;
         let target = self.destination_mutation_target(path)?;
-        anyhow::ensure!(
-            target.location() == pending.target.location(),
-            "prepared snapshot target changed"
-        );
+        let index = self
+            .snapshot_links
+            .iter()
+            .position(|link| link.targets(&target))
+            .context("no snapshot link prepared for this target")?;
+        let pending = self.snapshot_links.swap_remove(index);
         // Whatever stops the link, the file is copied instead.
         let unused = |raised: u8| {
             notice(pending.passed_over | raised);
@@ -226,13 +233,35 @@ impl FsOps {
         Err(error)
     }
 
-    pub(super) fn try_snapshot(&mut self, path: &[u8], plan: &SnapshotPlan) -> Result<Response> {
+    pub(super) fn try_snapshot(
+        &mut self,
+        path: &[u8],
+        plan: &SnapshotPlan,
+        ahead: bool,
+        reserved: Option<(u64, u64)>,
+    ) -> Result<Response> {
         let snapshots = SNAPSHOTS
             .get()
             .context("snapshot lookup requires a configured local receiver")?;
         let target = self.destination_mutation_target(path)?;
-        self.snapshot_link = None;
+        if ahead {
+            // A miss can overlap its read with other misses only if there is
+            // nothing to resume or clean up. An unknown scan proves nothing.
+            if self.descriptor_session.partials.contains(&target) != Some(false)
+                || self.snapshot_links.len() >= FD_CACHE_MAX
+                || self.snapshot_links.iter().any(|link| link.targets(&target))
+            {
+                return Ok(Response::Snapshot(SnapshotReply::TryAlone));
+            }
+            // Charge the held files to this connection's existing descriptor
+            // cache. No range reads or writes interleave with a group.
+            self.make_cache_room();
+        }
         let lookup = snapshot_path(snapshots, &target, &plan.lookup);
+        // With overlapping snapshot roots even a single name can be
+        // reached by two different relative paths.
+        let reserve_from_nlink =
+            (ahead && reserved.is_none()).then_some(if snapshots.roots.len() > 1 { 1 } else { 2 });
         // Notices for directories passed over, raised only if no later one
         // gives the link.
         let mut passed_over = 0;
@@ -241,9 +270,26 @@ impl FsOps {
                 continue;
             };
             if self.owned.is_none() {
-                match self.match_snapshot(root, &target, &mut file, plan, &mut passed_over) {
+                match self.match_snapshot(
+                    root,
+                    &target,
+                    &mut file,
+                    plan,
+                    &mut passed_over,
+                    reserve_from_nlink,
+                ) {
+                    Ok(Some(Candidate::Shared(key))) => {
+                        return Ok(Response::Snapshot(SnapshotReply::Shared(key)));
+                    }
                     Ok(Some(Candidate::Link(checked))) => {
-                        self.snapshot_link = Some(Box::new(PendingLink {
+                        let key = (checked.dev, checked.ino);
+                        if reserved.is_some_and(|expected| key != expected) {
+                            // The old name changed while waiting for a peer.
+                            // Do not link the replacement.
+                            notice(passed_over);
+                            return Ok(Response::Snapshot(SnapshotReply::Unused));
+                        }
+                        self.snapshot_links.push(PendingLink {
                             root,
                             donor: lookup,
                             file,
@@ -256,7 +302,7 @@ impl FsOps {
                                 .as_deref()
                                 .is_some_and(|m| m.atime.is_some()),
                             passed_over,
-                        }));
+                        });
                         return Ok(Response::Snapshot(SnapshotReply::Ready));
                     }
                     // Asked again with the hash, the lookup raises them again.
@@ -278,6 +324,7 @@ impl FsOps {
         file: &mut File,
         plan: &SnapshotPlan,
         passed_over: &mut u8,
+        reserve_from_nlink: Option<u64>,
     ) -> Result<Option<Candidate>> {
         let metadata = file.metadata()?;
         let before = root_metadata_from_std(&metadata)?;
@@ -335,6 +382,12 @@ impl FsOps {
             if hash.verify_reader(file).is_err() {
                 return Ok(None);
             }
+        }
+        // A peer may already have linked the same inode while we inspected
+        // its metadata. This is only discovery. Repeat the entire lookup and
+        // both metadata checks under the reservation before holding a donor.
+        if reserve_from_nlink.is_some_and(|minimum| before.nlink >= minimum) {
+            return Ok(Some(Candidate::Shared((before.dev, before.ino))));
         }
         let after = root_metadata_from_std(&file.metadata()?)?;
         if !before.same_except_access_time(after)

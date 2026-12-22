@@ -12,8 +12,9 @@
 //!
 //! At most `MAX_HELD` files are held. Beyond that the one used least
 //! recently is let go, unless a connection is using it. A worker has at most
-//! three files in flight: the one it writes and up to two whose publication
-//! is in flight (`transfer::publication`). So what is let go is a file that
+//! three files in flight. It writes one while publishing up to two others,
+//! or stages and publishes up to three snapshot misses as a group
+//! (`transfer::publication`). So what is let go is a file that
 //! failed and was not retried.
 //!
 //! Each connection also remembers the last few files its Finalize published

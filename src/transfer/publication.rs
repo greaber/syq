@@ -28,7 +28,8 @@ use crate::conn::PendingReply;
 /// Two let a publication that waits on both connections (a remote source's
 /// check, then a remote destination's `Finalize`) overlap the next file's
 /// work in each, and keep at most three files per worker unfinished at the
-/// destination (`fsops::stages`).
+/// destination (`fsops::stages`). Snapshot misses can use all three slots
+/// together, draining them before starting any further work.
 pub(super) const DEFERRED_PUBLICATIONS: usize = 2;
 
 /// A match retains no stage. Each consumed hash reply can give its slot
@@ -95,6 +96,17 @@ impl Worker {
         if let Err(error) = room {
             return self.publication_failed(idx, matched, error);
         }
+        self.begin_publication(idx, matched)
+    }
+
+    /// The caller has reserved room for this publication. A group of
+    /// snapshot misses starts all its checks before draining them, with
+    /// no further stages opened until all of these are settled.
+    pub(super) fn begin_publication(
+        &mut self,
+        idx: usize,
+        matched: Option<MetadataOutcome>,
+    ) -> Result<()> {
         let begun = self
             .publication_checks(idx, matched.is_some())
             .and_then(|checked| {

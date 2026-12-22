@@ -283,20 +283,27 @@ fn snapshot_flags_reject_unsupported_endpoints() {
     }
 }
 
-fn ssh_pull(tree: &Tmp, snapshot: &str) -> Output {
+fn ssh_pull_command(tree: &Tmp, snapshot: &str) -> Command {
     let rsh = fake_rsh(tree);
-    Command::new(env!("CARGO_BIN_EXE_syq"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
         .current_dir(&tree.0)
-        .args(["cp", "--no-tcp", snapshot, "--from", "host", "--srcs-in"])
-        .arg(tree.path("src"))
-        .args(["--into", "dst", "--rsh"])
+        .args(["cp", "--no-tcp", snapshot, "--from", "host", "--rsh"])
         .arg(rsh)
         .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
         .env("FAKE_REMOTE_HOME", tree.path("remote-home"))
         .env("FAKE_REMOTE_BIN", tree.path("remote-bin"))
         .env("FAKE_RSH_LOG", tree.path("rsh.log"))
         .env("XDG_CONFIG_HOME", tree.path("config"))
-        .env("XDG_CACHE_HOME", tree.path("cache"))
+        .env("XDG_CACHE_HOME", tree.path("cache"));
+    command
+}
+
+fn ssh_pull(tree: &Tmp, snapshot: &str) -> Output {
+    ssh_pull_command(tree, snapshot)
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args(["--into", "dst"])
         .run()
         .unwrap()
 }
@@ -536,4 +543,334 @@ fn a_link_keeps_a_selected_file_named_as_its_partial() {
     );
     assert_eq!(inode(&tree, "old/item"), inode(&tree, "dst/item"));
     assert_eq!(read(&tree.path(&format!("dst/{payload}"))), b"selected");
+}
+
+/// The single-name donors are held before we change anything. The shared
+/// inode needs fresh validation after its sibling has been linked.
+#[cfg(debug_assertions)]
+#[test]
+fn snapshot_pull_rechecks_each_held_donor_source_and_destination() {
+    let tree = Tmp::new();
+    for name in [
+        "unchanged",
+        "alias",
+        "source",
+        "donor",
+        "mode",
+        "keep",
+        "plain",
+        "missing",
+        "resume",
+        "symlink",
+    ] {
+        fixture(&tree, &format!("src/{name}"), b"good");
+    }
+    for name in ["unchanged", "source", "donor", "mode", "keep"] {
+        fixture(&tree, &format!("old/{name}"), b"good");
+    }
+    fs::hard_link(tree.path("old/unchanged"), tree.path("old/alias")).unwrap();
+    fixture(&tree, "outside", b"evil");
+    std::os::unix::fs::symlink("../outside", tree.path("old/symlink")).unwrap();
+    let partial = tree.path("dst/.resume.syq-tmp.aaaaaaaaaaaaaaaa");
+    write(&partial, b"junk");
+    let ready = tree.path("ready");
+    let go = tree.path("continue");
+    let mut child = ssh_pull_command(&tree, "--link-dest=old")
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args(["--into", "dst"])
+        .args(["--if-exists=keep", "--performance-tuning=workers=1"])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+        .env("SYQ_TEST_SNAPSHOT_READY_FILE", &ready)
+        .env("SYQ_TEST_SNAPSHOT_CONTINUE_FILE", &go)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "held snapshot donors");
+    assert!(!tree.path("dst/unchanged").exists());
+    fixture(&tree, "src/source", b"new!");
+    set_mtime(&tree.path("src/source"), TIME + 1);
+    // Dropping the name changes the held file's link count even where
+    // renaming alone may leave its change time untouched.
+    let original = fs::File::open(tree.path("old/donor")).unwrap();
+    fs::remove_file(tree.path("old/donor")).unwrap();
+    fixture(&tree, "old/donor", b"evil");
+    let original_mode = tree
+        .path("old/mode")
+        .metadata()
+        .unwrap()
+        .permissions()
+        .mode();
+    let changed = (original_mode ^ 0o100) & 0o777;
+    fs::set_permissions(tree.path("old/mode"), fs::Permissions::from_mode(changed)).unwrap();
+    fixture(&tree, "dst/keep", b"mine");
+    release_confinement_barrier(&go);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    for name in ["unchanged", "alias"] {
+        assert_eq!(
+            inode(&tree, &format!("dst/{name}")),
+            inode(&tree, "old/unchanged")
+        );
+    }
+    for name in ["plain", "missing", "resume", "symlink", "donor", "mode"] {
+        assert_eq!(read(&tree.path(&format!("dst/{name}"))), b"good", "{name}");
+    }
+    assert_eq!(read(&tree.path("dst/source")), b"new!");
+    assert_eq!(read(&tree.path("old/source")), b"good");
+    assert_eq!(read(&tree.path("dst/keep")), b"mine");
+    assert_eq!(read(&tree.path("old/donor")), b"evil");
+    assert_ne!(
+        inode(&tree, "dst/donor"),
+        original.metadata().unwrap().ino()
+    );
+    assert_ne!(inode(&tree, "dst/mode"), inode(&tree, "old/mode"));
+    assert_eq!(
+        tree.path("old/mode")
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        changed
+    );
+    assert_earlier_partial_removed_where_possible(&partial);
+}
+
+/// The first check happens after the receiver has written the first
+/// file. A rejected leaf must not fail the other files in flight.
+#[cfg(debug_assertions)]
+#[test]
+fn snapshot_pull_replaced_exact_source_fails_only_that_miss() {
+    let tree = Tmp::new();
+    fs::create_dir(tree.path("old")).unwrap();
+    let names = ["a", "b", "c", "d"];
+    for name in names {
+        fixture(&tree, &format!("src/{name}"), b"good");
+    }
+    let ready = tree.path("ready");
+    let go = tree.path("continue");
+    let mut child = ssh_pull_command(&tree, "--link-dest=old")
+        .args(names.map(|name| tree.path(&format!("src/{name}"))))
+        .args(["--into", "dst", "--performance-tuning=workers=1"])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &go)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "staged snapshot miss");
+    let staged = fs::read_dir(tree.path("dst"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(b".a.syq-tmp.")
+        });
+    assert_eq!(read(&staged.expect("first miss already staged")), b"good");
+    fs::rename(tree.path("src/a"), tree.path("original")).unwrap();
+    fixture(&tree, "src/a", b"evil");
+    release_confinement_barrier(&go);
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("registered source leaf changed identity"),
+        "{output:?}"
+    );
+    assert!(!tree.path("dst/a").exists());
+    for name in ["b", "c", "d"] {
+        assert_eq!(read(&tree.path(&format!("dst/{name}"))), b"good");
+    }
+}
+
+#[test]
+fn snapshot_pull_coordinates_a_single_name_reachable_from_two_snapshot_roots() {
+    let tree = Tmp::new();
+    fixture(&tree, "old/nested/item", b"good");
+    fixture(&tree, "src/item", b"good");
+    fixture(&tree, "src/nested/item", b"good");
+    let output = ssh_pull_command(&tree, "--link-dest=old/nested")
+        .arg("--link-dest=old")
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args(["--into", "dst", "--performance-tuning=workers=1"])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    for name in ["dst/item", "dst/nested/item"] {
+        assert_eq!(inode(&tree, name), inode(&tree, "old/nested/item"));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn snapshot_pull_reconnect_cannot_reselect_a_rejected_donor() {
+    for lost in ["1", "2"] {
+        let tree = Tmp::new();
+        let names = ["a", "b", "c", "d"];
+        for name in names {
+            fixture(&tree, &format!("old/{name}"), b"good");
+            fixture(&tree, &format!("src/{name}"), b"good");
+        }
+        let ready = tree.path("ready");
+        let go = tree.path("continue");
+        let drop = tree.path("dropped");
+        let mut child = ssh_pull_command(&tree, "--link-dest=old")
+            .arg("--srcs-in")
+            .arg(tree.path("src"))
+            .args(["--into", "dst", "--performance-tuning=workers=1"])
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_SNAPSHOT_READY_FILE", &ready)
+            .env("SYQ_TEST_SNAPSHOT_CONTINUE_FILE", &go)
+            .env("SYQ_TEST_DROP_AFTER_REQUEST", "read")
+            .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", lost)
+            .env("SYQ_TEST_DROP_MARKER", &drop)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "held donors before reconnect");
+        for name in names {
+            fs::remove_file(tree.path(&format!("old/{name}"))).unwrap();
+            fixture(&tree, &format!("old/{name}"), b"evil");
+        }
+        release_confinement_barrier(&go);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+        assert!(drop.exists(), "{output:?}");
+        for name in names {
+            let dst = format!("dst/{name}");
+            let donor = format!("old/{name}");
+            assert_eq!(read(&tree.path(&dst)), b"good", "{dst}, lost reply {lost}");
+            assert_eq!(read(&tree.path(&donor)), b"evil");
+            assert_ne!(inode(&tree, &dst), inode(&tree, &donor));
+        }
+        assert!(partial_files(&tree.path("dst")).is_empty());
+    }
+}
+
+#[test]
+fn snapshot_pull_reports_links_copies_and_metadata_repairs_separately() {
+    let tree = Tmp::new();
+    for path in [
+        "src/link",
+        "old/link",
+        "src/one",
+        "src/two",
+        "src/repair",
+        "dst/repair",
+    ] {
+        fixture(&tree, path, b"data");
+        let mode = if path == "dst/repair" { 0o600 } else { 0o644 };
+        fs::set_permissions(tree.path(path), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    // A quick match lets the planner repair the mode. Make the worker
+    // compare the contents and carry the repair through publication.
+    set_mtime(&tree.path("dst/repair"), TIME - 1);
+    let output = ssh_pull_command(&tree, "--link-dest=old")
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args([
+            "--into",
+            "dst",
+            "--copy-metadata=permissions",
+            "--results-fd=1",
+            "--performance-tuning=workers=1",
+        ])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(inode(&tree, "dst/link"), inode(&tree, "old/link"));
+    assert_eq!(
+        tree.path("dst/repair").metadata().unwrap().mode() & 0o777,
+        0o644
+    );
+    let records: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut transferred: Vec<_> = records
+        .iter()
+        .filter(|r| r["type"] == "operation_result" && r["action"] == "transfer_file")
+        .map(|r| r["dst"]["value"].as_str().unwrap())
+        .collect();
+    transferred.sort_unstable();
+    assert_eq!(transferred, ["link", "one", "two"]);
+    let result = records.last().unwrap();
+    assert_eq!(result["files_transferred"], 3);
+    assert_eq!(result["files_unchanged"], 1);
+    assert_eq!(result["metadata_updates"], 1);
+    assert_eq!(result["bytes_transferred"], 8);
+    assert_eq!(result["bytes_unchanged"], 8);
+}
+
+#[test]
+fn snapshot_pull_coordinates_aliases_between_workers() {
+    let tree = Tmp::new();
+    fixture(&tree, "old/basis", b"good");
+    for i in 0..48 {
+        fixture(&tree, &format!("src/{i:02}"), b"good");
+        fs::hard_link(tree.path("old/basis"), tree.path(&format!("old/{i:02}"))).unwrap();
+    }
+    let output = ssh_pull_command(&tree, "--link-dest=old")
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args(["--into", "dst", "--performance-tuning=workers=2"])
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    for i in 0..48 {
+        assert_eq!(
+            inode(&tree, &format!("dst/{i:02}")),
+            inode(&tree, "old/basis")
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn snapshot_pull_missing_source_keeps_its_os_error_and_healthy_peer() {
+    let tree = Tmp::new();
+    fs::create_dir(tree.path("old")).unwrap();
+    fixture(&tree, "src/gone", b"data");
+    fixture(&tree, "src/peer", b"good");
+    let ready = tree.path("ready");
+    let go = tree.path("continue");
+    let mut child = ssh_pull_command(&tree, "--link-dest=old")
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args([
+            "--into",
+            "dst",
+            "--results=result.ndjson",
+            "--performance-tuning=workers=1",
+        ])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+        .env("SYQ_TEST_SNAPSHOT_READY_FILE", &ready)
+        .env("SYQ_TEST_SNAPSHOT_CONTINUE_FILE", &go)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "snapshot misses before read");
+    fs::remove_file(tree.path("src/gone")).unwrap();
+    release_confinement_barrier(&go);
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let results = fs::read_to_string(tree.path("result.ndjson")).unwrap();
+    assert!(
+        results.lines().any(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            event["type"] == "error" && event["os_kind"] == "not_found"
+        }),
+        "{results}"
+    );
+    assert!(!tree.path("dst/gone").exists());
+    assert_eq!(read(&tree.path("dst/peer")), b"good");
 }

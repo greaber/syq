@@ -673,7 +673,7 @@ pub struct FsOps {
     /// One final-file descriptor retained between the hash response and the
     /// controller's decision to repair or accept that exact inode.
     held_basis: Option<HeldBasis>,
-    snapshot_link: Option<Box<snapshots::PendingLink>>,
+    snapshot_links: Vec<snapshots::PendingLink>,
     /// The copy whose stages and in-place files this connection's requests
     /// write (`stages`): its own in a process that serves several copies.
     stage_scope: u64,
@@ -1067,7 +1067,7 @@ impl FsOps {
             fds: HashMap::new(),
             fd_order: Vec::new(),
             held_basis: None,
-            snapshot_link: None,
+            snapshot_links: Vec::new(),
             stage_scope: 0,
             stage_connection: stages::new_connection(),
             finalize_repeated: false,
@@ -2201,6 +2201,7 @@ impl FsOps {
                 | Request::ReuseComparedRange { .. }
                 | Request::FinishBasis { .. }
                 | Request::TrySnapshot { .. }
+                | Request::TrySnapshotAhead { .. }
                 | Request::PublishSnapshot { .. }
                 | Request::WriteRange { .. }
                 | Request::WriteSparseRange { .. }
@@ -2548,6 +2549,7 @@ impl FsOps {
             | Request::HashAndHold { path, .. }
             | Request::FinishBasis { path, .. }
             | Request::TrySnapshot { path, .. }
+            | Request::TrySnapshotAhead { path, .. }
             | Request::PublishSnapshot { path, .. }
             | Request::SeedBasis { path, .. }
             | Request::StageBasis { path, .. }
@@ -2679,7 +2681,7 @@ impl FsOps {
     /// Close the oldest cached descriptor if the cache is full, before
     /// another is opened for it.
     fn make_cache_room(&mut self) {
-        if self.fds.len() >= FD_CACHE_MAX {
+        if self.fds.len() + self.snapshot_links.len() >= FD_CACHE_MAX {
             let victim = self.fd_order.remove(0);
             self.fds.remove(&victim);
         }
