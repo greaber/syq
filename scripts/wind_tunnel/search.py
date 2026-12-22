@@ -43,24 +43,17 @@ class Hunt:
     def measure(self, candidates, draws=1, label="copies searched"):
         """The typical ratio of each candidate, or 0 when it is too small a
         difference in seconds to matter."""
-        chosen = {key(dials): situations.Situation(key(dials), "", dials)
-                  for dials in candidates}
-        results = self.runs.results
+        chosen = [situations.Situation(key(dials), "", dials) for dials in candidates]
         base, new = self.runs.base, self.runs.new
-        arms = [base, new] if new else [base, *YARDSTICK]
-        self.runs.add([(situation, arm, draws) for name, situation in chosen.items()
-                       for arm in arms
-                       if len(results.get(name, {}).get(getattr(arm, "name", arm), [])) < draws],
-                      label)
+        yardstick = [base] if new else YARDSTICK
+        self.runs.add([(situation, arm, draws)
+                       for situation in {situation.name: situation for situation in chosen}.values()
+                       for arm in (new or base, *yardstick)], label)
         ratios = []
-        for dials in candidates:
-            mine = results[key(dials)]
-            tested = judge.seconds(mine[(new or base).name])[:draws]
-            if new:
-                against = judge.seconds(mine[base.name])[:draws]
-            else:
-                against = [min(times) for times in
-                           zip(*(judge.seconds(mine[count])[:draws] for count in YARDSTICK))]
+        for situation in chosen:
+            tested = judge.seconds(self.runs.of(situation, new or base)[:draws])
+            against = [min(times) for times in zip(
+                *(judge.seconds(self.runs.of(situation, arm)[:draws]) for arm in yardstick))]
             ratio = judge.typical([a / b for a, b in zip(tested, against)])
             more = judge.typical(tested) - judge.typical(against)
             ratios.append(ratio if more > SECONDS else 0.0)

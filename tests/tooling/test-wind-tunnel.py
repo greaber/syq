@@ -161,19 +161,18 @@ class Situations(unittest.TestCase):
         self.assertIn("2 CPUs", situations.words({"files": 500, "cpus": 2}))
 
 
-class FakeRuns:
+class FakeRuns(evaluate.Runs):
     """Copies whose time follows a rule instead of being run."""
 
     def __init__(self, rule):
-        self.base = machine.Build("base", "", None)
-        self.new = machine.Build("new", "", None)
-        self.results, self.rule, self.copies = {}, rule, 0
+        super().__init__(None, machine.Build("base", "", None), machine.Build("new", "", None))
+        self.rule = rule
 
     def add(self, wanted, _label):
         for situation, build, draws in wanted:
-            self.copies += draws
-            times = [result(self.rule(situations.full(situation.dials), build.name))] * draws
-            self.results.setdefault(situation.name, {}).setdefault(build.name, []).extend(times)
+            runs = self.of(situation, build)
+            runs += [result(self.rule(situations.full(situation.dials), build.name))
+                     for _ in range(draws - len(runs))]
 
 
 class Evaluating(unittest.TestCase):
@@ -189,6 +188,19 @@ class Evaluating(unittest.TestCase):
     def test_keeps_results_by_count_and_by_build(self):
         runs = self.add(result(3))
         self.assertEqual({name: len(found) for name, found in runs.items()}, {8: 1, "base": 2})
+
+    def test_runs_only_the_draws_it_lacks(self):
+        class Tunnel:
+            seeds = []
+
+            def run(self, copies, _label):
+                self.seeds += [copy.cases[-1]["files"]["seed"] for copy in copies]
+                return [result(3)] * len(copies)
+        runs = evaluate.Runs(Tunnel(), machine.Build("base", "", None))
+        situation = situations.Situation("one", "One", {"files": 10})
+        for draws in (1, 3, 2):
+            runs.add([(situation, runs.base, draws)])
+        self.assertEqual(Tunnel.seeds, [1, 2, 3])
 
     def test_a_copy_that_never_ends_is_a_result_but_a_wrong_one_is_not(self):
         stopped = result(3000) | {"correct": False, "failure": {"timed_out": True}}
