@@ -640,12 +640,13 @@ impl State {
     /// Tell `pressure` of an answer to a request sent at `place`, which has
     /// left the service.
     fn answered(&mut self, refused: bool, place: &Place, now: Instant) {
+        let Some(pressure) = &mut self.pressure else {
+            return;
+        };
         let current = place.generation == self.generation;
         let jitter = super::retry::jitter();
-        if let Some(pressure) = &mut self.pressure {
-            let change = pressure.answered(refused, current, self.active, jitter, now);
-            self.apply(change, now);
-        }
+        let change = pressure.answered(refused, current, self.active, jitter, now);
+        self.apply(change, now);
     }
     /// Take over a change `pressure` made to the limit.
     fn apply(&mut self, change: Change, now: Instant) {
@@ -1032,9 +1033,8 @@ impl Budget {
             }
         }
     }
-    /// Wake a new request if one may be sent. While the service refuses
-    /// some, it wakes the next in turn: few slots are free then, for perhaps
-    /// thousands that wait.
+    /// Wake a new request if one may be sent, which then wakes the next. While
+    /// the service refuses some, only a few of perhaps thousands may go.
     fn pass_on(&self, state: &State, now: Instant) {
         if state.admits(now) {
             self.changed.notify_one();
@@ -1091,9 +1091,7 @@ impl Budget {
                         shared: None,
                     };
                     state.send(&mut place, now);
-                    if state.pressure.is_some() {
-                        self.pass_on(&state, now);
-                    }
+                    self.pass_on(&state, now);
                     break place;
                 }
             }

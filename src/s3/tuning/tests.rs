@@ -844,6 +844,36 @@ async fn slots_survive_whatever_happens_to_their_requests() {
     }
 }
 
+/// While the service refuses requests, new ones wake each other, even if that
+/// ends before all of them have.
+#[tokio::test(start_paused = true)]
+async fn new_requests_wake_each_other_once_there_is_room() {
+    let budget = new_budget(None, None);
+    budget.configure(8, 8, false);
+    let refused = budget.acquire().await;
+    answer(&refused, 503);
+    drop(refused);
+    // One after another is refused, so there is a pause.
+    let mut new: Vec<_> = (0..8)
+        .map(|_| {
+            let budget = budget.clone();
+            tokio::spawn(async move { budget.acquire().await })
+        })
+        .collect();
+    settle().await;
+    assert!(new.iter().all(|request| !request.is_finished()));
+    // Someone gives up while waiting for its slot.
+    new.pop().unwrap().abort();
+    budget.configure(4, 8, false);
+    settle().await;
+    budget.configure(8, 8, false);
+    for request in new {
+        drop(request.await.unwrap());
+    }
+    let state = budget.state.lock().unwrap();
+    assert_eq!((state.active, state.refused), (0, 0));
+}
+
 #[tokio::test(start_paused = true)]
 async fn growth_wakes_every_waiting_request_it_admits() {
     let budget = new_budget(None, None);
@@ -1159,14 +1189,14 @@ async fn throttling_backs_off_and_growth_resumes_once_it_stops() {
     // tries for more now and then.
     let throttling = run.between(1.0, 7.0);
     assert!(
-        throttling.iter().all(|limit| (75..=125).contains(limit)),
+        throttling.iter().all(|limit| *limit <= 101 + 101 / 8),
         "{throttling:?}"
     );
     let average = throttling.iter().sum::<usize>() / throttling.len();
     assert!((95..=110).contains(&average), "{average}");
-    // Without throttling, growth resumes, by an eighth at a time once the
-    // limit is back where it was before.
-    let after = run.between(8.0, 14.0);
+    // Without throttling, growth resumes: by an eighth at a time, no
+    // longer doubling.
+    let after = run.between(7.0, 14.0);
     for pair in after.windows(2) {
         assert!(pair[1] <= pair[0] + pair[0] / 8 + 1, "{pair:?}");
     }
