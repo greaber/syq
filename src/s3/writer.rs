@@ -4,7 +4,11 @@ use anyhow::{Context, Result};
 use std::{
     fs::File,
     os::unix::fs::FileExt,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -22,6 +26,7 @@ pub(super) struct Writer {
     direct: Option<Arc<File>>,
     /// How much of a copy may wait in the page cache for the disk.
     cache_room: u64,
+    load: &'static DiskLoad,
     #[cfg(target_os = "linux")]
     writeback: Arc<Writeback>,
     file: Arc<File>,
@@ -42,6 +47,7 @@ impl Writer {
             } else {
                 u64::MAX
             },
+            load: &DISK_LOAD,
             #[cfg(target_os = "linux")]
             writeback: Arc::default(),
             direct,
@@ -50,8 +56,12 @@ impl Writer {
             parallel_ranges: false,
         })
     }
+    /// As if the disk had fallen behind, with this much room for a copy.
     #[cfg(test)]
     pub fn with_cache_room(mut self, bytes: u64) -> Self {
+        static BEHIND: DiskLoad = DiskLoad::new();
+        BEHIND.behind.store(true, Relaxed);
+        self.load = &BEHIND;
         self.cache_room = bytes;
         self
     }
@@ -77,6 +87,7 @@ impl Writer {
     fn sender(&self) -> &mpsc::Sender<Message> {
         self.send.get_or_init(|| {
             let file = self.file.clone();
+            let load = self.direct.is_some().then_some(self.load);
             // Queue at most 1 MiB per destination, including when parallel
             // ranges send larger batches. Chunks can share SDK allocations.
             let (send, mut recv) = mpsc::channel::<Message>(QUEUE_BYTES / self.batch_size());
@@ -100,6 +111,9 @@ impl Writer {
                                         "buffered_write",
                                         bytes.len() as u64,
                                     );
+                                    if let Some(load) = load {
+                                        load.wrote(Instant::now(), bytes.len() as u64, false);
+                                    }
                                 }
                                 Message::WriteBatch(bytes, offset) if error.is_none() => {
                                     let started = super::diagnostics::start();
@@ -108,6 +122,9 @@ impl Writer {
                                         error = Some(e.to_string());
                                     }
                                     super::diagnostics::elapsed(started, "buffered_write", length);
+                                    if let Some(load) = load {
+                                        load.wrote(Instant::now(), length, false);
+                                    }
                                 }
                                 Message::Write(_, _) | Message::WriteBatch(_, _) => {}
                                 Message::Barrier(reply) => {
@@ -132,12 +149,18 @@ impl Writer {
         })
     }
     /// Whether to write directly while `left` bytes of the copy are not
-    /// finished. Once those fit in the page cache, nothing has to wait for
-    /// the disk any more: the network alone sets the pace, and a program that
-    /// opens the file next finds the data in memory. Until then, direct
-    /// writes keep a long copy from filling memory with unwritten data.
+    /// finished. Direct writes take the least processor time, and keep a long
+    /// copy from filling memory with unwritten data. But once the disk holds
+    /// the ranges back and what is left fits in the page cache, nothing has to
+    /// wait for the disk any more: the network alone sets the pace, and a
+    /// program that opens the file next finds that data in memory.
     pub fn direct(&self, left: u64) -> bool {
-        self.direct.is_some() && left > self.cache_room
+        self.direct.is_some() && (left > self.cache_room || !self.load.behind())
+    }
+    /// Count a range as one that writes directly, until this is dropped.
+    pub fn direct_range(&self) -> DirectRange {
+        self.load.change(Instant::now(), |load| load.ranges += 1);
+        DirectRange(self.load)
     }
     /// Write a block of a range that started out with direct writes. It goes
     /// through the page cache as soon as other ranges do, since each kind of
@@ -149,15 +172,14 @@ impl Writer {
         length: usize,
         left: u64,
     ) -> Result<Aligned> {
-        let file = self
-            .direct
-            .as_ref()
-            .filter(|_| self.direct(left))
-            .unwrap_or(&self.file)
-            .clone();
+        let load = self.load;
+        let direct = self.direct.as_ref().filter(|_| self.direct(left));
+        let writing = direct.map(|_| load.write());
+        let file = direct.unwrap_or(&self.file).clone();
         tokio::task::spawn_blocking(move || {
             let started = super::diagnostics::start();
             file.write_all_at(&buffer.bytes()[..length], offset)?;
+            load.wrote(Instant::now(), length as u64, writing.is_some());
             super::diagnostics::elapsed(started, "direct_write", length as u64);
             Ok(buffer)
         })
@@ -212,6 +234,136 @@ impl Writer {
             self.file.set_len(self.size)?;
         }
         Ok(())
+    }
+}
+
+/// Notices when the disk holds direct writes back: the ranges writing
+/// directly then spend nearly all their time in writes, while their data waits
+/// in the sockets. The page cache takes more processor time, so its first use
+/// is a trial, and it stays in use only if data then arrives faster than the
+/// disk took it. All downloads of a process count together.
+pub(super) struct DiskLoad {
+    load: std::sync::Mutex<Load>,
+    behind: AtomicBool,
+}
+static DISK_LOAD: DiskLoad = DiskLoad::new();
+
+struct Load {
+    /// Ranges that write directly, and how many of them are in a write.
+    ranges: u32,
+    writing: u32,
+    changed: Option<Instant>,
+    /// Since the window began: its length, what was written, and the time
+    /// that all ranges together spent, and spent writing.
+    window: Duration,
+    bytes: u64,
+    spent: Duration,
+    spent_writing: Duration,
+    phase: Phase,
+}
+#[derive(Clone, Copy)]
+enum Phase {
+    /// The disk keeps up, as far as known.
+    Direct,
+    /// It does not, and takes this many bytes a second.
+    Behind(f64),
+    /// The page cache is in use, and has to beat that.
+    Trial(f64),
+    Settled,
+}
+
+impl DiskLoad {
+    /// Long enough to even out the bursts in which ranges fill their blocks.
+    const WINDOW: Duration = Duration::from_millis(50);
+    /// Long enough for direct writes under way to end, which the page cache
+    /// has to wait for, and for data that had piled up in the sockets.
+    const TRIAL: Duration = Duration::from_millis(500);
+
+    const fn new() -> Self {
+        Self {
+            load: std::sync::Mutex::new(Load {
+                ranges: 0,
+                writing: 0,
+                changed: None,
+                window: Duration::ZERO,
+                bytes: 0,
+                spent: Duration::ZERO,
+                spent_writing: Duration::ZERO,
+                phase: Phase::Direct,
+            }),
+            behind: AtomicBool::new(false),
+        }
+    }
+    fn behind(&self) -> bool {
+        self.behind.load(Relaxed)
+    }
+    fn change(&self, now: Instant, change: impl FnOnce(&mut Load)) {
+        let mut load = self.load.lock().unwrap_or_else(|e| e.into_inner());
+        let load = &mut *load;
+        let trial = matches!(load.phase, Phase::Trial(_));
+        if let Some(changed) = load.changed.filter(|_| load.ranges > 0 || trial) {
+            let passed = now.saturating_duration_since(changed);
+            load.window += passed;
+            load.spent += passed * load.ranges;
+            load.spent_writing += passed * load.writing;
+        }
+        load.changed = Some(now);
+        change(load);
+        if load.window < if trial { Self::TRIAL } else { Self::WINDOW } {
+            return;
+        }
+        let rate = load.bytes as f64 / load.window.as_secs_f64();
+        let waiting = load.spent_writing > load.spent * 3 / 4;
+        let was = self.behind();
+        let (phase, behind) = match load.phase {
+            Phase::Direct | Phase::Behind(_) if waiting => (Phase::Behind(rate), true),
+            Phase::Direct | Phase::Behind(_) => (Phase::Direct, false),
+            Phase::Trial(disk) => (Phase::Settled, rate > disk),
+            Phase::Settled => (Phase::Settled, was),
+        };
+        load.phase = phase;
+        self.behind.store(behind, Relaxed);
+        if behind != was || trial {
+            super::diagnostics::record(serde_json::json!({
+                "phase": "download_page_cache", "used": behind, "bytes_per_s": rate,
+            }));
+        }
+        load.start_window();
+    }
+    fn write(&'static self) -> DirectWrite {
+        self.change(Instant::now(), |load| load.writing += 1);
+        DirectWrite(self)
+    }
+    /// Count a finished write, and start the trial with the first one that
+    /// goes through the page cache.
+    fn wrote(&self, now: Instant, bytes: u64, direct: bool) {
+        self.change(now, |load| {
+            if let (Phase::Behind(disk), false) = (load.phase, direct) {
+                load.phase = Phase::Trial(disk);
+                load.start_window();
+            }
+            load.bytes += bytes;
+        });
+    }
+}
+
+impl Load {
+    fn start_window(&mut self) {
+        (self.window, self.bytes) = Default::default();
+        (self.spent, self.spent_writing) = Default::default();
+    }
+}
+
+pub(super) struct DirectRange(&'static DiskLoad);
+impl Drop for DirectRange {
+    fn drop(&mut self) {
+        self.0.change(Instant::now(), |load| load.ranges -= 1);
+    }
+}
+struct DirectWrite(&'static DiskLoad);
+impl Drop for DirectWrite {
+    fn drop(&mut self) {
+        self.0.change(Instant::now(), |load| load.writing -= 1);
     }
 }
 
@@ -739,6 +891,46 @@ mod tests {
         let read = |name| std::fs::read(dir.path().join(name)).unwrap();
         assert_eq!(read("direct"), [1; 4096]);
         assert_eq!(read("cached"), [[0; 4096], [2; 4096]].concat());
+    }
+    #[test]
+    fn a_disk_is_behind_while_ranges_wait_for_it_and_the_page_cache_is_faster() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Four ranges, each writing for so many of every 10 ms from `from`
+        // on, take 1 MB in that time.
+        let direct = |load: &DiskLoad, from: u64, writing: u64| {
+            load.change(at(from), |load| load.ranges = 4);
+            for round in 0..10 {
+                load.change(at(from + 10 * round), |load| load.writing = 4);
+                load.change(at(from + 10 * round + writing), |load| load.writing = 0);
+                load.wrote(at(from + 10 * round + writing), 1_000_000, true);
+            }
+            load.change(at(from + 100), |load| load.ranges = 0);
+        };
+        for (writing, behind) in [(1, false), (5, false), (7, false), (8, true), (9, true)] {
+            let load = DiskLoad::new();
+            direct(&load, 0, writing);
+            assert_eq!(load.behind(), behind, "{writing} of 10 ms");
+        }
+        // The disk takes 100 MB/s. While the copy is too large for the page
+        // cache, only that is known, for as long as it lasts. Half a second
+        // of cached writes then decides for good.
+        for (bytes, stays) in [(900_000, false), (1_100_000, true)] {
+            let load = DiskLoad::new();
+            for (from, writing) in [(0, 9), (2000, 1), (4000, 9), (6000, 9)] {
+                direct(&load, from, writing);
+                assert_eq!(load.behind(), writing == 9, "from {from}");
+            }
+            for round in 0..60 {
+                assert!(load.behind() || round > 49, "too early, at {round}");
+                load.wrote(at(9000 + 10 * round), bytes, false);
+            }
+            assert_eq!(load.behind(), stays, "{bytes}");
+            for writing in [1, 9] {
+                direct(&load, 20_000 * writing, writing);
+                assert_eq!(load.behind(), stays, "{bytes}, then {writing}");
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     #[tokio::test]

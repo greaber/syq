@@ -798,6 +798,7 @@ impl Engine {
                     DownloadSink::Writer(writer) => *writer,
                     DownloadSink::Memory(_) => unreachable!("memory sink is never direct"),
                 };
+                let _range = writer.direct_range();
                 let mut body = body.into_async_read();
                 let mut buffer = writer::Aligned::pooled()?;
                 while done < length {
