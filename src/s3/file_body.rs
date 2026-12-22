@@ -156,16 +156,35 @@ impl Opened {
     }
 }
 
+/// The BLAKE3 hash of what a body has sent, once it was read to its end.
+#[derive(Clone, Default)]
+pub(super) struct SentHash(Arc<Mutex<Option<blake3::Hash>>>);
+impl SentHash {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<blake3::Hash>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn get(&self) -> Option<String> {
+        self.slot().map(|hash| hash.to_hex().to_string())
+    }
+}
+
 /// The upload body for `length` bytes of the opened source from `offset`.
 /// Each copy the SDK makes of the body starts again at `offset`. A body fails
 /// rather than finish once the source no longer matches what was selected: a
 /// short read, or a changed size or timestamp when the last chunk has been
 /// read. That failure is marked [`super::retry::Permanent`], so the upload is
-/// not retried.
-pub(super) fn body(opened: &Arc<Opened>, offset: u64, length: u64) -> SdkBody {
+/// not retried. `hash` receives the hash of the bytes that the latest copy
+/// read.
+pub(super) fn body(
+    opened: &Arc<Opened>,
+    offset: u64,
+    length: u64,
+    hash: Option<SentHash>,
+) -> SdkBody {
     let opened = opened.clone();
     SdkBody::retryable(move || {
-        SdkBody::from_body_1_x(Chunks::new(opened.clone(), offset, length, &POOL))
+        let chunks = Chunks::new(opened.clone(), offset, length, &POOL);
+        SdkBody::from_body_1_x(chunks.hashed(hash.clone()))
     })
 }
 
@@ -308,7 +327,12 @@ impl http_body::Body for HeldBody {
     }
 }
 
-type Read = tokio::task::JoinHandle<std::io::Result<Buffer>>;
+/// Hashes a body's chunks in order, on the threads that read them.
+struct Hashing {
+    state: Box<blake3::Hasher>,
+    result: SentHash,
+}
+type Read = tokio::task::JoinHandle<std::io::Result<(Buffer, Option<Hashing>)>>;
 
 struct Chunks {
     opened: Arc<Opened>,
@@ -317,6 +341,8 @@ struct Chunks {
     /// Bodies shorter than a chunk use one buffer of their own size.
     pool: Option<&'static Pool>,
     pending: Option<Read>,
+    /// With the read in `pending` while there is one.
+    hashing: Option<Hashing>,
 }
 impl Chunks {
     fn new(opened: Arc<Opened>, offset: u64, length: u64, pool: &'static Pool) -> Self {
@@ -326,12 +352,26 @@ impl Chunks {
             end: offset + length,
             pool: (length >= CHUNK as u64).then_some(pool),
             pending: None,
+            hashing: None,
         }
     }
-    fn read(&self) -> Read {
+    /// Leave the hash of all chunks in `result`.
+    fn hashed(mut self, result: Option<SentHash>) -> Self {
+        self.hashing = result.map(|result| {
+            // What an earlier attempt read says nothing about this one.
+            *result.slot() = None;
+            Hashing {
+                state: Box::default(),
+                result,
+            }
+        });
+        self
+    }
+    fn read(&mut self) -> Read {
         let n = (self.end - self.offset).min(CHUNK as u64) as usize;
         let (opened, offset, pool) = (self.opened.clone(), self.offset, self.pool);
         let last = offset + n as u64 == self.end;
+        let mut hashing = self.hashing.take();
         tokio::task::spawn_blocking(move || {
             let mut buffer = match pool {
                 Some(pool) => pool.take(),
@@ -358,7 +398,13 @@ impl Chunks {
             })?;
             read?;
             buffer.len = n;
-            Ok(buffer)
+            if let Some(hashing) = &mut hashing {
+                hashing.state.update(buffer.as_ref());
+                if last {
+                    *hashing.result.slot() = Some(hashing.state.finalize());
+                }
+            }
+            Ok((buffer, hashing))
         })
     }
 }
@@ -388,12 +434,14 @@ impl http_body::Body for Chunks {
             return Poll::Ready(None);
         }
         if self.pending.is_none() {
-            self.pending = Some(self.read());
+            let read = self.read();
+            self.pending = Some(read);
         }
         let read = self.pending.as_mut().expect("read started");
         let result = std::task::ready!(Pin::new(read).poll(cx));
         self.pending = None;
-        let buffer = result?.map_err(ReadFailure)?;
+        let (buffer, hashing) = result?.map_err(ReadFailure)?;
+        self.hashing = hashing;
         self.offset += buffer.len as u64;
         Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_owner(buffer)))))
     }

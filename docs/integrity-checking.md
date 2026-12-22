@@ -32,10 +32,17 @@ only its metadata is updated. `--hash-or-copy` (rsync `-I`) also stops trusting
 size and timestamp, but can rewrite files that already match; see
 [Check file contents](copy-files.md#check-file-contents).
 
-Syq stores a hash with each object it uploads. In copies between local files
-and S3, when sizes match but timestamps differ, syq compares the local file
-with that hash, if the object has one, instead of copying it. For an object
-without one, it uses a full-object checksum that S3 reports. With
+Syq stores a hash with each object it uploads, except when `syq cp` sends a
+file in several parts over HTTPS. By default those are files over 16 MiB. S3
+takes a hash only at the start of an upload, and syq starts to send such a file
+before it has read all of it. To store a hash with large files too, add
+`--integrity-checking transfer=blake3`. Syq then reads each of them to its end
+before it sends anything.
+
+In copies between local files and S3, when sizes match but timestamps differ,
+syq compares the local file with the stored hash, if the object has one,
+instead of copying it. For an object without one, it uses a full-object
+checksum that S3 reports, and copies the file again if there is none. With
 `--compare hash`, it compares every file whose size matches, reading any
 object without a stored BLAKE3 hash. Naming another digest uses the stored
 hash only when its algorithm matches. In these copies, digest comparisons and

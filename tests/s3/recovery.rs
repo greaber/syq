@@ -71,6 +71,11 @@ pub(super) fn serve_upload(
         }
         return;
     }
+    if fault == "recovery-upload-endless" && method == "PUT" {
+        // Its test asks only whether a part is sent at all.
+        gate.0.store(true, Ordering::SeqCst);
+        return reply(socket, 403, &[], b"", false);
+    }
     let mut body = vec![0; length];
     socket.read_exact(&mut body).unwrap();
     if fault == "recovery-upload-resume" {
@@ -598,14 +603,52 @@ fn multipart_download_without_cache_publishes_or_cleans_up() {
     }
 }
 
+/// A file in several parts is sent while it is read: this one could not be
+/// read to its end before the test is stopped.
 #[test]
-fn ordinary_multipart_upload_stores_whole_file_hash() {
+fn a_large_file_is_sent_before_it_was_read() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("recovery-upload-endless");
+    let source = std::fs::File::create(temp.path().join("source")).unwrap();
+    source.set_len(15 << 40).unwrap();
+    let copy = |options: &[&str]| {
+        server
+            .command_with_part_size(temp.path(), 0, false)
+            .args(["--performance-tuning", "s3-part-size=2G"])
+            .args(["--s3-endpoint", &server.address])
+            .args(options)
+            .args(["source", "--to", "s3://bucket", "--as", "object"])
+            .capture_output()
+            .unwrap()
+    };
+    // A dry run has no use for the contents either.
+    let output = copy(&["--dry-run"]);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(
+        !server.gate.0.load(Ordering::SeqCst),
+        "a dry run sent a part"
+    );
+    let output = copy(&[]);
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    assert!(server.gate.0.load(Ordering::SeqCst), "no part was sent");
+}
+
+#[test]
+fn multipart_upload_stores_whole_file_hash_on_request() {
     let temp = crate::test_support::tempdir().unwrap();
     let server = Server::start("recovery-upload-default-hash");
     std::fs::write(temp.path().join("source"), vec![b'x'; SIZE]).unwrap();
     let output = server.cp(
         temp.path(),
-        &["source", "--to", "s3://bucket", "--as", "object"],
+        &[
+            "--integrity-checking",
+            "transfer=blake3",
+            "source",
+            "--to",
+            "s3://bucket",
+            "--as",
+            "object",
+        ],
     );
     assert!(output.status.success(), "{}", output_text(&output));
     assert!(server.gate.0.load(Ordering::Relaxed));

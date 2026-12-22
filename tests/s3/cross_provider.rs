@@ -2490,6 +2490,9 @@ fn a_failed_write_reports_the_kind_the_source_stored() {
 #[path = "cross_provider/resume.rs"]
 mod resume;
 
+#[path = "cross_provider/large_uploads.rs"]
+mod large_uploads;
+
 // These copies plan as they list only where the store documents byte order,
 // which debug builds let a loopback server stand in for.
 #[cfg(debug_assertions)]

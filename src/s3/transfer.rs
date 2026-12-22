@@ -301,7 +301,8 @@ struct UploadState {
 #[derive(Clone, Serialize, Deserialize)]
 struct UploadedPart {
     etag: String,
-    // Uploads without request checksums identify parts by ETag alone.
+    // An upload without request checksums identifies parts by ETag alone,
+    // or by their BLAKE3 hash if it does not know the whole file's.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     checksum: String,
     length: u64,
@@ -328,6 +329,8 @@ struct PreparedUpload {
     part_size: u64,
     algorithm: Algorithm,
     checksums: Vec<String>,
+    /// The file is read for the first time while it is sent.
+    unread: bool,
     /// None reopens the selected file under a request permit.
     payload: Option<Payload>,
     metadata: Metadata,
@@ -1695,6 +1698,7 @@ impl Engine {
                 self.authorization.is_some(),
             ),
             checksums: Vec::new(),
+            unread: false,
             payload: None,
             metadata,
             must_be_new: false,
@@ -1929,6 +1933,16 @@ impl Engine {
             content_md5: self.content_md5.load(Relaxed),
             may_send_body: !self.args.dry_run && !protected_existing,
         };
+        // Reading a large file takes as long as sending it where its storage
+        // is no faster than the network. Do both at once, unless something
+        // needs its contents before: a hash to store with the object, which
+        // S3 takes only when the upload starts, a comparison with the
+        // existing object, or request checksums.
+        let unread = size > part_size
+            && source.kind() == ObjectKind::File
+            && requested_algorithm.is_none()
+            && comparison_algorithm.is_none()
+            && checksums.for_upload() == Algorithm::None;
         // Storage-authorized uploads prepare all files before sending
         // any, so they must never reserve or wait for these buffers.
         let reservation = if self.authorization.is_none()
@@ -1956,12 +1970,12 @@ impl Engine {
             if source_clone.kind() != ObjectKind::File {
                 let held = super::file_body::Held::from_vec(source_clone.bytes()?);
                 return Ok((
-                    upload_hashes::bytes(
+                    Some(upload_hashes::bytes(
                         held.chunks(),
                         checksums.needed(whole_algorithm, part_size),
                         whole_algorithm,
                         comparison_algorithm,
-                    ),
+                    )),
                     Some(Payload::Held(held)),
                 ));
             }
@@ -1971,27 +1985,32 @@ impl Engine {
                 let held = super::file_body::Held::read(&file, size, (reservation, trace))?;
                 source_clone.check(&file)?;
                 return Ok((
-                    upload_hashes::bytes(
+                    Some(upload_hashes::bytes(
                         held.chunks(),
                         checksums.needed(whole_algorithm, part_size),
                         whole_algorithm,
                         comparison_algorithm,
-                    ),
+                    )),
                     Some(Payload::Held(held)),
                 ));
             }
-            let hashes = upload_hashes::file(
-                &source_clone,
-                &file,
-                readers.as_deref(),
-                part_size,
-                checksums,
-                whole_algorithm,
-                comparison_algorithm,
-            )?;
-            if hashes.concurrent {
-                source_clone.open()?;
-            }
+            let hashes = if unread {
+                None
+            } else {
+                let hashes = upload_hashes::file(
+                    &source_clone,
+                    &file,
+                    readers.as_deref(),
+                    part_size,
+                    checksums,
+                    whole_algorithm,
+                    comparison_algorithm,
+                )?;
+                if hashes.concurrent {
+                    source_clone.open()?;
+                }
+                Some(hashes)
+            };
             let payload = retain_file.map(|permit| {
                 Payload::File(super::file_body::Opened::new(
                     source_clone,
@@ -2002,25 +2021,30 @@ impl Engine {
             Ok((hashes, payload))
         })
         .await??;
-        let upload_hashes::Hashes {
-            whole: whole_digest,
-            comparison: comparison_digest,
-            checksums,
-            ..
-        } = hashes;
+        let (whole_digest, comparison_digest, checksums) = match hashes {
+            Some(hashes) => (Some(hashes.whole), hashes.comparison, hashes.checksums),
+            None => (None, None, Vec::new()),
+        };
         if let Some(expected) = expected_hash {
-            if !whole_digest.eq_ignore_ascii_case(&expected.value) {
+            if !whole_digest
+                .as_ref()
+                .is_some_and(|digest| digest.eq_ignore_ascii_case(&expected.value))
+            {
                 bail!(CopyProblem::Conflict(
                     "source does not match expected hash".into()
                 ));
             }
         }
         let store_hash = source.kind() != ObjectKind::Dir || requested_algorithm.is_some();
-        let mut metadata = source.metadata(store_hash.then_some(whole_digest));
-        if store_hash {
+        let mut metadata = source.metadata(whole_digest.filter(|_| store_hash));
+        if metadata.hash.is_some() {
             metadata.hash_algorithm = whole_algorithm;
         }
-        let digest = upload_identity(algorithm, size, part_size, &checksums, &metadata);
+        let digest = if unread {
+            unread_identity(size, part_size)
+        } else {
+            upload_identity(algorithm, size, part_size, &checksums, &metadata)
+        };
         let mut same_contents = existing
             .as_ref()
             .is_some_and(|object| self.upload_contents_match(&source, size, object));
@@ -2088,6 +2112,7 @@ impl Engine {
             part_size,
             algorithm,
             checksums,
+            unread,
             payload,
             metadata,
             must_be_new,
@@ -2141,6 +2166,7 @@ impl Engine {
             part_size,
             algorithm,
             checksums,
+            unread,
             payload,
             metadata,
             must_be_new,
@@ -2163,7 +2189,7 @@ impl Engine {
                             self.check_cancelled()?;
                             // A streamed PUT must still name the selected file on every attempt.
                             let payload = request_payload(payload.as_ref(), source).await?;
-                            let body = upload_body(&payload, 0, size);
+                            let body = upload_body(&payload, 0, size, None);
                             self.pace(size).await?;
                             let result = self
                                 .client
@@ -2235,130 +2261,163 @@ impl Engine {
                 // Stop admitting parts on failure, but drain requests already in flight.
                 let failed = std::sync::atomic::AtomicBool::new(false);
                 let parts = super::outage::Parts::default();
-                let results = stream::iter(0..size.div_ceil(part_size))
-                    .take_while(|_| std::future::ready(!failed.load(Relaxed)))
-                    .map(|index| {
-                        let source = &source;
+                // The recovery record keeps a hash of each part of an unread
+                // file. A part that an earlier run has sent is read again, to
+                // see that it is still the same.
+                let hash_parts = unread && recorded;
+                let sent_before = |number: &i32| {
+                    hash_parts
+                        && uploaded.contains_key(number)
+                        && upload.completed.contains_key(number)
+                };
+                let part = |index: u64| {
+                    let source = &source;
+                    let payload = &payload;
+                    let upload = &upload;
+                    let uploaded = &uploaded;
+                    let acknowledged = &acknowledged;
+                    let save = &save;
+                    let failed = &failed;
+                    let parts = &parts;
+                    // Without request checksums any precomputed value is a
+                    // Content-MD5 fallback, not part of the recovery identity.
+                    let checksum = checksums.get(index as usize).map(String::as_str);
+                    let recorded = match algorithm {
+                        Algorithm::None => "",
+                        _ => checksum.unwrap_or_default(),
+                    };
+                    async move {
+                        let number = index as i32 + 1;
+                        let offset = index * part_size;
+                        let length = part_size.min(size - offset);
+                        if let Some((etag, old_checksum, old_length)) = uploaded.get(&number) {
+                            let matches = match algorithm {
+                                Algorithm::Sha256 => {
+                                    checksum.is_some() && old_checksum.as_deref() == checksum
+                                }
+                                // An ETag is opaque. Reuse only an acknowledged
+                                // part from this exact source/recovery record.
+                                Algorithm::Md5 | Algorithm::None => {
+                                    let now;
+                                    let checksum = if sent_before(&number) {
+                                        self.check_cancelled()?;
+                                        let file =
+                                            request_payload(payload.as_ref(), source).await?;
+                                        now = part_hash(&file, offset, length).await?;
+                                        &now
+                                    } else {
+                                        recorded
+                                    };
+                                    upload.acknowledged_part(number, etag, checksum, length)
+                                }
+                            };
+                            if matches && *old_length == Some(length) {
+                                self.progress.bytes_unchanged.fetch_add(length, Relaxed);
+                                return Ok(CompletedPart::builder()
+                                    .part_number(number)
+                                    .e_tag(etag)
+                                    .set_checksum_sha256(
+                                        algorithm.header(Algorithm::Sha256, checksum),
+                                    )
+                                    .build());
+                            }
+                        }
+                        let mut slot = self.tuning.requests.acquire().await;
+                        if failed.load(Relaxed) {
+                            // The failure is already among the results.
+                            slot.unused();
+                            bail!("another part of this S3 upload failed");
+                        }
+                        let payload = request_payload(payload.as_ref(), source).await?;
                         let payload = &payload;
-                        let upload = &upload;
-                        let uploaded = &uploaded;
-                        let acknowledged = &acknowledged;
-                        let save = &save;
-                        let failed = &failed;
-                        let parts = &parts;
-                        // Without request checksums any precomputed value is a
-                        // Content-MD5 fallback, not part of the recovery identity.
-                        let checksum = checksums.get(index as usize).map(String::as_str);
-                        let recorded = match algorithm {
-                            Algorithm::None => "",
-                            _ => checksum.unwrap_or_default(),
+                        let sent = hash_parts.then(super::file_body::SentHash::default);
+                        let sent = &sent;
+                        let request = super::upload_send::Upload {
+                            parts: Some(parts),
+                            ..self.upload_request(
+                                &source.key,
+                                Some(number),
+                                algorithm,
+                                checksum,
+                                &slot,
+                            )
                         };
-                        async move {
-                            let number = index as i32 + 1;
-                            let offset = index * part_size;
-                            let length = part_size.min(size - offset);
-                            if let Some((etag, old_checksum, old_length)) = uploaded.get(&number) {
-                                let matches = match algorithm {
-                                    Algorithm::Sha256 => {
-                                        checksum.is_some() && old_checksum.as_deref() == checksum
-                                    }
-                                    // An ETag is opaque. Reuse only an acknowledged
-                                    // part from this exact source/recovery record.
-                                    Algorithm::Md5 | Algorithm::None => {
-                                        upload.acknowledged_part(number, etag, recorded, length)
-                                    }
-                                };
-                                if matches && *old_length == Some(length) {
-                                    self.progress.bytes_unchanged.fetch_add(length, Relaxed);
-                                    return Ok(CompletedPart::builder()
+                        let output = request
+                            .send(
+                                content_md5(payload, offset, length),
+                                |content_md5| async move {
+                                    self.check_cancelled()?;
+                                    let body = upload_body(payload, offset, length, sent.clone());
+                                    self.pace(length).await?;
+                                    let result = self
+                                        .client
+                                        .upload_part()
+                                        .bucket(&self.options.bucket)
+                                        .key(&source.key)
+                                        .upload_id(&upload.upload_id)
                                         .part_number(number)
-                                        .e_tag(etag)
+                                        .body(body)
+                                        .content_length(length as i64)
                                         .set_checksum_sha256(
                                             algorithm.header(Algorithm::Sha256, checksum),
                                         )
-                                        .build());
-                                }
+                                        .set_content_md5(content_md5)
+                                        .customize()
+                                        .config_override(super::client::upload_config())
+                                        .disable_payload_signing()
+                                        .send()
+                                        .await;
+                                    Ok(result)
+                                },
+                            )
+                            .await?
+                            .map_err(|e| client::request_error("S3 UploadPart", e))
+                            .context("upload part; rerun the command to resume")?;
+                        let etag = output.e_tag().context("S3 part omitted ETag")?;
+                        let identity = match sent {
+                            Some(sent) => sent.get(),
+                            None => (!algorithm.is_sha256()).then(|| recorded.to_owned()),
+                        };
+                        if let Some(identity) = identity {
+                            let mut acknowledged = acknowledged.lock().await;
+                            acknowledged.parts.insert(
+                                number,
+                                UploadedPart {
+                                    etag: etag.into(),
+                                    checksum: identity,
+                                    length,
+                                },
+                            );
+                            acknowledged.dirty = true;
+                            // The record grows with each part. Saving at most
+                            // once a second bounds its rewrites; an unsaved
+                            // acknowledgment only uploads that part again.
+                            if acknowledged.saved.elapsed() >= Duration::from_secs(1) {
+                                save(&acknowledged.parts)?;
+                                acknowledged.saved = tokio::time::Instant::now();
+                                acknowledged.dirty = false;
                             }
-                            let mut slot = self.tuning.requests.acquire().await;
-                            if failed.load(Relaxed) {
-                                // The failure is already among the results.
-                                slot.unused();
-                                bail!("another part of this S3 upload failed");
-                            }
-                            let payload = request_payload(payload.as_ref(), source).await?;
-                            let payload = &payload;
-                            let request = super::upload_send::Upload {
-                                parts: Some(parts),
-                                ..self.upload_request(
-                                    &source.key,
-                                    Some(number),
-                                    algorithm,
-                                    checksum,
-                                    &slot,
-                                )
-                            };
-                            let output = request
-                                .send(
-                                    content_md5(payload, offset, length),
-                                    |content_md5| async move {
-                                        self.check_cancelled()?;
-                                        let body = upload_body(payload, offset, length);
-                                        self.pace(length).await?;
-                                        let result = self
-                                            .client
-                                            .upload_part()
-                                            .bucket(&self.options.bucket)
-                                            .key(&source.key)
-                                            .upload_id(&upload.upload_id)
-                                            .part_number(number)
-                                            .body(body)
-                                            .content_length(length as i64)
-                                            .set_checksum_sha256(
-                                                algorithm.header(Algorithm::Sha256, checksum),
-                                            )
-                                            .set_content_md5(content_md5)
-                                            .customize()
-                                            .config_override(super::client::upload_config())
-                                            .disable_payload_signing()
-                                            .send()
-                                            .await;
-                                        Ok(result)
-                                    },
-                                )
-                                .await?
-                                .map_err(|e| client::request_error("S3 UploadPart", e))
-                                .context("upload part; rerun the command to resume")?;
-                            let etag = output.e_tag().context("S3 part omitted ETag")?;
-                            if !algorithm.is_sha256() {
-                                let mut acknowledged = acknowledged.lock().await;
-                                acknowledged.parts.insert(
-                                    number,
-                                    UploadedPart {
-                                        etag: etag.into(),
-                                        checksum: recorded.to_owned(),
-                                        length,
-                                    },
-                                );
-                                acknowledged.dirty = true;
-                                // The record grows with each part. Saving at most
-                                // once a second bounds its rewrites; an unsaved
-                                // acknowledgment only uploads that part again.
-                                if acknowledged.saved.elapsed() >= Duration::from_secs(1) {
-                                    save(&acknowledged.parts)?;
-                                    acknowledged.saved = tokio::time::Instant::now();
-                                    acknowledged.dirty = false;
-                                }
-                            }
-                            slot.completed(length);
-                            self.progress.add_bytes(length);
-                            Ok(CompletedPart::builder()
-                                .part_number(number)
-                                .e_tag(etag)
-                                .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum))
-                                .build())
                         }
-                    })
-                    .buffer_unordered(self.part_workers())
+                        slot.completed(length);
+                        self.progress.add_bytes(length);
+                        Ok(CompletedPart::builder()
+                            .part_number(number)
+                            .e_tag(etag)
+                            .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum))
+                            .build())
+                    }
+                };
+                let run = |indices: Vec<u64>, at_once| {
+                    stream::iter(indices)
+                        .take_while(|_| std::future::ready(!failed.load(Relaxed)))
+                        .map(&part)
+                        .buffer_unordered(at_once)
+                };
+                // Check the parts sent before while the others are sent.
+                let (check, send) = (0..size.div_ceil(part_size))
+                    .partition(|&index| sent_before(&(index as i32 + 1)));
+                let readers = std::thread::available_parallelism().map_or(1, |n| n.get());
+                let results = stream::select(run(send, self.part_workers()), run(check, readers))
                     .inspect(|result| {
                         if result.is_err() {
                             failed.store(true, Relaxed);
@@ -4936,14 +4995,24 @@ async fn request_payload(payload: Option<&Payload>, source: &Source) -> Result<P
     }
 }
 /// The body sending `length` bytes of the payload from `offset`.
-fn upload_body(payload: &Payload, offset: u64, length: u64) -> ByteStream {
+fn upload_body(
+    payload: &Payload,
+    offset: u64,
+    length: u64,
+    hash: Option<super::file_body::SentHash>,
+) -> ByteStream {
     ByteStream::new(match payload {
         Payload::Held(held) => {
             debug_assert_eq!((offset, length), (0, held.size()));
             held.body()
         }
-        Payload::File(opened) => super::file_body::body(opened, offset, length),
+        Payload::File(opened) => super::file_body::body(opened, offset, length, hash),
     })
+}
+/// Identifies an upload of a file that was not read before. Each of its
+/// recorded parts has a hash of its own.
+fn unread_identity(size: u64, part_size: u64) -> String {
+    format!("unread:{size}:{part_size}")
 }
 fn upload_identity(
     algorithm: Algorithm,
@@ -4993,6 +5062,22 @@ async fn content_md5(payload: &Payload, offset: u64, length: u64) -> Result<Stri
         Payload::File(opened) => opened.clone(),
     };
     tokio::task::spawn_blocking(move || opened.md5(offset, length)).await?
+}
+
+/// The BLAKE3 hash of `length` bytes of an upload's file from `offset`,
+/// failing if the source no longer matches what was selected once they are
+/// read.
+async fn part_hash(payload: &Payload, offset: u64, length: u64) -> Result<String> {
+    let Payload::File(opened) = payload else {
+        bail!("a file sent in parts is not held in memory");
+    };
+    let opened = opened.clone();
+    tokio::task::spawn_blocking(move || {
+        let hash = hash_range(&opened.file, offset, length, HashAlgorithm::Blake3)?;
+        opened.source.check(&opened.file)?;
+        Ok(hash)
+    })
+    .await?
 }
 
 fn hash_range(file: &File, offset: u64, length: u64, algorithm: HashAlgorithm) -> Result<String> {
@@ -5469,7 +5554,7 @@ mod tests {
 
         let _request = engine.tuning.requests.acquire().await;
         let reopened = request_payload(None, &source).await.unwrap();
-        let bytes = upload_body(&reopened, 0, source.meta.len)
+        let bytes = upload_body(&reopened, 0, source.meta.len, None)
             .collect()
             .await
             .unwrap()

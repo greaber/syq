@@ -85,6 +85,29 @@ async fn chunks_read_the_range_and_reuse_released_buffers() {
     assert_eq!(pool.idle().len(), 1);
 }
 
+/// Only a body that was read to its end has a hash, and that of its own
+/// range. A copy, as for another attempt, starts without one.
+#[tokio::test]
+async fn a_body_leaves_the_hash_of_what_it_sent() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let data = patterned(4 * CHUNK + 300);
+    let opened = opened(temp.path(), &data);
+    let (offset, length) = (100, 2 * CHUNK + 7);
+    let expected = blake3::hash(&data[offset..][..length]).to_hex().to_string();
+    let hash = SentHash::default();
+    let mut first = body(&opened, offset as u64, length as u64, Some(hash.clone()));
+    let mut second = first.try_clone().unwrap();
+    for body in [&mut first, &mut second] {
+        while let Some(bytes) = frame(body).await {
+            bytes.unwrap();
+        }
+        assert_eq!(hash.get(), Some(expected.clone()));
+    }
+    let mut third = first.try_clone().unwrap();
+    frame(&mut third).await.unwrap().unwrap();
+    assert_eq!(hash.get(), None);
+}
+
 #[tokio::test]
 async fn an_empty_pool_allocates_and_keeps_at_most_its_cap() {
     let temp = crate::test_support::tempdir().unwrap();
@@ -120,7 +143,7 @@ async fn copies_of_the_body_start_from_the_beginning() {
     let temp = crate::test_support::tempdir().unwrap();
     let data = patterned(3 * CHUNK);
     let opened = opened(temp.path(), &data);
-    let mut body = body(&opened, CHUNK as u64, 2 * CHUNK as u64);
+    let mut body = body(&opened, CHUNK as u64, 2 * CHUNK as u64, None);
     let first = frame(&mut body).await.unwrap().unwrap();
     assert_eq!(first, data[CHUNK..2 * CHUNK]);
     let mut copy = body.try_clone().expect("the body can be sent again");
@@ -264,6 +287,7 @@ async fn the_sdk_sends_the_body_that_matches_its_request_checksum() {
             &opened,
             0,
             data.len() as u64,
+            None,
         )))
         .content_length(data.len() as i64)
         .checksum_sha256(&checksum)
@@ -361,7 +385,7 @@ async fn sdk_upload(
             .bucket("bucket")
             .key("object")
             .body(aws_sdk_s3::primitives::ByteStream::new(body(
-                &opened, 0, length,
+                &opened, 0, length, None,
             )))
             .content_length(length as i64)
             .customize()
