@@ -31,7 +31,8 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
 2. After each change run `compare`, and `search` before calling it done. A
    change that helps the known situations often hurts one nobody listed.
 3. Explain every situation that got slower. Its chart shows the worker count
-   and the files arriving, before and after.
+   and the files arriving, before and after. The results directory also has
+   the requests that the storage saw and every decision the tuner recorded.
 4. Repeat the ones that matter with `real` before claiming a speedup or a
    regression. That also gives the coordinator's and the receiver's CPU time
    and peak memory. It cannot run NFS, SSH or TCP situations. Those need a

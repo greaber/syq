@@ -14,8 +14,9 @@ def main():
         print("skipped: the wind tunnel runs on x86-64 Linux only")
         return 0
     environment = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target/wind-tunnel/guest"))
-    return subprocess.run(["cargo", "test", "--locked", "--manifest-path",
-                           str(ROOT / "tests/wind-tunnel/Cargo.toml")],
+    return subprocess.run(["cargo", "nextest", "run", "--locked",
+                           "--config-file", str(ROOT / ".config/nextest.toml"),
+                           "--manifest-path", str(ROOT / "tests/wind-tunnel/Cargo.toml")],
                           env=environment, check=False).returncode
 
 

@@ -32,6 +32,7 @@ p { margin: 0 0 12px; max-width: 72ch; }
 .legend i { display: inline-block; width: 14px; height: 10px; border-radius: 5px; margin-right: 6px; }
 table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
 td, th { padding: 4px 16px 4px 0; text-align: right; font-weight: 400; }
+td + td, th + th { white-space: nowrap; }
 th { color: var(--muted); font-size: 13px; }
 td:first-child, th:first-child { text-align: left; }
 .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
@@ -41,11 +42,16 @@ svg { display: block; width: 100%; height: auto; }
 svg text { fill: var(--muted); font: 12px system-ui, sans-serif; }
 .grid { stroke: var(--line); stroke-width: 1; }
 #overview { list-style: none; margin: 0; padding: 0; }
-#overview a, #scale { display: grid; grid-template-columns: minmax(90px, 240px) 1fr 92px; gap: 12px;
+#overview a, #scale { display: grid; grid-template-columns: minmax(0, 240px) minmax(80px, 1fr) 108px; gap: 12px;
   align-items: center; padding: 0 4px; font-size: 13px; color: inherit; text-decoration: none; }
 #overview a:hover, #overview a:focus-visible { background: var(--page); }
 #overview .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#overview .times { color: var(--muted); font-variant-numeric: tabular-nums; }
+#overview .times { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 600px) {
+  #overview a, #scale { grid-template-columns: minmax(80px, 1fr) 108px; }
+  #overview .name { grid-column: 1 / -1; margin: 6px 0 -6px; white-space: normal; }
+  #scale .name { display: none; }
+}
 .track { position: relative; height: 26px; }
 .track > * { position: absolute; }
 #scale { color: var(--muted); margin-top: 8px; }
@@ -112,7 +118,7 @@ function overview() {
   const place = ratio => 100 * Math.log(Math.max(1, ratio)) / Math.log(most);
   const ticks = [];
   for (let tick = 1; tick <= most; tick *= 2) ticks.push(tick);
-  document.getElementById("scale").append(element("span"), element("span", {class: "track"},
+  document.getElementById("scale").append(element("span", {class: "name"}), element("span", {class: "track"},
     ...ticks.map(tick => element("span", {style: `left:${place(tick)}%`}, tick + "×"))));
   for (const row of rows) {
     const ratios = behind(row), spots = ratios.map(place);
@@ -122,7 +128,7 @@ function overview() {
         ...ticks.map(tick => element("i", {class: "tick", style: `left:${place(tick)}%`})),
         element("i", {class: "join", style: `left:${Math.min(...spots)}%;right:${100 - Math.max(...spots)}%`}),
         ...spots.map((spot, which) => element("i", {class: "dot", style: `left:${spot}%;background:${hues[which]}`}))),
-      element("span", {class: "times"}, ratios.map(times).join(" → ")));
+      element("span", {class: "times"}, [...new Set(ratios.map(times))].join(" → ")));
     link.addEventListener("pointermove", event => show(event, [[null, row.words],
       [secs(row.best_s), `with ${row.best} workers, the best fixed count`],
       ...builds.map((build, which) => [secs(row.builds[build].s), labels[which].toLowerCase()])]));

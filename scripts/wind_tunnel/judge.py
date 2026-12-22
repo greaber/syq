@@ -22,7 +22,6 @@ CAUSES = {
     "rest": "everything else",
 }
 
-
 ROLES = ("coordinator", "receiver")
 
 
@@ -197,7 +196,7 @@ def judge(situation, runs, base, new=None):
         causes = [losses(result, {count: found[draw] for count, found in fixed.items()}, best,
                          situation.dials) for draw, result in enumerate(results)]
         out["builds"][build] = {
-            "s": typical(seconds(results)), "behind": typical(ratios), "worst": max(ratios),
+            "s": typical(seconds(results)), "behind": typical(ratios),
             "stopped": sum(map(stopped, results)),
             "first_s": middle([result["arrived_s"][0] for result in results])
                        if all(result["arrived_s"] for result in results) else None,
@@ -227,12 +226,11 @@ def cost(result, role, what):
 
 def standing(judged, build):
     """How a build does over all situations."""
-    behind = sorted(entry["builds"][build]["behind"] for entry in judged)
-    worst = max(judged, key=lambda entry: entry["builds"][build]["behind"])
+    behind = [entry["builds"][build]["behind"] for entry in judged]
     return {
         "within": {limit: sum(ratio <= 1 + limit for ratio in behind)
-                   for limit in (0.1, 0.25, 0.5, 1.0)},
-        "middle": middle(behind), "worst": behind[-1], "worst_in": worst["title"],
+                   for limit in (0.1, 0.25, 1.0)},
+        "middle": middle(behind), "worst": max(behind),
         "lost": {cause: sum(entry["builds"][build]["lost"][cause] for entry in judged)
                  / len(judged) for cause in CAUSES},
     }
