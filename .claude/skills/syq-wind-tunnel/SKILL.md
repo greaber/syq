@@ -46,9 +46,10 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
 
 `scripts/evaluate-tuner.py` judges the same changes a different way. It runs
 the real tuner against a model of the rest of syq, so it gets through hundreds
-of times as many copies for the same work. On small files read from slow
-storage the two agree to within a few percent. Use it to look widely at such
-changes to `crates/syq-tune`. Use the wind tunnel for what it does not model
+of times as many copies for the same work. In twelve situations with small
+files read from slow storage, its automatic copies took 0.89 to 0.99 times as
+long as the wind tunnel's. Use it to look widely at such changes to
+`crates/syq-tune`. Use the wind tunnel for what it does not model
 (slow destinations, NFS, SSH and TCP, large files, limits on memory), for
 changes outside that crate, for revisions without the evaluator, and to find
 out whether what the simulator found is so.
