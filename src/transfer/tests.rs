@@ -12209,9 +12209,9 @@ fn streaming_downloads_keep_exact_claims_without_buffered_file_ids() {
     }
 }
 
-fn snapshot_pull_fixture() -> PublicationFixture {
+fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
     let sched = Arc::new(Sched::new(512, 8192));
-    for name in [b"a", b"b", b"c", b"d"] {
+    for name in [b"a", b"b", b"c", b"d"].into_iter().take(files) {
         sched.push_file(pipeline_job(name, 512));
     }
     sched.scan_done();
@@ -12249,13 +12249,16 @@ fn snapshot_pull_fixture() -> PublicationFixture {
     opts.dst_remote = false;
     opts.snapshots.link_dest.push("previous".into());
     worker.fast_batch_files = 16;
-    worker.progress.bytes_total.store(2048, Relaxed);
+    worker
+        .progress
+        .bytes_total
+        .store(files as u64 * 512, Relaxed);
     (sched, src, dst, worker)
 }
 
 #[test]
 fn snapshot_pull_pipelines_independent_checks_and_batches_only_misses() {
-    let (sched, src, dst, mut worker) = snapshot_pull_fixture();
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
     worker.run_inner().unwrap();
     assert!(sched.finished());
     assert_eq!(worker.progress.files_done.load(Relaxed), 4);
@@ -12286,7 +12289,7 @@ fn snapshot_pull_pipelines_independent_checks_and_batches_only_misses() {
 
 #[test]
 fn snapshot_pull_drains_after_abort_without_linking_or_reading_misses() {
-    let (sched, src, dst, mut worker) = snapshot_pull_fixture();
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
     src.lock().unwrap().abort_on_receive = Some(sched.clone());
     worker.run_inner().unwrap();
     assert!(sched.is_aborted());
@@ -12304,7 +12307,7 @@ fn snapshot_pull_drains_after_abort_without_linking_or_reading_misses() {
 
 #[test]
 fn snapshot_pull_requeues_only_unfinished_probes_after_a_lost_reply() {
-    let (sched, src, dst, mut worker) = snapshot_pull_fixture();
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
     src.lock().unwrap().fail_receive = Some(2);
     let first = sched.next();
     assert!(worker.process_item(first).is_err());
@@ -12325,7 +12328,7 @@ fn snapshot_pull_requeues_only_unfinished_probes_after_a_lost_reply() {
 
 #[test]
 fn snapshot_pull_error_in_one_check_cannot_authorize_its_link_or_stop_a_peer() {
-    let (sched, src, dst, mut worker) = snapshot_pull_fixture();
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
     {
         let mut src = src.lock().unwrap();
         src.auto_small_size = None;
@@ -12335,8 +12338,8 @@ fn snapshot_pull_error_in_one_check_cannot_authorize_its_link_or_stop_a_peer() {
             pipeline_job(b"b", 512).data.entry.to_entry(),
         )]));
     }
-    worker.fast_batch_files = 2;
     worker.process_item(sched.next()).unwrap();
+    assert!(sched.finished());
     let src = src.lock().unwrap();
     let confirmed = match &src.requests[1] {
         Request::StatMany { paths, .. } => &paths[0],
@@ -12354,7 +12357,7 @@ fn snapshot_pull_error_in_one_check_cannot_authorize_its_link_or_stop_a_peer() {
 
 #[test]
 fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
-    let (_, _, _, worker) = snapshot_pull_fixture();
+    let (_, _, _, worker) = snapshot_pull_fixture(4);
     assert!(worker.snapshot_candidate(0));
     for set in [
         (|o: &mut Opts| o.checksum = true) as fn(&mut Opts),
@@ -12366,7 +12369,7 @@ fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
         |o| o.dst_remote = true,
         |o| o.src_remote = false,
     ] {
-        let (_, _, _, mut worker) = snapshot_pull_fixture();
+        let (_, _, _, mut worker) = snapshot_pull_fixture(4);
         set(Arc::get_mut(&mut worker.opts).unwrap());
         assert!(!worker.snapshot_candidate(0));
     }
