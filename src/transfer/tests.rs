@@ -6338,6 +6338,9 @@ fn paced_local_batches_share_one_burst_even_below_the_request_floor() {
         worker.process_item(sched.next()).unwrap();
         assert_eq!(worker.progress.files_done.load(Relaxed), expected);
         assert_eq!(worker.benchmark.max_batch_bytes, expected * size);
+        // All of these files fit in one read. A peer sharing the clock
+        // cannot slip a reservation between the files of that read.
+        assert_eq!(worker.bwlimit.unwrap().reservations.load(Relaxed), 1);
     }
 }
 

@@ -735,6 +735,16 @@ impl Worker {
                         }
                     }
                     for (position, &i) in slow.iter().enumerate() {
+                        // Preparing an in-place neighbour can truncate it.
+                        // Check admission again after each local copy.
+                        if self.opts.same_host
+                            && (self.sched.is_aborted() || !self.gate.allowed(self.id))
+                        {
+                            for &pending in &slow[position..] {
+                                self.sched.return_unstarted(Item::File(pending));
+                            }
+                            break;
+                        }
                         if let Err(e) = self.handle_file(i) {
                             if self.transport_dead() {
                                 for &pending in &slow[position + 1..] {
@@ -1024,6 +1034,16 @@ impl Worker {
             None => std::time::Instant::now(),
         };
         let valid = Self::record_small_batch_reply(&sent, response, results);
+        // A valid reply can still report a full destination. Stop local
+        // workers before refilling the window. Already issued writes drain
+        // and their individual results are reported as usual.
+        if self.opts.same_host
+            && sent
+                .iter()
+                .any(|&i| matches!(&results[i], Some(Err(e)) if capacity_os_kind(os_kind_of(e))))
+        {
+            self.sched.abort();
+        }
         self.settle_setup_latency();
         if self.adaptive_batches()
             && valid

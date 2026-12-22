@@ -88,6 +88,8 @@ const BURST: Duration = Duration::from_millis(125);
 pub struct BandwidthLimit {
     bytes_per_sec: u64,
     next: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    pub(crate) reservations: std::sync::atomic::AtomicUsize,
 }
 
 impl BandwidthLimit {
@@ -96,6 +98,8 @@ impl BandwidthLimit {
         Self {
             bytes_per_sec,
             next: Mutex::new(None),
+            #[cfg(test)]
+            reservations: Default::default(),
         }
     }
 
@@ -119,6 +123,9 @@ impl BandwidthLimit {
     /// request. Synchronous callers sleep until the returned instant;
     /// asynchronous ones use their runtime's sleep.
     pub(crate) fn reserve(&self, now: Instant, bytes: u64) -> Instant {
+        #[cfg(test)]
+        self.reservations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let duration = Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec as f64);
         let floor = now.checked_sub(BURST).unwrap_or(now);
         let mut next = self.next.lock().unwrap();
