@@ -921,8 +921,7 @@ fn completed_download_releases_blocking_capacity_for_secondary_hash() {
                         &path,
                         (&metadata, Some(&expected), Default::default()),
                         (None, None),
-                        Some(ByteStream::from(data.clone())),
-                        None,
+                        SingleBody::Request(Some(ByteStream::from(data.clone())), None),
                     ),
                 )
                 .await
