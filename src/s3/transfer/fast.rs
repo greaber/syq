@@ -193,6 +193,7 @@ impl Engine {
         let mut count = 0u64;
         let mut bytes = 0u64;
         let mut largest = 0u64;
+        let mut empty = 0u64;
         let budget = self.tuning.upload_buffer_bytes;
         let limited = budget < tuning::UPLOAD_BUFFER_BYTES
             && self.authorization.is_none()
@@ -224,6 +225,7 @@ impl Engine {
                 }
             }
             count += 1;
+            empty += u64::from(size == 0);
             largest = largest.max(size);
             bytes = bytes.saturating_add(size);
         }
@@ -285,8 +287,21 @@ impl Engine {
         } else {
             256
         };
-        if small_upload && fixed_workers.is_some_and(|n| n > capacity) {
-            bail!("s3-objects exceeds the available small-upload capacity ({capacity}); lower it or increase the open-file limit");
+        if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
+            // A direct upload has one plan. When even the whole batch
+            // fits (one byte for an empty file), check just the descriptor
+            // and task limits. A separately authorized upload plans again
+            // after preparation and possibly pruning. Keep its original
+            // limits, as the second plan may have fewer descriptors free.
+            let fits = self.authorization.is_none() && bytes.saturating_add(empty) <= budget;
+            let capacity = if fits {
+                tuning::small_object_capacity(0)?
+            } else {
+                capacity
+            };
+            if requested > capacity {
+                bail!("s3-objects exceeds the available small-upload capacity ({capacity}); lower it or increase the open-file limit");
+            }
         }
         // Count whole chunks, including a short last one. A streamed file
         // uses no buffer here, but the other files in its batch still do.
