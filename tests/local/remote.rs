@@ -479,6 +479,132 @@ fn named_file_pulls_scan_in_bounded_groups_across_parents() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn mixed_pull_scans_stop_at_each_directory_and_symlink() {
+    for native in [true, false] {
+        let t = Tmp::new();
+        let mut paths = Vec::new();
+        for i in 0..70 {
+            if i == 65 {
+                write(&t.path("src/tree/child"), b"nested");
+                paths.push(t.path("src/tree"));
+            }
+            if i == 68 {
+                let link = t.path("src/link");
+                std::os::unix::fs::symlink("tree", &link).unwrap();
+                paths.push(link);
+            }
+            let path = t.path(&format!("src/set{}/file{i}", i % 3));
+            write(&path, format!("payload{i}").as_bytes());
+            paths.push(path);
+        }
+        let mut command = if native {
+            let mut command = named_file_pull(&t);
+            for path in &paths {
+                if path.is_symlink() {
+                    command.arg("--src-non-dir");
+                }
+                command.arg(path);
+            }
+            command.args(["--into", &t.s("dst")]);
+            command
+        } else {
+            let mut command = confinement_remote_command(&t, false);
+            command
+                .arg("-rlt")
+                .args(paths.iter().map(|p| format!("fake:{}", p.display())))
+                .arg(t.s("dst/"));
+            command
+        };
+        let out = command
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        // The 65th file has an ordinary scan before the tree.
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "64\n3\n2\n");
+        assert_eq!(read(&t.path("dst/tree/child")), b"nested");
+        assert_eq!(
+            fs::read_link(t.path("dst/link")).unwrap(),
+            Path::new("tree")
+        );
+        for i in 0..70 {
+            assert_eq!(
+                read(&t.path(&format!("dst/file{i}"))),
+                format!("payload{i}").as_bytes()
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mixed_pull_scans_stop_before_the_next_run_on_replacement() {
+    let t = Tmp::new();
+    let names = ["left/a", "right/b", "tree", "left/c", "right/d", "left/e"];
+    for path in [
+        "left/a",
+        "right/b",
+        "tree/nested",
+        "left/c",
+        "right/d",
+        "left/e",
+    ] {
+        write(&t.path(path), b"payload");
+    }
+    fs::create_dir(t.path("dst")).unwrap();
+    let ready = t.path("ready");
+    let release = t.path("continue");
+    let mut child = named_file_pull(&t)
+        .args(names.map(|name| t.path(name)))
+        .args(["--into-existing", &t.s("dst")])
+        .env("SYQ_TEST_TARGET_PRECONDITION_READY_FILE", &ready)
+        .env("SYQ_TEST_TARGET_PRECONDITION_CONTINUE_FILE", &release)
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "selector validation");
+    fs::rename(t.path("right/b"), t.path("saved")).unwrap();
+    write(&t.path("right/b"), b"replacement");
+    fs::remove_file(t.path("left/c")).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("registered source leaf changed identity"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n");
+    assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mixed_pull_scans_keep_sibling_windows_around_isolated_files() {
+    let t = Tmp::new();
+    let paths = ["a", "tree", "b", "other", "c", "third"].map(|p| t.path(p));
+    for (i, path) in paths.iter().enumerate() {
+        if i % 2 == 0 {
+            write(path, b"file");
+        } else {
+            write(&path.join("child"), b"nested");
+        }
+    }
+    let out = named_file_pull(&t)
+        .args(&paths)
+        .args(["--into", &t.s("dst")])
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "4\n2\n");
+    assert_eq!(read(&t.path("dst/c")), b"file");
+    assert_eq!(read(&t.path("dst/third/child")), b"nested");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn named_file_pulls_scan_again_after_selector_validation() {
     for replace in [false, true] {
         let t = Tmp::new();
