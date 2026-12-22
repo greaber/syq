@@ -62,12 +62,16 @@ struct Extent {
 
 pub(super) const PART: usize = super::FIRST_BATCH;
 const EXTENT: Extent = Extent {
-    held: 16 << 10,
+    held: 4 << 10,
     wide: 4 << 10,
     whole: 8 << 10,
     part: PART,
     trims: false,
 };
+/// `Extent::held` for the threads that network storage keeps busy. Those on
+/// local storage are never far ahead, and what they read is sooner used while
+/// it is in a processor's cache.
+const NETWORK_HELD: usize = 16 << 10;
 /// Directories to keep open for each thread that there may be, so that those
 /// in them open without a walk through all their parents. A walk by itself
 /// keeps as many, and one that never has threads some more.
@@ -656,7 +660,7 @@ impl Reader {
                 state.want([directory]);
             }
         }
-        let room = if state.free() >= self.ahead.extent.held / 2 {
+        let room = if state.free() >= state.extent.held / 2 {
             state.room()
         } else {
             state.soon.len()
@@ -773,7 +777,7 @@ impl Reader {
                         state.held -= contents.held(&self.ahead.extent);
                         // Threads that found no room go on once there is some
                         // for a while.
-                        let ample = self.ahead.extent.held / 2;
+                        let ample = state.extent.held / 2;
                         let ample = before < ample && state.free() >= ample;
                         let room = if ample { state.room() } else { 0 };
                         let called = state.call(self.ahead.worthwhile(room));
@@ -1143,6 +1147,7 @@ impl Ahead {
             let mut state = self.lock();
             if state.most_threads > 0 {
                 state.most_threads = NETWORK_THREADS;
+                state.extent.held = NETWORK_HELD;
             }
         }
         job
