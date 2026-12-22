@@ -1670,21 +1670,36 @@ exec "$FAKE_SSH" "$@"
     write(&t.path("src/file"), &contents);
     // Delay the ordinary channel until the control has already prepared
     // the upload. Even then the optional channel must open second.
-    let out = delayed_upload(&t, &refuse)
+    let log = t.path("stderr");
+    let release = t.path("release");
+    let mut child = delayed_upload(&t, &refuse)
         .env("FAKE_SSH", ssh)
         .env("REFUSAL_LOG", t.path("refusals"))
         .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", t.path("waiting"))
         .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", t.path("ready"))
         .env("SYQ_TEST_SHARED_UPLOAD_READY_FILE", t.path("ready"))
-        .env("SYQ_TEST_SHARED_UPLOAD_CONTINUE_FILE", t.path("refusals"))
-        .run()
+        .env("SYQ_TEST_SHARED_UPLOAD_CONTINUE_FILE", &release)
+        .stderr(File::create(&log).unwrap())
+        .stdout(Stdio::piped())
+        .start()
         .unwrap();
+    // Let syq handle the refusal before the transfer can finish and
+    // cancel the connection attempt while the fake SSH is exiting.
+    let notice = "continuing on the existing connection";
+    wait_for(
+        "the SSH refusal",
+        std::time::Duration::from_secs(30),
+        || {
+            child.try_wait().unwrap().is_some()
+                || fs::read_to_string(&log).is_ok_and(|line| line.contains(notice))
+        },
+    );
+    release_confinement_barrier(&release);
+    let mut out = child.wait_with_output().unwrap();
+    out.stderr = read(&log);
     assert_output_ok(&out);
     assert_eq!(fs::read_to_string(t.path("refusals")).unwrap(), "refused\n");
-    assert!(
-        stderr_of(&out).contains("continuing on the existing connection"),
-        "{out:?}"
-    );
+    assert!(stderr_of(&out).contains(notice), "{out:?}");
     assert!(read(&t.path("dst/file")) == contents);
     assert!(!fs::read_to_string(t.path("ssh.log"))
         .unwrap()
