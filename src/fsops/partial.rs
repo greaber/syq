@@ -3809,19 +3809,27 @@ impl FsOps {
         anyhow::ensure!(before.len() == size, "size changed since the scan");
         let blake3 = algorithm == crate::hashing::HashAlgorithm::Blake3;
         let (read, hash) = if size < 1 << 20 {
-            // The stat below shows whether this is still all of the file.
-            let mut contents = vec![0; size as usize];
+            // One more byte shows that the file ends where the scan said. A
+            // file in /proc says that it is empty and is not.
+            let mut contents = vec![0; size as usize + 1];
+            let mut read = 0;
             check(&file, 0)?;
-            let whole = file.read_exact_at(&mut contents, 0);
-            if whole
-                .as_ref()
-                .is_err_and(|e| e.kind() == io::ErrorKind::UnexpectedEof)
-            {
-                bail!("file changed while hashing");
+            while read < contents.len() {
+                match file.read_at(&mut contents[read..], read as u64) {
+                    Ok(0) => break,
+                    Ok(count) => read += count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error.into()),
+                }
+                // An ordinary short read is the end of the file. The next one
+                // would only confirm it.
+                if read == size as usize {
+                    break;
+                }
             }
-            whole?;
-            check(&file, size)?;
-            (size, algorithm.hash(&contents))
+            check(&file, read as u64)?;
+            contents.truncate(read);
+            (read as u64, algorithm.hash(&contents))
         } else if size >= 8 << 20 && blake3 {
             let hash = crate::hashing::parallel_file_hash(&file, size, &mut check)?;
             (size, hash)

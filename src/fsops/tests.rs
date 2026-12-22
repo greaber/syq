@@ -422,6 +422,46 @@ fn whole_file_hash_sees_a_resize_under_its_reader_thread() {
     }
 }
 
+/// Whatever a file's size says, a comparison reads all of it or refuses it.
+#[test]
+fn a_scanned_file_is_hashed_whole_or_refused() {
+    use crate::hashing::HashAlgorithm;
+    let directory = crate::test_support::tempdir().unwrap();
+    let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
+    let hash = |name: &str, size, algorithm| {
+        let source = selections[0].join(name.as_bytes()).unwrap();
+        worker.scanned_file_hash(&source, size, algorithm, &mut |_, _| Ok(()))
+    };
+    for size in [0, 1, 4095, 4096, (1 << 20) - 1, 1 << 20, (8 << 20) + 1] {
+        let contents: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        fs::write(directory.path().join("file"), &contents).unwrap();
+        for algorithm in [HashAlgorithm::Blake3, HashAlgorithm::Sha256] {
+            let expected = algorithm.hash(&contents);
+            assert_eq!(hash("file", size, algorithm).unwrap(), expected, "{size}");
+            for other in [size.wrapping_sub(1), size + 1] {
+                let error = hash("file", other, algorithm).unwrap_err().to_string();
+                assert_eq!(error, "size changed since the scan");
+            }
+        }
+    }
+}
+
+/// These say that they are empty. Two that differ must not compare as equal.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_with_more_than_its_size_says_is_refused() {
+    use crate::hashing::HashAlgorithm;
+    let proc = Path::new("/proc/self");
+    assert_eq!(fs::metadata(proc.join("status")).unwrap().len(), 0);
+    let base = fs::canonicalize(proc).unwrap();
+    let (worker, selections, _control) = registered_source_worker(&[&base]);
+    let source = selections[0].join(b"status").unwrap();
+    let error = worker
+        .scanned_file_hash(&source, 0, HashAlgorithm::Blake3, &mut |_, _| Ok(()))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "file changed while hashing");
+}
+
 #[test]
 fn selected_hash_is_independent_of_payload_integrity() {
     use crate::hashing::{HashAlgorithm, HashPolicy};

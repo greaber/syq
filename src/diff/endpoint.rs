@@ -92,6 +92,8 @@ pub(crate) fn read(
         Ok(true)
     };
     let select = |entries: Vec<Entry>| -> Result<Vec<Entry>> {
+        // Nothing else would notice while the selection leaves out all.
+        ensure!(!abandoned(), "comparison ended");
         let mut selected = Vec::with_capacity(entries.len());
         for entry in entries {
             if selects(&entry)? {
@@ -132,12 +134,13 @@ pub(crate) fn read(
             .name("syq-compare-walk".into())
             .spawn_scoped(scope, move || {
                 crate::scan::ordered::walk(source, &tree.ignore, &mut |entries| {
+                    ensure!(!queue.closed.load(Relaxed), "comparison ended");
                     let entries = select(entries)?;
                     if entries.is_empty() {
                         return Ok(());
                     }
                     let batch = Arc::new(Batch::new(entries));
-                    for job in batch.jobs() {
+                    for job in batch.jobs(threads) {
                         if queue.submit(&batch, job, threads) {
                             let started = std::thread::Builder::new()
                                 .name("syq-compare-hash".into())
@@ -195,8 +198,11 @@ impl Batch {
     }
 
     /// The batch's files, by index, in the groups that share a job. Large
-    /// files come first, so that none is left to run alone at the end.
-    fn jobs(&self) -> Vec<Vec<usize>> {
+    /// files come first, so that none is left to run alone at the end. A few
+    /// small files still spread over all `threads`.
+    fn jobs(&self, threads: usize) -> Vec<Vec<usize>> {
+        let files = self.entries.iter().filter(|e| e.kind == Kind::File);
+        let group = files.count().div_ceil(threads).clamp(1, SMALL_FILES);
         let mut jobs = Vec::new();
         let mut small = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
@@ -208,7 +214,7 @@ impl Batch {
                 continue;
             }
             small.push(index);
-            if small.len() == SMALL_FILES {
+            if small.len() == group {
                 jobs.push(std::mem::take(&mut small));
             }
         }
@@ -273,6 +279,7 @@ impl Batch {
     fn rows(self: Arc<Self>, abandoned: &dyn Fn() -> bool) -> Result<Vec<Row>> {
         let digests = {
             let mut held = self.digests.lock().unwrap();
+            ensure!(!abandoned(), "comparison ended");
             while held.missing > 0 {
                 ensure!(!abandoned(), "comparison ended");
                 held = self.recorded.wait_timeout(held, ATTENTION).unwrap().0;
@@ -476,7 +483,7 @@ mod tests {
         fs::write(root.path().join("b"), b"b").unwrap();
         let entries = rows(root.path(), |_| ()).unwrap();
         let batch = Arc::new(Batch::new(entries.into_iter().map(|(e, _)| e).collect()));
-        let jobs = batch.jobs();
+        let jobs = batch.jobs(1);
         assert_eq!(jobs, [[1, 2]]);
         for job in jobs {
             batch.record(
@@ -506,8 +513,8 @@ mod tests {
             fs::write(root.path().join(format!("f{index:03}")), b"data").unwrap();
         }
         let batch = batch(root.path());
-        let mut jobs = batch.jobs();
-        assert!(jobs.len() > 3);
+        let mut jobs = batch.jobs(1);
+        assert_eq!(jobs.len(), 200usize.div_ceil(SMALL_FILES));
         let read = std::sync::Mutex::new(Vec::new());
         let hash = |entry: &Entry| {
             read.lock().unwrap().push(entry.path.clone());
@@ -545,7 +552,9 @@ mod tests {
         for (name, size) in [("a", 1), ("b", SMALL), ("c", 2), ("d", 3 * SMALL)] {
             fs::write(root.path().join(name), vec![0; size as usize]).unwrap();
         }
-        assert_eq!(batch(root.path()).jobs(), [vec![4], vec![2], vec![1, 3]]);
+        let batch = batch(root.path());
+        assert_eq!(batch.jobs(2), [vec![4], vec![2], vec![1, 3]]);
+        assert_eq!(batch.jobs(16), [vec![4], vec![2], vec![3], vec![1]]);
     }
 
     /// The operand is checked before anything the selection could leave out.

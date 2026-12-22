@@ -30,7 +30,9 @@ pub(super) fn scan(
         digest: (mode == Mode::Content).then_some(algorithm),
     };
     // The selection can leave out a named file, but never a directory.
-    let mut found = roots[0].expected_leaf.is_some();
+    let selects = !tree.ignore.is_empty() || tree.where_expression.is_some();
+    let named_file = !operand.directory && roots[0].expected_leaf.is_some();
+    let mut found = named_file && selects;
     ctl.read_tree(tree, &mut |rows| {
         found |= !rows.is_empty();
         let row = |(entry, digest): Row| -> Result<Entry> {
