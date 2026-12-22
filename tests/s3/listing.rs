@@ -31,6 +31,8 @@ struct Faults {
     missing_bucket: bool,
     tagging_error: Option<&'static str>,
     page: Option<usize>,
+    /// Refuse a first page unless two directories are being listed together.
+    wait_for_pair: bool,
 }
 
 impl Bucket {
@@ -48,6 +50,7 @@ impl Bucket {
         let stopping = stop.clone();
         let observed = requests.clone();
         let worker = thread::spawn(move || {
+            let pair = Arc::new(std::sync::Condvar::new());
             let mut workers = Vec::new();
             while !stopping.load(Ordering::Relaxed) {
                 let socket = match listener.accept() {
@@ -60,8 +63,9 @@ impl Bucket {
                 };
                 let keys = keys.clone();
                 let observed = observed.clone();
+                let pair = pair.clone();
                 workers.push(thread::spawn(move || {
-                    serve_bucket(socket, &keys, faults, &observed)
+                    serve_bucket(socket, &keys, faults, &observed, &pair)
                 }));
             }
             for worker in workers {
@@ -129,6 +133,7 @@ fn serve_bucket(
     keys: &BTreeMap<String, Vec<u8>>,
     faults: Faults,
     observed: &Mutex<Vec<String>>,
+    pair: &std::sync::Condvar,
 ) {
     socket.set_nonblocking(false).unwrap();
     socket
@@ -229,6 +234,21 @@ fn serve_bucket(
         if delimiter { " /" } else { "" }
     ));
     let token = query.get("continuation-token");
+    if faults.wait_for_pair && token.is_none() && !delimiter {
+        pair.notify_all();
+        let (seen, timeout) = pair
+            .wait_timeout_while(observed.lock().unwrap(), Duration::from_secs(5), |seen| {
+                ["LIST left/", "LIST right/"]
+                    .iter()
+                    .any(|name| !seen.iter().any(|s| s == name))
+            })
+            .unwrap();
+        drop(seen);
+        if timeout.timed_out() {
+            reply(&mut socket, 403, &[], b"", false);
+            return;
+        }
+    }
     if directory_bucket && !(prefix.is_empty() || prefix.ends_with('/')) {
         reply(
             &mut socket,
@@ -1588,4 +1608,116 @@ fn diff_streams_byte_order_across_pages_and_parallel_shards() {
     );
     let out = incomplete.run(temp.path(), &args, true);
     assert_eq!(out.status.code(), Some(2), "{}", output_text(&out));
+}
+
+#[test]
+fn explicit_download_directories_share_the_first_listing_round() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let bucket = Bucket::start(
+        &[
+            ("left/a", "a"),
+            ("left/b", "b"),
+            ("right/c", "c"),
+            ("third/d", "d"),
+        ],
+        Faults {
+            page: Some(1),
+            wait_for_pair: true,
+            ..Default::default()
+        },
+    );
+    for ordered in [false, true] {
+        let output = bucket.run(
+            temp.path(),
+            &[
+                "cp",
+                "--from",
+                "s3://bucket",
+                "--src-dir",
+                "left",
+                "--srcs-in",
+                "right",
+                "--src-dir",
+                "third",
+                "--into",
+                "restore",
+                "--dry-run",
+            ],
+            ordered,
+        );
+        let requests = bucket.take();
+        assert!(
+            output.status.success(),
+            "{} {requests:?}",
+            output_text(&output)
+        );
+        for key in ["left", "right", "third"] {
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|s| **s == format!("HEAD {key}"))
+                    .count(),
+                1
+            );
+        }
+        let mut pages = lists(&requests)
+            .into_iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        // The third directory gets a chance to reuse a connection, even
+        // with room to start all three together.
+        assert_eq!(pages.last(), Some(&"LIST third/"), "{requests:?}");
+        pages.sort_unstable();
+        assert_eq!(
+            pages,
+            ["LIST left/", "LIST left/", "LIST right/", "LIST third/"],
+            "{requests:?}"
+        );
+    }
+}
+
+#[test]
+fn a_conflicting_directory_stops_the_whole_download_before_file_reads() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let bucket = Bucket::start(
+        &[
+            ("left/a", "a"),
+            ("right", "object"),
+            ("right/b", "b"),
+            ("third/d", "d"),
+        ],
+        Faults::default(),
+    );
+    let output = bucket.run(
+        temp.path(),
+        &[
+            "cp",
+            "--from",
+            "s3://bucket",
+            "--src-dir",
+            "left",
+            "--src-dir",
+            "right",
+            "--src-dir",
+            "third",
+            "--into",
+            "restore",
+        ],
+        false,
+    );
+    let requests = bucket.take();
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(
+        output_text(&output).contains("right"),
+        "{}",
+        output_text(&output)
+    );
+    assert!(requests.iter().any(|s| s == "HEAD right"), "{requests:?}");
+    assert!(
+        !requests
+            .iter()
+            .any(|s| s == "HEAD left/a" || s == "HEAD right/b"),
+        "{requests:?}"
+    );
+    assert!(!temp.path().join("restore/left/a").exists());
 }

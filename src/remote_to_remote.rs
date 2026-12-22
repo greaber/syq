@@ -1845,6 +1845,11 @@ pub(crate) fn coordinator_arguments(
         // helper, SSH or TCP options. This machine's endpoint, region,
         // profile and headers stay here: its signer applies them, and the
         // headers reach the coordinator on the signing session.
+        // A move's download must keep its last conditional GET. Forwarding
+        // just the comparison algorithm would make it an ordinary copy here.
+        if coordinator_at_dst && args.copy_policy.moving {
+            remote.push("--compare-contents".into());
+        }
         remote.push(format!("--s3-retries={}", storage.retries));
         if let Some(version) = &storage.source_version {
             remote.push(format!("--s3-version-id={version}"));

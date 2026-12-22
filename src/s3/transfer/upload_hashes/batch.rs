@@ -31,15 +31,19 @@ enum Layout {
 }
 
 impl Layout {
-    fn jobs(self, full: usize, total: usize) -> Vec<std::ops::Range<usize>> {
+    fn jobs(self, full: usize, total: usize, md5: bool) -> Vec<std::ops::Range<usize>> {
         let mut jobs = Vec::new();
         let batched = match self {
-            // Only equal, full lanes use the library's fast MD5 kernel.
-            // Run leftover parts individually so a slow partial group
-            // cannot hold up the whole pass.
             Self::FixedWidth(width) => {
-                let end = full / width * width;
+                let mut end = full / width * width;
                 jobs.extend((0..end).step_by(width).map(|i| i..i + width));
+                // The sixteen-lane MD5 engine also has a fast eight-lane
+                // kernel. Leave any smaller remainder and short part to
+                // individual workers instead of running a partial group.
+                if md5 && width == 16 && full - end >= 8 {
+                    jobs.push(end..end + 8);
+                    end += 8;
+                }
                 end
             }
             Self::Balanced { groups } => {
@@ -142,8 +146,11 @@ pub(super) fn mode(
 ) -> Option<Mode> {
     // Delegated uploads keep their authorization checksum path. Additional
     // comparison algorithms can also require a separate concurrent pass.
-    if part_size != 16 << 20
-        || size / part_size < 16
+    // Automatic parts are at most 16 MiB, and smaller where that divides a
+    // short upload better. Each worker reads them in whole scratch buffers.
+    if size < 256 << 20
+        || !part_size.is_multiple_of(1 << 20)
+        || !crate::s3::tuning::automatic_upload_part(part_size, size)
         || request != Algorithm::None
         || whole != HashAlgorithm::Blake3
         || comparison.is_some_and(|algorithm| algorithm != ComparisonAlgorithm::Hash(whole))
@@ -164,6 +171,17 @@ fn group_width(parts: u64, lanes: usize, workers: usize) -> Option<usize> {
     [16, 8]
         .into_iter()
         .find(|&width| width <= lanes && parts / width as u64 >= groups)
+}
+
+// At most 32 descriptors are available across uploads. If a third group
+// can run, including a final group of eight, reuse the same eight streams
+// for both halves of each sixteen-part group.
+fn streams_per_group(parts: u64, width: usize, workers: usize) -> usize {
+    if workers > 2 && parts >= 2 * width as u64 + 8 {
+        8
+    } else {
+        width
+    }
 }
 
 // For BLAKE3 alone, spread complete parts across the workers as evenly
@@ -232,14 +250,7 @@ pub(super) fn for_file<'a>(
             Reads::OnDemand(readers.map(|budget| Reopen {
                 source,
                 budget,
-                // At most 32 descriptors can be retained across uploads.
-                // With more than two groups running, reuse eight streams
-                // for both halves of a sixteen-lane group.
-                width: if size / part_size / width as u64 > 2 && workers > 2 {
-                    8
-                } else {
-                    width
-                },
+                width: streams_per_group(size / part_size, width, workers),
             }))
         },
     })
@@ -482,7 +493,7 @@ where
 {
     let Plan { md5, layout, reads } = plan;
     let count = size.div_ceil(part_size) as usize;
-    let jobs = layout.jobs((size / part_size) as usize, count);
+    let jobs = layout.jobs((size / part_size) as usize, count, md5.is_some());
     let groups = jobs
         .into_par_iter()
         .map(|indices| -> Result<_> {
@@ -654,15 +665,18 @@ mod tests {
     }
 
     #[test]
-    fn read_optimizations_require_large_files_with_standard_parts() {
+    fn read_optimizations_require_large_files_with_automatic_parts() {
         use Algorithm::{Md5, None as Plain};
         use HashAlgorithm::Blake3;
         for checksum in [Plain, Md5] {
             let select = |size, part| mode(size, part, Plain, checksum, Blake3, None);
-            assert!(select(256 << 20, 16 << 20).is_some());
-            assert_eq!(select((256 << 20) - 1, 16 << 20), None);
-            assert_eq!(select(512 << 20, 8 << 20), None);
+            for part in [5, 8, 9, 13, 16] {
+                assert!(select(256 << 20, part << 20).is_some(), "{part}");
+                assert_eq!(select((256 << 20) - 1, part << 20), None);
+            }
+            assert_eq!(select(512 << 20, 4 << 20), None);
             assert_eq!(select(512 << 20, 32 << 20), None);
+            assert_eq!(select(512 << 20, (8 << 20) + 1024), None);
         }
     }
 
@@ -870,6 +884,27 @@ mod tests {
     }
 
     #[test]
+    fn wide_md5_jobs_take_a_final_group_of_eight_full_parts() {
+        let wide = Layout::FixedWidth(16);
+        for full in 32..48 {
+            for total in full..=full + 1 {
+                for md5 in [false, true] {
+                    let jobs = wide.jobs(full, total, md5);
+                    assert_eq!(&jobs[..2], &[0..16, 16..32]);
+                    let rest = if md5 && full >= 40 {
+                        assert_eq!(jobs[2], 32..40);
+                        &jobs[3..]
+                    } else {
+                        &jobs[2..]
+                    };
+                    assert!(rest.iter().all(|job| job.len() == 1));
+                    assert!(jobs.into_iter().flatten().eq(0..total));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn one_read_and_one_end_check_per_part_with_short_lanes_and_groups() {
         let engine = Md5Many::new();
         let chunk = crate::s3::file_body::scratch().len();
@@ -883,8 +918,16 @@ mod tests {
         );
         if engine.lanes() > 8 {
             check_parts(engine, 8, Reads::Cached, chunk / 8, unused);
-            check_parts(engine, 16, Reads::OnDemand(None), chunk / 16, unused);
         }
+        // Exercise the mixed layout even on machines with fewer lanes.
+        // Only the final eight-part group in the 31-full-part case
+        // samples storage I/O when no spare readers are available.
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        check_parts(engine, 16, Reads::OnDemand(None), chunk / 16, || {
+            probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        });
+        assert_eq!(probes.into_inner(), 1);
     }
 
     #[test]
@@ -933,7 +976,7 @@ mod tests {
         for workers in 1..=8 {
             for full in 4 * workers..=128 {
                 let groups = stream_groups(full, workers, 31).unwrap();
-                let jobs = Layout::Balanced { groups }.jobs(full, full + 1);
+                let jobs = Layout::Balanced { groups }.jobs(full, full + 1, false);
                 assert!(groups.is_multiple_of(workers));
                 let width = full.div_ceil(groups);
                 assert!(width <= 8 && width * workers <= 32);
@@ -1010,9 +1053,42 @@ mod tests {
 
     #[test]
     fn cold_groups_reuse_checked_streams_within_the_file_budget() {
-        use std::sync::atomic::{AtomicU64, Ordering};
         let part = 256 << 10;
         let size = part * 16;
+        // Every lane reads its first 64 KiB from the original file. With
+        // seven spare slots the last lane of each half keeps using it.
+        check_cold_groups(
+            part,
+            size,
+            &[
+                (false, 8, 8, size),
+                (true, 8, 6, size),
+                (true, 8, 7, (1 << 20) + 2 * (part - (64 << 10))),
+                (true, 8, 8, 1 << 20),
+                (true, 16, 6, size),
+                (true, 16, 7, (1 << 20) + 2 * (part - (64 << 10))),
+                (true, 16, 14, 1 << 20),
+                (true, 16, 15, (1 << 20) + part - (64 << 10)),
+                (true, 16, 16, 1 << 20),
+            ],
+        );
+    }
+
+    #[test]
+    fn leave_readers_for_a_third_group_of_eight() {
+        assert_eq!(streams_per_group(39, 16, 4), 16);
+        assert_eq!(streams_per_group(40, 16, 2), 16);
+        assert_eq!(streams_per_group(40, 8, 4), 8);
+        let width = streams_per_group(40, 16, 3);
+        assert_eq!(width, 8);
+        // Each group reads its first MiB from the original file. With
+        // 30 spare slots, all three can finish on independent readers.
+        let part = 256 << 10;
+        check_cold_groups(part, part * 40, &[(true, width, 30, 3 << 20)]);
+    }
+
+    fn check_cold_groups(part: u64, size: u64, cases: &[(bool, usize, usize, u64)]) {
+        use std::sync::atomic::{AtomicU64, Ordering};
         let bytes: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
         let root = crate::test_support::tempdir().unwrap();
         let path = root.path().join("input");
@@ -1024,19 +1100,7 @@ mod tests {
             .chunks(part as usize)
             .map(|b| Algorithm::Md5.digest(b).unwrap())
             .collect();
-        // Every lane reads its first 64 KiB from the original file. With
-        // seven spare slots the last lane of each half keeps using it.
-        for (cold, width, slots, shared) in [
-            (false, 8, 8, size),
-            (true, 8, 6, size),
-            (true, 8, 7, (1 << 20) + 2 * (part - (64 << 10))),
-            (true, 8, 8, 1 << 20),
-            (true, 16, 6, size),
-            (true, 16, 7, (1 << 20) + 2 * (part - (64 << 10))),
-            (true, 16, 14, 1 << 20),
-            (true, 16, 15, (1 << 20) + part - (64 << 10)),
-            (true, 16, 16, 1 << 20),
-        ] {
+        for &(cold, width, slots, shared) in cases {
             let budget = Semaphore::new(slots);
             let plan = Plan {
                 md5: Some(Md5Many::new()),
@@ -1098,6 +1162,12 @@ mod tests {
         let data: Vec<u8> = (0..(2 * group + part)).map(|i| (i % 251) as u8).collect();
         for size in [group + 1, group + part + 65_591, 2 * group - 1, 2 * group] {
             let bytes = &data[..size];
+            let wide_end = size / group * group;
+            let batched_end = if width == 16 {
+                size / (8 * part) * (8 * part)
+            } else {
+                wide_end
+            };
             let checked = Mutex::new(Vec::new());
             let plan = Plan {
                 md5: Some(engine),
@@ -1110,8 +1180,10 @@ mod tests {
                 Ok(move |buffer: &mut [u8], offset: u64| {
                     assert_eq!(offset, next);
                     // Each leftover part fits in one unsplit scratch buffer.
-                    if offset >= (size / group * group) as u64 {
+                    if offset >= batched_end as u64 {
                         assert_eq!(offset + buffer.len() as u64, end);
+                    } else if offset >= wide_end as u64 {
+                        assert_eq!(buffer.len(), 128 * 1024);
                     } else if offset.is_multiple_of(part as u64) {
                         assert_eq!(buffer.len(), part.min(initial));
                     } else {

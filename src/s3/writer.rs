@@ -43,9 +43,6 @@ impl Writer {
         self.parallel_ranges = enabled && !self.direct();
         self
     }
-    pub fn parallel_ranges(&self) -> bool {
-        self.parallel_ranges
-    }
     pub fn batch_size(&self) -> usize {
         if self.parallel_ranges {
             512 * 1024
