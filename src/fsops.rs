@@ -29,7 +29,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 mod apply;
 mod basis_copy;
@@ -2835,7 +2837,7 @@ impl FsOps {
     /// Batches are statted on several threads: on network filesystems each
     /// lstat is a round trip and the planner would otherwise starve the workers.
     pub fn stat_many(&mut self, paths: &[PathBytes], follow: bool) -> Vec<Option<Entry>> {
-        self.stat_many_in(Parallelism::Pool, paths, follow)
+        self.stat_many_in(Parallelism::PoolForLookups, paths, follow)
     }
 
     /// `stat_many` without following symlinks, on threads that end before it
@@ -2911,7 +2913,8 @@ impl FsOps {
             );
             let minimum =
                 self.destination_parallel_minimum(paths.len(), paths.iter().map(Vec::as_slice));
-            return parallel_map_init_from(
+            return parallel_map_init_in(
+                Parallelism::PoolForLookups,
                 minimum,
                 paths,
                 || None,
@@ -2925,7 +2928,7 @@ impl FsOps {
         }
         let minimum =
             self.destination_parallel_minimum(paths.len(), paths.iter().map(Vec::as_slice));
-        parallel_map_from(minimum, paths, |path| {
+        look_up_from(minimum, paths, |path| {
             // Resolve authority before classifying missing paths. An invalid
             // root must never be mistaken for a missing child.
             let target = self.rooted_destination_target(path)?;
@@ -2997,8 +3000,17 @@ impl FsOps {
             // pool's threads would mostly look for work, at several times the
             // cost of the stats: a file just read usually still has its
             // attributes cached, on a network filesystem as well.
-            let minimum = if read_here { usize::MAX } else { PAR_MIN };
-            let results = parallel_map_init_from(
+            let on_network = || {
+                let first = targets.first();
+                first.is_some_and(|(.., target)| target.root.on_network_file_system())
+            };
+            let minimum = if read_here {
+                usize::MAX
+            } else {
+                parallel_minimum(targets.len() >= PAR_MIN && on_network())
+            };
+            let results = parallel_map_init_in(
+                Parallelism::PoolForLookups,
                 minimum,
                 &targets,
                 || None,
@@ -3148,9 +3160,15 @@ impl FsOps {
         paths: impl Iterator<Item = &'a [u8]>,
     ) -> usize {
         let minimum = self.local_metadata_minimum();
-        if (2..minimum).contains(&count)
-            && self.destination_on_network_file_system(&paths.collect::<Vec<_>>())
-        {
+        let network = if count < minimum {
+            count > 1 && self.destination_on_network_file_system(&paths.collect::<Vec<_>>())
+        } else {
+            // These run in parallel anyway, but only on network storage from
+            // the start. Below another mount the first ones show that.
+            let root = self.destination_root.as_ref();
+            root.is_some_and(|root| root.on_network_file_system())
+        };
+        if network {
             parallel_minimum(true)
         } else {
             minimum
@@ -3661,6 +3679,28 @@ pub(crate) const SERIAL_STAT_LIMIT: usize = PAR_MIN - 1;
 const NETWORK_ENTRIES_MAX: usize = 4096;
 
 static METADATA_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+/// Starting the threads of the pool takes about as long as looking up a
+/// thousand names that the system knows, which small copies do not need.
+const POOL_START: Duration = Duration::from_millis(2);
+
+/// Nanoseconds that this process has spent on whole batches of lookups before
+/// the pool started.
+static LOOKED_UP_ALONE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `left` more lookups on local storage are worth starting the pool
+/// for, going by the time `spent` on those `done`. When batches `before` this
+/// one took as long as starting it, there are likely more to come, but one
+/// that takes no time is sooner done here even so.
+fn starts_pool(before: Duration, spent: Duration, done: usize, left: usize) -> bool {
+    // A few tell how long one takes, unless they take a while themselves.
+    let known = done >= 8 || done > 0 && spent >= POOL_START / 4;
+    if !known || left <= 1 {
+        return false;
+    }
+    let rest = spent * left as u32 / done as u32;
+    // The first ones may have been cached, or on faster storage than the rest.
+    spent >= POOL_START || rest >= POOL_START / 4 && before + rest >= POOL_START
+}
 
 fn metadata_pool() -> Option<&'static rayon::ThreadPool> {
     METADATA_POOL
@@ -3692,6 +3732,9 @@ pub(crate) fn on_metadata_pool_for_test<T: Sync, R: Send>(
 enum Parallelism {
     /// The process-wide `syq-metadata` pool, whose threads outlive the batch.
     Pool,
+    /// The same for lookups, but while its threads have not been started, only
+    /// if these take a while.
+    PoolForLookups,
     /// Threads started for the batch and joined before it returns. Linux
     /// Landlock confines only the thread that installs it and the threads
     /// started after it, so a restricted receiver's lookups before it confines
@@ -3730,7 +3773,7 @@ fn scoped_chunks<T: Sync, R: Send>(items: &[T], work: impl Fn(&[T]) -> Vec<R> + 
 /// The fewest operations that run in parallel. On a network filesystem each
 /// one waits a round trip, so even two finish sooner together; locally a
 /// short batch is faster on the calling thread.
-fn parallel_minimum(network: bool) -> usize {
+pub(crate) fn parallel_minimum(network: bool) -> usize {
     if network {
         2
     } else {
@@ -3751,6 +3794,17 @@ fn parallel_map_from<T: Sync, R: Send>(
     f: impl Fn(&T) -> R + Sync,
 ) -> Vec<R> {
     parallel_map_init_from(minimum, items, || (), |_, item| f(item))
+}
+
+/// `f`, which looks an item up, for each of `items`, in order, on the metadata
+/// pool when there are at least `minimum` (`Parallelism::PoolForLookups`).
+pub(crate) fn look_up_from<T: Sync, R: Send>(
+    minimum: usize,
+    items: &[T],
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let lookups = Parallelism::PoolForLookups;
+    parallel_map_init_in(lookups, minimum, items, || (), |_, item| f(item))
 }
 
 /// Split creations so that each runs after the Mkdir of its parent in the
@@ -3920,24 +3974,58 @@ fn parallel_map_init_in<T: Sync, R: Send, S>(
             chunk.iter().map(|item| f(&mut state, item)).collect()
         });
     }
+    let mut results = Vec::new();
+    let mut rest = items;
+    let lookups = parallelism == Parallelism::PoolForLookups;
+    if lookups && minimum >= PAR_MIN && METADATA_POOL.get().is_none() {
+        let before = Duration::from_nanos(LOOKED_UP_ALONE.load(Relaxed));
+        let (mut state, started) = (init(), Instant::now());
+        (results, rest) = map_until(
+            |done, left| starts_pool(before, started.elapsed(), done, left),
+            items,
+            |item| f(&mut state, item),
+        );
+        if rest.is_empty() {
+            LOOKED_UP_ALONE.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            return results;
+        }
+    }
     let Some(pool) = metadata_pool() else {
         let mut state = init();
-        return items.iter().map(|item| f(&mut state, item)).collect();
+        results.extend(rest.iter().map(|item| f(&mut state, item)));
+        return results;
     };
     #[cfg(test)]
     POOLED_BATCHES.with(|batches| batches.set(batches.get() + 1));
-    let chunk = items.len().div_ceil(PAR_THREADS).max(1);
+    let chunk = rest.len().div_ceil(PAR_THREADS).max(1);
     use rayon::prelude::*;
     pool.install(|| {
-        items
-            .par_chunks(chunk)
-            .flat_map_iter(|chunk| {
-                let mut state = init();
-                let f = &f;
-                chunk.iter().map(move |item| f(&mut state, item))
-            })
-            .collect()
-    })
+        results.par_extend(rest.par_chunks(chunk).flat_map_iter(|chunk| {
+            let mut state = init();
+            let f = &f;
+            chunk.iter().map(move |item| f(&mut state, item))
+        }))
+    });
+    results
+}
+
+/// `f` for the first of `items`, in order, until `stop` says so, given how many
+/// are done and left. Also returns the rest.
+fn map_until<T, R>(
+    stop: impl Fn(usize, usize) -> bool,
+    items: &[T],
+    mut f: impl FnMut(&T) -> R,
+) -> (Vec<R>, &[T]) {
+    let mut results = Vec::with_capacity(items.len());
+    let mut rest = items;
+    while let Some((item, after)) = rest.split_first() {
+        if stop(results.len(), rest.len()) {
+            break;
+        }
+        results.push(f(item));
+        rest = after;
+    }
+    (results, rest)
 }
 
 #[cfg(test)]

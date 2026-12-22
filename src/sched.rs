@@ -1384,7 +1384,7 @@ impl Sched {
     }
 
     /// Once the copy has finished or failed, a worker connection still being
-    /// set up can never be used. End those setups rather than wait for them.
+    /// set up can never be used. End those setups.
     fn end_unneeded_worker_setups(&self) {
         if self.is_aborted() || self.finished() {
             self.worker_setups.cancel();
