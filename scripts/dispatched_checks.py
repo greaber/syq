@@ -77,17 +77,13 @@ def fetch_jobs(repository, runs):
 
 
 def check_results(runs, jobs):
-    """Each check's latest result among the given runs whose jobs were fetched,
-    in order of first appearance. A cancelled job does not replace an earlier
-    pass or failure; unfinished and skipped jobs are left out."""
+    """Each check's latest pass or failure among the given runs whose jobs were
+    fetched. Cancelled, skipped and unfinished jobs decide nothing."""
     latest = {}
     for run in sorted(runs, key=lambda run: run.get("createdAt") or ""):
         for job in jobs.get(run.get("databaseId"), []):
-            conclusion = job.get("conclusion")
-            key = run["workflow"], job.get("name")
-            if conclusion in DECISIVE or (conclusion not in (None, "", "skipped") and (
-                    latest.get(key, ({}, {}))[0].get("conclusion") not in DECISIVE)):
-                latest[key] = job, run
+            if job.get("conclusion") in DECISIVE:
+                latest[run["workflow"], job.get("name")] = job, run
     return [{"workflow": workflow, "job": name, "conclusion": job.get("conclusion"),
              "job_id": job.get("id"),
              "head": run.get("headSha") or "", "url": job.get("html_url") or run.get("url")}
