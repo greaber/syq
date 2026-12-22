@@ -4457,7 +4457,72 @@ fn s3_prune_reports_delete_failure_and_rejects_outside_listing() {
             serde_json::from_str(records.lines().last().unwrap()).unwrap();
         assert_eq!(result["deletions_planned"], planned);
         assert_eq!(result["deletions_completed"], 0);
+        if fault == "prune-denied" {
+            let records: Vec<serde_json::Value> = records
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let error = records.iter().find(|r| r["type"] == "error").unwrap();
+            let failed = records.iter().find(|r| r["action"] == "delete").unwrap();
+            for record in [error, failed] {
+                assert_eq!(record["class"], "io");
+                assert_eq!(record["os_kind"], "permission_denied");
+            }
+            assert_eq!(failed["disposition"], "failed");
+            assert_eq!(failed["retryable"], "no");
+            assert_eq!(failed["dst"]["value"], "mirror/extra");
+        }
     }
+}
+
+#[test]
+fn s3_preview_names_blocked_keys_without_sending_delete() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("empty")).unwrap();
+    let server = Server::start("prune-denied");
+    let output = server.cp(
+        temp.path(),
+        &[
+            "--srcs-in",
+            "empty",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "mirror",
+            "--prune",
+            "--max-delete",
+            "0",
+            "-nq",
+            "--results-fd",
+            "1",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(25),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+    let records: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records[0]["prune_before"], false);
+    assert_eq!(records[0]["max_delete"], 0);
+    let blocked: Vec<_> = records
+        .iter()
+        .filter(|r| r["type"] == "blocked_deletion")
+        .collect();
+    assert_eq!(blocked.len(), 1);
+    assert!(blocked[0]["dst"]["value"]
+        .as_str()
+        .unwrap()
+        .starts_with("mirror/"));
+    assert_eq!(blocked[0]["class"], "safety_limit");
+    assert!(!records.iter().any(|r| r["action"] == "delete"));
+    assert_eq!(records.last().unwrap()["deletions_blocked"], 1);
 }
 
 #[test]
@@ -4495,6 +4560,18 @@ fn s3_prune_limit_refuses_without_sending_delete() {
     assert_eq!(result["deletions_planned"], 1);
     assert_eq!(result["deletions_blocked"], 1);
     assert_eq!(result["deletions_completed"], 0);
+    let blocked = records
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|r| r["action"] == "delete")
+        .unwrap();
+    assert_eq!(blocked["disposition"], "blocked");
+    assert_eq!(blocked["class"], "safety_limit");
+    assert_eq!(blocked["retryable"], "no");
+    assert!(blocked["message"]
+        .as_str()
+        .unwrap()
+        .contains("--max-delete 0"));
 }
 
 #[test]
@@ -7566,6 +7643,60 @@ fn s3_a_temporarily_widened_directory_reports_only_permanent_mode_changes() {
         text.contains("directory exists") && !text.contains("updated metadata"),
         "{text}"
     );
+}
+
+#[test]
+fn s3_quiet_results_distinguish_a_real_marker_repair_from_child_writes() {
+    let server = Server::start("copy-root-marker-owned");
+    let temp = crate::test_support::tempdir().unwrap();
+    let dir = temp.path().join("output");
+    std::fs::create_dir(&dir).unwrap();
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1577836800);
+    for changed in [false, true] {
+        let start = if changed {
+            time + std::time::Duration::from_secs(60)
+        } else {
+            time
+        };
+        for flag in ["-nq", "-q"] {
+            std::fs::write(dir.join("extra"), b"remove").unwrap();
+            std::fs::File::open(&dir)
+                .unwrap()
+                .set_modified(start)
+                .unwrap();
+            let out = server.cp(
+                temp.path(),
+                &[
+                    "--copy-metadata=mtime",
+                    "--from",
+                    "s3://source",
+                    "--src-dir",
+                    "data",
+                    "--as",
+                    "output",
+                    "--prune-before",
+                    "--results-fd",
+                    "1",
+                    flag,
+                ],
+            );
+            assert!(out.status.success(), "{}", output_text(&out));
+            let result: serde_json::Value = serde_json::from_str(
+                std::str::from_utf8(&out.stdout)
+                    .unwrap()
+                    .lines()
+                    .last()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(result["metadata_updates"], u64::from(changed), "{result}");
+            assert_eq!(dir.join("extra").exists(), flag == "-nq");
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().modified().unwrap(),
+                if flag == "-nq" { start } else { time }
+            );
+        }
+    }
 }
 
 #[test]

@@ -542,7 +542,7 @@ fn a_restricted_connection_with_a_streamed_patch_open_carries_nothing_else() {
         &Request::PatchEnd { commit: true },
     );
     assert!(
-        matches!(&reply, Response::PatchedBatch(outcome) if outcome == &vec![Ok(SmallPatched { kept: false, identity: None, replaced: None })]),
+        matches!(&reply, Response::PatchedBatch(outcome) if outcome == &vec![Ok(SmallPatched { kept: None, identity: None, replaced: None })]),
         "{reply:?}"
     );
     assert_eq!(authority.in_flight(), 0);

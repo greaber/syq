@@ -13,6 +13,135 @@ FIXTURES = Path(__file__).resolve().parents[3] / "tests/fixtures/automation"
 
 @unittest.skipUnless(FIXTURES.is_dir(), "repository automation fixtures unavailable")
 class AutomationFixtureTests(unittest.TestCase):
+    def test_conditional_ownership_is_visible_on_preview_traces(self) -> None:
+        run = json.loads((FIXTURES / "refused.ndjson").read_bytes().splitlines()[0])
+        run.update(dry_run=True, prune=False)
+        run.pop("prune_before", None)
+        run.pop("max_delete", None)
+        trace = {
+            "schema": "syq.automation", "schema_version": 4, "seq": 1,
+            "type": "trace", "action": "create_symlink", "kind": "symlink",
+            "dst": {"encoding": "utf-8", "value": ""}, "reason": "metadata_differs",
+        }
+        decoder = AutomationDecoder(dry_run=True, prune=False)
+        decoder.feed(json.dumps(run).encode())
+        event = decoder.feed(json.dumps(trace | {"ownership_conditional": True}).encode())
+        self.assertIsInstance(event, syq.TraceEvent)
+        self.assertIs(event.ownership_conditional, True)
+        self.assertIsNone(decoder.feed(json.dumps(trace | {"seq": 2}).encode()).ownership_conditional)
+        with self.assertRaises(syq.SyqProtocolError):
+            decoder.feed(json.dumps(trace | {"seq": 3, "ownership_conditional": 1}).encode())
+
+    def test_prune_preview_distinguishes_blocked_paths_from_changes(self) -> None:
+        run, *_, result = [
+            json.loads(line) for line in (FIXTURES / "refused.ndjson").read_bytes().splitlines()
+        ]
+        run.update(dry_run=True, prune_before=False, max_delete=0)
+        blocked = {
+            "schema": "syq.automation", "schema_version": 4, "seq": 1,
+            "type": "blocked_deletion", "class": "safety_limit", "kind": "file",
+            "dst": {"encoding": "base64", "value": "/w=="},
+        }
+        result.update(
+            seq=2, dry_run=True, deletions_planned=1, deletions_blocked=1,
+            metadata_updates=0, container_created=False,
+        )
+        decoder = AutomationDecoder(dry_run=True, prune=True)
+        start, event, end = [
+            decoder.feed(json.dumps(record).encode()) for record in (run, blocked, result)
+        ]
+        self.assertIs(start.prune_before, False)
+        self.assertEqual(start.max_delete, 0)
+        self.assertIsInstance(event, syq.BlockedDeletion)
+        self.assertIsInstance(event, syq.AutomationEvent)
+        self.assertNotIsInstance(event, (syq.TraceEvent, syq.OperationResult))
+        self.assertEqual(
+            event.protocol, syq.ProtocolMetadata("syq.automation", 4, 1, "blocked_deletion")
+        )
+        self.assertEqual(event.dst.raw, b"\xff")
+        self.assertIs(event.kind, syq.EntryKind.FILE)
+        self.assertIs(event.class_, syq.ErrorClass.SAFETY_LIMIT)
+        self.assertIs(decoder.finish(25), end)
+        self.assertEqual(end.metadata_updates, 0)
+        self.assertIs(end.container_created, False)
+
+        for field in ({"class": "io"}, {"kind": "unknown"}, {"dst": "file"}):
+            with self.subTest(field=field):
+                decoder = AutomationDecoder(dry_run=True, prune=True)
+                decoder.feed(json.dumps(run).encode())
+                with self.assertRaises(syq.SyqProtocolError):
+                    decoder.feed(json.dumps(blocked | field).encode())
+
+        for fixture in ("refused.ndjson", "dry-run.ndjson", "rm-dry-run.ndjson"):
+            with self.subTest(fixture=fixture):
+                line = (FIXTURES / fixture).read_bytes().splitlines()[0]
+                first = json.loads(line)
+                decoder = AutomationDecoder(
+                    mode=first["mode"], dry_run=first["dry_run"],
+                    prune=first.get("prune", False), mapping=first.get("mapping", False),
+                )
+                decoder.feed(line)
+                with self.assertRaisesRegex(syq.SyqProtocolError, "blocked_deletion"):
+                    decoder.feed(json.dumps(blocked).encode())
+
+    def test_optional_copy_details_are_typed_and_validated(self) -> None:
+        records = [json.loads(line) for line in (FIXTURES / "success.ndjson").read_bytes().splitlines()]
+        records[-1].update(metadata_updates=2, container_created=True)
+        decoder = AutomationDecoder(dry_run=False, mapping=True)
+        for record in records:
+            decoder.feed(json.dumps(record).encode())
+        result = decoder.finish(0)
+        self.assertEqual(result.metadata_updates, 2)
+        self.assertIs(result.container_created, True)
+
+        for field in ({"metadata_updates": True}, {"metadata_updates": 2**64}, {"container_created": 1}):
+            with self.subTest(field=field):
+                decoder = AutomationDecoder(dry_run=False, mapping=True)
+                for record in records[:-1]:
+                    decoder.feed(json.dumps(record).encode())
+                with self.assertRaises(syq.SyqProtocolError):
+                    decoder.feed(json.dumps(records[-1] | field).encode())
+
+        for prune, field in (
+            (False, {"prune_before": False}), (False, {"max_delete": 0}),
+            (True, {"prune_before": 1}), (True, {"max_delete": -1}),
+        ):
+            with self.subTest(prune=prune, field=field):
+                decoder = AutomationDecoder(dry_run=False, prune=prune)
+                run = dict(records[0], mapping=False, prune=prune, **field)
+                with self.assertRaises(syq.SyqProtocolError):
+                    decoder.feed(json.dumps(run).encode())
+
+    def test_absent_copy_details_stay_unknown_in_v4_and_v5(self) -> None:
+        for fixture, version in (("refused.ndjson", 4), ("success.ndjson", 5)):
+            with self.subTest(version=version):
+                records = [json.loads(line) for line in (FIXTURES / fixture).read_bytes().splitlines()]
+                for field in ("prune_before", "max_delete"):
+                    records[0].pop(field, None)
+                for field in ("metadata_updates", "container_created"):
+                    records[-1].pop(field, None)
+                if version == 5:
+                    for record in records:
+                        record["schema_version"] = 5
+                    transfer = next(r for r in records if r.get("action") == "transfer_file")
+                    records[transfer["seq"]] = {
+                        "schema": "syq.automation", "schema_version": 5, "seq": transfer["seq"],
+                        "type": "stream_result", "entry": 0, "disposition": "succeeded",
+                        "dry_run": False, "bytes": transfer["bytes"],
+                        "source": {"callback": True, "entry": 0},
+                        "destination": {"path": transfer["dst"]},
+                    }
+                decoder = AutomationDecoder(
+                    dry_run=False, prune=records[0]["prune"], mapping=records[0]["mapping"],
+                    stream_entries={0} if version == 5 else None,
+                )
+                events = [decoder.feed(json.dumps(record).encode()) for record in records]
+                result = decoder.finish(records[-1]["exit_code"])
+                self.assertIsNone(events[0].prune_before)
+                self.assertIsNone(events[0].max_delete)
+                self.assertIsNone(result.metadata_updates)
+                self.assertIsNone(result.container_created)
+
     def test_every_product_fixture_decodes_with_the_python_consumer(self) -> None:
         cases = {
             "dry-run.ndjson": ("cp", False, True, True, 0, None),

@@ -724,7 +724,7 @@ fn operation_failure(
             .as_ref()
             .err()
             .map(|error| (Failure::of(error), None)),
-        proto::Response::Applied(results) => results.get(index)?.as_ref().map(typed),
+        proto::Response::Applied(results) => results.get(index)?.as_ref().err().map(typed),
         proto::Response::PatchedBatch(results) => match results.get(index) {
             Some(Ok(_)) => None,
             Some(Err(error)) => Some(typed(&error.error)),
@@ -1500,11 +1500,10 @@ impl RestrictedAuthority {
     }
 
     /// A changed path as ordinary results name it: relative to the signed
-    /// destination. Paths above it, and the directory a copy goes into, are
-    /// counted but not listed, as an ordinary copy lists them.
-    pub(super) fn result_path(&self, path: &[u8], directory: bool) -> Option<Vec<u8>> {
+    /// destination. An exact target is the empty relative path.
+    pub(super) fn result_path(&self, path: &[u8], omit_root: bool) -> Option<Vec<u8>> {
         if path == self.destination {
-            return (!directory).then(Vec::new);
+            return (!omit_root).then(Vec::new);
         }
         beneath(path, &self.destination).map(<[u8]>::to_vec)
     }
@@ -1523,10 +1522,7 @@ impl RestrictedAuthority {
         {
             return;
         }
-        // A failure is listed even at the destination itself.
-        let directory =
-            error.is_none() && matches!(change, Change::EnsureDirectory | Change::DeleteDirectory);
-        let dst = self.result_path(path, directory);
+        let dst = self.result_path(path, error.is_none() && change == Change::DeleteDirectory);
         if let Some(stream) = self.results.lock().unwrap().as_mut() {
             stream.record(change, dst.as_deref(), error);
         }
@@ -1648,6 +1644,13 @@ impl RestrictedAuthority {
         let outcome_wire =
             |index: usize| operation_failure(response, index).and_then(|(_, wire)| wire);
         let failed = |index: usize| outcome_error(index).is_some();
+        // A matched symlink can be kept (with at most its access time
+        // restored). That gives the grant no new name and creates no link
+        // for its results to count.
+        let kept_in_place = |index: usize| {
+            matches!(response, proto::Response::Applied(results)
+                if matches!(results.get(index), Some(Ok(proto::Applied::Metadata(_)))))
+        };
         // A change the receiver declined to make in place, because only a
         // replacement may change that file's metadata (`fsops::vouch`), is
         // not a failure: the copy replaces the file, and the results report
@@ -1663,7 +1666,7 @@ impl RestrictedAuthority {
             self.settled.notify_all();
         }
         for creation in creations {
-            if creation.persist && !failed(creation.index) {
+            if creation.persist && !failed(creation.index) && !kept_in_place(creation.index) {
                 state.created.insert(creation.path);
             }
         }
@@ -1688,7 +1691,7 @@ impl RestrictedAuthority {
                     // to be kept.
                     let kept = matches!(
                         reply,
-                        Some(Ok(proto::SmallPatched { kept: true, .. }))
+                        Some(Ok(proto::SmallPatched { kept: Some(_), .. }))
                             | Some(Err(proto::SmallPatchError { matched: true, .. }))
                     );
                     // A file that no longer met its condition was neither
@@ -1780,7 +1783,7 @@ impl RestrictedAuthority {
                         proto::SmallCopyDisposition::Copied => Change::PublishFile { size },
                         proto::SmallCopyDisposition::QuickChecked
                         | proto::SmallCopyDisposition::ContentMatched
-                            if result.repaired =>
+                            if result.repair.is_some() =>
                         {
                             Change::SetMetadata {
                                 kind: proto::Kind::File,
@@ -1795,6 +1798,9 @@ impl RestrictedAuthority {
                     path,
                     change,
                 } => {
+                    if matches!(change, Change::CreateSymlink) && kept_in_place(index) {
+                        continue;
+                    }
                     let creation = matches!(
                         change,
                         Change::PublishFile { .. }
@@ -4092,7 +4098,7 @@ impl RestrictedAuthority {
                     bail!("destination results run only on the signed control connection");
                 }
             }
-            Request::NewFileOwner { path, probe } => {
+            Request::NewFileOwner { path, probe, .. } => {
                 // A probe the receiver creates to learn whom its files show
                 // stays inside the destination and is removed at once, and
                 // is made only while the grant allows changes.

@@ -90,12 +90,12 @@ struct Directories {
 }
 
 impl Directories {
-    fn new(plan: &[Download], args: &Args) -> Result<Self> {
+    fn new(plan: &[Download], args: &Args, report: bool) -> Result<Self> {
         let mut markers = HashSet::new();
         let mut original_times = HashMap::new();
         for job in plan.iter().filter(|job| job.kind == ObjectKind::Dir) {
             if !args.dry_run
-                && !args.quiet
+                && report
                 && (args.copy_policy.copy_mtime_metadata
                     || job.metadata().is_some_and(|m| m.mtime.is_some()))
             {
@@ -207,9 +207,6 @@ pub(super) struct Engine {
     /// What new downloaded files' directories let them have.
     file_permissions: std::sync::Mutex<local::CreationPermissions>,
     outage: Arc<super::outage::Outage>,
-    /// Destinations a preview found unchanged that the copy would replace
-    /// to change their metadata (`replace_from_local`), for their reason.
-    metadata_replacements: std::sync::Mutex<std::collections::HashSet<String>>,
     /// For a copy between two prefixes, the source service, with its own
     /// client, request limit and outage stop.
     source: Option<cross_copy::Source>,
@@ -498,7 +495,6 @@ impl Engine {
             first_upload_checksum_head: Default::default(),
             content_md5: content_md5.into(),
             file_permissions: Default::default(),
-            metadata_replacements: Default::default(),
             copy_tagging_unsupported: Default::default(),
             outage,
             source,
@@ -746,7 +742,8 @@ impl Engine {
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
             self.progress.scan_done.store(true, Relaxed);
-            let directories = Arc::new(Directories::new(&plan, &self.args)?);
+            let report = !self.args.quiet || self.progress.results_writer().is_some();
+            let directories = Arc::new(Directories::new(&plan, &self.args, report)?);
             // --if-exists=keep widens like any other policy; it only leaves
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.
@@ -1014,7 +1011,35 @@ impl Engine {
         let record = result.as_ref().map(|&outcome| {
             self.display()
                 .settled(&self.args, &self.progress, src, dst, kind, outcome);
-            outcome.record_bytes()
+            let bytes = outcome.record_bytes();
+            // Trace the decision itself. Repairs on a matched download
+            // have no live operation record, but are still part of the plan.
+            if self.args.dry_run {
+                if let Some(writer) = self.progress.results_writer() {
+                    let reason = match outcome {
+                        Outcome::Copied(_) => "content_differs",
+                        Outcome::Metadata(_)
+                        | Outcome::ConditionalGroup(_)
+                        | Outcome::ReplaceLocally(_)
+                        | Outcome::ReplaceByDownload(_) => "metadata_differs",
+                        Outcome::Matched(_)
+                        | Outcome::Skipped(_)
+                        | Outcome::ExistingDirectory
+                        | Outcome::OwnershipKept(_)
+                        | Outcome::PendingDirectoryMetadata => return bytes,
+                    };
+                    writer.emit_trace(&crate::results::TraceRecord {
+                        action,
+                        src: Some(src),
+                        dst: dst.as_bytes(),
+                        kind: kind.as_str(),
+                        bytes,
+                        reason,
+                        ownership_conditional: matches!(outcome, Outcome::ConditionalGroup(_)),
+                    });
+                }
+            }
+            bytes
         });
         match &record {
             Ok(Some(bytes)) => {
@@ -1027,22 +1052,8 @@ impl Engine {
                         self.progress.symlinks_created.fetch_add(1, Relaxed);
                     }
                 }
-                if let Some(writer) = self.progress.results_writer() {
-                    if self.args.dry_run {
-                        let reason = if self.metadata_replacements.lock().unwrap().contains(dst) {
-                            "metadata_differs"
-                        } else {
-                            "content_differs"
-                        };
-                        writer.emit_trace(&crate::results::TraceRecord {
-                            action,
-                            src: Some(src),
-                            dst: dst.as_bytes(),
-                            kind: kind.as_str(),
-                            bytes: Some(*bytes),
-                            reason,
-                        });
-                    } else {
+                if !self.args.dry_run {
+                    if let Some(writer) = self.progress.results_writer() {
                         writer.emit_operation_mapped(
                             &crate::results::OperationRecord {
                                 action,
@@ -3252,7 +3263,6 @@ impl Engine {
             let (meta, flags) = local::symlink_metadata(&metadata, &self.args, explicit, !same);
             let prepare = crate::fsops::new_symlink_metadata(root, &meta, flags);
             if let Some(current) = existing.filter(|_| same) {
-                use crate::proto::flags;
                 let change = local::symlink_metadata_change(root, current, &metadata, flags);
                 if change == local::MetadataChange::None {
                     return Ok(Outcome::Matched(MatchBasis::SymlinkTarget));
@@ -3270,7 +3280,10 @@ impl Engine {
                 }
                 // A new link may inherit a group the user cannot set.
                 // Publish only if the staged link actually got that group.
-                if !self.args.dry_run && flags & flags::GROUP != 0 && current.gid != meta.gid {
+                if change == local::MetadataChange::ConditionalGroup {
+                    if self.args.dry_run {
+                        return Ok(Outcome::ConditionalGroup(None));
+                    }
                     directories.before_write(root, &path);
                     if root.try_replace_symlink_with_group(
                         &path,
@@ -3282,7 +3295,7 @@ impl Engine {
                         return Ok(Outcome::Metadata(None));
                     }
                 }
-                return Ok(Outcome::BestEffortOwnership(None));
+                return Ok(Outcome::OwnershipKept(None));
             }
             if !self.args.dry_run {
                 directories.create_missing_parents(root, &path)?;
@@ -3359,10 +3372,6 @@ impl Engine {
         let replace_for_metadata = unchanged && kept.is_none();
         if replace_for_metadata {
             if self.args.dry_run {
-                self.metadata_replacements
-                    .lock()
-                    .unwrap()
-                    .insert(job.path.clone());
                 self.progress.add_bytes(object.size);
                 return Ok(Outcome::ReplaceLocally(object.size));
             }
@@ -3387,25 +3396,14 @@ impl Engine {
             }
         }
         if let Some(change) = kept {
-            if self.args.dry_run && change != local::MetadataChange::None {
-                if let Some(writer) = self.progress.results_writer() {
-                    writer.emit_trace(&crate::results::TraceRecord {
-                        action: "transfer_file",
-                        src: Some(job.key.as_bytes()),
-                        dst: job.path.as_bytes(),
-                        kind: "file",
-                        bytes: None,
-                        reason: "metadata_differs",
-                    });
-                }
-            }
             self.progress
                 .bytes_unchanged
                 .fetch_add(object.size, Relaxed);
             return Ok(match change {
                 local::MetadataChange::None => Outcome::Matched(basis),
                 local::MetadataChange::Updated => Outcome::Metadata(None),
-                local::MetadataChange::BestEffortOwnership => Outcome::BestEffortOwnership(None),
+                local::MetadataChange::ConditionalGroup => Outcome::ConditionalGroup(None),
+                local::MetadataChange::OwnershipKept => Outcome::OwnershipKept(None),
             });
         }
         if self.args.dry_run {
@@ -4910,7 +4908,6 @@ mod tests {
             first_upload_checksum_head: Default::default(),
             content_md5: Default::default(),
             file_permissions: Default::default(),
-            metadata_replacements: Default::default(),
             copy_tagging_unsupported: Default::default(),
             outage,
             source: None,

@@ -597,9 +597,18 @@ struct BatchStats {
     others: Option<Vec<Option<Entry>>>,
 }
 
+/// Directory identity and time observed before early pruning.
+struct DirectoryTime {
+    dev: u64,
+    ino: u64,
+    mtime: (i64, u32),
+}
+
 /// What --delete found on the destination that the source doesn't have.
 #[derive(Default)]
 pub(super) struct Deletes {
+    /// After pruning, only the parents of successful deletions remain.
+    original_times: std::collections::HashMap<PathBytes, DirectoryTime>,
     /// Full path and record kind. Only format names when displaying them.
     pub(super) leaves: Vec<(PathBytes, &'static str)>,
     /// Directories by depth, removed deepest-first once they are empty.
@@ -994,11 +1003,11 @@ impl Planner<'_> {
         let dst_is_dir = destination.is_container;
         validate_native_source_type(src_root, selection, root.kind)?;
         if destination.exact && destination.entry_is_dir && root.kind != Kind::Dir {
-            bail!(
+            bail!(CopyProblem::Conflict(format!(
                 "destination {} is an existing directory; cannot replace it with non-directory source {}",
                 self.shown_dst_root,
                 display(src_root)
-            );
+            )));
         }
         if self.opts.dry_run
             && root.kind == Kind::Dir
@@ -1009,11 +1018,11 @@ impl Planner<'_> {
             && !destination.exact
             && !self.opts.existing
         {
-            bail!(
+            bail!(CopyProblem::Conflict(format!(
                 "destination {} is not a directory; cannot place directory {} inside it",
                 self.shown_dst_root,
                 display(src_root)
-            );
+            )));
         }
         if root.kind != Kind::Dir && !dst_is_dir {
             sub.clear();
@@ -1440,7 +1449,11 @@ impl Planner<'_> {
                                 look_ahead.then_some(&mut upcoming as crate::scan::Upcoming<'_>),
                                 &mut |w| {
                                     warned.set(true);
-                                    progress.error(&format!("syq: {w}"));
+                                    progress.error_classified(
+                                        &format!("syq: {w}"),
+                                        Some("io"),
+                                        wire_os_kind(&w.error),
+                                    );
                                 },
                             )
                         };
@@ -2101,6 +2114,12 @@ impl Planner<'_> {
         })
     }
 
+    fn report_collision(&mut self, message: &str) {
+        self.progress
+            .error_classified(message, Some("conflict"), None);
+        self.collision = true;
+    }
+
     pub(super) fn map_batch(
         &mut self,
         batch: Vec<Entry>,
@@ -2122,7 +2141,8 @@ impl Planner<'_> {
                 && !self.implicit_dirs.contains(&join(dst_root, &dst_rel))
             {
                 let message = "expected digest requires a regular file";
-                self.progress.error(message);
+                self.progress
+                    .error_classified(message, Some("conflict"), None);
                 let source = self.mapping_source_rel(&dst_rel);
                 self.emit_entry_failed(
                     FailedEntry {
@@ -2158,15 +2178,10 @@ impl Planner<'_> {
                 ClaimResult::Existing => (false, false),
                 ClaimResult::Contested => (true, false),
                 ClaimResult::Conflict => {
-                    self.progress.error_classified(
-                        &format!(
-                            "syq: {rel}: two sources map to the same destination {} with conflicting types — refusing to clobber it",
-                            display(&dst)
-                        ),
-                        Some("conflict"),
-                        None,
-                    );
-                    self.collision = true;
+                    self.report_collision(&format!(
+                        "syq: {rel}: two sources map to the same destination {} with conflicting types — refusing to clobber it",
+                        display(&dst)
+                    ));
                     continue;
                 }
             };
@@ -2326,11 +2341,10 @@ impl Planner<'_> {
                 distinct.sort_unstable();
                 distinct.dedup();
                 if !distinct.is_empty() {
-                    self.progress.error(&format!(
+                    self.report_collision(&format!(
                         "syq: {rel}: {total} sources map to the same destination {} — refusing to clobber it",
                         display(&dst)
                     ));
-                    self.collision = true;
                 }
             }
         }
@@ -3014,11 +3028,10 @@ impl Planner<'_> {
             (TargetCondition::MatchesFingerprint { .. }, None) => false,
         };
         if !target_condition_holds {
-            self.progress.error(&format!(
+            self.report_collision(&format!(
                 "syq: target {} changed after the placement precondition was checked",
                 display(&p.dst)
             ));
-            self.collision = true;
             return Ok(());
         }
         if (opts.existing || opts.ignore_existing) && self.under_missing_dir(&p.dst, dst_root) {
@@ -3117,11 +3130,10 @@ impl Planner<'_> {
             return;
         }
         if contested {
-            self.progress.error(&format!(
+            self.report_collision(&format!(
                 "syq: {rel}: two sources map to the same destination {} — refusing to clobber it",
                 display(&dst_path)
             ));
-            self.collision = true;
             return;
         }
         if opts.max_size.is_some_and(|m| e.size > m)
@@ -3197,19 +3209,14 @@ impl Planner<'_> {
             // (mode/owner/group) the way rsync does — a skipped file
             // shouldn't keep stale permissions.
             if let Some(d) = &dst_entry {
-                if let Some((ff, report)) = opts.file_metadata_report(&dst_rel, &e, d) {
+                if let Some(changes) = opts.file_metadata_changes(&dst_rel, &e, d) {
                     self.progress.files_unchanged.fetch_add(1, Relaxed);
                     self.progress.bytes_unchanged.fetch_add(e.size, Relaxed);
                     self.progress.add_unchanged_file_bytes(e.size);
                     if opts.dry_run {
+                        let report = changes.preview(opts);
                         report.count(self.progress);
-                        self.emit_trace(
-                            "transfer_file",
-                            &dst_rel,
-                            "file",
-                            None,
-                            "metadata_differs",
-                        );
+                        self.emit_metadata_trace("transfer_file", &dst_rel, "file", report);
                         if opts.itemize {
                             self.progress.println(&opts.itemized(
                                 Update::Attributes,
@@ -3235,14 +3242,14 @@ impl Planner<'_> {
                                 condition => condition,
                             },
                             meta: opts.metadata_for(&dst_rel, &e),
-                            flags: ff | opts.ownership_flags(&dst_rel),
+                            flags: changes.flags | opts.ownership_flags(&dst_rel),
                         },
                         dst_rel: dst_rel.clone(),
                         kind: DeclaredKind::File,
                         // Replaced instead if the receiver will not change it
                         // in place.
                         replacement: Some(Box::new(Replacement {
-                            report,
+                            inode_changed: changes.other,
                             source: (src_path, source),
                             dst: dst_path,
                             rel,
@@ -3375,9 +3382,8 @@ impl Planner<'_> {
     }
 
     /// An existing link or special entry needs no content copy, but an explicit
-    /// metadata request still applies: the entry is created again with it,
-    /// in place of the old one, since syq changes no existing entry's
-    /// metadata in place but a directory's or a file's it can vouch for.
+    /// metadata request still applies. A symlink can keep its identity for
+    /// an access-time repair or an ownership change the receiver cannot make.
     fn plan_explicit_leaf_metadata(
         &mut self,
         path: &PathBytes,
@@ -3398,29 +3404,80 @@ impl Planner<'_> {
         if flags == 0 && source.inode_metadata.is_none() {
             return;
         }
-        let meta = self.opts.metadata_for(rel, source);
+        let symlink = source.kind == Kind::Symlink;
+        let mut meta = self.opts.metadata_for(rel, source);
+        let current = destination.meta();
         // Explicit nanoseconds must be attempted even if preservation's quick
         // comparison would tolerate truncation by the destination filesystem.
-        let time_differs = link_times
-            && requested.is_some_and(|r| r.mtime.is_some())
-            && (meta.mtime, meta.mtime_nsec) != (destination.mtime, destination.mtime_nsec);
+        let time_differs = flags & flags::TIMES != 0
+            && if requested.is_some_and(|r| r.mtime.is_some()) {
+                (meta.mtime, meta.mtime_nsec) != (current.mtime, current.mtime_nsec)
+            } else {
+                metadata_mtime_differs(&meta, &current, self.opts.two_second_mtimes())
+            };
+        // The receiver compares exact times. A group or access-time request
+        // must not turn tolerated truncation into a reason to replace a link.
+        if symlink && !time_differs && flags & flags::TIMES != 0 {
+            (meta.mtime, meta.mtime_nsec) = (current.mtime, current.mtime_nsec);
+        }
         // Comparing a symlink target can change its access time after the
         // destination stat. Even matching captured times need restoration.
-        let restore_link_atime = source.kind == Kind::Symlink
-            && link_times
-            && self.opts.inode_preservation.atimes
-            && !self.opts.dry_run;
-        let differs = time_differs
-            || metadata_differs(
-                &meta,
-                &destination.meta(),
-                flags,
-                self.opts.two_second_mtimes(),
-            );
+        let restore_link_atime =
+            symlink && link_times && self.opts.inode_preservation.atimes && !self.opts.dry_run;
+        let atime_differs = link_times
+            && meta
+                .inode_metadata
+                .as_ref()
+                .and_then(|m| m.atime)
+                .is_some_and(|atime| {
+                    Some(atime) != current.inode_metadata.as_ref().and_then(|m| m.atime)
+                });
+        let other = time_differs
+            || (flags & flags::MODE != 0 && meta.mode & 0o7777 != current.mode & 0o7777)
+            || meta
+                .inode_metadata
+                .as_ref()
+                .is_some_and(|m| m.differs_besides_atime(current.inode_metadata.as_deref()));
+        let ownership = meta.ownership_changes(flags, current.uid, current.gid);
+        let differs = other || atime_differs || ownership != 0;
         if !differs && !restore_link_atime {
             return;
         }
-        let symlink = source.kind == Kind::Symlink;
+        // A best-effort group requires confirmation from the staged link.
+        // Preview it as conditional, like other ownership changes. An owner
+        // request made as root and explicit mapping fields must succeed.
+        if symlink
+            && self.opts.dry_run
+            && !other
+            && ownership & (flags::REQUIRE_OWNER | flags::REQUIRE_GROUP) == 0
+            && !(ownership & flags::OWNER != 0
+                && !self.opts.dst_remote
+                && crate::fsops::is_superuser())
+        {
+            let report = MetadataChanges {
+                flags: ownership,
+                other: atime_differs,
+            }
+            .preview(self.opts);
+            report.count(self.progress);
+            self.emit_metadata_trace("create_symlink", rel, "symlink", report);
+            if self.opts.itemize {
+                self.progress.println(&self.opts.itemized(
+                    Update::Attributes,
+                    source,
+                    Some(destination),
+                    rel,
+                    false,
+                ));
+            } else if self.opts.verbose > 0 {
+                self.progress.println(&report.line(
+                    &self.opts.display_target(path),
+                    "symlink",
+                    self.opts,
+                ));
+            }
+            return;
+        }
         self.note_directory_change(path, true);
         if self.opts.dry_run {
             if symlink {
@@ -3463,6 +3520,11 @@ impl Planner<'_> {
         });
         ops.names.push(QueuedLeafOp {
             itemized,
+            kept_itemized: (symlink && self.opts.itemize && differs).then(|| {
+                self.opts
+                    .itemized(Update::Attributes, source, Some(destination), rel, false)
+            }),
+            atime_differs,
             dst_rel: rel.to_vec(),
             action: if symlink {
                 "create_symlink"
@@ -3471,9 +3533,6 @@ impl Planner<'_> {
             },
             kind: if symlink { "symlink" } else { "special" },
             name: format!("{shown} (metadata)"),
-            // Restoring a link's access time that may not have changed is
-            // reported only when it fails.
-            quiet: !differs,
         });
         // The receiver leaves an entry that already holds this metadata as
         // it is, as when only a link's access time needed restoring and it
@@ -3646,7 +3705,8 @@ impl Planner<'_> {
             } else {
                 rel
             },
-            quiet: false,
+            kept_itemized: None,
+            atime_differs: false,
             itemized: opts
                 .itemize
                 .then(|| opts.itemized(Update::Local, &e, dst_entry.as_ref(), &dst_rel, false)),
@@ -3748,6 +3808,17 @@ impl Planner<'_> {
                     .with_context(|| format!("directory {}", display(&p)))?
                 {
                     self.unselected_dirs.insert(p.clone());
+                }
+            }
+            // The live stat includes changes made by --prune-before.
+            // Compare and restore times against the same directory the
+            // preview saw. Keep all other fields from the current lookup.
+            let mut st = st;
+            if !self.deletes.original_times.is_empty() {
+                if let (Some(d), Some(original)) = (&mut st, self.deletes.original_times.get(&p)) {
+                    if (d.dev, d.ino) == (original.dev, original.ino) {
+                        (d.mtime, d.mtime_nsec) = original.mtime;
+                    }
                 }
             }
             planned.push((p, dst_rel, e, st));
@@ -4399,6 +4470,12 @@ impl Planner<'_> {
                 ops.push(early.created.remove(index));
             }
             let error = self.apply(ops)?.into_iter().next().flatten();
+            self.emit_directory_result(
+                &self.dst_root,
+                b"",
+                error.as_ref(),
+                crate::results::ReceiverListing::Listed,
+            );
             if let Some(error) = error {
                 let os_kind = wire_os_kind(&error);
                 self.progress.entry_error_classified(
@@ -4452,64 +4529,30 @@ impl Planner<'_> {
         listing: crate::results::ReceiverListing,
     ) -> Result<()> {
         let opts = self.opts;
-        let capacity_error = first_capacity_error(&errs);
+        let capacity_error = first_capacity_error(errs.iter().flatten());
         let mut failed = 0;
         for ((name, condition), err) in targets.iter().zip(errs) {
-            let succeeded = err.is_none();
-            let created = succeeded;
-            if created {
+            let dst_rel = destination_entry(name, dst_root);
+            if err.is_none() {
                 self.created_dirs.insert(name.clone());
             }
-            let os_kind = err.as_ref().and_then(wire_os_kind);
             if let Some(err) = &err {
                 failed += 1;
                 self.progress.entry_error_classified(
                     &format!("syq: {}", self.opts.wire_error_message_at(err, name)),
                     Some("io"),
-                    os_kind,
-                    Some((destination_entry(name, dst_root), listing)),
+                    wire_os_kind(err),
+                    Some((dst_rel, listing)),
                 );
                 if name == &self.dst_root && *condition != TargetCondition::Any {
                     self.collision = true;
                 }
             } else if opts.itemize {
-                self.progress
-                    .println(&itemize::new_directory(destination_entry(name, dst_root)));
+                self.progress.println(&itemize::new_directory(dst_rel));
             } else if opts.verbose > 0 {
                 self.progress.println(&opts.display_directory(name));
             }
-            if let (Some(results), Some(dst_rel)) = (
-                self.progress.results_writer(),
-                strip_dst_root(name, dst_root),
-            ) {
-                // An implicit --mapping ancestor has no source and
-                // is not independently retryable: the entries
-                // beneath it carry the actionable retry records.
-                let implicit = self.implicit_dirs.contains(name);
-                let src = if implicit {
-                    None
-                } else {
-                    self.mapping_source_rel(dst_rel)
-                };
-                results.emit_operation_listed(
-                    &crate::results::OperationRecord {
-                        action: "create_directory",
-                        dst: dst_rel,
-                        src: src.as_deref(),
-                        kind: "dir",
-                        disposition: if created { "succeeded" } else { "failed" },
-                        bytes: None,
-                        attempts: None,
-                        retryable: (!created).then_some(if implicit { "no" } else { "unknown" }),
-                        class: (!created).then_some("io"),
-                        os_kind,
-                        message: err.as_ref().map(WireError::as_str),
-                    },
-                    None,
-                    // The receiver lists its failures itself.
-                    listing,
-                );
-            }
+            self.emit_directory_result(name, dst_rel, err.as_ref(), listing);
         }
         self.progress
             .directories_created
@@ -4520,13 +4563,54 @@ impl Planner<'_> {
         Ok(())
     }
 
-    fn directory_metadata_report(
+    fn emit_directory_result(
+        &self,
+        name: &[u8],
+        dst_rel: &[u8],
+        error: Option<&WireError>,
+        listing: crate::results::ReceiverListing,
+    ) {
+        let Some(results) = self.progress.results_writer() else {
+            return;
+        };
+        // An implicit --mapping ancestor has no source and is not independently
+        // retryable: the entries beneath it carry the actionable retry records.
+        let implicit = self.implicit_dirs.contains(name);
+        let src = if implicit {
+            None
+        } else {
+            self.mapping_source_rel(dst_rel)
+        };
+        results.emit_operation_listed(
+            &crate::results::OperationRecord {
+                action: "create_directory",
+                dst: dst_rel,
+                src: src.as_deref(),
+                kind: "dir",
+                disposition: if error.is_none() {
+                    "succeeded"
+                } else {
+                    "failed"
+                },
+                bytes: None,
+                attempts: None,
+                retryable: error.map(|_| if implicit { "no" } else { "unknown" }),
+                class: error.map(|_| "io"),
+                os_kind: error.and_then(wire_os_kind),
+                message: error.map(WireError::as_str),
+            },
+            None,
+            listing,
+        );
+    }
+
+    fn directory_metadata_changes(
         &self,
         p: &PathBytes,
         dst_rel: &[u8],
         e: &Entry,
         d: &Entry,
-    ) -> Option<MetadataReport> {
+    ) -> Option<MetadataChanges> {
         let opts = self.opts;
         if opts.preserve_existing_directory_metadata
             || self.unselected_dirs.contains(p)
@@ -4543,14 +4627,18 @@ impl Planner<'_> {
             opts.matching_flags_for(dst_rel) & !flags::OWNERSHIP,
             opts.two_second_mtimes(),
         );
-        (changed != 0 || other).then(|| MetadataReport::new(changed, other, opts.dst_remote))
+        (changed != 0 || other).then_some(MetadataChanges {
+            flags: changed,
+            other,
+        })
     }
 
     /// Reuse the preview's map to identify directory metadata changes
     /// when finalization confirms them. A path can occur in several batches.
     fn itemize_existing_directories(&mut self, planned: &[PlannedDir], dst_root: &[u8]) {
+        // Quiet copies still need the confirmed count for structured results.
         if !self.opts.itemize
-            && (self.opts.quiet
+            && ((self.opts.quiet && self.progress.results_writer().is_none())
                 || (self.opts.matching_flags == 0
                     && self.opts.mapping_metadata.is_empty()
                     && !self.opts.inode_preservation.any()))
@@ -4582,10 +4670,10 @@ impl Planner<'_> {
                 } else {
                     d
                 };
-                if let Some(report) = self.directory_metadata_report(p, dst_rel, e, d) {
+                if let Some(changes) = self.directory_metadata_changes(p, dst_rel, e, d) {
                     self.dry_run_changes
                         .metadata_directories
-                        .insert(p.clone(), report);
+                        .insert(p.clone(), changes);
                     if !self.opts.itemize {
                         continue;
                     }
@@ -4631,22 +4719,20 @@ impl Planner<'_> {
                     }
                 }
                 Some(d) => {
-                    let Some(report) = self.directory_metadata_report(p, dst_rel, e, d) else {
+                    let Some(changes) = self.directory_metadata_changes(p, dst_rel, e, d) else {
                         continue;
                     };
                     self.dry_run_changes
                         .metadata_directories
-                        .insert(p.clone(), report);
-                    if let Some(dst_rel) = strip_dst_root(p, dst_root) {
-                        self.emit_trace_with_src(
-                            "create_directory",
-                            dst_rel,
-                            "dir",
-                            None,
-                            "metadata_differs",
-                            !self.implicit_dirs.contains(p),
-                        );
-                    }
+                        .insert(p.clone(), changes);
+                    // Only selected directories reach this point. For an
+                    // exact destination the root is itself an entry.
+                    self.emit_metadata_trace(
+                        "create_directory",
+                        destination_entry(p, dst_root),
+                        "dir",
+                        changes.preview(opts),
+                    );
                     if opts.itemize {
                         self.progress.println(&opts.itemized(
                             Update::Attributes,
@@ -4656,7 +4742,7 @@ impl Planner<'_> {
                             false,
                         ));
                     } else if opts.verbose > 0 {
-                        self.progress.println(&report.line(
+                        self.progress.println(&changes.preview(opts).line(
                             &opts.display_directory(p),
                             "directory",
                             opts,
@@ -4707,11 +4793,26 @@ impl Planner<'_> {
             }
             let depth = p.iter().filter(|&&c| c == b'/').count();
             let mut meta = opts.metadata_for(dst_rel, e);
-            let mut flags = if s.is_some() && !self.created_dirs.contains(p) {
-                opts.matching_flags_for(dst_rel)
-            } else {
-                opts.flags_for(dst_rel)
-            };
+            let mut flags =
+                if let Some(current) = s.as_ref().filter(|_| !self.created_dirs.contains(p)) {
+                    let flags = opts.matching_flags_for(dst_rel);
+                    // A child write can disturb a directory time the preview
+                    // already accepted. Restore that time at its original
+                    // precision. A mapping's explicit time must still win.
+                    if flags & flags::TIMES != 0
+                        && !opts.rsync_creation
+                        && opts.mtime_matches((meta.mtime, meta.mtime_nsec), current.mtime())
+                        && opts
+                            .mapping_metadata
+                            .get(dst_rel)
+                            .is_none_or(|m| m.mtime.is_none())
+                    {
+                        (meta.mtime, meta.mtime_nsec) = current.mtime();
+                    }
+                    flags
+                } else {
+                    opts.flags_for(dst_rel)
+                };
             // Existing directories need no mode operation unless metadata was
             // requested. Actual temporary changes are merged later. A new
             // private root receives the mode its creation would have given it.
@@ -4771,16 +4872,18 @@ impl Planner<'_> {
             .into_iter()
             .map(|fix| (fix.op, (fix.dst_rel, fix.kind, fix.replacement)))
             .unzip();
-        let errors = self.apply(ops)?;
-        let capacity_error = first_capacity_error(&errors);
+        let results = self.apply_results(ops)?;
+        let capacity_error = first_capacity_error(results.iter().filter_map(|r| r.as_ref().err()));
         // The files to replace are queued together, after the reply.
         let _burst = self.sched.file_burst();
-        for ((dst, kind, replacement), error) in entries.into_iter().zip(errors) {
-            match (error, replacement) {
-                (None, Some(replacement)) => {
-                    replacement.report.settled(self.opts, self.progress, || {
-                        self.opts.display_target(&replacement.dst)
-                    });
+        for ((dst, kind, replacement), result) in entries.into_iter().zip(results) {
+            match (result, replacement) {
+                (Ok(Applied::Metadata(outcome)), Some(replacement)) => {
+                    MetadataReport::confirmed(outcome, replacement.inode_changed).settled(
+                        self.opts,
+                        self.progress,
+                        || self.opts.display_target(&replacement.dst),
+                    );
                     let Replacement {
                         source: (src_path, source),
                         entry,
@@ -4799,10 +4902,11 @@ impl Planner<'_> {
                         ));
                     }
                 }
-                (None, None) => {}
+                (Ok(_), None) => {}
+                (Ok(Applied::Done), Some(_)) => bail!("receiver omitted file metadata outcome"),
                 // The receiver will not change this file's metadata in
                 // place: it is copied as a changed file and replaced.
-                (Some(error), Some(replacement))
+                (Err(error), Some(replacement))
                     if crate::fsops::vouch::is_replace_required_wire(&error) =>
                 {
                     let reason = crate::fsops::vouch::replace_reason_wire(&error);
@@ -4830,7 +4934,7 @@ impl Planner<'_> {
                         (reason, false, false),
                     );
                 }
-                (Some(error), _) => self.report_metadata_failure(Some(&dst), kind, &error),
+                (Err(error), _) => self.report_metadata_failure(Some(&dst), kind, &error),
             }
         }
         if let Some(error) = capacity_error {
@@ -4879,13 +4983,12 @@ impl Planner<'_> {
         let opts = self.opts;
         let conditions: Vec<TargetCondition> = ops.iter().map(op_condition).collect();
         let paths: Vec<PathBytes> = ops.iter().map(|op| apply_path(op).to_vec()).collect();
-        let errs = self.apply(ops)?;
-        let capacity_error = first_capacity_error(&errs);
-        let kept = self.kept_by_policy(&paths, &conditions, &errs);
+        let results = self.apply_results(ops)?;
+        let capacity_error = first_capacity_error(results.iter().filter_map(|r| r.as_ref().err()));
         // One op per item: the creation, which carries its metadata.
         for (i, queued) in op_names.iter().enumerate() {
-            let error = errs.get(i).cloned().flatten();
-            if kept[i] {
+            let error = results[i].as_ref().err();
+            if self.kept_by_policy(&paths[i], conditions[i], error) {
                 self.progress.kept_existing.fetch_add(1, Relaxed);
                 self.progress.files_excluded.fetch_add(1, Relaxed);
                 if !opts.quiet {
@@ -4897,11 +5000,21 @@ impl Planner<'_> {
                 }
                 continue;
             }
-            if queued.quiet && error.is_none() {
+            if let Ok(Applied::Metadata(outcome)) = results[i] {
+                // A retained link is not a creation. Only a difference
+                // visible before reading the destination counts as a repair.
+                MetadataReport::confirmed(outcome, queued.atime_differs).settled(
+                    opts,
+                    self.progress,
+                    || opts.display_target(&paths[i]),
+                );
+                if let Some(line) = &queued.kept_itemized {
+                    self.progress.println(line);
+                }
                 continue;
             }
-            let os_kind = error.as_ref().and_then(wire_os_kind);
-            if let Some(e) = &error {
+            let os_kind = error.and_then(wire_os_kind);
+            if let Some(e) = error {
                 let path = join(&self.dst_root, &queued.dst_rel);
                 self.progress.entry_error_classified(
                     &format!("syq: {}", self.opts.wire_error_message_at(e, &path)),
@@ -4944,7 +5057,7 @@ impl Planner<'_> {
                         retryable: error.is_some().then_some("unknown"),
                         class: error.is_some().then_some("io"),
                         os_kind,
-                        message: error.as_ref().map(WireError::as_str),
+                        message: error.map(WireError::as_str),
                     },
                     None,
                     // The receiver lists its failures itself.
@@ -4958,27 +5071,16 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Which failed operations only show a destination their existing-file
-    /// policy keeps: the receiver found, before changing anything, that the
-    /// destination did not meet a condition the policy set
-    /// (`policy_condition`): under `--if-exists=keep` a name something else
-    /// took, under `--only-existing` an object that went or changed since
-    /// the scan.
+    /// Did the receiver refuse a change because another writer took a
+    /// name under `--if-exists=keep` or changed it under `--only-existing`?
     pub(super) fn kept_by_policy(
         &self,
-        paths: &[PathBytes],
-        conditions: &[TargetCondition],
-        errors: &[Option<WireError>],
-    ) -> Vec<bool> {
-        (0..paths.len())
-            .map(|i| {
-                errors.get(i).is_some_and(|error| {
-                    error
-                        .as_ref()
-                        .is_some_and(crate::fsops::is_condition_not_met_wire)
-                }) && self.policy_condition(&paths[i], conditions[i])
-            })
-            .collect()
+        path: &[u8],
+        condition: TargetCondition,
+        error: Option<&WireError>,
+    ) -> bool {
+        error.is_some_and(crate::fsops::is_condition_not_met_wire)
+            && self.policy_condition(path, condition)
     }
 
     /// Whether this copy looks each batch's destinations up in one request
@@ -5277,6 +5379,30 @@ impl Planner<'_> {
                 kind,
                 bytes,
                 reason,
+                ownership_conditional: false,
+            });
+        }
+    }
+
+    pub(super) fn emit_metadata_trace(
+        &self,
+        action: &'static str,
+        dst: &[u8],
+        kind: &'static str,
+        report: MetadataReport,
+    ) {
+        if !report.may_change() {
+            return;
+        }
+        if let Some(results) = self.progress.results_writer() {
+            results.emit_trace(&crate::results::TraceRecord {
+                action,
+                dst,
+                src: self.mapping_source_rel(dst).as_deref(),
+                kind,
+                bytes: None,
+                reason: "metadata_differs",
+                ownership_conditional: report.unconfirmed,
             });
         }
     }
@@ -5444,8 +5570,7 @@ impl Planner<'_> {
         self.sched.push_file(FileJob {
             dst_entry,
             data: FileJobData {
-                compare_ranges: false,
-                compare_final: false,
+                comparison: RangeComparison::Off,
                 compared: copy_whole,
                 compare_per_file: false,
                 replace,
@@ -5456,6 +5581,7 @@ impl Planner<'_> {
                 target_condition,
                 attempt: u32::from(retry),
                 inplace,
+                wrote_in_place: false,
                 in_place_refusal,
                 scanned,
             },
@@ -5515,7 +5641,8 @@ impl Planner<'_> {
     }
 
     fn report_existing_conflict(&self, rel: &[u8], message: &str) {
-        self.progress.error(&format!("syq: {message}"));
+        self.progress
+            .error_classified(&format!("syq: {message}"), Some("conflict"), None);
         if !self.opts.dry_run {
             self.emit_entry_failed(
                 FailedEntry {
@@ -5555,7 +5682,13 @@ impl Planner<'_> {
     /// either, which is decided here (not by a failing rmdir) so -n and the
     /// real run agree. Partials are recorded separately: whether one is
     /// garbage depends on how its file fares this run.
-    pub(super) fn plan_deletes(&mut self) -> Result<()> {
+    fn plan_deletes(
+        &mut self,
+        before: bool,
+        original_times: &mut std::collections::HashMap<PathBytes, DirectoryTime>,
+    ) -> Result<()> {
+        let save_times =
+            before && !self.opts.dry_run && self.opts.matching_flags & flags::TIMES != 0;
         let mut roots = std::mem::take(&mut self.delete_roots);
         roots.sort();
         roots.dedup();
@@ -5625,6 +5758,19 @@ impl Planner<'_> {
                                         continue;
                                     }
                                     entry.path = join(&prefix, &entry.path);
+                                }
+                                if save_times && entry.kind == Kind::Dir {
+                                    let path = join(&root, &entry.path);
+                                    if walk.seen.get(&path) == Some(&Claim::Dir) {
+                                        original_times.insert(
+                                            path,
+                                            DirectoryTime {
+                                                dev: entry.dev,
+                                                ino: entry.ino,
+                                                mtime: entry.mtime(),
+                                            },
+                                        );
+                                    }
                                 }
                                 walk.push(entry, &root, &nested);
                             }
@@ -5722,16 +5868,16 @@ impl Planner<'_> {
                     None => String::new(),
                 };
                 // A preview names the directory it could not inspect.
-                match directory.filter(|_| self.opts.dry_run) {
-                    Some(directory) => self.progress.error(&format!(
+                let message = match directory.filter(|_| self.opts.dry_run) {
+                    Some(directory) => format!(
                         "syq: {}: not inspected: {}{hint}",
                         self.opts.display_target(&directory),
                         warning.error
-                    )),
-                    None => self
-                        .progress
-                        .error(&format!("syq: delete: {warning}{hint}")),
-                }
+                    ),
+                    None => format!("syq: delete: {warning}{hint}"),
+                };
+                self.progress
+                    .error_classified(&message, Some("io"), wire_os_kind(&warning.error));
             }
             if self.delete_walk_failed {
                 return Ok(());
@@ -5895,16 +6041,16 @@ impl Planner<'_> {
     pub(super) fn flush_dry_directory_traces(&mut self) {
         let creates = std::mem::take(&mut self.dry_run_changes.directory_creates);
         for (path, reason) in creates {
-            if let Some(dst_rel) = strip_dst_root(&path, &self.dst_root) {
-                self.emit_trace_with_src(
-                    "create_directory",
-                    dst_rel,
-                    "dir",
-                    None,
-                    reason,
-                    !self.implicit_dirs.contains(&path),
-                );
-            }
+            // Container creation is handled before planning. An entry at
+            // the destination itself is the selected --as directory.
+            self.emit_trace_with_src(
+                "create_directory",
+                destination_entry(&path, &self.dst_root),
+                "dir",
+                None,
+                reason,
+                !self.implicit_dirs.contains(&path),
+            );
         }
     }
 
@@ -5935,9 +6081,10 @@ impl Planner<'_> {
         if before && self.destination_root_known_missing {
             return Ok((0, DeletePlan::Planned(0)));
         }
+        let mut original_times = std::collections::HashMap::new();
         match self
             .assert_mutation_root()
-            .and_then(|_| self.plan_deletes())
+            .and_then(|_| self.plan_deletes(before, &mut original_times))
         {
             Ok(()) if self.delete_walk_failed => {
                 self.progress
@@ -5947,7 +6094,7 @@ impl Planner<'_> {
             Ok(()) => {
                 let planned = DeletePlan::Planned(self.deletes.len());
                 self.assert_mutation_root()?;
-                Ok((self.run_deletes()?, planned))
+                Ok((self.run_deletes(original_times)?, planned))
             }
             Err(error) => {
                 self.progress.error(&format!("syq: delete: {error:#}"));
@@ -5990,7 +6137,10 @@ impl Planner<'_> {
 
     /// Delete leaves first, then directories deepest first. Returns the
     /// number of entries removed (or that would be, with -n).
-    pub(super) fn run_deletes(&mut self) -> Result<u64> {
+    fn run_deletes(
+        &mut self,
+        mut original_times: std::collections::HashMap<PathBytes, DirectoryTime>,
+    ) -> Result<u64> {
         let opts = self.opts;
         let leaves = std::mem::take(&mut self.deletes.leaves);
         let dirs = std::mem::take(&mut self.deletes.dirs);
@@ -6000,23 +6150,30 @@ impl Planner<'_> {
         if let Some(max) = opts.max_delete {
             if planned > max {
                 let count = count_label(planned, "deletion", "deletions");
-                self.progress.eprintln(&if opts.max_delete_from_approver {
+                let message = if opts.max_delete_from_approver {
                     format!(
                         "syq: {count} planned, more than the {max} the approving machine allows; deleting nothing (its --max-delete and --max-entries both limit pruning; raise them there with `syq persist receive on`)"
                     )
                 } else {
-                    format!(
-                        "syq: {count} planned, more than --max-delete {max}; deleting nothing"
-                    )
-                });
+                    format!("syq: {count} planned, more than --max-delete {max}; deleting nothing")
+                };
+                self.progress.eprintln(&message);
                 let blocked = leaves.iter().chain(dirs.values().flatten());
-                if opts.dry_run && opts.verbose > 0 {
-                    for (p, kind) in blocked {
-                        self.print_deletion(p, *kind == "dir", true);
+                if opts.dry_run {
+                    let results = self.progress.results_writer();
+                    if opts.verbose > 0 || results.is_some() {
+                        for (p, kind) in blocked {
+                            if opts.verbose > 0 {
+                                self.print_deletion(p, *kind == "dir", true);
+                            }
+                            if let Some(writer) = results {
+                                if let Some(dst) = strip_dst_root(p, &self.dst_root) {
+                                    writer.emit_blocked_deletion(dst, kind);
+                                }
+                            }
+                        }
                     }
-                } else if let Some(results) =
-                    self.progress.results_writer().filter(|_| !opts.dry_run)
-                {
+                } else if let Some(results) = self.progress.results_writer() {
                     for (p, kind) in blocked {
                         let Some(dst_rel) = strip_dst_root(p, &self.dst_root) else {
                             continue;
@@ -6030,10 +6187,10 @@ impl Planner<'_> {
                             disposition: "blocked",
                             bytes: None,
                             attempts: None,
-                            retryable: None,
+                            retryable: Some("no"),
                             class: Some("safety_limit"),
                             os_kind: None,
-                            message: None,
+                            message: Some(&message),
                         });
                     }
                 }
@@ -6085,34 +6242,37 @@ impl Planner<'_> {
                     .collect();
                 let errs = me.apply(ops)?;
                 for ((p, kind), err) in chunk.iter().zip(errs) {
-                    let failed = err.is_some();
-                    match err {
-                        None => {
-                            n += 1;
-                            if remove_directories {
-                                me.directory_restorations.remove(p);
-                            }
-                            me.progress.deletions_completed.fetch_add(1, Relaxed);
-                            me.print_deletion(p, remove_directories, false);
-                        }
-                        Some(e) => me.progress.entry_error_classified(
-                            &format!(
-                                "syq: delete {}: {}",
-                                opts.display_target(p),
-                                opts.wire_error_message_at(&e, p)
-                            ),
+                    let os_kind = err.as_ref().and_then(wire_os_kind);
+                    let message = err.as_ref().map(|e| opts.wire_error_message_at(e, p));
+                    if let Some(message) = &message {
+                        me.progress.entry_error_classified(
+                            &format!("syq: delete {}: {message}", opts.display_target(p)),
                             Some("io"),
-                            None,
+                            os_kind,
                             Some((
                                 destination_entry(p, &me.dst_root),
                                 crate::results::ReceiverListing::Listed,
                             )),
-                        ),
+                        );
+                    } else {
+                        n += 1;
+                        if !original_times.is_empty() {
+                            let parent = parent_path(p);
+                            if let Some(time) = original_times.remove(&parent) {
+                                me.deletes.original_times.insert(parent, time);
+                            }
+                        }
+                        if remove_directories {
+                            me.directory_restorations.remove(p);
+                        }
+                        me.progress.deletions_completed.fetch_add(1, Relaxed);
+                        me.print_deletion(p, remove_directories, false);
                     }
                     if let Some(results) = me.progress.results_writer() {
                         let Some(dst_rel) = strip_dst_root(p, &me.dst_root) else {
                             continue;
                         };
+                        let failed = err.is_some();
                         results.emit_operation_listed(
                             &crate::results::OperationRecord {
                                 action: "delete",
@@ -6124,8 +6284,8 @@ impl Planner<'_> {
                                 attempts: None,
                                 retryable: failed.then_some("unknown"),
                                 class: failed.then_some("io"),
-                                os_kind: None,
-                                message: None,
+                                os_kind,
+                                message: message.as_deref(),
                             },
                             None,
                             // The receiver lists its failures itself.
@@ -6414,11 +6574,19 @@ impl Planner<'_> {
     }
 
     pub(super) fn apply(&mut self, ops: Vec<Op>) -> Result<Vec<Option<WireError>>> {
+        Ok(self
+            .apply_results(ops)?
+            .into_iter()
+            .map(Result::err)
+            .collect())
+    }
+
+    pub(super) fn apply_results(&mut self, ops: Vec<Op>) -> Result<Vec<ApplyResult>> {
         let mut results = Vec::with_capacity(ops.len());
         for ops in request_sized(ops) {
             let count = ops.len();
             let response = self.dst.call(Request::Apply { ops })?;
-            results.extend(self.applied(response, count)?);
+            results.extend(self.applied_results(response, count)?);
         }
         Ok(results)
     }
@@ -6429,13 +6597,21 @@ impl Planner<'_> {
         response: Response,
         count: usize,
     ) -> Result<Vec<Option<WireError>>> {
+        Ok(self
+            .applied_results(response, count)?
+            .into_iter()
+            .map(Result::err)
+            .collect())
+    }
+
+    fn applied_results(&self, response: Response, count: usize) -> Result<Vec<ApplyResult>> {
         match response {
             // A restricted receiver refuses a request whole when it would
             // break the grant, a limit say, and lists that refusal itself:
             // its operations fail as one, and the copy goes on to end its
             // results.
             Response::Err(error) if self.opts.restricted_receiver => {
-                Ok(vec![Some(WireError::from(error)); count])
+                Ok(vec![Err(WireError::from(error)); count])
             }
             response => match ok(response, "apply")? {
                 Response::Applied(v) if v.len() == count => Ok(v),
@@ -6512,7 +6688,18 @@ impl Planner<'_> {
         let Ok(uid) = self.receiver_uid() else {
             return false;
         };
-        let Some(new_file) = self.new_file_owner(dst) else {
+        let new_file = self.new_file_owner(dst);
+        // An exact-file preview may know the file has to be replaced
+        // even when its grant excludes the parent ownership query.
+        if changes
+            && (new_file.is_some() || (self.opts.dry_run && dst == self.dst_root))
+            && (destination.nlink != 1
+                || !self.opts.destination_link_counts_trusted.load(Relaxed)
+                || self.preview_untrusted_links(dst, destination.dev, new_file))
+        {
+            return true;
+        }
+        let Some(new_file) = new_file else {
             return false;
         };
         let meta = self.opts.metadata_for(rel, source);
@@ -6555,9 +6742,7 @@ impl Planner<'_> {
             !owned
         };
         changes
-            && (destination.nlink != 1
-                || refused_owner
-                || !self.opts.destination_link_counts_trusted.load(Relaxed)
+            && (refused_owner
                 || (flags & flags::MODE != 0 && meta.mode & 0o6000 & !destination.mode != 0)
                 || meta.inode_metadata.as_deref().is_some_and(|inode| {
                     inode.privileged_attributes_differ(destination.inode_metadata.as_deref())
@@ -6643,6 +6828,9 @@ impl Planner<'_> {
         if let Some(uid) = receiver {
             let dry_run = self.opts.dry_run;
             let new_file = self.new_file_owner(dst);
+            if self.preview_untrusted_links(dst, destination.dev, new_file) {
+                return Some(UntrustedFilesystem);
+            }
             let created = new_file.and_then(|new_file| new_file.owner.or(dry_run.then_some(uid)));
             let owner = match (created, new_file) {
                 (Some(created), Some(new_file)) if uid == 0 => {
@@ -6697,19 +6885,55 @@ impl Planner<'_> {
         None
     }
 
+    /// An existing exact file skips the directory capacity check. A preview
+    /// still needs to know if one link means the file has no other names.
+    /// Reuse the ownership query, and only its answer for this device.
+    fn preview_untrusted_links(
+        &mut self,
+        dst: &[u8],
+        dev: u64,
+        new_file: Option<crate::proto::NewFileOwner>,
+    ) -> bool {
+        if !self.opts.dry_run || dst != self.dst_root {
+            return false;
+        }
+        if !self.opts.restricted_receiver {
+            return new_file.is_some_and(|file| file.untrusted_links_on == Some(dev));
+        }
+        // A signed receiver selects the directory itself. It already
+        // reported its filesystem at setup except with --only-existing.
+        if !self.opts.existing {
+            return false;
+        }
+        self.announce_before_asking(true);
+        let untrusted = destination_filesystem_info(&mut *self.dst, false, None)
+            .ok()
+            .flatten()
+            .is_some_and(|info| info.device == dev && !info.link_counts_trusted);
+        if untrusted {
+            // Enqueuing the replacement checks this same file again.
+            self.opts
+                .destination_link_counts_trusted
+                .store(false, Relaxed);
+        }
+        untrusted
+    }
+
     /// Who a file the receiver creates in the destination belongs to,
     /// asked once, of the directory `dst` is in. A preview asks without
     /// letting the receiver create anything anyone could see.
     fn new_file_owner(&mut self, dst: &[u8]) -> Option<crate::proto::NewFileOwner> {
+        if self.opts.restricted_receiver && dst == self.dst_root {
+            // The grant for an exact file excludes observations of its parent.
+            return None;
+        }
         if self.new_file_owner.is_none() {
             self.announce_before_asking(true);
-            let directory = dst
-                .iter()
-                .rposition(|&c| c == b'/')
-                .map_or_else(|| self.dst_root.clone(), |i| dst[..i.max(1)].to_vec());
             let request = Request::NewFileOwner {
-                path: directory,
+                // Exact placement retains the parent, including "." for a bare name.
+                path: parent_path(dst),
                 probe: !self.opts.dry_run,
+                check_link_counts: self.opts.dry_run && dst == self.dst_root,
             };
             self.new_file_owner = match ok(self.dst.call(request).ok()?, "new file owner").ok()? {
                 Response::NewFileOwner(owner) => Some(owner),
@@ -6729,14 +6953,20 @@ impl Planner<'_> {
         group: u32,
         new_file: crate::proto::NewFileOwner,
     ) -> bool {
-        let Some(parent) = super::directory_stream::parent_of(dst) else {
-            return true;
-        };
-        let directory = match self.parent_groups.get(parent) {
-            Some(directory) => *directory,
-            None => {
-                self.announce_before_asking(true);
-                self.read_parent_groups(parent.to_vec())
+        // An exact file is the only destination. Its owner query already
+        // inspected the parent, including "." for a bare name.
+        let directory = if dst == self.dst_root {
+            new_file.parent_group
+        } else {
+            let Some(parent) = super::directory_stream::parent_of(dst) else {
+                return true;
+            };
+            match self.parent_groups.get(parent) {
+                Some(directory) => *directory,
+                None => {
+                    self.announce_before_asking(true);
+                    self.read_parent_groups(parent.to_vec())
+                }
             }
         };
         match directory {
@@ -7032,33 +7262,43 @@ impl Planner<'_> {
             if unmatched {
                 continue;
             }
-            let errors = match self.applied(response, directories.len()) {
-                Ok(errors) => errors,
+            let results = match self.applied_results(response, directories.len()) {
+                Ok(results) => results,
                 Err(error) => {
                     failure.get_or_insert(error);
                     unmatched = true;
                     continue;
                 }
             };
-            let capacity_error = first_capacity_error(&errors);
-            for ((path, ..), error) in directories.iter().zip(errors) {
-                if let Some(error) = error {
-                    if quiet {
+            let capacity_error =
+                first_capacity_error(results.iter().filter_map(|r| r.as_ref().err()));
+            for ((path, ..), result) in directories.iter().zip(results) {
+                let outcome = match result {
+                    Ok(Applied::Metadata(outcome)) => outcome,
+                    Ok(Applied::Done) => {
+                        failure.get_or_insert_with(|| {
+                            anyhow::anyhow!("receiver omitted directory metadata outcome")
+                        });
                         continue;
                     }
-                    let dst = (!self.implicit_dirs.contains(path))
-                        .then(|| strip_dst_root(path, &self.dst_root))
-                        .flatten();
-                    self.report_metadata_failure(dst, DeclaredKind::Dir, &error);
-                } else {
-                    self.directory_restorations.remove(path);
-                    if !aborted {
-                        if let Some(report) = self.dry_run_changes.metadata_directories.remove(path)
-                        {
-                            report.settled(self.opts, self.progress, || {
+                    Err(error) => {
+                        if !quiet {
+                            let dst = (!self.implicit_dirs.contains(path))
+                                .then(|| strip_dst_root(path, &self.dst_root))
+                                .flatten();
+                            self.report_metadata_failure(dst, DeclaredKind::Dir, &error);
+                        }
+                        continue;
+                    }
+                };
+                self.directory_restorations.remove(path);
+                if !aborted {
+                    if let Some(changes) = self.dry_run_changes.metadata_directories.remove(path) {
+                        changes
+                            .directory(outcome)
+                            .settled(self.opts, self.progress, || {
                                 self.opts.display_directory(path)
                             });
-                        }
                     }
                 }
             }
@@ -7474,7 +7714,7 @@ struct MetaFix {
 /// the receiver will not change its metadata in place: it is then copied and
 /// replaced (`fsops::vouch`).
 struct Replacement {
-    report: MetadataReport,
+    inode_changed: bool,
     source: (PathBytes, RegisteredPath),
     dst: PathBytes,
     rel: String,
@@ -7490,14 +7730,14 @@ pub(super) struct QueuedLeafOp {
     pub(super) action: &'static str,
     pub(super) kind: &'static str,
     pub(super) name: String,
-    /// Report the operation only if it fails.
-    pub(super) quiet: bool,
     /// With -i, the line listing it once it succeeds.
     pub(super) itemized: Option<String>,
+    /// A link retained by the receiver has an attribute line instead.
+    kept_itemized: Option<String>,
+    /// Whether the link's access time differed before the target lookup.
+    atime_differs: bool,
 }
 
-/// The container-relative spelling of a full destination path; None for the
-/// container itself.
 /// A destination path relative to the destination, the destination itself
 /// being the empty path.
 fn destination_entry<'p>(path: &'p [u8], dst_root: &[u8]) -> &'p [u8] {
@@ -7507,6 +7747,7 @@ fn destination_entry<'p>(path: &'p [u8], dst_root: &[u8]) -> &'p [u8] {
     strip_dst_root(path, dst_root).unwrap_or(path)
 }
 
+/// The container-relative spelling, excluding the container itself.
 pub(super) fn strip_dst_root<'p>(path: &'p [u8], dst_root: &[u8]) -> Option<&'p [u8]> {
     if path == dst_root {
         return None;
@@ -7761,7 +8002,7 @@ mod directory_metadata_tests {
                 assert!(encoded_len(&request) < METADATA_BATCH_BYTES);
                 assert!(fits_its_frame(&request));
                 let errors = receiver.apply(&ops);
-                assert!(errors.iter().all(Option::is_some), "{errors:?}");
+                assert!(errors.iter().all(Result::is_err), "{errors:?}");
                 let reply = Response::Applied(errors);
                 assert!(encoded_len(&reply) <= METADATA_REPLY_BYTES);
                 assert!(fits_its_frame(&reply));
@@ -7816,15 +8057,18 @@ mod directory_metadata_tests {
             let mut longest = Vec::new();
             for (index, ((path, meta, ..), error)) in directories.iter().zip(&errors).enumerate() {
                 let allowed = failed_set_meta_hint(path, meta);
-                let error = error.as_ref().expect("no such directory exists");
+                let error = error.as_ref().expect_err("no such directory exists");
                 // What the receiver said, and the most it could have said.
-                assert!(encoded_len(&Some(error)) <= allowed, "{error:?}");
+                assert!(
+                    encoded_len(&Err::<Applied, _>(error)) <= allowed,
+                    "{error:?}"
+                );
                 assert!(error.message.len() > 3 * 4095, "{error:?}");
                 let worst = longest_error(path, &beneath(sent + index));
-                assert!(encoded_len(&Some(&worst)) <= allowed);
-                longest.push(Some(worst));
+                assert!(encoded_len(&Err::<Applied, _>(&worst)) <= allowed);
+                longest.push(Err(worst));
             }
-            one_failure = errors[0].clone();
+            one_failure = Some(errors[0].clone());
             for reply in [Response::Applied(errors), Response::Applied(longest)] {
                 assert!(encoded_len(&reply) <= METADATA_REPLY_BYTES);
                 assert!(fits_its_frame(&reply));
@@ -7834,6 +8078,7 @@ mod directory_metadata_tests {
         assert_eq!(sent, entries.len());
         // The number of directories alone would not have kept these replies
         // within their frame: not 4,096 of these failures, nor 1,000.
+        let one_failure = one_failure.unwrap();
         for count in [4096, 1000] {
             assert!(!fits_its_frame(&Response::Applied(vec![
                 one_failure.clone();
@@ -7882,9 +8127,12 @@ mod directory_metadata_tests {
             .iter()
             .zip(&paths)
             .map(|(error, path)| {
-                let error = error.as_ref().expect("each operation fails");
+                let error = error.as_ref().expect_err("each operation fails");
                 let allowed = failed_set_meta_hint(&join(&root, path), &meta);
-                assert!(encoded_len(&Some(error)) <= allowed, "{error:?}");
+                assert!(
+                    encoded_len(&Err::<Applied, _>(error)) <= allowed,
+                    "{error:?}"
+                );
                 error.message.as_str()
             })
             .collect();
@@ -7976,14 +8224,17 @@ mod directory_metadata_tests {
         ];
         for (op, expected) in ops.iter().zip(expected) {
             let error = receiver.apply(std::slice::from_ref(op)).remove(0);
-            let error = error.unwrap_or_else(|| panic!("{expected}: the operation succeeded"));
+            let error = error.expect_err("the operation succeeded");
             assert!(error.message.contains(expected), "{error:?}");
             let allowed = failed_path_hint(&join(&root, apply_path(op)));
-            assert!(encoded_len(&Some(&error)) <= allowed, "{error:?}");
+            assert!(
+                encoded_len(&Err::<Applied, _>(&error)) <= allowed,
+                "{error:?}"
+            );
             assert!(error.message.len() > 3 * 3300, "{error:?}");
         }
         // The no-replace creation's error names the path twice.
-        let twice = receiver.apply(&ops[..1]).remove(0).unwrap();
+        let twice = receiver.apply(&ops[..1]).remove(0).unwrap_err();
         assert!(twice.message.len() > 2 * 3 * 3300, "{twice:?}");
     }
 

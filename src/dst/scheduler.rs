@@ -131,7 +131,7 @@ fn copy(sim: &mut Sim, cancel: bool) {
                 if size == 0 {
                     assert!(sched.ranges_ready(i, vec![]).is_none());
                     jobs[i].phase = Phase::Publishing;
-                    sched.requeue_finish(i, false);
+                    sched.requeue_finish(i, None);
                     continue;
                 }
                 let cut = 1 + sim.rng.below(size);
@@ -163,7 +163,7 @@ fn copy(sim: &mut Sim, cancel: bool) {
                 assert_eq!(sched.range_done(&h), complete);
                 if complete {
                     jobs[i].phase = Phase::Publishing;
-                    sched.requeue_finish(i, false);
+                    sched.requeue_finish(i, None);
                 }
             }
             Item::Finish { idx, .. } => {

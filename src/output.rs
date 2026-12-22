@@ -120,8 +120,22 @@ pub(crate) fn emit_diagnostic(args: Arguments<'_>) {
         .diagnostic(&mut io::stderr().lock(), args);
 }
 
+// Set in the invoking process before starting any workers. Helpers still
+// use their own stdout for protocol traffic or tagged relay lines.
+static RESULTS_ON_STDOUT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn reserve_stdout_for_results() {
+    RESULTS_ON_STDOUT.store(true, Relaxed);
+}
+
+pub(crate) fn results_on_stdout() -> bool {
+    RESULTS_ON_STDOUT.load(Relaxed)
+}
+
 pub(crate) fn emit_human_stdout(args: Arguments<'_>) {
-    if let Err(error) = write_stdout(format_args!("{}", safe_message(args))) {
+    if results_on_stdout() {
+        emit_diagnostic(args);
+    } else if let Err(error) = write_stdout(format_args!("{}", safe_message(args))) {
         warn_stdout(&error);
     }
 }

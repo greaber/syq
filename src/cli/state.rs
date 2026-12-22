@@ -144,11 +144,8 @@ pub(crate) struct S3State {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RunOutput {
-    /// `--results` NDJSON outcome stream for native cp or rm.
-    pub(crate) results: Option<Vec<u8>>,
-    /// `--results-fd`: an inherited descriptor the caller opened for the
-    /// stream; validated and wrapped at startup.
-    pub(crate) results_fd: Option<i32>,
+    /// Where this command writes its NDJSON outcome stream.
+    pub(crate) results: Option<super::ResultsTarget>,
     pub(crate) results_override: Option<Arc<crate::results::ResultsWriter>>,
     /// Internal: a remote coordinator writes its results as marked lines on
     /// standard output for the syq that started it.

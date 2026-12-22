@@ -2297,7 +2297,6 @@ mod coordinator_argv_roundtrip {
             output:
                 state::RunOutput {
                     results: native_results,
-                    results_fd: native_results_fd,
                     results_override,
                     relay_results,
                     results_token,
@@ -2626,7 +2625,6 @@ mod coordinator_argv_roundtrip {
         assert!(native_find.is_none());
         assert!(mapping_contents.is_none());
         assert!(native_results.is_none());
-        assert!(native_results_fd.is_none());
         assert_eq!(*suppress_summary, topology.suppress_summary, "{}", ctx());
         assert_eq!(*relay_results, topology.relay_results, "{}", ctx());
         // A move's copy stays on the invoking machine; its coordinator gets

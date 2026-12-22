@@ -710,6 +710,137 @@ fn native_cp_results_fatal_failure_emits_terminal_record() {
     assert_eq!(stderr.matches("absent").count(), 1, "{stderr}");
 }
 
+/// Run a copy with one counted failure. Only failed live operations also
+/// have an operation_result, and they must agree with the counted error.
+fn copy_failure_records(
+    t: &Tmp,
+    args: &[&str],
+    code: i32,
+) -> (serde_json::Value, Option<serde_json::Value>) {
+    let mut command = args.to_vec();
+    command.extend(["--results", "results.ndjson", "-q"]);
+    let out = syq_cp_in(&t.0, &command, None);
+    assert_eq!(out.status.code(), Some(code), "{command:?}: {out:?}");
+    let records: Vec<serde_json::Value> = fs::read_to_string(t.path("results.ndjson"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let last = records.last().unwrap();
+    assert_eq!(last["type"], "result");
+    assert_eq!(last["exit_code"], code);
+    assert_eq!(last["errors"], 1, "{records:?}");
+    let mut errors = records.iter().filter(|v| v["type"] == "error");
+    let error = errors.next().unwrap();
+    assert!(errors.next().is_none(), "{records:?}");
+    let operation = records
+        .iter()
+        .find(|v| v["type"] == "operation_result" && v["disposition"] == "failed");
+    if let Some(operation) = operation {
+        assert_eq!(operation["class"], error["class"], "{records:?}");
+        assert_eq!(operation["os_kind"], error["os_kind"], "{records:?}");
+        assert!(!operation["message"].as_str().unwrap().is_empty());
+    }
+    (error.clone(), operation.cloned())
+}
+
+#[test]
+fn native_cp_results_classify_placement_and_selector_failures() {
+    for (args, class) in [
+        (&["src/file", "--into", "target"][..], "conflict"),
+        (&["src/file", "--as", "dir"], "conflict"),
+        (&["src/file", "--as-new", "target"], "conflict"),
+        (&["src/file", "--into-existing", "missing"], "conflict"),
+        (&["src/file", "other/file", "--into", "dir"], "conflict"),
+        (&["src", "--as", "src/sub"], "conflict"),
+        (&["--srcs-in", "src/file", "--into", "dir"], "usage"),
+        (&["--src-non-dir", "src", "--into", "dir"], "usage"),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"new");
+        write(&t.path("other/file"), b"other");
+        write(&t.path("target"), b"original");
+        fs::create_dir(t.path("dir")).unwrap();
+        let (error, operation) = copy_failure_records(&t, args, 1);
+        assert_eq!(error["class"], class, "{args:?}: {error}");
+        assert!(operation.is_none());
+        assert_eq!(read(&t.path("target")), b"original");
+    }
+}
+
+#[test]
+fn native_cp_results_classify_existing_file_conflicts_before_and_after_hashing() {
+    for policy in ["error", "error-if-different"] {
+        for preview in [false, true] {
+            let t = Tmp::new();
+            write(&t.path("src/file"), b"new");
+            write(&t.path("dst/file"), b"old");
+            let mut args = vec![
+                "src/file",
+                "--into",
+                "dst",
+                "--compare",
+                "hash",
+                "--if-exists",
+                policy,
+            ];
+            if preview {
+                args.push("-n");
+            }
+            let (error, operation) = copy_failure_records(&t, &args, 23);
+            assert_eq!(error["class"], "conflict", "{args:?}: {error}");
+            assert!(error.get("os_kind").is_none());
+            if preview {
+                assert!(operation.is_none());
+            } else {
+                let operation = operation.unwrap();
+                assert_eq!(operation["dst"]["value"], "file");
+                assert_eq!(operation["retryable"], "no");
+            }
+            assert_eq!(read(&t.path("dst/file")), b"old");
+        }
+    }
+}
+
+#[test]
+fn native_cp_results_keep_permission_errors_from_reads_scans_and_prune() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for (blocked, mode, action) in [
+        ("src/file", 0o000, Some("transfer_file")),
+        ("src/sub", 0o000, None),
+        ("dst/sub", 0o000, None),
+        ("dst", 0o555, Some("delete")),
+    ] {
+        let t = Tmp::new();
+        fs::create_dir(t.path("src")).unwrap();
+        write(&t.path("dst/extra"), b"keep");
+        if blocked == "src/file" {
+            write(&t.path(blocked), b"payload");
+        } else if blocked.ends_with("/sub") {
+            fs::create_dir(t.path(blocked)).unwrap();
+        }
+        fs::set_permissions(t.path(blocked), fs::Permissions::from_mode(mode)).unwrap();
+        let (error, operation) =
+            copy_failure_records(&t, &["--srcs-in", "src", "--into", "dst", "--prune"], 23);
+        assert_eq!(error["class"], "io", "{blocked}: {error}");
+        assert_eq!(error["os_kind"], "permission_denied", "{blocked}: {error}");
+        if let Some(action) = action {
+            let operation = operation.unwrap();
+            assert_eq!(operation["action"], action);
+            assert_eq!(
+                operation["dst"]["value"],
+                if action == "delete" { "extra" } else { "file" }
+            );
+            assert_eq!(operation["retryable"], "unknown");
+        } else {
+            assert!(operation.is_none());
+        }
+        assert_eq!(read(&t.path("dst/extra")), b"keep");
+    }
+}
+
 #[test]
 fn native_cp_prune_results_cover_deletions() {
     let t = Tmp::new();
@@ -800,12 +931,16 @@ fn native_cp_prune_results_cover_deletions() {
         .expect("blocked record");
     assert_eq!(blocked["action"], "delete");
     assert_eq!(blocked["class"], "safety_limit");
+    assert_eq!(blocked["retryable"], "no");
+    assert!(blocked["message"]
+        .as_str()
+        .unwrap()
+        .contains("--max-delete 0"));
     let last = lines.last().unwrap();
     assert_eq!(last["status"], "refused");
     assert_eq!(last["exit_code"], 25);
     assert_eq!(last["deletions_blocked"], 1);
-    // A dry run stays trace-only even when --max-delete blocks: the fact
-    // lives in the aggregates.
+    // A blocked preview names the paths without claiming a live operation.
     let out = Command::new(env!("CARGO_BIN_EXE_syq"))
         .args([
             "cp",
@@ -834,6 +969,9 @@ fn native_cp_prune_results_cover_deletions() {
         !lines.iter().any(|v| v["type"] == "operation_result"),
         "dry runs emit no operation records"
     );
+    assert!(lines
+        .iter()
+        .any(|r| r["type"] == "blocked_deletion" && r["dst"]["value"] == "extra2.txt"));
     let last = lines.last().unwrap();
     assert_eq!(last["status"], "refused");
     assert_eq!(last["dry_run"], true);
@@ -931,6 +1069,65 @@ fn native_cp_results_dry_and_live_directory_totals_agree() {
         assert_eq!(last["directories_created"], 1, "{mode}");
         assert_eq!(last["files_transferred"], 1, "{mode}");
         assert_eq!(last["bytes_transferred"], 1, "{mode}");
+    }
+}
+
+#[test]
+fn directory_results_list_the_exact_target_but_not_a_container() {
+    for (source, placement, existing, expected) in [
+        ("src", "--as", false, &[""][..]),
+        ("src", "--as-new", false, &[""]),
+        ("src/sub", "--as", false, &["", "sub"]),
+        ("src/sub", "--as-new", false, &["", "sub"]),
+        ("src/sub", "--as", true, &["sub"]),
+        ("src/sub", "--into", false, &["sub"]),
+    ] {
+        let t = Tmp::new();
+        fs::create_dir_all(t.path(source)).unwrap();
+        fs::create_dir(t.path("dst")).unwrap();
+        if existing {
+            fs::create_dir(t.path("dst/new")).unwrap();
+        }
+        for dry in [true, false] {
+            let results = if dry { "dry.ndjson" } else { "live.ndjson" };
+            let mut args = vec!["src", placement, "dst/new", "--results", results];
+            if placement == "--into" {
+                args.insert(0, "--srcs-in");
+            }
+            if dry {
+                args.push("-n");
+            }
+            let out = syq_cp_in(&t.path(""), &args, None);
+            assert_output_ok(&out);
+            assert_eq!(t.path("dst/new").is_dir(), existing || !dry);
+            let records: Vec<serde_json::Value> = fs::read_to_string(t.path(results))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let terminal = records.last().unwrap();
+            assert_eq!(terminal["directories_created"], expected.len(), "{args:?}");
+            let mut paths = Vec::new();
+            for record in records
+                .iter()
+                .filter(|r| r["type"] == "trace" || r["type"] == "operation_result")
+            {
+                assert_eq!(record["action"], "create_directory");
+                assert_eq!(record["kind"], "dir");
+                assert_eq!(record["dst"]["encoding"], "utf-8");
+                assert!(record.get("src").is_none());
+                if dry {
+                    assert_eq!(record["type"], "trace");
+                    assert_eq!(record["reason"], "destination_missing");
+                } else {
+                    assert_eq!(record["type"], "operation_result");
+                    assert_eq!(record["disposition"], "succeeded");
+                }
+                paths.push(record["dst"]["value"].as_str().unwrap());
+            }
+            paths.sort_unstable();
+            assert_eq!(paths, expected, "{args:?}");
+        }
     }
 }
 
@@ -1250,19 +1447,453 @@ fn native_cp_results_fd_refusals() {
     assert!(!out.status.success());
     assert!(stderr_of(&out).contains("read-only"), "{}", stderr_of(&out));
     assert!(!t.path("dst").exists());
-    // Slots 0-2 belong to stdin/stdout/stderr.
-    let out = syq_cp_in(
-        &t.path(""),
-        &["--srcs-in", "src", "--into", "dst", "--results-fd", "1"],
-        None,
-    );
+    // Stdout is usable. Stdin and the diagnostic stream are reserved.
+    for fd in ["0", "2"] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &["--srcs-in", "src", "--into", "dst", "--results-fd", fd],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            stderr_of(&out).contains("1 for stdout"),
+            "{}",
+            stderr_of(&out)
+        );
+        assert!(!t.path("dst").exists());
+    }
+    let out = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"exec "$1" cp --srcs-in src --into dst --results-fd 1 1</dev/null"#,
+            "sh",
+        ])
+        .arg(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(t.path(""))
+        .run()
+        .unwrap();
     assert!(!out.status.success());
-    assert!(stderr_of(&out).contains("above 2"), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("writable stdout"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(!t.path("dst").exists());
+}
+
+#[test]
+fn preview_skips_traces_for_an_owner_it_cannot_change() {
+    // Request the destination's own group in the mapping. Only the owner
+    // of these system entries differs, even on a single-group account.
+    let uid = unsafe { libc::geteuid() };
+    let (Ok(dir), Ok(file)) = (
+        fs::symlink_metadata("/usr/bin"),
+        fs::symlink_metadata("/usr/bin/true"),
+    ) else {
+        return;
+    };
+    if uid == 0 || !dir.is_dir() || !file.is_file() || dir.uid() == uid || file.uid() == uid {
+        return;
+    }
+    let t = Tmp::new();
+    fs::create_dir_all(t.path("dst/sub")).unwrap();
+    write(&t.path("dst/file"), &fs::read("/usr/bin/true").unwrap());
+    let mut mapping = String::new();
+    for (src, dst, kind) in [("bin", "sub", "dir"), ("bin/true", "file", "file")] {
+        let mut entry: serde_json::Value =
+            serde_json::from_str(&entry_line(src, dst, Some(kind))).unwrap();
+        entry["metadata"] =
+            serde_json::json!({"gid": fs::metadata(t.path(&format!("dst/{dst}"))).unwrap().gid()});
+        mapping.push_str(&format!("{entry}\n"));
+    }
+    for compare in ["--compare=size", "--compare=hash"] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "-C",
+                "/usr",
+                "--mapping",
+                "-",
+                "--into",
+                "dst",
+                "--copy-metadata=ownership",
+                "-nq",
+                compare,
+                "--results-fd",
+                "1",
+            ],
+            Some(mapping.as_bytes()),
+        );
+        let records = json_records(&out, 0);
+        assert!(!records.iter().any(|r| r["type"] == "trace"), "{records:?}");
+        assert_eq!(records.last().unwrap()["metadata_updates"], 0);
+    }
+}
+
+/// Stdout is entirely NDJSON even with progress, summaries and verbose paths.
+fn json_records(out: &Output, code: i32) -> Vec<serde_json::Value> {
+    assert_eq!(out.status.code(), Some(code), "{}", stderr_of(out));
+    let stream = std::str::from_utf8(&out.stdout).unwrap();
+    assert_automation_stream(&automation_validator(), stream, "stdout");
+    let records: Vec<serde_json::Value> = stream
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.last().unwrap()["exit_code"], code);
+    records
+}
+
+#[test]
+fn json_prune_order_and_blocked_paths_are_distinct_from_the_copy_plan() {
+    for mode in ["--prune-before", "--prune"] {
+        let t = Tmp::new();
+        write(&t.path("src/sub/new"), b"new");
+        write(&t.path("dst/old/deep/leaf"), b"old");
+        for flag in ["-nq", "-nv", "-q"] {
+            let out = syq_cp_in(
+                &t.path(""),
+                &[
+                    "--srcs-in",
+                    "src",
+                    "--into",
+                    "dst",
+                    mode,
+                    "--max-delete",
+                    "2",
+                    "--results-fd",
+                    "1",
+                    flag,
+                ],
+                None,
+            );
+            let records = json_records(&out, 25);
+            assert_eq!(records[0]["prune_before"], mode == "--prune-before");
+            assert_eq!(records[0]["max_delete"], 2);
+            let dry = flag != "-q";
+            let mut blocked: Vec<_> = records
+                .iter()
+                .filter(|r| {
+                    if dry {
+                        r["type"] == "blocked_deletion"
+                    } else {
+                        r["type"] == "operation_result" && r["disposition"] == "blocked"
+                    }
+                })
+                .map(|r| {
+                    assert_eq!(r["class"], "safety_limit");
+                    (
+                        r["dst"]["value"].as_str().unwrap(),
+                        r["kind"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            blocked.sort_unstable();
+            assert_eq!(
+                blocked,
+                [
+                    ("old", "dir"),
+                    ("old/deep", "dir"),
+                    ("old/deep/leaf", "file")
+                ]
+            );
+            assert!(!records
+                .iter()
+                .any(|r| r["type"] == "trace" && r["action"] == "delete"));
+            assert_eq!(records.last().unwrap()["deletions_blocked"], 3);
+            assert_eq!(records.last().unwrap()["deletions_completed"], 0);
+            assert_eq!(read(&t.path("dst/old/deep/leaf")), b"old");
+            assert_eq!(t.path("dst/sub/new").exists(), !dry);
+        }
+    }
+}
+
+#[test]
+fn json_distinguishes_empty_destination_creation_from_an_empty_rerun() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("src")).unwrap();
+    write(&t.path("map"), b"");
+    for (flag, created) in [("-nq", true), ("-q", true), ("-q", false)] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "-C",
+                "src",
+                "--mapping",
+                "map",
+                "--into",
+                "dst",
+                "--results-fd",
+                "1",
+                flag,
+            ],
+            None,
+        );
+        let records = json_records(&out, 0);
+        assert!(records[0].get("prune_before").is_none());
+        assert!(records[0].get("max_delete").is_none());
+        let result = records.last().unwrap();
+        assert_eq!(result["container_created"], created);
+        assert_eq!(result["directories_created"], 0);
+        assert_eq!(t.path("dst").is_dir(), flag == "-q");
+    }
+}
+
+#[test]
+fn json_counts_metadata_only_changes_and_zero_on_rerun() {
+    let t = Tmp::new();
+    for (name, mode) in [("src", 0o644), ("dst/target", 0o600)] {
+        let path = t.path(name);
+        write(&path, b"same");
+        set_mtime(&path, 1_700_000_000);
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    for (flag, expected) in [("-nq", 1), ("-q", 1), ("-q", 0)] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "src",
+                "--as",
+                "dst/target",
+                "--copy-metadata=permissions",
+                "--results-fd",
+                "1",
+                flag,
+            ],
+            None,
+        );
+        let records = json_records(&out, 0);
+        let result = records.last().unwrap();
+        assert_eq!(result["metadata_updates"], expected);
+        assert_eq!(result["files_transferred"], 0);
+        assert!(result.get("container_created").is_none());
+        assert_eq!(
+            fs::metadata(t.path("dst/target"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            if flag == "-q" { 0o644 } else { 0o600 }
+        );
+    }
+}
+
+#[test]
+fn quiet_json_counts_directory_repairs_once() {
+    let t = Tmp::new();
+    for (name, mode) in [("src", 0o755), ("dst", 0o700)] {
+        let path = t.path(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    for (flag, expected) in [("-nq", 1), ("-q", 1), ("-q", 0)] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "src",
+                "--as",
+                "dst",
+                "--copy-metadata=permissions",
+                "--results-fd",
+                "1",
+                flag,
+            ],
+            None,
+        );
+        let records = json_records(&out, 0);
+        let result = records.last().unwrap();
+        assert_eq!(result["metadata_updates"], expected, "{result}");
+        assert_eq!(result["directories_created"], 0);
+        if flag == "-nq" {
+            let traces = records
+                .iter()
+                .filter(|r| r["type"] == "trace")
+                .collect::<Vec<_>>();
+            assert_eq!(traces.len(), 1, "{records:?}");
+            assert_eq!(traces[0]["action"], "create_directory");
+            assert_eq!(traces[0]["dst"]["value"], "");
+            assert_eq!(traces[0]["reason"], "metadata_differs");
+            assert!(traces[0].get("ownership_conditional").is_none());
+        }
+        assert_eq!(
+            fs::metadata(t.path("dst")).unwrap().permissions().mode() & 0o777,
+            if flag == "-q" { 0o755 } else { 0o700 }
+        );
+    }
+}
+
+#[test]
+fn json_stdout_covers_previews_live_runs_and_refusals() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"new");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(args)
+            .args(["--results-fd", "1"])
+            .current_dir(t.path(""))
+            .run()
+            .unwrap()
+    };
+    let preview = run(&["cp", "-nv", "--srcs-in", "src", "--into", "dst"]);
+    let records = json_records(&preview, 0);
+    assert!(records
+        .iter()
+        .any(|r| r["type"] == "trace" && r["dst"]["value"] == "file"));
+    assert!(stderr_of(&preview).contains("dst/file"));
+    assert!(!t.path("dst").exists());
+    let live = run(&[
+        "cp",
+        "-v",
+        "--progress",
+        "--srcs-in",
+        "src",
+        "--into",
+        "dst",
+    ]);
+    assert_eq!(
+        json_records(&live, 0).last().unwrap()["files_transferred"],
+        1
+    );
+    assert_eq!(read(&t.path("dst/file")), b"new");
+    let failed = run(&["cp", "--srcs-in", "missing", "--into", "dst"]);
+    assert!(json_records(&failed, 1)
+        .iter()
+        .any(|r| r["type"] == "error"));
+    let clean = run(&["clean-partials", "-nv", "dst"]);
+    assert_eq!(json_records(&clean, 0)[0]["mode"], "rm");
+    let removal = run(&["rm", "-nv", "dst/file"]);
+    assert!(json_records(&removal, 0)
+        .iter()
+        .any(|r| r["type"] == "removal_trace"));
+    assert_eq!(read(&t.path("dst/file")), b"new");
+    let removal = run(&["rm", "-q", "dst/file"]);
+    assert!(json_records(&removal, 0)
+        .iter()
+        .any(|r| r["type"] == "removal_result"));
+    assert!(!t.path("dst/file").exists());
+}
+
+#[test]
+fn json_stdout_is_exclusive_with_other_result_and_payload_writers() {
+    let t = Tmp::new();
+    write(&t.path("src"), b"data");
+    for extra in [
+        &["--as-fd", "1"][..],
+        &["--as", "dst", "--results", "results"],
+        &["--as", "dst", "--results-fd", "3"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "src", "--results-fd", "1"])
+            .args(extra)
+            .current_dir(t.path(""))
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
+        assert!(out.stdout.is_empty());
+        assert!(stderr_of(&out).contains("--results-fd"));
+        assert!(!t.path("dst").exists() && !t.path("results").exists());
+    }
+    let stream = syq_cp_in(
+        &t.path(""),
+        &["--src-fd", "0", "--as", "dst", "--results-fd", "1"],
+        Some(b"data"),
+    );
+    assert!(json_records(&stream, 0)
+        .iter()
+        .any(|r| r["type"] == "stream_result"));
+    assert_eq!(read(&t.path("dst")), b"data");
+}
+
+#[test]
+fn closed_results_reader_warns_once_and_leaves_the_copy_running() {
+    use std::io::{BufRead, BufReader};
+    let t = Tmp::new();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args([
+            "cp",
+            "-q",
+            "--src-fd",
+            "0",
+            "--as",
+            "dst",
+            "--results-fd",
+            "1",
+        ])
+        .current_dir(t.path(""))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    // Wait until the stream is open. Holding the payload back prevents
+    // the copy from finishing before the results reader goes away.
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&first).unwrap()["type"],
+        "run"
+    );
+    child.stdin.take().unwrap().write_all(b"payload").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("dst")), b"payload");
+    let stderr = stderr_of(&output);
+    assert_eq!(
+        stderr.matches("--results stream failed").count(),
+        1,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn rejected_json_shorthand_points_to_the_results_stream() {
+    for command in ["cp", "rm", "clean-partials"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([command, "--json"])
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = stderr_of(&out);
+        assert!(
+            stderr.contains("--results-fd 1") && stderr.contains("--results FILE"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn remote_json_stdout_keeps_human_output_separate() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    write(&t.path("src/file"), b"remote");
+    for extra in [&["-n", "--results-fd", "1"][..], &["--results-fd", "1"]] {
+        let out = remote_copy_output(&t, &rsh, extra);
+        let records = json_records(&out, 0);
+        let event = if extra.contains(&"-n") {
+            "trace"
+        } else {
+            "operation_result"
+        };
+        assert!(records
+            .iter()
+            .any(|r| r["type"] == event && r["dst"]["value"] == "file"));
+        assert!(
+            stderr_of(&out).contains("dst-remote/file"),
+            "{}",
+            stderr_of(&out)
+        );
+    }
+    assert_eq!(read(&t.path("dst-remote/file")), b"remote");
 }
 
 /// A copy between two servers through `rsh`, coordinated on the
 /// destination host, writing results on this machine.
 fn remote_results_copy(t: &Tmp, rsh: &Path, extra: &[&str]) -> std::process::Output {
+    remote_copy_output(t, rsh, &[extra, &["--results", "r-remote.ndjson"]].concat())
+}
+
+fn remote_copy_output(t: &Tmp, rsh: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_syq"))
         .args(["cp", "--rsh"])
         .arg(rsh)
@@ -1272,7 +1903,6 @@ fn remote_results_copy(t: &Tmp, rsh: &Path, extra: &[&str]) -> std::process::Out
         .args(["--to", "hostB", "--coordinate-at", "dst", "--into"])
         .arg(t.path("dst-remote"))
         .args(extra)
-        .args(["--results", "r-remote.ndjson"])
         .current_dir(t.path(""))
         .env("FAKE_REMOTE_HOME", t.path("remote-home"))
         .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
@@ -1287,6 +1917,35 @@ fn remote_results(t: &Tmp) -> Vec<serde_json::Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+#[test]
+fn remote_source_read_and_scan_errors_keep_their_os_kind() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"unreadable");
+    fs::create_dir(t.path("src/dir")).unwrap();
+    for path in ["src/file", "src/dir"] {
+        fs::set_permissions(t.path(path), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let out = remote_results_copy(&t, &fake_rsh(&t), &[]);
+    assert_eq!(out.status.code(), Some(23), "{}", stderr_of(&out));
+    let records = remote_results(&t);
+    let errors: Vec<_> = records.iter().filter(|r| r["type"] == "error").collect();
+    assert_eq!(errors.len(), 2, "{records:?}");
+    for error in errors {
+        assert_eq!(error["class"], "io");
+        assert_eq!(error["os_kind"], "permission_denied");
+    }
+    let failed = records
+        .iter()
+        .find(|r| r["action"] == "transfer_file")
+        .unwrap();
+    assert_eq!(failed["dst"]["value"], "file");
+    assert_eq!(failed["os_kind"], "permission_denied");
+    assert_eq!(records.last().unwrap()["errors"], 2);
 }
 
 #[test]

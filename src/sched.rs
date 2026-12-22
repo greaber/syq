@@ -1,6 +1,6 @@
 //! Work queue with largest-first file scheduling and range work-stealing.
 
-use crate::proto::{Entry, Kind, Meta, PathBytes, RegisteredPath};
+use crate::proto::{Entry, Kind, Meta, MetadataOutcome, PathBytes, RegisteredPath};
 use std::borrow::{Borrow, BorrowMut};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
@@ -264,11 +264,27 @@ impl ScannedFile for Destination {
     }
 }
 
+/// Which copy of the destination to compare against in bounded windows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RangeComparison {
+    Off,
+    Staged,
+    Final,
+}
+
+impl RangeComparison {
+    pub fn from_basis(final_basis: bool) -> Self {
+        if final_basis {
+            Self::Final
+        } else {
+            Self::Staged
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FileJobData {
-    /// Compare bounded windows against the prepared private output.
-    pub compare_ranges: bool,
-    pub compare_final: bool,
+    pub comparison: RangeComparison,
     /// The destination is known to differ from this source: a small one was
     /// compared with it, or a hard-link representative's source changed
     /// after its size and time were found to match. The copy writes it
@@ -302,6 +318,9 @@ pub struct FileJobData {
     pub attempt: u32,
     /// Written directly to the final path (no partial + rename).
     pub inplace: bool,
+    /// An earlier attempt wrote this file at its final name, but the
+    /// source changed before the receiver could finish its metadata.
+    pub wrote_in_place: bool,
     /// Under `--in-place=update`, why this existing file is replaced
     /// rather than updated in place, for the copy's summary.
     pub in_place_refusal: Option<crate::proto::ReplaceReason>,
@@ -722,7 +741,9 @@ pub enum Item {
     Range(RangeHandle),
     Finish {
         idx: usize,
-        matched: bool,
+        /// A matched file already has its metadata. Keep the outcome
+        /// across retries of its source check.
+        matched: Option<MetadataOutcome>,
     },
     /// A streamed patch the worker that compared its file left for any
     /// worker to stream.
@@ -960,7 +981,7 @@ struct Inner {
     users: usize,
     files: FileQueue,
     ranges: RangeQueue,
-    finishes: Vec<(usize, bool)>,
+    finishes: Vec<(usize, Option<MetadataOutcome>)>,
     /// Claimed publications remain live until completed or returned to the queue.
     finishing: usize,
     /// Streamed patches left for any worker, and those claimed and not yet
@@ -2535,7 +2556,7 @@ impl Sched {
             *n -= 1;
             if *n == 0 {
                 g.outstanding.remove(&range.idx);
-                g.finishes.push((range.idx, false));
+                g.finishes.push((range.idx, None));
             } else {
                 added = 0;
             }
@@ -2592,7 +2613,7 @@ impl Sched {
 
     /// Final publication is separate from range accounting so a lost
     /// Finalize response can be retried on a fresh connection.
-    pub fn requeue_finish(&self, idx: usize, matched: bool) {
+    pub fn requeue_finish(&self, idx: usize, matched: Option<MetadataOutcome>) {
         let mut g = self.inner.lock().unwrap();
         g.finishes.push((idx, matched));
         self.wake_takers(g, 1);
