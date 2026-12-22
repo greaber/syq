@@ -1238,3 +1238,31 @@ fn provider_checksum_mode_falls_back_once_on_denial_or_unsupported() {
         }
     }
 }
+
+#[test]
+fn a_hash_comparison_can_supply_the_changed_download() {
+    for fault in ["existing-policy-foreign", "existing-policy-hash-sha256"] {
+        let temp = test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        let local = temp.path().join("local");
+        file(&local, b"change", 10);
+        let output = server.cp(
+            temp.path(),
+            &[
+                "--from",
+                "s3://bucket",
+                "object",
+                "--as",
+                "local",
+                "--compare=hash",
+                "--resource-limits=s3-requests=1",
+            ],
+        );
+        assert!(output.status.success(), "{fault}: {}", output_text(&output));
+        assert_eq!(std::fs::read(local).unwrap(), b"stored");
+        assert!(server.gate.0.load(Ordering::Relaxed));
+        // One HEAD and one GET, even when the object has a hash of
+        // another algorithm that the download must check too.
+        assert_eq!(server.requests.load(Ordering::Relaxed), 2);
+    }
+}

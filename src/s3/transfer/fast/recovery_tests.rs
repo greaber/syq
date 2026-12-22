@@ -249,8 +249,7 @@ async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool,
             &path,
             (&metadata, None, Default::default()),
             (None, None),
-            initial,
-            None,
+            SingleBody::Request(initial, None),
         )
         .await;
     let elapsed = started.elapsed();
@@ -576,8 +575,7 @@ async fn memory_sink_transport_retry_clears_flushed_batches() {
             &path,
             (&metadata, None, Default::default()),
             (None, None),
-            Some(initial),
-            None,
+            SingleBody::Request(Some(initial), None),
         )
         .await
         .unwrap();
@@ -640,8 +638,7 @@ fn inline_download_cancelled_while_placement_queued_does_not_publish() {
                     &path,
                     (&metadata, None, Default::default()),
                     (None, None),
-                    Some(ByteStream::from(bytes)),
-                    None,
+                    SingleBody::Request(Some(ByteStream::from(bytes)), None),
                 )
                 .await
         });

@@ -348,6 +348,15 @@ struct PreparedMultipart {
     upload: UploadState,
     uploaded: HashMap<i32, (String, Option<String>, Option<u64>)>,
 }
+/// Single-request downloads up to this size are checked in memory
+/// before staging. A hash comparison can use the same allowance.
+const INLINE_DOWNLOAD: u64 = 128 * 1024;
+
+enum SingleBody {
+    Request(Option<ByteStream>, Option<super::tuning::Permit>),
+    Compared(Vec<u8>),
+}
+
 #[derive(Serialize, Deserialize)]
 struct DownloadState {
     schema: u32,
@@ -3408,13 +3417,17 @@ impl Engine {
         // The digests the existing file was found to match, and the file
         // as it was before they were computed.
         let mut checked: Option<Hashed> = None;
+        let mut compared = None;
         if let Some(m) = existing.filter(|m| m.is_file() && m.len == object.size) {
             unchanged = !self.args.checksum
                 && (self.args.copy_policy.compare == crate::cli::CopyCompare::Size
                     || (explicit.mtime.is_none() && (m.mtime, m.mtime_nsec) == source_time));
             let requested = self.args.checksum || self.args.protects_existing_contents();
             if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
-                checked = match self.verify_download(root, &path, &object).await {
+                checked = match self
+                    .verify_download(root, &path, &object, &mut compared)
+                    .await
+                {
                     Ok(Some((hashed, matched_by))) => {
                         basis = matched_by;
                         Some(hashed)
@@ -3526,8 +3539,10 @@ impl Engine {
                         }),
                         replaces,
                     ),
-                    initial,
-                    initial_slot,
+                    match compared {
+                        Some(bytes) => SingleBody::Compared(bytes),
+                        None => SingleBody::Request(initial, initial_slot),
+                    },
                 )
                 .await
                 .map(|size| size.map_or(Outcome::Matched(MatchBasis::Object), downloaded));
@@ -3982,7 +3997,6 @@ impl Engine {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     async fn download_single(
         self: &Arc<Self>,
         object: &Object,
@@ -3990,15 +4004,8 @@ impl Engine {
         path: &RelativePath,
         validation: (&Metadata, Option<&Digest>, crate::mapping::Metadata),
         (replaced, replaces): (Option<crate::fsops::Replaced>, Option<MatchedFile>),
-        initial: Option<ByteStream>,
-        initial_slot: Option<super::tuning::Permit>,
+        body: SingleBody,
     ) -> Result<Option<u64>> {
-        // Objects up to 128 KiB fit within a tight per-download memory bound.
-        // Collecting them in memory first avoids spawning a per-file Writer
-        // task and channels, keeps blocking filesystem calls off async worker
-        // threads, and skips creating a partial file when a GET or digest
-        // check fails.
-        const INLINE_LIMIT: u64 = 128 * 1024;
         let (metadata, expected_hash, explicit) = validation;
         let path_buf = path.to_path_buf();
         let label = path_buf
@@ -4012,26 +4019,41 @@ impl Engine {
         )?;
         let digests = self.download_digests(metadata, expected_hash);
         let algorithm = digests.first().map(|d| d.algorithm);
-        if object.size <= INLINE_LIMIT {
+        // Collecting a small object in memory first avoids a per-file
+        // Writer task and skips creating a partial if a GET or digest fails.
+        if object.size <= INLINE_DOWNLOAD {
             let mut chunks = Vec::new();
-            let hash = if object.size == 0 && initial.is_none() {
-                algorithm
+            let hash = match body {
+                SingleBody::Compared(bytes) => {
+                    // The pinned GET already counted this request and its
+                    // bytes. Charge the copy once and check any independent
+                    // stored or mapping digests before staging as usual.
+                    self.pace(object.size).await?;
+                    self.progress.add_bytes(object.size);
+                    let hash = algorithm
+                        .map(|a| Digest::hash_bytes(a, &bytes).value)
+                        .unwrap_or_default();
+                    chunks.push(bytes.into());
+                    hash
+                }
+                SingleBody::Request(None, _) if object.size == 0 => algorithm
                     .map(|a| Digest::hash_bytes(a, &[]).value)
-                    .unwrap_or_default()
-            } else {
-                self.download_fast_range_into(
-                    object,
-                    fast::DownloadSink::Memory(&mut chunks),
-                    0,
-                    object.size,
-                    initial,
-                    initial_slot,
-                    algorithm.map(|algorithm| (algorithm, object.size)),
-                    None,
-                    None,
-                )
-                .await?
-                .0
+                    .unwrap_or_default(),
+                SingleBody::Request(initial, initial_slot) => {
+                    self.download_fast_range_into(
+                        object,
+                        fast::DownloadSink::Memory(&mut chunks),
+                        0,
+                        object.size,
+                        initial,
+                        initial_slot,
+                        algorithm.map(|algorithm| (algorithm, object.size)),
+                        None,
+                        None,
+                    )
+                    .await?
+                    .0
+                }
             };
             if digests
                 .first()
@@ -4082,6 +4104,9 @@ impl Engine {
             .await??;
             return Ok(Some(size));
         }
+        let SingleBody::Request(initial, initial_slot) = body else {
+            unreachable!("only inline downloads retain a comparison body");
+        };
         let file = Arc::new(root.create_file(&partial, 0o600)?);
         let m = file.metadata()?;
         let identity = (m.dev(), m.ino());
@@ -4301,6 +4326,7 @@ impl Engine {
         root: &Root,
         path: &RelativePath,
         object: &Object,
+        compared: &mut Option<Vec<u8>>,
     ) -> Result<Option<(Hashed, MatchBasis)>> {
         let file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
@@ -4314,6 +4340,21 @@ impl Engine {
         let actual = match stored {
             Some((_, hash)) => hash.to_owned(),
             None => match algorithm {
+                // A differing file would otherwise need a second GET. Retain
+                // only a complete, validated body, and only for an update.
+                ComparisonAlgorithm::Hash(algorithm)
+                    if object.size <= INLINE_DOWNLOAD
+                        && !self.args.dry_run
+                        && !self.args.protects_existing_contents() =>
+                {
+                    let bytes = self.get_small(object, None, None).await?;
+                    let digest = Digest::hash_bytes(algorithm, &bytes).value;
+                    if !digest.eq_ignore_ascii_case(&expected) {
+                        *compared = Some(bytes);
+                        return Ok(None);
+                    }
+                    digest
+                }
                 ComparisonAlgorithm::Hash(algorithm) => {
                     self.remote_hash_as(object, algorithm).await?
                 }
