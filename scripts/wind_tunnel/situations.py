@@ -97,7 +97,7 @@ def full(dials):
         s["change"] = s["change"] | {"of": "all"}
     if s["change"] and not does_something(s):
         raise ValueError("the change would not change anything")
-    if s["change"] and s["change"].get("of") == "capacity" and unlimited_crowd(s):
+    if s["change"] and s["change"].get("of") == "capacity" and crowds_without_rate(s):
         raise ValueError("a change of capacity needs requests_per_s where storage crowds")
     if s["earlier"] and any(dial not in LIMITS or value for dial, value in lifted(s).items()):
         raise ValueError("earlier copies can differ only in lacking a limit")
@@ -113,9 +113,9 @@ def does_something(s):
             or bool(s["at_once"]) and at_once(s, change["by"]) != s["at_once"])
 
 
-def unlimited_crowd(s):
-    """Whether storage slows down when crowded without having a rate of its
-    own. No sentence says what other capacity than its own it could have."""
+def crowds_without_rate(s):
+    """Whether storage slows down when crowded and no rate is set. What it can
+    serve then follows from its request time, and cannot change alone."""
     return bool(s.get("crowd")) and not s.get("requests_per_s")
 
 
@@ -541,7 +541,8 @@ def repair(dials):
         s["files"] = int(tidy(max(1, room / each)))
     if s.get("at_once"):
         s["at_once"] = max(1, round(s["at_once"]))
-    if s.get("change") and (unlimited_crowd(s) or not any(s.get(dial) for dial in LIMITS)):
+    if s.get("change") and (crowds_without_rate(s)
+                            or not any(s.get(dial) for dial in LIMITS)):
         s["change"] = s["change"] | {"of": "all"}
     if s.get("change") and s["change"]["by"] == 0:
         # A pause has to end, and stops everything alike.
