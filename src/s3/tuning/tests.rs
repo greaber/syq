@@ -358,13 +358,13 @@ async fn a_request_refused_time_and_again_waits_out_its_backoffs() {
     budget.configure(8, 4096, false);
     let mut unlucky = budget.acquire().await;
     let _others = accept_others(&budget);
-    for refusal in 1..=EARLY_TURNS + 1 {
+    for refusal in 1..=6 {
         tokio::time::sleep(ROUND_TRIP).await;
         answer(&unlucky, 503);
         let start = Instant::now();
         unlucky = back_off(unlucky, Duration::from_secs(5)).await.unwrap();
         let early = start.elapsed() < Duration::from_secs(1);
-        assert_eq!(early, refusal <= EARLY_TURNS, "refusal {refusal}");
+        assert_eq!(early, refusal <= 5, "refusal {refusal}");
         assert!(start.elapsed() < Duration::from_secs(6));
     }
 }
@@ -385,7 +385,7 @@ async fn early_turns_are_counted_while_most_requests_are_refused() {
         early += u32::from(start.elapsed() < Duration::from_secs(1));
         answer(&request, 503);
     }
-    assert_eq!(early, EARLY_TURNS);
+    assert_eq!(early, 5);
 }
 
 #[tokio::test(start_paused = true)]
@@ -483,7 +483,7 @@ async fn requests_that_give_up_leave_the_line_and_their_slot() {
     {
         let state = budget.state.lock().unwrap();
         assert_eq!((state.active, state.refused), (1, 0));
-        assert!(state.due.is_empty() && state.early.is_empty());
+        assert!(state.due.is_empty() && state.early.is_idle());
     }
     answer(&accepted, 200);
     drop(accepted);
@@ -548,6 +548,10 @@ enum Limit {
     Counted(f64),
     /// One in so many, whatever the client does.
     OneIn(usize),
+    /// So many at once of one file in so many. The others are free.
+    Part(usize, usize),
+    /// One file in so many until a time in seconds.
+    PartUntil(usize, f64),
     /// Everything until a time in seconds.
     DownUntil(f64),
     /// At once, but others wait this many seconds before they are refused.
@@ -563,7 +567,7 @@ struct Limiter {
     recent: VecDeque<Instant>,
 }
 impl Limiter {
-    fn accepts(&mut self) -> bool {
+    fn accepts(&mut self, file: usize) -> bool {
         let now = Instant::now();
         self.seen += 1;
         match self.limit {
@@ -589,6 +593,10 @@ impl Limiter {
                 self.recent.len() as f64 <= most
             }
             Limit::OneIn(count) => !self.seen.is_multiple_of(count),
+            Limit::Part(count, most) => !file.is_multiple_of(count) || self.busy < most,
+            Limit::PartUntil(count, seconds) => {
+                !file.is_multiple_of(count) || (now - self.start).as_secs_f64() >= seconds
+            }
             Limit::DownUntil(seconds) => (now - self.start).as_secs_f64() >= seconds,
             Limit::Queue(most, _) => self.busy < most,
         }
@@ -628,10 +636,14 @@ async fn copy(files: usize, limit: usize, took: Duration, service: Limit) -> Cop
         tasks.spawn(async move {
             let mut permit = budget.acquire().await;
             for attempt in 0..=10u32 {
+                let counts = match service {
+                    Limit::Part(count, _) => file.is_multiple_of(count),
+                    _ => true,
+                };
                 let accepted = {
                     let mut limiter = limiter.lock().unwrap();
-                    let accepted = limiter.accepts();
-                    limiter.busy += usize::from(accepted);
+                    let accepted = limiter.accepts(file);
+                    limiter.busy += usize::from(accepted && counts);
                     accepted
                 };
                 let refusal = match service {
@@ -640,7 +652,7 @@ async fn copy(files: usize, limit: usize, took: Duration, service: Limit) -> Cop
                 };
                 tokio::time::sleep(if accepted { took } else { refusal }).await;
                 if accepted {
-                    limiter.lock().unwrap().busy -= 1;
+                    limiter.lock().unwrap().busy -= usize::from(counts);
                     answer(&permit, 200);
                     permit.completed(4096);
                     return (attempt, true, start.elapsed().as_secs_f64());
@@ -742,6 +754,30 @@ async fn scattered_refusals_do_not_slow_a_copy_down() {
         let copied = copy(12_000, 32, ROUND_TRIP, Limit::OneIn(count)).await;
         let best = 12_000.0 / 32.0 * 0.025 * count as f64 / (count - 1) as f64;
         assert!(copied.most < 2.0 * best, "{copied:?}, best {best}");
+    }
+}
+
+/// A service may limit some requests, such as those for some of the keys, while
+/// it accepts all others. Those others say nothing about the room for the ones
+/// it refused.
+#[tokio::test(start_paused = true)]
+async fn files_with_a_limit_of_their_own_are_copied_about_as_fast_as_it_allows() {
+    for (count, most) in [(8, 6), (4, 8), (2, 16)] {
+        let copied = copy(4096, 256, ROUND_TRIP, Limit::Part(count, most)).await;
+        assert_eq!(copied.failed, 0);
+        let best = (4096 / count / most) as f64 * ROUND_TRIP.as_secs_f64();
+        assert!(copied.seconds < best + 4.0, "{copied:?}, best {best}");
+    }
+}
+
+/// Few requests notice when the service accepts such files again, and the
+/// others then follow at once.
+#[tokio::test(start_paused = true)]
+async fn files_refused_for_a_while_follow_soon_after_that() {
+    for count in [8, 100] {
+        let copied = copy(800, 256, ROUND_TRIP, Limit::PartUntil(count, 15.0)).await;
+        assert_eq!(copied.failed, 0);
+        assert!((15.0..19.0).contains(&copied.seconds), "{copied:?}");
     }
 }
 
@@ -972,7 +1008,7 @@ async fn slots_survive_whatever_happens_to_their_requests() {
             .expect("a request waits forever");
         let state = budget.state.lock().unwrap();
         assert_eq!((state.active, state.refused), (0, 0));
-        assert!(state.due.is_empty() && state.early.is_empty());
+        assert!(state.due.is_empty() && state.early.is_idle());
         assert_eq!(shared.available_permits(), places);
     }
 }
