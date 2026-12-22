@@ -133,14 +133,15 @@ pub(super) fn file(
             if !need_md5 {
                 // Too few groups can leave a cold comparison on the
                 // ordinary BLAKE3 reader. Keep its read-ahead hint.
-                return batch::sequential(file, read);
+                return batch::blake3_reads(file, None, |_| read());
             }
         }
         Some(batch::Mode::Blake3) => {
-            if let Some(plan) = batch::blake3_streams(source, file, part_size, _readers) {
-                return batch::hash(size, part_size, plan, comparison.is_some(), open);
-            }
-            return batch::sequential(file, read);
+            let streams = batch::blake3_streams(source, part_size, _readers);
+            return batch::blake3_reads(file, streams, |plan| match plan {
+                Some(plan) => batch::hash(size, part_size, plan, comparison.is_some(), open),
+                None => read(),
+            });
         }
         None => {}
     }

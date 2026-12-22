@@ -20,8 +20,37 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub(super) struct Plan<'a> {
     md5: Option<Md5Many>,
-    width: usize,
+    layout: Layout,
     reads: Reads<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Layout {
+    FixedWidth(usize),
+    Balanced { groups: usize },
+}
+
+impl Layout {
+    fn jobs(self, full: usize, total: usize) -> Vec<std::ops::Range<usize>> {
+        let mut jobs = Vec::new();
+        let batched = match self {
+            // Only equal, full lanes use the library's fast MD5 kernel.
+            // Run leftover parts individually so a slow partial group
+            // cannot hold up the whole pass.
+            Self::FixedWidth(width) => {
+                let end = full / width * width;
+                jobs.extend((0..end).step_by(width).map(|i| i..i + width));
+                end
+            }
+            Self::Balanced { groups } => {
+                let start = |i| i * full / groups;
+                jobs.extend((0..groups).map(|i| start(i)..start(i + 1)));
+                full
+            }
+        };
+        jobs.extend((batched..total).map(|i| i..i + 1));
+        jobs
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -91,7 +120,7 @@ impl Plan<'_> {
     fn cached(engine: Md5Many, width: usize) -> Self {
         Self {
             md5: Some(engine),
-            width,
+            layout: Layout::FixedWidth(width),
             reads: Reads::Cached,
         }
     }
@@ -137,37 +166,34 @@ fn group_width(parts: u64, lanes: usize, workers: usize) -> Option<usize> {
         .find(|&width| width <= lanes && parts / width as u64 >= groups)
 }
 
-// BLAKE3 alone gains from independent read-ahead, not SIMD across parts.
-// Keep full waves of eight-part jobs so even cached inputs can use every
-// worker. One lane can stay on the original file. The actual reservation
-// is still nonblocking and happens only after a worker observes disk I/O.
+// For BLAKE3 alone, spread complete parts across the workers as evenly
+// as possible. Each worker can interleave up to eight 128 KiB reads. One
+// lane can use the original file. Reserve spare files only after seeing
+// disk I/O and never wait if another transfer has claimed them.
 const BLAKE3_STREAMS: usize = 8;
 
-fn can_stream_blake3(parts: u64, workers: usize, spare: usize) -> bool {
-    let groups = parts / BLAKE3_STREAMS as u64;
-    workers <= (spare + 1) / BLAKE3_STREAMS
-        && groups >= workers as u64
-        && groups.is_multiple_of(workers as u64)
+fn stream_groups(parts: usize, workers: usize, spare: usize) -> Option<usize> {
+    let width = BLAKE3_STREAMS.min((spare + 1) / workers);
+    if width < 4 || parts < 4 * workers {
+        return None;
+    }
+    Some(parts.div_ceil(width * workers) * workers)
 }
 
 pub(super) fn blake3_streams<'a>(
     source: &'a Source,
-    file: &File,
     part_size: u64,
     readers: Option<&'a Semaphore>,
 ) -> Option<Plan<'a>> {
     let budget = readers?;
-    if !can_stream_blake3(
-        source.meta.len / part_size,
+    let groups = stream_groups(
+        (source.meta.len / part_size) as usize,
         rayon::current_num_threads(),
         budget.available_permits(),
-    ) || !local_nvme(file, source_mount(file)?)
-    {
-        return None;
-    }
+    )?;
     Some(Plan {
         md5: None,
-        width: BLAKE3_STREAMS,
+        layout: Layout::Balanced { groups },
         reads: Reads::OnDemand(Some(Reopen {
             source,
             budget,
@@ -199,7 +225,7 @@ pub(super) fn for_file<'a>(
     }
     local_nvme(file, mount).then_some(Plan {
         md5: need_md5.then_some(engine),
-        width,
+        layout: Layout::FixedWidth(width),
         reads: if probe {
             Reads::Advise(file)
         } else {
@@ -241,21 +267,28 @@ fn local_nvme(file: &File, mount: LocalMount) -> bool {
     allows_scattered_reads(Path::new(&device))
 }
 
-// The ordinary BLAKE3 reader consumes each part in order. A larger
-// kernel read-ahead window can keep that worker supplied without more
-// reads in user space. Limit the hint to the preparation pass since the
-// upload may keep this descriptor and send parts in a different order.
-pub(super) fn sequential<T>(file: &File, read: impl FnOnce() -> T) -> T {
-    if !can_probe() || !source_mount(file).is_some_and(|mount| local_nvme(file, mount)) {
-        return read();
+// Keep the sequential hint on the original descriptor even when streams
+// are available. Workers that find only the start of each part cached can
+// still need read-ahead for the rest. The upload may later reuse this
+// descriptor for out-of-order parts, so restore it after preparation.
+pub(super) fn blake3_reads<'a, T>(
+    file: &File,
+    streams: Option<Plan<'a>>,
+    read: impl FnOnce(Option<Plan<'a>>) -> T,
+) -> T {
+    let probe = can_probe();
+    if (!probe && streams.is_none())
+        || !source_mount(file).is_some_and(|mount| local_nvme(file, mount))
+    {
+        return read(None);
     }
     // SAFETY: this is a live descriptor for the whole call. Neither hint
     // changes the file or replaces any checked reads.
     let advise = |mode| unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, mode) };
-    if advise(libc::POSIX_FADV_SEQUENTIAL) != 0 {
-        return read();
+    if !probe || advise(libc::POSIX_FADV_SEQUENTIAL) != 0 {
+        return read(streams);
     }
-    let result = read();
+    let result = read(streams);
     advise(libc::POSIX_FADV_NORMAL);
     result
 }
@@ -447,17 +480,9 @@ fn hash_with_io<R>(
 where
     R: FnMut(&mut [u8], u64) -> Result<()>,
 {
-    let Plan { md5, width, reads } = plan;
+    let Plan { md5, layout, reads } = plan;
     let count = size.div_ceil(part_size) as usize;
-    // Only equal, full lanes use the library's fast kernel. A short group
-    // can otherwise occupy a single worker longer than all the full groups.
-    // Schedule its parts individually with the usual 1 MiB read size.
-    let batched = (size / part_size) as usize / width * width;
-    let jobs: Vec<_> = (0..batched)
-        .step_by(width)
-        .map(|i| i..i + width)
-        .chain((batched..count).map(|i| i..i + 1))
-        .collect();
+    let jobs = layout.jobs((size / part_size) as usize, count);
     let groups = jobs
         .into_par_iter()
         .map(|indices| -> Result<_> {
@@ -471,7 +496,10 @@ where
             let mut scratch = crate::s3::file_body::scratch();
             let lanes = parts.len();
             let chunk_size = scratch.len();
-            let mut step = chunk_size / lanes;
+            let mut step = match layout {
+                Layout::Balanced { .. } if lanes > 1 => chunk_size / BLAKE3_STREAMS,
+                _ => chunk_size / lanes,
+            };
             let (prefetch, reopen) = match reads {
                 Reads::Advise(file) if parts.len() > 1 && step as u64 <= WINDOW && can_probe() => {
                     (Some(file), None)
@@ -536,7 +564,11 @@ where
                 first = round(0..lanes, 0, step, None)?;
                 if first < length && read_bytes().is_some_and(|end| end > start) {
                     if let Some(reopen) = reopen {
-                        streams = reopen.streams()?;
+                        streams = Reopen {
+                            width: reopen.width.min(lanes),
+                            ..reopen
+                        }
+                        .streams()?;
                     }
                     // Shorter reads can overlap the next pages of a shared
                     // file with hashing on other lanes.
@@ -545,7 +577,7 @@ where
                     }
                 }
             }
-            let group = if reopen.is_some() && md5.is_none() && streams.is_none() {
+            let group = if matches!(layout, Layout::Balanced { .. }) && streams.is_none() {
                 // Cached bytes or no spare descriptors. Finish each part
                 // with the ordinary reader's full buffer, without rereading
                 // the prefix that supplied the I/O sample.
@@ -819,7 +851,7 @@ mod tests {
         let ordinary = hash(size, part, cached, false, read).unwrap();
         let plan = Plan {
             md5: Some(engine),
-            width: engine.lanes(),
+            layout: Layout::FixedWidth(engine.lanes()),
             reads: Reads::Advise(&file),
         };
         let advised = hash(size, part, plan, false, read).unwrap();
@@ -827,7 +859,7 @@ mod tests {
         assert_eq!(ordinary.checksums, advised.checksums);
         let comparison = Plan {
             md5: None,
-            width: engine.lanes(),
+            layout: Layout::FixedWidth(engine.lanes()),
             reads: Reads::Advise(&file),
         };
         let checked = hash(size, part, comparison, true, read).unwrap();
@@ -890,14 +922,28 @@ mod tests {
     }
 
     #[test]
-    fn blake3_streams_need_even_work_and_spare_files_for_each_worker() {
-        assert!(can_stream_blake3(16, 2, 15));
-        assert!(can_stream_blake3(32, 4, 31));
-        assert!(can_stream_blake3(71, 4, 31));
-        assert!(!can_stream_blake3(31, 4, 31));
-        assert!(!can_stream_blake3(40, 4, 31));
-        assert!(!can_stream_blake3(32, 4, 30));
-        assert!(!can_stream_blake3(64, 8, 31));
+    fn blake3_groups_balance_reads_within_spare_file_limits() {
+        assert_eq!(stream_groups(16, 2, 15), Some(2));
+        assert_eq!(stream_groups(32, 4, 31), Some(4));
+        assert_eq!(stream_groups(40, 4, 31), Some(8));
+        assert_eq!(stream_groups(32, 4, 30), Some(8));
+        assert_eq!(stream_groups(64, 8, 31), Some(16));
+        assert_eq!(stream_groups(64, 8, 30), None);
+        assert_eq!(stream_groups(31, 8, 31), None);
+        for workers in 1..=8 {
+            for full in 4 * workers..=128 {
+                let groups = stream_groups(full, workers, 31).unwrap();
+                let jobs = Layout::Balanced { groups }.jobs(full, full + 1);
+                assert!(groups.is_multiple_of(workers));
+                let width = full.div_ceil(groups);
+                assert!(width <= 8 && width * workers <= 32);
+                assert!(jobs[..groups]
+                    .iter()
+                    .all(|job| (width - 1..=width).contains(&job.len())));
+                assert_eq!(jobs[groups], full..full + 1);
+                assert!(jobs.into_iter().flatten().eq(0..full + 1));
+            }
+        }
     }
 
     #[test]
@@ -913,16 +959,20 @@ mod tests {
         let file = source.open().unwrap();
         let whole = blake3::hash(&bytes).to_hex().to_string();
         let prefix = 128 << 10;
-        for (cold, slots, shared) in [
-            (false, 8, size),
-            (true, 6, size),
-            (true, 7, 7 * prefix + part + 1),
-            (true, 8, 8 * prefix + 1),
+        for (groups, cold, slots, shared) in [
+            (1, None, 8, size),
+            (1, Some(false), 8, size),
+            (1, Some(true), 6, size),
+            (1, Some(true), 7, 7 * prefix + part + 1),
+            (1, Some(true), 8, 8 * prefix + 1),
+            // Two, three and three full parts, followed by one byte.
+            (3, Some(true), 8, 8 * prefix + 1),
+            (3, Some(false), 8, size),
         ] {
             let budget = Semaphore::new(slots);
             let plan = Plan {
                 md5: None,
-                width: 8,
+                layout: Layout::Balanced { groups },
                 reads: Reads::OnDemand(Some(Reopen {
                     source: &source,
                     budget: &budget,
@@ -941,10 +991,12 @@ mod tests {
                 })
             };
             let counter = || {
-                Some(if cold {
-                    original.load(Ordering::Relaxed)
-                } else {
-                    0
+                cold.map(|disk| {
+                    if disk {
+                        original.load(Ordering::Relaxed)
+                    } else {
+                        0
+                    }
                 })
             };
             let hashes = hash_with_io(size, part, plan, true, open, counter).unwrap();
@@ -988,7 +1040,7 @@ mod tests {
             let budget = Semaphore::new(slots);
             let plan = Plan {
                 md5: Some(Md5Many::new()),
-                width: 16,
+                layout: Layout::FixedWidth(16),
                 reads: Reads::OnDemand(Some(Reopen {
                     source: &source,
                     budget: &budget,
@@ -1049,7 +1101,7 @@ mod tests {
             let checked = Mutex::new(Vec::new());
             let plan = Plan {
                 md5: Some(engine),
-                width,
+                layout: Layout::FixedWidth(width),
                 reads,
             };
             let open = |end: u64| {
