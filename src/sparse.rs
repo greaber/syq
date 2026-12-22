@@ -302,16 +302,17 @@ impl RangeWriter<'_> {
         Ok(())
     }
 
-    /// APFS can allocate the preceding hole when a write starts at or
-    /// beyond EOF. Release it before attempting any subsequent writes.
-    fn wrote(&mut self) -> io::Result<()> {
+    /// APFS can allocate the preceding hole even if a write at or beyond
+    /// EOF only partly succeeds. Try to release it before returning.
+    fn finish_write(&mut self, result: io::Result<()>) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         if let Some(range) = self.pending.take() {
             if self.old_len.is_some_and(|len| range.end >= len) {
-                punch(self.file, range.start, range.end - range.start)?;
+                // Always attempt the punch, preserving any original write error.
+                return result.and(punch(self.file, range.start, range.end - range.start));
             }
         }
-        Ok(())
+        result
     }
 
     /// Return the bytes filled with writes, excluding allocated or punched gaps.
@@ -353,20 +354,17 @@ impl RangeWriter<'_> {
             .min(end);
         let aligned_end = end - (end % block);
         if aligned_end <= aligned_start {
-            let written = zeros()?;
-            self.wrote()?;
-            return Ok(written);
+            self.finish_write(write_zeros_at(file, offset, len))?;
+            return Ok(len);
         }
         if aligned_start > offset {
-            write_zeros_at(file, offset, aligned_start - offset)?;
-            self.wrote()?;
+            self.finish_write(write_zeros_at(file, offset, aligned_start - offset))?;
         }
         if aligned_start < punch_limit(file)? {
             self.clear(aligned_start, aligned_end)?;
         }
         if end > aligned_end {
-            write_zeros_at(file, aligned_end, end - aligned_end)?;
-            self.wrote()?;
+            self.finish_write(write_zeros_at(file, aligned_end, end - aligned_end))?;
         }
         Ok(len - (aligned_end - aligned_start))
     }
@@ -484,8 +482,8 @@ impl Planned<'_> {
         for request in &self.requests {
             match request {
                 Request::Write(range) => {
-                    write(&self.data[range.clone()], self.offset + range.start as u64)?;
-                    writer.wrote()?;
+                    let result = write(&self.data[range.clone()], self.offset + range.start as u64);
+                    writer.finish_write(result)?;
                     written += range.len() as u64;
                 }
                 Request::Punch(range) => {
@@ -777,6 +775,36 @@ mod tests {
         assert_eq!(&bytes[..4], b"head");
         assert!(bytes[4..first as usize].iter().all(|&b| b == 0));
         assert_eq!(&bytes[first as usize..], data);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_partial_write_failure_releases_the_preceding_gap() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let file = File::create(&path).unwrap();
+        file.write_all_at(b"head", 0).unwrap();
+        let end = 2 << 20;
+        let mut writer = HoleWrite::Punch.writer(&file);
+        writer.gap(4, end - 4).unwrap();
+        let block = block_size(&file).unwrap() as usize;
+        let data = vec![1; block * 2];
+        let error = plan(&file, &data, end, true)
+            .unwrap()
+            .apply_with(&mut writer, |bytes, offset| {
+                file.write_all_at(&bytes[..block], offset)?;
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            })
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        file.sync_all().unwrap();
+        let meta = file.metadata().unwrap();
+        assert_eq!(meta.len(), end + block as u64);
+        assert!(meta.blocks() * 512 < meta.len() / 4);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..4], b"head");
+        assert!(bytes[4..end as usize].iter().all(|&b| b == 0));
+        assert_eq!(&bytes[end as usize..], &data[..block]);
     }
 
     #[cfg(target_os = "macos")]
