@@ -23,7 +23,7 @@
 //!   many it accepts, and these measurements resume once that is as many as
 //!   they had chosen.
 //! - A long request that would hold the copy up goes again (`overdue`), with
-//!   one request fewer in flight.
+//!   one fewer in flight from then on.
 //!
 //! A refused request gives its slot up and waits in line for another, rather
 //! than sleep through a backoff of its own in it. The backoffs of requests
@@ -511,7 +511,9 @@ impl Policy {
         };
         let step = (limit / 8).max(1);
         if let Some(before) = self.reference.filter(|before| before.limit != limit) {
-            let paying = if self.settled && !self.throttled {
+            // Growth may have doubled the limit just before it settled.
+            let doubled = limit > before.limit + before.limit / 2;
+            let paying = if self.settled && !self.throttled && !doubled {
                 GRADUAL_PAYING
             } else {
                 PAYING

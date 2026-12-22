@@ -4,13 +4,13 @@
 //! few of them end up with hardly any share of it, and need seconds for what
 //! the others do in a moment. Each holds a slot meanwhile, and at the end the
 //! copy waits for them alone. So long requests report what they move, and one
-//! that would outlast the rest of the copy by far goes again, on another
-//! connection and with one request fewer in flight.
+//! that would outlast the rest of the copy by far goes again. It waits in line
+//! for that, with one fewer in flight, which also relieves the path.
 //!
 //! A download goes on from about where it was. An upload has to start over, so
-//! it only does if it was slow all along, and what uploads send twice is kept to
-//! an eighth of what the copy has sent. One whose body the connection has taken
-//! is left alone, however long the answer takes: the service may have stored it.
+//! what uploads send twice is kept to an eighth of what the copy has sent. One
+//! whose body the connection has taken is left alone, however long the answer
+//! takes: the service may have stored it.
 use super::{Budget, ControlSamples, InLine, Permit, Status};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_runtime_api::box_error::BoxError;
@@ -151,6 +151,8 @@ struct Moved {
     away: Duration,
     since: Option<Instant>,
     trail: Trail,
+    /// Where it was once its connection had come up to speed.
+    first: Option<Mark>,
     again: bool,
 }
 impl Moved {
@@ -203,6 +205,7 @@ impl Moving {
             now: pace.now,
             total: pace.total,
         };
+        let first = *moved.first.get_or_insert(mark);
         let then = moved.trail.back(mark, span)?;
         if rest == 0 || moved.again {
             return None;
@@ -216,11 +219,13 @@ impl Moving {
             pace.rate
         };
         let end = pace.left / rate;
-        let mut speed = (moved.bytes - then.bytes) as f64 / (took - then.took);
-        if self.upload {
-            // One that was fast before waits for the path, more likely than for
-            // its connection, and has much to lose.
-            speed = speed.max(moved.bytes as f64 / took);
+        let since = |then: Mark| (moved.bytes - then.bytes) as f64 / (took - then.took);
+        let mut speed = since(then);
+        if self.upload && !pace.busy {
+            // The few that are left do not tell how fast the path is by now. If
+            // it got slower, an upload would lose much, unless it was slow all
+            // along.
+            speed = speed.max(since(first));
         }
         let left = rest as f64 / speed.max(1.0);
         (left > OUTLASTS * end + RAMP * pace.round && left > FASTER * next + 0.05).then_some(left)
@@ -469,7 +474,8 @@ impl Permit {
                 if place.accepted {
                     state.answered(false, &place, now);
                 }
-                state.finished(now, place.since, None);
+                // For the time that it took, its bytes count once they are there.
+                state.finished(now, place.since, Some(0));
                 state.refused += 1;
                 place.status = Status::Refused { early: false };
                 place.shared = None;

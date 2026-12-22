@@ -303,34 +303,72 @@ async fn a_download_that_has_all_its_bytes_does_not_go_again() {
     assert!(!attempt.is_overdue());
 }
 
-/// All uploads get slower at once. Those that finished before say nothing about
-/// what another attempt could do now.
+/// Requests that finished before the path got slower say nothing about how fast
+/// another attempt would be now.
 #[tokio::test(start_paused = true)]
-async fn uploads_stay_when_the_path_slows_down_for_all() {
+async fn requests_stay_when_the_path_slows_down_for_all() {
+    for upload in [false, true] {
+        let mut copy = Fixture::new(16, 100_000 * MIB);
+        copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+        for i in 0..16 {
+            let size = [20, 40, 100][usize::from(i >= 6) + usize::from(i >= 13)];
+            copy.send(upload, size * MIB, 20 * MIB).await;
+        }
+        copy.run(1.0).await;
+        for request in copy.requests.drain(..6) {
+            request.attempt.succeeded();
+        }
+        copy.run(0.5).await;
+        // Three have much more left than the others.
+        copy.left.store((7 * 40 + 3 * 100) * MIB, Relaxed);
+        for (i, request) in copy.requests.iter_mut().enumerate() {
+            request.speed = (5 + i as u64 % 2) * MIB;
+        }
+        copy.run(1.5).await;
+        assert!(copy.overdue().is_empty(), "{upload}: {:?}", copy.overdue());
+    }
+}
+
+/// The last uploads do not start over because the path got slower for them.
+#[tokio::test(start_paused = true)]
+async fn the_last_uploads_go_again_only_if_they_were_always_slow() {
     let mut copy = Fixture::new(16, 100_000 * MIB);
     copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
     for i in 0..16 {
-        copy.send(true, if i < 6 { 20 * MIB } else { 64 * MIB }, 20 * MIB)
-            .await;
+        let speed = if i == 0 { 2 * MIB } else { 20 * MIB };
+        copy.send(true, 64 * MIB, speed).await;
     }
-    copy.run(1.0).await;
-    for request in copy.requests.drain(..6) {
-        request.attempt.succeeded();
-    }
-    copy.run(0.5).await;
-    for (i, request) in copy.requests.iter_mut().enumerate() {
-        request.speed = (4 + i as u64 / 3) * MIB;
-    }
-    // Even as the last ones of the copy.
-    for left in [100_000, 640] {
-        copy.left.store(left * MIB, Relaxed);
-        copy.run(2.5).await;
-        assert!(copy.overdue().is_empty(), "{left}: {:?}", copy.overdue());
-    }
-    copy.requests.truncate(2);
-    copy.left.store(128 * MIB, Relaxed);
-    copy.run(1.0).await;
+    copy.run(2.0).await;
     assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
+    copy.requests.truncate(2);
+    copy.left.store(2 * 64 * MIB, Relaxed);
+    copy.requests[1].speed = 2 * MIB;
+    copy.run(4.0).await;
+    assert_eq!(copy.overdue(), [0]);
+}
+
+/// Small files that take most slots are not followed. How fast they are done
+/// says nothing about the few long requests beside them.
+#[tokio::test(start_paused = true)]
+async fn long_requests_among_short_ones_stay() {
+    for upload in [false, true] {
+        let mut copy = Fixture::new(16, 2000 * MIB);
+        for _ in 0..2 {
+            copy.send(upload, 64 * MIB, 5 * MIB).await;
+        }
+        for _ in 0..100 {
+            for _ in 0..14 {
+                let mut short = copy.budget.acquire().await;
+                drop(short.attempt(upload, MIB, 0));
+                short.completed(MIB);
+            }
+            copy.left.fetch_sub(14 * MIB, Relaxed);
+            copy.run(0.05).await;
+        }
+        copy.left.store(2 * 64 * MIB, Relaxed);
+        copy.run(5.0).await;
+        assert!(copy.overdue().is_empty(), "{upload}: {:?}", copy.overdue());
+    }
 }
 
 /// The connection can meet the end of an overdue body before the request does.
@@ -379,7 +417,8 @@ async fn a_request_on_a_slow_path_does_not_go_again_and_again() {
             attempt = last.permit.attempt(false, 64 * MIB, done);
         }
     }
-    assert!((1..=3).contains(&again), "{again}");
+    // In 8 seconds. It waits twice as long before each.
+    assert!((1..=5).contains(&again), "{again}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -412,6 +451,49 @@ async fn one_that_goes_again_leaves_its_slot_and_is_first_in_line() {
     new.await.unwrap();
     // Growth no longer doubles.
     assert!(budget.gradual());
+}
+
+/// Requests on a crowded path take longer, those that go again included. That
+/// must not look like room for more.
+#[tokio::test(start_paused = true)]
+async fn the_time_of_one_that_goes_again_counts() {
+    let mut copy = Fixture::new(16, 1000 * MIB);
+    for _ in 0..16 {
+        copy.send(false, 8 * MIB, MIB).await;
+    }
+    copy.run(2.0).await;
+    let mut slow = copy.requests.remove(3);
+    let again = slow.permit.go_again();
+    let next = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        copy.requests.pop();
+    };
+    futures_util::join!(again, next);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    slow.permit.completed(8 * MIB);
+    drop(slow);
+    let state = copy.budget.state.lock().unwrap();
+    let window = &state.control.as_ref().unwrap().window;
+    // Two seconds each for its attempts, and three for the other request.
+    assert!((window.responses - 6.0).abs() < 0.1, "{}", window.responses);
+    assert_eq!(window.work, 8 * MIB + 3 * super::super::REQUEST_CREDIT);
+}
+
+/// Growth settles once a request is overdue, but the last doubling still has to
+/// pay for itself.
+#[test]
+fn a_doubling_is_judged_as_one_after_growth_has_settled() {
+    let at = |requests: f64, rate: f64| super::super::Sample {
+        in_flight: requests,
+        time: requests / rate,
+        rate,
+    };
+    let mut policy = super::super::Policy::default();
+    assert_eq!(policy.observe(64, 256, at(64.0, 640.0)), 128);
+    policy.settled = true;
+    // A quarter more for twice as many, a few of which went again meanwhile.
+    assert_eq!(policy.observe(125, 256, at(126.0, 800.0)), 125);
+    assert_eq!(policy.observe(122, 256, at(123.0, 800.0)), 80);
 }
 
 /// A wait that is given up, as when the copy fails, leaves the count right.

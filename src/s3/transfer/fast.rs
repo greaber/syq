@@ -899,8 +899,8 @@ impl Engine {
                 }
                 // The next attempt goes on from here. It is none of the retries.
                 Err(e) if e.is::<SlowRead>() && following.is_overdue() => {
-                    output.flush().await?;
                     drop(following);
+                    output.flush().await?;
                     // The rest of a range says nothing about whole ones.
                     sample = None;
                     slot.go_again().await;
