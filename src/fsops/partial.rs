@@ -3541,6 +3541,40 @@ impl FsOps {
         result
     }
 
+    /// Finish an existing in-place update after checking its writes. A
+    /// sparse write can leave a trailing hole beyond EOF. Keep an old
+    /// suffix until now, then trim it before checking hashes or applying
+    /// metadata. Both need the file at its final length.
+    pub(super) fn finish_update_length(
+        &self,
+        target: &RootedTarget,
+        file: &File,
+        current: fs::Metadata,
+        size: u64,
+    ) -> Result<fs::Metadata> {
+        if current.len() == size {
+            return Ok(current);
+        }
+        anyhow::ensure!(
+            current.len() > size || self.sparse,
+            "incomplete in-place write to {}",
+            target.label.display()
+        );
+        // Checking the writes can block. Read the name and link count
+        // together afterwards, immediately before resizing.
+        let named = target.root.metadata(&target.relative)?;
+        anyhow::ensure!(
+            (named.dev, named.ino) == (current.dev(), current.ino())
+                && named.nlink == 1
+                && named.len == current.len(),
+            "destination {} changed during update",
+            target.label.display()
+        );
+        file.set_len(size)
+            .with_context(|| format!("resize confined file {}", target.label.display()))?;
+        Ok(file.metadata()?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finalize_held(
         &mut self,
@@ -3572,29 +3606,8 @@ impl FsOps {
             };
             require_open_target_known(&current, &target.label, condition)?;
             check_written_file(&target.root, Some(current.dev()), &file, &target.label)?;
-            // Only cut an existing file after its ranges and their write
-            // check succeeded. Sparse writes can also leave a trailing hole
-            // beyond EOF. Establish the final length before checking hashes
-            // and applying metadata, both through this same descriptor.
-            if !created && current.len() != held.declared {
-                anyhow::ensure!(
-                    current.len() > held.declared || self.sparse,
-                    "incomplete in-place write to {}",
-                    target.label.display()
-                );
-                // Checking the writes can block. Read the name and link
-                // count together afterwards, immediately before resizing.
-                let named = target.root.metadata(&target.relative)?;
-                anyhow::ensure!(
-                    (named.dev, named.ino) == (current.dev(), current.ino())
-                        && named.nlink == 1
-                        && named.len == current.len(),
-                    "destination {} changed during update",
-                    target.label.display()
-                );
-                file.set_len(held.declared)
-                    .with_context(|| format!("resize confined file {}", target.label.display()))?;
-                current = file.metadata()?;
+            if !created {
+                current = self.finish_update_length(target, &file, current, held.declared)?;
             }
             if let Some(expected) = expected {
                 Self::verify_expected_held(&target.root, &target.relative, &file, expected)?;

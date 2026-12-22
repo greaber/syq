@@ -1287,15 +1287,21 @@ fn inplace_copy_of_a_shrinking_unaligned_file_still_clones() {
         let old_len = 5 << 20;
         write(&t.path("dst/file"), &prng(old_len, 76));
         let size = new.len() as u64;
-        let block = fs::metadata(t.path("src/file")).unwrap().blksize();
+        let block = fs::metadata(t.path("src/file")).unwrap().blksize().max(1);
         let cloned = if update { size - size % block } else { size };
         let probe_len = if update { old_len } else { 0 };
         if cloned == 0 || !clones_file_range(&t.path("dst"), cloned, probe_len) {
             continue;
         }
         let inode = fs::metadata(t.path("dst/file")).unwrap().ino();
-        let out = in_place_copy(&t, update)
-            .env("SYQ_TEST_COPY_LOCAL_FS", "local")
+        let mut command = in_place_copy(&t, update);
+        // ZFS normally uses copy_file_range. Exercise its real selection
+        // for an unaligned shrink, which needs an explicit prefix clone.
+        let mount = syq_rooted::fs_caps::file_system_of(&File::open(&t.0).unwrap()).unwrap();
+        if !update || mount.facts().kind != "zfs" {
+            command.env("SYQ_TEST_COPY_LOCAL_FS", "local");
+        }
+        let out = command
             .env("SYQ_TEST_COPY_LOCAL_CLONES", t.path("clones"))
             .run()
             .unwrap();

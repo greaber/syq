@@ -171,21 +171,25 @@ fn failed_range_copies_leave_unwritten_in_place_updates_intact_for_retry() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_late_write_error_keeps_the_old_tail_until_the_in_place_copy_succeeds() {
-    for path in ["auto", "ranges"] {
+    for (path, len) in [("auto", 140 << 10), ("ranges", 140 << 10), ("blocks", 4096)] {
         let t = Tmp::new();
         let destination = t.path("dst/late-error");
-        write(&t.path("src/late-error"), &vec![2; 140 << 10]);
-        write(&destination, &vec![3; 160 << 10]);
-        let tuning = format!("--performance-tuning=workers=1,copy-path={path}");
-        let mut command = rsync_inplace_command(&t, "local", &[&tuning], &[]);
+        write(&t.path("src/late-error"), &vec![2; len]);
+        write(&destination, &vec![3; len + (20 << 10)]);
+        let args = if path == "ranges" {
+            "--performance-tuning=workers=1,copy-path=ranges"
+        } else {
+            "--resource-limits=workers=1"
+        };
+        let mut command = rsync_inplace_command(&t, path, &[args], &[]);
         let out = command
             .env("SYQ_TEST_FAIL_WRITER_CLOSE", "late-error")
             .run()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{path}: {out:?}");
         let after = read(&destination);
-        assert!(after[..140 << 10] == [2; 140 << 10], "{path}");
-        assert!(after[140 << 10..] == [3; 20 << 10], "{path}");
+        assert!(after[..len] == vec![2; len], "{path}");
+        assert!(after[len..] == [3; 20 << 10], "{path}");
         set_mtime(
             &t.path("src/late-error"),
             fs::metadata(&destination).unwrap().mtime(),
@@ -196,7 +200,7 @@ fn a_late_write_error_keeps_the_old_tail_until_the_in_place_copy_succeeds() {
                 .run()
                 .unwrap(),
         );
-        assert!(read(&destination) == [2; 140 << 10], "{path}");
+        assert!(read(&destination) == vec![2; len], "{path}");
     }
 }
 
