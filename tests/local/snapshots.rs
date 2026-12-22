@@ -768,6 +768,9 @@ fn snapshot_pull_reports_links_copies_and_metadata_repairs_separately() {
         let mode = if path == "dst/repair" { 0o600 } else { 0o644 };
         fs::set_permissions(tree.path(path), fs::Permissions::from_mode(mode)).unwrap();
     }
+    // A quick match lets the planner repair the mode. Make the worker
+    // compare the contents and carry the repair through publication.
+    set_mtime(&tree.path("dst/repair"), TIME - 1);
     let output = ssh_pull_command(&tree, "--link-dest=old")
         .arg("--srcs-in")
         .arg(tree.path("src"))
