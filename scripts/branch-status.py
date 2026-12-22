@@ -171,8 +171,8 @@ def latest_full_run(workflow):
     crowd them out."""
     runs = [run for event in ("schedule", "workflow_dispatch") for run in json_output(
         "gh", "run", "list", "--repo", REPOSITORY, "--workflow", workflow, "--branch", "master",
-        "--event", event, "--limit", "20", "--json", "databaseId,createdAt,status,conclusion",
-        status=2)]
+        "--event", event, "--limit", "20", "--json",
+        "databaseId,attempt,createdAt,status,conclusion", status=2)]
     for run in sorted(runs, key=lambda run: run.get("createdAt") or "", reverse=True):
         if run.get("conclusion") == "success":
             passed = {job.get("name") for job in run_jobs(REPOSITORY, run)

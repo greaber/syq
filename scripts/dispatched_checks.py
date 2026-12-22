@@ -9,6 +9,9 @@ job; its original conclusion remains visible. Used by scripts/branch-status.py,
 scripts/pr-checks.py, and the dispatched-checks commit status on pull requests.
 """
 from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
 
 from tooling import ToolError, json_output, output
 
@@ -35,7 +38,7 @@ def dispatched_runs(repository, workflow, branch=None):
         "gh", "run", "list", "--repo", repository, "--workflow", workflow, "--event",
         "workflow_dispatch", *(["--branch", branch] if branch else []), "--limit",
         str(DISPATCHED_RUNS), "--json",
-        "databaseId,headBranch,headSha,createdAt,status,conclusion,url", status=2)]
+        "databaseId,attempt,headBranch,headSha,createdAt,status,conclusion,url", status=2)]
 
 
 def merged_pull_requests(repository):
@@ -57,8 +60,32 @@ def merged_from_branch(repository, branch):
 
 
 def run_jobs(repository, run):
-    return json_output("gh", "run", "view", str(run.get("databaseId")), "--repo", repository,
-                       "--json", "jobs", status=2).get("jobs") or []
+    """The jobs of a listed run attempt. A finished attempt's jobs never change,
+    so they are read from GitHub once and kept for every checkout; all agents on
+    the account share one hourly request quota."""
+    run_id, attempt = run.get("databaseId"), run.get("attempt")
+    finished = run.get("status") == "completed"
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache",
+                 "syq", "run-jobs", repository, f"{run_id}-{attempt}.json")
+    if finished:
+        try:
+            return json.loads(cache.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+    pages = json_output("gh", "api", f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}"
+                        "/jobs?per_page=100", "--paginate", "--slurp", status=2)
+    jobs = [{"name": job.get("name"), "conclusion": job.get("conclusion"),
+             "databaseId": job.get("id"), "url": job.get("html_url")}
+            for page in pages for job in page["jobs"]]
+    if finished and jobs and all(job["conclusion"] for job in jobs):
+        partial = cache.with_name(f"{cache.name}.{os.getpid()}")
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            partial.write_text(json.dumps(jobs), encoding="utf-8")
+            partial.replace(cache)
+        except OSError:
+            pass  # The cache only saves requests.
+    return jobs
 
 
 def undecided(runs):
