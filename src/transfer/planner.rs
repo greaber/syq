@@ -2432,7 +2432,7 @@ impl Planner<'_> {
             && self.can_replay_plain()
             && self.can_create_siblings()
             && Self::replay_lookup_len(buffered.as_slice()) == buffered.len()
-            && self.independent_siblings(buffered.as_slice())
+            && self.independent_siblings(buffered.as_slice().iter())
         {
             let count = buffered.len().min(Self::MAX_NEW_ROOTS);
             self.apply_new_roots(&mut buffered, count)?;
@@ -2536,10 +2536,10 @@ impl Planner<'_> {
     /// other spellings (including Unicode normalization and short name
     /// aliases) on the ordered path. Bound the failure reply as well as
     /// the request so all the mkdirs can fit in one Apply.
-    fn independent_siblings(&self, group: &[Mapped]) -> bool {
+    fn independent_siblings<'a>(&self, mut group: impl Iterator<Item = &'a Mapped>) -> bool {
         let mut names = std::collections::HashSet::new();
         let mut reply_bytes = 0;
-        group.iter().all(|mapped| {
+        group.all(|mapped| {
             let Some((path, name, _)) = mapped.dirs.first() else {
                 return false;
             };
@@ -2615,7 +2615,7 @@ impl Planner<'_> {
         let Some(BatchStats { dirs, others: None }) = &stats else {
             return self.replay_observed(buffered, count, stats);
         };
-        if !self.can_create_siblings() || !self.independent_siblings(group) {
+        if !self.can_create_siblings() {
             return self.replay_observed(buffered, count, stats);
         }
 
@@ -2627,7 +2627,9 @@ impl Planner<'_> {
         for mapped in group {
             let (part, tail) = rest.split_at(mapped.dirs.len());
             rest = tail;
-            let absent = part.iter().all(Option::is_none);
+            // A standalone file breaks a creation run. Replay it in order
+            // with any ready trees, never as part of a directory creation.
+            let absent = !part.is_empty() && part.iter().all(Option::is_none);
             if !absent
                 && !part.iter().all(|e| {
                     e.as_ref()
@@ -2638,6 +2640,15 @@ impl Planner<'_> {
                 return self.replay_observed(buffered, count, stats);
             }
             missing.push(absent);
+        }
+        // Keep the original mixed replay when there's nothing to combine.
+        // Check for directory aliases across the entire group, even across
+        // intervening files.
+        if (group.iter().any(|m| m.dirs.is_empty())
+            && !missing.windows(2).any(|pair| pair == [true, true]))
+            || !self.independent_siblings(group.iter().filter(|m| !m.dirs.is_empty()))
+        {
+            return self.replay_observed(buffered, count, stats);
         }
         let observed = self.dst.requests_sent();
         for run in missing.chunk_by(|a, b| a == b) {
