@@ -14,7 +14,6 @@ Use completion notifications or bounded readiness checks, and inspect
 summaries before pulling in raw logs.
 
 At a batch boundary, carry only the following into the next fresh context.
-Keep a short task-specific note in the shared `current-plans/` while needed.
 
 - Record the question, comparison commits, worktree, inputs and result so far.
 - For live jobs, include the host, original handle, log and result locations,

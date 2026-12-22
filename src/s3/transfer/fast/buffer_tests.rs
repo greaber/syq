@@ -344,6 +344,9 @@ fn a_low_open_file_limit_fails_only_small_uploads() {
     limits.rlim_cur = limits.rlim_cur.min(64);
     crate::fsops::set_nofile_limits(&limits).unwrap();
     assert!(tuning::small_object_capacity(1024).is_err());
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(1));
+    assert_eq!(engine.local_download_limit(1 << 30, u64::MAX), None);
     let small = || std::iter::repeat_n(1024u64, 100);
     // Downloads of small objects, few or many, a count the user fixed,
     for count in [2, 100] {
@@ -483,6 +486,92 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
             );
         }
     }
+}
+
+#[test]
+fn lone_local_downloads_balance_short_objects_and_keep_both_recovery_layouts() {
+    const MIB: u64 = 1 << 20;
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(1));
+    assert_eq!(engine.balanced_part(64 * MIB), None);
+    assert_eq!(engine.balanced_part(64 * MIB + 1), Some(17 * MIB));
+    assert_eq!(engine.balanced_part(128 * MIB), Some(32 * MIB));
+    assert_eq!(engine.balanced_part(192 * MIB + 1), Some(49 * MIB));
+    assert_eq!(engine.balanced_part(256 * MIB), None);
+    assert_eq!(engine.balanced_part(1024 * MIB), None);
+    assert_eq!(engine.part_size(640_001 * MIB), 65 * MIB);
+    for other in [8, 16, 64] {
+        assert!(engine.reusable_part(128 * MIB, 32 * MIB, other * MIB));
+        assert!(engine.reusable_part(128 * MIB, other * MIB, 32 * MIB));
+    }
+    assert!(!engine.reusable_part(128 * MIB, 32 * MIB, 29 * MIB));
+    let explicit = planning_engine(&["--performance-tuning=s3-part-size=9M"]);
+    assert!(!explicit.reusable_part(128 * MIB, 9 * MIB, 32 * MIB));
+}
+
+#[test]
+fn faster_head_preserves_the_part_size_planned_before_recovery() {
+    let engine = planning_engine(&[]);
+    let size = 1 << 30;
+    engine.tuning.observe_control(Duration::from_millis(5));
+    let planned = engine.part_size(size);
+    engine.tuning.observe_control(Duration::from_millis(1));
+    assert_ne!(planned, engine.part_size(size));
+    assert!(engine.reusable_part(size, planned, 8 << 20));
+    assert!(!engine.reusable_part(size, planned, 64 << 20));
+}
+
+#[test]
+fn local_download_growth_respects_part_settings_and_resource_limits() {
+    crate::raise_nofile();
+    const SIZE: u64 = 1 << 30;
+    for (flags, limit) in [
+        (&[][..], Some(16)),
+        (&["--resource-limits=s3-requests=6"][..], Some(6)),
+        (&["--resource-limits=s3-parts-per-object=7"][..], Some(7)),
+        (&["--performance-tuning=s3-requests=3"][..], None),
+        (&["--resource-limits=s3-parts-per-object=2"][..], None),
+        (&["--performance-tuning=s3-parts-per-object=7"][..], None),
+        (&["--performance-tuning=s3-part-size=64M"][..], None),
+    ] {
+        let engine = planning_engine(flags);
+        engine.object_workers(std::iter::once(SIZE)).unwrap();
+        engine.tuning.observe_control(Duration::from_millis(10));
+        assert_eq!(engine.local_download_limit(SIZE, 256 << 20), None);
+        engine.tuning.observe_control(Duration::from_millis(1));
+        assert_eq!(engine.local_download_limit(SIZE, 128 << 20), None);
+        assert_eq!(engine.local_download_limit(64 << 20, u64::MAX), None);
+        assert_eq!(
+            engine.local_download_limit(SIZE, 256 << 20),
+            limit,
+            "{flags:?}"
+        );
+    }
+    let mut paced = planning_engine(&[]);
+    paced.tuning.observe_control(Duration::from_millis(1));
+    paced.bandwidth = Some(crate::bwlimit::BandwidthLimit::new(1 << 20));
+    assert_eq!(paced.local_download_limit(SIZE, u64::MAX), None);
+}
+
+#[tokio::test]
+async fn local_ranges_need_two_slow_bodies_and_respect_the_ceiling() {
+    let ramp = Arc::new(RangeRamp::new(7));
+    let mut active = Vec::new();
+    for index in 0..4 {
+        active.push(RangeRamp::admit(Some(ramp.clone()), index).await);
+    }
+    let next = RangeRamp::admit(Some(ramp.clone()), 4);
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    ramp.observe(0, Duration::from_millis(49));
+    ramp.observe(1, Duration::from_millis(50));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    ramp.observe(2, Duration::from_millis(70));
+    active.push(next.await);
+    ramp.observe(3, Duration::from_millis(100));
+    assert_eq!(ramp.slots.available_permits(), 2);
+    drop(active);
+    assert_eq!(ramp.slots.available_permits(), 7);
 }
 
 #[test]

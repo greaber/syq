@@ -2220,7 +2220,9 @@ fn serve(
         reply(&mut socket, 404, &[], b"", false);
         return;
     }
-    let size = if fault == "single-swap" {
+    let size = if fault == "prefix-recovery-balanced" {
+        65 << 20
+    } else if fault == "single-swap" {
         // Above the 128 KiB inline single-GET buffer so `.partial` exists while streaming.
         256 * 1024
     } else if fault.starts_with("single")
@@ -3039,6 +3041,66 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
             );
         }
     }
+}
+
+#[test]
+fn s3_multipart_download_keeps_verified_balanced_ranges_on_an_unbalanced_retry() {
+    use std::os::unix::fs::FileExt;
+    let server = Server::start("prefix-recovery-balanced");
+    let temp = crate::test_support::tempdir().unwrap();
+    let dest = temp.path().join("download");
+    std::fs::create_dir(&dest).unwrap();
+    let copy = || {
+        let mut cmd = server.command_with_part_size(temp.path(), 0, false);
+        cmd.args([
+            "--s3-endpoint",
+            &server.address,
+            "--from",
+            "s3://bucket",
+            "--srcs-in",
+            "data",
+            "--integrity-checking=transfer=blake3",
+            "--into",
+            "download",
+            "--resource-limits=s3-requests=1",
+        ]);
+        cmd
+    };
+    // Produce the balanced layout deterministically, independent of LIST
+    // latency. The fixture fails final verification on the first attempt.
+    let first = copy()
+        .arg("--performance-tuning=s3-part-size=17M")
+        .capture_output()
+        .unwrap();
+    assert!(!first.status.success(), "{}", output_text(&first));
+    let (path, mut saved) = recovery_record(temp.path());
+    assert_eq!(saved["part_size"], 17 << 20);
+    assert_eq!(saved["parts"].as_object().unwrap().len(), 4);
+    saved["parts"].as_object_mut().unwrap().remove("1").unwrap();
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let partial = dest.join(
+        Path::new(saved["partial"].as_str().unwrap())
+            .file_name()
+            .unwrap(),
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(partial)
+        .unwrap()
+        .write_all_at(b"damaged", 17 << 20)
+        .unwrap();
+
+    // One request slot disables balancing, so only checkpoint reuse can
+    // give us the same boundaries and just the missing 17 MiB range.
+    server.requests.store(0, Ordering::Relaxed);
+    let retry = copy().capture_output().unwrap();
+    assert!(retry.status.success(), "{}", output_text(&retry));
+    let bytes = std::fs::read(dest.join("file")).unwrap();
+    assert_eq!(bytes.len(), 65 << 20);
+    assert!(bytes.iter().all(|&b| b == b'x'));
+    // Discovery HEAD and LIST, identity HEAD, one GET, final HEAD.
+    assert_eq!(server.requests.load(Ordering::Relaxed), 5);
+    assert!(!path.exists());
 }
 
 /// A download writes only files it created: the partial an earlier run
