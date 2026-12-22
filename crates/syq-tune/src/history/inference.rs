@@ -423,7 +423,7 @@ pub(super) fn starting_count(
         if let Some(mut hint) = pooled.solve(specific, default_start, profile) {
             // Over a network, speed changes for reasons that say nothing about
             // the count.
-            if profile == crate::TransportProfile::Local {
+            if profile == crate::TransportProfile::Local && hint.workers > default_start {
                 hint.speed = (examples.get(&hint.workers))
                     .and_then(|&(run, _)| last_speed(db, run, hint.workers));
             }

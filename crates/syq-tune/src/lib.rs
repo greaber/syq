@@ -1290,8 +1290,8 @@ impl Policy {
         match self.state {
             State::Initial => {
                 // A remembered count can still give way to smaller ones.
-                self.empty_start |=
-                    score == 0.0 && (self.n < self.max || self.remembered.is_some());
+                let may_drop = (self.remembered.as_ref()).is_some_and(|known| self.n > known.usual);
+                self.empty_start |= score == 0.0 && (self.n < self.max || may_drop);
                 if score > 0.0 && !self.begin(Direction::Up, score, congestion) {
                     self.begin(Direction::Down, score, congestion);
                 }
@@ -1873,9 +1873,9 @@ fn activity_rate(last: (u64, u64), now: (u64, u64), seconds: f64) -> Option<f64>
 struct Observations {
     start: Instant,
     last: (u64, u64),
-    /// Where the evidence for the next score begins, and what the last one
-    /// was made of.
-    from: (Instant, (u64, u64)),
+    /// Where every interval of the evidence began, and what the last score was
+    /// made of. A score can leave out the first intervals.
+    begins: Vec<(Instant, (u64, u64))>,
     scored: history::Speed,
     supplied: bool,
     last_rate: Option<f64>,
@@ -1885,12 +1885,10 @@ struct Observations {
 impl Observations {
     fn new(meter: &dyn Meter, gate: &Gate, sched: &dyn WorkSource, active: usize) -> Self {
         meter.reset_congestion();
-        let start = gate.now();
-        let last = meter.take_tuning_sample().0;
         Self {
-            start,
-            last,
-            from: (start, last),
+            start: gate.now(),
+            last: meter.take_tuning_sample().0,
+            begins: Vec::new(),
             scored: history::Speed {
                 bytes: 0.0,
                 files: 0.0,
@@ -1976,12 +1974,13 @@ impl Observations {
                 congestion.as_ref(),
             );
         }
+        self.begins.push((self.start, self.last));
         self.last = now;
         self.start = end;
         self.supplied = supplied;
         if let Some(score) = &score {
             self.last_rate = Some(score.rate);
-            let (start, before) = self.from;
+            let (start, before) = self.begins[self.begins.len() - score.intervals];
             let seconds = end.duration_since(start).as_secs_f64();
             self.scored = history::Speed {
                 bytes: now.0.saturating_sub(before.0) as f64 / seconds,
@@ -1990,7 +1989,7 @@ impl Observations {
             self.evidence.clear();
         }
         if self.evidence.is_empty() {
-            self.from = (end, now);
+            self.begins.clear();
         }
         score.map(|score| (score, congestion))
     }

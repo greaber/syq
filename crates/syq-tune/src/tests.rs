@@ -693,14 +693,20 @@ fn a_score_comes_with_what_arrived_in_its_own_window() {
     let mut trace = trace::Trace::new(None, &policy, SAMPLE);
     let mut observations = Observations::new(&meter, &gate, &sched, 1);
     let mut scores = Vec::new();
-    // Two large files, then many small ones.
-    for (seconds, bytes, files) in [
-        (2, 1 << 30, 1),
-        (4, 2 << 30, 2),
-        (6, (2 << 30) + 1000 * 4096, 1002),
-        (8, (2 << 30) + 2000 * 4096, 2002),
+    // Two large files, then many small ones, and later ever fewer. The last
+    // look comes late, so the first half second is left out.
+    for (milliseconds, bytes, files) in [
+        (2000, 1 << 30, 1),
+        (4000, 2 << 30, 2),
+        (6000, (2 << 30) + 1000 * 4096, 1002),
+        (8000, (2 << 30) + 2000 * 4096, 2002),
+        (8500, (2 << 30) + 3000 * 4096, 3002),
+        (9000, (2 << 30) + 3100 * 4096, 3102),
+        (9500, (2 << 30) + 3200 * 4096, 3202),
+        (10000, (2 << 30) + 3250 * 4096, 3252),
+        (11000, (2 << 30) + 3250 * 4096, 3252),
     ] {
-        *gate.simulated_now.lock().unwrap() = Some(start + Duration::from_secs(seconds));
+        *gate.simulated_now.lock().unwrap() = Some(start + Duration::from_millis(milliseconds));
         *meter.0.lock().unwrap() = (bytes, files);
         if observations
             .measure(&meter, &sched, &gate, &policy, &mut trace, SAMPLE)
@@ -710,7 +716,14 @@ fn a_score_comes_with_what_arrived_in_its_own_window() {
         }
     }
     let half_a_gigabyte = (1 << 29) as f64;
-    assert_eq!(scores, [(half_a_gigabyte, 0.5), (500. * 4096., 500.)]);
+    assert_eq!(
+        scores,
+        [
+            (half_a_gigabyte, 0.5),
+            (500. * 4096., 500.),
+            (100. * 4096., 100.)
+        ]
+    );
 }
 
 #[test]
