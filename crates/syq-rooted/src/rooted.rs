@@ -925,6 +925,21 @@ impl Root {
             .with_context(|| format!("open confined metadata handle {}", path.label()))
     }
 
+    /// `open_metadata`, with `held` keeping the last parent open for the next
+    /// name in the same directory.
+    pub fn open_metadata_held(
+        &self,
+        path: &RelativePath,
+        held: &mut Option<HeldParent>,
+    ) -> Result<File> {
+        if path.is_empty() {
+            return self.open_metadata(path);
+        }
+        let (parent, leaf) = self.hold_parent(path, held)?;
+        open_metadata_at(&parent.directory, &component_cstring(leaf))
+            .with_context(|| format!("open confined metadata handle {}", path.label()))
+    }
+
     // The Linux syscall resolves the parent and opens the leaf under the same
     // no-symlink restrictions, without allocating a temporary parent fd. Keep
     // the descriptor walk for unsupported syscalls and paths it cannot handle
@@ -1715,21 +1730,6 @@ impl Root {
         crate::inode_metadata::default_permissions(&directory)
     }
 
-    /// `inode_metadata::capture_unopened` for the entry at `path`. `held`
-    /// keeps the last parent open for the next name in the same directory.
-    #[cfg(target_os = "linux")]
-    pub fn unopened_inode_metadata(
-        &self,
-        path: &RelativePath,
-        selection: crate::inode_metadata::Selection,
-        seen: &RootMetadata,
-        held: &mut Option<HeldParent>,
-    ) -> Option<crate::inode_metadata::InodeMetadata> {
-        let (parent, leaf) = self.hold_parent(path, held).ok()?;
-        let leaf = component_cstring(leaf);
-        crate::inode_metadata::capture_unopened(&parent.directory, &leaf, selection, seen)
-    }
-
     fn hold_parent<'a, 'p>(
         &self,
         path: &'p RelativePath,
@@ -1741,6 +1741,8 @@ impl Root {
             .as_ref()
             .is_some_and(|parent| parent.root == root && parent.components == parents)
         {
+            // One open parent at a time, whatever the number of threads.
+            *held = None;
             *held = Some(HeldParent {
                 root,
                 components: parents.to_vec(),
@@ -3468,7 +3470,7 @@ impl std::ops::Deref for DirectoryHandle<'_> {
     }
 }
 
-/// A directory `Root::receiver_file_mode` or `Root::unopened_inode_metadata`
+/// A directory `Root::receiver_file_mode` or `Root::open_metadata_held`
 /// keeps open between names, with the permissions its default ACL lets new
 /// entries have, once read.
 pub struct HeldParent {
@@ -3560,17 +3562,7 @@ impl ResolvedParent<'_> {
     }
 
     pub fn open_metadata(&self) -> io::Result<File> {
-        #[cfg(target_os = "linux")]
-        let flags =
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
-        #[cfg(target_os = "macos")]
-        // O_NOFOLLOW would override O_SYMLINK and reject a link on macOS.
-        let flags =
-            libc::O_EVTONLY | libc::O_SYMLINK | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let flags =
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
-        open_at(self.directory.as_raw_fd(), &self.leaf, flags, 0)
+        open_metadata_at(&self.directory, &self.leaf)
     }
 
     pub fn create_directory(&self, mode: u32) -> io::Result<()> {
@@ -4435,6 +4427,21 @@ fn probe_created_owner(directory: &File) -> io::Result<(u64, u32)> {
     }
     note_created_owner(created.dev(), created.uid());
     Ok((created.dev(), created.uid()))
+}
+
+/// Open `leaf` itself, whatever its type, to read its metadata.
+fn open_metadata_at(directory: &File, leaf: &CStr) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    let flags =
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    // O_NOFOLLOW would override O_SYMLINK and reject a link on macOS.
+    let flags =
+        libc::O_EVTONLY | libc::O_SYMLINK | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let flags =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    open_at(directory.as_raw_fd(), leaf, flags, 0)
 }
 
 pub fn metadata_at(parent: RawFd, name: &CStr) -> io::Result<RootMetadata> {

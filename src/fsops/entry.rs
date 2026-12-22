@@ -207,14 +207,12 @@ impl FsOps {
         if !self.inode_preservation.any() {
             return Ok(());
         }
-        let network = match source {
-            Some(source) => self
-                .registered_source_handle(source)?
-                .root
-                .on_network_file_system(),
-            None => self.destination_on_network(),
+        let root_directory = match source {
+            Some(source) => Some(&self.registered_source_handle(source)?.root),
+            None => self.destination_root.as_ref(),
         };
-        let captured = self.capture_in_parallel(entries, PAR_MIN, network, |held, entry| {
+        let readers = Readers::of(root_directory.is_some_and(|root| root.on_network_file_system()));
+        let captured = self.capture_in_parallel(entries, readers, |held, entry| {
             let path = join(root, &entry.path);
             let reference = source.map(|s| s.join(&entry.path)).transpose()?;
             let follow = follow_root && entry.path.is_empty();
@@ -226,30 +224,33 @@ impl FsOps {
         Ok(())
     }
 
-    /// `capture` for each of `items`, on the metadata pool from `minimum`
-    /// items: reading ACLs, extended attributes and birth times waits on the
-    /// filesystem for each file, as the stats before it do. Access times
-    /// alone come from those stats and need no threads. `capture` can keep a
-    /// parent directory open for the next item of its thread's share.
+    /// `capture` for each of `items`, in order. ACLs, extended attributes and
+    /// birth times are read on the metadata pool, as they wait on the
+    /// filesystem for each file. Access times alone come from the stats
+    /// before this. `capture` can keep a parent directory open for the next
+    /// item of its thread's share.
     fn capture_in_parallel<T: Sync>(
         &self,
         items: &[T],
-        minimum: usize,
-        network: bool,
+        readers: Readers,
         capture: impl Fn(&mut Option<HeldParent>, &T) -> Result<CapturedMetadata> + Sync,
     ) -> Vec<Result<CapturedMetadata>> {
         let reads_files = self.inode_preservation.acls
             || self.inode_preservation.xattrs
             || self.inode_preservation.crtimes;
-        let threads = if !reads_files || items.len() < minimum {
-            1
-        } else if network || !crate::inode_metadata::capture_opens_every_entry() {
-            PAR_THREADS
-        } else {
+        let (minimum, threads) = match readers {
+            Readers::ThisThread => (usize::MAX, 1),
             // Threads that open files on local storage mostly wait for the
-            // process's descriptor table. More of them take little less time
-            // and several times the CPU time.
-            8
+            // process's descriptor table: more of them take little less time
+            // and several times the CPU time. Below the minimum, waking the
+            // pool takes longer than the reads.
+            Readers::Local => (256, 8),
+            Readers::Network => (parallel_minimum(true), PAR_THREADS),
+        };
+        let threads = if reads_files && items.len() >= minimum {
+            threads
+        } else {
+            1
         };
         let shares: Vec<_> = items.chunks(items.len().div_ceil(threads).max(1)).collect();
         parallel_map_from(2, &shares, |share| {
@@ -262,12 +263,6 @@ impl FsOps {
         .into_iter()
         .flatten()
         .collect()
-    }
-
-    fn destination_on_network(&self) -> bool {
-        self.destination_root
-            .as_ref()
-            .is_some_and(|root| root.on_network_file_system())
     }
 
     /// The inode metadata this copy preserves of `entry`, found at `path`.
@@ -302,18 +297,7 @@ impl FsOps {
             None
         };
         let file = if let Some((root, relative)) = rooted {
-            #[cfg(target_os = "linux")]
-            if let Some(metadata) = root.unopened_inode_metadata(
-                &relative,
-                self.inode_preservation,
-                &root_metadata_from_entry(entry),
-                held,
-            ) {
-                return Ok(Some(Box::new(metadata)));
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = held;
-            root.open_metadata(&relative)?
+            root.open_metadata_held(&relative, held)?
         } else {
             #[cfg(target_os = "linux")]
             {
@@ -340,27 +324,20 @@ impl FsOps {
     }
 
     /// `entry_metadata` for the entries found at `paths`.
-    fn capture_found(
+    pub(super) fn capture_found(
         &self,
         paths: &[PathBytes],
         sources: Option<&[RegisteredPath]>,
         follow: bool,
-        minimum: usize,
+        readers: Readers,
         entries: &mut [Option<Entry>],
     ) -> Result<()> {
-        let found: Vec<usize> = (0..entries.len())
+        let found: Vec<_> = (0..entries.len())
             .filter(|&index| entries[index].is_some())
             .collect();
-        let network = match sources {
-            Some(sources) => sources.iter().any(|source| {
-                self.registered_source_handle(source)
-                    .is_ok_and(|handle| handle.root.on_network_file_system())
-            }),
-            None => self.destination_on_network(),
-        };
         let captured = {
             let entries = &*entries;
-            self.capture_in_parallel(&found, minimum, network, |held, &index: &usize| {
+            self.capture_in_parallel(&found, readers, |held, &index: &usize| {
                 let entry = entries[index].as_ref().expect("selected above");
                 let source = sources.map(|s| &s[index]);
                 self.entry_metadata(&paths[index], source, follow, entry, held)
@@ -389,46 +366,49 @@ impl FsOps {
             .iter()
             .map(|entry| entry.as_ref().map_or(1, Entry::size_hint))
             .sum::<usize>();
-        if *bytes > LIMIT {
-            return false;
+        let found: Vec<_> = (0..entries.len())
+            .filter(|&index| entries[index].is_some())
+            .collect();
+        if *bytes > LIMIT || found.is_empty() {
+            return *bytes <= LIMIT;
         }
-        let minimum =
-            self.destination_parallel_minimum(paths.len(), paths.iter().map(Vec::as_slice));
+        let readers = self.destination_readers(paths);
         // Threads share the count, so that all of them stop reading once the
-        // reply has outgrown its frame.
+        // reply has outgrown its frame or one of them has failed.
         let used = AtomicUsize::new(*bytes);
         let captured = {
             let entries = &*entries;
-            let all: Vec<_> = (0..entries.len()).collect();
-            self.capture_in_parallel(
-                &all,
-                minimum,
-                self.destination_on_network(),
-                |held, &index: &usize| {
-                    let Some(entry) = &entries[index] else {
-                        return Ok(None);
-                    };
-                    anyhow::ensure!(used.load(Ordering::Relaxed) <= LIMIT, "reply is full");
-                    let metadata = self.entry_metadata(&paths[index], None, false, entry, held)?;
-                    let size = metadata.as_ref().map_or(0, |m| m.size_hint());
-                    used.fetch_add(size, Ordering::Relaxed);
-                    Ok(metadata)
-                },
-            )
+            self.capture_in_parallel(&found, readers, |held, &index: &usize| {
+                anyhow::ensure!(used.load(Ordering::Relaxed) <= LIMIT, "reply is full");
+                let entry = entries[index].as_ref().expect("selected above");
+                let metadata = self.entry_metadata(&paths[index], None, false, entry, held);
+                let size = match &metadata {
+                    Ok(metadata) => metadata.as_ref().map_or(0, |m| m.size_hint()),
+                    Err(_) => LIMIT + 1,
+                };
+                used.fetch_add(size, Ordering::Relaxed);
+                metadata
+            })
         };
         *bytes = used.into_inner();
         if *bytes > LIMIT {
             return false;
         }
-        for (entry, metadata) in entries.iter_mut().zip(captured) {
+        for (index, metadata) in found.into_iter().zip(captured) {
             let Ok(metadata) = metadata else {
                 return false;
             };
-            if let Some(entry) = entry {
-                entry.inode_metadata = metadata;
-            }
+            entries[index]
+                .as_mut()
+                .expect("selected above")
+                .inode_metadata = metadata;
         }
         true
+    }
+
+    fn destination_readers(&mut self, paths: &[PathBytes]) -> Readers {
+        let first: Vec<_> = paths.first().into_iter().map(Vec::as_slice).collect();
+        Readers::of(self.destination_on_network_file_system(&first))
     }
 
     pub(super) fn stat_many_request(
@@ -467,33 +447,35 @@ impl FsOps {
         }
         // As for the stats, sources this thread has just read are captured
         // on it too.
-        let minimum = match sources {
-            Some(_) if read_here => usize::MAX,
-            Some(_) => PAR_MIN,
-            None => self.destination_parallel_minimum(paths.len(), paths.iter().map(Vec::as_slice)),
+        let readers = match sources {
+            Some(_) if read_here => Readers::ThisThread,
+            Some(sources) => Readers::of(sources.iter().any(|source| {
+                self.registered_source_handle(source)
+                    .is_ok_and(|handle| handle.root.on_network_file_system())
+            })),
+            None => self.destination_readers(paths),
         };
-        self.capture_found(paths, sources, follow, minimum, &mut entries)?;
+        self.capture_found(paths, sources, follow, readers, &mut entries)?;
         Ok(entries)
     }
 }
 
-/// What a scan or lookup saw of `entry`, as the filesystem reported it.
-#[cfg(target_os = "linux")]
-fn root_metadata_from_entry(entry: &Entry) -> RootMetadata {
-    RootMetadata {
-        dev: entry.dev,
-        ino: entry.ino,
-        mode: entry.mode,
-        nlink: entry.nlink,
-        len: entry.size,
-        mtime: entry.mtime,
-        mtime_nsec: entry.mtime_nsec,
-        atime: entry.atime,
-        ctime: entry.ctime,
-        ctime_nsec: entry.ctime_nsec,
-        uid: entry.uid,
-        gid: entry.gid,
-        rdev: entry.rdev,
+/// The threads that read a batch's inode metadata.
+#[derive(Clone, Copy)]
+pub(super) enum Readers {
+    /// The caller, which has just read the files themselves.
+    ThisThread,
+    Local,
+    Network,
+}
+
+impl Readers {
+    fn of(network: bool) -> Self {
+        if network {
+            Self::Network
+        } else {
+            Self::Local
+        }
     }
 }
 

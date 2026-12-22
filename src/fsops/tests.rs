@@ -7468,16 +7468,19 @@ fn source_stat_batches_preserve_order_across_sizes() {
 }
 
 /// Reading ACLs and extended attributes takes several calls for each file, so
-/// a batch of them shares the metadata pool wherever a copy asks for it: while
-/// it scans the source, looks up the destination or plans a batch.
+/// a large batch of them shares the metadata pool wherever a copy asks for it:
+/// while it scans the source, looks up the destination or plans a batch.
 #[cfg(target_os = "linux")]
 #[test]
 fn inode_metadata_reads_share_the_pool_in_request_order() {
     let dir = crate::test_support::tempdir().unwrap();
-    let names: Vec<_> = (0..2 * PAR_MIN)
-        .map(|index| format!("f{index:03}").into_bytes())
+    let names: Vec<_> = (0..300)
+        .map(|index| format!("d{}/f{index:03}", index / 100).into_bytes())
         .collect();
     let path = |name: &[u8]| dir.path().join(OsStr::from_bytes(name));
+    for parent in ["d0", "d1", "d2"] {
+        fs::create_dir(dir.path().join(parent)).unwrap();
+    }
     for (index, name) in names.iter().enumerate() {
         fs::write(path(name), b"data").unwrap();
         if index % 3 == 0 {
@@ -7504,10 +7507,11 @@ fn inode_metadata_reads_share_the_pool_in_request_order() {
         xattrs: true,
         ..Default::default()
     };
-    let check = |entries: Vec<Entry>| {
+    let check = |entries: &[Entry]| {
         assert_eq!(entries.len(), names.len());
         for (index, (name, entry)) in names.iter().zip(entries).enumerate() {
-            let attributes = entry.inode_metadata.unwrap().xattrs.unwrap().values;
+            let metadata = entry.inode_metadata.as_ref().unwrap();
+            let attributes = &metadata.xattrs.as_ref().unwrap().values;
             let held = attributes.iter().find(|(name, _)| name == b"user.syq");
             assert_eq!(
                 held.map(|(_, value)| value),
@@ -7530,55 +7534,74 @@ fn inode_metadata_reads_share_the_pool_in_request_order() {
             .map(|name| lstat_entry(name.clone(), &path(name)).unwrap())
             .collect()
     };
-    let mut entries = scanned();
-    let mut scan = || {
-        source
-            .capture_scan_metadata(b"", Some(&selections[0]), false, &mut entries)
-            .unwrap()
+    let scan = |entries: &mut [Entry]| {
+        source.capture_scan_metadata(b"", Some(&selections[0]), false, entries)
     };
-    assert_eq!(pooled(&mut scan), 1);
-    check(entries);
+    let mut entries = scanned();
+    assert_eq!(pooled(&mut || scan(&mut entries).unwrap()), 1);
+    check(&entries);
+    // A small batch takes less time than waking the pool.
+    let mut few = scanned();
+    few.truncate(100);
+    assert_eq!(pooled(&mut || scan(&mut few).unwrap()), 0);
+    assert!(few
+        .iter()
+        .zip(&entries)
+        .all(|(few, all)| few.inode_metadata == all.inode_metadata));
 
     // One batch for the stats, and one for the attributes.
     let mut destination = FsOps::test_destination(dir.path());
     destination.inode_preservation = selection;
-    let paths: Vec<_> = names.iter().map(|name| path_bytes(&path(name))).collect();
     let mut found = Vec::new();
     let mut look_up = || found = destination.stat_many_request(&names, None, false).unwrap();
     assert_eq!(pooled(&mut look_up), 2);
-    check(found.into_iter().flatten().collect());
-    let mut found = Vec::new();
-    let mut plan = || {
-        found = match destination.handle(&Request::PlanBatch {
-            directories: vec![],
-            others: paths.clone(),
-            strict_metadata: false,
-        }) {
-            Response::BatchPlan {
-                others: Some(entries),
-                ..
-            } => entries,
-            other => panic!("unexpected response: {other:?}"),
-        }
-    };
-    assert_eq!(pooled(&mut plan), 2);
-    check(found.into_iter().flatten().collect());
-
-    // A reply without room for the entries alone reads nothing for them.
+    check(&found.into_iter().flatten().collect::<Vec<_>>());
     let mut found = destination.stat_many(&names, false);
-    let mut bytes = crate::proto::METADATA_BATCH_BYTES - 1;
-    let mut full = || assert!(!destination.capture_plan_entries(&names, &mut found, &mut bytes));
-    assert_eq!(pooled(&mut full), 0);
+    let mut bytes = 0;
+    let mut plan = || assert!(destination.capture_plan_entries(&names, &mut found, &mut bytes));
+    assert_eq!(pooled(&mut plan), 1);
+    let found: Vec<_> = found.into_iter().flatten().collect();
+    check(&found);
+    assert_eq!(bytes, found.iter().map(Entry::size_hint).sum::<usize>());
+
+    // A reply without room for the entries alone reads nothing for them, and
+    // one that the attributes overfill is refused.
+    let room = destination
+        .stat_many(&names, false)
+        .iter()
+        .flatten()
+        .map(Entry::size_hint)
+        .sum::<usize>();
+    let limit = crate::proto::METADATA_BATCH_BYTES;
+    for (mut bytes, batches) in [(limit - 1, 0), (limit - room - 1000, 1)] {
+        let mut found = destination.stat_many(&names, false);
+        let mut full =
+            || assert!(!destination.capture_plan_entries(&names, &mut found, &mut bytes));
+        assert_eq!(pooled(&mut full), batches);
+    }
+    // A batch of new files has nothing to read.
+    let absent: Vec<_> = names
+        .iter()
+        .map(|name| [name, b"-new".as_slice()].concat())
+        .collect();
+    let mut found = vec![None; absent.len()];
+    let mut new = || assert!(destination.capture_plan_entries(&absent, &mut found, &mut 0));
+    assert_eq!(pooled(&mut new), 0);
 
     // Whichever thread fails first, the error names the first file.
     let mut entries = scanned();
-    for index in [50, 10] {
+    let mut found = destination.stat_many(&names, false);
+    for index in [250, 110] {
         fs::remove_file(path(&names[index])).unwrap();
     }
-    let error = source
-        .capture_scan_metadata(b"", Some(&selections[0]), false, &mut entries)
+    let error = format!("{:#}", scan(&mut entries).unwrap_err());
+    assert!(error.contains("f110"), "{error}");
+    let readers = Readers::Local;
+    let error = destination
+        .capture_found(&names, None, false, readers, &mut found)
         .unwrap_err();
-    assert!(format!("{error:#}").contains("f010"), "{error:#}");
+    assert!(format!("{error:#}").contains("f110"), "{error:#}");
+    assert!(!destination.capture_plan_entries(&names, &mut found, &mut 0));
 }
 
 #[test]
