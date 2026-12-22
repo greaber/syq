@@ -173,7 +173,7 @@ pub(super) fn run(
         .with_transport(profile);
         if let Some(hint) = &hint {
             let fresh = Policy::new(default, MIN, limit).with_transport(profile);
-            policy = policy.remembering(hint.workers, hint.rate, fresh);
+            policy = policy.remembering(hint, fresh);
         }
         run_with_interval(
             policy,
@@ -185,7 +185,8 @@ pub(super) fn run(
         );
         if let Some(writer) = &copy.recorder {
             writer.finish_learning(&key, &local, &local, true);
-            writer.complete(true, serde_json::json!({}));
+            let (bytes, files) = (copy.bytes(), copy.files());
+            writer.complete(true, serde_json::json!({"bytes": bytes, "files": files}));
         }
     } else {
         copy.set_active(initial);

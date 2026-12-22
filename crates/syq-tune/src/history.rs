@@ -166,8 +166,10 @@ pub struct Hint {
     pub workers: usize,
     pub matched: String,
     pub refine: bool,
-    /// The speed a copy last reached with this count.
+    /// The speed a copy last reached with this count, and the average size of
+    /// its files.
     pub rate: f64,
+    pub file_size: Option<f64>,
 }
 
 fn day() -> i64 {

@@ -152,6 +152,7 @@ impl PooledInference {
             matched: if specific { "filesystems" } else { "route" }.into(),
             refine,
             rate,
+            file_size: None,
         })
     }
 }
@@ -392,11 +393,24 @@ pub(super) fn starting_count(
                 }
             }
         }
-        if let Some(hint) = pooled.solve(specific, default_start, profile) {
+        if let Some(mut hint) = pooled.solve(specific, default_start, profile) {
+            hint.file_size = file_size(db, hint.run);
             return Ok(Some(hint));
         }
     }
     Ok(None)
+}
+
+/// The average size of the files a run copied, if its summary says so.
+fn file_size(db: &Connection, run: i64) -> Option<f64> {
+    let summary: String = db
+        .query_row("SELECT summary FROM runs WHERE id=?1", [run], |row| {
+            row.get(0)
+        })
+        .ok()?;
+    let summary: Value = serde_json::from_str(&summary).ok()?;
+    let files = summary["files"].as_f64().filter(|files| *files > 0.0)?;
+    Some(summary["bytes"].as_f64()? / files)
 }
 
 /// Run facts for diagnostics, plus the same bounded tail that startup
@@ -1312,6 +1326,54 @@ mod tests {
                 .workers,
             16
         );
+    }
+
+    #[test]
+    fn a_hint_has_the_last_speed_at_its_count_and_the_size_of_the_files() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite");
+        let key = super::super::tests::key("a");
+        let visits = |rate: f64| {
+            [
+                (8, 0.5 * rate),
+                (16, 0.9 * rate),
+                (8, 0.5 * rate),
+                (16, rate),
+            ]
+        };
+        let writer = record(&path, &key, None, true, &visits(200.0));
+        // What follows the last whole measurement at a count is ignored.
+        let run = super::super::tests::recorder(&path);
+        run.context(&key);
+        run.event("start", json!({"automatic":true}));
+        run.event("learning_context", context()["data"].clone());
+        for (n, rate) in visits(20.0) {
+            for _ in 0..2 {
+                run.event("observation", observation(n, rate, true)["data"].clone());
+            }
+        }
+        run.event("observation", observation(16, 1.0, false)["data"].clone());
+        run.complete(true, json!({}));
+        let hint = || {
+            let hint = writer
+                .starting_count(&key, false, 1, crate::TransportProfile::Local)
+                .unwrap();
+            (hint.run, hint.workers, hint.rate, hint.file_size)
+        };
+        assert_eq!(hint(), (2, 16, 20.0, None));
+        let db = Connection::open(&path).unwrap();
+        for (summary, size) in [
+            (json!({"bytes":6000,"files":3}), Some(2000.0)),
+            (json!({"bytes":6000,"files":0}), None),
+            (json!({"files":3}), None),
+        ] {
+            db.execute(
+                "UPDATE runs SET summary=?1 WHERE id=2",
+                [summary.to_string()],
+            )
+            .unwrap();
+            assert_eq!(hint(), (2, 16, 20.0, size));
+        }
     }
 
     #[test]

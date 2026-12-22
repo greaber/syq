@@ -515,13 +515,33 @@ fn local_discovery_can_find_a_much_smaller_optimum() {
     assert_eq!((p.settled(), p.n), (4, 4));
 }
 
-/// A local copy that starts from 128 workers, with which an earlier one
-/// reached a speed of 1000. Without that it would start with 32.
+/// What a copy of 4 KiB files taught, which reached a speed of 1000.
+fn taught(workers: usize) -> history::Hint {
+    history::Hint {
+        run: 1,
+        workers,
+        matched: "filesystems".into(),
+        refine: false,
+        rate: 1000.,
+        file_size: Some(4096.),
+    }
+}
+
+/// A local copy that starts from 128 workers because of that copy. Without it,
+/// it would start from 32.
 fn remembering(start: Policy) -> Policy {
     let fresh = Policy::new(32, MIN, 256).with_transport(TransportProfile::Local);
     start
         .with_transport(TransportProfile::Local)
-        .remembering(128, 1000., fresh)
+        .remembering(&taught(128), fresh)
+}
+
+/// Pass on a score as the driver does, reached with files of some size.
+fn score(p: &mut Policy, rate: f64, file_size: u64) {
+    p.activated();
+    if !p.doubts_remembered(rate, (100 * file_size, 100)) {
+        p.observe(rate);
+    }
 }
 
 #[test]
@@ -531,17 +551,17 @@ fn a_count_remembered_from_much_faster_storage_is_dropped() {
         // Nothing arrived yet, which says nothing. Nor is one measurement
         // enough, but it puts off trying even more workers.
         for rate in [0., 200.] {
-            measure(&mut p, rate);
+            score(&mut p, rate, 4096);
             assert_eq!(p.n, 128);
         }
-        measure(&mut p, 249.);
-        assert_eq!((p.active(), p.peak, p.settled()), (32, 128, 32));
+        score(&mut p, 249., 4096);
+        assert_eq!((p.active(), p.n, p.peak, p.settled()), (128, 32, 128, 32));
         // From here on it searches as a copy without a history does.
         for (rate, next) in [(500., 64), (300., 16), (700., 8)] {
-            measure(&mut p, rate);
+            score(&mut p, rate, 4096);
             assert_eq!(p.n, next);
         }
-        assert_eq!(p.history, [128, 32, 64, 16, 8]);
+        assert_eq!(p.history, [128, 32, 64, 16]);
     }
 }
 
@@ -551,25 +571,51 @@ fn a_remembered_count_is_kept_unless_it_is_clearly_outdated() {
     for slow_start in [false, true] {
         let mut p = remembering(Policy::new(128, MIN, 256));
         if slow_start {
-            measure(&mut p, 100.);
+            score(&mut p, 100., 4096);
             assert_eq!(p.n, 128);
         }
-        measure(&mut p, 251.);
+        score(&mut p, 251., 4096);
         assert_eq!(p.n, 256);
         // Later speeds are the policy's business.
-        measure(&mut p, 100.);
+        score(&mut p, 100., 4096);
         assert_eq!(p.settled(), 128);
     }
     // With fewer workers than remembered, being slower proves nothing.
     let mut p = remembering(Policy::new(64, MIN, 256));
-    measure(&mut p, 100.);
+    score(&mut p, 100., 4096);
     assert_eq!(p.n, 128);
     // Nor is there anything to gain from starting over with more of them.
     let fresh = Policy::new(32, MIN, 256);
-    let mut p = Policy::new(16, MIN, 256).remembering(16, 1000., fresh);
-    measure(&mut p, 100.);
-    assert_eq!(p.n, 32);
-    assert_eq!(p.settled(), 16);
+    let mut p = Policy::new(16, MIN, 256).remembering(&taught(16), fresh);
+    score(&mut p, 100., 4096);
+    assert_eq!((p.n, p.settled()), (32, 16));
+}
+
+#[test]
+fn files_of_another_size_do_not_make_a_remembered_count_look_outdated() {
+    let credit = FILE_CREDIT as f64;
+    let score_of = |per_second: f64, size: u64| per_second * (size as f64 + credit);
+    // 400 files a second then, and as many files or bytes a second now.
+    for (then, now) in [(2 << 20, 32 << 10), (32 << 10, 2 << 20), (4096, 1 << 30)] {
+        let hint = history::Hint {
+            rate: score_of(400., then),
+            file_size: Some(then as f64),
+            ..taught(128)
+        };
+        let equally_fast = 400. * (then as f64 / now as f64).min(1.);
+        for (files_a_second, kept) in [(equally_fast, true), (equally_fast * 0.2, false)] {
+            let fresh = Policy::new(32, MIN, 256);
+            let mut p = Policy::new(128, MIN, 256).remembering(&hint, fresh);
+            for _ in 0..2 {
+                score(&mut p, score_of(files_a_second, now), now);
+            }
+            assert_eq!(p.settled() == 32, !kept, "{then} then, {now} now");
+        }
+    }
+    // Large files can go on for long before the first is complete.
+    let mut p = remembering(Policy::new(128, MIN, 256));
+    let rate = 1000. * 4096. / (4096. + credit);
+    assert!(!p.doubts_remembered(rate, (1 << 30, 0)));
 }
 
 #[test]

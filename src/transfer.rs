@@ -4349,9 +4349,8 @@ fn run_transfer(
     };
     let tuner: Mutex<Option<std::thread::JoinHandle<tune::Policy>>> = Mutex::new(None);
     let reserved_ssh_update = std::cell::Cell::new(false);
-    // The count an earlier copy taught, and the speed it reached with it. Over
-    // a network the speed changes for reasons that say nothing about the count.
-    let remembered = std::cell::Cell::new(None);
+    // What an earlier copy taught, for the tuner that `spawn_workers` starts.
+    let remembered = std::cell::OnceCell::new();
     let spawn_workers = |initial: usize,
                          refine_start: Option<usize>,
                          profile: tune::TransportProfile| {
@@ -4385,14 +4384,14 @@ fn run_transfer(
                 tune::Policy::new(n0, tune::MIN, maximum_workers)
             }
             .with_transport(profile);
+            // Over a network the speed changes for reasons that say nothing
+            // about the count.
             let policy = match remembered.get() {
-                Some((workers, rate)) if profile == tune::TransportProfile::Local => policy
-                    .remembering(
-                        workers,
-                        rate,
-                        tune::Policy::new(profile.default_start(), tune::MIN, maximum_workers)
-                            .with_transport(profile),
-                    ),
+                Some(hint) if profile == tune::TransportProfile::Local => policy.remembering(
+                    hint,
+                    tune::Policy::new(profile.default_start(), tune::MIN, maximum_workers)
+                        .with_transport(profile),
+                ),
                 _ => policy,
             };
             *tuner.lock().unwrap() = std::thread::Builder::new()
@@ -5711,7 +5710,7 @@ fn run_transfer(
                 .flatten();
             if let Some(hint) = &hint {
                 learned_start.set(true);
-                remembered.set(Some((hint.workers, hint.rate)));
+                remembered.get_or_init(|| hint.clone());
                 args.transfer.connections = hint.workers.min(maximum_workers);
             }
             gate.set_active(args.transfer.connections);

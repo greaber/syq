@@ -663,8 +663,21 @@ pub struct Policy {
 struct Remembered {
     workers: usize,
     rate: f64,
+    file_size: f64,
     doubted: bool,
     otherwise: Box<Policy>,
+}
+
+impl Remembered {
+    /// The score to expect from storage as fast as it was. A score counts
+    /// bytes and a credit for every file, so files of another size change it.
+    /// Such storage still manages as many files a second, or as many bytes.
+    fn expected(&self, file_size: f64) -> f64 {
+        let credit = FILE_CREDIT as f64;
+        let as_many_files = (file_size + credit) / (self.file_size + credit);
+        let as_many_bytes = (1.0 + credit / file_size) / (1.0 + credit / self.file_size);
+        self.rate * as_many_files.min(as_many_bytes)
+    }
 }
 
 impl Policy {
@@ -707,50 +720,53 @@ impl Policy {
         }
     }
 
-    /// The starting count comes from a copy that reached `rate` with it. If
-    /// this one falls far short, go on as `otherwise`, which knows nothing.
-    pub fn remembering(mut self, workers: usize, rate: f64, otherwise: Policy) -> Self {
-        self.remembered = Some(Remembered {
-            workers,
-            rate,
+    /// The starting count comes from an earlier copy. If this one is far slower
+    /// with it, go on as `otherwise`, which knows nothing of that copy.
+    pub fn remembering(mut self, hint: &history::Hint, otherwise: Policy) -> Self {
+        self.remembered = hint.file_size.map(|file_size| Remembered {
+            workers: hint.workers,
+            rate: hint.rate,
+            file_size,
             doubted: false,
             otherwise: Box::new(otherwise),
         });
         self
     }
 
-    /// Whether to put off trying other counts, because the remembered one is
-    /// far slower than it was. If a second measurement confirms that, start
-    /// over: trials would begin far above the right count for slower storage,
-    /// where each has to wait for the requests of the one before.
-    fn doubt_remembered(&mut self, score: f64) -> bool {
+    /// Whether the first scores at a remembered count are too low to go on
+    /// from there. The second such score starts the search over, because trials
+    /// would begin far above the right count for slower storage, where each has
+    /// to wait for the requests of the one before.
+    fn doubts_remembered(&mut self, score: f64, (bytes, files): (u64, u64)) -> bool {
         // With fewer workers than remembered, being slower proves nothing.
+        let initial = matches!(self.state, State::Initial) && score > 0.0;
         let Some(remembered) = self
             .remembered
-            .take_if(|known| self.active >= known.workers)
+            .take_if(|known| initial && self.active >= known.workers)
         else {
             return false;
         };
-        if score >= remembered.rate * OUTDATED || self.active <= remembered.otherwise.n {
+        let expected = remembered.expected(bytes as f64 / files as f64);
+        if score >= expected * OUTDATED || self.active <= remembered.otherwise.n {
             return false;
         }
-        if !remembered.doubted {
+        if remembered.doubted {
+            *self = Self {
+                active: self.active,
+                peak: self.peak,
+                tick: self.tick,
+                wall_clock: self.wall_clock,
+                due: [self.tick + PROBE_EVERY; 2],
+                history: std::mem::take(&mut self.history),
+                ..*remembered.otherwise
+            };
+        } else {
             // Many workers may still be busy with their first files.
             self.remembered = Some(Remembered {
                 doubted: true,
                 ..remembered
             });
-            return true;
         }
-        *self = Self {
-            active: self.active,
-            peak: self.peak,
-            tick: self.tick,
-            wall_clock: self.wall_clock,
-            due: [self.tick + PROBE_EVERY; 2],
-            history: std::mem::take(&mut self.history),
-            ..*remembered.otherwise
-        };
         true
     }
 
@@ -1274,9 +1290,6 @@ impl Policy {
         match self.state {
             State::Initial => {
                 self.empty_start |= score == 0.0 && self.n < self.max;
-                if score > 0.0 && self.doubt_remembered(score) {
-                    return self.n;
-                }
                 if score > 0.0 && !self.begin(Direction::Up, score, congestion) {
                     self.begin(Direction::Down, score, congestion);
                 }
@@ -2187,7 +2200,16 @@ pub fn run_with_interval<S: WorkSource>(
             &mut trace,
             sample,
         ) {
-            if active == policy.n {
+            if active == policy.n && policy.doubts_remembered(score.rate, observations.last) {
+                trace.transition(
+                    &policy,
+                    if policy.n == active {
+                        "remembered_count_doubted"
+                    } else {
+                        "remembered_count_dropped"
+                    },
+                );
+            } else if active == policy.n {
                 short_ssh_probe = policy.ssh_discovery
                     && matches!(policy.state, State::Initial)
                     && score.seconds < sample.as_secs_f64();

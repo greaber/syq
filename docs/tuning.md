@@ -129,9 +129,10 @@ Filesystem listings have no tuning keys.
 
 Syq can use [tuning history](#inspect-tuning-history) from similar
 filesystem copies to choose a starting worker count. It usually keeps
-adjusting during the copy. If a copy on the same machine starts at less
-than a quarter of the speed that count reached before, syq looks for a new
-count as if it had no history.
+adjusting during the copy. History can make a copy on the same machine
+start with more workers than usual. If that copy then turns out far slower
+than the earlier one, with less than a quarter of its files and of its
+bytes per second, syq drops the count and looks for a new one.
 
 When syq reserves two shares for a single SSH update, it leaves that copy
 out of future recommendations. It keeps both workers active on downloads

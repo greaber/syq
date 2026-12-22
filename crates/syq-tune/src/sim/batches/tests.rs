@@ -293,4 +293,13 @@ fn a_history_helps_while_it_fits_and_costs_little_once_it_does_not() {
     assert!(time < 1. && workers <= 32, "{time} with {workers}");
     let (time, workers) = after(&[&fast, &crowded], &fast);
     assert!(time < 1.5, "{time} with {workers}");
+    // A score counts bytes too, but smaller files are not slower storage.
+    let [large, small] = [2 << 20, 32 << 10].map(|size| Spec {
+        sizes: vec![size],
+        read_slots: 128,
+        read_bps: 2 << 30,
+        ..fast.clone()
+    });
+    let (time, workers) = after(&[&large], &small);
+    assert!(time < 0.8 && workers == 128, "{time} with {workers}");
 }
