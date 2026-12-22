@@ -853,36 +853,27 @@ impl NamedSources {
         })
     }
 
-    /// Whether `source` is still to be taken, as with these patterns.
-    pub fn holds(&self, source: &RegisteredPath, ignore: &[String]) -> bool {
-        self.ignore == ignore && self.sources.iter().any(|(held, _)| held == source)
+    /// Whether the scan of `source` with these patterns is next.
+    pub fn is_next(&self, source: &RegisteredPath, ignore: &[String]) -> bool {
+        let next = self.sources.front();
+        self.ignore == ignore && next.is_some_and(|(next, _)| next == source)
     }
 
-    /// Scan `source`, which these hold. Those before it are not needed.
-    pub fn scan(
+    /// Give what the next source holds.
+    pub fn scan_next(
         &mut self,
-        source: &RegisteredPath,
         sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
         upcoming: Option<Upcoming<'_>>,
         warn: &mut dyn FnMut(ScanWarning),
     ) -> Result<u64> {
-        while let Some((held, entry)) = self.sources.pop_front() {
-            let taken = held == *source;
-            let is_directory = |entry: &Entry| entry.kind == crate::proto::Kind::Dir;
-            let scans = self.scans.as_mut();
-            let scans = scans.filter(|_| entry.as_ref().is_ok_and(is_directory));
-            match scans {
-                Some(scans) if taken => {
-                    return scans.receive(Some(entry?), sink, upcoming, &mut |_| Ok(()), warn)
-                }
-                Some(scans) => {
-                    scans.receive(None, &mut |_| Ok(()), None, &mut |_| Ok(()), &mut |_| ())?;
-                }
-                None if taken => return sink(vec![entry?]).map(|()| 0),
-                None => {}
+        let (_, entry) = self.sources.pop_front().context("no source is left")?;
+        let entry = entry?;
+        match &mut self.scans {
+            Some(scans) if entry.kind == crate::proto::Kind::Dir => {
+                scans.receive(Some(entry), sink, upcoming, &mut |_| Ok(()), warn)
             }
+            _ => sink(vec![entry]).map(|()| 0),
         }
-        anyhow::bail!("a source to scan was not looked up")
     }
 }
 
@@ -1693,8 +1684,7 @@ mod tests {
         }
     }
 
-    /// Named sources give what a scan of each by itself does, also when some
-    /// of them are passed over.
+    /// Named sources give what a scan of each by itself does.
     #[test]
     fn named_sources_are_scanned_like_each_by_itself() {
         let temp = crate::test_support::tempdir().unwrap();
@@ -1708,7 +1698,7 @@ mod tests {
         }
         for index in 0..30 {
             create(format!("large/{:04}-in/file", 40 * index));
-            for name in ["first", "passed", "last"] {
+            for name in ["first", "last"] {
                 create(format!("{name}/{index}/in/{name}"));
                 create(format!("{name}/{index}/left.tmp"));
             }
@@ -1716,7 +1706,7 @@ mod tests {
         create("file".into());
         create("gone".into());
         std::os::unix::fs::symlink("file", temp.path().join("link")).unwrap();
-        let names = ["first", "large", "file", "passed", "gone", "link", "last"];
+        let names = ["first", "large", "file", "gone", "link", "last"];
         let paths = names.map(|name| temp.path().join(name));
         let paths: Vec<&Path> = paths.iter().map(|path| path.as_path()).collect();
         let (ops, sources, _session) = crate::fsops::registered_source_worker(&paths);
@@ -1736,11 +1726,8 @@ mod tests {
             let named = sources.iter().map(|source| (source.clone(), root(source)));
             let mut named = NamedSources::look_up(named.collect(), &ignore, batches).unwrap();
             for (name, source) in names.iter().zip(&sources) {
-                if *name == "passed" {
-                    continue;
-                }
-                assert!(named.holds(source, &ignore));
-                assert!(!named.holds(source, &["other".to_owned()]));
+                assert!(named.is_next(source, &ignore));
+                assert!(!named.is_next(source, &["other".to_owned()]));
                 let run = |scan: &mut dyn FnMut(Sink<'_>) -> Result<u64>| {
                     let mut paths = Vec::new();
                     let left_out = scan(&mut |batch| {
@@ -1750,7 +1737,7 @@ mod tests {
                     (paths, left_out.map_err(|error| format!("{error:#}")))
                 };
                 let mut warn = |warning: ScanWarning| panic!("{warning}");
-                let found = run(&mut |sink| named.scan(source, sink, None, &mut warn));
+                let found = run(&mut |sink| named.scan_next(sink, None, &mut warn));
                 let alone = run(&mut |sink| {
                     let root = root(source);
                     scan_descriptor_ahead(
@@ -1775,7 +1762,7 @@ mod tests {
                     !ignore.is_empty() && name.ends_with("st")
                 );
             }
-            assert!(sources.iter().all(|source| !named.holds(source, &ignore)));
+            assert!(!sources.iter().any(|source| named.is_next(source, &ignore)));
         }
         // Whoever gives up on them does not wait for all to be read.
         let named = sources.iter().map(|source| (source.clone(), root(source)));

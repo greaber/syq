@@ -261,7 +261,8 @@ pub trait Conn: Send {
         Ok(())
     }
     /// Start the scans of these registered sources of this machine. The
-    /// caller scans most of them next, in order, with the same patterns.
+    /// caller scans all of them, in order, with the same patterns, and may scan
+    /// others in between.
     fn queue_named_scans(
         &mut self,
         _sources: Vec<RegisteredPath>,

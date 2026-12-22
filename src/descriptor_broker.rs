@@ -767,13 +767,13 @@ impl DescriptorSessionSlot {
         if let Some((budget, _)) = self.bandwidth.lock().unwrap().take() {
             budget.close();
         }
-        self.sources.clear();
         let session = self
             .session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         drop(session);
+        self.sources.clear();
     }
 
     pub(crate) fn is_closed(&self) -> bool {

@@ -2477,7 +2477,13 @@ fn selected_stream_source(
             })
         }
     };
-    let candidates = crate::fsops::look_up_each(&paths, |supplied| candidate(supplied));
+    let candidates: Vec<_> = match probe {
+        SourceProbe::Filesystem => {
+            crate::fsops::look_up_scoped(&paths, |supplied| candidate(supplied))
+        }
+        // This asks nothing of the filesystem.
+        _ => paths.iter().map(|supplied| candidate(supplied)).collect(),
+    };
     for (supplied, candidate) in paths.iter().zip(candidates) {
         if candidate.is_some() {
             anyhow::ensure!(

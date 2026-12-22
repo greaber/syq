@@ -6235,8 +6235,14 @@ fn run_transfer(
     {
         if source_index >= queued_until && srcs.len() > 1 && !src.is_remote() {
             queued_until = srcs.len().min(source_index + MAX_NAMED_SCANS);
-            let sources = &roots[source_index..queued_until];
-            let sources = sources.iter().map(|root| root.selection.clone());
+            // Nothing in a source that the rules leave out is to be read. A
+            // directory is registered without a leaf.
+            let sources = (source_index..queued_until)
+                .filter(|&i| {
+                    let (source, directory) = (&srcs[i], roots[i].expected_leaf.is_none());
+                    !st.filter_excludes(&source.path, source.copies_contents(), directory)
+                })
+                .map(|i| roots[i].selection.clone());
             st.set_scan_batches(&mut *src_ctl);
             if let Err(error) = src_ctl.queue_named_scans(sources.collect(), &opts.ignore) {
                 scan_err = Some(error);

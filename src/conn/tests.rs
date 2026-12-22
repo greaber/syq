@@ -3281,14 +3281,17 @@ fn queued_named_sources_are_scanned_as_they_were_found() {
     assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 1)]);
     // It has been taken, so another scan finds what is there now.
     assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 7)]);
-    // Other patterns take a scan of their own.
-    conn.queue_named_scans(queued(), &[]).unwrap();
+    // Other patterns, and a source that is not next, take a scan of their own.
+    // The queued ones stay.
+    conn.queue_named_scans(vec![sources[1].clone()], &[])
+        .unwrap();
     std::fs::write(paths[1], b"again").unwrap();
     assert_eq!(
         scan(&mut conn, &sources[1], &["x".into()]),
         [(Vec::new(), 5)]
     );
-    assert!(conn.named.is_none());
+    assert_eq!(scan(&mut conn, &sources[2], &[]), [(Vec::new(), 1)]);
+    assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 7)]);
     // A scan that failed leaves nothing to the next.
     conn.queue_named_scans(queued(), &[]).unwrap();
     let failed = conn.scan(

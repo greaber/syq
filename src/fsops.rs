@@ -727,8 +727,9 @@ pub struct FsOps {
     destination_path_access: TemporaryDirectorySearchAccess,
     descriptor_session: DescriptorSessionSlot,
     source_roots: SourceRoots,
-    /// Even a few sources may be looked up on the metadata pool. A helper
-    /// leaves its threads to transfer workers.
+    /// Even a few sources may be looked up on the metadata pool, and opened
+    /// there. A helper leaves its threads to transfer workers, each of which
+    /// can be a process of its own.
     pub(crate) shares_lookups: bool,
     destination_root: Option<Arc<Root>>,
     destination_prefix: Option<PathBytes>,
@@ -829,12 +830,14 @@ struct SourceRootHandle {
 type SourceRoots = Arc<HashMap<RegisteredRootId, SourceRootHandle>>;
 
 /// The sources of one copy, which the first connection of this process to
-/// need them opens and checks for the others.
+/// need them opens and checks for the others, with a ticket of their session
+/// and whether that is another process's.
 #[derive(Default)]
-pub(crate) struct SharedSources(Mutex<Option<(DescriptorTicket, SourceRoots)>>);
+pub(crate) struct SharedSources(Mutex<Option<(DescriptorTicket, bool, SourceRoots)>>);
 
 impl SharedSources {
-    /// Leave the sources to the connections that have them.
+    /// Leave the sources to the connections that have them. This waits for one
+    /// that is opening them.
     pub(crate) fn clear(&self) {
         let mut shared = self.0.lock().unwrap_or_else(|e| e.into_inner());
         shared.take();
@@ -2077,16 +2080,20 @@ impl FsOps {
                 tickets.push(ticket);
             }
         }
-        // Others wait, since they need the same. A closed session shares
-        // nothing, so that no connection opened later gets its sources.
+        // Others wait, since they need the same. Once its own session is
+        // closed, a process shares nothing. Until then it also shares what it
+        // claimed from another process's, which its connections hold anyway,
+        // but only with those that may claim from there.
         let shared = self.descriptor_session.sources.clone();
         let mut shared = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((ticket, roots)) = &*shared {
+        let shares = !self.descriptor_session.is_closed();
+        if let Some((ticket, foreign, roots)) = shared.as_ref().filter(|_| shares) {
             let serves = |source: &RegisteredSourceRoot| {
                 let handle = roots.get(&source.selection.root());
                 handle.is_some_and(|handle| handle.serves(source))
             };
-            if ticket.same_session(endpoint_ticket)
+            if *foreign == claim_foreign_session
+                && ticket.same_session(endpoint_ticket)
                 && roots.len() == sources.len()
                 && sources.iter().all(serves)
             {
@@ -2117,7 +2124,8 @@ impl FsOps {
             };
             claimed.push((source, directory, object));
         }
-        let opened = look_up_each(claimed, |(source, directory, object)| {
+        type Claimed<'a> = (&'a RegisteredSourceRoot, File, Option<File>);
+        let open = |(source, directory, object): Claimed<'_>| {
             let root = Arc::new(Root::from_directory(directory)?);
             let leaf_object = match (object, &source.expected_leaf) {
                 (Some(object), Some(expected)) => {
@@ -2164,9 +2172,17 @@ impl FsOps {
                 expected_leaf: source.expected_leaf.clone(),
             };
             Ok((source.selection.root(), handle))
-        });
+        };
+        let opened: Vec<Result<_>> = if self.shares_lookups || claim_foreign_session {
+            look_up_each(claimed, open)
+        } else {
+            claimed.into_iter().map(open).collect()
+        };
         let roots: SourceRoots = Arc::new(opened.into_iter().collect::<Result<_>>()?);
-        *shared = Some((endpoint_ticket.clone(), roots.clone()));
+        *shared = shares.then(|| {
+            let ticket = endpoint_ticket.clone();
+            (ticket, claim_foreign_session, roots.clone())
+        });
         self.source_roots = roots;
         Ok(())
     }
@@ -3900,6 +3916,19 @@ pub(crate) fn look_up_each<T: Send, R: Send>(
 }
 
 const LOOKUP_SHARE: Duration = Duration::from_micros(200);
+
+/// The same on threads that end before this returns, for what runs before a
+/// process changes its environment (`Parallelism::Scoped`).
+pub(crate) fn look_up_scoped<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let started = Instant::now();
+    let (mut results, rest) = map_until(
+        |done, left| starts_pool(Duration::ZERO, started.elapsed(), done, left),
+        items,
+        &f,
+    );
+    results.extend(scoped_chunks(rest, |chunk| chunk.iter().map(&f).collect()));
+    results
+}
 
 /// Split creations so that each runs after the Mkdir of its parent in the
 /// same request. Otherwise a child resolving its missing parent would create

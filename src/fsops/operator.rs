@@ -394,70 +394,15 @@ fn identity(metadata: &fs::Metadata) -> Identity {
 /// Compares exact source directories with effective destination directories
 /// beneath one retained operator selection. Each destination spelling is
 /// walked once, and each source's ancestors at most once, however many pairs
-/// are compared, and a walk up ends at the first directory that one before
-/// came through; the identities those walks gather decide every relation. A
+/// are compared; the identities those walks gather decide every relation. A
 /// source's descriptor stays open while it is compared, so device/inode reuse
-/// cannot turn a comparison into pathname authority.
+/// cannot turn a comparison into pathname authority. No walk uses what another
+/// found above a directory: a second mount gives the same one other parents.
 pub(super) struct DirectoryAncestry<'a> {
     selection: &'a OperatorDirectorySelection,
     access: &'a mut TemporaryDirectorySearchAccess,
     destinations: Vec<EffectiveDirectory>,
     by_suffix: HashMap<PathBytes, usize>,
-    parents: Parents,
-}
-
-/// The parent of each directory that a walk up came through before it reached
-/// the root, which is its own parent.
-#[derive(Default)]
-struct Parents(Mutex<HashMap<Identity, Identity>>);
-
-impl Parents {
-    /// Identities from `parent`, the opened parent of the directory `child`,
-    /// up to the root, and the error that stopped the walk below the root.
-    fn walk_up(
-        &self,
-        mut parent: Result<File>,
-        child: Identity,
-    ) -> (Vec<Identity>, Option<anyhow::Error>) {
-        let mut identities = Vec::new();
-        let mut last = child;
-        loop {
-            let step = parent
-                .context("walk effective destination ancestry")
-                .and_then(|parent| {
-                    let metadata = parent
-                        .metadata()
-                        .context("inspect effective destination parent")?;
-                    Ok((parent, identity(&metadata)))
-                });
-            let (directory, found) = match step {
-                Err(error) => return (identities, Some(error)),
-                Ok(step) => step,
-            };
-            if found == last {
-                break;
-            }
-            identities.push(found);
-            let known = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if known.contains_key(&found) {
-                let mut at = found;
-                while let Some(&next) = known.get(&at).filter(|&&next| next != at) {
-                    identities.push(next);
-                    at = next;
-                }
-                break;
-            }
-            drop(known);
-            last = found;
-            parent = open_operator_directory_at(&directory, b"..");
-        }
-        // Should one have moved and appear twice, its last parent counts, so
-        // that every way through these ends.
-        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        known.extend(identities.windows(2).map(|pair| (pair[0], pair[1])));
-        known.extend(identities.last().map(|&root| (root, root)));
-        (identities, None)
-    }
 }
 
 /// The walk from the selection through one suffix, then up to the root.
@@ -482,7 +427,6 @@ impl EffectiveDirectory {
     fn walk(
         selection: &OperatorDirectorySelection,
         suffix: &[u8],
-        parents: &Parents,
         open: &mut dyn FnMut(&File, &[u8]) -> Result<File>,
     ) -> Result<Self> {
         if suffix.starts_with(b"/") {
@@ -555,7 +499,7 @@ impl EffectiveDirectory {
         } else {
             open(&directory, b"..")
         };
-        let (ancestors, error) = parents.walk_up(parent, reached);
+        let (ancestors, error) = ancestors_from(parent, reached);
         let mut chain = Vec::with_capacity(ancestors.len() + 1);
         chain.push(reached);
         chain.extend(ancestors);
@@ -623,11 +567,11 @@ impl AncestrySource {
     }
 
     /// Walked once, on first need. Source permissions are never changed.
-    fn ancestors(&mut self, parents: &Parents) -> &mut SourceAncestors {
+    fn ancestors(&mut self) -> &mut SourceAncestors {
         let (directory, identity) = (&self.directory, self.identity);
         self.ancestors.get_or_insert_with(|| {
             let (identities, error) =
-                parents.walk_up(open_operator_directory_at(directory, b".."), identity);
+                ancestors_from(open_operator_directory_at(directory, b".."), identity);
             let end = match error {
                 None => AncestorsEnd::Root,
                 Some(error) if error_is_kind(&error, io::ErrorKind::PermissionDenied) => {
@@ -641,8 +585,8 @@ impl AncestrySource {
 
     /// How a destination not on the source's ancestry relates to it once the
     /// walk up from the source has passed every ancestor it could reach.
-    fn beyond_ancestors(&mut self, parents: &Parents) -> Result<DirectoryRelation> {
-        match &mut self.ancestors(parents).end {
+    fn beyond_ancestors(&mut self) -> Result<DirectoryRelation> {
+        match &mut self.ancestors().end {
             AncestorsEnd::Root => Ok(DirectoryRelation::Separate),
             AncestorsEnd::Unsearchable => Ok(DirectoryRelation::SourceUnsearchable),
             AncestorsEnd::Failed(error) => Err(error
@@ -663,6 +607,34 @@ impl AncestrySource {
     }
 }
 
+/// Identities from `parent`, the opened parent of the directory `child`, up to
+/// the root, and the error that stopped the walk below the root.
+fn ancestors_from(
+    mut parent: Result<File>,
+    mut child: Identity,
+) -> (Vec<Identity>, Option<anyhow::Error>) {
+    let mut identities = Vec::new();
+    loop {
+        let step = parent
+            .context("walk effective destination ancestry")
+            .and_then(|parent| {
+                let metadata = parent
+                    .metadata()
+                    .context("inspect effective destination parent")?;
+                Ok((parent, identity(&metadata)))
+            });
+        match step {
+            Err(error) => return (identities, Some(error)),
+            Ok((_, found)) if found == child => return (identities, None),
+            Ok((directory, found)) => {
+                identities.push(found);
+                child = found;
+                parent = open_operator_directory_at(&directory, b"..");
+            }
+        }
+    }
+}
+
 impl<'a> DirectoryAncestry<'a> {
     pub(super) fn new(
         selection: &'a OperatorDirectorySelection,
@@ -673,7 +645,6 @@ impl<'a> DirectoryAncestry<'a> {
             access,
             destinations: Vec::new(),
             by_suffix: HashMap::new(),
-            parents: Parents::default(),
         }
     }
 
@@ -691,11 +662,11 @@ impl<'a> DirectoryAncestry<'a> {
             .collect();
         new.sort_unstable();
         new.dedup();
-        let (selection, parents) = (self.selection, &self.parents);
+        let selection = self.selection;
         let found = look_up_each(&new, |suffix| {
             let mut open =
                 |directory: &File, name: &[u8]| open_operator_directory_at(directory, name);
-            EffectiveDirectory::walk(selection, suffix, parents, &mut open)
+            EffectiveDirectory::walk(selection, suffix, &mut open)
         });
         for (suffix, found) in new.into_iter().zip(found) {
             if let Some(found) = found.ok().filter(|found| found.finished) {
@@ -704,11 +675,10 @@ impl<'a> DirectoryAncestry<'a> {
         }
         // Without one that exists, no source can lie beneath it.
         let walks_up = self.destinations.iter().any(|found| found.exists);
-        let parents = &self.parents;
         look_up_each(sources, |(directory, is_directory)| {
             let mut source = AncestrySource::new(directory, is_directory)?;
             if walks_up {
-                source.ancestors(parents);
+                source.ancestors();
             }
             Ok(source)
         })
@@ -765,7 +735,7 @@ impl<'a> DirectoryAncestry<'a> {
             return Ok(destination);
         }
         let mut open = |directory: &File, name: &[u8]| self.access.open(directory, name);
-        let found = EffectiveDirectory::walk(self.selection, suffix, &self.parents, &mut open)?;
+        let found = EffectiveDirectory::walk(self.selection, suffix, &mut open)?;
         Ok(self.keep(suffix, found))
     }
 
@@ -783,14 +753,10 @@ impl<'a> DirectoryAncestry<'a> {
             return Err(directory.failure());
         } else if !directory.exists {
             DirectoryRelation::Separate
-        } else if source
-            .ancestors(&self.parents)
-            .identities
-            .contains(&directory.chain[0])
-        {
+        } else if source.ancestors().identities.contains(&directory.chain[0]) {
             DirectoryRelation::Ancestor
         } else {
-            source.beyond_ancestors(&self.parents)?
+            source.beyond_ancestors()?
         };
         Ok(source.as_seen(relation))
     }

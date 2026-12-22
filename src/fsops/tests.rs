@@ -1967,6 +1967,12 @@ fn shared_ancestry_matches_masters_pairwise_check() {
     let _bind = BindMount::new(&root.join("src"), &bound);
     let mounted = _bind.is_some();
     suffixes.extend(["a/bound", "a/bound/x", "a/bound/x/new"]);
+    // One can also be named by its second place, whose parents are others.
+    sources.push((bound.clone(), true));
+    if mounted {
+        sources.push((bound.join("x"), true));
+        sources.push((bound.join("x/y"), true));
+    }
 
     let session = DescriptorSessionSlot::default();
     let tickets: Vec<_> = sources
@@ -2107,47 +2113,6 @@ fn shared_ancestry_matches_masters_pairwise_check() {
         "compared {compared} sources; other device: {}; bind mount: {mounted}",
         other_device.is_some()
     );
-}
-
-/// A walk up ends where one before came through, so siblings take few lookups
-/// however deep they are.
-#[test]
-fn comparing_siblings_takes_few_lookups() {
-    let temp = crate::test_support::tempdir().unwrap();
-    let deep = temp.path().join("a/b/c/d/e/f/g/h");
-    let session = DescriptorSessionSlot::default();
-    let count = 150;
-    let mut checks = Vec::new();
-    for index in 0..count {
-        let name = format!("{index:03}");
-        for side in ["src", "dst"] {
-            fs::create_dir_all(deep.join(side).join(&name)).unwrap();
-        }
-        let source = File::open(deep.join("src").join(&name)).unwrap();
-        checks.push(DirectoryAncestryCheck {
-            source_root: session.register(source).unwrap(),
-            source_is_directory: true,
-            suffixes: vec![Vec::new(), name.into_bytes()],
-        });
-    }
-    let mut ops = FsOps::new();
-    let path = deep.join("dst");
-    ops.check_operator_directory(
-        path.as_os_str().as_bytes(),
-        false,
-        OperatorSymlinkPolicy::Refuse,
-        false,
-    )
-    .unwrap();
-    let before = crate::rooted::operator_directory_lookups_for_test();
-    let relations = ops.check_operator_directory_ancestry(&checks, &[], None);
-    let lookups = crate::rooted::operator_directory_lookups_for_test() - before;
-    for found in relations.unwrap() {
-        assert_eq!(found.relations, [DirectoryRelation::Separate; 2]);
-    }
-    // The parent of each source, and each destination with its parent.
-    let depth = path.components().count() as u64;
-    assert!(lookups <= 3 * count + 2 * depth, "{lookups}");
 }
 
 #[test]
@@ -6855,6 +6820,39 @@ fn destination_worker_claims_copy_sources_from_the_foreign_session() {
     );
 }
 
+/// What a receiver claimed for one copy worker serves the others, but no
+/// connection that may only have sources of the receiver's own session, and
+/// nobody once that session is closed.
+#[cfg(target_os = "linux")]
+#[test]
+fn foreign_sources_are_shared_among_copy_workers_only() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let source_session = DescriptorSessionSlot::default();
+    let mut source_control = FsOps::with_descriptor_session(source_session.clone());
+    let request = crate::test_support::register_source_roots(&[temporary.path()], 1);
+    let Response::SourceRootsRegistered(roots) = source_control.handle(&request) else {
+        panic!("the source was not registered");
+    };
+    let session = DescriptorSessionSlot::default();
+    let root = File::open(temporary.path()).unwrap();
+    session.register(root).unwrap();
+    let connect = || {
+        let mut worker = FsOps::with_descriptor_session(session.clone());
+        worker.destination_root = Some(Arc::new(Root::open(temporary.path()).unwrap()));
+        worker.initialize_copy_sources(&roots).map(|()| worker)
+    };
+    let [first, second] = [(); 2].map(|()| connect().unwrap().source_roots);
+    assert!(Arc::ptr_eq(&first, &second));
+    let mut reader = FsOps::with_descriptor_session(session.clone());
+    assert!(reader.initialize_sources(&roots).is_err());
+    session.close();
+    let late = connect().unwrap().source_roots;
+    assert!(!Arc::ptr_eq(&first, &late));
+    assert!(session.sources.0.lock().unwrap().is_none());
+    source_session.close();
+    assert!(connect().is_err());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn copy_worker_claims_every_named_source_over_one_broker_connection() {
@@ -7612,9 +7610,16 @@ fn a_slow_batch_goes_from_the_calling_thread_to_the_pool() {
         assert!(status.success(), "cold metadata pool subprocess failed");
         return;
     }
-    assert!(METADATA_POOL.get().is_none());
     let items: Vec<usize> = (0..100).collect();
     let caller = std::thread::current().id();
+    // Without the pool, threads of its own take over from the caller.
+    let found = look_up_scoped(&items, |&item| {
+        std::thread::sleep(POOL_START / 6);
+        (item, std::thread::current().id())
+    });
+    assert!(found.iter().map(|(item, _)| item).eq(&items));
+    assert!((1..=2).contains(&found.iter().filter(|(_, thread)| *thread == caller).count()));
+    assert!(METADATA_POOL.get().is_none());
     let found = look_up_from(PAR_MIN, &items, |&item| {
         std::thread::sleep(POOL_START / 6);
         (item, std::thread::current().id())

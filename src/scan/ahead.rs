@@ -16,7 +16,7 @@ use crate::sys::MODE_DIRECTORY;
 use anyhow::Result;
 use ignore::gitignore::Gitignore;
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::ops::Range;
@@ -322,16 +322,19 @@ impl Reading {
         Ok(Arc::new(file))
     }
 
+    /// Whether any start is on network storage. Those on one device are asked
+    /// about once.
     fn starts_on_network(&self) -> bool {
-        // The others are mostly next to it.
-        let (root, base) = &self.bases[0];
-        if base.is_empty() {
-            return root.on_network_file_system();
-        }
-        let start = RelativePath::new(base).and_then(|path| root.open_directory(&path));
-        start.is_ok_and(|start| {
-            let device = start.metadata().map_or(0, |metadata| metadata.dev());
-            crate::fsops::on_network_file_system(&start, device)
+        let mut devices = HashSet::new();
+        self.bases.iter().any(|(root, base)| {
+            if base.is_empty() {
+                return devices.insert(root.identity().dev) && root.on_network_file_system();
+            }
+            let start = RelativePath::new(base).and_then(|path| root.open_directory(&path));
+            start.is_ok_and(|start| {
+                let device = start.metadata().map_or(0, |metadata| metadata.dev());
+                devices.insert(device) && crate::fsops::on_network_file_system(&start, device)
+            })
         })
     }
 
@@ -2119,6 +2122,33 @@ mod tests {
                 assert!(reader.entries(&directory).is_empty());
             }
             assert_eq!(reader.ahead.lock().most_threads, most);
+        }
+    }
+
+    /// So it does if only a later start is there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn any_start_on_network_storage_counts() {
+        let here = crate::test_support::tempdir().unwrap();
+        let Ok(other) = tempfile::Builder::new().tempdir_in("/dev/shm") else {
+            return;
+        };
+        let device = |path: &Path| fs::metadata(path).unwrap().dev();
+        if device(here.path()) == device(other.path()) {
+            return;
+        }
+        let base = |path: &Path| (Arc::new(Root::open(path).unwrap()), Vec::new());
+        for network in [None, Some(here.path()), Some(other.path())] {
+            let bases = [here.path(), here.path(), other.path(), other.path()].map(base);
+            let on_it = |root: &Root| Some(root.identity().dev) == network.map(device);
+            for (root, _) in bases.iter().filter(|(root, _)| on_it(root)) {
+                root.assume_network_file_system_for_test();
+            }
+            let reading = Reading {
+                bases: bases.into(),
+                ..reading(here.path())
+            };
+            assert_eq!(reading.starts_on_network(), network.is_some());
         }
     }
 

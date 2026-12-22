@@ -55,15 +55,14 @@ impl LocalConn {
             sink(batch)
         };
         if let Some(source) = source.filter(|_| !report_ignored) {
-            let named = self.named.take_if(|named| named.holds(source, ignore));
+            let named = self.named.take_if(|named| named.is_next(source, ignore));
             if let Some(mut named) = named {
                 // After a failure, others are scanned by themselves.
-                let left_out = named.scan(source, &mut capture, upcoming, warn)?;
+                let left_out = named.scan_next(&mut capture, upcoming, warn)?;
                 self.named = Some(named);
                 return Ok(left_out);
             }
         }
-        self.named = None;
         if let Some(source) = self.ops.source_scan_root(source)? {
             return crate::scan::scan_descriptor_ahead(
                 source.root,
