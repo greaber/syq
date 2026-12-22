@@ -16,7 +16,6 @@ use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
         connection::{CaptureSmithyConnection, ConnectionMetadata},
-        connector_metadata::ConnectorMetadata,
         dns::{ResolveDns, ResolveDnsError},
         http::{
             HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
@@ -73,9 +72,6 @@ impl HttpClient for Transport {
         _: &RuntimeComponents,
     ) -> SharedHttpConnector {
         SharedHttpConnector::new(self.clone())
-    }
-    fn connector_metadata(&self) -> Option<ConnectorMetadata> {
-        Some(ConnectorMetadata::new("hyper", Some("1.x".into())))
     }
 }
 impl HttpConnector for Transport {

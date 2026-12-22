@@ -142,8 +142,11 @@ async fn a_connection_that_is_given_up_is_not_used_again() {
         }
     };
     // A connection may still be on its way back when the next request starts.
-    let mut last = send(false).await;
-    while std::mem::replace(&mut last, send(false).await) != last {}
+    let mut taken = vec![send(false).await];
+    while !taken.windows(2).any(|pair| pair[0] == pair[1]) {
+        assert!(taken.len() < 100, "none was used again: {taken:?}");
+        taken.push(send(false).await);
+    }
     let bad = send(true).await;
     for _ in 0..10 {
         assert_ne!(send(false).await, bad);

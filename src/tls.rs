@@ -1,5 +1,6 @@
 //! HTTPS trust for release downloads and S3, as the system has it.
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rustls::{crypto::aws_lc_rs::default_provider, ClientConfig, RootCertStore};
 use rustls_native_certs::CertificateResult;
 use std::sync::{Arc, LazyLock};
@@ -53,6 +54,21 @@ static CLIENT: LazyLock<ClientConfig> = LazyLock::new(|| {
 /// The configuration of a client that trusts the system's certificates.
 pub(crate) fn client_config() -> ClientConfig {
     CLIENT.clone()
+}
+
+/// The system's certificates for a client that takes them as PEM. It would
+/// panic over one that rustls cannot read.
+pub(crate) fn pem() -> String {
+    let mut readable = RootCertStore::empty();
+    ROOTS
+        .certs
+        .iter()
+        .filter(|cert| readable.add((*cert).clone()).is_ok())
+        .map(|cert| {
+            let cert = STANDARD.encode(cert);
+            format!("-----BEGIN CERTIFICATE-----\n{cert}\n-----END CERTIFICATE-----\n")
+        })
+        .collect()
 }
 
 pub(crate) fn config_builder() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {

@@ -7,6 +7,11 @@ use aws_sdk_s3::{
     config::{retry::RetryConfig, timeout::TimeoutConfig, Region, RequestChecksumCalculation},
     Client,
 };
+use aws_smithy_http_client::{
+    proxy::ProxyConfig,
+    tls::{self, rustls_provider::CryptoMode, TlsContext, TrustStore},
+    ConnectorBuilder,
+};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
@@ -20,8 +25,7 @@ use aws_smithy_runtime_api::{
             Intercept,
         },
         retries::classifiers::{ClassifyRetry, RetryAction, RetryClassifierPriority},
-        runtime_components::{RuntimeComponents, RuntimeComponentsBuilder},
-        runtime_plugin::RuntimePlugin,
+        runtime_components::RuntimeComponents,
     },
 };
 use aws_smithy_types::config_bag::ConfigBag;
@@ -648,18 +652,26 @@ async fn local_config(options: &Options) -> Result<aws_types::SdkConfig> {
     Ok(loader.load().await)
 }
 
-/// The SDK's own client, for services that hand out credentials. It follows the
-/// proxy settings in the environment. Making it loads the system's certificates
-/// once more, which can take long, so that waits until a credential needs it.
+/// The SDK's own client, for services that hand out credentials or name the
+/// region. Unlike the one for S3, it follows the proxy settings in the
+/// environment. It is made once it is needed, with the same certificates, since
+/// some systems take long to load them.
 fn sdk_http_client() -> SharedHttpClient {
     static CLIENT: std::sync::LazyLock<SharedHttpClient> = std::sync::LazyLock::new(|| {
-        let version = aws_config::BehaviorVersion::latest();
-        aws_smithy_runtime::client::defaults::default_http_client_plugin_v2(version)
-            .and_then(|plugin| {
-                let components = RuntimeComponentsBuilder::new("syq");
-                plugin.runtime_components(&components).http_client()
-            })
-            .expect("the SDK has a default HTTP client")
+        let trusted = TrustStore::empty().with_pem_certificate(crate::tls::pem());
+        let context = TlsContext::builder().with_trust_store(trusted).build();
+        let context = context.expect("nothing else is set");
+        aws_smithy_http_client::Builder::new().build_with_connector_fn(
+            move |settings, components| {
+                let mut connector = ConnectorBuilder::default()
+                    .tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc))
+                    .tls_context(context.clone())
+                    .proxy_config(ProxyConfig::from_env());
+                connector.set_connector_settings(settings.cloned());
+                connector.set_sleep_impl(components.and_then(|components| components.sleep_impl()));
+                connector.build()
+            },
+        )
     });
     http_client_fn(|settings, components| CLIENT.http_connector(settings, components))
 }

@@ -205,18 +205,30 @@ fn s3_upload_and_download_share_system_trust() {
 /// The client for credentials and the one for S3 share the certificates. On
 /// some systems it takes long to load them, and a pipe gives them only once.
 #[test]
-fn s3_loads_the_certificates_once() {
+fn credentials_and_s3_load_the_certificates_once() {
     use std::io::Write as _;
     let temp = test_support::tempdir().unwrap();
     let server = Server::start("127.0.0.1");
     std::fs::write(temp.path().join("source"), b"data").unwrap();
+    let service = temp.path().join("service");
+    std::fs::create_dir(&service).unwrap();
+    std::fs::write(
+        service.join("keys"),
+        r#"{"AccessKeyId": "test", "SecretAccessKey": "test", "Token": "test", "Expiration": "2100-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let service = Server::serving("127.0.0.1", service);
     let mut child = server
         .command(temp.path(), Path::new("/dev/stdin"))
-        .env("AWS_ACCESS_KEY_ID", "test")
-        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
         .env_remove("AWS_SESSION_TOKEN")
         .env_remove("AWS_PROFILE")
         .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            format!("{}/keys", service.url()),
+        )
         .env("AWS_CONFIG_FILE", temp.path().join("no-config"))
         .env(
             "AWS_SHARED_CREDENTIALS_FILE",
@@ -231,7 +243,9 @@ fn s3_loads_the_certificates_once() {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(server.ca.as_bytes()).unwrap();
+    // Some systems have certificates that rustls cannot read.
+    let unreadable = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+    write!(stdin, "{unreadable}\n{}{}", server.ca, service.ca).unwrap();
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
