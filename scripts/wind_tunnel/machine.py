@@ -35,7 +35,8 @@ WORK = ROOT / "target/wind-tunnel"
 KERNEL = "6.18.70"
 KERNEL_SHA256 = "92226180b2aebb92a50e71842f84d94d032ac5bbca38adbb9fd975ddeba4c31c"
 KERNEL_URL = f"https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-{KERNEL}.tar.xz"
-# Real seconds one virtual machine may take before it is stopped.
+# Seconds one virtual machine may take before it is stopped, or real copies
+# beyond the limits they have themselves.
 PATIENCE = 600
 
 
@@ -319,10 +320,11 @@ class Tunnel:
                                            stderr=console, stdin=subprocess.DEVNULL,
                                            start_new_session=True)
                 self.processes.add(process)
+            patience = PATIENCE + self.real * sum(case["limit_s"] for case in cases)
             try:
-                process.wait(PATIENCE)
+                process.wait(patience)
             except subprocess.TimeoutExpired:
-                pass
+                return {"error": f"no result within {patience} s"}
             finally:
                 self._stop(process)
             lines = []
