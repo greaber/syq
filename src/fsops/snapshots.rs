@@ -163,15 +163,14 @@ impl FsOps {
         path: &[u8],
         remove_partials: bool,
     ) -> Result<Response> {
-        let pending = self
-            .snapshot_link
-            .take()
-            .context("no snapshot link prepared")?;
         let target = self.destination_mutation_target(path)?;
-        anyhow::ensure!(
-            target.location() == pending.target.location(),
-            "prepared snapshot target changed"
-        );
+        let location = target.location();
+        let index = self
+            .snapshot_links
+            .iter()
+            .position(|link| link.target.location() == location)
+            .context("no snapshot link prepared for this target")?;
+        let pending = self.snapshot_links.swap_remove(index);
         // Whatever stops the link, the file is copied instead.
         let unused = |raised: u8| {
             notice(pending.passed_over | raised);
@@ -226,12 +225,35 @@ impl FsOps {
         Err(error)
     }
 
-    pub(super) fn try_snapshot(&mut self, path: &[u8], plan: &SnapshotPlan) -> Result<Response> {
+    pub(super) fn try_snapshot(
+        &mut self,
+        path: &[u8],
+        plan: &SnapshotPlan,
+        ahead: bool,
+    ) -> Result<Response> {
         let snapshots = SNAPSHOTS
             .get()
             .context("snapshot lookup requires a configured local receiver")?;
         let target = self.destination_mutation_target(path)?;
-        self.snapshot_link = None;
+        if ahead {
+            // A miss goes through the small-file writer only if there is
+            // nothing to resume or clean up. An unknown scan proves nothing.
+            if self.descriptor_session.partials.contains(&target) != Some(false)
+                || self.snapshot_links.len() >= FD_CACHE_MAX
+                || self
+                    .snapshot_links
+                    .iter()
+                    .any(|link| link.target.location() == target.location())
+            {
+                return Ok(Response::Snapshot(SnapshotReply::TryAlone));
+            }
+            // Charge the held files to this connection's existing descriptor
+            // cache. No range reads or writes interleave with a group.
+            while self.fds.len() + self.snapshot_links.len() >= FD_CACHE_MAX {
+                let victim = self.fd_order.remove(0);
+                self.fds.remove(&victim);
+            }
+        }
         let lookup = snapshot_path(snapshots, &target, &plan.lookup);
         // Notices for directories passed over, raised only if no later one
         // gives the link.
@@ -243,7 +265,15 @@ impl FsOps {
             if self.owned.is_none() {
                 match self.match_snapshot(root, &target, &mut file, plan, &mut passed_over) {
                     Ok(Some(Candidate::Link(checked))) => {
-                        self.snapshot_link = Some(Box::new(PendingLink {
+                        // Linking one name changes ctime and the link count
+                        // of every other name of this inode. Probe those
+                        // names afresh after publication, keeping both checks.
+                        if self.snapshot_links.iter().any(|link| {
+                            (link.checked.dev, link.checked.ino) == (checked.dev, checked.ino)
+                        }) {
+                            return Ok(Response::Snapshot(SnapshotReply::TryAlone));
+                        }
+                        self.snapshot_links.push(PendingLink {
                             root,
                             donor: lookup,
                             file,
@@ -256,7 +286,7 @@ impl FsOps {
                                 .as_deref()
                                 .is_some_and(|m| m.atime.is_some()),
                             passed_over,
-                        }));
+                        });
                         return Ok(Response::Snapshot(SnapshotReply::Ready));
                     }
                     // Asked again with the hash, the lookup raises them again.

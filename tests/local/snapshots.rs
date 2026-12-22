@@ -537,3 +537,104 @@ fn a_link_keeps_a_selected_file_named_as_its_partial() {
     assert_eq!(inode(&tree, "old/item"), inode(&tree, "dst/item"));
     assert_eq!(read(&tree.path(&format!("dst/{payload}"))), b"selected");
 }
+
+/// All candidates are open before we change anything. A second name of a
+/// held inode needs a fresh lookup after its sibling has been linked.
+#[cfg(debug_assertions)]
+#[test]
+fn snapshot_pull_rechecks_each_held_donor_source_and_destination() {
+    let tree = Tmp::new();
+    for name in [
+        "unchanged",
+        "alias",
+        "source",
+        "donor",
+        "mode",
+        "keep",
+        "plain",
+        "missing",
+        "resume",
+        "symlink",
+    ] {
+        fixture(&tree, &format!("src/{name}"), b"good");
+    }
+    for name in ["unchanged", "source", "donor", "mode", "keep"] {
+        fixture(&tree, &format!("old/{name}"), b"good");
+    }
+    fs::hard_link(tree.path("old/unchanged"), tree.path("old/alias")).unwrap();
+    fixture(&tree, "outside", b"evil");
+    std::os::unix::fs::symlink("../outside", tree.path("old/symlink")).unwrap();
+    let partial = tree.path("dst/.resume.syq-tmp.aaaaaaaaaaaaaaaa");
+    write(&partial, b"junk");
+    let ready = tree.path("ready");
+    let go = tree.path("continue");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(&tree.0)
+        .args([
+            "cp",
+            "--no-tcp",
+            "--link-dest=old",
+            "--if-exists=keep",
+            "--performance-tuning=workers=1",
+            "--from",
+            "host",
+            "--srcs-in",
+        ])
+        .arg(tree.path("src"))
+        .args(["--into", "dst", "--rsh"])
+        .arg(fake_rsh(&tree))
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .env("FAKE_REMOTE_HOME", tree.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", tree.path("remote-bin"))
+        .env("FAKE_RSH_LOG", tree.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", tree.path("config"))
+        .env("XDG_CACHE_HOME", tree.path("cache"))
+        .env("SYQ_TEST_SNAPSHOT_READY_FILE", &ready)
+        .env("SYQ_TEST_SNAPSHOT_CONTINUE_FILE", &go)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "held snapshot donors");
+    assert!(!tree.path("dst/unchanged").exists());
+    fixture(&tree, "src/source", b"new!");
+    set_mtime(&tree.path("src/source"), TIME + 1);
+    fs::rename(tree.path("old/donor"), tree.path("moved")).unwrap();
+    fixture(&tree, "old/donor", b"evil");
+    let original_mode = tree
+        .path("old/mode")
+        .metadata()
+        .unwrap()
+        .permissions()
+        .mode();
+    let changed = (original_mode ^ 0o100) & 0o777;
+    fs::set_permissions(tree.path("old/mode"), fs::Permissions::from_mode(changed)).unwrap();
+    fixture(&tree, "dst/keep", b"mine");
+    release_confinement_barrier(&go);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    for name in ["unchanged", "alias"] {
+        assert_eq!(
+            inode(&tree, &format!("dst/{name}")),
+            inode(&tree, "old/unchanged")
+        );
+    }
+    for name in ["plain", "missing", "resume", "symlink", "donor", "mode"] {
+        assert_eq!(read(&tree.path(&format!("dst/{name}"))), b"good", "{name}");
+    }
+    assert_eq!(read(&tree.path("dst/source")), b"new!");
+    assert_eq!(read(&tree.path("old/source")), b"good");
+    assert_eq!(read(&tree.path("dst/keep")), b"mine");
+    assert_eq!(read(&tree.path("old/donor")), b"evil");
+    assert_ne!(inode(&tree, "dst/donor"), inode(&tree, "moved"));
+    assert_ne!(inode(&tree, "dst/mode"), inode(&tree, "old/mode"));
+    assert_eq!(
+        tree.path("old/mode")
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        changed
+    );
+    assert_earlier_partial_removed_where_possible(&partial);
+}

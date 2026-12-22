@@ -1770,6 +1770,14 @@ pub enum WireRequest<Data> {
     /// Control setup for an automatic transfer. As `ConfigureHashing`,
     /// but a successful peer may include its estimated worker budget.
     ConfigureTransferHashing(crate::hashing::HashPolicy),
+    /// Like TrySnapshot, on the local receiver only. Keep the other
+    /// candidates of this group open, starting a new group at `first`.
+    /// PublishSnapshot consumes a candidate by its rooted destination.
+    TrySnapshotAhead {
+        path: PathBytes,
+        plan: Box<SnapshotPlan>,
+        first: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1808,6 +1816,8 @@ pub enum SnapshotReply {
         ino: u64,
         partials_remain: bool,
     },
+    /// Try this file individually once the other candidates have settled.
+    TryAlone,
 }
 
 /// A non-fatal scan problem. `path` is where it happened, relative to the

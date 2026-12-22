@@ -2024,7 +2024,7 @@ fn hash_lookahead_leaves_work_and_bounds_extra_bytes() {
         let Item::File(first) = sched.next() else {
             panic!("missing first file")
         };
-        let peers = sched.take_hash_peers(first, active, count, bytes);
+        let peers = sched.take_probe_peers(first, active, count, bytes);
         assert_eq!(
             peers.len(),
             expected,

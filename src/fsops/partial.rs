@@ -3797,6 +3797,16 @@ impl FsOps {
             return Response::EndpointError(wire_error(&error));
         }
         self.existence_only_where_numbers_mislead(req);
+        // A failed or changed source can leave a donor unpublished. Release
+        // it before any unrelated work or the first lookup of the next group.
+        if !self.snapshot_links.is_empty()
+            && !matches!(
+                req,
+                Request::TrySnapshotAhead { first: false, .. } | Request::PublishSnapshot { .. }
+            )
+        {
+            self.snapshot_links.clear();
+        }
         #[cfg(debug_assertions)]
         if std::env::var_os("SYQ_TEST_FAIL_BLOCK_COMPARISON").is_some()
             && matches!(
@@ -4160,7 +4170,8 @@ impl FsOps {
                 len,
                 refused,
             }),
-            Request::TrySnapshot { path, plan } => self.try_snapshot(path, plan),
+            Request::TrySnapshot { path, plan } => self.try_snapshot(path, plan, false),
+            Request::TrySnapshotAhead { path, plan, .. } => self.try_snapshot(path, plan, true),
             Request::PublishSnapshot {
                 path,
                 remove_partials,

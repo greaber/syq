@@ -12208,3 +12208,117 @@ fn streaming_downloads_keep_exact_claims_without_buffered_file_ids() {
         }
     }
 }
+
+fn snapshot_pull_fixture() -> PublicationFixture {
+    let sched = Arc::new(Sched::new(512, 8192));
+    for name in [b"a", b"b", b"c", b"d"] {
+        sched.push_file(pipeline_job(name, 512));
+    }
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState {
+        defers: true,
+        auto_small_size: Some(512),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        answer: Some(Box::new(|request| match request {
+            Request::TrySnapshotAhead { path, .. } => Response::Snapshot(if path[0] < b'c' {
+                SnapshotReply::Ready
+            } else {
+                SnapshotReply::Unused
+            }),
+            Request::PublishSnapshot { path, .. } => {
+                assert!(path[0] < b'c');
+                Response::Snapshot(SnapshotReply::Linked {
+                    dev: 1,
+                    ino: path[0].into(),
+                    partials_remain: false,
+                })
+            }
+            Request::PutSmallBatch(puts) => {
+                assert!(puts.iter().all(|put| put.path[0] >= b'c'));
+                Response::Applied(vec![None; puts.len()])
+            }
+            other => panic!("unexpected snapshot request {other:?}"),
+        })),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    opts.snapshots.link_dest.push("previous".into());
+    worker.fast_batch_files = 16;
+    worker.progress.bytes_total.store(2048, Relaxed);
+    (sched, src, dst, worker)
+}
+
+#[test]
+fn snapshot_pull_pipelines_independent_checks_and_batches_only_misses() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture();
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+    assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 1024);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 1024);
+    let src = src.lock().unwrap();
+    assert_eq!(src.sent_at_receive[0], 2);
+    assert_eq!(src.requests.len(), 3);
+    for req in &src.requests[..2] {
+        let Request::StatMany {
+            paths,
+            sources: Some(sources),
+            follow: false,
+        } = req
+        else {
+            panic!("expected a registered source recheck")
+        };
+        assert_eq!(paths.len(), 1);
+        assert_eq!(sources.len(), 1);
+        assert!(paths[0][0] < b'c');
+    }
+    assert!(matches!(&src.requests[2], Request::ReadSmallBatch(reads)
+        if reads.len() == 2 && reads.iter().all(|r| r.source.is_some() && r.path[0] >= b'c')));
+    assert!(
+        matches!(dst.lock().unwrap().requests.last(), Some(Request::PutSmallBatch(puts)) if puts.len() == 2)
+    );
+}
+
+#[test]
+fn snapshot_pull_drains_after_abort_without_linking_or_reading_misses() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture();
+    src.lock().unwrap().abort_on_receive = Some(sched.clone());
+    worker.run_inner().unwrap();
+    assert!(sched.is_aborted());
+    let src = src.lock().unwrap();
+    assert_eq!(src.requests.len(), 2);
+    assert!(src.replies.is_empty() && src.deferred.is_empty() && src.arrived.is_empty());
+    assert!(dst
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .all(|r| matches!(r, Request::TrySnapshotAhead { .. })));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 0);
+}
+
+#[test]
+fn snapshot_pull_requeues_only_unfinished_probes_after_a_lost_reply() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture();
+    src.lock().unwrap().fail_receive = Some(2);
+    let first = sched.next();
+    assert!(worker.process_item(first).is_err());
+    let destination = dst.lock().unwrap();
+    let Some(Request::PublishSnapshot { path, .. }) = destination.requests.last() else {
+        panic!("one link should be complete")
+    };
+    assert_eq!(worker.progress.files_done.load(Relaxed), 1);
+    for _ in 0..3 {
+        let Item::File(i) = sched.next() else {
+            panic!("expected unfinished file")
+        };
+        assert_ne!(&worker.job(i).dst(), path);
+        sched.ranges_ready(i, vec![]);
+    }
+    assert!(sched.finished());
+}

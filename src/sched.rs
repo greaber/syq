@@ -1887,6 +1887,15 @@ impl Sched {
         debug_assert!(g.fast_probing <= g.probing);
     }
 
+    /// Convert ordinary probes that missed their snapshot lookups into
+    /// one small-file batch. Its files have already been claimed and sized.
+    pub fn batch_probes(&self, n: usize) {
+        let mut g = self.inner.lock().unwrap();
+        g.fast_probing += n;
+        g.fast_batches += 1;
+        debug_assert!(n > 0 && g.fast_probing <= g.probing);
+    }
+
     /// Share only unread groups. The first group stays with the original
     /// owner, which must retire at least one file and one fast-batch slot.
     pub fn share_fast_groups(
@@ -2263,9 +2272,9 @@ impl Sched {
         Self::take_small_group(&mut g, Some(first), max_size, max_n, max_bytes, 1)
     }
 
-    /// Take additional files for this worker to hash. Bound both the
+    /// Take additional files for this worker to probe. Bound both the
     /// number of replies and the amount of source work sent ahead.
-    pub fn take_hash_peers(
+    pub fn take_probe_peers(
         &self,
         first: usize,
         active: usize,
@@ -2285,7 +2294,7 @@ impl Sched {
         active: usize,
     ) -> Vec<usize> {
         let files = &mut g.files;
-        // For hash look-ahead, leave each active worker an equal share.
+        // For probe look-ahead, leave each active worker an equal share.
         // Count the file already claimed and choose under the queue lock.
         let max_n = if active > 1 {
             max_n.min(((files.len() + 1) / active).saturating_sub(1))
