@@ -1,4 +1,6 @@
 use super::*;
+use crate::rooted::HeldParent;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> Entry {
     let ft = md.file_type();
@@ -205,28 +207,89 @@ impl FsOps {
         if !self.inode_preservation.any() {
             return Ok(());
         }
-        for entry in entries {
+        let network = if let Some(source) = source {
+            let handle = self.registered_source_handle(source)?;
+            handle.root.on_network_file_system()
+        } else {
+            // A scan of a mount beneath the destination root names it first.
+            self.destination_root.as_ref().is_some_and(|directory| {
+                let device = directory.identity().dev;
+                let top = root.split(|byte| *byte == b'/').next().unwrap_or_default();
+                directory.on_network_file_system()
+                    || entries.first().is_some_and(|entry| entry.dev != device)
+                        && !top.is_empty()
+                        && directory.entry_on_network_file_system(top)
+            })
+        };
+        let readers = Readers::of(network);
+        let captured = self.capture_in_parallel(entries, readers, |held, entry| {
             let path = join(root, &entry.path);
             let reference = source.map(|s| s.join(&entry.path)).transpose()?;
-            self.capture_entry_metadata(
-                &path,
-                reference.as_ref(),
-                follow_root && entry.path.is_empty(),
-                entry,
-            )?;
+            let follow = follow_root && entry.path.is_empty();
+            self.entry_metadata(&path, reference.as_ref(), follow, entry, held)
+        });
+        for (entry, metadata) in entries.iter_mut().zip(captured) {
+            entry.inode_metadata = metadata?;
         }
         Ok(())
     }
 
-    fn capture_entry_metadata(
+    /// `capture` for each of `items`, in order. ACLs, extended attributes and
+    /// birth times are read on the metadata pool, as they wait on the
+    /// filesystem for each file. Access times alone come from the stats
+    /// before this. `capture` can keep a parent directory open for the next
+    /// item of its thread's share.
+    fn capture_in_parallel<T: Sync>(
+        &self,
+        items: &[T],
+        readers: Readers,
+        capture: impl Fn(&mut Option<HeldParent>, &T) -> Result<CapturedMetadata> + Sync,
+    ) -> Vec<Result<CapturedMetadata>> {
+        let reads_files = self.inode_preservation.acls
+            || self.inode_preservation.xattrs
+            || self.inode_preservation.crtimes;
+        let (minimum, threads) = match readers {
+            Readers::ThisThread => (usize::MAX, 1),
+            // Threads that open files on local storage mostly wait for the
+            // process's descriptor table: more of them take little less time
+            // and several times the CPU time. Below the minimum, waking the
+            // pool takes longer than the reads.
+            Readers::Local => (256, LOCAL_READERS),
+            // Each thread holds a directory and an entry open.
+            Readers::Network if nofile_limits().is_ok_and(|limits| limits.rlim_cur < 1024) => {
+                (parallel_minimum(true), LOCAL_READERS)
+            }
+            Readers::Network => (parallel_minimum(true), PAR_THREADS),
+        };
+        let threads = if reads_files && items.len() >= minimum {
+            threads
+        } else {
+            1
+        };
+        let shares: Vec<_> = items.chunks(items.len().div_ceil(threads).max(1)).collect();
+        parallel_map_from(2, &shares, |share| {
+            let mut held = None;
+            share
+                .iter()
+                .map(|item| capture(&mut held, item))
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// The inode metadata this copy preserves of `entry`, found at `path`.
+    fn entry_metadata(
         &self,
         path: &[u8],
         source: Option<&RegisteredPath>,
         follow: bool,
-        entry: &mut Entry,
-    ) -> Result<()> {
+        entry: &Entry,
+        held: &mut Option<HeldParent>,
+    ) -> Result<CapturedMetadata> {
         if !self.inode_preservation.any() {
-            return Ok(());
+            return Ok(None);
         }
         if !self.inode_preservation.acls
             && !self.inode_preservation.xattrs
@@ -234,17 +297,21 @@ impl FsOps {
         {
             // Access time was observed before scanning a directory or reading
             // a symlink. Do not replace it with a post-read stat value.
-            entry.inode_metadata = Some(Box::new(crate::inode_metadata::InodeMetadata {
+            return Ok(Some(Box::new(crate::inode_metadata::InodeMetadata {
                 atime: self.inode_preservation.atimes.then_some(entry.atime),
                 ..Default::default()
-            }));
-            return Ok(());
+            })));
         }
-        let file = if let Some(source) = source {
-            let target = self.registered_source_target(source)?;
-            target.root.open_metadata(&target.relative)?
-        } else if let Some(target) = self.rooted_destination_target(path)? {
-            target.root.open_metadata(&target.relative)?
+        let rooted = if let Some(source) = source {
+            let handle = self.registered_source_handle(source)?;
+            Some((&handle.root, RelativePath::new(source.relative())?))
+        } else if let Some(root) = &self.destination_root {
+            Some((root, RelativePath::new(path)?))
+        } else {
+            None
+        };
+        let file = if let Some((root, relative)) = rooted {
+            root.open_metadata_held(&relative, held)?
         } else {
             #[cfg(target_os = "linux")]
             {
@@ -267,37 +334,31 @@ impl FsOps {
                     .open(resolve(path))?
             }
         };
-        entry.inode_metadata = inode_metadata_of(&file, path, entry, self.inode_preservation)?;
-        Ok(())
+        inode_metadata_of(&file, path, entry, self.inode_preservation)
     }
 
-    /// `capture_entry_metadata` for each of `entries`, the registered
-    /// sources `sources`, on the metadata pool: reading ACLs and extended
-    /// attributes waits on the filesystem for each file, as the stats before
-    /// it do (`stat_many_unadorned_request`).
-    fn capture_source_metadata_in_parallel(
+    /// `entry_metadata` for the entries found at `paths`.
+    pub(super) fn capture_found(
         &self,
         paths: &[PathBytes],
-        sources: &[RegisteredPath],
+        sources: Option<&[RegisteredPath]>,
+        follow: bool,
+        readers: Readers,
         entries: &mut [Option<Entry>],
     ) -> Result<()> {
-        let targets = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.is_some())
-            .map(|(index, _)| Ok((index, self.registered_source_target(&sources[index])?)))
-            .collect::<Result<Vec<_>>>()?;
-        let preservation = self.inode_preservation;
+        let found: Vec<_> = (0..entries.len())
+            .filter(|&index| entries[index].is_some())
+            .collect();
         let captured = {
             let entries = &*entries;
-            parallel_map(&targets, |(index, target)| {
-                let entry = entries[*index].as_ref().expect("selected above");
-                let file = target.root.open_metadata(&target.relative)?;
-                inode_metadata_of(&file, &paths[*index], entry, preservation)
+            self.capture_in_parallel(&found, readers, |held, &index: &usize| {
+                let entry = entries[index].as_ref().expect("selected above");
+                let source = sources.map(|s| &s[index]);
+                self.entry_metadata(&paths[index], source, follow, entry, held)
             })
         };
-        for ((index, _), metadata) in targets.iter().zip(captured) {
-            entries[*index]
+        for (index, metadata) in found.into_iter().zip(captured) {
+            entries[index]
                 .as_mut()
                 .expect("selected above")
                 .inode_metadata = metadata?;
@@ -309,28 +370,74 @@ impl FsOps {
     /// planner inspect the paths it actually needs after directory handling,
     /// where it reports the ordinary capture error.
     pub(super) fn capture_plan_entries(
-        &self,
+        &mut self,
         paths: &[PathBytes],
         entries: &mut [Option<Entry>],
         bytes: &mut usize,
     ) -> bool {
-        for (path, entry) in paths.iter().zip(entries) {
-            if let Some(entry) = entry {
-                if self
-                    .capture_entry_metadata(path, None, false, entry)
-                    .is_err()
-                {
-                    return false;
-                }
-                *bytes += entry.size_hint();
-            } else {
-                *bytes += 1;
-            }
-            if *bytes > crate::proto::METADATA_BATCH_BYTES {
+        const LIMIT: usize = crate::proto::METADATA_BATCH_BYTES;
+        *bytes += entries
+            .iter()
+            .map(|entry| entry.as_ref().map_or(1, Entry::size_hint))
+            .sum::<usize>();
+        let found: Vec<_> = (0..entries.len())
+            .filter(|&index| entries[index].is_some())
+            .collect();
+        if *bytes > LIMIT || found.is_empty() {
+            return *bytes <= LIMIT;
+        }
+        let readers = self.destination_readers(paths, entries);
+        // Threads share the count, so that all of them stop reading once the
+        // reply has outgrown its frame or one of them has failed.
+        let used = AtomicUsize::new(*bytes);
+        let captured = {
+            let entries = &*entries;
+            self.capture_in_parallel(&found, readers, |held, &index: &usize| {
+                anyhow::ensure!(used.load(Ordering::Relaxed) <= LIMIT, "reply is full");
+                let entry = entries[index].as_ref().expect("selected above");
+                let metadata = self.entry_metadata(&paths[index], None, false, entry, held);
+                let size = match &metadata {
+                    Ok(metadata) => metadata.as_ref().map_or(0, |m| m.size_hint()),
+                    Err(_) => LIMIT + 1,
+                };
+                used.fetch_add(size, Ordering::Relaxed);
+                metadata
+            })
+        };
+        *bytes = used.into_inner();
+        if *bytes > LIMIT {
+            return false;
+        }
+        for (index, metadata) in found.into_iter().zip(captured) {
+            let Ok(metadata) = metadata else {
                 return false;
-            }
+            };
+            entries[index]
+                .as_mut()
+                .expect("selected above")
+                .inode_metadata = metadata;
         }
         true
+    }
+
+    /// The threads to read the entries found at `paths` with. Only entries on
+    /// another device than the destination root's can be on a network
+    /// filesystem when the root is not.
+    fn destination_readers(&mut self, paths: &[PathBytes], entries: &[Option<Entry>]) -> Readers {
+        let Some(root) = &self.destination_root else {
+            return Readers::Local;
+        };
+        let device = root.identity().dev;
+        let mut mounted: Vec<&[u8]> = Vec::new();
+        for (path, entry) in paths.iter().zip(entries) {
+            if entry.as_ref().is_some_and(|entry| entry.dev != device) {
+                let top = path.split(|byte| *byte == b'/').next().unwrap_or_default();
+                if mounted.last() != Some(&top) {
+                    mounted.push(top);
+                }
+            }
+        }
+        Readers::of(self.destination_on_network_file_system(&mounted))
     }
 
     pub(super) fn stat_many_request(
@@ -364,28 +471,47 @@ impl FsOps {
             )?;
         }
         let mut entries = self.stat_many_unadorned_request(paths, sources, follow, read_here)?;
+        if !self.inode_preservation.any() {
+            return Ok(entries);
+        }
         // As for the stats, sources this thread has just read are captured
         // on it too.
-        let reads_files = self.inode_preservation.acls
-            || self.inode_preservation.xattrs
-            || self.inode_preservation.crtimes;
-        if let Some(sources) = sources.filter(|_| reads_files && !read_here) {
-            self.capture_source_metadata_in_parallel(paths, sources, &mut entries)?;
-        } else if self.inode_preservation.any() {
-            for (index, entry) in entries.iter_mut().enumerate() {
-                if let Some(entry) = entry {
-                    self.capture_entry_metadata(
-                        &paths[index],
-                        sources.map(|s| &s[index]),
-                        follow,
-                        entry,
-                    )?;
-                }
-            }
-        }
+        let readers = match sources {
+            Some(_) if read_here => Readers::ThisThread,
+            Some(sources) => Readers::of(sources.iter().any(|source| {
+                self.registered_source_handle(source)
+                    .is_ok_and(|handle| handle.root.on_network_file_system())
+            })),
+            None => self.destination_readers(paths, &entries),
+        };
+        self.capture_found(paths, sources, follow, readers, &mut entries)?;
         Ok(entries)
     }
 }
+
+const LOCAL_READERS: usize = 8;
+
+/// The threads that read a batch's inode metadata.
+#[derive(Clone, Copy)]
+pub(super) enum Readers {
+    /// The caller, which has just read the files themselves.
+    ThisThread,
+    Local,
+    Network,
+}
+
+impl Readers {
+    fn of(network: bool) -> Self {
+        if network {
+            Self::Network
+        } else {
+            Self::Local
+        }
+    }
+}
+
+/// The inode metadata a copy preserves of one entry, or `None` for none.
+type CapturedMetadata = Option<Box<crate::inode_metadata::InodeMetadata>>;
 
 /// The inode metadata `preservation` selects of `file`, opened at `path`,
 /// which must still be the object `entry` describes.
@@ -394,7 +520,7 @@ fn inode_metadata_of(
     path: &[u8],
     entry: &Entry,
     preservation: crate::inode_metadata::Selection,
-) -> Result<Option<Box<crate::inode_metadata::InodeMetadata>>> {
+) -> Result<CapturedMetadata> {
     let opened = file.metadata()?;
     anyhow::ensure!(
         (
