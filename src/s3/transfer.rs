@@ -3078,24 +3078,24 @@ impl Engine {
         };
         let mut initial_slot = None;
         let initial = if get_first {
-            initial_slot = Some(self.tuning.requests.acquire().await);
-            Some(
-                self.client
-                    .get_object()
-                    .bucket(&self.options.bucket)
-                    .key(&job.key)
-                    .set_version_id(
-                        job.source_object
-                            .as_ref()
-                            .and_then(|object| object.version.clone()),
-                    )
-                    .set_range(
-                        (job.size > range_size).then(|| format!("bytes=0-{}", range_size - 1)),
-                    )
-                    .send()
-                    .await
-                    .map_err(client::get_error)?,
-            )
+            let slot = self.tuning.requests.acquire().await;
+            let get = self
+                .client
+                .get_object()
+                .bucket(&self.options.bucket)
+                .key(&job.key)
+                .set_version_id(
+                    job.source_object
+                        .as_ref()
+                        .and_then(|object| object.version.clone()),
+                )
+                .set_range((job.size > range_size).then(|| format!("bytes=0-{}", range_size - 1)))
+                .send();
+            let response = client::initial_get(&slot, get)
+                .await
+                .map_err(client::get_error)?;
+            initial_slot = Some(slot);
+            Some(response)
         } else {
             None
         };

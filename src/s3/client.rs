@@ -91,6 +91,19 @@ impl Intercept for OwnRetries {
     }
 }
 
+// Only while polling this SDK call. Other futures on the same thread
+// (or interleaved in the same task) must not inherit its admission.
+tokio::task_local! {
+    static INITIAL_GET: u64;
+}
+
+pub(super) async fn initial_get<F: std::future::Future>(
+    slot: &super::tuning::Permit,
+    send: F,
+) -> F::Output {
+    INITIAL_GET.scope(slot.generation(), send).await
+}
+
 /// Establishing a TCP/TLS connection must complete within this limit.
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Waiting for S3 response headers must not stall indefinitely. Uploads and
@@ -206,10 +219,14 @@ impl Intercept for ObserveOutage {
         &self,
         context: &BeforeDeserializationInterceptorContextRef<'_>,
         _: &RuntimeComponents,
-        _: &mut ConfigBag,
+        cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         if matches!(context.response().status().as_u16(), 429 | 503) {
-            self.0.throttled();
+            let first = cfg
+                .load::<aws_smithy_runtime_api::client::retries::RequestAttempts>()
+                .is_some_and(|a| a.attempts() == 1);
+            self.0
+                .throttled_attempt(INITIAL_GET.try_with(|g| *g).ok().filter(|_| first));
         }
         Ok(())
     }

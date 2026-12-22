@@ -223,3 +223,63 @@ async fn latency_leaves_out_the_wait_for_a_signature() {
     assert!(sample >= STORAGE && sample < SIGNING / 2, "{sample:?}");
     authorizer.join().unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn only_a_first_attempt_under_the_new_limit_confirms_download_pressure() {
+    use crate::s3::{outage::Outage, tuning::Budget};
+    use std::sync::atomic::Ordering;
+
+    #[derive(Debug)]
+    struct Refused(AtomicBool);
+    impl HttpConnector for Refused {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            // The first GET draws a 503 only on its retry.
+            let status = if self.0.swap(false, Ordering::Relaxed) {
+                500
+            } else {
+                503
+            };
+            HttpConnectorFuture::ready(Ok(HttpResponse::new(
+                status.try_into().unwrap(),
+                SdkBody::empty(),
+            )))
+        }
+    }
+
+    let outage = Arc::new(Outage::default());
+    let budget = Arc::new(Budget::new(None, None));
+    outage.slow_down(&budget);
+    let connector = SharedHttpConnector::new(Refused(AtomicBool::new(true)));
+    let client = Client::from_conf(
+        aws_sdk_s3::config::Builder::new()
+            .behavior_version_latest()
+            .region(Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "test", "test", None, None, "fixture",
+            ))
+            .retry_config(RetryConfig::standard().with_max_attempts(2))
+            .http_client(http_client_fn(move |_, _| connector.clone()))
+            .interceptor(ObserveOutage(outage.clone()))
+            .build(),
+    );
+    let mut old = Vec::new();
+    for _ in 0..32 {
+        old.push(budget.acquire().await);
+    }
+    for slot in &old {
+        outage.throttled_attempt(Some(slot.generation()));
+    }
+    old.truncate(12);
+    let get = || client.get_object().bucket("bucket").key("item").send();
+    let first = budget.acquire().await;
+    assert!(initial_get(&first, get()).await.is_err());
+    assert_eq!(outage.throttled_responses(), 33);
+    assert_eq!(budget.limit(), 16);
+    // An untagged SDK operation in this same task cannot inherit the tag.
+    assert!(get().await.is_err());
+    assert_eq!(budget.limit(), 16);
+    let second = budget.acquire().await;
+    assert!(initial_get(&second, get()).await.is_err());
+    assert_eq!(outage.throttled_responses(), 37);
+    assert_eq!(budget.limit(), 14);
+}

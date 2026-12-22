@@ -1055,3 +1055,76 @@ async fn budgets_sharing_a_ceiling_stay_within_it_together() {
     drop(fourth);
     assert_eq!(shared.available_permits(), 3);
 }
+
+#[tokio::test(start_paused = true)]
+async fn fresh_refusals_leave_room_for_work_while_old_retries_drain() {
+    let (budget, outage) = new_budget(None, Some(32));
+    let shared = Arc::new(tokio::sync::Semaphore::new(31));
+    budget.share(shared.clone());
+    let mut limits = budget.subscribe();
+    let mut old = Vec::new();
+    for _ in 0..31 {
+        old.push(budget.acquire().await);
+    }
+    // Admitted locally before the cut, but still waiting to start the GET.
+    let mut delayed = Box::pin(budget.acquire());
+    assert!(futures_util::poll!(&mut delayed).is_pending());
+    for slot in &old[11..] {
+        outage.throttled_attempt(Some(slot.generation()));
+    }
+    assert_eq!(*limits.borrow_and_update(), 16);
+    old.truncate(11);
+    let late = delayed.await;
+    outage.throttled_attempt(Some(late.generation()));
+    assert_eq!(budget.limit(), 16);
+
+    // Refusing one of four new GETs confirms the burst persisted.
+    let mut new = Vec::new();
+    for _ in 0..4 {
+        new.push(budget.acquire().await);
+    }
+    outage.throttled_attempt(Some(new[0].generation()));
+    assert_eq!(*limits.borrow_and_update(), 14);
+    new.clear();
+    let running = [budget.acquire().await, budget.acquire().await];
+    assert!(futures_util::poll!(budget.acquire()).is_pending());
+    drop(late);
+    assert_eq!(*limits.borrow_and_update(), 13);
+    drop(old);
+    assert_eq!(*limits.borrow_and_update(), 4);
+    drop(running);
+    assert_eq!(shared.available_permits(), 31);
+
+    // Near the estimate, the next refusal reverses a gradual probe.
+    let next = budget.acquire().await;
+    outage.throttled_attempt(Some(next.generation()));
+    assert_eq!(budget.limit(), 3);
+    drop(next);
+    budget.configure(32, 32, false);
+    let next = budget.acquire().await;
+    outage.throttled_attempt(Some(next.generation()));
+    assert_eq!(budget.limit(), 16);
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_retires_burst_evidence_even_with_sleeping_retries() {
+    let (budget, outage) = new_budget(None, None);
+    let mut old = Vec::new();
+    for _ in 0..32 {
+        old.push(budget.acquire().await);
+    }
+    for slot in &old {
+        outage.throttled_attempt(Some(slot.generation()));
+    }
+    old.truncate(12);
+    for _ in 0..350 {
+        let mut slot = budget.acquire().await;
+        slot.completed(4096);
+    }
+    let stray = budget.acquire().await;
+    outage.throttled_attempt(Some(stray.generation()));
+    assert_eq!(budget.limit(), 16);
+    assert!(futures_util::poll!(budget.acquire()).is_ready());
+    drop(old);
+    assert_eq!(budget.limit(), 16);
+}

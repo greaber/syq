@@ -59,10 +59,14 @@ impl Outage {
 
     /// A response asked the client to slow down, whether or not the request
     /// was then retried.
+    #[cfg(test)]
     pub(crate) fn throttled(&self) {
+        self.throttled_attempt(None);
+    }
+    pub(super) fn throttled_attempt(&self, initial_get: Option<u64>) {
         self.throttled.fetch_add(1, Relaxed);
         if let Some(requests) = self.requests.0.get().and_then(Weak::upgrade) {
-            requests.throttled();
+            requests.throttled_attempt(initial_get);
         }
     }
 
