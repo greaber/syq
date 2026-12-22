@@ -87,23 +87,23 @@ class Hunt:
             self.seen |= {name: (ratio, dials)
                           for (name, dials), ratio in zip(batch.items(), ratios)}
 
-    def simplify(self, dials, draws=3):
-        """Bring every dial that does not matter back to calm. None when the
-        difference does not hold over several draws."""
-        ratio = self.measure([dials], draws)[0]
+    def simplify(self, dials):
+        """Bring every dial that does not matter back to calm. A generator: it
+        yields the candidates it needs measured and is sent their ratios. It
+        returns None when the difference does not hold over several draws."""
+        ratio, = yield [dials]
         if ratio < TIMES:
             return None
         # Keep most of the effect, on a scale where it is a multiple.
         floor = max(TIMES, math.exp(0.6 * math.log(ratio)))
-        while True:
-            options = situations.simpler(dials)
-            ratios = self.measure([option for _, option in options], draws, "copies simplified")
+        while options := situations.simpler(dials):
+            ratios = yield [option for _, option in options]
             good = {}
             for (dial, option), found in zip(options, ratios):
                 if found >= floor:
                     good.setdefault(dial, (option, found))
             if not good:
-                return Find(dials, ratio)
+                break
             # Often everything that could go alone can go together.
             together = dict(dials)
             for dial, (option, _) in good.items():
@@ -111,20 +111,29 @@ class Hunt:
                 if dial in option:
                     together[dial] = option[dial]
             together = situations.repair(together)
-            found = self.measure([together], draws, "copies simplified")[0]
+            found, = yield [together]
             if found >= floor and together != dials:
                 dials, ratio = together, found
             else:
                 dials, ratio = max(good.values(), key=lambda option: option[1])
+        return Find(dials, ratio)
 
-    def finds(self, count):
+    def finds(self, count, draws=3):
         """The worst few, simplified, each of a different kind."""
+        working = [self.simplify(dials) for dials in self.worst(2 * count, each=1)]
+        asked = [(work, next(work)) for work in working]
         found = {}
-        for dials in self.worst(3 * count, each=1):
-            find = self.simplify(dials)
-            if find and (shape(find.dials) not in found
-                         or found[shape(find.dials)].ratio < find.ratio):
-                found[shape(find.dials)] = find
-            if len(found) == count:
-                break
-        return sorted(found.values(), key=lambda find: -find.ratio)
+        while asked:
+            # One step of every simplification at a time, all measured at once.
+            ratios = iter(self.measure([dials for _, wanted in asked for dials in wanted], draws,
+                                       "copies simplified"))
+            answered = [(work, [next(ratios) for _ in wanted]) for work, wanted in asked]
+            asked = []
+            for work, answer in answered:
+                try:
+                    asked.append((work, work.send(answer)))
+                except StopIteration as done:
+                    find = done.value
+                    if find and find.ratio > found.get(shape(find.dials), Find({}, 0)).ratio:
+                        found[shape(find.dials)] = find
+        return sorted(found.values(), key=lambda find: -find.ratio)[:count]
