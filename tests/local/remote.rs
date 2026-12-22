@@ -2219,10 +2219,14 @@ fn shared_ssh_upload_limits_the_companion_count_even_for_tiny_files() {
         }
         let events = fs::read_to_string(t.path("events")).unwrap();
         if split {
-            // Both ordinary workers can claim a note at once. Neither
-            // needs to leave a third batch for the borrowed control.
-            let batches = events.lines().filter(|e| e.starts_with("batch ")).count();
-            assert!((1..=2).contains(&batches), "{events}");
+            // Both ordinary workers can claim a note at once. One takes
+            // all remaining notes, but its peer can steal unread groups
+            // later and start more batches.
+            let mut sizes = events
+                .lines()
+                .filter_map(|line| line.strip_prefix("batch "))
+                .map(|batch| batch.split_once(' ').unwrap().1);
+            assert!(sizes.any(|n| matches!(n, "127" | "128")), "{events}");
             assert!(!events.contains("batch 1 "), "{events}");
         }
         assert_eq!(
