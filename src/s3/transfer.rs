@@ -615,7 +615,8 @@ impl Engine {
                 self.known(i, &plan[i].key)
             })?;
             if let Some(start) = self.first_checks.get() {
-                start.send_replace(workers.limit().min(self.tuning.request_limit()));
+                // Each task looks up its key before it takes a request permit.
+                start.send_replace(workers.limit());
             }
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress.bytes_total.store(

@@ -121,6 +121,10 @@ pub(super) const KEYS_PER_PAGE: usize = 64;
 /// copy where the order is unknown. A smaller plan has its keys checked
 /// before a page could come back.
 pub(super) const BACKGROUND_KEYS: usize = KEYS_PER_PAGE;
+/// On a distant service the first group of tasks usually looks up this
+/// many keys before a page comes back. With more keys even a single group
+/// can take long enough to start that the page saves many HEADs.
+const FIRST_CHECK_KEYS: usize = 512;
 
 /// Prefixes listed at once. A copy whose requests another machine signs lists
 /// each named prefix on its own, and listing them one after another would
@@ -796,17 +800,22 @@ impl Discovery {
             let progress = engine.progress.clone();
             // On a direct upload the first checksum HEAD checks permissions
             // for all the others. Racing it for the first connection can
-            // delay every check. When all the checks can start together
-            // they usually reach their keys before a page comes back.
+            // delay every check. Keep listing for --only-existing, where
+            // an absent key can spare the copy the entire upload.
             let first_checks = (engine.options.route == super::Route::Upload
                 && engine.uses_provider_checksums()
-                && !engine.args.existing)
-                .then(|| {
-                    engine
-                        .first_checks
-                        .get_or_init(|| watch::channel(0).0)
-                        .subscribe()
-                });
+                && !engine.args.existing
+                && walk.keys.len() <= FIRST_CHECK_KEYS
+                && engine
+                    .tuning
+                    .control_latency()
+                    .is_some_and(|elapsed| elapsed >= super::super::tuning::HIGH_LATENCY))
+            .then(|| {
+                engine
+                    .first_checks
+                    .get_or_init(|| watch::channel(0).0)
+                    .subscribe()
+            });
             let task = tokio::spawn(async move {
                 let useful = match first_checks {
                     Some(mut first) => first

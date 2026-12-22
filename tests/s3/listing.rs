@@ -31,6 +31,8 @@ struct Faults {
     missing_bucket: bool,
     tagging_error: Option<&'static str>,
     page: Option<usize>,
+    /// Model a distant destination without delaying every file.
+    slow_probe: bool,
 }
 
 impl Bucket {
@@ -260,6 +262,9 @@ fn serve_bucket(
         return;
     }
     let max: usize = query.get("max-keys").map_or(1000, |n| n.parse().unwrap());
+    if faults.slow_probe && max == 1 {
+        thread::sleep(Duration::from_millis(25));
+    }
     let max = faults.page.map_or(max, |page| page.min(max));
     let mut items: Vec<(String, bool)> = Vec::new();
     for key in keys.keys().filter(|key| key.starts_with(&prefix)) {
@@ -1591,7 +1596,7 @@ fn diff_streams_byte_order_across_pages_and_parallel_shards() {
 }
 
 #[test]
-fn an_upload_skips_a_background_listing_that_cannot_help_the_first_checks() {
+fn an_upload_can_spare_the_first_checks_a_background_listing() {
     let temp = test_support::tempdir().unwrap();
     let data = temp.path().join("data");
     std::fs::create_dir(&data).unwrap();
@@ -1600,12 +1605,22 @@ fn an_upload_skips_a_background_listing_that_cannot_help_the_first_checks() {
         std::fs::write(temp.path().join(name), b"x").unwrap();
     }
     let keys: Vec<_> = names.iter().map(|name| (name.as_str(), "x")).collect();
-    let server = Bucket::start(&keys, Faults::default());
+    let server = Bucket::start(
+        &keys,
+        Faults {
+            slow_probe: true,
+            ..Faults::default()
+        },
+    );
     // Each key is present, so the file's metadata still needs a HEAD.
-    // Leave room for all 64 checks, then allow one at a time so that
-    // later checks can still learn from the background listing.
+    // An object looks up its key before waiting for a request permit.
+    // With automatic object concurrency, 32 requests admit all 64 tasks.
     for (limits, expected) in [
         ("s3-requests=64,s3-objects=64", 1),
+        ("s3-requests=1,s3-objects=64", 1),
+        ("s3-requests=64,s3-objects=63", 2),
+        ("s3-requests=32", 1),
+        ("s3-requests=31", 2),
         ("s3-requests=1,s3-objects=1", 2),
     ] {
         let output = server.run(
