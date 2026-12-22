@@ -57,6 +57,7 @@ PLACES = {
 FAR = ("nfs", "ssh", "tcp")
 SERVED_ONLY = ("jitter", "stragglers", "at_once", "requests_per_s", "crowd")
 LIMITS = ("at_once", "requests_per_s", "link_mb_s", "crowd")
+COUNTS = ("files", "large_files", "per_directory", "at_once", "cpus")
 
 
 class Situation(NamedTuple):
@@ -71,6 +72,10 @@ def full(dials):
     if unknown:
         raise ValueError(f"no such dial: {', '.join(sorted(unknown))}")
     s = CALM | dials
+    for dial in COUNTS:
+        if s[dial] is not None and s[dial] != int(s[dial]):
+            raise ValueError(f"{dial} has to be a whole number")
+        s[dial] = s[dial] and int(s[dial])
     if s["place"] not in ("mount", "disk"):
         idle = [dial for dial in SERVED_ONLY if s[dial] != CALM[dial]]
         if s["place"] == "memory":
@@ -79,8 +84,11 @@ def full(dials):
             raise ValueError(f"{s['place']} has no {' or '.join(idle)}")
         if s["place"] != "nfs" and s["slow"] == "both":
             raise ValueError(f"{s['place']} can be slow on one side only")
-    if s["change"] and s["change"]["by"] == 0 and not s["change"].get("for_s"):
-        raise ValueError("a pause has to end")
+    if s["change"] and s["change"]["by"] == 0:
+        if not s["change"].get("for_s"):
+            raise ValueError("a pause has to end")
+        # It stops everything, not only what requests share.
+        s["change"] = s["change"] | {"of": "all"}
     if s["change"] and not does_something(s):
         raise ValueError("the change would not change anything")
     if s["earlier"] and any(dial not in LIMITS or value for dial, value in lifted(s).items()):
@@ -302,7 +310,6 @@ def _known():
         ("far-long", "Far mount, long copy", {"files": 8000, "request_ms": 100}),
         ("far-511", "Far mount, 511 files", {"files": 511, "request_ms": 20}),
         ("far-512", "Far mount, 512 files", {"files": 512, "request_ms": 20}),
-        ("far-new", "Far mount, new destination", far | {"new": True}),
         ("far-to", "To a far mount", {"files": 1500, "request_ms": 20, "slow": "destination"}),
         ("far-to-new", "To a far mount, new destination",
          {"files": 1500, "request_ms": 20, "slow": "destination", "new": True}),
@@ -325,6 +332,16 @@ def _known():
                                     "link_mb_s": 100}),
         ("mixed", "Small and large files", {"files": 3000, "large_files": 3, "request_ms": 10,
                                             "link_mb_s": 200}),
+        # First copies. syq handles them differently from updates.
+        ("far-new", "Far mount, new destination", far | {"new": True}),
+        ("far-few-new", "Far mount, 500 files, new destination",
+         {"files": 500, "request_ms": 20, "new": True}),
+        ("far-long-new", "Far mount, long copy, new destination",
+         {"files": 8000, "request_ms": 100, "new": True}),
+        ("crowded-new", "Slows down when crowded, new destination",
+         {"files": 4000, "crowd": [8, 0.35], "new": True}),
+        ("crowded-short-new", "Slows down sharply when crowded, new destination",
+         {"files": 2000, "request_ms": 15, "crowd": [16, 0.6], "new": True}),
         # Storage that changes during the copy.
         ("pause", "Short pause", far | {"change": pause}),
         ("long-pause", "Long pause", far | {"change": pause | {"for_s": 5}}),
@@ -438,7 +455,7 @@ def _draw(rng):
         "memory_gb": lambda: rng.choice([2, 4, 8, 16]),
     }
     for dial, option in options.items():
-        if rng.random() < (0.35 if dial == "place" else 0.15):
+        if rng.random() < {"new": 0.5, "place": 0.35}.get(dial, 0.15):
             dials[dial] = option()
     limit = rng.choice(["at_once", "requests_per_s", "link_mb_s", None])
     if limit:

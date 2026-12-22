@@ -61,8 +61,8 @@ class Hunt:
                            for arm in yardstick), key=judge.typical)
             ratio = judge.typical([a / b for a, b in zip(tested, against)])
             more = judge.typical(tested) - judge.typical(against)
-            strayed = any(evaluate.strayed(situation, self.runs.of(situation, build))
-                          for build in (base, new) if build)
+            strayed = any(evaluate.strayed(situation, self.runs.of(situation, arm))
+                          for arm in (new or base, *yardstick))
             ratios.append(ratio if more > SECONDS and not strayed else 0.0)
         return ratios
 

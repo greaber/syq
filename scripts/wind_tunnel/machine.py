@@ -152,12 +152,14 @@ def git(*args, **more):
     return output("git", "-C", str(ROOT), *args, **more).strip()
 
 
-def commit_of(name):
-    """The commit a name stands for, or None for an executable's path.
-    `worktree` is this checkout as it is, including uncommitted changes to
-    tracked files."""
+def source_of(name):
+    """What a name stands for now, whatever it comes to stand for later: a
+    commit, or a copy of an executable. `worktree` is this checkout as it is,
+    including uncommitted changes to tracked files."""
     if os.sep in name and os.access(name, os.X_OK) and Path(name).is_file():
-        return None
+        copied = WORK / "builds" / f"copied-{os.getpid()}"
+        install(name, copied)
+        return copied.rename(copied.with_name(sha256_file(copied)))
     if name != "worktree":
         try:
             return git("rev-parse", "--verify", "--quiet", f"{name}^{{commit}}")
@@ -185,15 +187,12 @@ def install(source, program):
     partial.rename(program)
 
 
-def build(name, revision, release=False):
-    """Build a revision, or keep a copy of an executable as it is now, since
-    it may be rebuilt while copies run. `release` builds what users run."""
-    if revision is None:
-        digest = sha256_file(name)
-        program = WORK / "builds" / digest
-        if not program.exists():
-            install(name, program)
-        return Build(name, digest[:12], program)
+def build(name, source, release=False):
+    """The executable for what `source_of` found. `release` builds a revision
+    the way users run it. Compiling one runs its build scripts."""
+    if isinstance(source, Path):
+        return Build(name, source.name[:12], source)
+    revision = source
     kind = "release" if release else "quick"
     flags = {name: value for name, value in os.environ.items()
              if "RUSTFLAGS" in name or name.startswith("CARGO_PROFILE_")}
@@ -236,6 +235,11 @@ class Copy(NamedTuple):
     build: Build
     cases: list
 
+    def megabytes(self):
+        """The size of the files in the largest of them."""
+        return max(sum(count * size for count, size in case["files"]["groups"])
+                   for case in self.cases) >> 20
+
     def work(self):
         """Roughly what they cost the host: files, and a file's worth of
         work for every quarter of a megabyte."""
@@ -276,10 +280,8 @@ class Tunnel:
             return ["unshare", "--user", "--map-root-user", "--mount", "--propagation", "private",
                     "--net", "--pid", "--fork", "--kill-child", "--mount-proc", "--",
                     program, "native", plan, str(directory)]
-        size = max(sum(count * size for count, size in case["files"]["groups"])
-                   for case in copy.cases)
         # The files at the destination, their replacements, and as much again.
-        memory = 2048 + 4 * (size >> 20)
+        memory = 2048 + 4 * copy.megabytes()
         return ["chrt", "--idle", "0", str(self.kernel), f"mem={memory}M", "seccomp=on",
                 "time-travel=inf-cpu", f"uml_dir={directory}", "root=/dev/root",
                 "rootfstype=hostfs", "rootflags=/", "ro", f"init={program}", "con=null",
@@ -289,10 +291,9 @@ class Tunnel:
         (WORK / "vm").mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=WORK / "vm") as directory:
             directory = Path(directory)
-            cases = [dict(case, program=str(copy.build.program), preload=str(self.preload))
-                     for case in copy.cases]
-            if cases[-1].get("automatic"):
-                cases[-1]["trace"] = "trace"
+            cases = [dict(case, program=str(copy.build.program), preload=str(self.preload),
+                          virtual=not self.real) for case in copy.cases]
+            cases[-1]["trace"] = "trace"
             (directory / "plan.json").write_text(json.dumps({"runs": cases}), encoding="utf-8")
             with open(directory / "console", "wb") as console, self.lock:
                 if self.stopping:
@@ -317,8 +318,9 @@ class Tunnel:
             if not all(result.get("correct") for result in earlier):
                 return {"error": f"a copy before the measured one failed: {earlier}"[:3000]}
             result = json.loads(lines[-1])
-            if (directory / "trace").exists():
-                result["trace"] = condense((directory / "trace").read_text(encoding="utf-8"))
+            # A copy that was stopped recorded nothing, but earlier ones did.
+            result["trace"] = condense((directory / "trace").read_text(encoding="utf-8")) \
+                if result.get("correct") else None
             return result
 
     def _stop(self, process):
@@ -344,10 +346,14 @@ class Tunnel:
         if not missing:
             return results
         (WORK / "results").mkdir(parents=True, exist_ok=True)
+        # Files are held in memory: the source, the destination and what
+        # replaces it. Use no more than half of what is free.
+        largest = max(copies[indexes[0]].megabytes() for indexes in missing.values())
+        jobs = max(1, min(self.jobs, free_megabytes() // 2 // (300 + 3 * largest)))
         # Start the longest first, so that none is left running alone.
         order = sorted(missing.items(), key=lambda item: -copies[item[1][0]].work())
         started = time.monotonic()
-        pool = ThreadPoolExecutor(self.jobs)
+        pool = ThreadPoolExecutor(jobs)
         try:
             running = {pool.submit(self._run, copies[indexes[0]]): (path, indexes)
                        for path, indexes in order}
@@ -370,6 +376,12 @@ class Tunnel:
             pool.shutdown(cancel_futures=True)
             self.stopping = False
         return results
+
+
+def free_megabytes():
+    with open("/proc/meminfo", encoding="ascii") as facts:
+        return next(int(line.split()[1]) >> 10 for line in facts
+                    if line.startswith("MemAvailable:"))
 
 
 def progress(done, total, started, label):

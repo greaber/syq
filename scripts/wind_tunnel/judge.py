@@ -40,10 +40,10 @@ def seconds(results):
 
 def best_fixed(runs):
     """The fewest workers within 3% of the shortest time, in the first draw,
-    which every count has."""
-    times = {count: seconds(runs[count])[0] for count in FIXED}
-    least = min(times.values())
-    return min(count for count, time in times.items() if time <= least * 1.03)
+    which every count has. None if no count finished it."""
+    times = {count: seconds(runs[count])[0] for count in FIXED if not stopped(runs[count][0])}
+    least = min(times.values(), default=None)
+    return min((count for count, time in times.items() if time <= least * 1.03), default=None)
 
 
 def stopped(result):
@@ -142,9 +142,10 @@ def periods_of(dials):
 def losses(automatic, fixed, best, dials):
     """Seconds an automatic copy took beyond the best fixed count, by cause.
 
-    Each moment with a worker count that moves files more slowly than the best
-    fixed count did loses the difference. What that leaves unexplained, such
-    as uneven work at the end, is `rest`. It can be negative."""
+    This is an estimate. Each moment with a worker count that moved files more
+    slowly than the best one when it was fixed loses the difference. What that
+    leaves unexplained, such as the time before any worker started or uneven
+    work at the end, is `rest`. It can be negative."""
     lost = dict.fromkeys(CAUSES, 0.0)
     trace, end = automatic.get("trace"), automatic["elapsed_s"]
     behind = end - fixed[best]["elapsed_s"]
@@ -152,8 +153,7 @@ def losses(automatic, fixed, best, dials):
         return lost | {"rest": behind}
     periods = periods_of(dials)
     table = standings_of(fixed, best, periods)
-    steps = [(max(0.0, at), workers) for at, workers in trace["workers"]]
-    steps[0] = (0.0, steps[0][1])
+    steps = trace["workers"]
     last_climb = max((at for (_, low), (at, high) in zip(steps, steps[1:]) if high > low),
                      default=0.0)
     good = 0
@@ -176,6 +176,12 @@ def losses(automatic, fixed, best, dials):
     return lost
 
 
+def summary(results):
+    """How long the draws of one arm took, and how many had to be stopped."""
+    return {"s": typical(seconds(results)), "stopped": sum(map(stopped, results)),
+            "elapsed_s": seconds(results)}
+
+
 def judge(situation, runs, base, new=None):
     """Everything the report says about one situation. `runs` maps a fixed
     count or a build's name to one result per draw. Fixed counts other than
@@ -195,9 +201,8 @@ def judge(situation, runs, base, new=None):
         ratios = [time / least for time, least in zip(seconds(results), reference)]
         causes = [losses(result, {count: found[draw] for count, found in fixed.items()}, best,
                          situation.dials) for draw, result in enumerate(results)]
-        out["builds"][build] = {
-            "s": typical(seconds(results)), "behind": typical(ratios),
-            "stopped": sum(map(stopped, results)),
+        out["builds"][build] = summary(results) | {
+            "behind": typical(ratios),
             "first_s": middle([result["arrived_s"][0] for result in results])
                        if all(result["arrived_s"] for result in results) else None,
             "peak_mb": max(sum(cost(result, role, "peak_kb") for role in ROLES)
@@ -207,7 +212,6 @@ def judge(situation, runs, base, new=None):
             "lost": {cause: sum(part[cause] / least for part, least in zip(causes, reference))
                      / len(causes) for cause in CAUSES},
             "traces": [result.get("trace") for result in results],
-            "elapsed_s": seconds(results),
             "arrived_s": [result["arrived_s"] for result in results],
         }
     if new:
@@ -227,8 +231,10 @@ def cost(result, role, what):
 def standing(judged, build):
     """How a build does over all situations."""
     behind = [entry["builds"][build]["behind"] for entry in judged]
+    finished = [entry["builds"][build]["behind"] for entry in judged
+                if not entry["builds"][build]["stopped"]]
     return {
-        "within": {limit: sum(ratio <= 1 + limit for ratio in behind)
+        "within": {limit: sum(ratio <= 1 + limit for ratio in finished)
                    for limit in (0.1, 0.25, 1.0)},
         "middle": middle(behind), "worst": max(behind),
         "lost": {cause: sum(entry["builds"][build]["lost"][cause] for entry in judged)

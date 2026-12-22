@@ -28,14 +28,14 @@ pub unsafe extern "C" fn sched_getaffinity(
 
 /// No time passes while programs work in the virtual machine, so connections
 /// that a receiver would accept as they arrive all wait at once. Give them
-/// the longest queue the kernel allows instead of refusing some, each of
-/// which TCP would retry after a second.
+/// the longest queue the kernel allows there instead of refusing some, each
+/// of which TCP would retry after a second.
 ///
 /// # Safety
 /// Called in place of the C library's function, with its arguments.
 #[no_mangle]
 pub unsafe extern "C" fn listen(socket: libc::c_int, backlog: libc::c_int) -> libc::c_int {
-    let backlog = if std::env::var_os("WIND_TUNNEL_CPUS").is_some() {
+    let backlog = if std::env::var_os("WIND_TUNNEL_VIRTUAL").is_some_and(|value| value == "true") {
         libc::c_int::MAX
     } else {
         backlog

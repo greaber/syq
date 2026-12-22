@@ -14,15 +14,35 @@ def times(ratio):
 
 
 def span(value):
-    return f"{value:.1f} s" if value < 100 else f"{value:.0f} s"
+    return f"{value:.{2 if value < 1 else 1 if value < 100 else 0}f} s"
 
 
-def lasted(build):
-    """How long a build's copies took, or that some had to be stopped."""
-    if not build["stopped"]:
-        return span(build["s"])
-    text, draws = f"over {situations.LIMIT_S} s", len(build["elapsed_s"])
-    return text if build["stopped"] == draws else f"{text} in {build['stopped']} of {draws}"
+def lasted(summary):
+    """How long an arm's copies took, or that some had to be stopped."""
+    if not summary["stopped"]:
+        return span(summary["s"])
+    text, draws = f"over {situations.LIMIT_S} s", len(summary["elapsed_s"])
+    return text if summary["stopped"] == draws else f"{text} in {summary['stopped']} of {draws}"
+
+
+def in_words(entry, base, new):
+    """The verdict on one situation. How many times as long a stopped copy
+    would have taken is not known."""
+    change = entry["change"]
+    before, after = (entry["builds"][build]["stopped"] for build in (base, new))
+    if change["verdict"] == "same":
+        return "no real difference"
+    if change["verdict"] == "unfinished":
+        return "stopped at the time limit both before and after"
+    if change["verdict"] == "mixed":
+        return f"{times(change['worst'])} as long at worst"
+    if after > before:
+        return "stopped at the time limit"
+    if after < before:
+        return "no longer stopped at the time limit"
+    if change["verdict"] == "better":
+        return f"{times(1 / change['ratio'])} as fast"
+    return f"{times(change['ratio'])} as long"
 
 
 def table(rows):
@@ -44,15 +64,8 @@ def changes(judged, base, new):
             names = ", ".join(entry["title"] for entry in chosen)
             parts.append(f"{heading} in {len(chosen)}\n  {names}")
             continue
-        rows = []
-        for entry in chosen:
-            before, after = (lasted(entry["builds"][build]) for build in (base, new))
-            ratio = entry["change"]["worst"] if verdict == "mixed" else entry["change"]["ratio"]
-            if verdict == "better":
-                note = f"{times(1 / ratio)} as fast"
-            else:
-                note = f"{times(ratio)} as long" + (" at worst" if verdict == "mixed" else "")
-            rows.append((entry["title"], before, "→", after, note))
+        rows = [(entry["title"], lasted(entry["builds"][base]), "→", lasted(entry["builds"][new]),
+                 in_words(entry, base, new)) for entry in chosen]
         parts.append(f"{heading} in {len(chosen)}\n{table(rows)}")
     late = []
     for entry in judged:
@@ -83,7 +96,8 @@ def standings(judged, builds):
         memory.append((text, *(f"{pick([entry['builds'][build]['peak_mb'] for entry in judged]):.0f} MB"
                                for build in builds)))
     return ("Time taken, against the best fixed worker count\n" + table(rows)
-            + "\n\nWhat the extra time went to, on average, as a share of that best time\n"
+            + "\n\nWhat the extra time went to, as an estimate, on average, as a share of that "
+            "best time\n"
             + table(lost) + "\n\nPeak memory, coordinator and receiver together\n" + table(memory))
 
 
@@ -118,8 +132,9 @@ def page(judged, builds, about):
         title = (f"Within a quarter of the best fixed count in {found[0]['within'][0.25]} "
                  f"of {len(judged)} situations")
     data = {"headline": title, "about": about, "builds": builds, "limit": situations.LIMIT_S,
-            "situations": [entry | {"words": situations.words(entry["dials"])}
-                           for entry in judged],
+            "situations": [entry | {"words": situations.words(entry["dials"]),
+                                    "verdict": in_words(entry, *builds) if "change" in entry
+                                    else ""} for entry in judged],
             "causes": [(text, *(one["lost"][cause] for one in found))
                        for cause, text in judge.CAUSES.items()]}
     template = Path(__file__).with_name("report.html").read_text(encoding="utf-8")
@@ -153,13 +168,14 @@ def reality(chosen, virtual, real, builds, best, kernels):
             if arm is None:
                 cells.append("")
                 continue
-            truth = judge.typical(judge.seconds(truths[arm]))
+            truth = judge.summary(truths[arm])
             if guesses:
-                guess = judge.typical(judge.seconds(guesses[arm]))
-                ratios.append(truth / guess)
-                cells.append(f"{span(guess)}, {span(truth)}")
+                guess = judge.summary(guesses[arm])
+                if not truth["stopped"] and not guess["stopped"]:
+                    ratios.append(truth["s"] / guess["s"])
+                cells.append(f"{lasted(guess)}, {lasted(truth)}")
             else:
-                cells.append(f"–, {truth:.2f} s")
+                cells.append(f"–, {lasted(truth)}")
         rows.append((situation.title, *cells))
         costs.append((situation.title, *(cost_words(truths[arm]) if arm else ""
                                          for arm in [*builds, best.get(situation.name)])))

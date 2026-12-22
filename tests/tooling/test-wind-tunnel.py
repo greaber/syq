@@ -68,6 +68,17 @@ class Judging(unittest.TestCase):
         self.assertEqual(judge.best_fixed({count: [result(time)]
                                            for count, time in STEADY.items()}), 32)
 
+    def test_a_count_that_was_stopped_is_never_the_best(self):
+        runs = {count: [STOPPED] for count in judge.FIXED}
+        self.assertIsNone(judge.best_fixed(runs))
+        self.assertEqual(judge.best_fixed(runs | {128: [result(2980)]}), 128)
+
+    def test_time_before_any_worker_started_is_not_blamed_on_their_number(self):
+        fixed = {2: result(20), 8: result(10)}
+        lost = judge.losses(result(10, [[9, 2], [9.5, 8]]), fixed, 8, {})
+        self.assertAlmostEqual(lost["climbing"], 0.25)
+        self.assertAlmostEqual(lost["rest"], -0.25)
+
     def test_time_lost_is_put_down_to_its_cause(self):
         causes = {
             "climbing": [(0, 4), (5, 32)],
@@ -153,8 +164,13 @@ class Judging(unittest.TestCase):
         runs["third"] = [runs["build"][0], STOPPED]
         for after, cell in (("other", "over 3000 s"), ("third", "over 3000 s in 1 of 2")):
             judged = [judge.judge(situation, runs, "build", after)]
-            self.assertIn(cell, report.changes(judged, "build", after))
+            self.assertIn(cell + "  stopped at the time limit",
+                          report.changes(judged, "build", after))
             self.assertIn(cell, report.details(judged, ["build", after]))
+            # However slow the best fixed count is, it did finish.
+            judged[0]["builds"][after]["behind"] = 1.01
+            self.assertEqual(judge.standing(judged, after)["within"][0.1], 0)
+            self.assertEqual(judge.standing(judged, "build")["within"][0.1], 1)
         judged = [judge.judge(situation, runs | {"same": runs["other"]}, "other", "same")]
         self.assertIn("Stopped at the time limit both before and after in 1\n  Steady",
                       report.changes(judged, "other", "same"))
@@ -197,6 +213,11 @@ class Judging(unittest.TestCase):
         self.assertIn("1.10 times as long as virtual ones", text)
         self.assertIn("2.0+1.0 s, 2+1 MB", text)
         self.assertNotIn("differently", text)
+        real["steady"]["build"] = [STOPPED]
+        text = report.reality(chosen, virtual, real, ["build"], {"steady": 8}, ("6.18.70", "7.2.7"))
+        self.assertIn("10.0 s, over 3000 s", text)
+        self.assertIn("1.00 times as long as virtual ones", text)
+        self.assertIn("differently", text)
 
 
 class Situations(unittest.TestCase):
@@ -220,6 +241,7 @@ class Situations(unittest.TestCase):
                       {"change": {"at_s": 1, "by": 0.5, "of": "capacity"}},
                       {"change": {"at_s": 1, "by": 1}},
                       {"at_once": 1, "change": {"at_s": 1, "by": 0.42, "of": "capacity"}},
+                      {"at_once": 8.5},
                       {"earlier": {"copies": 1, "files": 5}},
                       {"earlier": {"copies": 1, "crowd": [8, 0.5]}}):
             with self.assertRaises(ValueError, msg=dials):
@@ -277,6 +299,11 @@ class Situations(unittest.TestCase):
     def test_timing_given_to_the_guest_matches_the_dials(self):
         dials = situations.full({"request_ms": 20, "crowd": [16, 0.5]})
         place = situations.volume(dials, 1, 1)
+        # The guest reads counts as integers. A pause stops everything.
+        pause = {"at_s": 1, "by": 0, "for_s": 2, "of": "capacity"}
+        paused = situations.volume(situations.full({"at_once": 8.0, "change": pause}), 1, 1)
+        self.assertEqual(json.dumps(paused["channels"]), "8")
+        self.assertEqual(paused["schedule"][0], {"at_s": 1, "speed": 0, "shared_speed": 0})
         # Storage is at its fastest with exactly the count it is said to be.
         self.assertAlmostEqual(place["requests_per_second"], 16 / 0.020)
         self.assertNotIn("disk", place)
@@ -345,21 +372,35 @@ class Evaluating(unittest.TestCase):
 
     def test_a_copy_that_fell_back_from_tcp_is_not_passed_off_as_one_over_tcp(self):
         class Tunnel:
-            transports = ["Ssh", "Local"]
+            automatic = fixed = over = ["Local", "EncryptedTcp"]
 
             def run(self, copies, _label):
-                trace = {"start": None, "transports": self.transports, "workers": [],
-                         "decisions": []}
-                return [result(3) | {"trace": trace if copy.cases[-1]["automatic"] else None}
-                        for copy in copies]
+                def one(automatic):
+                    transports = self.automatic if automatic else self.fixed
+                    return result(9 if automatic else 3) | {"trace": {
+                        "start": None, "transports": transports, "workers": [], "decisions": []}}
+                return [one(copy.cases[-1]["automatic"]) for copy in copies]
         base = machine.Build("base", "", None)
         dials = {"files": 10, "place": "tcp", "link_mb_s": 10}
         situation = situations.Situation("one", "One", dials)
-        with self.assertRaisesRegex(ToolError, "did not go over TCP"):
-            evaluate.compare(Tunnel(), [situation], 1, base, None)
-        self.assertEqual(Hunt(evaluate.Runs(Tunnel(), base), None).measure([dials]), [0])
-        Tunnel.transports = ["Local", "EncryptedTcp"]
         self.assertEqual(len(evaluate.compare(Tunnel(), [situation], 1, base, None)), 1)
+        self.assertAlmostEqual(
+            Hunt(evaluate.Runs(Tunnel(), base), None).measure([dials])[0], 3)
+        self.assertTrue(evaluate.strayed(situation, [result(3)]))
+        self.assertFalse(evaluate.strayed(situation, [STOPPED]))
+        for Tunnel.automatic, Tunnel.fixed in ((["Ssh", "Local"], Tunnel.over),
+                                               (Tunnel.over, ["Ssh", "Local"])):
+            with self.assertRaisesRegex(ToolError, "did not go over TCP"):
+                evaluate.compare(Tunnel(), [situation], 1, base, None)
+            self.assertEqual(Hunt(evaluate.Runs(Tunnel(), base), None).measure([dials]), [0])
+
+    def test_a_situation_no_fixed_count_can_finish_is_refused(self):
+        class Tunnel:
+            def run(self, copies, _label):
+                return [STOPPED] * len(copies)
+        situation = situations.Situation("one", "One", {"files": 10})
+        with self.assertRaisesRegex(ToolError, "too slow to judge"):
+            evaluate.compare(Tunnel(), [situation], 1, machine.Build("base", "", None), None)
 
     def test_a_copy_that_never_ends_is_a_result_but_a_wrong_one_is_not(self):
         self.assertEqual(judge.seconds(self.add(STOPPED)["base"]), [3000, 3000])
@@ -425,11 +466,12 @@ class Builds(unittest.TestCase):
             program.write_text("one", encoding="utf-8")
             program.chmod(0o755)
             with mock.patch.object(machine, "WORK", Path(directory, "work")):
-                self.assertIsNone(machine.commit_of(str(program)))
-                build = machine.build(str(program), None)
+                source = machine.source_of(str(program))
                 program.write_text("two", encoding="utf-8")
-                self.assertEqual(build.program.read_text(encoding="utf-8"), "one")
-                self.assertNotEqual(machine.build(str(program), None).program, build.program)
+                for release in (False, True):
+                    build = machine.build(str(program), source, release)
+                    self.assertEqual(build.program.read_text(encoding="utf-8"), "one")
+                self.assertNotEqual(machine.source_of(str(program)), source)
 
     def test_unchanged_edits_stand_for_one_commit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -442,15 +484,15 @@ class Builds(unittest.TestCase):
             git("add", "file")
             git("commit", "-q", "-m", "first")
             with mock.patch.object(machine, "ROOT", Path(directory)):
-                self.assertEqual(machine.commit_of("worktree"), git("rev-parse", "HEAD"))
+                self.assertEqual(machine.source_of("worktree"), git("rev-parse", "HEAD"))
                 file.write_text("two", encoding="utf-8")
-                commit = machine.commit_of("worktree")
+                commit = machine.source_of("worktree")
                 self.assertEqual(git("show", f"{commit}:file"), "two")
                 git("stash", "create")
                 os.utime(file, (1, 1))
-                self.assertEqual(machine.commit_of("worktree"), commit)
+                self.assertEqual(machine.source_of("worktree"), commit)
                 with self.assertRaisesRegex(ToolError, "neither a Git revision"):
-                    machine.commit_of("no-such-branch")
+                    machine.source_of("no-such-branch")
 
 
 class CommandLine(unittest.TestCase):

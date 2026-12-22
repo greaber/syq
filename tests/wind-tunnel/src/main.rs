@@ -3,8 +3,8 @@
 //! `wind-tunnel guest PLAN RESULTS` is the first process of the virtual
 //! machine that `scripts/wind-tunnel.py` boots, where waiting takes no real
 //! time. `wind-tunnel native PLAN RESULTS` runs the same plan in real time,
-//! in namespaces of its own. Either way it can write nowhere on the host but
-//! in RESULTS.
+//! in namespaces of its own. Either way the host's files are read-only except
+//! in RESULTS, which stops stray writes. A program out to undo that could.
 
 mod far;
 mod fuse;
@@ -151,10 +151,10 @@ fn main() {
         eprintln!("usage: wind-tunnel guest|native PLAN RESULTS");
         std::process::exit(2);
     };
-    // As the guest it mounts over the root and turns the machine off, so it
-    // must be the first process of a machine of its own.
-    if role == "guest" && std::process::id() != 1 {
-        eprintln!("wind-tunnel: only a virtual machine's first process can be its guest");
+    // It changes every mount and, as the guest, turns the machine off. So it
+    // must be the first process of a machine or namespace of its own.
+    if std::process::id() != 1 {
+        eprintln!("wind-tunnel: start this with scripts/wind-tunnel.py");
         std::process::exit(2);
     }
     let outcome = match role.as_str() {

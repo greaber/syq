@@ -27,17 +27,17 @@ from wind_tunnel.search import Hunt
 
 
 def subjects(options):
-    """What to judge and first, if there is such a thing, what it changes.
-    Each is a name with the commit it stands for now, whatever moves later."""
-    commit, base = machine.commit_of(options.build), options.base
-    if base is None and commit:
-        base = machine.git("merge-base", "origin/master", commit)
-    return [(name, machine.commit_of(name)) for name in [base] if name] + [(options.build, commit)]
+    """What to judge and first, if there is such a thing, what it changes, as
+    names with what each stands for."""
+    new, base = machine.source_of(options.build), options.base
+    if base is None and isinstance(new, str):
+        base = machine.git("merge-base", "origin/master", new)
+    return [(name, machine.source_of(name)) for name in [base] if name] + [(options.build, new)]
 
 
 def builds(chosen, release=False):
     """The build to judge and None, or the build it changes and itself."""
-    made = [machine.build(name, commit, release) for name, commit in chosen]
+    made = [machine.build(name, source, release) for name, source in chosen]
     # A revision that is already on master changes nothing to compare with.
     return made if made[0].program != made[-1].program else (made[-1], None)
 

@@ -45,8 +45,13 @@ class Runs:
         draws, to compare like with like."""
         self.add([(situation, count, 1) for situation in chosen for count in judge.FIXED],
                  "copies with fixed counts")
-        self.add([(situation, judge.best_fixed(self.results[situation.name]), draws)
-                  for situation in chosen], "copies with the best fixed counts")
+        best = [(situation, judge.best_fixed(self.results[situation.name]), draws)
+                for situation in chosen]
+        for situation, count, _ in best:
+            if count is None:
+                raise ToolError(f"{situation.name} is too slow to judge: no fixed worker count "
+                                f"finished it in {situations.LIMIT_S} s")
+        self.add(best, "copies with the best fixed counts")
 
     def judge(self, chosen):
         return [judge.judge(situation, self.results[situation.name], self.base.name,
@@ -54,19 +59,22 @@ class Runs:
 
 
 def strayed(situation, results):
-    """Whether copies meant to send their data over TCP fell back to SSH."""
+    """Whether copies meant to go over TCP did not, or cannot show it. What
+    counts is the way a copy set out. A worker that turns to SSH while the
+    link is down is part of the situation."""
     return situation.dials.get("place") == "tcp" and not all(
-        any("Tcp" in transport for transport in result["trace"]["transports"])
-        for result in results if result.get("trace"))
+        judge.stopped(result) or result["trace"]
+        and any("Tcp" in transport for transport in result["trace"]["transports"])
+        for result in results)
 
 
 def compare(tunnel, chosen, draws, base, new):
     runs = Runs(tunnel, base, new)
-    automatic = [(situation, build, draws) for situation in chosen
-                 for build in (base, new) if build]
-    runs.add(automatic, "automatic copies")
-    for situation, build, _ in automatic:
-        if strayed(situation, runs.of(situation, build)):
-            raise ToolError(f"{situation.name} with {build.name}: the data did not go over TCP")
+    runs.add([(situation, build, draws) for situation in chosen
+              for build in (base, new) if build], "automatic copies")
     runs.sweep(chosen, draws)
+    for situation in chosen:
+        for name, results in runs.results[situation.name].items():
+            if strayed(situation, results):
+                raise ToolError(f"{situation.name} with {name}: the data did not go over TCP")
     return runs.judge(chosen)

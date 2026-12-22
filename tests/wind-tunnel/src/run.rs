@@ -151,13 +151,14 @@ fn verify(path: &Path, files: &FileSet, version: u64) -> io::Result<(u64, u64)> 
     let (mut wrong, mut extra) = (0, 0);
     let (mut directories, mut names) = (HashSet::new(), HashSet::new());
     let (mut expected, mut bytes) = (vec![0; 1 << 20], vec![0; 1 << 20]);
+    let there = fs::symlink_metadata(path).is_ok_and(|root| root.is_dir());
     for index in 0..files.count() {
         let file = files.file(index, version);
         let name = Path::new(&file.directory).join(&file.name);
         let mut right = || -> io::Result<bool> {
             let mut copied = fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(path.join(&name))?;
             let metadata = copied.metadata()?;
             let modified = (metadata.mtime() as u64, metadata.mtime_nsec() as u32);
@@ -176,7 +177,7 @@ fn verify(path: &Path, files: &FileSet, version: u64) -> io::Result<(u64, u64)> 
             }
             Ok(true)
         };
-        wrong += u64::from(!right().unwrap_or(false));
+        wrong += u64::from(!(there && right().unwrap_or(false)));
         directories.insert(PathBuf::from(file.directory));
         names.insert(name);
     }
@@ -509,13 +510,14 @@ fn file_set(description: &Value) -> FileSet {
 }
 
 /// What `preload` needs, in every process of the program on either machine.
-fn disguise(case: &Value, work: &Path) -> [(&'static str, String); 3] {
+fn disguise(case: &Value, work: &Path) -> [(&'static str, String); 4] {
     [
         (
             "LD_PRELOAD",
             case["preload"].as_str().unwrap_or_default().to_owned(),
         ),
         ("WIND_TUNNEL_CPUS", case["cpus"].to_string()),
+        ("WIND_TUNNEL_VIRTUAL", case["virtual"].to_string()),
         (
             "WIND_TUNNEL_COSTS",
             work.join("costs").display().to_string(),
@@ -645,8 +647,12 @@ mod tests {
         let other = verify(&root, &files, 1).unwrap();
         std::os::unix::fs::symlink("f0000000", root.join("d0000/extra")).unwrap();
         let more = verify(&root, &files, 0).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let elsewhere = verify(&link, &files, 0).unwrap().0;
         fs::remove_dir_all(&root).unwrap();
         assert!(times[0].is_none() && times[1].is_some());
         assert_eq!((right, other, more), ((0, 0), (2, 0), (0, 1)));
+        assert_eq!(elsewhere, 2);
     }
 }

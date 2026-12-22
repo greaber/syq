@@ -73,7 +73,8 @@ hand. Choose a row to see what happened.</p>
 <div class="card"><div class="legend" id="legend"></div>
 <div id="scale" aria-hidden="true"></div><ol id="overview"></ol></div>
 <h2>What the extra time went to</h2>
-<p class="quiet">Averaged over all situations, as a share of the best fixed count's time.</p>
+<p class="quiet">An estimate, averaged over all situations, as a share of the best fixed count's
+time.</p>
 <div class="card"><table id="causes"></table></div>
 <h2>Every situation</h2>
 <div id="details"></div>
@@ -86,7 +87,7 @@ const hues = builds.length > 1 ? ["var(--before)", "var(--after)"] : ["var(--aft
 const labels = builds.length > 1 ? ["Before", "After"] : ["This build"];
 const times = ratio => (ratio >= 1.95 ? ratio.toFixed(1) : ratio.toFixed(2)) + "×";
 const secs = value => value >= data.limit ? `over ${data.limit} s`
-  : (value < 100 ? value.toFixed(1) : Math.round(value)) + " s";
+  : value.toFixed(value < 1 ? 2 : value < 100 ? 1 : 0) + " s";
 const share = value => (value < 0 ? "−" : "+") + Math.abs(Math.round(value * 100)) + "%";
 
 function element(name, attributes = {}, ...children) {
@@ -177,12 +178,10 @@ function details() {
   for (const [index, row] of data.situations.entries()) {
     const card = element("div", {class: "card", id: "s" + index});
     const change = row.change, draw = row.shown, draws = row.best_arrived_s.length;
-    const verdict = !change ? "" : {worse: `▲ slower: ${times(change.ratio)} as long`,
-      mixed: `▲ up to ${times(change.worst)} as long in one draw`,
-      unfinished: "stopped at the time limit both before and after", better: `▼ faster: ${times(1 / change.ratio)} as fast`,
-      same: "no real difference"}[change.verdict];
+    const mark = !change ? "" : {worse: "▲ slower: ", mixed: "▲ slower in some draws: ",
+      better: "▼ faster: "}[change.verdict] ?? "";
     card.append(element("div", {class: "head"}, element("h3", {}, row.title),
-      element("span", {class: "verdict"}, verdict)), element("p", {class: "quiet"}, row.words
+      element("span", {class: "verdict"}, mark + row.verdict)), element("p", {class: "quiet"}, row.words
         + (draws > 1 ? ` The charts show draw ${draw + 1} of ${draws}.` : "")));
     const best = row.best_arrived_s[draw];
     const end = Math.max(...builds.map(build => row.builds[build].elapsed_s[draw]), best?.at(-1) ?? 0) * 1.02;
