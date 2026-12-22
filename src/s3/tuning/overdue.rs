@@ -1,0 +1,591 @@
+//! Long requests that hold a copy up, and go again.
+//!
+//! Where many connections share a path that drops packets once it is full, a
+//! few of them end up with hardly any share of it, and need seconds for what
+//! the others do in a moment. Each holds a slot meanwhile, and at the end the
+//! copy waits for them alone. So long requests report what they move, and one
+//! that would outlast the rest of the copy by far goes again, on another
+//! connection and with one request fewer in flight.
+//!
+//! A download goes on from where it was. An upload has to start over, so what
+//! uploads send twice is kept to an eighth of what the copy has sent. One whose
+//! body the connection has taken is left alone, however long the answer takes:
+//! the service may have stored it.
+use super::{Budget, ControlSamples, InLine, Permit, Status};
+use aws_sdk_s3::primitives::ByteStream;
+use aws_smithy_runtime_api::box_error::BoxError;
+use aws_smithy_types::body::SdkBody;
+use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, Weak},
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{sync::Notify, time::Instant};
+
+/// The shortest request to follow. Others end before there is much to see.
+const LONG: u64 = 4 << 20;
+/// What counts as a round trip before the endpoint has answered.
+const UNKNOWN_ROUND: Duration = Duration::from_millis(100);
+/// The bounds of the time between two looks at the requests, which is a round
+/// trip.
+const OFTEN: Duration = Duration::from_millis(20);
+const SELDOM: Duration = Duration::from_millis(300);
+/// The round trips that a new connection takes to come up to speed, and those
+/// it takes to connect and send the request.
+const RAMP: f64 = 8.0;
+const CONNECT: f64 = 6.0;
+/// A request's speed is what it moved in an eighth of the time that the copy
+/// still takes, or a quarter of what the next attempt would. That is at least
+/// so many round trips and seconds, and for the first at most `MOST` seconds. A
+/// connection takes an upload in steps of up to a megabyte or so, whenever its
+/// buffer has room, so an upload's speed also covers several of those at the
+/// usual speed.
+const LEAST_ROUNDS: f64 = 6.0;
+const LEAST: f64 = 0.2;
+const MOST: f64 = 5.0;
+const STEPS: f64 = (4 << 20) as f64;
+/// A request goes again if it would take this much longer than the rest of the
+/// copy, and than the next attempt at it would.
+const OUTLASTS: f64 = 1.5;
+const FASTER: f64 = 1.3;
+/// What uploads may send twice, as a share of what has been sent.
+const TWICE: u64 = 8;
+/// Requests in flight below which those that go again do not lower the limit.
+const FEW: usize = 8;
+
+/// What the budget knows of the long requests in flight.
+#[derive(Default)]
+pub(super) struct Overdue {
+    moving: Vec<Arc<Moving>>,
+    /// Whether a task looks at them.
+    watched: bool,
+    /// Bytes of finished requests, long or not, and those that uploads sent in
+    /// vain.
+    finished: u64,
+    vain: u64,
+    /// The speeds of the last long requests to finish.
+    speeds: VecDeque<f64>,
+    /// What all requests together had moved of late, by the seconds since
+    /// `began`.
+    began: Option<Instant>,
+    trail: Trail,
+    /// The rate at which they did while enough of them were in flight, or 0,
+    /// each one's share of it, and the best such rate of late.
+    rate: f64,
+    share: f64,
+    best: f64,
+    busiest: usize,
+    /// Seconds until the rest of the copy is done at that rate.
+    end: f64,
+}
+
+/// Where a copy stands. Times are in seconds, and rates in bytes per second.
+#[derive(Clone, Copy, Debug)]
+struct Pace {
+    now: f64,
+    round: f64,
+    /// The time over which a request's speed counts.
+    span: f64,
+    /// What all requests together have moved, and what is left.
+    total: u64,
+    left: f64,
+    /// The rate at which they do, unless too few are in flight to fill the
+    /// path. Then it counts how fast they were before.
+    busy: bool,
+    rate: f64,
+    best: f64,
+    /// The speed of a usual request.
+    usual: f64,
+}
+
+/// What a request and all of them together had moved at some time, which a
+/// request counts by how long its connection has had for it.
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    took: f64,
+    bytes: u64,
+    now: f64,
+    total: u64,
+}
+#[derive(Debug, Default)]
+struct Trail(VecDeque<Mark>);
+impl Trail {
+    /// The mark `span` seconds before `mark` or a little earlier, once there
+    /// is one.
+    fn back(&mut self, mark: Mark, span: f64) -> Option<Mark> {
+        let trail = &mut self.0;
+        let enough = |last: &Mark| mark.took >= last.took + span / 8.0;
+        if trail.back().is_none_or(enough) {
+            trail.push_back(mark);
+        }
+        while trail.len() > 1 && trail[1].took + span <= mark.took {
+            trail.pop_front();
+        }
+        Some(trail[0]).filter(|then| then.took + span <= mark.took)
+    }
+}
+
+/// One attempt at a long request.
+struct Moving {
+    upload: bool,
+    /// The bytes that the request is to move, and those that earlier attempts
+    /// have moved.
+    size: u64,
+    done: u64,
+    /// How often it went again before.
+    tries: u32,
+    progress: Mutex<Moved>,
+    /// Wakes the request when it is to go again.
+    overdue: Notify,
+}
+#[derive(Default)]
+struct Moved {
+    bytes: u64,
+    /// When its first bytes moved, for how long it was then kept waiting by
+    /// something other than the connection, and since when it has been.
+    began: Option<Instant>,
+    away: Duration,
+    since: Option<Instant>,
+    trail: Trail,
+    again: bool,
+}
+impl Moved {
+    fn add(&mut self, bytes: usize) {
+        self.bytes += bytes as u64;
+        if self.began.is_none() {
+            self.began = Some(Instant::now());
+        }
+    }
+    fn pause(&mut self) {
+        if self.began.is_some() && self.since.is_none() {
+            self.since = Some(Instant::now());
+        }
+    }
+    fn resume(&mut self) {
+        if let Some(since) = self.since.take() {
+            self.away += since.elapsed();
+        }
+    }
+    /// The seconds that the connection has had for the bytes.
+    fn took(&self, now: Instant) -> Option<f64> {
+        let until = self.since.unwrap_or(now);
+        let took = until.saturating_duration_since(self.began?);
+        Some(took.saturating_sub(self.away).as_secs_f64())
+    }
+}
+impl Moving {
+    fn progress(&self) -> std::sync::MutexGuard<'_, Moved> {
+        self.progress.lock().unwrap()
+    }
+    /// How long this attempt will still take, if that is so long that the
+    /// request had better go again.
+    fn outlasts(&self, pace: Pace) -> Option<f64> {
+        let moved = &mut *self.progress();
+        let took = moved.took(Instant::now());
+        let took = took.filter(|took| *took >= RAMP * pace.round)?;
+        let rest = self.size.saturating_sub(self.done + moved.bytes);
+        let again = if self.upload { self.size } else { rest };
+        let next = CONNECT * pace.round + again as f64 / pace.usual;
+        let mut span = pace.span.max(next / 4.0);
+        if self.upload {
+            span = span.max(STEPS / pace.usual);
+        }
+        // It may be the request that is slow. Each time it goes again, that
+        // takes twice as long to show.
+        span *= f64::from(self.tries).exp2();
+        let mark = Mark {
+            took,
+            bytes: moved.bytes,
+            now: pace.now,
+            total: pace.total,
+        };
+        let then = moved.trail.back(mark, span)?;
+        if rest == 0 || moved.again {
+            return None;
+        }
+        let rate = if pace.busy {
+            // The rate of all in the same time. If that was poor, the path was
+            // slow, and another connection would have been as well.
+            let moved = pace.total.saturating_sub(then.total) as f64;
+            Some(moved / (pace.now - then.now)).filter(|rate| *rate > pace.best / 4.0)?
+        } else {
+            pace.rate
+        };
+        let end = pace.left / rate;
+        let speed = (moved.bytes - then.bytes) as f64 / (took - then.took);
+        let left = rest as f64 / speed.max(1.0);
+        (left > OUTLASTS * end + RAMP * pace.round && left > FASTER * next + 0.05).then_some(left)
+    }
+}
+
+impl Overdue {
+    /// Forget the last batch, except for the requests it left in flight.
+    pub fn restart(&mut self) {
+        *self = Self {
+            moving: std::mem::take(&mut self.moving),
+            watched: self.watched,
+            ..Self::default()
+        };
+    }
+    /// A request that moved `bytes` finished.
+    pub fn finished(&mut self, bytes: u64) {
+        self.finished += bytes;
+    }
+    /// Have requests go again that hold the copy up, which has `left` bytes to
+    /// move, all those of the requests in flight included.
+    fn look(&mut self, now: Instant, round: f64, left: u64) {
+        let began = *self.began.get_or_insert(now);
+        let now = now.saturating_duration_since(began).as_secs_f64();
+        let flight = self.moving.len();
+        let (mut sent, mut total) = (0, self.finished);
+        for moving in &self.moving {
+            sent += moving.size;
+            total += moving.done + moving.progress().bytes;
+        }
+        let least = LEAST.max(LEAST_ROUNDS * round);
+        let span = (self.end / 8.0).clamp(least, least.max(MOST));
+        // The last few requests do not fill the path, least of all those that
+        // are overdue.
+        self.busiest = self.busiest.max(flight);
+        let busy = left > sent || 2 * flight >= self.busiest;
+        let mark = Mark {
+            took: now,
+            bytes: total,
+            now,
+            total,
+        };
+        let then = self.trail.back(mark, span);
+        if let Some(then) = then.filter(|_| busy || self.rate == 0.0) {
+            let rate = total.saturating_sub(then.total) as f64 / (now - then.now);
+            let fades = round.clamp(OFTEN.as_secs_f64(), SELDOM.as_secs_f64()) / (8.0 * span);
+            self.best = rate.max(self.best * (1.0 - fades));
+            if rate > self.best / 4.0 {
+                self.rate = rate;
+                self.share = rate / flight as f64;
+            }
+        }
+        if self.rate == 0.0 {
+            // Nothing is known yet. Follow each request all the same.
+            self.share = f64::INFINITY;
+        }
+        let usual = if self.speeds.len() < 4 {
+            self.share
+        } else {
+            let mut speeds: Vec<f64> = self.speeds.iter().copied().collect();
+            speeds.sort_unstable_by(f64::total_cmp);
+            speeds[speeds.len() / 2]
+        };
+        let left = left.saturating_sub(total - self.finished) as f64;
+        self.end = if self.rate > 0.0 {
+            left / self.rate
+        } else {
+            0.0
+        };
+        let pace = Pace {
+            now,
+            round,
+            span,
+            total,
+            left,
+            busy,
+            rate: self.rate,
+            best: self.best,
+            usual: usual.max(1.0),
+        };
+        let mut overdue: Vec<_> = self
+            .moving
+            .iter()
+            .filter_map(|moving| Some((moving.outlasts(pace)?, moving.clone())))
+            .collect();
+        overdue.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // A few at a time, since the others gain from each.
+        for (left, moving) in overdue.into_iter().take(1 + flight / 8) {
+            self.send_again(&moving, left);
+        }
+    }
+    /// Have `moving` go again, unless its body has been taken meanwhile or
+    /// uploads have sent enough in vain.
+    fn send_again(&mut self, moving: &Moving, left: f64) -> bool {
+        let mut progress = moving.progress();
+        if moving.upload {
+            let vain = self.vain + progress.bytes;
+            if progress.bytes >= moving.size || vain > self.finished / TWICE {
+                return false;
+            }
+            self.vain = vain;
+        }
+        progress.again = true;
+        moving.overdue.notify_one();
+        crate::s3::diagnostics::record(serde_json::json!({
+            "phase": "request_overdue",
+            "bytes": moving.size,
+            "moved": moving.done + progress.bytes,
+            "left_s": left,
+            "copy_left_s": self.end,
+        }));
+        true
+    }
+}
+
+/// The copy whose requests a budget follows.
+pub(super) struct Job {
+    control: Arc<ControlSamples>,
+    left: Box<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl Budget {
+    /// Send long requests again that hold the copy up, which has as many bytes
+    /// to move as `left` returns. Counts the user fixed stay as they are.
+    pub(super) fn follow(
+        &self,
+        control: Arc<ControlSamples>,
+        left: impl Fn() -> u64 + Send + Sync + 'static,
+    ) {
+        if self.state.lock().unwrap().control.is_some() {
+            let left = Box::new(left);
+            let _ = self.job.set(Job { control, left });
+        }
+    }
+    /// Look at the long requests in flight. Returns when to do so again, if
+    /// there are any.
+    fn look(&self) -> Option<Duration> {
+        let job = self.job.get()?;
+        let mut state = self.state.lock().unwrap();
+        if state.overdue.moving.is_empty() {
+            state.overdue.watched = false;
+            return None;
+        }
+        let round = job.control.round_trip().unwrap_or(UNKNOWN_ROUND);
+        // While the service refuses requests, how many it takes sets the pace.
+        if state.pressure.is_none() {
+            let left = (job.left)();
+            state
+                .overdue
+                .look(Instant::now(), round.as_secs_f64(), left);
+        }
+        Some(round.clamp(OFTEN, SELDOM))
+    }
+    async fn watch(budget: Weak<Self>) {
+        while let Some(wait) = budget.upgrade().and_then(|budget| budget.look()) {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+impl Permit {
+    /// Follow an attempt to upload, or else download, `size` bytes, of which
+    /// `done` are there already.
+    pub fn attempt(&self, upload: bool, size: u64, done: u64) -> Attempt {
+        let budget = &self.turn.budget;
+        if size < LONG || budget.job.get().is_none() {
+            return Attempt(None);
+        }
+        let mut state = budget.state.lock().unwrap();
+        let moving = Arc::new(Moving {
+            upload,
+            size,
+            done,
+            tries: self.turn.place.lock().unwrap().tries,
+            progress: Default::default(),
+            overdue: Notify::new(),
+        });
+        state.overdue.moving.push(moving.clone());
+        if !std::mem::replace(&mut state.overdue.watched, true) {
+            tokio::spawn(Budget::watch(Arc::downgrade(budget)));
+        }
+        Attempt(Some(Followed {
+            budget: budget.clone(),
+            moving,
+        }))
+    }
+    /// Upload `length` bytes with `send`, which gets the `body` for each attempt,
+    /// until the request is not overdue.
+    pub async fn upload<O, E, F>(
+        &self,
+        length: u64,
+        body: impl Fn() -> ByteStream,
+        send: impl Fn(ByteStream) -> F,
+    ) -> anyhow::Result<Result<O, E>>
+    where
+        F: Future<Output = anyhow::Result<Result<O, E>>>,
+    {
+        loop {
+            let attempt = self.attempt(true, length, 0);
+            tokio::select! {
+                biased;
+                () = attempt.overdue() => {}
+                result = send(attempt.report(body())) => {
+                    if matches!(result, Ok(Ok(_))) {
+                        attempt.finished();
+                    }
+                    return result;
+                }
+            }
+            drop(attempt);
+            self.go_again().await;
+        }
+    }
+    /// Give the slot up, and wait in line for another to send the request
+    /// again. The others carry on as fast without it, so one fewer will do.
+    pub async fn go_again(&self) {
+        let turn = &self.turn;
+        let in_line = InLine(turn);
+        {
+            let mut state = turn.budget.state.lock().unwrap();
+            let mut place = turn.place.lock().unwrap();
+            place.tries += 1;
+            // Unless the service refused it at the same moment.
+            if place.status == Status::Sent {
+                let now = Instant::now();
+                state.advance(now);
+                state.leave(place.generation);
+                if place.accepted {
+                    state.answered(false, &place, now);
+                }
+                state.finished(now, place.since, None);
+                state.refused += 1;
+                place.status = Status::Refused { early: false };
+                place.shared = None;
+                if state.pressure.is_none() && state.limit > FEW {
+                    state.limit -= 1;
+                }
+                if let Some(control) = &mut state.control {
+                    control.policy.settled = true;
+                }
+            }
+        }
+        turn.budget.line_up(turn, true);
+        turn.granted.notified().await;
+        drop(in_line);
+        turn.enter_shared().await;
+    }
+}
+
+/// One attempt at a request, which reports what it moves if it is a long one.
+pub(in crate::s3) struct Attempt(Option<Followed>);
+struct Followed {
+    budget: Arc<Budget>,
+    moving: Arc<Moving>,
+}
+impl Drop for Followed {
+    fn drop(&mut self) {
+        let mut state = self.budget.state.lock().unwrap();
+        let moving = &mut state.overdue.moving;
+        moving.retain(|moving| !Arc::ptr_eq(moving, &self.moving));
+    }
+}
+impl Attempt {
+    /// The connection delivered `bytes` more of a download.
+    pub fn moved(&self, bytes: usize) {
+        if let Some(Followed { moving, .. }) = &self.0 {
+            let mut progress = moving.progress();
+            progress.add(bytes);
+            // Once all of it is there, nothing is left to ask for again.
+            progress.again &= moving.done + progress.bytes < moving.size;
+        }
+    }
+    /// Do `work` between two pieces of a download. The connection is not to
+    /// blame for the time that it takes.
+    pub async fn aside<F: Future>(&self, work: F) -> F::Output {
+        let Some(Followed { moving, .. }) = &self.0 else {
+            return work.await;
+        };
+        moving.progress().pause();
+        let output = work.await;
+        moving.progress().resume();
+        output
+    }
+    /// Report each piece of an upload's `body` that the connection takes.
+    fn report(&self, body: ByteStream) -> ByteStream {
+        let Some(Followed { moving, .. }) = &self.0 else {
+            return body;
+        };
+        let moving = moving.clone();
+        ByteStream::new(body.into_inner().map_preserve_contents(move |body| {
+            let moving = moving.clone();
+            SdkBody::from_body_1_x(Reporting { body, moving })
+        }))
+    }
+    /// Wait for `piece`, the next one of a download, unless the request is to
+    /// go again first.
+    pub async fn read<F: Future>(&self, piece: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            piece = piece => Some(piece),
+            () = self.overdue() => None,
+        }
+    }
+    /// Completes when the request is to go again.
+    async fn overdue(&self) {
+        let Some(Followed { moving, .. }) = &self.0 else {
+            return std::future::pending().await;
+        };
+        while !self.is_overdue() {
+            moving.overdue.notified().await;
+        }
+    }
+    pub fn is_overdue(&self) -> bool {
+        let followed = self.0.as_ref();
+        followed.is_some_and(|followed| followed.moving.progress().again)
+    }
+    /// The attempt succeeded.
+    pub fn finished(&self) {
+        let Some(Followed { budget, moving }) = &self.0 else {
+            return;
+        };
+        let progress = moving.progress();
+        let Some(took) = progress.took(Instant::now()).filter(|took| *took > 0.0) else {
+            return;
+        };
+        let speed = progress.bytes as f64 / took;
+        drop(progress);
+        let speeds = &mut budget.state.lock().unwrap().overdue.speeds;
+        if speeds.len() == 32 {
+            speeds.pop_front();
+        }
+        speeds.push_back(speed);
+    }
+}
+
+/// The body of an upload that is followed.
+struct Reporting {
+    body: SdkBody,
+    moving: Arc<Moving>,
+}
+impl http_body::Body for Reporting {
+    type Data = bytes::Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        let mut progress = self.moving.progress();
+        match &frame {
+            // The connection could take more than the file has given so far.
+            Poll::Pending => progress.pause(),
+            Poll::Ready(Some(Ok(piece))) => {
+                progress.resume();
+                // It must not get all of a body that will be sent again.
+                if progress.again {
+                    return Poll::Ready(Some(Err("the request goes again".into())));
+                }
+                progress.add(piece.data_ref().map_or(0, bytes::Bytes::len));
+            }
+            Poll::Ready(_) => {}
+        }
+        frame
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::Body::size_hint(&self.body)
+    }
+}
+
+#[cfg(test)]
+mod tests;

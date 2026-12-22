@@ -668,6 +668,7 @@ impl Engine {
             let mut next_check = Duration::from_secs(1);
             let attempt_offset = offset + done;
             let attempt_length = length - done;
+            let following = slot.attempt(false, length, done);
             // Whether this attempt's GET succeeded. A body or local write that
             // fails afterwards is not a sign that the service is down.
             let mut answered = initial.is_some();
@@ -676,6 +677,9 @@ impl Engine {
             let mut unanswerable = false;
             let result = async {
                 let mut recover = |done: u64, waited: Duration| {
+                    if following.is_overdue() {
+                        return true;
+                    }
                     if attempt != 0
                         || self.options.retries == 0
                         || done >= length
@@ -763,11 +767,13 @@ impl Engine {
                 if !output.direct() {
                     let mut body = body;
                     loop {
-                        let bytes =
-                            read_body(body.next(), &mut waited, |elapsed| recover(done, elapsed))
-                                .await?;
+                        let next = following.read(body.next());
+                        let bytes = read_body(next, &mut waited, |elapsed| recover(done, elapsed))
+                            .await?
+                            .ok_or(SlowRead)?;
                         let Some(bytes) = bytes else { break };
                         let mut bytes = bytes?;
+                        following.moved(bytes.len());
                         if bytes.len() as u64 > length - done {
                             return Err(Permanent("S3 body exceeded length".into()).into());
                         }
@@ -780,9 +786,9 @@ impl Engine {
                         while !bytes.is_empty() {
                             if batch_size == 0 && bytes.len() >= batch_limit {
                                 self.pace(batch_limit as u64).await?;
-                                output
-                                    .write(bytes.split_to(batch_limit), offset + done)
-                                    .await?;
+                                let write =
+                                    output.write(bytes.split_to(batch_limit), offset + done);
+                                following.aside(write).await?;
                                 done += batch_limit as u64;
                                 continue;
                             }
@@ -805,12 +811,11 @@ impl Engine {
                             {
                                 flush_fragments(&mut batch, &mut fragments);
                                 self.pace(batch_size as u64).await?;
-                                output
-                                    .write_batch(
-                                        std::mem::take(&mut batch),
-                                        offset + done - batch_size as u64,
-                                    )
-                                    .await?;
+                                let write = output.write_batch(
+                                    std::mem::take(&mut batch),
+                                    offset + done - batch_size as u64,
+                                );
+                                following.aside(write).await?;
                                 batch = Vec::new();
                                 batch_size = 0;
                             }
@@ -843,6 +848,7 @@ impl Engine {
                         &mut body,
                         &mut buffer.bytes_mut()[..want],
                         &mut waited,
+                        &following,
                         |elapsed| recover(done, elapsed),
                     )
                     .await?;
@@ -864,7 +870,8 @@ impl Engine {
                     // padding so stale data is never written before finish() truncates.
                     buffer.bytes_mut()[want..padded].fill(0);
                     self.pace(want as u64).await?;
-                    buffer = writer.write_direct(buffer, offset + done, padded).await?;
+                    let write = writer.write_direct(buffer, offset + done, padded);
+                    buffer = following.aside(write).await?;
                     done += want as u64;
                     observe(done, waited);
                     anyhow::ensure!(!recover(done, waited), SlowRead);
@@ -878,6 +885,7 @@ impl Engine {
             .await;
             match result {
                 Ok(()) => {
+                    following.finished();
                     self.tuning.reads.completed(
                         attempt_length,
                         waited,
@@ -889,7 +897,16 @@ impl Engine {
                     self.outage.responded();
                     return Ok(hash.map(RangeHasher::finish).unwrap_or_default());
                 }
+                // The next attempt goes on from here. It is none of the retries.
+                Err(e) if e.is::<SlowRead>() && following.is_overdue() => {
+                    output.flush().await?;
+                    drop(following);
+                    // The rest of a range says nothing about whole ones.
+                    sample = None;
+                    slot.go_again().await;
+                }
                 Err(e) if attempt < self.options.retries && !unanswerable && !permanent(&e) => {
+                    drop(following);
                     output.flush().await?;
                     self.check_cancelled()?;
                     if e.downcast_ref::<SlowRead>().is_none() {
@@ -1016,11 +1033,15 @@ async fn read_exact_body<R: tokio::io::AsyncRead + Unpin>(
     body: &mut R,
     mut dst: &mut [u8],
     waited: &mut Duration,
+    following: &tuning::Attempt,
     mut recover: impl FnMut(Duration) -> bool,
 ) -> Result<()> {
     while !dst.is_empty() {
-        let n = read_body(body.read(dst), waited, &mut recover).await??;
+        let n = read_body(following.read(body.read(dst)), waited, &mut recover)
+            .await?
+            .ok_or(SlowRead)??;
         anyhow::ensure!(n != 0, "S3 body truncated");
+        following.moved(n);
         dst = &mut dst[n..];
     }
     Ok(())

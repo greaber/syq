@@ -1,0 +1,140 @@
+//! One request of a large copy gets stuck on its connection while the others
+//! are done in a moment. syq sends it again instead of waiting for it.
+use super::*;
+
+const PART: usize = 8 << 20;
+const PARTS: usize = 12;
+/// The part whose first request gets stuck.
+const STUCK: usize = 5;
+/// For how long, unless it comes again.
+const HELD: Duration = Duration::from_secs(20);
+
+fn data(offset: usize, length: usize) -> Vec<u8> {
+    (offset..offset + length).map(|i| (i % 251) as u8).collect()
+}
+
+/// `gate` holds whether the part that gets stuck was requested, and whether it
+/// was again.
+fn stuck(part: usize, gate: &(AtomicBool, AtomicBool)) -> bool {
+    if part != STUCK || !gate.0.swap(true, Ordering::SeqCst) {
+        return part == STUCK;
+    }
+    gate.1.store(true, Ordering::SeqCst);
+    false
+}
+fn hold(gate: &(AtomicBool, AtomicBool)) {
+    let started = std::time::Instant::now();
+    while !gate.1.load(Ordering::SeqCst) && started.elapsed() < HELD {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+pub(super) fn serve(
+    socket: &mut TcpStream,
+    fault: &str,
+    method: &str,
+    target: &str,
+    headers: &std::collections::HashMap<String, String>,
+    gate: &(AtomicBool, AtomicBool),
+) {
+    let xml = |socket: &mut TcpStream, body: &str| reply(socket, 200, &[], body.as_bytes(), false);
+    if matches!(method, "HEAD" | "GET") && !headers.contains_key("range") {
+        // Slower answers than those of a server on the same machine, for which
+        // syq plans a few large parts.
+        thread::sleep(Duration::from_millis(10));
+    }
+    let object = |length: usize| {
+        vec![
+            ("Content-Length".into(), length.to_string()),
+            ("ETag".into(), "\"object\"".into()),
+            (
+                "Last-Modified".into(),
+                "Sun, 13 Sep 2020 12:26:40 GMT".into(),
+            ),
+        ]
+    };
+    match method {
+        "HEAD" if fault == "held-up-upload" => reply(socket, 404, &[], b"", true),
+        "HEAD" => reply(socket, 200, &object(PARTS * PART), b"", true),
+        "GET" if target.contains("list-type=") => xml(
+            socket,
+            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+        ),
+        "GET" => {
+            let range = headers["range"].strip_prefix("bytes=").unwrap();
+            let (start, end) = range.split_once('-').unwrap();
+            let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+            let mut fields = object(end + 1 - start);
+            let total = PARTS * PART;
+            fields.push((
+                "Content-Range".into(),
+                format!("bytes {start}-{end}/{total}"),
+            ));
+            let body = data(start, end + 1 - start);
+            if stuck(start / PART + 1, gate) {
+                // A megabyte arrives, and then nothing.
+                reply(socket, 206, &fields, &body[..1 << 20], false);
+                hold(gate);
+                let _ = socket.write_all(&body[1 << 20..]);
+            } else {
+                let again = start / PART + 1 == STUCK;
+                assert!(!again || start % PART > 0, "it did not go on where it was");
+                reply(socket, 206, &fields, &body, false);
+            }
+        }
+        "POST" if target.contains("uploads") => xml(
+            socket,
+            "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>",
+        ),
+        "PUT" => {
+            let part = target.split("partNumber=").nth(1).unwrap();
+            let part: usize = part.split('&').next().unwrap().parse().unwrap();
+            if stuck(part, gate) {
+                // The connection takes what fits in its buffers.
+                hold(gate);
+            }
+            let mut body = vec![0; headers["content-length"].parse().unwrap()];
+            if socket.read_exact(&mut body).is_err() {
+                // The connection was given up.
+                return;
+            }
+            assert!(body == data((part - 1) * PART, PART), "{target}");
+            let etag = vec![("ETag".into(), format!("\"part-{part}\""))];
+            reply(socket, 200, &etag, b"", false);
+        }
+        "POST" => xml(
+            socket,
+            "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>",
+        ),
+        _ => panic!("unexpected request {method} {target}"),
+    }
+}
+
+#[test]
+fn a_request_stuck_on_its_connection_goes_again() {
+    for upload in [true, false] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(if upload {
+            "held-up-upload"
+        } else {
+            "held-up-download"
+        });
+        let mut command = server.command_with_part_size(temp.path(), 1, false);
+        command
+            .args(["--s3-endpoint", &server.address])
+            .args(["--performance-tuning", "s3-part-size=8M"]);
+        let file = temp.path().join("file");
+        if upload {
+            std::fs::write(&file, data(0, PARTS * PART)).unwrap();
+            command.args(["file", "--to", "s3://bucket", "--as", "object"]);
+        } else {
+            command.args(["--from", "s3://bucket", "object", "--as", "file"]);
+        }
+        let started = std::time::Instant::now();
+        let output = command.capture_output().unwrap();
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert!(server.gate.1.load(Ordering::SeqCst), "it did not go again");
+        assert!(started.elapsed() < HELD, "{:?}", started.elapsed());
+        assert!(std::fs::read(&file).unwrap() == data(0, PARTS * PART));
+    }
+}

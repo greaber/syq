@@ -544,6 +544,14 @@ impl Engine {
             tuning.requests.share(shared.clone());
             source.tuning.requests.share(shared);
         }
+        // With a bandwidth limit, requests wait for each other.
+        if matches!(options.route, Route::Upload | Route::Download)
+            && options.retries > 0
+            && args.transfer.bwlimit_bytes == 0
+        {
+            let progress = progress.clone();
+            tuning.follow_requests(move || progress.bytes_left());
+        }
         super::diagnostics::elapsed(setup, "client_setup", 0);
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
         Ok(Arc::new(Self {
@@ -2159,29 +2167,38 @@ impl Engine {
                     },
                     |content_md5| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
+                        let sending = &slot;
                         async move {
-                            self.check_cancelled()?;
                             // A streamed PUT must still name the selected file on every attempt.
                             let payload = request_payload(payload.as_ref(), source).await?;
-                            let body = upload_body(&payload, 0, size);
-                            self.pace(size).await?;
-                            let result = self
-                                .client
-                                .put_object()
-                                .bucket(&self.options.bucket)
-                                .key(&source.key)
-                                .body(body)
-                                .content_length(size as i64)
-                                .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum))
-                                .set_content_md5(content_md5)
-                                .set_metadata(Some(metadata.encode()))
-                                .set_if_none_match(must_be_new.then(|| "*".into()))
-                                .customize()
-                                .config_override(super::client::upload_config())
-                                .disable_payload_signing()
-                                .send()
-                                .await;
-                            Ok(result)
+                            let send = |body| {
+                                let content_md5 = content_md5.clone();
+                                async move {
+                                    self.check_cancelled()?;
+                                    self.pace(size).await?;
+                                    let result = self
+                                        .client
+                                        .put_object()
+                                        .bucket(&self.options.bucket)
+                                        .key(&source.key)
+                                        .body(body)
+                                        .content_length(size as i64)
+                                        .set_checksum_sha256(
+                                            algorithm.header(Algorithm::Sha256, checksum),
+                                        )
+                                        .set_content_md5(content_md5)
+                                        .set_metadata(Some(metadata.encode()))
+                                        .set_if_none_match(must_be_new.then(|| "*".into()))
+                                        .customize()
+                                        .config_override(super::client::upload_config())
+                                        .disable_payload_signing()
+                                        .send()
+                                        .await;
+                                    Ok(result)
+                                }
+                            };
+                            let body = || upload_body(&payload, 0, size);
+                            sending.upload(size, body, send).await
                         }
                     },
                 )
@@ -2286,7 +2303,7 @@ impl Engine {
                                 bail!("another part of this S3 upload failed");
                             }
                             let payload = request_payload(payload.as_ref(), source).await?;
-                            let payload = &payload;
+                            let (payload, sending) = (&payload, &slot);
                             let request = super::upload_send::Upload {
                                 parts: Some(parts),
                                 ..self.upload_request(
@@ -2300,29 +2317,36 @@ impl Engine {
                             let output = request
                                 .send(
                                     content_md5(payload, offset, length),
-                                    |content_md5| async move {
-                                        self.check_cancelled()?;
-                                        let body = upload_body(payload, offset, length);
-                                        self.pace(length).await?;
-                                        let result = self
-                                            .client
-                                            .upload_part()
-                                            .bucket(&self.options.bucket)
-                                            .key(&source.key)
-                                            .upload_id(&upload.upload_id)
-                                            .part_number(number)
-                                            .body(body)
-                                            .content_length(length as i64)
-                                            .set_checksum_sha256(
-                                                algorithm.header(Algorithm::Sha256, checksum),
-                                            )
-                                            .set_content_md5(content_md5)
-                                            .customize()
-                                            .config_override(super::client::upload_config())
-                                            .disable_payload_signing()
-                                            .send()
-                                            .await;
-                                        Ok(result)
+                                    |content_md5: Option<String>| {
+                                        let send = move |body| {
+                                            let content_md5 = content_md5.clone();
+                                            async move {
+                                                self.check_cancelled()?;
+                                                self.pace(length).await?;
+                                                let result = self
+                                                    .client
+                                                    .upload_part()
+                                                    .bucket(&self.options.bucket)
+                                                    .key(&source.key)
+                                                    .upload_id(&upload.upload_id)
+                                                    .part_number(number)
+                                                    .body(body)
+                                                    .content_length(length as i64)
+                                                    .set_checksum_sha256(
+                                                        algorithm
+                                                            .header(Algorithm::Sha256, checksum),
+                                                    )
+                                                    .set_content_md5(content_md5)
+                                                    .customize()
+                                                    .config_override(super::client::upload_config())
+                                                    .disable_payload_signing()
+                                                    .send()
+                                                    .await;
+                                                Ok(result)
+                                            }
+                                        };
+                                        let body = move || upload_body(payload, offset, length);
+                                        sending.upload(length, body, send)
                                     },
                                 )
                                 .await?

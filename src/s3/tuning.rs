@@ -22,6 +22,8 @@
 //! - When the service refuses requests (HTTP 429 or 503), `pressure` finds how
 //!   many it accepts, and these measurements resume once that is as many as
 //!   they had chosen.
+//! - A long request that would hold the copy up goes again (`overdue`), with
+//!   one request fewer in flight.
 //!
 //! A refused request gives its slot up and waits in line for another, rather
 //! than sleep through a backoff of its own in it. The backoffs of requests
@@ -50,6 +52,8 @@
 //! that accounting. It adds no work or completed request. Requests that
 //! stay in flight only bound that wait, to at most `UNCOVERED_WAIT`.
 use super::{Options, Route};
+pub(super) use overdue::Attempt;
+use overdue::Overdue;
 use pressure::{Change, Next, Pressure};
 use std::{
     collections::VecDeque,
@@ -65,6 +69,7 @@ use tokio::{
     time::Instant,
 };
 
+mod overdue;
 mod pressure;
 
 /// Requests in flight when a batch starts, unless planning chooses another
@@ -319,6 +324,11 @@ impl Tuning {
     pub fn tigris(&self) -> bool {
         self.tigris
     }
+    /// Send long requests again that hold the copy up, which still has as many
+    /// bytes to move as `left` returns.
+    pub fn follow_requests(&self, left: impl Fn() -> u64 + Send + Sync + 'static) {
+        self.requests.follow(self.control.clone(), left);
+    }
     /// Start a batch at `initial` requests, whose memory and descriptors
     /// allow `ceiling` in flight at once, growing by an eighth at a time
     /// rather than doubling when `gradual`.
@@ -413,6 +423,18 @@ impl ControlSamples {
     pub fn observe(&self, elapsed: Duration) {
         self.warm.fetch_min(nanos(elapsed), Relaxed);
     }
+    /// About a round trip, once there was a response. The first took one or
+    /// two more to connect.
+    fn round_trip(&self) -> Option<Duration> {
+        let (first, warm) = (self.first.load(Relaxed), self.warm.load(Relaxed));
+        let first = (first != u64::MAX).then(|| first / 5 * 2);
+        let warm = (warm != u64::MAX).then_some(warm);
+        first
+            .into_iter()
+            .chain(warm)
+            .min()
+            .map(Duration::from_nanos)
+    }
     /// The fastest response in nanoseconds, or `u64::MAX` before any.
     pub fn fastest(&self) -> u64 {
         match self.warm.load(Relaxed) {
@@ -468,8 +490,8 @@ impl Point {
 /// The decisions, apart from the accounting that measures each window.
 #[derive(Debug, Default)]
 pub(super) struct Policy {
-    /// A change has been undone or the service throttled, so growth no
-    /// longer doubles.
+    /// A change has been undone, the service throttled, or a request was
+    /// overdue, so growth no longer doubles.
     settled: bool,
     /// The service asked for fewer requests during this batch.
     throttled: bool,
@@ -697,6 +719,8 @@ struct State {
     early: VecDeque<Arc<Turn>>,
     /// What `Budget::room` holds.
     room: usize,
+    /// The long requests in flight.
+    overdue: Overdue,
 }
 impl State {
     fn advance(&mut self, now: Instant) {
@@ -722,9 +746,10 @@ impl State {
         }
         self.limit = after;
     }
-    /// Account for the slot of a request sent at `started`, which `permit`
-    /// releases, and decide once the window allows.
-    fn finished(&mut self, now: Instant, started: Instant, permit: &Permit) {
+    /// Account for a slot that is released, whose request was sent at
+    /// `started` and moved `bytes`, and decide once the window allows. `None`
+    /// if there was no request to count.
+    fn finished(&mut self, now: Instant, started: Instant, bytes: Option<u64>) {
         if self.pressure.is_some() {
             return;
         }
@@ -740,14 +765,14 @@ impl State {
         window.covered += now
             .saturating_duration_since(started.max(start))
             .as_secs_f64();
-        if permit.unused {
+        let Some(bytes) = bytes else {
             return;
-        }
+        };
         window.completed += 1;
         window.responses += now.saturating_duration_since(started).as_secs_f64();
         window.work = window
             .work
-            .saturating_add(permit.bytes.saturating_add(REQUEST_CREDIT));
+            .saturating_add(bytes.saturating_add(REQUEST_CREDIT));
         let Some((sample, response)) = window.sample(now) else {
             return;
         };
@@ -881,6 +906,8 @@ pub(super) struct Budget {
     /// clients of the two services in a copy between them share
     /// `--resource-limits s3-requests`.
     shared: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    /// The copy whose long requests to follow, if they may go again.
+    job: std::sync::OnceLock<overdue::Job>,
 }
 
 /// One request, across its retries.
@@ -906,6 +933,8 @@ struct Place {
     skipped: u32,
     saved: Duration,
     until: Instant,
+    /// How often it went again because it was overdue.
+    tries: u32,
     /// Its place within a ceiling shared with another budget, while in flight.
     shared: Option<OwnedSemaphorePermit>,
 }
@@ -916,7 +945,7 @@ enum Status {
     Refused {
         early: bool,
     },
-    /// Refused, and in line for a slot.
+    /// Refused or overdue, and in line for a slot.
     Waiting,
 }
 
@@ -1021,6 +1050,14 @@ impl Drop for Permit {
     }
 }
 
+/// Leaves the line if the wait is given up.
+struct InLine<'a>(&'a Arc<Turn>);
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        self.0.resume();
+    }
+}
+
 impl Turn {
     fn refused(&self) -> bool {
         matches!(self.place.lock().unwrap().status, Status::Refused { .. })
@@ -1054,13 +1091,6 @@ impl Turn {
         }
     }
     async fn back_off(self: &Arc<Self>, delay: Duration) {
-        /// Leaves the line if the wait is given up.
-        struct InLine<'a>(&'a Arc<Turn>);
-        impl Drop for InLine<'_> {
-            fn drop(&mut self) {
-                self.0.resume();
-            }
-        }
         // The SDK heeds the time a service names only with HTTP 429.
         let until = self.place.lock().unwrap().until;
         let due = (Instant::now() + delay).max(until) + self.owed();
@@ -1123,12 +1153,14 @@ impl Budget {
                 room: limit,
                 due: VecDeque::new(),
                 early: VecDeque::new(),
+                overdue: Overdue::default(),
             }),
             changed: Notify::new(),
             room: watch::Sender::new(limit),
             earlier: Default::default(),
             retries: super::DEFAULT_RETRIES,
             shared: std::sync::OnceLock::new(),
+            job: std::sync::OnceLock::new(),
         }
     }
     /// Expect each request to be sent again up to `retries` times.
@@ -1169,6 +1201,7 @@ impl Budget {
         *control = Control::new(max, control.ceiling, now);
         control.policy.settled = gradual;
         state.pressure = None;
+        state.overdue.restart();
         state.changed(initial.clamp(1, max), now);
         // Requests may be waiting for a pause to end, whatever the limit was.
         self.publish(&mut state, 0, now);
@@ -1253,6 +1286,7 @@ impl Budget {
                         skipped: 0,
                         saved: Duration::ZERO,
                         until: now,
+                        tries: 0,
                         shared: None,
                     };
                     state.send(&mut place, now);
@@ -1340,7 +1374,9 @@ impl Budget {
             if place.accepted {
                 state.answered(false, &place, now);
             }
-            state.finished(now, place.since, permit);
+            state.overdue.finished(permit.bytes);
+            let bytes = (!permit.unused).then_some(permit.bytes);
+            state.finished(now, place.since, bytes);
         } else {
             // It was refused for the last time.
             state.refused -= 1;
