@@ -19,9 +19,12 @@ pub unsafe extern "C" fn sched_getaffinity(
         .and_then(|cpus| cpus.parse::<usize>().ok())
         .unwrap_or(1)
         .clamp(1, size.saturating_mul(8).max(1));
-    // SAFETY: the caller supplies `size` writable bytes at `set`.
-    let set = unsafe { std::slice::from_raw_parts_mut(set.cast::<u8>(), size) };
-    set.fill(0);
+    // SAFETY: the caller supplies `size` writable bytes at `set`, which are set
+    // before anything reads them.
+    let set = unsafe {
+        set.cast::<u8>().write_bytes(0, size);
+        std::slice::from_raw_parts_mut(set.cast::<u8>(), size)
+    };
     for cpu in 0..cpus {
         set[cpu / 8] |= 1 << (cpu % 8);
     }
@@ -68,15 +71,19 @@ pub unsafe extern "C" fn getrandom(
         return unsafe { libc::syscall(libc::SYS_getrandom, buffer, size, flags) as libc::ssize_t };
     }
     static TAKEN: AtomicU64 = AtomicU64::new(1);
-    // SAFETY: the caller supplies `size` writable bytes at `buffer`.
-    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), size) };
-    for part in bytes.chunks_mut(8) {
+    for start in (0..size).step_by(8) {
         let taken = TAKEN.fetch_add(1, Ordering::Relaxed);
         let mut number = u64::from(std::process::id()) << 32 | taken;
         for factor in [0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb] {
             number = (number ^ (number >> 30)).wrapping_mul(factor);
         }
-        part.copy_from_slice(&(number ^ (number >> 31)).to_le_bytes()[..part.len()]);
+        let bytes = (number ^ (number >> 31)).to_le_bytes();
+        // SAFETY: the caller supplies `size` writable bytes at `buffer`, which
+        // it need not have set to anything.
+        unsafe {
+            let part = buffer.cast::<u8>().add(start);
+            part.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len().min(size - start));
+        }
     }
     size as libc::ssize_t
 }

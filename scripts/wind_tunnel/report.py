@@ -51,14 +51,13 @@ def in_words(change):
         return "stopped at the time limit both before and after"
     if change["newly_stopped"]:
         return "stopped at the time limit"
-    if change["verdict"] == "mixed":
-        return f"{times(change['worst'])} as long at worst{often}"
-    if change["verdict"] == "worse":
-        return f"{times(change['ratio'])} as long{often}"
-    if change["no_longer_stopped"]:
-        less = "less often" if change["still_stopped"] else "no longer"
-        return f"{less} stopped at the time limit{often}"
-    return f"{times(1 / change['ratio'])} as fast{often}"
+    less = "less often" if change["still_stopped"] else "no longer"
+    ends = f"{less} stopped at the time limit" if change["no_longer_stopped"] else ""
+    if change["verdict"] in judge.LOSSES:
+        words = (f"{times(change['worst'])} as long at worst" if change["verdict"] == "mixed"
+                 else f"{times(change['ratio'])} as long")
+        return words + often + (f", but {ends}" if ends else "")
+    return (ends or f"{times(1 / change['ratio'])} as fast") + often
 
 
 def table(rows):
@@ -103,8 +102,8 @@ def exercised(judged):
         return f"The tuner decided differently in {acted.count(True)} of them."
     if None in acted or any(entry["change"]["verdict"] != "same" for entry in judged):
         return "The tuner was not seen to decide differently in any of them."
-    return ("The tuner decided alike in all of them and none took longer or shorter, so they say "
-            "nothing about this change.")
+    return ("The tuner decided alike in all of them and none got noticeably faster or slower, so "
+            "they say nothing about this change.")
 
 
 def forgotten(judged):
@@ -129,9 +128,10 @@ def standings(judged, builds):
     for cause, text in judge.CAUSES.items():
         lost.append((text, *(f"{one['lost'][cause]:+.0%}" for one in found)))
     memory = [("", *rows[0][1:])]
+    peaks = [[entry["builds"][build]["peak_mb"] for entry in judged
+              if entry["builds"][build]["peak_mb"] is not None] for build in builds]
     for text, pick in (("in the middle", statistics.median), ("at most", max)):
-        memory.append((text, *(f"{pick([entry['builds'][build]['peak_mb'] for entry in judged]):.0f} MB"
-                               for build in builds)))
+        memory.append((text, *(f"{pick(peak):.0f} MB" if peak else "–" for peak in peaks)))
     return ("Time taken, against the best fixed worker count\n" + table(rows)
             + "\n\nWhat the extra time went to, as an estimate, on average, as a share of that "
             "best time\n"
@@ -144,7 +144,7 @@ def details(judged, builds):
     rows = [("", "best fixed count", *names)]
     for entry in judged:
         rows.append((entry["title"], f"{span(entry['best_s'])} with {entry['best']}",
-                     *(f"{lasted(entry['builds'][build])} ({times(entry['builds'][build]['behind'])})"
+                     *(f"{ranged(entry['builds'][build])}, {times(entry['builds'][build]['behind'])}"
                        for build in builds)))
     return table(rows)
 
@@ -170,7 +170,7 @@ def page(judged, builds, about):
                  f"of {len(judged)} situations")
     for entry in judged:
         for build in builds:
-            entry["builds"][build]["took"] = lasted(entry["builds"][build])
+            entry["builds"][build]["took"] = ranged(entry["builds"][build])
     data = {"headline": title, "about": about, "builds": builds, "limit": situations.LIMIT_S,
             "situations": [entry | {"verdict": in_words(entry["change"]) if "change" in entry
                                     else ""} for entry in judged],
@@ -282,7 +282,7 @@ def predicted(chosen, virtual, real, builds):
         changes = [judge.compare(*(runs[situation.name][build] for build in builds))
                    if situation.name in runs else None for runs in (virtual, real)]
         rows.append((situation.title, *(in_words(change) if change else "–" for change in changes)))
-        if all(changes):
+        if all(changes) and "unfinished" not in (change["verdict"] for change in changes):
             kinds = ["slower" if judge.loses(change) else change["verdict"] for change in changes]
             agree.append(kinds[0] == kinds[1])
     text = f"What the change does, in virtual time and on this machine\n{table(rows)}"
@@ -292,7 +292,7 @@ def predicted(chosen, virtual, real, builds):
 
 def cost_words(results):
     """What copies cost, from those that lived to tell."""
-    told = [result for result in results if result["costs"]]
+    told = list(filter(judge.told, results))
     if not told:
         return "–"
     cpu, memory = ([statistics.median(judge.cost(result, role, what) for result in told)

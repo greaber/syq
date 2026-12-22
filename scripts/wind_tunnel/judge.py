@@ -94,10 +94,12 @@ def compare(base, new):
            # Whether the tuner did anything else, if that is known.
            "acted": True if any(a != b for a, b in paths if a and b)
                     else None if any(None in pair for pair in paths) else False}
-    # Equal times say nothing where both ran into the limit.
-    pairs = [pair for pair, end in zip(zip(before, after), ends) if end != (True, True)]
+    # A copy that was stopped has no time to compare.
+    pairs = [pair for pair, end in zip(zip(before, after), ends) if not any(end)]
     if not pairs:
-        return out | {"verdict": "unfinished", "ratio": 1.0, "lost": 0}
+        verdict = ("worse" if out["newly_stopped"] else
+                   "better" if out["no_longer_stopped"] else "unfinished")
+        return out | {"verdict": verdict, "ratio": typical(ratios), "lost": 0}
     ratio = typical([b / a for a, b in pairs])
     moved = abs(typical([b for _, b in pairs]) - typical([a for a, _ in pairs]))
     slower = sum(b / a > 1 + RELATIVE / 2 for a, b in pairs)
@@ -110,12 +112,13 @@ def compare(base, new):
     elif any(b - a > SECONDS and b / a > 1.25 for a, b in pairs):
         # Whatever the others gained, one draw lost a lot.
         verdict = "mixed"
-    elif out["no_longer_stopped"] or (ratio < 1 / (1 + RELATIVE) and moved > SECONDS
-                                      and faster >= most):
+    elif ratio < 1 / (1 + RELATIVE) and moved > SECONDS and faster >= most:
         verdict = "better"
     elif slowed or lost:
         # However the draws even out, a loss in some of them is not nothing.
         verdict = "mixed"
+    elif out["no_longer_stopped"]:
+        verdict = "better"
     else:
         verdict = "same"
     return out | {"verdict": verdict, "ratio": ratio, "lost": lost}
@@ -142,7 +145,8 @@ def arrived_by(result, at):
 
 def standings_of(fixed, best, periods):
     """How fast each fixed count moved files, as a share of the best one's
-    speed, in each period between changes of the storage."""
+    speed, in each period between changes of the storage. None for a period
+    in which no count could have helped."""
     known = {count: fixed[best]["elapsed_s"] / result["elapsed_s"]
              for count, result in fixed.items()}
     if len(periods) == 1:
@@ -155,10 +159,10 @@ def standings_of(fixed, best, periods):
             if result["arrived_s"] and finish - start > 0.2:
                 moved[count] = arrived_by(result, finish) - arrived_by(result, start)
                 speeds[count] = moved[count] / (finish - start)
-        if 0 < moved.get(best, 0) < 0.015:
+        if moved.get(best, 1) < 0.015:
             # Even the best stood still, but for the line drawn between two
-            # hundredths of its files. No count could have helped.
-            table.append(dict.fromkeys(fixed, 1.0))
+            # hundredths of its files.
+            table.append(None)
             continue
         # Without a speed to compare, or a single file yet, a count keeps the
         # standing it had.
@@ -207,7 +211,7 @@ def losses(automatic, least, best, standings, moments):
         finish = steps[index + 1][0] if index + 1 < len(steps) else end
         for (opened, closed), row in zip(periods_of(moments), standings):
             left, right = max(start, opened), min(finish, closed)
-            if right <= left:
+            if right <= left or row is None:
                 continue
             share = min(1.0, speed_of(row, workers))
             if share >= GOOD:
@@ -244,7 +248,8 @@ def judge(situation, runs, base, new=None):
            "fixed_s": {count: result["elapsed_s"] for count, result in first.items()},
            "builds": {}}
     if len(situation.cases(1, None)) > 1:
-        out["remembered"] = any(result["trace"] and result["trace"]["start"] == "history"
+        # A copy that was stopped cannot tell.
+        out["remembered"] = any(not result["trace"] or result["trace"]["start"] == "history"
                                 for build in filter(None, (base, new)) for result in runs[build])
     for build in filter(None, (base, new)):
         results = runs[build]
@@ -255,8 +260,8 @@ def judge(situation, runs, base, new=None):
             "behind": typical(ratios),
             "first_s": statistics.median(result["arrived_s"][0] for result in results)
                        if all(result["arrived_s"] for result in results) else None,
-            "peak_mb": max(sum(cost(result, role, "peak_kb") for role in ROLES)
-                           for result in results) / 1024,
+            "peak_mb": max((sum(cost(result, role, "peak_kb") for role in ROLES) / 1024
+                            for result in results if told(result)), default=None),
             # As shares of the best fixed time, so long copies do not drown
             # out short ones when these are averaged.
             "lost": {cause: sum(part[cause] / least for part, least in zip(causes, reference))
@@ -273,6 +278,11 @@ def judge(situation, runs, base, new=None):
     some = any(map(stopped, judged)) or new and out["change"]["verdict"] == "mixed"
     out["shown"] = order[-1 if some else draws // 2]
     return out
+
+
+def told(result):
+    """Whether a copy lived to say what it cost."""
+    return "coordinator" in result["costs"]
 
 
 def cost(result, role, what):

@@ -100,8 +100,8 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
   second: whether a pause falls inside one of the tuner's trials or beside it.
   Real copies also start up a few tenths slower than virtual ones. So these
   situations are drawn three times as often, each with the change up to half a
-  second earlier or later. "Slower in 3 of 9 draws" means that a user can hit
-  it, not that it is noise.
+  second earlier or later. "Slower in 3 of 9 draws" then means that it depends
+  on the moment.
 - The simulator sees only the tuner. It cannot judge a change outside
   `crates/syq-tune`, nor one that gives the tuner something new to go by until
   its model provides that too. When it sees no difference at all, or a build

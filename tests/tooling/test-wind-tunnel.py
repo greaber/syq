@@ -170,6 +170,10 @@ class Judging(unittest.TestCase):
             (8, paused(1.15)), (32, paused(0.85)))}
         runs["build"] = runs[8]
         self.assertEqual(judge.best_fixed(runs), 32)
+        # Nor if no count has, or with fewer workers than any count.
+        early = {count: found[0] | {"arrived_s": paused(1.5)} for count, found in runs.items()
+                 if isinstance(count, int)}
+        self.assertEqual(judge.standings_of(early, 32, judge.periods_of([1, 6]))[1], None)
         lost = judge.judge(situation, runs, "build")["builds"]["build"]["lost"]
         self.assertAlmostEqual(lost["rest"], 0.3 / 7.85)
         self.assertAlmostEqual(sum(map(abs, lost.values())), 0.3 / 7.85)
@@ -281,7 +285,10 @@ class Judging(unittest.TestCase):
                 ([STOPPED, done, done], [STOPPED, slow, slow], "worse",
                  "2.0× as long, over 10% slower in 2 of 3 draws"),
                 ([STOPPED, slow, slow], [STOPPED, done, done], "better", "2.0× as fast"),
-                ([STOPPED, done, done], [STOPPED, done, done], "same", "no real difference")):
+                ([STOPPED, done, done], [STOPPED, done, done], "same", "no real difference"),
+                # That one ends now does not make up for the others.
+                ([result(100), result(100), STOPPED], [result(108), result(108), result(100)],
+                 "worse", "1.08× as long, but no longer stopped at the time limit")):
             change = judge.compare(before, after)
             self.assertEqual((change["verdict"], report.in_words(change)), (verdict, words))
         situation = situations.Situation("steady", "Steady", {"files": 1000})
