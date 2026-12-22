@@ -651,7 +651,7 @@ pub struct Policy {
     tick: usize,
     wall_clock: bool,
     last_observation: Option<(usize, f64)>,
-    empty_start: bool,
+    filter_initial_receipts: bool,
     // Compare each indicator against the cleanest recent window for that
     // indicator. RTT, marks and loss need not reach their minima together.
     congestion_windows: VecDeque<(usize, CongestionSignal)>,
@@ -692,7 +692,7 @@ impl Policy {
             tick: 0,
             wall_clock: false,
             last_observation: None,
-            empty_start: false,
+            filter_initial_receipts: false,
             congestion_windows: VecDeque::new(),
             last_congestion_rejection: None,
             comparisons: 0,
@@ -1219,7 +1219,7 @@ impl Policy {
         self.record(self.n, score);
         match self.state {
             State::Initial => {
-                self.empty_start |= score == 0.0 && self.n < self.max;
+                self.filter_initial_receipts |= score == 0.0 && self.n < self.max;
                 if score > 0.0 && !self.begin(Direction::Up, score, congestion) {
                     self.begin(Direction::Down, score, congestion);
                 }
@@ -1820,7 +1820,7 @@ impl Observations {
         // A straggler can report an entire original group even after a clean
         // baseline. Never attribute that burst to the additional workers.
         let initial_batch = published
-            && policy.empty_start
+            && policy.filter_initial_receipts
             && matches!(
                 policy.state,
                 State::Initial

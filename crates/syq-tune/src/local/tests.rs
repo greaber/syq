@@ -272,7 +272,9 @@ fn a_retry_during_a_trial_restores_the_original_count() {
         }
         assert_eq!(copy.window(10, 10), Some("local_read_retreat"));
         assert_eq!(copy.policy.n, 4);
-        assert!(matches!(copy.policy.state, State::Hold));
+        copy.policy.activated();
+        assert_eq!(copy.policy.observe(100.0), if reconnect { 4 } else { 8 });
+        assert!(!copy.growth.preparing());
     }
 }
 
@@ -292,11 +294,11 @@ fn defer_the_last_long_comparison_at_a_lower_worker_limit() {
 fn an_early_doubling_keeps_the_late_receipt_filter_for_delivery_scores() {
     let mut copy = Copy::new();
     copy.propose();
-    assert!(!copy.policy.empty_start);
+    assert!(!copy.policy.filter_initial_receipts);
     copy.activate();
-    assert!(copy.policy.empty_start);
+    assert!(copy.policy.filter_initial_receipts);
     assert_eq!(copy.policy.observe(100.0), 16);
-    assert!(copy.policy.empty_start);
+    assert!(copy.policy.filter_initial_receipts);
 }
 
 #[test]
@@ -324,4 +326,44 @@ fn recovery_with_a_long_backlog_reopens_the_final_delivery_probe() {
     assert_eq!(copy.window(9, 9), Some("local_reads_recovered"));
     assert!(!copy.growth.preparing());
     assert_eq!(copy.policy.observe(100.0), 16);
+    assert!(copy.growth.last_comparison(&copy.policy));
+    copy.policy.activated();
+    copy.growth.before_score(&mut copy.policy);
+    assert_eq!(copy.policy.observe(30.0), 8);
+}
+
+#[test]
+fn publications_during_the_scan_do_not_disarm_the_receipt_filter() {
+    let mut copy = Copy::new();
+    for id in 0..4 {
+        let w = copy.work.batches.worker(id).unwrap();
+        w.issued(1);
+        w.published(1);
+    }
+    copy.propose();
+    copy.activate();
+    assert!(copy.policy.filter_initial_receipts);
+}
+
+#[test]
+fn a_large_write_does_not_discredit_new_workers_that_are_delivering() {
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.activate();
+    copy.work.batches.worker(0).unwrap().issued(24);
+    assert_eq!(copy.window(10, 10), None);
+    assert_eq!(copy.window(10, 10), None);
+    assert!(!copy.growth.preparing());
+    assert_eq!(copy.policy.n, 8);
+}
+
+#[test]
+fn a_collapsed_trial_checks_for_contention_before_retrying_growth() {
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.activate();
+    assert_eq!(copy.window(2, 2), Some("local_read_retreat"));
+    copy.policy.activated();
+    copy.policy.tick = PROBE_EVERY;
+    assert!(copy.policy.observe(100.0) < 4);
 }

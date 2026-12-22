@@ -205,7 +205,15 @@ impl Window {
         // another. A flat or falling second window gives the workers back.
         let rising = first > 1.0 && gain > 1.0;
         let flat = !rising && mean <= 1.05 && gain <= 1.10 && first <= 1.12;
-        if flat || mean < 0.95 || gain < 0.85 || self.outstanding > 2 * n || !self.participating {
+        // A single multi-file write can exceed the outstanding-file
+        // threshold. If the new readers are delivering, wait for normal
+        // delivery scoring rather than undoing a healthy increase.
+        if flat
+            || mean < 0.95
+            || gain < 0.85
+            || (self.outstanding > 2 * n && !joined)
+            || !self.participating
+        {
             Decision::Retreat
         } else if first < 1.20 && gain < 1.20 && (mean > 1.05 || rising) {
             Decision::Keep
@@ -297,13 +305,12 @@ impl Growth {
             return None;
         }
         let Some(snapshot) = batches.snapshot(n, now) else {
-            // A retry invalidates a provisional increase. Leaving it in
-            // Initial would let a delivery burst justify another doubling.
-            if matches!(self.phase, Phase::Trial { .. }) {
-                return self.retreat(policy);
-            }
+            // A failed file invalidates read evidence, but doesn't show
+            // contention. Restore the original count and let ordinary
+            // delivery scoring start afresh there, without a cooldown.
+            let trial = matches!(self.phase, Phase::Trial { .. });
             self.finish();
-            return None;
+            return (trial && policy.set_candidate(n / 2)).then_some("local_read_retreat");
         };
         let window = snapshot.since(start);
         if let Phase::Watch { rate } = self.phase {
@@ -322,7 +329,7 @@ impl Growth {
             && ample
             && (queue.queued_files + queue.unread_batch_files) as f64 >= 8.0 * window.rate;
         let decision = match self.phase {
-            Phase::Trial { base } => window.judge(n, base, self.first_gain, ample && !defer),
+            Phase::Trial { base } => window.judge(n, base, self.first_gain, ample),
             _ if window.independent(n) => Decision::Grow,
             // The whole first group can be awaiting acknowledgment. Give
             // it one fresh window before giving up on read-based growth.
@@ -386,8 +393,20 @@ impl Growth {
                 self.start = Some(snapshot);
                 None
             }
-            Decision::Retreat => self.retreat(policy),
+            Decision::Retreat => {
+                // A failed increase should not be the first probe we
+                // repeat after the hold. Let the usual backoff favor a
+                // reduction if the starting count was already too high.
+                let reason = self.retreat(policy);
+                let up = Direction::Up.index();
+                policy.fails[up] += 1;
+                policy.due[up] = policy.tick + policy.retry_after(Direction::Up);
+                reason
+            }
             Decision::Keep => {
+                // Both windows support keeping this count. A subsequent
+                // failed delivery probe should come back here as well.
+                self.confirmed = Some(n);
                 self.hold(policy);
                 if !self.resumed {
                     self.phase = Phase::Watch { rate };
@@ -432,13 +451,13 @@ impl Growth {
             return false;
         }
         let Some(snapshot) = work.local_batches().and_then(|b| b.snapshot(target, now)) else {
-            self.hold(policy);
+            self.finish();
             return false;
         };
-        // A trial can start before the first score. Preserve the normal
-        // exclusion of late original batches even if new workers publish
-        // quickly enough that there will never be an empty delivery score.
-        policy.empty_start |= snapshot.files[..policy.active].iter().any(|&(_, w)| w == 0);
+        // A pre-detection group can still be in flight even if every
+        // worker published other groups during the scan. Use the actual
+        // receipt markers for every early trial.
+        policy.filter_initial_receipts = true;
         self.start = Some(snapshot);
         self.phase = Phase::Trial { base };
         policy.set_candidate(target)
