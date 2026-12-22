@@ -16,8 +16,6 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 
 pub(super) const BUFFERED_CHUNK: usize = 128 * 1024;
 const QUEUE_BYTES: usize = 1024 * 1024;
-#[cfg(target_os = "linux")]
-const DISK_FAILED: &str = "write S3 destination to disk";
 
 enum Message {
     Write(bytes::Bytes, u64),
@@ -48,11 +46,7 @@ impl Writer {
             direct_file(&file, size)?.map(Arc::new)
         };
         #[cfg(target_os = "linux")]
-        let writeback = match &direct {
-            Some(_) => crate::fsops::on_local_disk(&file).context(DISK_FAILED)?,
-            None => false,
-        }
-        .then(Arc::<Writeback>::default);
+        let writeback = (direct.is_some() && crate::fsops::on_local_disk(&file)).then(Arc::default);
         Ok(Self {
             send: Arc::new(OnceLock::new()),
             #[cfg(target_os = "linux")]
@@ -435,7 +429,7 @@ impl Writeback {
         let checked = move || crate::fsops::check_written(&file);
         written
             .and(tokio::task::spawn_blocking(checked).await?)
-            .context(DISK_FAILED)
+            .context("write S3 destination to disk")
     }
 }
 

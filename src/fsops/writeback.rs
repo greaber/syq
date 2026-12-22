@@ -519,9 +519,6 @@ fn release_range(offset: u64, len: u64, keep: u64) -> Option<(u64, u64)> {
 // Pacing can be unavailable in a container or on the backing filesystem.
 // A storage error while issuing or waiting for the write still matters.
 fn optional(result: io::Result<()>) -> io::Result<()> {
-    available(result).map(|_| ())
-}
-fn available(result: io::Result<()>) -> io::Result<bool> {
     match result {
         Err(error)
             if matches!(
@@ -529,22 +526,25 @@ fn available(result: io::Result<()>) -> io::Result<bool> {
                 Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::ESPIPE | libc::EINVAL | libc::EPERM)
             ) =>
         {
-            Ok(false)
+            Ok(())
         }
-        _ => result.map(|()| true),
+        _ => result,
     }
 }
 
 /// Whether [`write_out`] and [`check_written`] work and know of all writes to
 /// the file. On overlayfs those reach a file of another filesystem, and NFS
 /// reports the failure of one write to the next. A sandbox can refuse both.
-/// Fails with a disk error that was met already.
-pub(crate) fn on_local_disk(file: &File) -> io::Result<bool> {
+pub(crate) fn on_local_disk(file: &File) -> bool {
     use std::os::unix::fs::MetadataExt;
-    match Target::on_file(file, file.metadata()?.dev()) {
-        Some(Target::Disk) => available(check_written(file)),
-        _ => Ok(false),
-    }
+    // Called without a file, this shows a refusal and takes no error that
+    // Linux may have to report about this one.
+    // SAFETY: the call has no memory to touch.
+    unsafe { libc::sync_file_range(-1, 0, 1, libc::SYNC_FILE_RANGE_WAIT_BEFORE) };
+    io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+        && file
+            .metadata()
+            .is_ok_and(|m| Target::on_file(file, m.dev()) == Some(Target::Disk))
 }
 
 /// Write part of a file to the disk and wait for that part.
@@ -596,8 +596,8 @@ mod tests {
         let (_reader, writer) = std::io::pipe().unwrap();
         let pipe = File::from(OwnedFd::from(writer));
         write_out(&pipe, 0, 1).unwrap_err();
-        assert!(!available(check_written(&pipe)).unwrap());
-        assert!(!on_local_disk(&pipe).unwrap());
+        check_written(&pipe).unwrap_err();
+        assert!(!on_local_disk(&pipe));
     }
 
     #[test]
