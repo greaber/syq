@@ -97,11 +97,11 @@ tokio::task_local! {
     static INITIAL_GET: u64;
 }
 
-pub(super) async fn initial_get<F: std::future::Future>(
+pub(super) fn initial_get<F: std::future::Future>(
     slot: &super::tuning::Permit,
     send: F,
-) -> F::Output {
-    INITIAL_GET.scope(slot.generation(), send).await
+) -> impl std::future::Future<Output = F::Output> {
+    INITIAL_GET.scope(slot.generation(), send)
 }
 
 /// Establishing a TCP/TLS connection must complete within this limit.
