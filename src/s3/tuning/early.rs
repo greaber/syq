@@ -65,7 +65,8 @@ impl<T> Default for Early<T> {
 }
 
 impl<T> Early<T> {
-    /// Add a `request` refused just now, which has gone early `tries` times.
+    /// Add a refused `request`, which has gone early `tries` times and may do so
+    /// again from `now` on, or after a rest.
     pub fn push(&mut self, request: T, tries: u32, now: Instant) {
         let line = tries as usize;
         if self.lines.len() <= line {
