@@ -2610,16 +2610,82 @@ impl Engine {
             && self.same_storage_service();
         let mut copy_sources = Vec::new();
         let mut copy_targets = Vec::new();
+        let directory = |selection| {
+            matches!(
+                selection,
+                SourceSelection::Contents | SourceSelection::Directory
+            )
+        };
+        let prefix_for = |key: &str| {
+            if key.is_empty() {
+                String::new()
+            } else {
+                format!("{key}/")
+            }
+        };
+        // For a download of several explicitly named directories, overlap
+        // their conflict checks and first LISTs. Leave the rest of each walk
+        // until its turn so we never buffer several entire directory trees.
+        let width = self
+            .source_listing_concurrency()
+            .min(client::LISTING_REQUESTS)
+            .min(self.tuning.request_limit());
+        let ahead = (width >= 4
+            && locations.len() > 1
+            && !self.options.route.between_buckets()
+            && self.authorization.is_none()
+            && !self.args.copy_policy.moving
+            && locations.iter().all(|l| directory(l.selection)))
+        .then(|| {
+            let store = super::listing::S3 {
+                client: self.source_client().clone(),
+                bucket: source_bucket.into(),
+                divides: super::listing::lists_in_byte_order(self.source_endpoint(), source_bucket),
+            };
+            (store, tokio::sync::Semaphore::new(width))
+        });
+        let ahead = ahead.as_ref();
+        let check_prefix = async |key: &str| -> Result<()> {
+            if !key.is_empty()
+                && client::head(self.source_client(), source_bucket, key)
+                    .await?
+                    .is_some()
+            {
+                return Err(report::ObjectAtPrefix(key.to_owned()).into());
+            }
+            Ok(())
+        };
+        let list = async |prefix: &str, first| {
+            client::list_limited(
+                self.source_client(),
+                self.source_endpoint(),
+                source_bucket,
+                prefix,
+                self.source_listing_concurrency(),
+                client::ListOptions {
+                    matcher: matcher.as_ref(),
+                    retain_times: self.args.selection.expressions.uses_source_s3_time(),
+                    slots: ahead.map(|(_, slots)| slots),
+                    first,
+                },
+            )
+            .await
+        };
         // Keep selector order for claims, but overlap bounded source metadata reads.
         let mut selectors = stream::iter(selectors)
             .map(|selector| async move {
                 self.check_cancelled()?;
                 let selector = selector?;
-                let prefix = self.args.mapping.input.is_none()
-                    && matches!(
-                        selector.2,
-                        SourceSelection::Contents | SourceSelection::Directory
-                    );
+                let prefix = self.args.mapping.input.is_none() && directory(selector.2);
+                if let Some((store, slots)) = ahead {
+                    let path = prefix_for(&selector.0);
+                    let _requests = slots.acquire_many(2).await?;
+                    let ((), first) = tokio::try_join!(
+                        check_prefix(&selector.0),
+                        super::listing::engine::read(store, &path, false, None)
+                    )?;
+                    return Ok((selector, None, None, Some(first)));
+                }
                 let mut copy_source = None;
                 let mut exact = None;
                 if !selector.0.is_empty() && !prefix {
@@ -2638,14 +2704,17 @@ impl Engine {
                         exact = source.map(|(object, _)| object);
                     }
                 }
-                Ok::<_, anyhow::Error>((selector, exact, copy_source))
+                Ok::<_, anyhow::Error>((selector, exact, copy_source, None))
             })
-            .buffered(32);
+            // Leave room for the current walk to get another slot even
+            // when all later pairs of reads are still in flight.
+            .buffered(if ahead.is_some() { width / 2 } else { 32 });
         while let Some(selector) = selectors.next().await {
             let (
                 (key, path, selection, declared_kind, expected_hash, metadata),
                 exact,
                 mut copy_source,
+                first,
             ) = selector?;
             let expression_root = if self.args.selection.expressions.active() {
                 key.clone()
@@ -2653,45 +2722,17 @@ impl Engine {
                 String::new()
             };
             let contents = selection == SourceSelection::Contents;
-            let directory = matches!(
-                selection,
-                SourceSelection::Contents | SourceSelection::Directory
-            );
-            let prefix = if key.is_empty() {
-                String::new()
-            } else {
-                format!("{key}/")
-            };
-            let exact = async {
-                let exact = if !key.is_empty() && directory && self.args.mapping.input.is_none() {
-                    client::head(self.source_client(), source_bucket, &key).await?
+            let prefix = prefix_for(&key);
+            let listed = if directory(selection) && self.args.mapping.input.is_none() {
+                if let Some(first) = first {
+                    Some(list(&prefix, Some(first)).await?)
                 } else {
-                    exact
-                };
-                if exact.is_some() && directory && self.args.mapping.input.is_none() {
-                    return Err(report::ObjectAtPrefix(key.clone()).into());
+                    // Start both reads, but validate both before transferring any files.
+                    let ((), listed) = tokio::try_join!(check_prefix(&key), list(&prefix, None))?;
+                    Some(listed)
                 }
-                Ok::<_, anyhow::Error>(exact)
-            };
-            // Explicit prefix selectors need both reads. Start the listing
-            // while checking for a conflicting object, but validate both
-            // results before any file transfer or publication can begin.
-            let (exact, listed) = if directory && self.args.mapping.input.is_none() {
-                let (exact, listed) = tokio::try_join!(
-                    exact,
-                    client::list_with_times(
-                        self.source_client(),
-                        self.source_endpoint(),
-                        source_bucket,
-                        &prefix,
-                        matcher.as_ref(),
-                        self.source_listing_concurrency(),
-                        self.args.selection.expressions.uses_source_s3_time(),
-                    )
-                )?;
-                (exact, Some(listed))
             } else {
-                (exact.await?, None)
+                None
             };
             let from_listing = self.args.mapping.input.is_none() && exact.is_none();
             if from_listing && selection != SourceSelection::File {
@@ -2753,18 +2794,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => {
-                            client::list_with_times(
-                                self.source_client(),
-                                self.source_endpoint(),
-                                source_bucket,
-                                &prefix,
-                                matcher.as_ref(),
-                                self.source_listing_concurrency(),
-                                self.args.selection.expressions.uses_source_s3_time(),
-                            )
-                            .await?
-                        }
+                        None => list(&prefix, None).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");
