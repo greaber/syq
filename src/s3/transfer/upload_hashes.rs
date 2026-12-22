@@ -16,6 +16,29 @@ struct PartHashes {
     blake3: Option<[u8; 32]>,
 }
 
+/// Prepare Content-MD5 during the hashing read if the upload might use
+/// it. Keep delegated request checksums and the same source checks even
+/// for a comparison. With aligned BLAKE3 parts, the tree alone
+/// retains the per-part checks and final pathname check.
+pub(super) fn part_checksum(
+    request: Algorithm,
+    content_md5: bool,
+    may_send_body: bool,
+    whole: HashAlgorithm,
+    part_size: u64,
+) -> Algorithm {
+    if request != Algorithm::None || !content_md5 {
+        return request;
+    }
+    if !may_send_body
+        && whole == HashAlgorithm::Blake3
+        && part_size.is_multiple_of(blake3::CHUNK_LEN as u64)
+    {
+        return Algorithm::None;
+    }
+    Algorithm::Md5
+}
+
 /// Hashes of contents already in memory, as consecutive chunks. They form a
 /// single part.
 pub(super) fn bytes<'a>(
@@ -287,6 +310,25 @@ mod tests {
     use super::bytes as bytes_hashes;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn comparisons_can_omit_only_the_unused_content_md5() {
+        let blake = HashAlgorithm::Blake3;
+        let part = 16 << 20;
+        let ordinary =
+            |sends, whole, size| part_checksum(Algorithm::None, true, sends, whole, size);
+        assert_eq!(ordinary(false, blake, part), Algorithm::None);
+        assert_eq!(ordinary(true, blake, part), Algorithm::Md5);
+        assert_eq!(ordinary(false, blake, part + 1), Algorithm::Md5);
+        assert_eq!(ordinary(false, HashAlgorithm::Sha256, part), Algorithm::Md5);
+        for request in [Algorithm::Md5, Algorithm::Sha256] {
+            assert_eq!(part_checksum(request, true, false, blake, part), request);
+        }
+        assert_eq!(
+            part_checksum(Algorithm::None, false, true, blake, part),
+            Algorithm::None
+        );
+    }
 
     #[test]
     fn parallel_subtrees_match_standard_blake3_with_one_read() {

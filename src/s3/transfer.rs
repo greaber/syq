@@ -1821,14 +1821,17 @@ impl Engine {
             self.options.endpoint.as_deref(),
             self.authorization.is_some(),
         );
-        // Once the destination has required Content-MD5, compute it in the
-        // hashing read rather than reading each file again to send it.
-        let part_checksums = if algorithm == Algorithm::None && self.content_md5.load(Relaxed) {
-            Algorithm::Md5
-        } else {
-            algorithm
-        };
         let whole_algorithm = requested_algorithm.unwrap_or(HashAlgorithm::Blake3);
+        // A protected existing object can only match, conflict or need a
+        // metadata update. None of those sends a file body.
+        let may_send_body = !self.args.dry_run && !protected_existing;
+        let part_checksums = upload_hashes::part_checksum(
+            algorithm,
+            self.content_md5.load(Relaxed),
+            may_send_body,
+            whole_algorithm,
+            part_size,
+        );
         // Storage-authorized uploads prepare all files before sending
         // any, so they must never reserve or wait for these buffers.
         let reservation = if self.authorization.is_none()
