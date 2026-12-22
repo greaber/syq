@@ -288,14 +288,8 @@ impl Prepared {
     /// a request permit.
     pub(crate) async fn abort(&self, client: &Client, bucket: &str) {
         if let Some(Multipart { id, .. }) = &self.multipart {
-            if let Err(error) = client
-                .abort_multipart_upload()
-                .bucket(bucket)
-                .key(&self.request.key)
-                .upload_id(id)
-                .send()
-                .await
-            {
+            let abort = super::cancel::abort_upload(client, bucket, &self.request.key, id);
+            if let Err(error) = abort.await {
                 crate::output::diagnostic!(
                     "S3 multipart cleanup failed for {:?}, upload {id:?}: {}",
                     self.request.key,

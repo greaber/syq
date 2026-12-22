@@ -245,12 +245,7 @@ impl Session {
 
     pub(crate) async fn abort(&self, key: &str, id: &str) -> Result<()> {
         let _request = self.requests.acquire().await?;
-        self.client
-            .abort_multipart_upload()
-            .bucket(&self.options.bucket)
-            .key(key)
-            .upload_id(id)
-            .send()
+        crate::s3::cancel::abort_upload(&self.client, &self.options.bucket, key, id)
             .await
             .map_err(|e| e.into_service_error())?;
         Ok(())
