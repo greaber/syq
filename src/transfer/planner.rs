@@ -1293,9 +1293,6 @@ impl Planner<'_> {
                 // Keep both sides of any overlap on the ordered, individual
                 // walk. A partial ancestor must never suppress an explicit
                 // child. Unrelated runs can still share a descriptor scan.
-                current.subtrees.retain(|rel| {
-                    !FilesFromState::ancestors(rel).any(|a| completed_subtrees.contains(a))
-                });
                 let selected: HashSet<_> = current.subtrees.iter().copied().collect();
                 let mut overlaps = HashSet::new();
                 for &rel in &current.subtrees {
@@ -1306,11 +1303,28 @@ impl Planner<'_> {
                         }
                     }
                 }
+                // Grouping can visit a sibling before descending, or fail
+                // metadata capture for the whole batch. Keep the original
+                // walk for order-sensitive work and small scan budgets.
+                let group_runs = overlaps.is_empty()
+                    || (self.looks_up_batches()
+                        && self.sched.scan_batches() == crate::scan::Batching::Normal
+                        && !self.opts.src_remote
+                        && !self.opts.restricted_receiver
+                        && !self.opts.hardlinks
+                        && !self.opts.itemize
+                        && self.opts.source_removals.is_none()
+                        && !self.opts.inode_preservation.any()
+                        && self.opts.expressions.selection.is_none()
+                        && self.opts.expressions.update.is_none());
+                current.subtrees.retain(|rel| {
+                    !FilesFromState::ancestors(rel).any(|a| completed_subtrees.contains(a))
+                });
                 for group in current
                     .subtrees
-                    .chunk_by(|a, b| overlaps.contains(a) == overlaps.contains(b))
+                    .chunk_by(|a, b| !group_runs || overlaps.contains(a) == overlaps.contains(b))
                 {
-                    if !overlaps.contains(group[0]) {
+                    if group_runs && !overlaps.contains(group[0]) {
                         let selected_paths: Vec<PathBytes> =
                             group.iter().map(|rel| rel.to_vec()).collect();
                         let progress = self.progress;
@@ -2308,7 +2322,7 @@ impl Planner<'_> {
                 None
             }
         };
-        let observed = self.dst.requests_sent();
+        let mut observed = self.dst.requests_sent();
         let mut stats =
             stats.map(|stats| (stats.dirs.into_iter(), stats.others.map(Vec::into_iter)));
         let mut remaining = count;
@@ -2323,16 +2337,19 @@ impl Planner<'_> {
                     .iter()
                     .take_while(|m| m.dirs.is_empty())
                     .count();
-                if plain > 1 {
-                    let paths = buffered.as_slice()[..plain]
+                if plain > 0 {
+                    let paths: Vec<_> = buffered.as_slice()[..plain]
                         .iter()
                         .flat_map(|m| &m.others)
                         .map(|p| p.dst.clone())
                         .collect();
+                    let expected = paths.len();
                     let mut files = self.stat_many(paths)?.into_iter();
-                    let sent = self.dst.requests_sent();
+                    anyhow::ensure!(files.len() == expected, "destination stat count changed");
+                    // This lookup alone cannot invalidate the directories.
+                    observed = self.dst.requests_sent();
                     for mut mapped in buffered.by_ref().take(plain) {
-                        if self.dst.requests_sent() == sent {
+                        if self.dst.requests_sent() == observed {
                             mapped.use_leaf_stats(&mut files);
                         }
                         self.apply_mapped(mapped)?;
@@ -2347,6 +2364,10 @@ impl Planner<'_> {
                 if let Some(leaves) = leaves {
                     mapped.use_leaf_stats(leaves);
                 }
+            } else {
+                // A previous repair invalidated this directory. Look up
+                // just its own batch as in an unbuffered scan.
+                self.inspect_destination_batch(&mut mapped, None)?;
             }
             self.apply_mapped(mapped)?;
             remaining -= 1;
@@ -2417,6 +2438,7 @@ impl Planner<'_> {
         // the same filtered list drives creation, listing and deferred
         // metadata so they can't disagree.
         if !dirs.is_empty() {
+            let observed = self.dst.requests_sent();
             let mut stats = if self.destination_children_known_missing {
                 self.stat_fresh_descendants(
                     root_entry.as_ref(),
@@ -2484,6 +2506,11 @@ impl Planner<'_> {
                 }
                 self.itemize_existing_directories(&planned, dst_root);
                 self.defer_directory_metadata(&planned)?;
+                // Even an existing directory can need an early permission
+                // or group change. Observe its children after that change.
+                if self.dst.requests_sent() != observed {
+                    other_stats = None;
+                }
             }
         }
 

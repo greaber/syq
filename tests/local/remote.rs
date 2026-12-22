@@ -4449,8 +4449,8 @@ fn named_mixed_uploads_share_lookups_but_apply_each_source_in_order() {
 #[test]
 fn named_uploads_batch_files_on_both_sides_of_a_missing_directory() {
     let t = Tmp::new();
-    let names = ["a", "b", "new", "c", "d"].map(String::from);
-    for name in ["a", "b", "c", "d"] {
+    let names = ["a", "b", "new", "c", "d", "existing"].map(String::from);
+    for name in ["a", "b", "c", "d", "existing/child"] {
         for side in ["src", "dst"] {
             let file = t.path(&format!("{side}/{name}"));
             write(&file, name.as_bytes());
@@ -4462,10 +4462,45 @@ fn named_uploads_batch_files_on_both_sides_of_a_missing_directory() {
     assert_output_ok(&out);
     assert_eq!(read(&t.path("dst/new/child")), b"added");
     let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert_eq!(destination_lookup_count(&lookups), 6, "{lookups}");
+    assert!(lookups.contains("batch 1 1 false"), "{lookups}");
     assert_eq!(
         lookups.lines().filter(|line| *line == "stat 2").count(),
         2,
         "{lookups}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_refresh_a_leaf_after_narrowing_its_parent() {
+    let t = Tmp::new();
+    for (side, mode) in [("src", 0o700), ("dst", 0o755)] {
+        let file = t.path(&format!("{side}/dir/file"));
+        write(&file, b"selected");
+        set_mtime(&file, 1_600_000_000);
+        fs::set_permissions(file.parent().unwrap(), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    write(&t.path("src/other"), b"other");
+    let held = t.path("repair-held");
+    let release = t.path("repair-release");
+    let mut child = named_file_push(&t, &["dir".into(), "other".into()])
+        .arg("--copy-metadata=permissions")
+        .env("SYQ_TEST_DESTINATION_MUTATION_SUFFIX", "/dir")
+        .env("SYQ_TEST_DESTINATION_MUTATION_READY_FILE", &held)
+        .env("SYQ_TEST_DESTINATION_MUTATION_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "early directory permission repair");
+    fs::remove_file(t.path("dst/dir/file")).unwrap();
+    release_confinement_barrier(&release);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert_eq!(read(&t.path("dst/dir/file")), b"selected");
+    assert_eq!(
+        fs::metadata(t.path("dst/dir")).unwrap().mode() & 0o777,
+        0o700
     );
 }
 
@@ -4497,10 +4532,48 @@ fn named_uploads_recheck_a_directory_after_a_leaf_repair() {
     release_confinement_barrier(&release);
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success(), "{output:?}");
+    assert!(
+        stderr_of(&output).contains("cannot replace non-directory"),
+        "{output:?}"
+    );
     assert!(t.path("dst/dir").is_symlink());
     assert_eq!(read(&t.path("outside/file")), b"selected");
     let lookups = fs::read_to_string(t.path("lookups")).unwrap();
     assert!(lookups.contains("batch 1 2 false"), "{lookups}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn files_from_overlap_keeps_the_first_hardlink_representative() {
+    let t = Tmp::new();
+    let first = "a/nested/first";
+    let second = "b/second";
+    write(&t.path(&format!("src/{first}")), b"linked");
+    fs::create_dir_all(t.path("src/b")).unwrap();
+    fs::hard_link(
+        t.path(&format!("src/{first}")),
+        t.path(&format!("src/{second}")),
+    )
+    .unwrap();
+    set_mtime(&t.path(&format!("src/{first}")), 1_600_000_000);
+    for (name, mode) in [(first, 0o600), (second, 0o644)] {
+        let file = t.path(&format!("dst/{name}"));
+        write(&file, b"linked");
+        set_mtime(&file, 1_600_000_000);
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    fs::create_dir_all(t.path("src/other/sub")).unwrap();
+    write(&t.path("list"), b"a\nb\nother\nother/sub\n");
+    let output = confinement_remote_command(&t, false)
+        .args(["-rHt", "--files-from", &t.s("list"), &t.s("src/")])
+        .arg(format!("fake:{}", t.s("dst")))
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    let first = fs::metadata(t.path(&format!("dst/{first}"))).unwrap();
+    let second = fs::metadata(t.path(&format!("dst/{second}"))).unwrap();
+    assert_eq!(first.ino(), second.ino());
+    assert_eq!(first.mode() & 0o777, 0o600);
 }
 
 #[cfg(debug_assertions)]
