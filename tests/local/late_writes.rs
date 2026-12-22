@@ -118,6 +118,64 @@ fn late_close_preserves_remote_staged_copies() {
     }
 }
 
+fn retry_before_source_removal(args: &[&str]) {
+    let t = Tmp::new();
+    let src = t.path("src/file");
+    let dst = t.path("dst/file");
+    // An interrupted in-place copy can leave the right size and timestamp
+    // with only the first block updated. Both commands must compare bytes.
+    let source = [1; 8192];
+    let mut partial = source;
+    partial[4096..].fill(2);
+    write(&src, &source);
+    write(&dst, &partial);
+    set_mtime(&src, 1_700_000_000);
+    set_mtime(&dst, 1_700_000_000);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args(args)
+        .current_dir(&t.0)
+        .env("SYQ_NO_UPDATE_CHECK", "1")
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"));
+    let failed = command
+        .env("SYQ_TEST_FAIL_WRITER_CLOSE", "dst/")
+        .run()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(
+        stderr_of(&failed).contains("check destination writes"),
+        "{failed:?}"
+    );
+    assert!(read(&src) == source);
+    assert!(read(&dst) == partial);
+
+    let retry = command
+        .env_remove("SYQ_TEST_FAIL_WRITER_CLOSE")
+        .run()
+        .unwrap();
+    assert_output_ok(&retry);
+    assert!(read(&dst) == source);
+    assert!(!src.exists());
+}
+
+#[test]
+fn mv_repairs_a_partial_copy_before_removing_the_source() {
+    retry_before_source_removal(&["mv", "src/file", "--as", "dst/file"]);
+}
+
+#[test]
+fn rsync_checksum_repairs_a_partial_copy_before_removing_the_source() {
+    retry_before_source_removal(&[
+        "rsync",
+        "-ac",
+        "--remove-source-files",
+        "src/file",
+        "dst/file",
+    ]);
+}
+
 #[test]
 fn late_close_does_not_report_inplace_writes_as_success() {
     for (size, tuning) in [(1024, "workers=1"), (1 << 20, "workers=1,copy-path=ranges")] {
