@@ -25,6 +25,7 @@ pub(crate) fn enter(mut argv: Vec<OsString>) -> Result<Vec<OsString>> {
         return Ok(argv);
     }
     let executable = crate::update::release_executable(&version)?;
+    crate::cli::preserve_closed_stdio_on_exec().context("preserve closed standard streams")?;
     let error = Command::new(&executable).args(&argv[1..]).exec();
     Err(error).with_context(|| format!("run syq {version} from {}", executable.display()))
 }

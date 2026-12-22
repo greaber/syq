@@ -222,6 +222,52 @@ pub(crate) fn command_line() -> Result<&'static [OsString]> {
     Ok(COMMAND_LINE.get().context("command line not recorded")?)
 }
 
+// Keep invoking descriptors out of all children, including probes. Only the
+// local exec that replaces us with the selected build receives them again.
+static COPY_INPUT_FDS: OnceLock<Vec<crate::cli::InputFd>> = OnceLock::new();
+
+pub(crate) fn protect_copy_inputs(args: &crate::cli::Args) -> Result<()> {
+    crate::cli::check_standard_streams(args)?;
+    if handed_off()
+        && matches!(&args.mapping.input, Some(crate::mapping::MappingInput::Path(path)) if path == b"-")
+    {
+        // We always pass ./- below. An older caller meant stdin and reading
+        // a file instead could select entirely different sources.
+        bail!(
+            "an older syq handed off an ambiguous mapping input. Update the invoking syq and retry"
+        );
+    }
+    let mut fds = Vec::new();
+    for (fd, option) in args.copy_input_descriptors() {
+        fd.protect().with_context(|| format!("{option} {}", fd.0))?;
+        fds.push(fd);
+    }
+    if !fds.is_empty() {
+        COPY_INPUT_FDS.set(fds).expect("copy inputs recorded once");
+    }
+    Ok(())
+}
+
+/// Older local helpers interpret a bare mapping filename "-" as stdin.
+fn helper_arguments(argv: &[OsString]) -> Vec<OsString> {
+    let mut words = argv.to_vec();
+    if words.first().is_some_and(|word| word == "cp") {
+        let mut mapping = false;
+        for word in &mut words {
+            if word == "--" {
+                break;
+            }
+            if mapping && word == "-" {
+                *word = "./-".into();
+            } else if word == "--mapping=-" {
+                *word = "--mapping=./-".into();
+            }
+            mapping = word == "--mapping";
+        }
+    }
+    words
+}
+
 fn supports_requester_ssh_policy(program: &std::ffi::OsStr) -> bool {
     Command::new(program)
         .arg("--requester-ssh-policy-probe")
@@ -295,11 +341,25 @@ pub(super) fn maybe_exec(selection: &Selection, quiet: bool) -> Result<()> {
     if let Some(start) = COPY_START.get() {
         command.env(COPY_START_ENV, start.to_string());
     }
-    let error = command
+    command
         .arg(HANDOFF)
         .arg(guard)
-        .args(argv.iter().skip(1))
-        .exec();
+        .args(helper_arguments(&argv[1..]));
+    let inputs = COPY_INPUT_FDS.get().map(Vec::as_slice).unwrap_or_default();
+    // SAFETY: the hook calls only fcntl and checks errno, with no allocation
+    // or locks. If exec returns, re-protect every input before continuing.
+    unsafe {
+        command.pre_exec(move || {
+            for fd in inputs {
+                fd.inherit(true)?;
+            }
+            Ok(())
+        });
+    }
+    let error = command.exec();
+    for fd in inputs {
+        fd.inherit(false)?;
+    }
     Err(error).with_context(|| {
         super::notices::reconnect(
             &format!(
@@ -363,6 +423,32 @@ mod tests {
 
     fn accepts(kind: Kind, words: &[&str]) -> bool {
         accepts_command(kind, &words.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn handing_off_a_literal_mapping_dash_keeps_its_meaning_on_older_builds() {
+        for (original, expected) in [
+            (
+                &["cp", "--mapping", "-", "--into", "out"][..],
+                &["cp", "--mapping", "./-", "--into", "out"][..],
+            ),
+            (
+                &["cp", "--mapping=-", "--into", "out"],
+                &["cp", "--mapping=./-", "--into", "out"],
+            ),
+            (
+                &["cp", "--mapping-fd", "0", "--into", "out"],
+                &["cp", "--mapping-fd", "0", "--into", "out"],
+            ),
+            (
+                &["cp", "--into", "out", "--", "--mapping=-"],
+                &["cp", "--into", "out", "--", "--mapping=-"],
+            ),
+            (&["exec", "--mapping=-"], &["exec", "--mapping=-"]),
+        ] {
+            let argv = original.iter().map(OsString::from).collect::<Vec<_>>();
+            assert_eq!(helper_arguments(&argv), expected);
+        }
     }
 
     #[test]

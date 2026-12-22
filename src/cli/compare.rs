@@ -23,6 +23,8 @@ struct Common {
     /// Read ignore patterns from FILE (repeatable)
     #[arg(long, value_name = "FILE")]
     ignore_from: Vec<OsString>,
+    #[arg(long, value_name = "FD", help = IGNORE_FROM_FD_HELP)]
+    ignore_from_fd: Vec<InputFd>,
     /// Remote shell command
     #[arg(long)]
     rsh: Option<String>,
@@ -302,16 +304,6 @@ pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
     args.no_tcp = c.no_tcp;
     args.route.auth_from_explicit = c.auth_from.is_some();
     args.auth_from = c.auth_from.unwrap_or_default();
-    args.selection.ignore_lines = read_ignore_inputs(
-        ordered_ignore_inputs(&c.ignore, &c.ignore_from, matches),
-        if c.follow {
-            OperatorSymlinkPolicy::FollowAll
-        } else {
-            OperatorSymlinkPolicy::Refuse
-        },
-        "--ignore-from",
-    )?;
-    crate::scan::build_ignore(&args.selection.ignore_lines)?;
     args.selection.expressions =
         crate::expression::Policy::compile(c.where_expression.as_deref(), None)?;
     args.selection.where_expression = c.where_expression;
@@ -322,8 +314,8 @@ pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
     if mode == Mode::Metadata && left_storage.is_some() && right_storage.is_some() {
         mode = Mode::Listing;
     }
-    let left = left.operand(&args, c.cwd.as_deref(), left_storage)?;
-    let operation = match operation {
+    let mut left = left.operand(&args, c.cwd.as_deref(), left_storage)?;
+    let mut operation = match operation {
         Operation::Pair(r) => Operation::Pair(Box::new(r.operand(&args, None, right_storage)?)),
         Operation::Check(file) => Operation::Check(file),
         Operation::Write(file) => Operation::Write(file),
@@ -339,6 +331,24 @@ pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
             && !args.route.auth_from_explicit),
         "SSH connection options require an SSH endpoint"
     );
+    validate_listing_endpoint(name, &left.args, left.args.native.source_cwd.as_deref())?;
+    if let Operation::Pair(right) = &operation {
+        validate_listing_endpoint(name, &right.args, None)?;
+    }
+    left.args.selection.ignore_lines = native_ignore_lines(
+        &c.ignore,
+        &c.ignore_from,
+        &c.ignore_from_fd,
+        matches,
+        c.follow,
+    )?;
+    if let Operation::Pair(right) = &mut operation {
+        right
+            .args
+            .selection
+            .ignore_lines
+            .clone_from(&left.args.selection.ignore_lines);
+    }
     Ok(Comparison {
         left,
         operation,

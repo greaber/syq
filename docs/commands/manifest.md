@@ -86,6 +86,7 @@ syq manifest create [OPTIONS] <FILE> [PATH]
 | `--where <EXPR>` | Select files matching a copy selection expression |
 | `--ignore <IGNORE>` | Exclude matching paths (repeatable) |
 | `--ignore-from <FILE>` | Read ignore patterns from FILE (repeatable) |
+| `--ignore-from-fd <FD>` | Read ignore patterns from an open local descriptor (0 for stdin or 3 and above). Repeat with distinct descriptors. Rules apply in command-line order with --ignore and --ignore-from. |
 | `--rsh <RSH>` | Remote shell command |
 | `--syq-path <PATH>` | Run the remote syq at PATH instead of syq's automatically installed copy |
 | `--no-bootstrap` | Run the syq found in the remote $PATH instead of syq's automatically installed copy |
@@ -142,6 +143,7 @@ syq manifest verify [OPTIONS] <FILE> [PATH]
 | `--where <EXPR>` | Select files matching a copy selection expression |
 | `--ignore <IGNORE>` | Exclude matching paths (repeatable) |
 | `--ignore-from <FILE>` | Read ignore patterns from FILE (repeatable) |
+| `--ignore-from-fd <FD>` | Read ignore patterns from an open local descriptor (0 for stdin or 3 and above). Repeat with distinct descriptors. Rules apply in command-line order with --ignore and --ignore-from. |
 | `--rsh <RSH>` | Remote shell command |
 | `--syq-path <PATH>` | Run the remote syq at PATH instead of syq's automatically installed copy |
 | `--no-bootstrap` | Run the syq found in the remote $PATH instead of syq's automatically installed copy |

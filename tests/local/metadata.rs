@@ -2869,8 +2869,8 @@ fn matching_contents_still_take_an_exact_mapping_mtime() {
             &[
                 "-C",
                 "src",
-                "--mapping",
-                "-",
+                "--mapping-fd",
+                "0",
                 "--into",
                 "dst",
                 "--compare=hash",

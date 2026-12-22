@@ -1139,15 +1139,19 @@ impl<'a> CompletionContext<'a> {
         true
     }
 
+    fn has_mapping(&self) -> bool {
+        self.present.contains("mapping") || self.present.contains("mapping_fd")
+    }
+
     // Beyond clap's conflicts, source order and selection constrain placement.
     fn copy_option_allowed(&self, id: &str) -> bool {
         if self.destination_started()
-            && (selector_id(id) || matches!(id, "from" | "cwd" | "root" | "mapping"))
+            && (selector_id(id) || matches!(id, "from" | "cwd" | "root" | "mapping" | "mapping_fd"))
         {
             return false;
         }
-        if (self.present.contains("mapping") && selector_id(id))
-            || (matches!(id, "mapping" | "src_fd") && self.selector_count > 0)
+        if (self.has_mapping() && selector_id(id))
+            || (matches!(id, "mapping" | "mapping_fd" | "src_fd") && self.selector_count > 0)
             || (self.source_prefix && matches!(id, "cwd" | "root" | "srcs_in"))
         {
             return false;
@@ -1156,14 +1160,20 @@ impl<'a> CompletionContext<'a> {
         if stream
             && matches!(
                 id,
-                "compare" | "ignore" | "ignore_from" | "prune" | "prune_before" | "max_delete"
+                "compare"
+                    | "ignore"
+                    | "ignore_from"
+                    | "ignore_from_fd"
+                    | "prune"
+                    | "prune_before"
+                    | "max_delete"
             )
         {
             return false;
         }
         let contents =
             self.present.contains("srcs_in") || (self.source_prefix && self.selector_count == 0);
-        let exact = self.selector_count <= 1 && !contents && !self.present.contains("mapping");
+        let exact = self.selector_count <= 1 && !contents && !self.has_mapping();
         if let Some(placement) = crate::cli::placement_option(id) {
             return if placement.directories_only() {
                 !self.present.contains("src_fd")
@@ -1199,7 +1209,7 @@ impl<'a> CompletionContext<'a> {
         !(command == "cp" && self.http_source
             || matches!(command, "cp" | "mv")
                 && (self.destination_started()
-                    || self.present.contains("mapping")
+                    || self.has_mapping()
                     || self.present.contains("src_fd"))
             || command == "map"
                 && (self.present.contains("srcs_in")
@@ -1585,7 +1595,7 @@ fn option_candidates(
         || context.source_prefix
         || context.http_source
         || context.present.contains("src_fd")
-        || context.present.contains("mapping");
+        || context.has_mapping();
     let mut values = Vec::new();
     for arg in meta.get_arguments() {
         if arg.is_hide_set() || arg.is_positional() {

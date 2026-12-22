@@ -27,8 +27,8 @@ fn native_mapping_uses_root_without_following_manifest_symlinks() {
     let copied = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--root",
             &t.s("base"),
             "--into-new",
@@ -43,8 +43,8 @@ fn native_mapping_uses_root_without_following_manifest_symlinks() {
     let escaped = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--root",
             &t.s("base"),
             "--follow-src",
@@ -400,8 +400,8 @@ fn native_map_uses_the_common_source_follow_policy() {
     let copied = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--cwd",
             ".",
             "--into",
@@ -580,7 +580,7 @@ fn native_map_as_nested_path_round_trips_through_cp_mapping() {
     );
     let copied = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
         Some(&mapped.stdout),
     );
     assert!(
@@ -713,7 +713,16 @@ fn native_cp_mapping_renames_creates_ancestors_and_reads_stdin() {
     // Dry run writes nothing.
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-n", "-q"],
+        &[
+            "--mapping-fd",
+            "0",
+            "-C",
+            "src",
+            "--into",
+            "dst",
+            "-n",
+            "-q",
+        ],
         Some(manifest.as_bytes()),
     );
     assert!(
@@ -725,7 +734,7 @@ fn native_cp_mapping_renames_creates_ancestors_and_reads_stdin() {
     // Real run from stdin: renames, implicit 2024/07 ancestors, keeps extras.
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
         Some(manifest.as_bytes()),
     );
     assert!(
@@ -739,7 +748,7 @@ fn native_cp_mapping_renames_creates_ancestors_and_reads_stdin() {
     // Rerun converges cleanly.
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
         Some(manifest.as_bytes()),
     );
     assert!(out.status.success());
@@ -787,7 +796,7 @@ fn native_cp_mapping_entry_failures_are_partial_not_fatal() {
     );
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
         Some(manifest.as_bytes()),
     );
     assert_eq!(
@@ -811,7 +820,7 @@ fn native_cp_mapping_hard_refusals() {
     let refuse = |manifest: &str, needle: &str| {
         let out = syq_cp_in(
             &t.path(""),
-            &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+            &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
             Some(manifest.as_bytes()),
         );
         assert!(!out.status.success(), "expected refusal for {manifest:?}");
@@ -839,17 +848,21 @@ fn native_cp_mapping_hard_refusals() {
     // Parse-level grammar refusals.
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "src/x.txt", "--into", "dst"],
+        &["--mapping-fd", "0", "src/x.txt", "--into", "dst"],
         Some(b""),
     );
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("replaces source selectors"));
-    let out = syq_cp_in(&t.path(""), &["--mapping", "-", "--as", "exact"], Some(b""));
+    let out = syq_cp_in(
+        &t.path(""),
+        &["--mapping-fd", "0", "--as", "exact"],
+        Some(b""),
+    );
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--as conflicts with --mapping"));
     let out = syq_cp_in(
         &t.path(""),
-        &["--prune", "--mapping", "-", "-C", "src", "--into", "dst"],
+        &["--prune", "--mapping-fd", "0", "-C", "src", "--into", "dst"],
         Some(b""),
     );
     assert!(!out.status.success());
@@ -869,8 +882,8 @@ fn native_mapping_names_never_inherit_operator_follow() {
         &t.path(""),
         &[
             "--follow",
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -889,7 +902,7 @@ fn native_cp_mapping_end_to_end_map_pipeline() {
     let t = Tmp::new();
     write(&t.path("src/Berlin/IMG.JPG"), b"img");
     write(&t.path("src/Notes.TXT"), b"hello");
-    // syq map | (lowercase transform) | syq cp --mapping -
+    // syq map | (lowercase transform) | syq cp --mapping-fd 0
     let map_out = syq_map_in(&t.path(""), &["--srcs-in", "src"]);
     assert!(map_out.status.success());
     let transformed: String = String::from_utf8(map_out.stdout)
@@ -904,7 +917,7 @@ fn native_cp_mapping_end_to_end_map_pipeline() {
         .collect();
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "pub", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "pub", "-q"],
         Some(transformed.as_bytes()),
     );
     assert!(
@@ -1039,8 +1052,8 @@ fn native_cp_mapping_dry_run_implicit_ancestor_trace_has_no_src() {
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -1087,8 +1100,8 @@ fn native_cp_mapping_ancestor_conflict_gets_failed_record() {
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -1130,8 +1143,8 @@ fn native_cp_mapping_specials_are_visible_skips_not_failures() {
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -1181,7 +1194,7 @@ fn native_cp_mapping_whole_manifest_preflight_writes_nothing() {
     manifest.push_str(&entry_line("b.txt", "same.txt", None));
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
         Some(manifest.as_bytes()),
     );
     assert!(!out.status.success());
@@ -1197,7 +1210,7 @@ fn native_cp_mapping_whole_manifest_preflight_writes_nothing() {
     );
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
         Some(conflict.as_bytes()),
     );
     assert!(!out.status.success());
@@ -1214,8 +1227,8 @@ fn native_mapping_and_map_respect_typed_selectors() {
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--src-dir",
             "absent",
             "-C",
@@ -1301,7 +1314,7 @@ fn run_doc_pipeline(t: &Tmp, page: &str, program: &str, jq_args: &[&str], src: &
     );
     let cp = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", src, "--into", dst, "-q"],
+        &["--mapping-fd", "0", "-C", src, "--into", dst, "-q"],
         Some(&jq_out.stdout),
     );
     assert!(
@@ -1408,8 +1421,8 @@ fn automation_md_retry_preview_example_works_verbatim() {
     let cp = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -1495,8 +1508,8 @@ fn native_cp_mapping_restores_only_reopened_implicit_parents() {
             let before = fs::metadata(t.path("dst/parent")).unwrap();
             let mut args = vec![
                 "--widen-dirs=all",
-                "--mapping",
-                "-",
+                "--mapping-fd",
+                "0",
                 "-C",
                 "src",
                 "--into",
@@ -1560,8 +1573,8 @@ fn native_cp_mapping_child_before_explicit_directory_is_order_independent() {
         let out = syq_cp_in(
             &t.path(""),
             &[
-                "--mapping",
-                "-",
+                "--mapping-fd",
+                "0",
                 "-C",
                 "src",
                 "--into",
@@ -1609,8 +1622,8 @@ fn native_cp_mapping_cross_chunk_directory_upgrade_emits_one_trace() {
         &[
             "-C",
             "src",
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--into",
             "dst",
             "-n",
@@ -1641,8 +1654,8 @@ fn native_cp_mapping_cross_chunk_directory_upgrade_emits_one_trace() {
         &[
             "-C",
             "src",
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--into",
             "dst",
             "--if-exists=keep",
@@ -1731,8 +1744,8 @@ fn native_mapping_destination_metadata_keeps_source_identity_and_repairs_attribu
     .join("\n");
     let args = [
         "--if-exists=update",
-        "--mapping",
-        "-",
+        "--mapping-fd",
+        "0",
         "-C",
         "src",
         "--into",
@@ -1804,8 +1817,8 @@ fn native_mapping_metadata_failures_keep_retry_intent_and_validate_before_writes
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -1834,7 +1847,7 @@ fn native_mapping_metadata_failures_keep_retry_intent_and_validate_before_writes
         entry["metadata"] = metadata;
         let out = syq_cp_in(
             &t.path(""),
-            &["--mapping", "-", "-C", "src", "--into", "dst"],
+            &["--mapping-fd", "0", "-C", "src", "--into", "dst"],
             Some(entry.to_string().as_bytes()),
         );
         assert!(!out.status.success(), "{entry}");
@@ -1855,8 +1868,8 @@ fn native_mapping_metadata_repairs_link_fraction() {
         serde_json::from_str(&entry_line("link", "link", Some("symlink"))).unwrap();
     entry["metadata"] = serde_json::json!({"mtime":123,"mtime_nsec":456});
     let args = [
-        "--mapping",
-        "-",
+        "--mapping-fd",
+        "0",
         "-C",
         "src",
         "--into",
@@ -1883,8 +1896,8 @@ fn native_mapping_metadata_rejects_unapplied_ownership() {
     fs::create_dir(t.path("src/dir")).unwrap();
     fs::create_dir(t.path("dst/renamed-dir")).unwrap();
     let args = [
-        "--mapping",
-        "-",
+        "--mapping-fd",
+        "0",
         "-C",
         "src",
         "--into",
@@ -1951,7 +1964,7 @@ fn native_map_omits_optional_fields_and_preserves_nested_named_placement() {
     );
     let copied = syq_cp_in(
         &t.path(""),
-        &["-C", "src", "--mapping", "-", "--into", "dst", "-q"],
+        &["-C", "src", "--mapping-fd", "0", "--into", "dst", "-q"],
         Some(&output.stdout),
     );
     assert!(copied.status.success(), "{}", stderr_of(&copied));
@@ -2003,7 +2016,7 @@ fn mapping_where_selects_records_without_changing_output_fields() {
         .all(|entry| entry.as_object().unwrap().len() == 2));
     let copied = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "mapped"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "mapped"],
         Some(&generated.stdout),
     );
     assert_output_ok(&copied);
@@ -2024,8 +2037,8 @@ fn mapping_where_selects_records_without_changing_output_fields() {
     let excluded = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",

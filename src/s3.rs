@@ -691,7 +691,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         &args,
         crate::results::RunMode::Cp {
             prune: args.delete,
-            mapping: args.mapping.path.is_some(),
+            mapping: args.mapping.input.is_some(),
         },
     )?;
     let mut progress = Progress::new(!args.quiet && !args.no_progress, args.progress, None);

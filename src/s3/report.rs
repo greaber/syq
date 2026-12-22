@@ -369,7 +369,7 @@ impl CopyDisplay {
 
     fn target(&self, args: &Args, options: &Options) -> String {
         let (target, sources) = args.native.locations.split_last().unwrap();
-        let single = args.mapping.path.is_none() && sources.len() == 1;
+        let single = args.mapping.input.is_none() && sources.len() == 1;
         let named = single && !sources[0].copies_contents();
         let base = if options.route != Route::Download && target.path == b"." {
             &[][..]
@@ -578,7 +578,7 @@ fn prefix_hint(args: &Args, options: &Options) -> Option<String> {
     if options.route != Route::Upload
         || source.copies_contents()
         || args.native.placement != Placement::Into
-        || args.mapping.path.is_some()
+        || args.mapping.input.is_some()
     {
         return None;
     }

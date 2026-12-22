@@ -74,8 +74,18 @@ fn janky_cat_concatenates_files_and_stdin() {
     write(&t.path("first"), &first);
     write(&t.path("last"), b"\nlast");
 
+    write(&t.path("-"), b"middle");
+    let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(t.path(""))
+        .args(["cat", "first", "-", "last"])
+        .stdin(Stdio::null())
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(output.stdout, [first.as_slice(), b"middle\nlast"].concat());
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
-        .args(["cat", &t.s("first"), "-", &t.s("last")])
+        .arg("cat")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .start()
@@ -84,7 +94,7 @@ fn janky_cat_concatenates_files_and_stdin() {
     let output = child.wait_with_output().unwrap();
 
     assert_output_ok(&output);
-    assert_eq!(output.stdout, [first.as_slice(), b"middle\nlast"].concat());
+    assert_eq!(output.stdout, b"middle");
 }
 
 #[test]

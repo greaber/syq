@@ -24,6 +24,24 @@ show complete runs. For mapping manifests, see [Mapping format](commands/map.md#
 The last sections describe the JSON that the `syq persist` status,
 pending-request, and permission commands print.
 
+## Files and open descriptors
+
+Use a filename with `--mapping`, `--ignore-from`, or `--results`. To use an
+already open stream, append `-fd` to the option and give its number. This
+preview reads a mapping from stdin and writes one result record per line
+to stdout.
+
+```sh
+syq map --srcs-in project | syq cp -n -C project --mapping-fd 0 --into backup --results-fd 1
+```
+
+For mapping and ignore inputs, use a blocking descriptor, either 0 (stdin)
+or a number above 2. Syq reads from the current position on the machine where
+you start the command. Use a separate descriptor for each stream. If you have
+no rules, omit the ignore option or supply an empty stream. A closed descriptor
+is an error. A filename of `-` is literal in native syq commands.
+`syq rsync` follows rsync's conventions.
+
 <a id="the-channel"></a>
 
 ## Writing results

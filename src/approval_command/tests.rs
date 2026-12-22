@@ -48,7 +48,7 @@ fn server_args(command: &[Vec<u8>]) -> crate::cli::Args {
     args.normalize();
     crate::persistence::mark_explicit_scope(&mut args).unwrap();
     args.read_copy_inputs().unwrap();
-    if args.mapping.path.is_some() {
+    if args.mapping.input.is_some() {
         args.mapping.contents = Some(std::sync::Arc::new(
             std::sync::Arc::unwrap_or_clone(crate::mapping::load(&args).unwrap()).input,
         ));
@@ -186,6 +186,8 @@ fn server_files_supply_only_their_own_contents() {
     // Parsing on this machine must not read the server's files.
     for file_args in [
         &["--mapping", "/nonexistent/mapping"][..],
+        &["--mapping-fd", "2147483647"],
+        &["--src", "results", "--ignore-from-fd", "2147483647"],
         &["--src", "results", "--ignore-from", "/nonexistent/ignore"],
     ] {
         let mut argv = vec!["cp"];
@@ -195,7 +197,7 @@ fn server_files_supply_only_their_own_contents() {
         let mapped = receiving_command(&with_file, "laptop")
             .unwrap()
             .mapping
-            .path
+            .input
             .is_some();
         let mapping = Some(crate::mapping::Authorization::from_contents(b"{}"));
         let inputs = crate::directive::Inputs {
@@ -217,6 +219,35 @@ fn server_files_supply_only_their_own_contents() {
             crate::directive::receiving_rules(&issued(&with_file, flipped), RECEIVED_AT).is_err()
         );
     }
+}
+
+#[test]
+fn a_descriptor_mapping_authorizes_exactly_the_bytes_at_the_requesters_offset() {
+    use std::{
+        fs::File,
+        io::{Read, Seek},
+        os::fd::AsRawFd,
+    };
+    let temp = crate::test_support::tempdir().unwrap();
+    let path = temp.path().join("manifest");
+    let bytes = b"\n{\"src\":{\"encoding\":\"utf-8\",\"value\":\"a\"},\"dst\":{\"encoding\":\"utf-8\",\"value\":\"b\"}}\r\n";
+    std::fs::write(&path, [b"skip".as_slice(), bytes].concat()).unwrap();
+    let mut file = File::open(path).unwrap();
+    file.read_exact(&mut [0; 4]).unwrap();
+    let command = command(&[
+        "cp",
+        "--mapping-fd",
+        &file.as_raw_fd().to_string(),
+        "--to",
+        "@laptop",
+    ]);
+    receiving_command(&command, "laptop").unwrap();
+    assert_eq!(file.stream_position().unwrap(), 4);
+    let inputs = server_inputs(&server_args(&command));
+    let expected = crate::mapping::Authorization::from_contents(bytes);
+    let rules = crate::directive::receiving_rules(&issued(&command, inputs), RECEIVED_AT).unwrap();
+    assert_eq!(rules.mapping, Some(expected));
+    assert_eq!(file.read(&mut [0]).unwrap(), 0);
 }
 
 #[test]
@@ -488,6 +519,9 @@ fn displayed_commands_escape_unusual_text_and_mark_server_files() {
         b"--mapping".to_vec(),
         b"map.json".to_vec(),
         b"--ignore-from=rules".to_vec(),
+        b"--ignore-from-fd=9".to_vec(),
+        b"--mapping-fd".to_vec(),
+        b"7".to_vec(),
         b"--ignore".to_vec(),
         b"*.tmp".to_vec(),
         b"--ignore=*.log".to_vec(),
@@ -512,6 +546,8 @@ fn displayed_commands_escape_unusual_text_and_mark_server_files() {
         [
             "map.json",
             "--ignore-from=rules",
+            "--ignore-from-fd=9",
+            "7",
             "\"*.tmp\"",
             "\"--ignore=*.log\"",
             "\"--mapping=my files.ndjson\"",

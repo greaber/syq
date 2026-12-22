@@ -1047,12 +1047,17 @@ impl SourceRootBase {
             bail!("a confined source base requires an explicit path");
         }
         if let Some(path) = &self.path {
-            if path.is_empty() {
-                bail!("source base may not be empty");
-            }
-            if path.contains(&0) {
-                bail!("source base contains NUL");
-            }
+            Self::validate_path(path)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_path(path: &[u8]) -> Result<()> {
+        if path.is_empty() {
+            bail!("source base may not be empty");
+        }
+        if path.contains(&0) {
+            bail!("source base contains NUL");
         }
         Ok(())
     }

@@ -385,7 +385,7 @@ impl Engine {
                 || listing::lists_in_byte_order(self.options.endpoint.as_deref(), destination));
         let locations = &self.args.native.locations;
         let count = locations.len() - 1;
-        if self.args.mapping.path.is_some()
+        if self.args.mapping.input.is_some()
             || self.authorization.is_some()
             || self.args.copy_policy.moving
             || self.args.copy_policy.prune_before

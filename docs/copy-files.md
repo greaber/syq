@@ -345,6 +345,15 @@ nested `.gitignore` files or automatically skip `.git` or other dotfiles.
 syq cp -nv --ignore-from project/.gitignore --srcs-in project --into backup
 ```
 
+Use `--ignore-from-fd 0` to read patterns from standard input. You can mix
+`--ignore`, `--ignore-from`, and `--ignore-from-fd` in command-line order.
+For example, this preview includes `keep.o` even though the first rule
+excludes object files.
+
+```sh
+printf '%s\n' '*.o' '!keep.o' | syq cp -nv --ignore-from-fd 0 --srcs-in project --into backup
+```
+
 Alternatively, skip only `node_modules` and object files. This command
 doesn't apply the project's ignore file.
 

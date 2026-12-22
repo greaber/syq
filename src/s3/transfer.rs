@@ -748,7 +748,7 @@ impl Engine {
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.
             // A contents source fills the destination directory itself.
-            let fills_destination = self.args.mapping.path.is_none()
+            let fills_destination = self.args.mapping.input.is_none()
                 && self.args.native.locations[..self.args.native.locations.len() - 1]
                     .iter()
                     .any(Location::copies_contents);
@@ -2431,7 +2431,7 @@ impl Engine {
                 .or(self.args.native.source_cwd.as_deref())
                 .unwrap_or(b"."),
         )?;
-        let manifest = if self.args.mapping.path.is_some() {
+        let manifest = if self.args.mapping.input.is_some() {
             Some(match self.args.mapping.parsed.clone() {
                 Some(parsed) => parsed,
                 None => {
@@ -2479,7 +2479,7 @@ impl Engine {
                     entry.metadata,
                 ))
             });
-        let locations = &self.args.native.locations[..if self.args.mapping.path.is_some() {
+        let locations = &self.args.native.locations[..if self.args.mapping.input.is_some() {
             0
         } else {
             count
@@ -2529,7 +2529,7 @@ impl Engine {
             .map(|selector| async move {
                 self.check_cancelled()?;
                 let selector = selector?;
-                let prefix = self.args.mapping.path.is_none()
+                let prefix = self.args.mapping.input.is_none()
                     && matches!(
                         selector.2,
                         SourceSelection::Contents | SourceSelection::Directory
@@ -2542,7 +2542,7 @@ impl Engine {
                     let ask_checksums =
                         !self.options.route.between_buckets() && self.uses_provider_checksums();
                     let mut source = self.source_head(&selector.0, ask_checksums).await?;
-                    if source.is_none() && self.args.mapping.path.is_some() {
+                    if source.is_none() && self.args.mapping.input.is_some() {
                         source = self.source_head(&format!("{}/", selector.0), false).await?;
                     }
                     if self.options.route.between_buckets() {
@@ -2577,12 +2577,12 @@ impl Engine {
                 format!("{key}/")
             };
             let exact = async {
-                let exact = if !key.is_empty() && directory && self.args.mapping.path.is_none() {
+                let exact = if !key.is_empty() && directory && self.args.mapping.input.is_none() {
                     client::head(self.source_client(), source_bucket, &key).await?
                 } else {
                     exact
                 };
-                if exact.is_some() && directory && self.args.mapping.path.is_none() {
+                if exact.is_some() && directory && self.args.mapping.input.is_none() {
                     return Err(report::ObjectAtPrefix(key.clone()).into());
                 }
                 Ok::<_, anyhow::Error>(exact)
@@ -2590,7 +2590,7 @@ impl Engine {
             // Explicit prefix selectors need both reads. Start the listing
             // while checking for a conflicting object, but validate both
             // results before any file transfer or publication can begin.
-            let (exact, listed) = if directory && self.args.mapping.path.is_none() {
+            let (exact, listed) = if directory && self.args.mapping.input.is_none() {
                 let (exact, listed) = tokio::try_join!(
                     exact,
                     client::list_with_times(
@@ -2607,7 +2607,7 @@ impl Engine {
             } else {
                 (exact.await?, None)
             };
-            let from_listing = self.args.mapping.path.is_none() && exact.is_none();
+            let from_listing = self.args.mapping.input.is_none() && exact.is_none();
             if from_listing && selection != SourceSelection::File {
                 self.display().directory.store(true, Relaxed);
             }
@@ -2621,7 +2621,7 @@ impl Engine {
             {
                 first_exact_non_dir = true;
             }
-            if self.args.mapping.path.is_some() {
+            if self.args.mapping.input.is_some() {
                 // Mapping entries name individual objects. A directory entry
                 // copies its marker, while explicit child entries copy children.
                 let object = exact
@@ -2776,7 +2776,7 @@ impl Engine {
                         service_time,
                         read: source_object.as_ref(),
                     },
-                    if self.args.mapping.path.is_some() {
+                    if self.args.mapping.input.is_some() {
                         selection::Named::Mapping { base: &base }
                     } else {
                         selection::Named::Selector {

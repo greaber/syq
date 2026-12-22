@@ -1284,6 +1284,58 @@ fn use_version_refuses_a_release_that_takes_an_acl_from_the_store() {
 }
 
 #[test]
+fn use_version_preserves_closed_standard_streams_for_descriptor_checks() {
+    let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
+    assert_success(
+        &fixture.command_at_args(&fixture.installed, &["--use-version=0.7.0", "--version"]),
+    );
+    // Exercise the new CLI after exec using only the private fixture store.
+    let stored = fixture.release_directory("0.7.0").join("syq");
+    executable_support::copy_executable(&fixture.installed, &stored, 0o755);
+    let work = fixture.temp.path("work");
+    fs::create_dir_all(work.join("src")).unwrap();
+    fs::create_dir_all(work.join("dst")).unwrap();
+    fs::write(work.join("src/file"), b"new").unwrap();
+    fs::write(work.join("dst/keep"), b"protected").unwrap();
+    for (script, option, number, message) in [
+        (
+            "exec \"$@\" 0<&-",
+            "--ignore-from-fd",
+            "0",
+            "stdin is not open",
+        ),
+        (
+            "exec \"$@\" 1>&-",
+            "--results-fd",
+            "1",
+            "stdout is not open",
+        ),
+    ] {
+        let out = fixture
+            .command_builder(Path::new("sh"), &["-c", script, "sh"])
+            .current_dir(&work)
+            .arg(&fixture.installed)
+            .args([
+                "--use-version=0.7.0",
+                "cp",
+                "--srcs-in",
+                "src",
+                "--into",
+                "dst",
+                "--prune",
+                option,
+                number,
+            ])
+            .capture_output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_failure_contains(&out, message);
+        assert_eq!(fs::read(work.join("dst/keep")).unwrap(), b"protected");
+        assert!(!work.join("dst/file").exists());
+    }
+}
+
+#[test]
 fn use_version_preserves_raw_arguments_environment_input_and_exit_status() {
     use std::os::unix::ffi::OsStringExt;
     use std::process::Stdio;

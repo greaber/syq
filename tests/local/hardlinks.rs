@@ -424,8 +424,8 @@ fn hardlink_mapping_conflicting_metadata_fails_before_payload_copy() {
             &t.path(""),
             &[
                 "--copy-metadata=hardlinks",
-                "--mapping",
-                "-",
+                "--mapping-fd",
+                "0",
                 "-C",
                 "src",
                 "--into",
@@ -589,8 +589,8 @@ fn hardlink_hash_assertions_accept_omitted_repeated_and_mixed_algorithms() {
             let mut args = vec![
                 "--if-exists=update",
                 "--copy-metadata=hardlinks",
-                "--mapping",
-                "-",
+                "--mapping-fd",
+                "0",
                 "-C",
                 "src",
                 "--into",
@@ -674,8 +674,8 @@ fn hardlink_hash_conflicts_and_failed_alias_assertions_do_not_publish_the_group(
                 &[
                     "--if-exists=update",
                     "--copy-metadata=hardlinks",
-                    "--mapping",
-                    "-",
+                    "--mapping-fd",
+                    "0",
                     "-C",
                     "src",
                     "--into",
@@ -1426,8 +1426,8 @@ fn a_mapping_with_conflicting_metadata_leaves_an_existing_representative_alone()
             &[
                 "--copy-metadata=mtime,hardlinks",
                 "--if-exists=update",
-                "--mapping",
-                "-",
+                "--mapping-fd",
+                "0",
                 "-C",
                 "src",
                 "--into",

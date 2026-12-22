@@ -127,8 +127,6 @@ def select_entries(manifest, failures, output):
 
 
 def prepare(manifest, results, exit_code, output):
-    if output == Path("-"):
-        raise ValueError("choose a filename other than '-' (stdin for --mapping)")
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         staging = Path(directory) / "retry"
         with closing(sqlite3.connect(Path(directory) / "index")) as seen:

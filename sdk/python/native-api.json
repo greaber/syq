@@ -89,6 +89,8 @@
         "no-progress",
         "stats",
         "detach",
+        "mapping-fd",
+        "ignore-from-fd",
         "src-fd",
         "as-fd",
         "link-dest",
@@ -234,6 +236,7 @@
       ],
       "aliases": {},
       "raw_only": [
+        "ignore-from-fd",
         "long",
         "null"
       ],
@@ -271,6 +274,7 @@
       ],
       "aliases": {},
       "raw_only": [
+        "ignore-from-fd",
         "long",
         "null"
       ],

@@ -1671,7 +1671,7 @@ fn small_copy_eligible(
         && !args.ignore_existing
         && !args.existing
         && args.files_from.is_none()
-        && args.mapping.path.is_none()
+        && args.mapping.input.is_none()
         && args.selection.ignore_lines.is_empty()
         && args.max_size.is_none()
         && args.min_size.is_none()
@@ -2729,7 +2729,7 @@ pub fn run(mut args: Args) -> Result<i32> {
         && !args.inplace
         && !args.delete
         && args.native.target_existence == Existence::Any
-        && args.mapping.path.is_none()
+        && args.mapping.input.is_none()
         && args.output.results_override.is_none()
         && args.output.results.is_none()
         && args.output.results_token.is_none()
@@ -2770,7 +2770,7 @@ pub fn run(mut args: Args) -> Result<i32> {
         &args,
         crate::results::RunMode::Cp {
             prune: args.delete,
-            mapping: args.mapping.path.is_some(),
+            mapping: args.mapping.input.is_some(),
         },
     )? {
         progress.set_results(writer);
@@ -3208,7 +3208,7 @@ fn run_transfer(
     crate::remote_to_remote::follow_requester(&mut args)?;
     // The executing build consumes stdin once, then shares immutable bytes with
     // authorization and remote coordination. Neither may reopen the manifest.
-    let mapping_entries = if args.mapping.path.is_some() {
+    let mapping_entries = if args.mapping.input.is_some() {
         if args.route.detach {
             bail!("--mapping requires an attached copy");
         }
@@ -5261,7 +5261,7 @@ fn run_transfer(
     // loses at the end if its source has none, so an interrupted copy
     // leaves it as it ends. Native cp creates it as `mkdir` does.
     let contents_source = srcs.iter().position(Location::copies_contents).filter(|_| {
-        create_root && dst_is_dir && args.files_from.is_none() && args.mapping.path.is_none()
+        create_root && dst_is_dir && args.files_from.is_none() && args.mapping.input.is_none()
     });
     let mut private_root = (contents_source.is_some()
         && opts.flags & (flags::MODE | flags::GROUP) != 0)
@@ -5394,7 +5394,7 @@ fn run_transfer(
         && (create_root || dry_run_creates_root)
         && srcs.iter().any(Location::copies_contents)
         && args.files_from.is_none()
-        && args.mapping.path.is_none();
+        && args.mapping.input.is_none();
     if itemize_new_root && !defer_destination_mutations {
         progress.println(&itemize::new_directory(b""));
     }
@@ -5953,9 +5953,9 @@ fn run_transfer(
         track_claims: opts.delete
             || multiple_distinct_sources
             || opts.src_remote
-            || args.mapping.path.is_some(),
+            || args.mapping.input.is_some(),
         dst_seen: DestinationClaims::new(
-            automatic_scan && opts.src_remote && !opts.delete && args.mapping.path.is_none(),
+            automatic_scan && opts.src_remote && !opts.delete && args.mapping.input.is_none(),
         ),
         missing_dirs: std::collections::HashSet::new(),
         blocked_directory_paths: std::collections::HashSet::new(),
@@ -6026,7 +6026,7 @@ fn run_transfer(
         itemize_new_root: itemize_new_root && defer_destination_mutations,
         destination_anchor: &destination_anchor,
         use_operator_anchor,
-        keep_dirs: args.files_from.is_some() || args.mapping.path.is_some(),
+        keep_dirs: args.files_from.is_some() || args.mapping.input.is_some(),
         delete_roots: Vec::new(),
         deletes: Deletes::default(),
         dry_run_changes: {
@@ -6115,7 +6115,7 @@ fn run_transfer(
     let mut queued_until = 0;
     for (source_index, src) in srcs
         .iter()
-        .filter(|_| args.files_from.is_none() && args.mapping.path.is_none())
+        .filter(|_| args.files_from.is_none() && args.mapping.input.is_none())
         .enumerate()
     {
         if source_index >= queued_until && (file_scans || sibling_scans) {
