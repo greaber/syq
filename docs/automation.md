@@ -132,6 +132,10 @@ would change in place, but has them when syq would
 [replace the file](commands/cp.md#how-syq-changes-existing-files-and-directories)
 to change its metadata; that file counts as transferred.
 
+A `create_symlink` trace with `metadata_differs` can mean an access-time
+repair in place. That repair counts toward `metadata_updates` and leaves
+`symlinks_created` unchanged.
+
 A directory copied to an exact path with `--as` uses an empty destination
 path for that directory itself. A separate destination directory created
 for `--into` appears in the totals.
@@ -159,6 +163,10 @@ An outcome for a completed copy change or a failed mapping entry.
 | `metadata` | Explicit destination attributes from the mapping, when supplied; preserve them in retry mappings |
 | `retryable` | On failures: `yes`, `no`, or `unknown` |
 | `class`, `os_kind`, `message` | Error details where available |
+
+A live deletion blocked by `--max-delete` has `disposition: "blocked"`,
+`class: "safety_limit"` and `retryable: "no"`. Check the paths in a
+preview before changing the limit.
 
 A file that failed its [payload check](integrity-checking.md#payload-checks)
 has `class: "integrity"` and, where the record has the field,
