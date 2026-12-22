@@ -15,6 +15,7 @@ import argparse
 import ast
 import os
 from pathlib import Path
+import platform
 import random
 import sys
 
@@ -131,6 +132,8 @@ def main():
             command.add_argument("--seed", type=int, default=1)
     commands.add_parser("list").set_defaults(action=describe)
     options = parser.parse_args()
+    if options.action != describe and (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        raise ToolError("copies run on x86-64 Linux only")
     options.action(options)
 
 

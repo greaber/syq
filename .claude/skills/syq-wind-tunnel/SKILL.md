@@ -33,6 +33,17 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
    regression. That also gives CPU time and memory for the pull request.
 5. Add a find worth keeping to `KNOWN` in `scripts/wind_tunnel/situations.py`.
 
+## The simulator beside it
+
+`scripts/evaluate-tuner.py` judges the same changes a different way. It runs
+the real tuner against a model of the rest of syq, so it gets through hundreds
+of times as many copies for the same work. On small files read from slow
+storage the two agree to within a few percent. Use it to look widely at such
+changes to `crates/syq-tune`. Use the wind tunnel for what it does not model
+(slow destinations, NFS, SSH and TCP, large files, limits on memory), for
+changes outside that crate, for revisions without the evaluator, and to find
+out whether what the simulator found is so.
+
 ## What it cannot tell you
 
 - **Anything that depends on CPU.** Computing takes no virtual time, so there
@@ -43,3 +54,6 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
 - **What real devices do.** `mount` and `disk` are storage with the timing it
   was given. `nfs`, `ssh` and `tcp` run the real protocols over an emulated
   link that loses packets only when its buffer is full.
+- **What another kernel does.** The machine runs one long-term release. Newer
+  ones ask a FUSE mount for less after a write, so real copies to a slow
+  mount can take a third less time there.
