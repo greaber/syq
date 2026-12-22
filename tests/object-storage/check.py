@@ -35,7 +35,7 @@ HEADERS = json.loads(os.environ.get('SYQ_TEST_HEADERS', '{}'))
 OWNED_UPLOADS = set()
 
 
-def request(method, key='', data=b'', query=None, headers=None):
+def request(method, key='', data=b'', query=None, headers=None, *, timeout=60):
     path = '/' + urllib.parse.quote(BUCKET, safe='') + '/' + urllib.parse.quote(key, safe='/~')
     query = urllib.parse.urlencode(sorted((query or {}).items()), quote_via=urllib.parse.quote)
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -58,8 +58,41 @@ def request(method, key='', data=b'', query=None, headers=None):
     hdr['authorization'] = f'AWS4-HMAC-SHA256 Credential={os.environ["AWS_ACCESS_KEY_ID"]}/{scope}, SignedHeaders={names}, Signature={signature}'
     url = ENDPOINT + path + ('?' + query if query else '')
     req = urllib.request.Request(url, method=method, headers=hdr, data=data if method in ('PUT', 'POST') else None)
-    with urllib.request.urlopen(req, timeout=60) as response:
+    with urllib.request.urlopen(req, timeout=timeout) as response:
         return dict(response.headers.items()), response.read()
+
+
+def create_fixture_bucket(timeout, check_cancelled=None):
+    """Wait for a freshly started local server, including its bucket API."""
+    deadline = time.monotonic() + timeout
+    last = 'not checked'
+    while time.monotonic() < deadline:
+        if check_cancelled is not None:
+            check_cancelled()
+        try:
+            with urllib.request.urlopen(ENDPOINT + '/minio/health/ready', timeout=1) as response:
+                ready = response.status == 200
+                last = f'health HTTP {response.status}'
+        except OSError as error:
+            ready = False
+            last = str(error)
+        if ready:
+            # Silo can report healthy before it accepts bucket creation.
+            # Only retry a definite 503 here, never a lost write response.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                request('PUT', timeout=remaining)
+                return
+            except urllib.error.HTTPError as error:
+                if error.code != 503:
+                    raise
+                error.close()
+                last = 'create bucket HTTP 503'
+        print(f'Waiting for storage fixture: {last}', flush=True)
+        time.sleep(0.5)
+    raise AssertionError(f'Storage fixture readiness timed out after {timeout}s: {last}')
 
 
 def listing(prefix=PREFIX + '/', uploads=False):
