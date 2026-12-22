@@ -334,7 +334,11 @@ fn file_scans_require_an_ordinary_control_and_exact_regular_selections() {
         Response::Err(_)
     ));
     assert!(matches!(
-        control.request(Request::ConfigureComparison),
+        control.request(Request::ConfigureHashing(crate::hashing::HashPolicy {
+            algorithm: Default::default(),
+            transfer_integrity: false,
+            transfer_hash_type: None,
+        })),
         Response::Ok
     ));
     control.shutdown();

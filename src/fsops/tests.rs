@@ -389,33 +389,36 @@ fn whole_file_hash_sees_a_resize_under_its_reader_thread() {
     crate::hashing::OVERLAP_CACHED_READS.set(true);
     for comparison in [false, true] {
         fs::write(&path, vec![7; 10 << 20]).unwrap();
+        let mut resize = |_: &File, size| {
+            if size == 9 << 20 {
+                File::options()
+                    .write(true)
+                    .open(&path)?
+                    .set_len(size + 4096)?;
+            }
+            Ok(())
+        };
+        if comparison {
+            let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
+            let source = selections[0].join(b"source").unwrap();
+            let error = worker
+                .scanned_file_hash(&source, 10 << 20, HashAlgorithm::Sha256, &mut resize)
+                .unwrap_err();
+            assert_eq!(error.to_string(), "file changed while hashing");
+            continue;
+        }
         let mut operations = FsOps::new();
-        operations.comparison = comparison;
         operations.set_hash_policy(HashPolicy {
             algorithm: HashAlgorithm::Sha256,
             transfer_integrity: false,
             transfer_hash_type: None,
         });
-        let result =
-            operations.file_hash_checked(path.as_os_str().as_bytes(), None, &mut |_, size| {
-                if size == 9 << 20 {
-                    File::options()
-                        .write(true)
-                        .open(&path)?
-                        .set_len(size + 4096)?;
-                }
-                Ok(())
-            });
-        if comparison {
-            let error = result.unwrap_err().to_string();
-            assert_eq!(error, "file changed while hashing");
-        } else {
-            let expected = HashAlgorithm::Sha256.hash(&vec![7; (9 << 20) + 4096]);
-            assert!(matches!(
-                result.unwrap(),
-                Response::FileHash { size, hash } if size == (9 << 20) + 4096 && hash == expected
-            ));
-        }
+        let result = operations.file_hash_checked(path.as_os_str().as_bytes(), None, &mut resize);
+        let expected = HashAlgorithm::Sha256.hash(&vec![7; (9 << 20) + 4096]);
+        assert!(matches!(
+            result.unwrap(),
+            Response::FileHash { size, hash } if size == (9 << 20) + 4096 && hash == expected
+        ));
     }
 }
 
@@ -1117,7 +1120,9 @@ fn make_fifo(path: &Path, mode: libc::mode_t) {
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), mode) }, 0);
 }
 
-fn registered_source_worker(selections: &[&Path]) -> (FsOps, Vec<RegisteredPath>, FsOps) {
+pub(crate) fn registered_source_worker(
+    selections: &[&Path],
+) -> (FsOps, Vec<RegisteredPath>, FsOps) {
     let session = DescriptorSessionSlot::default();
     let mut control = FsOps::with_descriptor_session(session.clone());
     let response = control.handle(&Request::RegisterSourceRoots {

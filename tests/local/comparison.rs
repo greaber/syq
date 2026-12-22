@@ -316,6 +316,79 @@ sys.exit(p.wait())
     assert!((1..100_000).contains(&bytes), "helpers sent {bytes} bytes");
 }
 
+/// The helper hashes the tree it scans. Contents of a tree of any size then
+/// cost no connection beyond the one that lists it, and no round trip for
+/// each file.
+#[test]
+fn hashing_a_remote_tree_takes_one_connection() {
+    let t = Tmp::new();
+    let rsh = t.path("rsh");
+    executable(
+        &rsh,
+        b"#!/bin/sh\necho start >> \"$HELPER_STARTS\"\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
+    );
+    for index in 0..1200 {
+        for tree in ["one", "two"] {
+            write(
+                &t.path(&format!("{tree}/d{}/f{index}", index % 7)),
+                index.to_string().as_bytes(),
+            );
+        }
+    }
+    write(&t.path("two/d3/f3"), b"4");
+    let call = |args: &[&str], code: i32| {
+        let starts = t.path("starts");
+        let _ = fs::remove_file(&starts);
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(args)
+            .arg("--rsh")
+            .arg(&rsh)
+            .args(["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .env("HELPER_STARTS", &starts)
+            .current_dir(&t.0)
+            .run()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read_to_string(&starts).unwrap(), "start\n", "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let changed = call(
+        &[
+            "diff",
+            "--compare",
+            "hash",
+            "one",
+            "--to",
+            "host",
+            "--as",
+            "two",
+        ],
+        1,
+    );
+    assert_eq!(changed, "modified\td3/f3\n");
+    call(
+        &["manifest", "create", "--on", "host", "inventory", "one"],
+        0,
+    );
+    assert_eq!(
+        call(
+            &["manifest", "verify", "--on", "host", "inventory", "one"],
+            0
+        ),
+        ""
+    );
+    let changed = call(
+        &["manifest", "verify", "--on", "host", "inventory", "two"],
+        1,
+    );
+    assert_eq!(changed, "hash-mismatch\td3/f3\n");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn cold_file_with_unaligned_tail_has_the_sequential_blake3_digest() {

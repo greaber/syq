@@ -53,9 +53,6 @@ impl LocalConn {
             sink(batch)
         };
         if let Some(source) = self.ops.source_scan_root(source)? {
-            if self.ops.comparison {
-                return crate::scan::ordered::walk(source, ignore, &mut capture);
-            }
             return crate::scan::scan_descriptor_ahead(
                 source.root,
                 &source.relative,
@@ -362,6 +359,14 @@ impl Conn for LocalConn {
             warn,
         )?;
         Ok(true)
+    }
+
+    fn read_tree(
+        &mut self,
+        tree: crate::diff::Tree,
+        sink: &mut dyn FnMut(Vec<crate::diff::Row>) -> Result<()>,
+    ) -> Result<()> {
+        crate::diff::read(&self.ops, &tree, sink)
     }
 
     fn native_remove(
