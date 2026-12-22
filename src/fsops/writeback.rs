@@ -537,14 +537,17 @@ fn optional(result: io::Result<()>) -> io::Result<()> {
 /// reports the failure of one write to the next. A sandbox can refuse both.
 pub(crate) fn on_local_disk(file: &File) -> bool {
     use std::os::unix::fs::MetadataExt;
+    let disk = file
+        .metadata()
+        .is_ok_and(|m| Target::on_file(file, m.dev()) == Some(Target::Disk));
     // Called without a file, this shows a refusal and takes no error that
     // Linux may have to report about this one.
     // SAFETY: the call has no memory to touch.
-    unsafe { libc::sync_file_range(-1, 0, 1, libc::SYNC_FILE_RANGE_WAIT_BEFORE) };
-    io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
-        && file
-            .metadata()
-            .is_ok_and(|m| Target::on_file(file, m.dev()) == Some(Target::Disk))
+    let refused = || {
+        unsafe { libc::sync_file_range(-1, 0, 1, libc::SYNC_FILE_RANGE_WAIT_BEFORE) };
+        io::Error::last_os_error().raw_os_error() != Some(libc::EBADF)
+    };
+    disk && !refused()
 }
 
 /// Write part of a file to the disk and wait for that part.
