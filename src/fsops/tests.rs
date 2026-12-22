@@ -1519,7 +1519,7 @@ fn confinement_matrix_restricted_receiver_survives_root_and_parent_swaps() {
             panic!("expected an Apply response")
         };
         assert_eq!(
-            errors[0].is_none(),
+            errors[0].is_ok(),
             std::env::var_os(EXPECT_ENV).is_some(),
             "{:?}",
             errors[0]
@@ -2299,12 +2299,12 @@ fn matching_condition_can_replace_a_same_type_special_file() {
     let kept = fs::symlink_metadata(&fifo).unwrap();
     fs::remove_dir_all(&dir).unwrap();
 
-    assert_eq!(errors, vec![None]);
+    assert_eq!(errors, vec![Ok(Applied::Done)]);
     assert!(after.file_type().is_fifo());
     assert_ne!(after.ino(), before.ino());
     assert_eq!(after.mode() & 0o777, 0o644);
     assert_eq!(after.mtime(), 1_600_000_000);
-    assert_eq!(unchanged, vec![None]);
+    assert_eq!(unchanged, vec![Ok(Applied::Done)]);
     assert_eq!(kept.ino(), after.ino());
 }
 
@@ -2342,14 +2342,15 @@ fn unlink_never_recurses_into_a_directory() {
     ]);
     assert!(errs[0]
         .as_ref()
+        .err()
         .map(WireError::as_str)
         .is_some_and(|e| e.contains("is now a directory")));
     assert!(
         dir.join("d/inside").is_dir(),
         "the directory and its contents survive"
     );
-    assert!(errs[1].is_none() && !dir.join("f").exists());
-    assert!(errs[2].is_none(), "a vanished leaf is not an error");
+    assert!(errs[1].is_ok() && !dir.join("f").exists());
+    assert!(errs[2].is_ok(), "a vanished leaf is not an error");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2609,7 +2610,7 @@ fn destination_mutations_need_a_registered_or_restricted_root() {
         condition: TargetCondition::Any,
     }]);
     assert_eq!(
-        errors[0].as_ref().map(WireError::as_str),
+        errors[0].as_ref().err().map(WireError::as_str),
         Some(UNROOTED_MUTATION)
     );
     assert!(!target.exists());
@@ -2617,7 +2618,7 @@ fn destination_mutations_need_a_registered_or_restricted_root() {
     let mut restricted = FsOps::test_restricted(&dir);
     let response = restricted.handle(&mkdir(target_bytes.clone()));
     assert!(
-        matches!(&response, Response::Applied(errors) if errors == &vec![None]),
+        matches!(&response, Response::Applied(errors) if errors == &vec![Ok(Applied::Done)]),
         "{response:?}"
     );
     assert!(target.is_dir());
@@ -2629,7 +2630,7 @@ fn destination_mutations_need_a_registered_or_restricted_root() {
         .unwrap();
     let response = rooted.handle(&mkdir(b"logical/made".to_vec()));
     assert!(
-        matches!(&response, Response::Applied(errors) if errors == &vec![None]),
+        matches!(&response, Response::Applied(errors) if errors == &vec![Ok(Applied::Done)]),
         "{response:?}"
     );
     assert!(target.is_dir());
@@ -2674,7 +2675,7 @@ fn put_small_stages_with_final_mode_and_truncates_reused_sidecar() {
         put(b"logical/private", 0o640, 0),
     ]));
     assert!(
-        matches!(&response, Response::Applied(errors) if errors == &vec![None, None]),
+        matches!(&response, Response::Applied(errors) if errors == &vec![Ok(Applied::Done), Ok(Applied::Done)]),
         "{response:?}"
     );
     assert!(!stale.exists(), "stale sidecar must be published away");
@@ -2743,7 +2744,7 @@ fn a_replacement_keeps_set_id_bits_only_with_the_owner_and_group_they_were_for()
         let count = puts.len();
         let response = rooted.handle(&Request::PutSmallBatch(puts));
         assert!(
-            matches!(&response, Response::Applied(errors) if errors == &vec![None; count]),
+            matches!(&response, Response::Applied(errors) if errors == &vec![Ok(Applied::Done); count]),
             "{response:?}"
         );
     };
@@ -3022,7 +3023,7 @@ fn acls_are_set_before_the_mode_so_inherited_entries_stay_masked() {
         })));
         let current = stage.metadata().unwrap();
         let applied = if directory {
-            set_meta_handle_known(&stage, &meta, flags::MODE, &current)
+            set_meta_handle_known(&stage, &meta, flags::MODE, &current).map(drop)
         } else {
             set_meta_written_file_for_publication(&stage, &meta, flags::MODE, &current, None)
         };
@@ -3458,7 +3459,7 @@ fn small_copy_staging_failure_keeps_all_partials_for_retry() {
                 SmallCopyFileResult {
                     disposition: SmallCopyDisposition::Copied,
                     error: None,
-                    repaired: false,
+                    repair: None,
                 };
                 2
             ]
@@ -3543,7 +3544,7 @@ fn small_copy_publishes_regular_files_and_declines_other_types() {
                     SmallCopyFileResult {
                         disposition: SmallCopyDisposition::Copied,
                         error: None,
-                        repaired: false,
+                        repair: None,
                     };
                     2
                 ]
@@ -4621,7 +4622,8 @@ fn destination_apply_uses_the_adopted_root_not_its_old_name() {
             directory: true,
         },
     ]);
-    assert_eq!(errors, vec![None; 8]);
+    assert_eq!(errors.len(), 8);
+    assert!(errors.iter().all(Result::is_ok), "{errors:?}");
     assert_eq!(
         fs::symlink_metadata(moved.join("link")).unwrap().mtime(),
         1_700_000_000
@@ -4657,7 +4659,7 @@ fn destination_apply_uses_the_adopted_root_not_its_old_name() {
             path: b"created".to_vec(),
         },
     ]);
-    assert!(errors.iter().all(Option::is_some));
+    assert!(errors.iter().all(Result::is_err));
     assert_eq!(fs::read(&outside).unwrap(), b"outside");
     assert!(moved.join("created").is_dir());
 
@@ -4669,7 +4671,7 @@ fn destination_apply_uses_the_adopted_root_not_its_old_name() {
         mode: 0o755,
         condition: TargetCondition::Any,
     }]);
-    assert!(errors[0].is_some());
+    assert!(errors[0].is_err());
     assert!(!outside_directory.join("escaped").exists());
 
     fs::set_permissions(&moved, fs::Permissions::from_mode(0o700)).unwrap();
@@ -7879,7 +7881,7 @@ fn source_content_rejects_a_replaced_exact_leaf() {
         len: 8,
     }]));
     assert!(
-        matches!(response, Response::SmallBlocks(blocks) if matches!(&blocks[..], [Err(error)] if error.contains("registered source leaf changed identity")))
+        matches!(response, Response::SmallBlocks(blocks) if matches!(&blocks[..], [Err(error)] if error.message.contains("registered source leaf changed identity")))
     );
 }
 
@@ -8025,7 +8027,7 @@ fn confined_source_content_requires_exact_registered_references() {
         len: 8,
     }]));
     assert!(
-        matches!(response, Response::SmallBlocks(blocks) if matches!(&blocks[..], [Err(error)] if error.contains("omitted")))
+        matches!(response, Response::SmallBlocks(blocks) if matches!(&blocks[..], [Err(error)] if error.message.contains("omitted")))
     );
 
     let response = worker.handle(&Request::HashBlocks {
@@ -8069,7 +8071,7 @@ fn destination_worker_rejects_source_only_content_requests() {
             len,
         }]));
         assert!(
-            matches!(response, Response::SmallBlocks(blocks) if matches!(&blocks[..], [Err(error)] if error.contains("destination worker")))
+            matches!(response, Response::SmallBlocks(blocks) if matches!(&blocks[..], [Err(error)] if error.message.contains("destination worker")))
         );
     }
 }
@@ -8458,7 +8460,7 @@ fn reused_parent_errors_keep_paths_and_os_error_codes() {
         (&long_name[..], libc::ENAMETOOLONG),
         (&b"missing-metadata-target"[..], libc::ENOENT),
     ]) {
-        let error = error.as_ref().expect("operation should fail");
+        let error = error.as_ref().expect_err("operation should fail");
         assert!(error.as_str().contains(&*String::from_utf8_lossy(path)));
         assert_eq!(error.raw_os_error, Some(code));
     }
@@ -9590,7 +9592,7 @@ fn temporary_directory_access_is_explicit_and_reports_only_changes() {
             condition: TargetCondition::Any
         }])
         .iter()
-        .all(Option::is_none));
+        .all(Result::is_ok));
     assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o500);
     let metadata = fs::metadata(&dir).unwrap();
     let request = Request::WidenDirectories {
@@ -10056,7 +10058,7 @@ fn removed_widened_directories_are_forgotten() {
         }],
     });
     assert!(
-        matches!(&removed, Response::Applied(errors) if errors.iter().all(Option::is_none)),
+        matches!(&removed, Response::Applied(errors) if errors.iter().all(Result::is_ok)),
         "{removed:?}"
     );
     assert!(!dir.exists());
@@ -10606,7 +10608,7 @@ fn a_keeping_copy_links_new_names_only_to_files_it_created() {
         scanned: ScannedDestination::Absent,
     }]));
     assert!(
-        matches!(&published, Response::Applied(errors) if errors.iter().all(Option::is_none))
+        matches!(&published, Response::Applied(errors) if errors.iter().all(Result::is_ok))
             || matches!(&published, Response::PublishedBatch(results) if results.iter().all(Result::is_ok)),
         "{published:?}"
     );
@@ -10625,12 +10627,12 @@ fn a_keeping_copy_links_new_names_only_to_files_it_created() {
     let Response::Applied(errors) = linker.handle(&link("existing", "existing-link")) else {
         panic!("expected an Apply response")
     };
-    assert!(errors[0].is_some());
+    assert!(errors[0].is_err());
     assert!(!dir.path().join("existing-link").exists());
     let Response::Applied(errors) = linker.handle(&link("ours", "ours-link")) else {
         panic!("expected an Apply response")
     };
-    assert!(errors[0].is_none(), "{errors:?}");
+    assert!(errors[0].is_ok(), "{errors:?}");
     crate::fsops::release_stages(publisher.stage_scope());
 }
 
@@ -10678,7 +10680,7 @@ fn own_file_links_on_filesystems_without_trusted_numbers() {
     let Response::Applied(errors) = ordinary.handle(&link("ordinary-link")) else {
         panic!("expected an Apply response")
     };
-    assert!(errors[0].is_none(), "{errors:?}");
+    assert!(errors[0].is_ok(), "{errors:?}");
     assert!(dir.path().join("ordinary-link").exists());
     crate::fsops::release_stages(ordinary.stage_scope());
     // Restricted: its authority's record of the files it created.
@@ -10688,7 +10690,7 @@ fn own_file_links_on_filesystems_without_trusted_numbers() {
     let Response::Applied(errors) = restricted.handle(&link("restricted-link")) else {
         panic!("expected an Apply response")
     };
-    assert!(errors[0].is_some());
+    assert!(errors[0].is_err());
     assert!(!dir.path().join("restricted-link").exists());
 }
 
@@ -10744,14 +10746,14 @@ fn every_receiver_links_new_names_and_renames_over_replaced_ones() {
         let Response::Applied(errors) = response else {
             panic!("unexpected response {response:?}")
         };
-        assert!(errors[0].is_none(), "{errors:?}");
+        assert!(errors[0].is_ok(), "{errors:?}");
         assert!(
             errors[1]
                 .as_ref()
-                .is_some_and(|error| error.condition_not_met),
+                .is_err_and(|error| error.condition_not_met),
             "{errors:?}"
         );
-        assert!(errors[2].is_none(), "{errors:?}");
+        assert!(errors[2].is_ok(), "{errors:?}");
         assert_eq!(crate::rooted::Root::take_checked_renames_for_test(), 0);
         let mut names: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
@@ -10877,10 +10879,10 @@ fn an_unchecked_keep_renames_where_no_replace_would_cost_a_link() {
         if had_no_replace {
             assert!(errors[0]
                 .as_ref()
-                .is_some_and(|error| error.condition_not_met));
+                .is_err_and(|error| error.condition_not_met));
             assert_eq!(contents, b"theirs");
         } else {
-            assert!(errors[0].is_none(), "{errors:?}");
+            assert!(errors[0].is_ok(), "{errors:?}");
             assert_eq!(contents, b"ours");
         }
     }
@@ -10945,7 +10947,12 @@ fn a_failed_small_file_says_no_more_than_its_batch_allowed_for() {
         panic!("unexpected response");
     };
     let encoded = postcard::to_extend(&errors[0], Vec::new()).unwrap().len();
-    check(&path("missing"), encoded, errors[0].as_ref().unwrap(), 1);
+    check(
+        &path("missing"),
+        encoded,
+        errors[0].as_ref().unwrap_err(),
+        1,
+    );
     // A file has taken the directory's place: errors name the path twice.
     let parent_path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&parent));
     fs::create_dir_all(parent_path.parent().unwrap()).unwrap();
@@ -10955,7 +10962,12 @@ fn a_failed_small_file_says_no_more_than_its_batch_allowed_for() {
         panic!("unexpected response");
     };
     let encoded = postcard::to_extend(&errors[0], Vec::new()).unwrap().len();
-    check(&path("blocked"), encoded, errors[0].as_ref().unwrap(), 2);
+    check(
+        &path("blocked"),
+        encoded,
+        errors[0].as_ref().unwrap_err(),
+        2,
+    );
     for update in [false, true] {
         let Response::PatchedBatch(results) =
             rooted.handle(&Request::PatchSmallBatch(vec![patch("blocked", update)]))
@@ -11096,7 +11108,7 @@ fn tight_tmpfs_destinations_apply_and_stat_without_starting_a_pool() {
     );
     let pooled = POOLED_BATCHES.get();
     let started = metadata_pool_started_for_test();
-    assert!(ops.apply(&changes).iter().all(Option::is_none));
+    assert!(ops.apply(&changes).iter().all(Result::is_ok));
     let observed = ops.stat_many(&paths, false);
     assert_eq!(observed.len(), paths.len());
     assert!(observed.iter().all(Option::is_some));
@@ -11118,5 +11130,74 @@ fn tight_tmpfs_destinations_apply_and_stat_without_starting_a_pool() {
     assert_eq!(
         network.destination_parallel_minimum(paths.len(), paths.iter().map(Vec::as_slice)),
         parallel_minimum(true)
+    );
+}
+
+#[test]
+fn owner_and_group_results_distinguish_success_denial_and_required_fields() {
+    use super::partial::apply_owner_if_changed;
+    let meta = Meta {
+        uid: 7,
+        gid: 11,
+        ..Default::default()
+    };
+    let both = flags::OWNER | flags::GROUP;
+    let change = |requested, uid, gid, allowed| {
+        apply_owner_if_changed(requested, &meta, uid, gid, |owner, group| {
+            assert_eq!(
+                owner,
+                (uid != meta.uid && (is_superuser() || requested & flags::REQUIRE_OWNER != 0))
+                    .then_some(meta.uid)
+            );
+            assert_eq!(group, (gid != meta.gid).then_some(meta.gid));
+            if allowed {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        })
+    };
+    assert_eq!(
+        change(both, 7, 11, false).unwrap(),
+        MetadataOutcome::default()
+    );
+    assert_eq!(
+        change(both, 7, 10, true).unwrap(),
+        MetadataOutcome {
+            changed: flags::GROUP,
+            kept: 0
+        }
+    );
+    assert_eq!(
+        change(both, 7, 10, false).unwrap(),
+        MetadataOutcome {
+            changed: 0,
+            kept: flags::GROUP
+        }
+    );
+    if !is_superuser() {
+        assert_eq!(
+            change(both, 6, 10, true).unwrap(),
+            MetadataOutcome {
+                changed: flags::GROUP,
+                kept: flags::OWNER
+            }
+        );
+        assert_eq!(
+            change(both, 6, 10, false).unwrap(),
+            MetadataOutcome {
+                changed: 0,
+                kept: both
+            }
+        );
+    }
+    assert!(change(both | flags::REQUIRE_GROUP, 7, 10, false).is_err());
+    assert!(change(both | flags::REQUIRE_OWNER, 6, 10, false).is_err());
+    assert_eq!(
+        change(both | flags::REQUIRE_OWNER, 6, 10, true).unwrap(),
+        MetadataOutcome {
+            changed: both,
+            kept: 0
+        }
     );
 }

@@ -50,8 +50,7 @@ fn upload_windows_follow_live_senders_in_each_copy() {
 pub(crate) fn test_job(name: &[u8], size: u64) -> FileJob {
     FileJob {
         data: FileJobData {
-            compare_ranges: false,
-            compare_final: false,
+            comparison: RangeComparison::Off,
             compared: false,
             compare_per_file: false,
             replace: false,
@@ -88,6 +87,7 @@ pub(crate) fn test_job(name: &[u8], size: u64) -> FileJob {
             policy_condition: false,
             attempt: 0,
             inplace: false,
+            wrote_in_place: false,
             in_place_refusal: None,
         },
         dst_entry: None,
@@ -288,8 +288,7 @@ fn jobs_preserve_indexes_snapshots_retries_and_release_capacity() {
         let idx = sched.push_file(FileJob {
             dst_entry: (i % 2 == 0).then(|| entry.clone()),
             data: FileJobData {
-                compare_ranges: false,
-                compare_final: false,
+                comparison: RangeComparison::Off,
                 compared: false,
                 compare_per_file: false,
                 replace: false,
@@ -314,6 +313,7 @@ fn jobs_preserve_indexes_snapshots_retries_and_release_capacity() {
                 policy_condition: false,
                 attempt: 0,
                 inplace: false,
+                wrote_in_place: false,
                 in_place_refusal: None,
                 scanned: Default::default(),
             },
@@ -1616,7 +1616,7 @@ fn retry_of_an_empty_claim_preserves_finalization() {
     sched.retry_range(&range, 256);
     let inner = sched.inner.lock().unwrap();
     assert!(!inner.outstanding.contains_key(&5));
-    assert_eq!(inner.finishes, vec![(5, false)]);
+    assert_eq!(inner.finishes, vec![(5, None)]);
 }
 
 #[test]
@@ -2403,7 +2403,13 @@ fn zero_byte_batch_work_counts_files_and_withdrawn_groups_stop_counting() {
 
 #[test]
 fn claimed_publication_keeps_consumers_alive_until_return_completion_or_abort() {
-    for matched in [false, true] {
+    for matched in [
+        None,
+        Some(MetadataOutcome {
+            changed: crate::proto::flags::GROUP,
+            kept: crate::proto::flags::OWNER,
+        }),
+    ] {
         for disposition in ["return", "complete", "retry", "abort"] {
             let sched = Arc::new(Sched::new(512, 8192));
             sched.push_file(test_job(b"source", 4096));
@@ -2891,7 +2897,7 @@ fn completions_wake_no_waiting_worker_until_the_copy_finishes() {
     assert!(sched.range_done(&range));
     waiters.expect_waits(waits, "a completion");
     // A queued publication wakes one worker, which takes it.
-    sched.requeue_finish(probed, false);
+    sched.requeue_finish(probed, None);
     waiters.expect_taken(&["finish"], "a queued publication");
     waiters.expect_waits(waits + 1, "a queued publication");
     sched.finish_done();
@@ -3037,7 +3043,7 @@ fn concurrent_producers_and_consumers_lose_no_wakeup() {
                                     .ranges_ready(idx, vec![(0, 512), (512, 1024), (1024, 1536)])
                                     .unwrap();
                                 if sched.range_done(&first) {
-                                    sched.requeue_finish(idx, false);
+                                    sched.requeue_finish(idx, None);
                                 }
                             } else {
                                 sched.ranges_ready(idx, Vec::new());
@@ -3046,7 +3052,7 @@ fn concurrent_producers_and_consumers_lose_no_wakeup() {
                         Item::Range(handle) => {
                             let idx = handle.lock().unwrap().idx;
                             if sched.range_done(&handle) {
-                                sched.requeue_finish(idx, false);
+                                sched.requeue_finish(idx, None);
                             }
                         }
                         Item::Finish { .. } => sched.finish_done(),

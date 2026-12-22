@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/greaber/syq/blob/master/schemas/automation.schema.json",
   "title": "syq automation results stream",
-  "description": "One record per NDJSON line of a native `syq cp --results` or `syq rm --results` stream. This schema is strict (additionalProperties: false) so that any change to syq's output shape fails the repository's validation tests and gets reviewed as an API change; consumers should instead ignore unknown record types and unknown optional fields, per docs/automation.md.",
+  "description": "One record per NDJSON line of copy, removal or partial cleanup results (--results or --results-fd). This schema is strict (additionalProperties: false) so that any change to syq's output shape fails the repository's validation tests and gets reviewed as an API change; consumers should instead ignore unknown record types and unknown optional fields, per docs/automation.md.",
   "oneOf": [
     {
       "$ref": "#/$defs/run"
@@ -15,6 +15,9 @@
     },
     {
       "$ref": "#/$defs/trace"
+    },
+    {
+      "$ref": "#/$defs/blocked_deletion"
     },
     {
       "$ref": "#/$defs/operation_result"
@@ -173,6 +176,14 @@
         },
         "prune": {
           "type": "boolean"
+        },
+        "prune_before": {
+          "type": "boolean",
+          "description": "On pruning runs, whether deletions precede copying."
+        },
+        "max_delete": {
+          "$ref": "#/$defs/u64",
+          "description": "The caller's deletion limit when specified. An approver can require a lower one."
         },
         "mapping": {
           "type": "boolean"
@@ -395,6 +406,9 @@
         },
         "reason": {
           "$ref": "#/$defs/reason"
+        },
+        "ownership_conditional": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -402,6 +416,38 @@
         "dst",
         "kind",
         "reason"
+      ],
+      "additionalProperties": false
+    },
+    "blocked_deletion": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "type": "object",
+      "description": "A destination entry that a preview's safety limit prevents pruning.",
+      "properties": {
+        "schema": true,
+        "schema_version": true,
+        "seq": true,
+        "type": {
+          "const": "blocked_deletion"
+        },
+        "dst": {
+          "$ref": "#/$defs/taggedPath"
+        },
+        "kind": {
+          "$ref": "#/$defs/objectKind"
+        },
+        "class": {
+          "const": "safety_limit"
+        }
+      },
+      "required": [
+        "dst",
+        "kind",
+        "class"
       ],
       "additionalProperties": false
     },
@@ -778,6 +824,14 @@
         },
         "deletions_completed": {
           "$ref": "#/$defs/u64"
+        },
+        "metadata_updates": {
+          "$ref": "#/$defs/u64",
+          "description": "Entries with a metadata-only update, planned in a preview or confirmed in a live run."
+        },
+        "container_created": {
+          "type": "boolean",
+          "description": "Whether the copy creates the --into destination directory, separate from directories_created."
         },
         "deletions_blocked": {
           "$ref": "#/$defs/u64"

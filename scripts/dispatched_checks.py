@@ -5,25 +5,18 @@ run that passed or failed. A failed check therefore stays failed until a
 later dispatched run of the same job on the branch passes, so running more
 checks or pushing commits does not hide it. Runs still in progress do not
 count as failures. An explicit resolution excuses only one PR's exact failed
-job; its original conclusion remains visible. Used by scripts/branch-status.py,
-scripts/pr-checks.py, and the dispatched-checks commit status on pull requests.
+job; its original conclusion remains visible. Used by
+scripts/dispatched-checks-status.py for the commit status on pull requests.
 """
 from concurrent.futures import ThreadPoolExecutor
-import json
-import os
-from pathlib import Path
 
-from tooling import ToolError, json_output, output
+from tooling import json_output, output
 
 # Workflows whose manually dispatched runs test task branches. Focused jobs
 # carry their test or script in the job name so reruns of one check match.
 BRANCH_WORKFLOWS = ("ci.yml", "macos.yml", "rsync-compat.yml", "focused-check.yml")
 FAILED = ("failure", "timed_out")
 DECISIVE = FAILED + ("success",)
-# How far back to look for merged branches: dispatched runs per workflow and
-# merged pull requests. A single branch's runs are queried directly.
-DISPATCHED_RUNS = 100
-MERGED_PULL_REQUESTS = 30
 
 
 def in_parallel(calls):
@@ -32,60 +25,28 @@ def in_parallel(calls):
         return [future.result() for future in [pool.submit(call) for call in calls]]
 
 
-def dispatched_runs(repository, workflow, branch=None):
-    """Recent manually dispatched runs of a branch workflow, on one or any branch."""
+def dispatched_runs(repository, workflow, branch):
+    """A branch's recent manually dispatched runs of one workflow."""
     return [dict(run, workflow=workflow) for run in json_output(
         "gh", "run", "list", "--repo", repository, "--workflow", workflow, "--event",
-        "workflow_dispatch", *(["--branch", branch] if branch else []), "--limit",
-        str(DISPATCHED_RUNS), "--json",
-        "databaseId,attempt,headBranch,headSha,createdAt,status,conclusion,url", status=2)]
-
-
-def merged_pull_requests(repository):
-    try:
-        return [pr for pr in json_output(
-            "gh", "pr", "list", "--repo", repository, "--state", "merged", "--limit",
-            str(MERGED_PULL_REQUESTS), "--json", "number,url,headRefName,mergedAt,isCrossRepository",
-            status=2) if not pr.get("isCrossRepository")]
-    except ToolError:
-        raise ToolError("could not list merged pull requests", 2) from None
+        "workflow_dispatch", "--branch", branch, "--limit", "100", "--json",
+        "databaseId,attempt,headSha,createdAt,status,conclusion,url", status=2)]
 
 
 def merged_from_branch(repository, branch):
     """Merged pull requests from one branch name, however long ago."""
     return [pr for pr in json_output(
         "gh", "pr", "list", "--repo", repository, "--state", "merged", "--head", branch,
-        "--limit", "100", "--json", "number,url,headRefName,mergedAt,isCrossRepository",
+        "--limit", "100", "--json", "mergedAt,isCrossRepository",
         status=2) if not pr.get("isCrossRepository")]
 
 
 def run_jobs(repository, run):
-    """The jobs of a listed run attempt. A finished attempt's jobs never change,
-    so they are read from GitHub once and kept for every checkout; all agents on
-    the account share one hourly request quota."""
-    run_id, attempt = run.get("databaseId"), run.get("attempt")
-    finished = run.get("status") == "completed"
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache",
-                 "syq", "run-jobs", repository, f"{run_id}-{attempt}.json")
-    if finished:
-        try:
-            return json.loads(cache.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-    pages = json_output("gh", "api", f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}"
-                        "/jobs?per_page=100", "--paginate", "--slurp", status=2)
-    jobs = [{"name": job.get("name"), "conclusion": job.get("conclusion"),
-             "databaseId": job.get("id"), "url": job.get("html_url")}
-            for page in pages for job in page["jobs"]]
-    if finished and jobs and all(job["conclusion"] for job in jobs):
-        partial = cache.with_name(f"{cache.name}.{os.getpid()}")
-        try:
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            partial.write_text(json.dumps(jobs), encoding="utf-8")
-            partial.replace(cache)
-        except OSError:
-            pass  # The cache only saves requests.
-    return jobs
+    """The jobs of a listed run attempt, which a later rerun cannot change."""
+    pages = json_output("gh", "api", f"repos/{repository}/actions/runs/{run['databaseId']}"
+                        f"/attempts/{run['attempt']}/jobs?per_page=100",
+                        "--paginate", "--slurp", status=2)
+    return [job for page in pages for job in page["jobs"]]
 
 
 def undecided(runs):
@@ -98,30 +59,14 @@ def undecided(runs):
     return runs[first:]
 
 
-def branch_runs(runs, branch, merged, until=None):
-    """A branch's runs since an earlier pull request from the same branch name
-    merged, and up to `until` (a merge time) when given."""
-    since = max((pr.get("mergedAt") or "" for pr in merged if pr.get("headRefName") == branch
-                 and (until is None or (pr.get("mergedAt") or "") < until)), default="")
-    return [run for run in runs if run.get("headBranch") == branch
-            and since < (run.get("createdAt") or "") and (until is None or run["createdAt"] <= until)]
-
-
-def fetch_branch_runs(repository, branch):
-    """The merged pull requests from a branch name and every recent dispatched
-    run on that branch, before any merge filtering."""
-    found = in_parallel([lambda: merged_from_branch(repository, branch)] + [
+def branch_dispatched_runs(repository, branch):
+    """A branch's dispatched runs since an earlier pull request from the same
+    branch name merged. Branch names get reused, so merges are looked up by name."""
+    merged, *found = in_parallel([lambda: merged_from_branch(repository, branch)] + [
         lambda workflow=workflow: dispatched_runs(repository, workflow, branch)
         for workflow in BRANCH_WORKFLOWS])
-    return found[0], [run for workflow_runs in found[1:] for run in workflow_runs]
-
-
-def branch_dispatched_runs(repository, branch, until=None):
-    """A branch's dispatched runs since an earlier pull request from the same
-    branch name merged, and up to `until` (a merge time) when given. Branch
-    names get reused, so earlier merges are looked up by name."""
-    merged, runs = fetch_branch_runs(repository, branch)
-    return branch_runs(runs, branch, merged, until)
+    since = max((pr.get("mergedAt") or "" for pr in merged), default="")
+    return [run for runs in found for run in runs if since < (run.get("createdAt") or "")]
 
 
 def fetch_jobs(repository, runs):
@@ -132,20 +77,16 @@ def fetch_jobs(repository, runs):
 
 
 def check_results(runs, jobs):
-    """Each check's latest result among the given runs whose jobs were fetched,
-    in order of first appearance. A cancelled job does not replace an earlier
-    pass or failure; unfinished and skipped jobs are left out."""
+    """Each check's latest pass or failure among the given runs whose jobs were
+    fetched. Cancelled, skipped and unfinished jobs decide nothing."""
     latest = {}
     for run in sorted(runs, key=lambda run: run.get("createdAt") or ""):
         for job in jobs.get(run.get("databaseId"), []):
-            conclusion = job.get("conclusion")
-            key = run["workflow"], job.get("name")
-            if conclusion in DECISIVE or (conclusion not in (None, "", "skipped") and (
-                    latest.get(key, ({}, {}))[0].get("conclusion") not in DECISIVE)):
-                latest[key] = job, run
+            if job.get("conclusion") in DECISIVE:
+                latest[run["workflow"], job.get("name")] = job, run
     return [{"workflow": workflow, "job": name, "conclusion": job.get("conclusion"),
-             "job_id": job.get("databaseId"),
-             "head": run.get("headSha") or "", "url": job.get("url") or run.get("url")}
+             "job_id": job.get("id"),
+             "head": run.get("headSha") or "", "url": job.get("html_url") or run.get("url")}
             for (workflow, name), (job, run) in latest.items()]
 
 
@@ -165,14 +106,9 @@ def resolution_context(number, job_id):
 
 
 def fetch_resolutions(repository, results):
-    """Read each failed commit's statuses once, in parallel across PRs."""
-    return fetch_commit_statuses(repository, {entry["head"] for entry in results
-                                             if unresolved(entry) and entry.get("job_id")})
-
-
-def fetch_commit_statuses(repository, heads):
-    """Latest status per context for each commit, including paginated history."""
-    heads = sorted(set(heads))
+    """The latest status per context of each failed commit, including paginated history."""
+    heads = sorted({entry["head"] for entry in results
+                    if unresolved(entry) and entry.get("job_id")})
 
     def statuses(head):
         pages = json_output("gh", "api", f"repos/{repository}/commits/{head}/statuses?per_page=100",
@@ -187,38 +123,25 @@ def fetch_commit_statuses(repository, heads):
     return dict(zip(heads, in_parallel([lambda head=head: statuses(head) for head in heads])))
 
 
-def acknowledgement_reason(parser, reason, link, link_option, link_required):
-    """The validated reason for an acknowledgement status; exits through
-    `parser.error` when the reason or its HTTPS link is unusable."""
-    reason = (reason or "").strip()
-    if not 1 <= len(reason) <= 140 or any(c in reason for c in "\r\n"):
-        parser.error("--reason must be one line of 1–140 characters")
-    if (link or link_required) and (
-            not link or not link.startswith("https://") or any(c.isspace() for c in link)):
-        parser.error(f"{link_option} requires an HTTPS URL")
-    return reason
+def post_resolution(repository, entry, number, reason, replacement=None):
+    """Record a resolution as a successful commit status: the reason is its
+    description and the optional replacement link its target URL."""
+    output("gh", "api", "--method", "POST", f"repos/{repository}/statuses/{entry['head']}",
+           "-f", "state=success", "-f", f"context={resolution_context(number, entry['job_id'])}",
+           "-f", f"description={reason}",
+           *(["-f", f"target_url={replacement}"] if replacement else []), status=2)
 
 
-def post_acknowledgement(repository, head, context, reason, link=None):
-    """Record an acknowledgement as a successful commit status: the reason is
-    its description and the optional link its target URL."""
-    output("gh", "api", "--method", "POST", f"repos/{repository}/statuses/{head}",
-           "-f", "state=success", "-f", f"context={context}", "-f", f"description={reason}",
-           *(["-f", f"target_url={link}"] if link else []), status=2)
-
-
-def read_acknowledgement(by_head, head, context, link_key, link_required=False):
-    """The acknowledgement recorded by the latest status of `context` on
-    `head`, with its link under `link_key`, or None. Only a successful status
-    with a reason (and a link when required) counts."""
-    status = by_head.get(head, {}).get(context, {})
+def read_resolution(by_head, entry, number):
+    """The resolution recorded by the latest status for a PR's failed job, or
+    None. Only a successful status with a reason counts."""
+    status = by_head.get(entry["head"], {}).get(resolution_context(number, entry["job_id"]), {})
     reason = (status.get("description") or "").strip()
-    if status.get("state") != "success" or not reason or (link_required
-                                                          and not status.get("target_url")):
+    if status.get("state") != "success" or not reason:
         return None
-    return {"reason": reason, link_key: status.get("target_url"),
+    return {"reason": reason, "replacement": status.get("target_url"),
             "actor": (status.get("creator") or {}).get("login"),
-            "created_at": status.get("created_at"), "url": status.get("url")}
+            "created_at": status.get("created_at")}
 
 
 def apply_resolutions(number, results, by_head):
@@ -227,15 +150,8 @@ def apply_resolutions(number, results, by_head):
     latest successful status with a reason resolves that PR's exact failed job.
     Old tooling ignores these separate contexts and keeps reporting failures.
     """
-    annotated = []
-    for entry in results:
-        resolution = read_acknowledgement(by_head, entry["head"],
-                                          resolution_context(number, entry.get("job_id")),
-                                          "replacement")
-        if unresolved(entry) and resolution:
-            entry = dict(entry, resolution=resolution)
-        annotated.append(entry)
-    return annotated
+    return [dict(entry, resolution=read_resolution(by_head, entry, number))
+            if unresolved(entry) else entry for entry in results]
 
 
 def running(runs):
@@ -243,27 +159,15 @@ def running(runs):
                   key=lambda run: run.get("createdAt") or "")
 
 
-def result_lines(results, active, *, pr=None):
-    """Report lines for check results and unfinished runs, failures first."""
-    labels = {"success": "passed", "failure": "failed", "timed_out": "timed out",
-              "in_progress": "running"}
-    ordered = sorted(results, key=lambda entry: not unresolved(entry))
+def resolution_lines(results):
+    """Report lines for resolved failures."""
     lines = []
-    for entry in ordered:
-        resolution = entry.get("resolution")
-        label = "resolved" if resolution else labels.get(entry["conclusion"], entry["conclusion"])
-        lines.append(f"  {label:<8} {entry['workflow']} {entry['job']} at {entry['head'][:7]}  "
-                     f"{entry['url']}")
-        if resolution:
-            lines.append(f"    {entry['conclusion']}; resolved by {resolution['actor']} at "
-                         f"{resolution['created_at']}: {resolution['reason']}")
-            if resolution.get("replacement"):
-                lines.append(f"    replacement: {resolution['replacement']}")
-    lines += [f"  {labels.get(run.get('status'), run.get('status') or 'unknown'):<8} "
-              f"{run['workflow']} at {(run.get('headSha') or '')[:7]}  {run.get('url')}"
-              for run in active]
-    if active and pr and pr.get("state") == "OPEN" and not any(unresolved(entry) for entry in ordered):
-        lines.append("  Pending runs alone do not block dispatched-checks. "
-                     "Verify the required status on the reviewed head. "
-                     "Check known failures for a later pass or resolution.")
-    return lines or ["  none"]
+    for entry in results:
+        resolution = entry["resolution"]
+        lines += [f"  resolved {entry['workflow']} {entry['job']} at {entry['head'][:7]}  "
+                  f"{entry['url']}",
+                  f"    {entry['conclusion']}; resolved by {resolution['actor']} at "
+                  f"{resolution['created_at']}: {resolution['reason']}"]
+        if resolution["replacement"]:
+            lines.append(f"    replacement: {resolution['replacement']}")
+    return lines

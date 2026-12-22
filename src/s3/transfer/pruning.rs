@@ -1,5 +1,6 @@
 use super::*;
 use crate::s3::prune::{self, Plan};
+use crate::transfer::CopyFailure;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -42,7 +43,7 @@ impl Engine {
         if self.args.dry_run {
             for candidate in found {
                 self.check_cancelled()?;
-                self.deletion_finished(&candidate, Ok(()), "io");
+                self.deletion_finished(&candidate, Ok(()));
             }
             return Ok(());
         }
@@ -55,8 +56,14 @@ impl Engine {
     fn admit_deletions(&self, found: &[Candidate]) -> Result<bool> {
         let count = found.len() as u64;
         self.progress.deletions_planned.store(count, Relaxed);
-        if self.args.max_delete.is_some_and(|max| count > max) {
+        if let Some(max) = self.args.max_delete.filter(|&max| count > max) {
             self.progress.deletions_blocked.store(count, Relaxed);
+            let blocked = CopyFailure {
+                class: "safety_limit",
+                retryable: "no",
+                os_kind: None,
+                message: format!("deleting nothing because the planned count ({count}) exceeds --max-delete {max}"),
+            };
             for c in found {
                 if self.args.verbose > 0 && !self.args.quiet {
                     self.progress.println(&format!(
@@ -65,7 +72,7 @@ impl Engine {
                             .destination(&self.args, &c.path, c.kind == "dir"),
                     ));
                 }
-                self.deletion_record(c, "blocked", Some("safety_limit"), None);
+                self.deletion_record(c, "blocked", Some(&blocked));
             }
             return if self.args.copy_policy.prune_before {
                 Ok(false)
@@ -125,7 +132,7 @@ impl Engine {
         } else if self.args.dry_run {
             for candidate in found {
                 self.check_cancelled()?;
-                self.deletion_finished(&candidate, Ok(()), "io");
+                self.deletion_finished(&candidate, Ok(()));
             }
         } else {
             let (dst, _) = destination.unwrap();
@@ -196,7 +203,10 @@ impl Engine {
                             if result.is_ok() && candidate.kind == "dir" {
                                 removed.push(candidate.path.clone());
                             }
-                            engine.deletion_finished(candidate, result, "io");
+                            engine.deletion_finished(
+                                candidate,
+                                result.map_err(|error| CopyFailure::of(&error, None)),
+                            );
                         }
                         engine.check_cancelled()?;
                     }
@@ -503,18 +513,21 @@ impl Engine {
             },
             || self.check_cancelled(),
             |candidate, result| {
-                let class = result.as_ref().err().map_or("transport", |e| e.class);
                 self.deletion_finished(
                     candidate,
-                    result.map(|_| ()).map_err(|e| anyhow::anyhow!(e.message)),
-                    class,
+                    result.map(|_| ()).map_err(|e| CopyFailure {
+                        message: e.message,
+                        class: e.class,
+                        retryable: e.retryable,
+                        os_kind: e.os_kind,
+                    }),
                 );
             },
         )
         .await
     }
 
-    fn deletion_finished(&self, candidate: &Candidate, result: Result<()>, class: &'static str) {
+    fn deletion_finished(&self, candidate: &Candidate, result: Result<(), CopyFailure>) {
         match result {
             Ok(()) => {
                 self.progress.deletions_completed.fetch_add(1, Relaxed);
@@ -533,15 +546,20 @@ impl Engine {
                         )
                     ));
                 }
-                self.deletion_record(candidate, "succeeded", None, None);
+                self.deletion_record(candidate, "succeeded", None);
             }
-            Err(error) => {
-                let message = format!(
-                    "delete {}: {error:#}",
-                    crate::output::display_name(&candidate.path)
+            Err(mut failure) => {
+                failure.message = format!(
+                    "delete {}: {}",
+                    crate::output::display_name(&candidate.path),
+                    failure.message,
                 );
-                self.progress.error(&message);
-                self.deletion_record(candidate, "failed", Some(class), Some(&message));
+                self.progress.error_classified(
+                    &failure.message,
+                    Some(failure.class),
+                    failure.os_kind,
+                );
+                self.deletion_record(candidate, "failed", Some(&failure));
             }
         }
     }
@@ -550,8 +568,7 @@ impl Engine {
         &self,
         candidate: &Candidate,
         disposition: &'static str,
-        class: Option<&'static str>,
-        message: Option<&str>,
+        failure: Option<&CopyFailure>,
     ) {
         let Some(writer) = self.progress.results_writer() else {
             return;
@@ -561,8 +578,11 @@ impl Engine {
             .as_ref()
             .map_or(candidate.path.as_slice(), |k| k.as_bytes());
         if self.args.dry_run {
-            if disposition == "succeeded" {
+            if disposition == "blocked" {
+                writer.emit_blocked_deletion(path, candidate.kind);
+            } else if disposition == "succeeded" {
                 writer.emit_trace(&crate::results::TraceRecord {
+                    ownership_conditional: false,
                     action: "delete",
                     src: None,
                     dst: path,
@@ -580,10 +600,10 @@ impl Engine {
                 disposition,
                 bytes: None,
                 attempts: None,
-                retryable: None,
-                class,
-                os_kind: None,
-                message,
+                retryable: failure.map(|e| e.retryable),
+                class: failure.map(|e| e.class),
+                os_kind: failure.and_then(|e| e.os_kind),
+                message: failure.map(|e| e.message.as_str()),
             });
         }
     }

@@ -127,7 +127,7 @@ CI workflow's state and next action. Perform only missing work:
   script that needs a real C compiler, fails that `ci.yml` job too and needs a
   repair to the lint script. A lint that cannot run only warns in `ci.yml`,
   and readiness lists it last; it does not hold up validation.
-- Merge needed preparation/repair PRs after branch-status and exact PR-head
+- Merge needed preparation/repair PRs after exact PR-head
   checks. Use a clean task checkout at the actual remote master SHA afterward.
 - Once preparation reaches the exact remote master commit, start
   `reproducible-builds.yml` with `gh workflow run reproducible-builds.yml --ref master`
@@ -191,5 +191,5 @@ can overlap, so use the window as wall time and job durations as optimization
 evidence rather than adding job durations together.
 
 Finish with the version, exact commit, release URL, verified destinations,
-checks, remaining failures, and branch-status/cleanliness. Keep interrupted
+checks, remaining failures, and branch and worktree state. Keep interrupted
 release state in `current-plans/` so the same operation can resume.

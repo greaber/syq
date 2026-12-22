@@ -575,8 +575,8 @@ impl SmallPatch {
 /// The outcome of one file of a patch batch.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SmallPatched {
-    /// The existing file already held these contents and was kept.
-    pub kept: bool,
+    /// When the existing file was kept, its metadata outcome.
+    pub kept: Option<MetadataOutcome>,
     /// The kept or published inode, when the flags asked for it.
     pub identity: Option<(u64, u64)>,
     /// The receiver would not change the existing file in place, for this
@@ -638,6 +638,19 @@ pub struct Meta {
 impl Meta {
     pub(crate) fn size_hint(&self) -> usize {
         64 + self.inode_metadata.as_ref().map_or(0, |m| m.size_hint())
+    }
+
+    /// Selected ownership differences, retaining a mapping's requirement
+    /// only for the corresponding field.
+    pub(crate) fn ownership_changes(&self, flags: u8, uid: u32, gid: u32) -> u8 {
+        let mut changes = 0;
+        if flags & flags::OWNER != 0 && self.uid != uid {
+            changes |= flags::OWNER | (flags & flags::REQUIRE_OWNER);
+        }
+        if flags & flags::GROUP != 0 && self.gid != gid {
+            changes |= flags::GROUP | (flags & flags::REQUIRE_GROUP);
+        }
+        changes
     }
 }
 
@@ -1714,6 +1727,9 @@ pub enum WireRequest<Data> {
         /// The destination directory, where a probe goes.
         path: PathBytes,
         probe: bool,
+        /// Check the directory's filesystem for an exact-file preview,
+        /// which has no directory capacity check to learn this from.
+        check_link_counts: bool,
     },
     /// Write a logical `len`-byte range at `off` from non-hole `extents`,
     /// punching or zeroing the implicit hole gaps. `hash` is the payload digest
@@ -1837,7 +1853,7 @@ pub enum SnapshotReply {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ScanWarning {
     pub path: Option<PathBytes>,
-    pub error: String,
+    pub error: WireError,
     pub message: String,
 }
 
@@ -1980,9 +1996,9 @@ pub enum SmallCopyDisposition {
 pub struct SmallCopyFileResult {
     pub disposition: SmallCopyDisposition,
     pub error: Option<WireError>,
-    /// A file kept unchanged had its metadata changed in place, or tried
-    /// to when `error` says so.
-    pub repaired: bool,
+    /// An attempted metadata repair on a kept file. On failure the
+    /// receiver lists the attempt and the outcome is empty.
+    pub repair: Option<MetadataOutcome>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2074,6 +2090,32 @@ impl Request {
     }
 }
 
+/// What changed on a kept entry. Only actual differences are reported.
+/// The coordinator compares inode metadata separately using its scan.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetadataOutcome {
+    /// Successfully applied fields (MODE, TIMES, OWNER, GROUP).
+    pub changed: u8,
+    /// Best-effort ownership fields the receiver left unchanged.
+    pub kept: u8,
+}
+
+/// A matched file after the receiver has checked and applied its metadata.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeptFile {
+    pub identity: Option<(u64, u64)>,
+    pub metadata: MetadataOutcome,
+}
+
+/// The successful outcome of one operation in an Apply batch.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    Done,
+    Metadata(MetadataOutcome),
+}
+
+pub type ApplyResult = Result<Applied, WireError>;
+
 pub type Response = WireResponse<Payload>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2126,7 +2168,8 @@ pub enum WireResponse<Data> {
         /// caller must apply directory changes before inspecting leaves.
         others: Option<Vec<Option<Entry>>>,
     },
-    Applied(Vec<Option<WireError>>),
+    Applied(Vec<ApplyResult>),
+    BasisKept(KeptFile),
     PartialSize(Option<u64>),
     Hashes(Vec<ContentDigest>),
     HeldHashes {
@@ -2144,7 +2187,7 @@ pub enum WireResponse<Data> {
         #[serde(with = "serde_bytes")]
         data: Data,
     },
-    SmallBlocks(Vec<std::result::Result<SmallBlock, String>>),
+    SmallBlocks(Vec<std::result::Result<SmallBlock, WireError>>),
     FileHash {
         size: u64,
         hash: ContentDigest,
@@ -2266,6 +2309,10 @@ pub struct NewFileOwner {
     /// New files take their directory's group, as on macOS, rather than
     /// the creator's unless the directory is set-group-ID, as on Linux.
     pub directory_group: bool,
+    /// Group and mode of the directory inspected for this reply, if known.
+    pub parent_group: Option<(u32, u32)>,
+    /// The directory's device if checked and its link counts cannot be trusted.
+    pub untrusted_links_on: Option<u64>,
 }
 
 /// Hashes of the exact bytes copied (or existing retry bytes read).
@@ -2720,7 +2767,7 @@ impl SizeHint for Response {
                                 + block.source.as_ref().map_or(1, Entry::size_hint)
                                 + 40
                         }
-                        Err(error) => error.len() + 8,
+                        Err(error) => error.message.len() + 16,
                     })
                     .sum::<usize>()
                     + 16

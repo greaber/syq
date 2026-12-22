@@ -174,6 +174,7 @@ does not change placement. Directories copy recursively.
   -n, --dry-run     Preview. Remote setup may install syq.
   -v, --verbose     List paths. Try -nv to see the plan.
   --results FILE    New NDJSON file even in a preview.
+  --results-fd 1    NDJSON on stdout. Messages on stderr.
   --compare hash    Check contents. Default is size + mtime.
   --if-exists keep  Skip existing files. Default is update.
   --ignore PATTERN  Skip matches. See also --ignore-from.
@@ -182,7 +183,6 @@ does not change placement. Directories copy recursively.
   --max-delete N    Block all pruning above N removals.
   --follow-src      Follow symlinks in source paths.
   --no-progress     Hide the progress bar.
-
 Rerun a normal copy to resume. More in syq cp --help-all.";
 
 const MOVE_HELP: &str = "\

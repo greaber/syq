@@ -258,6 +258,17 @@ impl Relay {
 /// marked with this copy's results token to `relay`.
 fn relay_stdout(stdout: impl std::io::Read, mut relay: Relay) -> Result<Relay> {
     let mut output_error = None;
+    if crate::output::results_on_stdout() {
+        // Only records decoded and sequenced by the local writer belong on
+        // stdout. Do not hold an output lock while it processes each line.
+        relay_output(
+            stdout,
+            &mut std::io::stderr(),
+            &mut output_error,
+            &mut relay,
+        )?;
+        return Ok(relay);
+    }
     let result = relay_output(
         stdout,
         &mut std::io::stdout().lock(),
@@ -548,6 +559,11 @@ fn compose_terminal(
     terminal.settle(&["status", "exit_code", "errors"]);
     // A dry run changes nothing: its plan is the coordinator's.
     if !relay.dry_run {
+        // The restricted receiver does not attest to metadata-only or
+        // container changes. Never present coordinator estimates as its totals.
+        terminal.metadata_updates = None;
+        terminal.container_created = None;
+        terminal.settle(&["metadata_updates", "container_created"]);
         terminal.files_transferred = totals.files_transferred;
         terminal.bytes_transferred = totals.bytes_transferred;
         terminal.directories_created = totals.directories_created;
@@ -3024,7 +3040,7 @@ pub(crate) fn coordination_command(
         (&srcs, dst, dst),
         (false, false),
         CoordinatorCommand {
-            relay_results: args.output.results.is_some() || args.output.results_fd.is_some(),
+            relay_results: args.output.results.is_some(),
             destination_results: true,
             remote_shell: Some(receiver_rsh(dst.port)),
             peer_login_user: Some(&peer.account),

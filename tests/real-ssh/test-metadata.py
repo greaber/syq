@@ -156,6 +156,32 @@ print(json.dumps(result))
 '''))
 
 
+def restricted_exact_repair():
+    """An exact-file grant excludes the parent. A denied probe there
+    would fail the signed results even after the permission repair."""
+    import json
+    import shlex
+    path = '/tmp/syq-real-ssh/restricted-exact-metadata'
+    prepare = f"""
+import os
+from pathlib import Path
+p = Path({path!r})
+p.write_bytes(b'matching')
+os.utime(p, (1700000000, 1700000000))
+"""
+    subprocess.run(['ssh', 'source', 'python3 -c ' + shlex.quote(prepare + 'p.chmod(0o644)')],
+                   check=True, timeout=20)
+    remote(prepare + 'p.chmod(0o600)')
+    result = subprocess.run(
+        ['syq', 'cp', '--from', 'source', path, '--to', 'destination', '--as', path,
+         '--copy-metadata=permissions', '--results-fd', '1', '-q'],
+        check=True, stdout=subprocess.PIPE, timeout=60,
+    )
+    terminal = json.loads(result.stdout.splitlines()[-1])
+    assert terminal['type'] == 'result' and terminal['status'] == 'success', terminal
+    assert remote(f'from pathlib import Path; print(oct(Path({path!r}).stat().st_mode & 0o777))').strip() == '0o644'
+
+
 def restricted_copies():
     """A restricted receiver applies the metadata an ordinary copy does, and
     links a new name to a file an earlier copy left."""
@@ -210,6 +236,7 @@ print(' '.join(str(os.stat({destination!r} + '/dir/' + name).st_ino) for name in
     # Reading the copy above changed its access time; the rerun restores it
     # in place, so the group keeps its file and links the new name to it.
     assert after.split() == [before.strip()] * 3, (before, after)
+    restricted_exact_repair()
     # Later core cases expect the destination account to have no enrollment.
     import json
     for record in (Path.home() / '.local/state/syq/enrollments').glob('*/enrollment.json'):

@@ -754,6 +754,60 @@ fn snapshot_pull_reconnect_cannot_reselect_a_rejected_donor() {
 }
 
 #[test]
+fn snapshot_pull_reports_links_copies_and_metadata_repairs_separately() {
+    let tree = Tmp::new();
+    for path in [
+        "src/link",
+        "old/link",
+        "src/one",
+        "src/two",
+        "src/repair",
+        "dst/repair",
+    ] {
+        fixture(&tree, path, b"data");
+        let mode = if path == "dst/repair" { 0o600 } else { 0o644 };
+        fs::set_permissions(tree.path(path), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let output = ssh_pull_command(&tree, "--link-dest=old")
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args([
+            "--into",
+            "dst",
+            "--copy-metadata=permissions",
+            "--results-fd=1",
+            "--performance-tuning=workers=1",
+        ])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(inode(&tree, "dst/link"), inode(&tree, "old/link"));
+    assert_eq!(
+        tree.path("dst/repair").metadata().unwrap().mode() & 0o777,
+        0o644
+    );
+    let records: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut transferred: Vec<_> = records
+        .iter()
+        .filter(|r| r["type"] == "operation_result" && r["action"] == "transfer_file")
+        .map(|r| r["dst"]["value"].as_str().unwrap())
+        .collect();
+    transferred.sort_unstable();
+    assert_eq!(transferred, ["link", "one", "two"]);
+    let result = records.last().unwrap();
+    assert_eq!(result["files_transferred"], 3);
+    assert_eq!(result["files_unchanged"], 1);
+    assert_eq!(result["metadata_updates"], 1);
+    assert_eq!(result["bytes_transferred"], 8);
+    assert_eq!(result["bytes_unchanged"], 8);
+}
+
+#[test]
 fn snapshot_pull_coordinates_aliases_between_workers() {
     let tree = Tmp::new();
     fixture(&tree, "old/basis", b"good");

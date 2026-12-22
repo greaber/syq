@@ -167,7 +167,7 @@ def diff_paths(base, head, diff_range):
 
 def rust_label(selection):
     """What a partial rust job runs. Dispatched runs on task branches put it in
-    the job's name, because scripts/branch-status.py matches checks by name."""
+    the job's name, because scripts/dispatched_checks.py matches checks by name."""
     parts = []
     if selection["native"]:
         parts.append("native:" + ",".join(selection["integration_targets"].split() or ["bin"]))
@@ -384,9 +384,8 @@ def classify(paths, preparation_only):
             path_tooling_checks.append("benchmark")
         elif matches(path, "scripts/run-focused-check.py", "tests/tooling/test-run-focused-check.py"):
             path_tooling_checks.append("focused")
-        elif matches(path, "scripts/branch-status.py", "tests/tooling/test-branch-status.py",
-                     "scripts/dispatched_checks.py", "scripts/dispatched-checks-status.py",
-                     "scripts/pr-checks.py", "tests/tooling/test-dispatched-checks-status.py"):
+        elif matches(path, "scripts/dispatched_checks.py", "scripts/dispatched-checks-status.py",
+                     "tests/tooling/test-dispatched-checks-status.py"):
             path_tooling_checks.append("branch")
         elif matches(path, "scripts/setup.sh", "tests/tooling/test-setup.sh",
                      "tests/tooling/test-rust-test-timeouts.py", ".config/nextest.toml"):

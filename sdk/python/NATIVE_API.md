@@ -548,6 +548,8 @@ unsuccessful copy. Besides the common result fields below, it has:
 | `files_unchanged` | `int` | Regular files skipped as unchanged |
 | `files_excluded` | `int` | Source entries excluded from copying, including ignore matches; an ignored directory counts once |
 | `directories_created` | `int` | Directories created |
+| `container_created` | `bool` or `None` | Whether syq created the destination directory itself, or would create it in a dry run |
+| `metadata_updates` | `int` or `None` | Entries with metadata-only changes planned in a dry run or confirmed in a live copy |
 | `symlinks_created` | `int` | Symbolic links created |
 | `specials_created` | `int` | Special filesystem objects created |
 | `bytes_transferred` | `int` | File-content bytes transferred, not compressed network traffic |
@@ -557,6 +559,13 @@ unsuccessful copy. Besides the common result fields below, it has:
 | `deletions_completed` | `int` or `None` | Entries pruned; `None` without pruning |
 | `deletions_blocked` | `int` or `None` | Deletions blocked by a safety limit; `None` without pruning |
 | `replaced_not_in_place` | `dict[str, int]` or `None` | With `in_place="update"`, existing files replaced instead of updated in place, by [reason](https://greaber.github.io/syq/automation.html#result) |
+
+Copies between filesystem paths report `container_created` separately from
+`directories_created` for `into`, `into_new`, and `into_existing`.
+Filesystem and S3 copies can report `metadata_updates`. This count excludes
+conditional changes in a dry run and unconfirmed best-effort changes in a
+live copy. `container_created` and `metadata_updates` are `None` when
+unavailable, including on a live copy through a restricted receiver.
 
 ### RmResult
 
@@ -653,11 +662,13 @@ it open. If checking the stream, the process, or a callback fails,
 the final record is left out, so the saved stream shows an incomplete run. If
 writing fails, the operation is aborted and the error raised.
 
-To retry a failed mapping entry, call `retry_entry()` on an `OperationResult`
-whose `is_retryable` is true. It returns a `MappingEntry` with the same
-`expected_hash` and `metadata`, or `None` if the event does not identify the
-whole entry. Use these entries only once the call has returned `success` or
-`partial`; the client never retries by itself.
+For a failed pathname mapping, `OperationResult.retry_entry()` can recover
+one `MappingEntry` with its `expected_hash` and `metadata`. It returns
+`None` if the entry cannot be reconstructed or is marked non-retryable.
+`is_retryable` includes unknown retryability. Before retrying a subset,
+require a final `partial` result and account for every error. The
+[recovery example](https://greaber.github.io/syq/automation.html#retry-failed-mapping-entries)
+checks saved results against the original manifest and the process exit code.
 
 ## Event types
 
@@ -667,6 +678,10 @@ Each event type lists its `protocol.type` and its fields besides `protocol`.
 
 Sent first. `started_at` is Unix seconds, `mode` is `"cp"` or `"rm"`, and
 `prune` and `mapping` are `None` for removal.
+
+When `prune` is true, `prune_before` tells you whether deletions come before
+copying. `max_delete` gives the requested limit, if specified. An approver
+can lower it. Both fields are `None` when omitted.
 
 `protocol.type = "run"`:
 
@@ -679,6 +694,8 @@ prune: bool | None
 mapping: bool | None
 dry_run: bool
 endpoints: tuple[Endpoint, ...]
+prune_before: bool | None
+max_delete: int | None
 ```
 
 ### ProgressEvent
@@ -707,8 +724,11 @@ eta_ms: int | None
 
 ### TraceEvent
 
-One change a dry run would make, and the `reason` for it. `dst` is relative
+One planned change in a dry run, and the `reason` for it. `dst` is relative
 to the destination directory, and `src` is the mapping source when available.
+A filesystem or S3 preview sets `ownership_conditional` to `True` when the receiver
+must try an ownership change to know whether it will succeed. For a matching
+symlink that can mean a possible replacement. The field is `None` if omitted.
 
 `protocol.type = "trace"`:
 
@@ -719,6 +739,23 @@ src: PathValue | None
 kind: EntryKind
 bytes: int | None
 reason: TraceReason
+ownership_conditional: bool | None
+```
+
+### BlockedDeletion
+
+A pruning dry run reports each destination entry that a safety limit would
+prevent syq from deleting. `dst` is relative to the destination directory and
+`class_` is `ErrorClass.SAFETY_LIMIT`. Only deletions that would proceed
+appear as `TraceEvent` changes. A live copy reports blocked deletions as
+`OperationResult` events.
+
+`protocol.type = "blocked_deletion"`
+
+```python
+dst: PathValue
+kind: EntryKind
+class_: ErrorClass
 ```
 
 ### OperationResult

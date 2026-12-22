@@ -216,10 +216,14 @@ impl Planner<'_> {
                     false,
                 )
             {
-                self.progress.error(&format!(
-                    "syq: hardlinked source paths {} and {} request conflicting destination metadata",
-                    display(rel), display(&leaf.dst_rel)
-                ));
+                self.progress.error_classified(
+                    &format!(
+                        "syq: hardlinked source paths {} and {} request conflicting destination metadata",
+                        display(rel), display(&leaf.dst_rel)
+                    ),
+                    Some("conflict"),
+                    None,
+                );
                 self.collision = true;
                 return;
             }
@@ -274,11 +278,12 @@ impl Planner<'_> {
                     .bytes_unchanged
                     .fetch_add(leaf.e.size, Relaxed);
                 self.progress.add_unchanged_file_bytes(leaf.e.size);
-                if let Some((_, report)) = self.opts.file_metadata_report(
+                if let Some(changes) = self.opts.file_metadata_changes(
                     &leaf.dst_rel,
                     &leaf.e,
                     destination.as_ref().unwrap(),
                 ) {
+                    let report = changes.preview(self.opts);
                     report.count(self.progress);
                     if self.opts.verbose > 0 && !self.opts.itemize && !self.opts.rsync_creation {
                         self.progress.println(&report.line(
@@ -287,13 +292,7 @@ impl Planner<'_> {
                             self.opts,
                         ));
                     }
-                    self.emit_trace(
-                        "transfer_file",
-                        &leaf.dst_rel,
-                        "file",
-                        None,
-                        "metadata_differs",
-                    );
+                    self.emit_metadata_trace("transfer_file", &leaf.dst_rel, "file", report);
                 }
             } else {
                 self.preview_changed_file(
@@ -667,7 +666,7 @@ impl Planner<'_> {
                 }
             };
             if capacity_error.is_none() {
-                capacity_error = first_capacity_error(&errors);
+                capacity_error = first_capacity_error(errors.iter().flatten());
             }
             for (&group, error) in groups.iter().zip(errors) {
                 match error {
@@ -900,7 +899,7 @@ impl Planner<'_> {
                 for follower in group.followers {
                     self.hardlink_failure(
                         &follower,
-                        "hardlink representative did not complete successfully".into(),
+                        anyhow::anyhow!("hardlink representative did not complete successfully"),
                         crate::results::ReceiverListing::Unlisted,
                     );
                 }
@@ -1031,7 +1030,7 @@ impl Planner<'_> {
         if !same {
             self.hardlink_failure(
                 follower,
-                self.opts.file_difference_message(&follower.dst).into(),
+                CopyProblem::Conflict(self.opts.file_difference_message(&follower.dst)).into(),
                 crate::results::ReceiverListing::Unlisted,
             );
         }
@@ -1079,7 +1078,7 @@ impl Planner<'_> {
             {
                 self.hardlink_failure(
                     follower,
-                    "source hardlink group changed during the copy".into(),
+                    anyhow::anyhow!("source hardlink group changed during the copy"),
                     crate::results::ReceiverListing::Unlisted,
                 );
                 continue;
@@ -1121,17 +1120,8 @@ impl Planner<'_> {
         links: &[(&ReadyGroup, &Follower)],
     ) -> Result<()> {
         let errors = self.applied(response, links.len())?;
-        let paths: Vec<PathBytes> = links
-            .iter()
-            .map(|(_, follower)| follower.dst.clone())
-            .collect();
-        let conditions: Vec<TargetCondition> = links
-            .iter()
-            .map(|(_, follower)| follower.condition)
-            .collect();
-        let kept = self.kept_by_policy(&paths, &conditions, &errors);
-        for ((&(group, follower), error), kept) in links.iter().zip(errors).zip(kept) {
-            if kept {
+        for (&(group, follower), error) in links.iter().zip(errors) {
+            if self.kept_by_policy(&follower.dst, follower.condition, error.as_ref()) {
                 self.progress.files_excluded.fetch_add(1, Relaxed);
                 if !self.opts.quiet {
                     self.progress.eprintln(&format!(
@@ -1141,7 +1131,11 @@ impl Planner<'_> {
                     ));
                 }
             } else if let Some(error) = error {
-                self.hardlink_failure(follower, error, crate::results::ReceiverListing::Listed);
+                self.hardlink_failure(
+                    follower,
+                    endpoint_error(error),
+                    crate::results::ReceiverListing::Listed,
+                );
             } else if follower.destination == group.published {
                 self.progress.linked_matches.fetch_add(1, Relaxed);
                 self.progress.files_unchanged.fetch_add(1, Relaxed);
@@ -1228,17 +1222,18 @@ impl Planner<'_> {
     fn hardlink_failure(
         &self,
         follower: &Follower,
-        error: WireError,
+        error: anyhow::Error,
         listing: crate::results::ReceiverListing,
     ) {
+        let failure = CopyFailure::of(&error, self.opts.failure_hint_at(&follower.dst));
         self.progress.entry_error_classified(
             &format!(
                 "syq: hardlink {}: {}",
                 display(&follower.rel),
-                self.opts.wire_error_message_at(&error, &follower.dst)
+                failure.message
             ),
-            None,
-            None,
+            Some(failure.class),
+            failure.os_kind,
             Some((&follower.rel, listing)),
         );
         if !self.opts.dry_run {
@@ -1248,10 +1243,10 @@ impl Planner<'_> {
                     src: self.mapping_source_rel(&follower.rel).as_deref(),
                     kind: Some(DeclaredKind::File),
                 },
-                "unknown",
-                "io",
-                wire_os_kind(&error),
-                error.as_str(),
+                failure.retryable,
+                failure.class,
+                failure.os_kind,
+                &failure.message,
                 listing,
             );
         }
@@ -1277,14 +1272,31 @@ impl Worker {
             }
     }
 
-    /// Metadata flags for a destination kept because its contents already
-    /// match: publication's, with the times policy of a content match.
+    /// Ask for the same mtime repair as the preview, including exact mapped
+    /// times. Even a redundant request can force replacement of a hard link.
     pub(super) fn unchanged_flags(&self, job: &WorkerJob) -> u8 {
-        (self.publication_flags(job) & !flags::TIMES)
-            | (self.opts.matching_flags_for(job.rel_bytes()) & flags::TIMES)
+        // The retry matched our own write before Finalize. Apply all
+        // publication metadata, including the default mtime for new bytes.
+        if job.wrote_in_place {
+            return self.publication_flags(job);
+        }
+        let path = job.rel_bytes();
+        let mut flags = self.publication_flags(job) & !flags::TIMES;
+        if self.opts.matching_flags_for(path) & flags::TIMES != 0
+            && job.dst_entry.as_deref().is_none_or(|destination| {
+                self.opts.metadata_fix_flags(path, &job.entry, destination) & flags::TIMES != 0
+            })
+        {
+            flags |= flags::TIMES;
+        }
+        flags
     }
 
-    pub(super) fn finish_matched_basis(&mut self, idx: usize, job: &WorkerJob) -> Result<()> {
+    pub(super) fn finish_matched_basis(
+        &mut self,
+        idx: usize,
+        job: &WorkerJob,
+    ) -> Result<MetadataOutcome> {
         let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         meta.mode = self.create_mode(job);
         let response = change_ok(
@@ -1298,7 +1310,11 @@ impl Worker {
             })?,
             "finish content-identical destination",
         )?;
-        self.accept_hardlink_reply(idx, job, response)
+        let Response::BasisKept(file) = response else {
+            bail!("unexpected basis reply: {response:?}");
+        };
+        self.record_hardlink_identity(idx, job, file.identity)?;
+        Ok(file.metadata)
     }
 
     pub(super) fn accept_hardlink_reply(

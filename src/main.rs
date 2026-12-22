@@ -548,6 +548,12 @@ fn run() {
             crate::output::exit_on_error(&e, 2, "syq");
         }
     };
+    if matches!(
+        args.output.results,
+        Some(cli::ResultsTarget::Descriptor(libc::STDOUT_FILENO))
+    ) {
+        output::reserve_stdout_for_results();
+    }
     if reaches_ssh(&args) {
         agent_socket::repair_from_tmux();
     }

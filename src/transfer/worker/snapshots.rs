@@ -194,7 +194,7 @@ impl Worker {
                 }
                 self.sched.ranges_ready(idx, vec![]);
                 *probe = Probe::Settled;
-                self.begin_publication(idx, false)?;
+                self.begin_publication(idx, None)?;
             }
             self.settle_publications(true)?;
         }
@@ -358,6 +358,6 @@ impl Worker {
         self.progress
             .bytes_unchanged
             .fetch_add(job.entry.size, Relaxed);
-        self.complete_file(job, false)
+        self.complete_file(job, None)
     }
 }

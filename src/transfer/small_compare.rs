@@ -198,7 +198,7 @@ const IN_PLACE_MAX_FILE: u64 = crate::proto::MAX_DIFFERING_FILE_BYTES;
 pub(super) enum Compared {
     /// The destination already held the source's contents and was kept, with
     /// the kept inode when the publication flags asked for it.
-    Kept(Option<(u64, u64)>),
+    Kept(KeptFile),
     /// Published from `sent` new bytes and `reused` bytes of the file it
     /// replaced, the new bytes `streamed` in pieces, or, under
     /// `--in-place=update`, written into that file. `replaced` says why the
@@ -1408,7 +1408,7 @@ impl Worker {
                     (
                         None,
                         Some(Ok(SmallPatched {
-                            kept: false,
+                            kept: None,
                             identity,
                             replaced,
                         })),
@@ -1756,10 +1756,10 @@ impl Worker {
         for (&(i, sent, reused), patched) in group.published.iter().zip(patched) {
             outcomes[i] = Some(match patched {
                 Ok(SmallPatched {
-                    kept: true,
+                    kept: Some(metadata),
                     identity,
                     ..
-                }) => Compared::Kept(identity),
+                }) => Compared::Kept(KeptFile { identity, metadata }),
                 Ok(SmallPatched {
                     identity, replaced, ..
                 }) => Compared::Published {
@@ -1798,9 +1798,9 @@ impl Worker {
         }
         let job = self.job(idx);
         match outcome {
-            Compared::Kept(identity) => {
+            Compared::Kept(file) => {
                 self.benchmark.kept_files += 1;
-                self.complete_kept_small(idx, &job, identity)
+                self.complete_kept_small(idx, job, file)
             }
             Compared::Published {
                 identity,
@@ -1825,7 +1825,7 @@ impl Worker {
                 }
                 self.progress.bytes_unchanged.fetch_add(reused, Relaxed);
                 self.progress.bytes_total.fetch_sub(reused, Relaxed);
-                self.complete_file(job, false)
+                self.complete_file(job, None)
             }
             // The receiver reports its own confirmed failures. They are
             // final even when this reply was recovered while draining.
@@ -1856,25 +1856,15 @@ impl Worker {
     /// A small file whose destination already held its contents: as for a
     /// content-identical file on the per-file path, its bytes count as
     /// unchanged, and it is no transfer.
-    pub(super) fn complete_kept_small(
-        &mut self,
-        idx: usize,
-        job: &WorkerJob,
-        identity: Option<(u64, u64)>,
-    ) -> Result<()> {
-        if let Err(error) = self.record_hardlink_identity(idx, job, identity) {
+    fn complete_kept_small(&mut self, idx: usize, job: WorkerJob, file: KeptFile) -> Result<()> {
+        if let Err(error) = self.record_hardlink_identity(idx, &job, file.identity) {
             return self.file_error(idx, error);
         }
-        self.opts.settled_source_job(job, job.dst_entry.as_deref());
-        self.report_completion(job, true);
         job.done().store(job.entry.size, Relaxed);
         self.progress
             .bytes_unchanged
             .fetch_add(job.entry.size, Relaxed);
         self.progress.bytes_total.fetch_sub(job.entry.size, Relaxed);
-        self.progress.files_total.fetch_sub(1, Relaxed);
-        self.progress.files_unchanged.fetch_add(1, Relaxed);
-        self.progress.add_unchanged_file_bytes(job.entry.size);
-        Ok(())
+        self.complete_file(job, Some(file.metadata))
     }
 }

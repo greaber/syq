@@ -9,8 +9,9 @@ syq rm --src-dir old-output --dry-run -v
 ```
 
 In scripts, `SYQ_RM_OPTIONS` adds arguments (see
-[environment variables](../environment.md)), and
-[Removal records](../automation.md#removal-records) describes `--results`.
+[environment variables](../environment.md)).
+For [removal records](../automation.md#removal-records), use `--results FILE`
+for a new file or `--results-fd 1` for stdout.
 
 <!-- CLI: rm -->
 ```text
@@ -80,7 +81,7 @@ syq rm [OPTIONS] --srcs-in DIR
 | `--progress` | Show progress even when stderr is not a terminal |
 | `--no-progress` | Never show the human progress display |
 | `--results <FILE>` | Write NDJSON results to a new FILE, even in a dry run. Existing files are refused. --results=- creates a file named "-". For a separate stream, use --results-fd |
-| `--results-fd <FD>` | Write the result stream to an inherited file descriptor the caller opened (e.g. `--results-fd 3 3>run.ndjson`); must be above 2 |
+| `--results-fd <FD>` | Write NDJSON results to an open descriptor. Use 1 for stdout (messages go to stderr) or a descriptor above 2 for a separate stream |
 
 ## Help and version
 

@@ -9,7 +9,7 @@ pub(super) struct DryRunMapping {
 /// replacements overlap the primary categories; all others are disjoint.
 #[derive(Default)]
 pub(super) struct DryRunChanges {
-    /// The destination directory itself is outside per-entry result counts.
+    /// A new destination container, outside per-entry result counts.
     pub(super) new_root: Option<String>,
     pub(super) regular_files: u64,
     pub(super) directories: std::collections::HashSet<PathBytes>,
@@ -20,7 +20,7 @@ pub(super) struct DryRunChanges {
     pub(super) directory_creates: Vec<(PathBytes, &'static str)>,
     pub(super) symlinks: u64,
     pub(super) specials: u64,
-    pub(super) metadata_directories: std::collections::HashMap<PathBytes, MetadataReport>,
+    pub(super) metadata_directories: std::collections::HashMap<PathBytes, MetadataChanges>,
     pub(super) type_replacements: u64,
     /// Hard-link followers a dry run would link: counted as copied files,
     /// as a real copy counts them, but summarized as metadata-only entries
