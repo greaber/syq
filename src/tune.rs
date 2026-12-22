@@ -255,32 +255,101 @@ mod integration_tests {
     }
 
     #[test]
-    fn slow_local_growth_keeps_a_full_window_in_the_tail() {
+    fn a_scan_finishing_during_startup_need_not_wait_for_a_rate_sample() {
+        struct Scan {
+            sched: Arc<Sched>,
+            sampled: AtomicBool,
+        }
+        impl Meter for Scan {
+            fn bytes(&self) -> u64 {
+                0
+            }
+            fn files(&self) -> u64 {
+                // Stop at the next snapshot, whether for activation or a poll.
+                if self.sampled.swap(true, Relaxed) {
+                    self.sched.abort();
+                }
+                0
+            }
+            fn set_active(&self, n: usize) {
+                if n == 1 {
+                    // The initial snapshot saw the scan still in progress.
+                    self.sched.scan_done();
+                }
+            }
+        }
+        let sched = Arc::new(Sched::new(32 << 20, 128 << 20));
+        for i in 0..64 {
+            sched.push_file(crate::sched::tests::test_job(
+                format!("f{i}").as_bytes(),
+                4096,
+            ));
+        }
+        sched.set_batch_start(8);
+        let gate = Gate::new(1);
+        gate.mark_ready(0);
+        let meter = Arc::new(Scan {
+            sched: sched.clone(),
+            sampled: Default::default(),
+        });
+        let policy = sched.batch_read(|| {
+            run_with_interval(
+                Policy::new(1, 1, 8).with_transport(TransportProfile::Local),
+                gate.clone(),
+                sched.clone(),
+                meter,
+                |id| gate.mark_ready(id),
+                Duration::from_millis(10),
+            )
+        });
+        assert_eq!(policy.active(), 8);
+    }
+
+    #[test]
+    fn slow_local_growth_leaves_work_to_reject_a_stalled_probe() {
         struct Flow {
             sched: Arc<Sched>,
             start: Instant,
             reads: AtomicUsize,
+            joined: AtomicBool,
         }
         impl Meter for Flow {
             fn bytes(&self) -> u64 {
                 0
             }
             fn files(&self) -> u64 {
-                if self.reads.fetch_add(1, Relaxed) >= 4 {
+                if self.reads.fetch_add(1, Relaxed) >= 8 {
                     self.sched.abort();
+                }
+                if self.joined.load(Relaxed) {
+                    // A fresh counter baseline is taken on activation.
+                    return 0;
                 }
                 // 100 files per 10 ms window, including on a delayed poll.
                 self.start.elapsed().as_micros() as u64 / 100
             }
             fn set_active(&self, n: usize) {
-                if n == 4 {
+                if n == 32 {
+                    self.joined.store(true, Relaxed);
+                    // Each joining reader claims its first file, then stalls.
+                    for _ in 0..16 {
+                        assert!(matches!(self.sched.next(), crate::sched::Item::File(_)));
+                    }
+                } else if self.joined.load(Relaxed) {
                     self.sched.abort();
                 }
             }
         }
 
-        for (slow, remaining, expected) in [(true, 180, 4), (true, 50, 2), (false, 180, 2)] {
-            let sched = Arc::new(Sched::new(64, 128));
+        // 120 files cover a window but leave too little parallel work.
+        // 200 include the reserve but fall short of the normal three windows.
+        for (slow, remaining, drain, expected) in [
+            (true, 200, false, true),
+            (true, 120, false, false),
+            (false, 200, false, false),
+            (true, 200, true, false),
+        ] {
+            let sched = Arc::new(Sched::new(32 << 20, 128 << 20));
             for i in 0..remaining {
                 sched.push_file(crate::sched::tests::test_job(
                     format!("f{i}").as_bytes(),
@@ -292,26 +361,38 @@ mod integration_tests {
                 sched.set_batch_start(1);
                 sched.batch_read(|| sched.take_batch_start(1));
             }
-            let mut policy = Policy::new(1, 1, 4).with_transport(TransportProfile::Local);
+            let mut policy = Policy::new(8, 1, 32).with_transport(TransportProfile::Local);
             policy.observe(5_000.0 * FILE_CREDIT as f64);
             policy.activated();
-            let gate = Gate::new(2);
-            gate.mark_ready(0);
-            gate.mark_ready(1);
-            let flow = Flow {
+            let gate = Gate::new(16);
+            for id in 0..16 {
+                gate.mark_ready(id);
+            }
+            let flow = Arc::new(Flow {
                 sched: sched.clone(),
                 start: Instant::now(),
                 reads: Default::default(),
-            };
+                joined: Default::default(),
+            });
             let policy = run_with_interval(
                 policy,
                 gate.clone(),
-                sched,
-                Arc::new(flow),
-                |id| gate.mark_ready(id),
+                sched.clone(),
+                flow.clone(),
+                |id| {
+                    if drain && id == 16 {
+                        // Lose the reserve while the new connections are opening.
+                        for _ in 0..80 {
+                            assert!(matches!(sched.next(), crate::sched::Item::File(_)));
+                        }
+                    } else {
+                        gate.mark_ready(id);
+                    }
+                },
                 Duration::from_millis(10),
             );
-            assert_eq!(policy.active(), expected);
+            assert_eq!(flow.joined.load(Relaxed), expected);
+            assert!(policy.active() < 32);
         }
     }
 

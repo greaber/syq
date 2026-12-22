@@ -697,6 +697,7 @@ fn pipeline_worker(
         cached_clone_staging: false,
         fast_batch_files: 1,
         batch_budget: WorkBudget::default(),
+        first_batch: true,
         range_budget: None,
         setup_latency: None,
         comparison: Default::default(),

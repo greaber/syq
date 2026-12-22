@@ -1948,7 +1948,12 @@ pub fn run_with_interval<S: WorkSource>(
         // offload, skip the measurement ramp and restore the ordinary local
         // starting count before userspace ranges become the bottleneck.
         let requested = sched.take_worker_count_request().min(policy.max);
-        let batch_start = if observations.supplied && policy_start.elapsed() >= poll {
+        // Check the live readers as soon as setup and scanning allow it.
+        // Waiting for a measurement can miss the first short read groups.
+        let batch_start = if matches!(policy.state, State::Initial)
+            && policy_start.elapsed() >= poll
+            && gate.measurement_ready(active)
+        {
             sched.take_batch_start(active).min(policy.max)
         } else {
             0
@@ -1997,20 +2002,19 @@ pub fn run_with_interval<S: WorkSource>(
         // A proposed candidate is part of plan.connect, even if it wasn't
         // prepared. Check the tail before opening connections for it. A
         // rollback (Hold) always bypasses probe admission.
-        // After a strong measured doubling on slow local reads, leave one
-        // full window at the current rate to detect a plateau or slowdown.
-        // Recheck the remaining work while the new workers connect.
-        let required = if observations.strong_batch_gain
-            && active.checked_mul(STARTUP_STEP) == Some(policy.n)
-        {
-            activity_for_samples(policy.probe_base(), policy.n, sample, 1.0)
-        } else {
-            policy.probe_activity(
-                observations.last_rate,
-                sample,
-                immediate && gate.ready_through(policy.n),
-            )
-        };
+        let mut required = policy.probe_activity(
+            observations.last_rate,
+            sample,
+            immediate && gate.ready_through(policy.n),
+        );
+        if observations.strong_batch_gain && active.checked_mul(STARTUP_STEP) == Some(policy.n) {
+            // Leave a window at the current rate to detect a slowdown, plus
+            // two files per worker: one being read and one still available
+            // so the scheduler can report parallel work at the last poll.
+            let window = activity_for_samples(policy.probe_base(), policy.n, sample, 1.0);
+            let reserve = (policy.n as u64).saturating_mul(2 * FILE_CREDIT);
+            required = required.min(window.saturating_add(reserve));
+        }
         if policy.n != active
             && matches!(policy.state, State::Explore { .. })
             && !trace.enough_work_for(sched.as_ref(), policy.n, required)

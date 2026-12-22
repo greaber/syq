@@ -1129,26 +1129,16 @@ fn tail_gate_combines_bytes_file_credit_and_duration_requirement() {
 #[test]
 fn original_batch_readers_start_small_only_for_eligible_replacements() {
     let sched = Sched::new(64, 128);
-    let mut job = test_job(b"old", 4096);
-    job.dst_entry = Some(job.entry.to_entry());
-    let old = Item::File(sched.push_file(job));
-    let new = Item::File(sched.push_file(test_job(b"new", 4096)));
-    let mut compared = test_job(b"compare", 4096);
-    compared.dst_entry = Some(compared.entry.to_entry());
-    compared.compare_per_file = true;
-    let compared = Item::File(sched.push_file(compared));
-
-    assert!(!sched.start_with_one_file(&old));
+    assert!(!sched.start_with_one_file(true));
     sched.set_batch_start(32);
-    assert!(sched.start_with_one_file(&old));
-    assert!(!sched.start_with_one_file(&new));
-    assert!(!sched.start_with_one_file(&compared));
+    assert!(sched.start_with_one_file(true));
+    assert!(!sched.start_with_one_file(false));
     sched.set_batch_start(0);
-    assert!(!sched.start_with_one_file(&old));
+    assert!(!sched.start_with_one_file(true));
     sched.set_batch_start(32);
     sched.scan_done();
     sched.batch_read(|| sched.take_batch_start(1));
-    assert!(sched.start_with_one_file(&new));
+    assert!(sched.start_with_one_file(false));
 }
 
 #[test]

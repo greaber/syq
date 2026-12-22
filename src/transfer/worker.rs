@@ -92,6 +92,7 @@ pub(super) struct Worker {
     pub(super) cached_clone_staging: bool,
     pub(super) fast_batch_files: usize,
     pub(super) batch_budget: WorkBudget,
+    pub(super) first_batch: bool,
     pub(super) range_budget: Option<WorkBudget>,
     /// The round trips of the hashing configuration sent when the worker
     /// started, until both replies have been read (`settle_setup_latency`).
@@ -333,7 +334,6 @@ impl Worker {
     }
 
     pub(super) fn run_inner(&mut self) -> Result<()> {
-        let mut first_item = true;
         loop {
             if !self.gate.allowed(self.id) {
                 // A parked worker keeps no publication waiting, nor a range
@@ -384,9 +384,6 @@ impl Worker {
             };
             if matches!(item, Item::Exit) {
                 return Ok(());
-            }
-            if std::mem::take(&mut first_item) && self.sched.start_with_one_file(&item) {
-                self.batch_budget.start_with_one_file();
             }
             if self.job_access.is_none() {
                 self.job_access = self.sched.access_jobs();
@@ -1339,6 +1336,12 @@ impl Worker {
             let all = self.sched.jobs.lock().unwrap();
             batch.iter().map(|&i| all.snapshot(i)).collect()
         };
+        if std::mem::take(&mut self.first_batch) {
+            let replacing = jobs.first().is_some_and(|job| job.dst_entry.is_some());
+            if self.sched.start_with_one_file(replacing) {
+                self.batch_budget.start_with_one_file();
+            }
+        }
         self.benchmark.small_batches += 1;
         self.benchmark.max_batch_files = self.benchmark.max_batch_files.max(jobs.len() as u64);
         self.benchmark.max_batch_bytes = self

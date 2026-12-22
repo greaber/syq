@@ -508,7 +508,13 @@ fn shares_ssh_login(opts: &Opts, jobs: &crate::sched::Jobs, idx: usize) -> bool 
 }
 
 fn has_batch_replacement(jobs: &crate::sched::Jobs, from: usize) -> bool {
-    (from..jobs.len()).any(|idx| jobs.batch_replacement(idx))
+    (from..jobs.len()).any(|idx| {
+        !jobs[idx].inplace
+            && !jobs[idx].compare_per_file
+            && jobs
+                .destination(idx)
+                .is_some_and(|entry| entry.kind() == Kind::File)
+    })
 }
 
 pub struct Opts {
@@ -4094,6 +4100,7 @@ fn run_transfer(
                         cached_clone_staging: false,
                         fast_batch_files,
                         batch_budget: WorkBudget::default(),
+                        first_batch: true,
                         range_budget: None,
                         setup_latency: None,
                         comparison: Default::default(),
