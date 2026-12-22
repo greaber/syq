@@ -656,21 +656,19 @@ impl Discovery {
     /// be listed fails the copy here, before it starts; later pages arrive
     /// while the copy runs.
     pub(super) async fn start(
-        client: aws_sdk_s3::Client,
-        options: &super::super::Options,
-        args: &Args,
+        engine: &super::Engine,
         segments: Vec<Segment>,
         keys: Keys,
-        cancelled: Arc<AtomicBool>,
-        progress: Arc<Progress>,
     ) -> Result<Self> {
         ensure!(!segments.is_empty(), "no destination prefix to list");
         // `divides` says only whether these listings may rely on byte order.
+        let options = &engine.options;
         let bucket = options.bucket.as_str();
         let divides = listing::lists_in_byte_order(options.endpoint.as_deref(), bucket);
         if listing::lists_in_key_order(bucket) && !divides {
-            return Self::start_unordered(client, bucket, segments, keys, progress).await;
+            return Self::start_unordered(engine, bucket, segments, keys).await;
         }
+        let args = &engine.args;
         let decisions = Arc::new(Decisions::new(keys.len()));
         let listings = segments.len().min(LISTINGS);
         let listed = segments
@@ -697,7 +695,7 @@ impl Discovery {
             .collect();
         // These listings read pages one by one.
         let store = listing::S3 {
-            client,
+            client: engine.client.clone(),
             bucket: bucket.into(),
             divides,
         };
@@ -722,8 +720,8 @@ impl Discovery {
                 bucket: store.bucket.clone(),
                 divides,
             };
-            let (cancelled, stopped) = (cancelled.clone(), stopped.clone());
-            let progress = progress.clone();
+            let (cancelled, stopped) = (engine.cancelled.clone(), stopped.clone());
+            let progress = engine.progress.clone();
             let task = tokio::spawn(async move {
                 walk.rest(&store, &cancelled, &stopped, &progress, &sender)
                     .await;
@@ -746,11 +744,10 @@ impl Discovery {
     /// otherwise wait for, while the copy goes on: a key the listing has not
     /// decided by the time the copy reaches it gets a HEAD.
     async fn start_unordered(
-        client: aws_sdk_s3::Client,
+        engine: &super::Engine,
         bucket: &str,
         segments: Vec<Segment>,
         keys: Keys,
-        progress: Arc<Progress>,
     ) -> Result<Self> {
         let decisions = Arc::new(Decisions::new(keys.len()));
         let listed = segments
@@ -759,7 +756,7 @@ impl Discovery {
             .collect();
         let mut walk = Walk::new(segments, Arc::new(keys), decisions.clone());
         let store = listing::S3 {
-            client,
+            client: engine.client.clone(),
             bucket: bucket.into(),
             divides: false,
         };
@@ -796,11 +793,35 @@ impl Discovery {
         });
         let mut tasks = Vec::new();
         if more {
+            let progress = engine.progress.clone();
+            // On a direct upload the first checksum HEAD checks permissions
+            // for all the others. Racing it for the first connection can
+            // delay every check. When all the checks can start together
+            // they usually reach their keys before a page comes back.
+            let first_checks = (engine.options.route == super::Route::Upload
+                && engine.uses_provider_checksums()
+                && !engine.args.existing)
+                .then(|| {
+                    engine
+                        .first_checks
+                        .get_or_init(|| watch::channel(0).0)
+                        .subscribe()
+                });
             let task = tokio::spawn(async move {
-                if let Err(error) = walk.whole(&store, PAGES_BEFORE_COPY, BACKGROUND_KEYS).await {
-                    progress.warning(&format!(
-                        "S3 destination listing stopped; each destination key it did not reach is checked with its own request: {error:#}"
-                    ));
+                let useful = match first_checks {
+                    Some(mut first) => first
+                        .wait_for(|&n| n > 0)
+                        .await
+                        .is_ok_and(|n| *n < walk.keys.len()),
+                    None => true,
+                };
+                if useful {
+                    if let Err(error) = walk.whole(&store, PAGES_BEFORE_COPY, BACKGROUND_KEYS).await
+                    {
+                        progress.warning(&format!(
+                            "S3 destination listing stopped; each destination key it did not reach is checked with its own request: {error:#}"
+                        ));
+                    }
                 }
                 sender.send_replace(Reach {
                     decided: walk.decided,

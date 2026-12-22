@@ -209,6 +209,9 @@ pub(super) struct Engine {
     empty_destination: OnceLock<String>,
     /// And the planned keys the destination listing has reached.
     discovery: OnceLock<Discovery>,
+    /// Once the first LIST has given the planner its latency sample, tell
+    /// the optional listing how many upload checks can start together.
+    first_checks: OnceLock<tokio::sync::watch::Sender<usize>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     copy_tagging_unsupported: std::sync::atomic::AtomicBool,
@@ -506,6 +509,7 @@ impl Engine {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
+            first_checks: OnceLock::new(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
             content_md5: content_md5.into(),
@@ -610,6 +614,9 @@ impl Engine {
             let workers = self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
                 self.known(i, &plan[i].key)
             })?;
+            if let Some(start) = self.first_checks.get() {
+                start.send_replace(workers.limit().min(self.tuning.request_limit()));
+            }
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress.bytes_total.store(
                 plan.iter()
@@ -1417,16 +1424,7 @@ impl Engine {
         segments: Vec<discovery::Segment>,
         keys: discovery::Keys,
     ) -> Result<()> {
-        let discovery = Discovery::start(
-            self.client.clone(),
-            &self.options,
-            &self.args,
-            segments,
-            keys,
-            self.cancelled.clone(),
-            self.progress.clone(),
-        )
-        .await?;
+        let discovery = Discovery::start(self, segments, keys).await?;
         let _ = self.discovery.set(discovery);
         Ok(())
     }
@@ -5044,6 +5042,7 @@ mod tests {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
+            first_checks: OnceLock::new(),
             authorization: None,
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),

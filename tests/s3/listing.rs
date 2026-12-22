@@ -1589,3 +1589,49 @@ fn diff_streams_byte_order_across_pages_and_parallel_shards() {
     let out = incomplete.run(temp.path(), &args, true);
     assert_eq!(out.status.code(), Some(2), "{}", output_text(&out));
 }
+
+#[test]
+fn an_upload_skips_a_background_listing_that_cannot_help_the_first_checks() {
+    let temp = test_support::tempdir().unwrap();
+    let data = temp.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let names: Vec<_> = (0..64).map(|i| format!("data/item{i:02}")).collect();
+    for name in &names {
+        std::fs::write(temp.path().join(name), b"x").unwrap();
+    }
+    let keys: Vec<_> = names.iter().map(|name| (name.as_str(), "x")).collect();
+    let server = Bucket::start(&keys, Faults::default());
+    // Each key is present, so the file's metadata still needs a HEAD.
+    // Leave room for all 64 checks, then allow one at a time so that
+    // later checks can still learn from the background listing.
+    for (limits, expected) in [
+        ("s3-requests=64,s3-objects=64", 1),
+        ("s3-requests=1,s3-objects=1", 2),
+    ] {
+        let output = server.run(
+            temp.path(),
+            &[
+                "cp",
+                "--srcs-in",
+                "data",
+                "--to",
+                "s3://bucket",
+                "--into",
+                "data",
+                "--dry-run",
+                "--performance-tuning",
+                limits,
+            ],
+            false,
+        );
+        assert!(output.status.success(), "{}", output_text(&output));
+        let requests = server.take();
+        assert_eq!(lists(&requests).len(), expected, "{limits}: {requests:?}");
+        let mut heads: Vec<_> = requests
+            .iter()
+            .filter_map(|r| r.strip_prefix("HEAD "))
+            .collect();
+        heads.sort_unstable();
+        assert_eq!(heads, names);
+    }
+}
