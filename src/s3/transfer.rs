@@ -4341,7 +4341,10 @@ impl Engine {
         size: u64,
         retain: bool,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        // A move removes the source after copying. Keep its second,
+        // conditional GET so it can still catch a replacement.
         if !retain
+            || self.args.copy_policy.moving
             || size > INLINE_DOWNLOAD
             || self.args.dry_run
             || self.args.protects_existing_contents()

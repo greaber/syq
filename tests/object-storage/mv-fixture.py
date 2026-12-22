@@ -212,6 +212,19 @@ def connection(port):
     return ['--s3-endpoint', f'http://127.0.0.1:{port}', '--s3-region', 'us-east-1', '--s3-retries=1']
 
 
+def changed_during_comparison(s3):
+    key = 'moving/source'
+    OBJECTS[key] = b'first'
+    ON_GET[key] = (key, b'later')
+    target = Path(TEMP, 'target')
+    target.write_bytes(b'local')
+    os.utime(target, (10, 10))
+    run(['mv', '--from', 's3://bucket', *s3, '--src-non-dir', key, '--as', 'target'],
+        success=False)
+    assert OBJECTS[key] == b'later'
+    assert target.read_bytes() == b'local'
+
+
 def mv_case(s3):
     tree = Path(TEMP, 'outgoing')
     (tree / 'sub').mkdir(parents=True)
@@ -276,5 +289,5 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_EC2_METADATA_DISABLED='true', AWS_CONFIG_FILE=os.devnull,
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
-    {'mv': mv_case}[CASE](connection(server.server_port))
+    {'mv': mv_case, 'changed': changed_during_comparison}[CASE](connection(server.server_port))
     print(f'{CASE}: passed')

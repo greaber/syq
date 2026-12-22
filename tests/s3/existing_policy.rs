@@ -1338,5 +1338,6 @@ fn matching_file_times_still_require_the_requested_hash_comparison() {
     );
     assert!(output.status.success(), "{}", output_text(&output));
     assert_eq!(std::fs::read(local).unwrap(), b"stored");
+    assert_eq!(server.requests.load(Ordering::Relaxed), 3);
     assert!(server.gate.0.load(Ordering::Relaxed));
 }
