@@ -114,8 +114,9 @@ def finds(found, new):
     return "\n".join(lines)
 
 
-def reality(chosen, virtual, real, builds, best):
-    """Virtual against real seconds, and what the real copies cost."""
+def reality(chosen, virtual, real, builds, best, kernels):
+    """Virtual against real seconds, and what the real copies cost. `kernels`
+    names the virtual machine's version and this machine's."""
     headings = [*(["before", "after"] if len(builds) > 1 else ["this build"]), "best fixed count"]
     rows = [("", *(f"{heading}: virtual, real" for heading in headings))]
     costs = [("", *headings)]
@@ -141,7 +142,12 @@ def reality(chosen, virtual, real, builds, best):
     text = f"Seconds in virtual time and on this machine\n{table(rows)}\n\n"
     if ratios:
         text += (f"Real copies took {ratios[len(ratios) // 2]:.2f} times as long as virtual ones "
-                 f"in the middle, from {ratios[0]:.2f} to {ratios[-1]:.2f}.\n\n")
+                 f"in the middle, from {ratios[0]:.2f} to {ratios[-1]:.2f}.\n")
+        if len({kernel.split(".")[0] for kernel in kernels}) > 1:
+            text += (f"The virtual machine runs Linux {kernels[0]} and this one {kernels[1]}. "
+                     "Older versions ask a FUSE\nmount for a file's attributes again after "
+                     "writing it, so copies to a slow place take longer there.\n")
+        text += "\n"
     return (text + "What real copies cost: CPU seconds and peak memory, coordinator + receiver\n"
             + table(costs))
 

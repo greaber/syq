@@ -13,6 +13,7 @@ as it is. It is compared with the commit its branch started from.
 """
 import argparse
 import ast
+import os
 from pathlib import Path
 import random
 import sys
@@ -89,7 +90,8 @@ def real(options):
                + [(situation, best[situation.name], options.draws) for situation in both],
                "copies in real time")
     print(report.reality(chosen, virtual.results, actual.results,
-                         [build.name for build in automatic], best))
+                         [build.name for build in automatic], best,
+                         (machine.KERNEL, os.uname().release)))
 
 
 def search(options):
@@ -123,8 +125,8 @@ def main():
         if name == "compare":
             command.add_argument("--html", metavar="FILE", help="also write a page of charts")
         if name == "search":
-            command.add_argument("--rounds", type=int, default=4)
-            command.add_argument("--width", type=int, default=48, help="situations in each round")
+            command.add_argument("--rounds", type=int, default=5)
+            command.add_argument("--width", type=int, default=60, help="situations in each round")
             command.add_argument("--finds", type=int, default=5)
             command.add_argument("--seed", type=int, default=1)
     commands.add_parser("list").set_defaults(action=describe)

@@ -257,6 +257,11 @@ def _known():
         ("small-server", "Server with 8 threads", {"files": 4000, "request_ms": 5, "at_once": 8}),
         ("throttled", "Request limit", {"files": 4000, "requests_per_s": 800}),
         ("crowded", "Slows down when crowded", {"files": 4000, "crowd": [8, 0.35]}),
+        ("crowded-short", "Slows down sharply when crowded",
+         {"files": 2000, "request_ms": 15, "crowd": [16, 0.6]}),
+        # Long enough to settle, so that trying other counts again has a price.
+        ("crowded-long", "Slows down when crowded, long copy",
+         {"files": 9000, "request_ms": 40, "crowd": [16, 0.5]}),
         ("one-disk", "Single spinning disk", {"files": 2000, "request_ms": 8, "at_once": 1,
                                               "place": "disk"}),
         ("disk-writes", "Slow local disk, writing", {"files": 2000, "request_ms": 4,
@@ -271,6 +276,11 @@ def _known():
         # Storage that changes during the copy.
         ("pause", "Short pause", far | {"change": pause}),
         ("long-pause", "Long pause", far | {"change": pause | {"for_s": 5}}),
+        ("late-pause", "Pause during the first trial",
+         {"files": 8000, "request_ms": 43, "change": pause | {"at_s": 2.4}}),
+        ("opens-up", "Capacity grows during the copy",
+         {"files": 8000, "request_ms": 42, "at_once": 32,
+          "change": {"at_s": 4.5, "by": 4, "of": "capacity"}}),
         ("speeds-up", "Capacity comes back",
          {"files": 5000, "requests_per_s": 2000,
           "change": {"at_s": 0, "by": 0.15, "for_s": 5, "of": "capacity"}}),
@@ -351,7 +361,15 @@ def _change(rng):
 
 
 def draw(rng):
-    """A random situation. Most dials stay calm."""
+    """A random situation, long enough for tuning to matter."""
+    while True:
+        dials = _draw(rng)
+        if rough_seconds(dials) > 1:
+            return dials
+
+
+def _draw(rng):
+    """Most dials stay calm."""
     dials = {dial: _between(rng, *RANGES[dial]) for dial in ("files", "request_ms")}
     if rng.random() < 0.4:
         dials["file_kb"] = _between(rng, *RANGES["file_kb"])
