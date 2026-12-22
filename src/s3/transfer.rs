@@ -639,9 +639,11 @@ impl Engine {
                 source.key.as_str().into()
             })
             .await?;
-            let workers = self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
-                self.known(i, &plan[i].key)
-            })?;
+            let (workers, whole) = self.plan_batch(
+                plan.iter().map(|s| s.meta.len),
+                |i| self.known(i, &plan[i].key),
+                true,
+            )?;
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             // Only multipart sources can retain a file. Count them while
             // totaling bytes so small neighbors need no reserved slots.
@@ -693,12 +695,28 @@ impl Engine {
                 })
                 .await?;
                 let prepared = std::mem::take(&mut *prepared.lock().await);
+                let sizes = || {
+                    prepared.iter().map(|(_, _, _, _, work)| match work {
+                        UploadPreparation::Ready(work) => work.size,
+                        UploadPreparation::Finished(outcome) => outcome.record_bytes().unwrap_or(0),
+                    })
+                };
+                let mut early = None;
                 let authorized = async {
                     self.authorize_uploads(prepared.iter().map(|(_, _, _, _, work)| work))
                         .await?;
-                    self.prepare_pruning(&prune).await?;
+                    let deletes = self.prepare_pruning(&prune).await?;
                     self.finish_authorization().await?;
                     if self.args.copy_policy.prune_before {
+                        if let Some(requested) = whole {
+                            // A signed DELETE can leave its connection in the
+                            // pool. Check the prepared batch now, leaving room
+                            // for every deletion. Don't reject it after pruning.
+                            let (workers, _) = self.plan_batch(sizes(), |_| Some(Listed::Unknown), true)?;
+                            let capacity = super::tuning::before_deletions(0, deletes)?;
+                            anyhow::ensure!(requested <= capacity, "s3-objects exceeds the available small-upload capacity before pruning ({capacity}); lower it or increase the open-file limit");
+                            early = Some(workers);
+                        }
                         self.prune(std::mem::take(&mut prune), None).await?;
                     }
                     Ok::<_, anyhow::Error>(())
@@ -712,11 +730,10 @@ impl Engine {
                     }
                     return Err(error);
                 }
-                let workers =
-                    self.object_workers(prepared.iter().map(|(_, _, _, _, work)| match work {
-                        UploadPreparation::Ready(work) => work.size,
-                        UploadPreparation::Finished(outcome) => outcome.record_bytes().unwrap_or(0),
-                    }))?;
+                let workers = match early {
+                    Some(workers) => workers,
+                    None => self.object_workers(sizes())?,
+                };
                 parallel(prepared, workers, |(key, label, kind, expected, work)| {
                     let engine = self.clone();
                     async move {

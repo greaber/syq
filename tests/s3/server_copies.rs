@@ -84,6 +84,19 @@ pub(super) fn serve(
             format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>stored/object</Key><Size>{}</Size></Contents></ListBucketResult>", OBJECT.len()).as_bytes(),
             false,
         ),
+        "GET" if case == "from-server-prune" && query.contains("list-type=2") => {
+            let count = if directory.join("many").exists() { 192 } else { 1 };
+            let mut list = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+            for n in 0..count {
+                list.push_str(&format!("<Contents><Key>backup/extra{n}</Key><Size>1</Size></Contents>"));
+            }
+            list.push_str("</ListBucketResult>");
+            reply(socket, 200, &[], list.as_bytes(), false);
+        }
+        "DELETE" if case == "from-server-prune" => {
+            assert!(path.starts_with("/bucket/backup/extra"));
+            reply(socket, 204, &[], b"", false);
+        }
         "GET" if query.contains("list-type=2") => reply(
             socket,
             200,
@@ -232,12 +245,93 @@ fn a_separately_authorized_upload_can_fit_the_whole_small_batch() {
 }
 
 #[test]
-fn a_separately_authorized_upload_keeps_its_small_file_limit_before_pruning() {
-    let lab = Lab::start("ok");
+fn a_separately_authorized_upload_can_fit_the_whole_small_batch_before_pruning() {
+    let lab = Lab::start("prune");
+    let large = vec![b'x'; 1 << 20];
+    std::fs::write(lab.path("server-home/dataset/large"), &large).unwrap();
+    let tuning = [
+        "--performance-tuning",
+        "s3-objects=257,s3-requests=257",
+        "--prune-before",
+    ];
+    let output = lab.run(&[UPLOAD, &tuning].concat());
+    assert!(output.status.success(), "{}", output_text(&output));
+    let requests = lab.requests();
+    let writes = requests
+        .lines()
+        .filter(|line| line.starts_with("PUT ") || line.starts_with("DELETE "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writes.first(),
+        Some(&"DELETE /bucket/backup/extra0"),
+        "{requests}"
+    );
+    assert!(
+        writes[1..].iter().all(|l| l.starts_with("PUT ")),
+        "{requests}"
+    );
+    assert_eq!(
+        std::fs::read(lab.path("stored-by-fixture/large")).unwrap(),
+        large
+    );
+}
+
+#[test]
+fn a_separately_authorized_upload_leaves_room_for_the_deletions_connections() {
+    let lab = Lab::start("prune");
+    std::fs::write(lab.path("stored-by-fixture/many"), "").unwrap();
     std::fs::File::create(lab.path("server-home/dataset/large"))
         .unwrap()
         .set_len(1 << 20)
         .unwrap();
+    let mut command = lab.command(Path::new(env!("CARGO_BIN_EXE_syq")));
+    command.args(UPLOAD).args([
+        "--performance-tuning",
+        "s3-objects=257,s3-requests=257",
+        "--prune-before",
+    ]);
+    // 1,200 descriptors allow the 257 workers and the usual headroom,
+    // but not the 192 connections that can stay open after deletion.
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        command.pre_exec(|| {
+            let limits = libc::rlimit {
+                rlim_cur: 1200,
+                rlim_max: 1200,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.capture_output().unwrap();
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("capacity before pruning"), "{text}");
+    let requests = lab.requests();
+    assert!(
+        requests.lines().any(|line| line.starts_with("GET ")),
+        "{requests}"
+    );
+    assert!(
+        requests
+            .lines()
+            .all(|line| line.starts_with("GET ") || line.starts_with("HEAD ")),
+        "{requests}"
+    );
+}
+
+#[test]
+fn a_separately_authorized_upload_keeps_its_small_file_limit_before_pruning() {
+    let lab = Lab::start("prune");
+    // Together with the two small files, this exceeds the whole-plan limit.
+    for n in 0..256 {
+        std::fs::File::create(lab.path(&format!("server-home/dataset/large{n}")))
+            .unwrap()
+            .set_len(1 << 20)
+            .unwrap();
+    }
     let tuning = [
         "--performance-tuning",
         "s3-objects=257,s3-requests=257",

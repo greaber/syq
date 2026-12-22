@@ -190,6 +190,19 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
     ) -> Result<Concurrency> {
+        let allow_whole = self.authorization.is_none() || !self.args.copy_policy.prune_before;
+        self.plan_batch(sizes, listed, allow_whole).map(|p| p.0)
+    }
+
+    /// The fixed count, if any, that depends on the whole plan fitting.
+    /// A signed upload needs that count to check room for deletion sockets
+    /// after preparation and before deleting anything.
+    pub(super) fn plan_batch(
+        &self,
+        sizes: impl Iterator<Item = u64>,
+        listed: impl Fn(usize) -> Option<Listed>,
+        allow_whole: bool,
+    ) -> Result<(Concurrency, Option<usize>)> {
         let mut count = 0u64;
         let mut bytes = 0u64;
         let mut largest = 0u64;
@@ -230,11 +243,14 @@ impl Engine {
             bytes = bytes.saturating_add(size);
         }
         if count == 0 {
-            return Ok(Concurrency {
-                objects: 1,
-                ready: usize::MAX,
-                requests: None,
-            });
+            return Ok((
+                Concurrency {
+                    objects: 1,
+                    ready: usize::MAX,
+                    requests: None,
+                },
+                None,
+            ));
         }
         let average = bytes / count;
         let tiny = average < 1024 * 1024;
@@ -287,13 +303,11 @@ impl Engine {
         } else {
             256
         };
+        let mut whole = None;
         if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
             // If the whole batch fits (one byte for an empty file), only
             // descriptors and the task ceiling can limit the fixed count.
-            // Signed uploads recheck descriptors after preparation. Keep
-            // the old bound when pruning would precede that recheck.
-            let fits = (self.authorization.is_none() || !self.args.copy_policy.prune_before)
-                && bytes.saturating_add(empty) <= budget;
+            let fits = allow_whole && bytes.saturating_add(empty) <= budget;
             let capacity = if fits {
                 tuning::small_object_capacity(0)?
             } else {
@@ -302,6 +316,7 @@ impl Engine {
             if requested > capacity {
                 bail!("s3-objects exceeds the available small-upload capacity ({capacity}); lower it or increase the open-file limit");
             }
+            whole = Some(requested);
         }
         // Count whole chunks, including a short last one. A streamed file
         // uses no buffer here, but the other files in its batch still do.
@@ -365,7 +380,7 @@ impl Engine {
                 .then(|| self.tuning.requests.clone()),
         };
         self.tuning.report(concurrency.limit());
-        Ok(concurrency)
+        Ok((concurrency, whole))
     }
 
     /// Requests in flight when a batch starts, and whether they grow from

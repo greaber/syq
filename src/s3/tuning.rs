@@ -1284,10 +1284,17 @@ fn small_capacity(soft: u64, open: usize, largest: u64) -> usize {
     descriptors.min(payloads).min(4096) as usize
 }
 pub(super) fn small_object_capacity(largest: u64) -> anyhow::Result<usize> {
+    before_deletions(largest, 0)
+}
+pub(super) fn before_deletions(largest: u64, reserve: usize) -> anyhow::Result<usize> {
     use anyhow::Context;
     let limits = crate::fsops::nofile_limits().context("read S3 descriptor limit")?;
     let open = crate::fsops::current_open_descriptor_count(limits.rlim_cur)?;
-    let capacity = small_capacity(limits.rlim_cur as u64, open, largest);
+    let capacity = small_capacity(
+        limits.rlim_cur as u64,
+        open.saturating_add(reserve),
+        largest,
+    );
     anyhow::ensure!(capacity > 0, "insufficient file descriptors for S3 objects; raise the open-file limit or reduce source selectors");
     Ok(capacity)
 }
