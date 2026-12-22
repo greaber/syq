@@ -118,10 +118,14 @@ pub(super) fn file(
         comparison,
     ) {
         Some(batch::Mode::BatchMd5) => {
-            if let Some(plan) =
-                batch::for_file(file, size, part_size, part_checksums == Algorithm::Md5)
-            {
+            let need_md5 = part_checksums == Algorithm::Md5;
+            if let Some(plan) = batch::for_file(file, size, part_size, need_md5) {
                 return batch::hash(size, part_size, plan, comparison.is_some(), open);
+            }
+            if !need_md5 {
+                // Too few groups can leave a cold comparison on the
+                // ordinary BLAKE3 reader. Keep its read-ahead hint.
+                return batch::sequential(file, read);
             }
         }
         Some(batch::Mode::Sequential) => return batch::sequential(file, read),
