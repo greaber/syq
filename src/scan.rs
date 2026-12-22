@@ -263,10 +263,17 @@ struct Scan {
 
 /// What a scan has yet to do.
 enum Work {
-    Directory(Arc<Directory>),
+    /// A directory, and whether the reader knows that it is wanted.
+    Directory(Arc<Directory>, bool),
     /// What is left of a large directory.
     Rest(Box<Wide>),
 }
+
+/// A scan says which directories it takes later once the reader does not know
+/// that of the nearest `NEAR`, and then of `FAR`, so that threads have a while
+/// to read them.
+const NEAR: usize = 256;
+const FAR: usize = FIRST_BATCH;
 
 /// The events of a scan on their way to its consumer.
 struct Events {
@@ -297,12 +304,12 @@ impl Events {
     }
 
     /// Push what a directory holds in byte order, ignored paths included, and
-    /// add the directories in it to `below`.
+    /// give the directories in it to `below`.
     fn push_listed(
         &mut self,
         entries: Vec<Vec<Found>>,
         left_out: Vec<PathBytes>,
-        below: &mut Vec<Arc<Directory>>,
+        mut below: impl FnMut(Arc<Directory>),
     ) -> Result<(), Gone> {
         let mut left_out = left_out.into_iter().peekable();
         for found in entries.into_iter().flatten() {
@@ -315,7 +322,7 @@ impl Events {
             }
             self.push(match found {
                 Ok((entry, directory)) => {
-                    below.extend(directory);
+                    directory.into_iter().for_each(&mut below);
                     ScanEvent::Entry(entry)
                 }
                 Err((path, error)) => ScanEvent::Warning(ScanWarning {
@@ -360,24 +367,44 @@ impl Scan {
         let mut reader = Reader::for_scan(self.reading, self.batches);
         let starts = self.starts.into_iter();
         let mut pending: Vec<_> = starts
-            .map(|(path, seen)| Work::Directory(reader.start(&path, seen)))
+            .map(|(path, seen)| Work::Directory(reader.start(&path, seen), true))
             .collect();
         pending.reverse();
         while !pending.is_empty() {
             let mut next = pending.split_off(pending.len().saturating_sub(together));
             next.reverse();
-            if self.batches == Batching::Normal {
-                for work in &mut next {
-                    match work {
-                        Work::Directory(directory) => reader.hurry(directory),
-                        Work::Rest(wide) => reader.begin_part(wide),
+            let (mut soon, mut later) = (Vec::new(), Vec::new());
+            for work in &mut next {
+                match work {
+                    Work::Directory(directory, _) => soon.push(directory.clone()),
+                    Work::Rest(wide) if self.batches == Batching::Normal => {
+                        reader.begin_part(wide);
+                    }
+                    Work::Rest(_) => {}
+                }
+            }
+            // Until the rest of a large directory is done, more of what is in
+            // it comes first.
+            let unknown = |work: &Work| matches!(work, Work::Directory(_, false));
+            if soon.len() == next.len() && pending.iter().rev().take(NEAR).any(unknown) {
+                for work in pending.iter_mut().rev().take(FAR) {
+                    if let Work::Directory(directory, known @ false) = work {
+                        *known = true;
+                        later.push(directory.clone());
                     }
                 }
+            }
+            if self.batches == Batching::Normal {
+                reader.expect(soon, later);
+            } else {
+                // Hold no more than there is room for.
+                soon.append(&mut later);
+                reader.expect(Vec::new(), soon);
             }
             let (mut below, mut rest) = (Vec::new(), Vec::new());
             for work in next {
                 let (directory, mut contents, mut wide) = match work {
-                    Work::Directory(directory) => {
+                    Work::Directory(directory, _) => {
                         let contents = reader.take(&directory);
                         (directory, Some(contents), None)
                     }
@@ -396,7 +423,11 @@ impl Scan {
                         left_out,
                     }) => {
                         *ignored_count += ignored;
-                        events.push_listed(entries, left_out, &mut below)?;
+                        // Those in a part wait for their turn (`expect`).
+                        let known = wide.is_none();
+                        events.push_listed(entries, left_out, |directory| {
+                            below.push(Work::Directory(directory, known));
+                        })?;
                     }
                     Some(Contents::Failed(error)) => {
                         let path = reader.path(&directory);
@@ -412,7 +443,7 @@ impl Scan {
             }
             // What is left of large directories comes first, so that few of
             // their names wait at once.
-            pending.extend(below.into_iter().rev().map(Work::Directory));
+            pending.extend(below.into_iter().rev());
             pending.extend(rest.into_iter().rev());
         }
         events.send()
@@ -1246,7 +1277,7 @@ mod tests {
                 size: usize::MAX,
             };
             let mut children = Vec::new();
-            let pushed = events.push_listed(entries, left_out, &mut children);
+            let pushed = events.push_listed(entries, left_out, |child| children.push(child));
             assert!(pushed.is_ok() && children.is_empty());
             let labels: Vec<_> = events
                 .chunk

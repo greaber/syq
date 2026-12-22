@@ -397,6 +397,8 @@ impl Reading {
 /// Names in one directory that several threads may inspect.
 struct Open {
     directory: Arc<Directory>,
+    /// These are a part of the names in a large directory.
+    part: bool,
     path: PathBytes,
     file: Arc<File>,
     names: Vec<RootDirectoryEntry>,
@@ -486,6 +488,8 @@ struct Ahead {
     /// everything itself from the start.
     alone: AtomicBool,
     walks_alone: bool,
+    /// The walk says when to read what is in a part (`Reader::expect`).
+    told: bool,
     /// How many nanoseconds looking a name up took lately, and a whole job.
     pace: AtomicU64,
     job_pace: AtomicU64,
@@ -604,6 +608,7 @@ impl Reader {
             arrived: Condvar::new(),
             alone: AtomicBool::new(most_threads == 0),
             walks_alone,
+            told: extent.whole == extent.part,
             pace: AtomicU64::new(0),
             job_pace: AtomicU64::new(0),
         };
@@ -627,16 +632,37 @@ impl Reader {
         self.ahead.reading.path(directory)
     }
 
-    /// Have threads read a directory before any other that they have not
-    /// begun, since the walk takes it next.
-    pub fn hurry(&self, directory: &Arc<Directory>) {
+    /// Say what a scan takes next, since it takes the parts of a large
+    /// directory in an order of its own. Threads read `soon` before all else
+    /// and whatever is held, and `later` if there is room.
+    pub fn expect(&self, soon: Vec<Arc<Directory>>, later: Vec<Arc<Directory>>) {
         let mut state = self.ahead.lock();
-        if state.wanted.contains(directory.place.as_slice()) {
-            state.soon.push_back(directory.clone());
-            let called = state.call(1);
-            drop(state);
-            self.ahead.notify(called);
+        if state.most_threads == 0 {
+            return;
         }
+        let unread = |state: &State, directory: &Directory| {
+            let place = directory.place.as_slice();
+            !state.read.contains_key(place)
+        };
+        for directory in soon {
+            if unread(&state, &directory) {
+                state.want([directory.clone()]);
+                state.soon.push_back(directory);
+            }
+        }
+        for directory in later {
+            if unread(&state, &directory) {
+                state.want([directory]);
+            }
+        }
+        let room = if state.free() >= self.ahead.extent.held / 2 {
+            state.room()
+        } else {
+            state.soon.len()
+        };
+        let called = state.call(self.ahead.worthwhile(room));
+        drop(state);
+        self.ahead.notify(called);
     }
 
     /// The contents of a directory. The walk takes each once, mostly in the
@@ -684,7 +710,7 @@ impl Reader {
         let start = reading.start(0, b"", reading.root.metadata(&path).unwrap());
         let file = reading.open(&start).unwrap();
         let names = reading.sift(b"", names);
-        let Done::Contents(_, contents, _) = self.ahead.share_out(start, file, names) else {
+        let Done::Contents(_, contents, _) = self.ahead.share_out(start, false, file, names) else {
             panic!("the names are shared with threads");
         };
         contents
@@ -721,7 +747,7 @@ impl Reader {
             match self.with_descriptors(|_| ahead.reading.open(&directory)) {
                 Ok(file) => {
                     ahead.lock().begin(&directory);
-                    self.settle(ahead.share_out(directory, file, names));
+                    self.settle(ahead.share_out(directory, true, file, names));
                     Next::Underway
                 }
                 Err(error) => {
@@ -749,7 +775,7 @@ impl Reader {
                         let ample = self.ahead.extent.held / 2;
                         let ample = before < ample && state.free() >= ample;
                         let room = if ample { state.room() } else { 0 };
-                        let called = state.call(room);
+                        let called = state.call(self.ahead.worthwhile(room));
                         drop(state);
                         self.ahead.notify(called);
                         return contents;
@@ -977,6 +1003,14 @@ impl Ahead {
         }
     }
 
+    /// How many threads it takes to read so many directories, going by how
+    /// long jobs took lately. Waking a thread or starting it takes a while.
+    fn worthwhile(&self, jobs: usize) -> usize {
+        let time = (jobs as u64).saturating_mul(self.job_pace.load(Relaxed));
+        let threads = time / SHARE.as_nanos() as u64;
+        jobs.min(usize::try_from(threads).unwrap_or(usize::MAX))
+    }
+
     fn notify(&self, called: usize) {
         for _ in 0..called {
             self.work.notify_one();
@@ -1046,15 +1080,11 @@ impl Ahead {
             }
         }
         let job = next(&mut state);
-        // How many jobs there are, and threads they would keep busy.
-        let demand = |state: &State| {
-            let jobs = state.shares.len() + state.room();
-            let time = jobs as u64 * self.job_pace.load(Relaxed);
-            let worth = time / SHARE.as_nanos() as u64;
-            (jobs, usize::try_from(worth).unwrap_or(usize::MAX))
-        };
-        let (mut jobs, mut worth) = demand(&state);
-        if start && jobs.min(worth) > 0 {
+        // How many threads the jobs that there are would keep busy. Names are
+        // divided so that each share does.
+        let demand = |state: &State| state.shares.len() + self.worthwhile(state.room());
+        let mut jobs = demand(&state);
+        if start && jobs > 0 {
             if let Some(enough) = state.unasked.take() {
                 // Counting them can take longer than reading a small tree, so
                 // do it only now that threads would start. There are none yet
@@ -1068,20 +1098,20 @@ impl Ahead {
                 if free < 200 {
                     self.end_threads(&mut state);
                 }
-                (jobs, worth) = demand(&state);
+                jobs = demand(&state);
             }
         }
         let called = state.call(jobs);
         let missing = state.most_threads.saturating_sub(state.threads);
         let started = if start {
-            (jobs - called).min(missing).min(worth)
+            (jobs - called).min(missing)
         } else {
             0
         };
         state.threads += started;
         // Asking can take as long as reading a directory, so do it only when
         // there is work for more threads. The next to come here starts them.
-        let ask = start && state.may_be_network && jobs.min(worth) > called + started;
+        let ask = start && state.may_be_network && jobs > called + started;
         state.may_be_network &= !ask;
         drop(state);
         if arrived {
@@ -1165,7 +1195,7 @@ impl Ahead {
         if listing.is_finished() && listing.count() <= most {
             let names = sorted_directory_entries(root.finish_listing(listing)?);
             let names = self.reading.sift(&path, names);
-            return Ok(self.share_out(directory, file, names));
+            return Ok(self.share_out(directory, false, file, names));
         }
         let wide = Box::new(Wide {
             directory: directory.clone(),
@@ -1181,12 +1211,19 @@ impl Ahead {
         ))
     }
 
-    /// Divide `names` in `directory` between threads, or inspect them here
-    /// when that takes less time.
-    fn share_out(&self, directory: Arc<Directory>, file: Arc<File>, names: Names) -> Done {
+    /// Divide `names` in `directory`, all or a `part`, between threads, or
+    /// inspect them here when that takes less time.
+    fn share_out(
+        &self,
+        directory: Arc<Directory>,
+        part: bool,
+        file: Arc<File>,
+        names: Names,
+    ) -> Done {
         let open = Open {
             path: self.reading.path(&directory),
             directory,
+            part,
             file,
             names: names.kept,
             ignored: names.ignored,
@@ -1312,9 +1349,13 @@ impl Ahead {
             ignored,
             left_out,
         };
+        let parent = (!directories.is_empty()).then(|| open.file.clone());
+        if open.part && self.told {
+            directories.clear();
+        }
         let below = Below {
-            parent: (!directories.is_empty()).then(|| open.file.clone()),
             directories,
+            parent,
         };
         Done::Contents(open.directory.clone(), contents, below)
     }
@@ -1724,8 +1765,9 @@ mod tests {
         // The walk can still ask for what it takes next.
         let asked = state.wanted.first().unwrap().0.clone();
         drop(state);
-        reader.hurry(&asked);
-        reader.hurry(&directories[0]);
+        // For what takes no time, it would not wake a thread.
+        reader.ahead.job_pace.store(1 << 40, Relaxed);
+        reader.expect(vec![directories[0].clone(), asked.clone()], Vec::new());
         let state = once_idle(&reader);
         assert!(state.read.contains_key(asked.place.as_slice()) && state.soon.is_empty());
         assert_eq!(state.read.len(), before + 1);
@@ -1844,7 +1886,7 @@ mod tests {
             let names = names.iter().map(|name| name.clone().into_bytes());
             let names = names.map(|name| RootDirectoryEntry::from_name(name, None));
             let names = reading.sift(b"d", names.collect());
-            let done = reader.ahead.share_out(start, file, names);
+            let done = reader.ahead.share_out(start, false, file, names);
             let Done::Contents(_, contents, below) = done else {
                 panic!("no thread is there to help");
             };
@@ -1977,6 +2019,61 @@ mod tests {
         }
     }
 
+    /// A scan takes the last part of a large directory first once it is done
+    /// with the names, so it says itself when threads are to read which.
+    #[test]
+    fn what_is_in_a_part_waits_until_the_scan_expects_it() {
+        let directory = crate::test_support::tempdir().unwrap();
+        for index in 0..2 * PART {
+            fs::create_dir(directory.path().join(format!("{index:04}"))).unwrap();
+        }
+        for told in [true, false] {
+            let reading = reading(directory.path());
+            let mut reader = if told {
+                Reader::for_scan(reading, Batching::Normal)
+            } else {
+                Reader::new(reading)
+            };
+            // There is no thread to read them.
+            reader.patience = Duration::MAX;
+            let start = reader.start_at("");
+            let Contents::Wide(mut wide) = reader.take(&start) else {
+                assert!(!told);
+                continue;
+            };
+            let mut found = Vec::new();
+            for part in 1..=2 {
+                let Some(Contents::Listed { entries, .. }) = reader.take_part(&mut wide) else {
+                    panic!("the part was not read");
+                };
+                found.extend(below(all(entries)));
+                let wanted = reader.ahead.lock().wanted.len();
+                assert_eq!(wanted, if told { 0 } else { part * PART });
+            }
+            assert!(wide.is_done());
+            let [first, last, other] = [0, 2 * PART - 1, PART].map(|index| found[index].clone());
+            // What the walk has read is not read again.
+            assert!(reader.entries(&found[5]).is_empty());
+            reader.ahead.lock().begin(&found[6]);
+            reader.expect(
+                vec![last.clone(), first.clone(), found[6].clone()],
+                vec![other.clone(), found[6].clone()],
+            );
+            let mut state = reader.ahead.lock();
+            assert!(!state.wanted.contains(found[6].place.as_slice()));
+            for expected in [last, first] {
+                let Some(Job::Read(next, false)) = state.next() else {
+                    panic!("there is nothing to read");
+                };
+                assert!(Arc::ptr_eq(&next, &expected));
+            }
+            if told {
+                assert_eq!(state.wanted.len(), 1);
+                assert!(state.wanted.contains(other.place.as_slice()));
+            }
+        }
+    }
+
     #[test]
     fn a_directory_the_walk_takes_itself_is_no_longer_asked_for() {
         let directory = crate::test_support::tempdir().unwrap();
@@ -1987,7 +2084,7 @@ mod tests {
         let mut reader = reader(reading(directory.path()), 2, Duration::MAX);
         let start = reader.start_at("");
         let found = below(reader.entries(&start));
-        found.iter().for_each(|directory| reader.hurry(directory));
+        reader.expect(found.clone(), Vec::new());
         assert_eq!(reader.ahead.lock().soon.len(), 2);
         assert!(reader.entries(&found[0]).is_empty());
         let mut state = reader.ahead.lock();
