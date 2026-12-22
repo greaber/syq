@@ -580,6 +580,14 @@ impl Jobs {
         self.destinations[idx].as_deref()
     }
 
+    pub fn batch_replacement(&self, idx: usize) -> bool {
+        !self[idx].inplace
+            && !self[idx].compare_per_file
+            && self
+                .destination(idx)
+                .is_some_and(|entry| entry.kind() == Kind::File)
+    }
+
     pub fn set_destination(&mut self, idx: usize, entry: Entry) {
         // A name still counts toward the file it was planned to replace.
         if self.destinations[idx]
@@ -1563,6 +1571,14 @@ impl Sched {
 
     pub fn slow_batch_reads(&self) -> bool {
         self.slow_batch_reads.get().is_some()
+    }
+
+    /// A local read submits the whole group synchronously. Get the first
+    /// replacement back before committing to a full group on unknown storage.
+    pub fn start_with_one_file(&self, item: &Item) -> bool {
+        self.slow_batch_reads()
+            || (self.batch_start.load(Relaxed) != 0
+                && matches!(item, Item::File(idx) if self.jobs.lock().unwrap().batch_replacement(*idx)))
     }
 
     pub fn initial_batch(&self, started: Instant) -> bool {

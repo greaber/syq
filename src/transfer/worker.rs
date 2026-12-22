@@ -385,7 +385,7 @@ impl Worker {
             if matches!(item, Item::Exit) {
                 return Ok(());
             }
-            if std::mem::take(&mut first_item) && self.sched.slow_batch_reads() {
+            if std::mem::take(&mut first_item) && self.sched.start_with_one_file(&item) {
                 self.batch_budget.start_with_one_file();
             }
             if self.job_access.is_none() {

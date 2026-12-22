@@ -138,6 +138,10 @@ pub trait WorkSource: Send + Sync {
     fn take_batch_start(&self, _active: usize) -> usize {
         0
     }
+    /// Whether automatic local replacements were still reading at startup.
+    fn slow_batch_reads(&self) -> bool {
+        false
+    }
     fn needs_worker_capacity(&self) -> bool;
     fn abort(&self);
 }
@@ -197,7 +201,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 16;
+pub const POLICY_VERSION: u32 = 17;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -878,8 +882,11 @@ impl Policy {
 
     /// After startup, accelerate only after a measured doubling.
     fn strong_ssh_gain(&self, score: f64) -> bool {
-        self.ssh_discovery
-            && self.startup_doubling
+        self.ssh_discovery && self.strong_doubling(score)
+    }
+
+    fn strong_doubling(&self, score: f64) -> bool {
+        self.startup_doubling
             && matches!(self.state,
                 State::Explore { from, base, direction: Direction::Up, .. }
                     if from.checked_mul(STARTUP_STEP) == Some(self.active)
@@ -1776,6 +1783,7 @@ struct Observations {
     last: (u64, u64),
     supplied: bool,
     last_rate: Option<f64>,
+    strong_batch_gain: bool,
     evidence: evidence::Evidence,
 }
 
@@ -1788,6 +1796,7 @@ impl Observations {
             supplied: gate.measurement_ready(active)
                 && sched.tuning_work(active, 0, FILE_CREDIT).parallel,
             last_rate: None,
+            strong_batch_gain: false,
             evidence: Default::default(),
         }
     }
@@ -1988,11 +1997,20 @@ pub fn run_with_interval<S: WorkSource>(
         // A proposed candidate is part of plan.connect, even if it wasn't
         // prepared. Check the tail before opening connections for it. A
         // rollback (Hold) always bypasses probe admission.
-        let required = policy.probe_activity(
-            observations.last_rate,
-            sample,
-            immediate && gate.ready_through(policy.n),
-        );
+        // After a strong measured doubling on slow local reads, leave one
+        // full window at the current rate to detect a plateau or slowdown.
+        // Recheck the remaining work while the new workers connect.
+        let required = if observations.strong_batch_gain
+            && active.checked_mul(STARTUP_STEP) == Some(policy.n)
+        {
+            activity_for_samples(policy.probe_base(), policy.n, sample, 1.0)
+        } else {
+            policy.probe_activity(
+                observations.last_rate,
+                sample,
+                immediate && gate.ready_through(policy.n),
+            )
+        };
         if policy.n != active
             && matches!(policy.state, State::Explore { .. })
             && !trace.enough_work_for(sched.as_ref(), policy.n, required)
@@ -2103,6 +2121,8 @@ pub fn run_with_interval<S: WorkSource>(
             sample,
         ) {
             if active == policy.n {
+                observations.strong_batch_gain =
+                    sched.slow_batch_reads() && policy.strong_doubling(score.rate);
                 short_ssh_probe = policy.ssh_discovery
                     && matches!(policy.state, State::Initial)
                     && score.seconds < sample.as_secs_f64();
@@ -2140,6 +2160,7 @@ pub fn run_with_interval<S: WorkSource>(
                     ..
                 }
             ) {
+                observations.strong_batch_gain = false;
                 trace.refresh_baseline_with_congestion(&mut policy, score.rate, congestion);
             }
         }

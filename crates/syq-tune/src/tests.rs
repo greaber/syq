@@ -304,6 +304,23 @@ fn remaining_work_requirement_scales_with_rate_not_worker_count() {
 }
 
 #[test]
+fn a_strong_local_gain_requires_a_measured_doubling() {
+    let mut policy = Policy::new(32, MIN, 128).with_transport(TransportProfile::Local);
+    assert!(!policy.strong_doubling(200.0));
+    measure(&mut policy, 100.0);
+    assert!(!policy.strong_doubling(149.0));
+    assert!(policy.strong_doubling(150.0));
+    measure(&mut policy, 150.0);
+    assert!(!policy.strong_doubling(200.0));
+    assert!(policy.strong_doubling(225.0));
+
+    for mut bounded in [Policy::new(32, MIN, 48), Policy::refine(32, MIN, 128)] {
+        measure(&mut bounded, 100.0);
+        assert!(!bounded.strong_doubling(200.0));
+    }
+}
+
+#[test]
 fn faster_ssh_growth_requires_a_strong_gain_on_a_full_doubling() {
     let mut policy = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
     assert!(!policy.strong_ssh_gain(100.0));

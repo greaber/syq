@@ -54,6 +54,10 @@ impl WorkSource for Sched {
         Sched::take_batch_start(self, active)
     }
 
+    fn slow_batch_reads(&self) -> bool {
+        Sched::slow_batch_reads(self)
+    }
+
     fn needs_worker_capacity(&self) -> bool {
         Sched::needs_worker_capacity(self)
     }
@@ -248,6 +252,67 @@ mod integration_tests {
         });
         assert_eq!(policy.history, [1, 6]);
         assert_eq!(gate.active(), 6);
+    }
+
+    #[test]
+    fn slow_local_growth_keeps_a_full_window_in_the_tail() {
+        struct Flow {
+            sched: Arc<Sched>,
+            start: Instant,
+            reads: AtomicUsize,
+        }
+        impl Meter for Flow {
+            fn bytes(&self) -> u64 {
+                0
+            }
+            fn files(&self) -> u64 {
+                if self.reads.fetch_add(1, Relaxed) >= 4 {
+                    self.sched.abort();
+                }
+                // 100 files per 10 ms window, including on a delayed poll.
+                self.start.elapsed().as_micros() as u64 / 100
+            }
+            fn set_active(&self, n: usize) {
+                if n == 4 {
+                    self.sched.abort();
+                }
+            }
+        }
+
+        for (slow, remaining, expected) in [(true, 180, 4), (true, 50, 2), (false, 180, 2)] {
+            let sched = Arc::new(Sched::new(64, 128));
+            for i in 0..remaining {
+                sched.push_file(crate::sched::tests::test_job(
+                    format!("f{i}").as_bytes(),
+                    4096,
+                ));
+            }
+            sched.scan_done();
+            if slow {
+                sched.set_batch_start(1);
+                sched.batch_read(|| sched.take_batch_start(1));
+            }
+            let mut policy = Policy::new(1, 1, 4).with_transport(TransportProfile::Local);
+            policy.observe(5_000.0 * FILE_CREDIT as f64);
+            policy.activated();
+            let gate = Gate::new(2);
+            gate.mark_ready(0);
+            gate.mark_ready(1);
+            let flow = Flow {
+                sched: sched.clone(),
+                start: Instant::now(),
+                reads: Default::default(),
+            };
+            let policy = run_with_interval(
+                policy,
+                gate.clone(),
+                sched,
+                Arc::new(flow),
+                |id| gate.mark_ready(id),
+                Duration::from_millis(10),
+            );
+            assert_eq!(policy.active(), expected);
+        }
     }
 
     #[test]
