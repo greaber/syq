@@ -261,22 +261,16 @@ impl CachedFile {
             }
             return Ok(dirty);
         }
-        let mut write_gap = hole_mode.writer(&self.file);
-        #[cfg(target_os = "macos")]
-        let old_len = if sparse && !extents.is_empty() {
-            self.file.metadata()?.len()
-        } else {
-            u64::MAX
-        };
+        let mut writer = hole_mode.writer(&self.file);
         let mut dirty = 0;
         let mut cursor = 0u64;
         for (index, extent) in extents.iter().enumerate() {
             let start = u64::from(extent.off);
             if start > cursor {
-                dirty += write_gap(offset + cursor, start - cursor)?;
+                dirty += writer.gap(offset + cursor, start - cursor)?;
             }
             dirty += match &planned {
-                Some(plans) => plans[index].apply_counted(&self.file)?,
+                Some(plans) => writer.write_plan(&plans[index])?,
                 None => {
                     self.file.write_all_at(&extent.data, offset + start)?;
                     extent.data.len() as u64
@@ -285,13 +279,7 @@ impl CachedFile {
             cursor = start + extent.data.len() as u64;
         }
         if cursor < len {
-            dirty += write_gap(offset + cursor, len - cursor)?;
-        }
-        #[cfg(target_os = "macos")]
-        if offset + len > old_len {
-            if let Some(plans) = planned {
-                crate::sparse::finish_gaps(&self.file, old_len, offset, offset + len, &plans)?;
-            }
+            dirty += writer.gap(offset + cursor, len - cursor)?;
         }
         Ok(dirty)
     }
