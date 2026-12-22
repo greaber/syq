@@ -735,15 +735,20 @@ impl Worker {
                         }
                     }
                     for (position, &i) in slow.iter().enumerate() {
-                        // Preparing an in-place neighbour can truncate it.
-                        // Check admission again after each local copy.
-                        if self.opts.same_host
-                            && (self.sched.is_aborted() || !self.gate.allowed(self.id))
-                        {
-                            for &pending in &slow[position..] {
-                                self.sched.return_unstarted(Item::File(pending));
+                        if self.opts.same_host {
+                            // A previous neighbour can still have a Finalize
+                            // in flight. Settle it before preparing another
+                            // neighbour, which can truncate a file in place.
+                            let settled = self.settle_publications(true);
+                            if settled.is_err()
+                                || self.sched.is_aborted()
+                                || !self.gate.allowed(self.id)
+                            {
+                                for &pending in &slow[position..] {
+                                    self.sched.return_unstarted(Item::File(pending));
+                                }
+                                return settled;
                             }
-                            break;
                         }
                         if let Err(e) = self.handle_file(i) {
                             if self.transport_dead() {
@@ -1921,16 +1926,6 @@ impl Worker {
         }
 
         let job = self.job(idx);
-        // Preparing an existing file in place may shrink it immediately.
-        // A previous local Finalize must be settled before that happens,
-        // even between two per-file updates from a mixed batch.
-        if self.opts.same_host && job.inplace && job.dst_entry.is_some() {
-            let settled = self.settle_publications(true);
-            if settled.is_err() || self.sched.is_aborted() {
-                self.sched.return_unstarted(Item::File(idx));
-                return settled;
-            }
-        }
         if job.compare_ranges {
             // A source-change retry chooses its policy again from current facts.
             self.sched.jobs.lock().unwrap()[idx].compare_ranges = false;

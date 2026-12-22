@@ -223,14 +223,18 @@ fn local_batch_stops_at_a_capacity_reply_before_starting_inplace_neighbours() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn local_inplace_update_waits_for_an_earlier_publication_failure() {
-    for with_batch in [true, false] {
+fn local_batch_waits_for_an_earlier_publication_failure_before_inplace_updates() {
+    for before_batch in [true, false] {
         let t = Tmp::new();
-        // Too large for a whole-file request at 1 MiB/s. The receiver
-        // reports ENOSPC in the deferred Finalize reply.
-        write(&t.path("src/late-error"), &vec![1; 140 << 10]);
-        if with_batch {
-            write(&t.path("src/new"), &[2; 8192]);
+        write(&t.path("src/new"), &[2; 8192]);
+        if before_batch {
+            // Too large for a whole-file request at 1 MiB/s. The receiver
+            // reports ENOSPC in the Finalize deferred until the batch.
+            write(&t.path("src/late-error"), &vec![1; 140 << 10]);
+        } else {
+            // The first slow neighbour of the same batch fails to finalize.
+            write(&t.path("src/late-error"), &[1; 6144]);
+            write(&t.path("dst/late-error"), &[5; 12288]);
         }
         write(&t.path("src/existing"), &[3; 4096]);
         write(&t.path("dst/existing"), &[4; 16384]);
@@ -249,10 +253,10 @@ fn local_inplace_update_waits_for_an_earlier_publication_failure() {
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(stderr_of(&out).contains("late-error"), "{out:?}");
-        assert!(!t.path("dst/new").exists());
+        assert_eq!(t.path("dst/new").exists(), !before_batch);
         assert!(
             read(&t.path("dst/existing")) == [4; 16384],
-            "with_batch={with_batch}"
+            "before_batch={before_batch}"
         );
     }
 }
