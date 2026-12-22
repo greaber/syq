@@ -658,7 +658,8 @@ mod tests {
 
     #[test]
     fn a_file_that_beat_the_watch_on_its_new_directory_has_arrived() {
-        let root = std::env::temp_dir().join(format!("wind-tunnel-test-{}", std::process::id()));
+        let program = std::env::current_exe().unwrap();
+        let root = program.with_file_name(format!("wind-tunnel-test-{}", std::process::id()));
         let files = FileSet::new(&[(2, 1)], 1, 1);
         write_files(&root, &files, 0).unwrap();
         let mut watcher = Watcher::new(&files).unwrap();
