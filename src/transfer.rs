@@ -4381,6 +4381,8 @@ fn run_transfer(
     };
     let tuner: Mutex<Option<std::thread::JoinHandle<tune::Policy>>> = Mutex::new(None);
     let reserved_ssh_update = std::cell::Cell::new(false);
+    // What an earlier copy taught, for the tuner that `spawn_workers` starts.
+    let remembered = std::cell::OnceCell::new();
     let spawn_workers = |initial: usize,
                          refine_start: Option<usize>,
                          profile: tune::TransportProfile| {
@@ -4414,6 +4416,10 @@ fn run_transfer(
                 tune::Policy::new(n0, tune::MIN, maximum_workers)
             }
             .with_transport(profile);
+            let policy = match remembered.get() {
+                Some(hint) => policy.remembering(hint, profile.default_start()),
+                None => policy,
+            };
             *tuner.lock().unwrap() = std::thread::Builder::new()
                 .spawn(move || tune::run(policy, gate, sched, progress, |id| spawn_worker(id)))
                 .inspect_err(|error| {
@@ -5737,6 +5743,7 @@ fn run_transfer(
                 .flatten();
             if let Some(hint) = &hint {
                 learned_start.set(true);
+                remembered.get_or_init(|| hint.clone());
                 args.transfer.connections = hint.workers.min(maximum_workers);
             }
             gate.set_active(args.transfer.connections);
