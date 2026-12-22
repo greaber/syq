@@ -252,3 +252,45 @@ fn history_crosses_copies_only_with_the_same_database() {
     assert!(stale.learned.is_some());
     assert!(stale.peak_read_queue > 0);
 }
+
+#[test]
+fn a_history_helps_while_it_fits_and_costs_little_once_it_does_not() {
+    let fast = Spec {
+        files: 8192,
+        sizes: vec![4096],
+        read_us: 115_000,
+        write_us: 120,
+        ..Spec::default()
+    };
+    let crowded = Spec {
+        files: 2048,
+        read_us: 85_000,
+        read_slots: 16,
+        contention_pct: 85,
+        ..fast.clone()
+    };
+    // How long the last of several copies takes, compared to one without a
+    // history, and the count it starts with.
+    let after = |earlier: &[&Spec], last: &Spec| {
+        let tmp = crate::test_support::tempdir().unwrap();
+        let db = tmp.path().join("history.sqlite");
+        for spec in earlier {
+            run(spec, 1, 0, 256, Some(&db));
+        }
+        let copy = run(last, 1, 0, 256, Some(&db));
+        let alone = run(last, 1, 0, 256, None);
+        (
+            copy.elapsed_us as f64 / alone.elapsed_us as f64,
+            copy.learned.unwrap(),
+        )
+    };
+    let (time, workers) = after(&[&fast], &fast);
+    assert!(time < 0.8 && workers == 128, "{time} with {workers}");
+    let (time, workers) = after(&[&fast], &crowded);
+    assert!(time < 2. && workers == 128, "{time} with {workers}");
+    // The next one knows better, and a return to fast storage costs little.
+    let (time, workers) = after(&[&fast, &crowded], &crowded);
+    assert!(time < 1. && workers <= 32, "{time} with {workers}");
+    let (time, workers) = after(&[&fast, &crowded], &fast);
+    assert!(time < 1.5, "{time} with {workers}");
+}

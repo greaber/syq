@@ -515,6 +515,63 @@ fn local_discovery_can_find_a_much_smaller_optimum() {
     assert_eq!((p.settled(), p.n), (4, 4));
 }
 
+/// A local copy that starts from 128 workers, with which an earlier one
+/// reached a speed of 1000. Without that it would start with 32.
+fn remembering(start: Policy) -> Policy {
+    let fresh = Policy::new(32, MIN, 256).with_transport(TransportProfile::Local);
+    start
+        .with_transport(TransportProfile::Local)
+        .remembering(128, 1000., fresh)
+}
+
+#[test]
+fn a_count_remembered_from_much_faster_storage_is_dropped() {
+    for start in [Policy::new(128, MIN, 256), Policy::refine(128, MIN, 256)] {
+        let mut p = remembering(start);
+        // Nothing arrived yet, which says nothing. Nor is one measurement
+        // enough, but it puts off trying even more workers.
+        for rate in [0., 200.] {
+            measure(&mut p, rate);
+            assert_eq!(p.n, 128);
+        }
+        measure(&mut p, 249.);
+        assert_eq!((p.active(), p.peak, p.settled()), (32, 128, 32));
+        // From here on it searches as a copy without a history does.
+        for (rate, next) in [(500., 64), (300., 16), (700., 8)] {
+            measure(&mut p, rate);
+            assert_eq!(p.n, next);
+        }
+        assert_eq!(p.history, [128, 32, 64, 16, 8]);
+    }
+}
+
+#[test]
+fn a_remembered_count_is_kept_unless_it_is_clearly_outdated() {
+    // The first files can take long, however well the count fits.
+    for slow_start in [false, true] {
+        let mut p = remembering(Policy::new(128, MIN, 256));
+        if slow_start {
+            measure(&mut p, 100.);
+            assert_eq!(p.n, 128);
+        }
+        measure(&mut p, 251.);
+        assert_eq!(p.n, 256);
+        // Later speeds are the policy's business.
+        measure(&mut p, 100.);
+        assert_eq!(p.settled(), 128);
+    }
+    // With fewer workers than remembered, being slower proves nothing.
+    let mut p = remembering(Policy::new(64, MIN, 256));
+    measure(&mut p, 100.);
+    assert_eq!(p.n, 128);
+    // Nor is there anything to gain from starting over with more of them.
+    let fresh = Policy::new(32, MIN, 256);
+    let mut p = Policy::new(16, MIN, 256).remembering(16, 1000., fresh);
+    measure(&mut p, 100.);
+    assert_eq!(p.n, 32);
+    assert_eq!(p.settled(), 16);
+}
+
 #[test]
 fn local_reversal_keeps_the_pre_probe_baseline_and_respects_limits() {
     let mut p = Policy::new(32, 20, MAX).with_transport(TransportProfile::Local);

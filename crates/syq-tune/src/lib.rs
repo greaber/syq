@@ -197,7 +197,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 16;
+pub const POLICY_VERSION: u32 = 17;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -260,6 +260,11 @@ const TAIL_FALLBACK_BYTES_PER_WORKER: u64 = 64 << 20;
 /// A completed file counts as this many bytes, so small-file transfers
 /// (where bytes are negligible) still produce a usable signal.
 pub const FILE_CREDIT: u64 = 512 * 1024;
+
+/// A remembered count that reaches less than this share of the speed it comes
+/// with was learned under other conditions. Speed varies a lot between copies
+/// that need the same count, so nothing less drastic is worth starting over.
+const OUTDATED: f64 = 0.25;
 
 /// Endpoint transport class used to scale startup defaults, pooled-history
 /// concurrency penalties, and live upward retry backoff ceilings.
@@ -647,9 +652,19 @@ pub struct Policy {
     // indicator. RTT, marks and loss need not reach their minima together.
     congestion_windows: VecDeque<(usize, CongestionSignal)>,
     last_congestion_rejection: Option<(CongestionSignal, CongestionAssessment)>,
+    remembered: Option<Remembered>,
     comparisons: usize,
     /// Counts actually activated, for --stats / debug.
     pub history: Vec<usize>,
+}
+
+/// What an earlier copy taught, and what to do if it no longer holds.
+#[derive(Debug, Clone)]
+struct Remembered {
+    workers: usize,
+    rate: f64,
+    doubted: bool,
+    otherwise: Box<Policy>,
 }
 
 impl Policy {
@@ -686,9 +701,57 @@ impl Policy {
             empty_start: false,
             congestion_windows: VecDeque::new(),
             last_congestion_rejection: None,
+            remembered: None,
             comparisons: 0,
             history: vec![n],
         }
+    }
+
+    /// The starting count comes from a copy that reached `rate` with it. If
+    /// this one falls far short, go on as `otherwise`, which knows nothing.
+    pub fn remembering(mut self, workers: usize, rate: f64, otherwise: Policy) -> Self {
+        self.remembered = Some(Remembered {
+            workers,
+            rate,
+            doubted: false,
+            otherwise: Box::new(otherwise),
+        });
+        self
+    }
+
+    /// Whether to put off trying other counts, because the remembered one is
+    /// far slower than it was. If a second measurement confirms that, start
+    /// over: trials would begin far above the right count for slower storage,
+    /// where each has to wait for the requests of the one before.
+    fn doubt_remembered(&mut self, score: f64) -> bool {
+        // With fewer workers than remembered, being slower proves nothing.
+        let Some(remembered) = self
+            .remembered
+            .take_if(|known| self.active >= known.workers)
+        else {
+            return false;
+        };
+        if score >= remembered.rate * OUTDATED || self.active <= remembered.otherwise.n {
+            return false;
+        }
+        if !remembered.doubted {
+            // Many workers may still be busy with their first files.
+            self.remembered = Some(Remembered {
+                doubted: true,
+                ..remembered
+            });
+            return true;
+        }
+        *self = Self {
+            active: self.active,
+            peak: self.peak,
+            tick: self.tick,
+            wall_clock: self.wall_clock,
+            due: [self.tick + PROBE_EVERY; 2],
+            history: std::mem::take(&mut self.history),
+            ..*remembered.otherwise
+        };
+        true
     }
 
     pub fn refine(start: usize, min: usize, max: usize) -> Self {
@@ -1211,6 +1274,9 @@ impl Policy {
         match self.state {
             State::Initial => {
                 self.empty_start |= score == 0.0 && self.n < self.max;
+                if score > 0.0 && self.doubt_remembered(score) {
+                    return self.n;
+                }
                 if score > 0.0 && !self.begin(Direction::Up, score, congestion) {
                     self.begin(Direction::Down, score, congestion);
                 }
@@ -1974,6 +2040,7 @@ pub fn run_with_interval<S: WorkSource>(
                 local_discovery: policy.local_discovery,
                 ssh_discovery: policy.ssh_discovery,
                 upward_max_backoff_ticks: policy.upward_max_backoff_ticks,
+                remembered: policy.remembered,
                 ..Policy::new(requested, policy.min, policy.max)
             };
             let reason = if restore_batch {

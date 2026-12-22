@@ -22,7 +22,8 @@ struct Edge {
 #[derive(Default)]
 struct PooledInference {
     runs: Vec<(i64, f64, Vec<Edge>)>,
-    newest_for_count: BTreeMap<usize, i64>,
+    /// The newest run that measured a count, and its last speed there.
+    newest_for_count: BTreeMap<usize, (i64, f64)>,
 }
 
 struct PreparedSystem {
@@ -70,9 +71,8 @@ impl PooledInference {
         if edges.is_empty() {
             return;
         }
-        for edge in &edges {
-            self.newest_for_count.entry(edge.a).or_insert(run);
-            self.newest_for_count.entry(edge.b).or_insert(run);
+        for &(workers, _, rate) in evidence.segments.iter().rev() {
+            self.newest_for_count.entry(workers).or_insert((run, rate));
         }
         self.runs.push((run, decay, edges));
     }
@@ -145,15 +145,13 @@ impl PooledInference {
             && verts.iter().enumerate().any(|(k, &n)| {
                 n != workers && (f[k] - f[best_idx]).exp() >= 1.0 - crate::NEAR_BEST_TOLERANCE
             });
-        let run = *self
-            .newest_for_count
-            .get(&workers)
-            .or_else(|| self.runs.first().map(|(r, _, _)| r))?;
+        let (run, rate) = *self.newest_for_count.get(&workers)?;
         Some(Hint {
             run,
             workers,
             matched: if specific { "filesystems" } else { "route" }.into(),
             refine,
+            rate,
         })
     }
 }

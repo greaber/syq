@@ -166,6 +166,8 @@ pub struct Hint {
     pub workers: usize,
     pub matched: String,
     pub refine: bool,
+    /// The speed a copy last reached with this count.
+    pub rate: f64,
 }
 
 fn day() -> i64 {

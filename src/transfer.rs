@@ -4349,6 +4349,9 @@ fn run_transfer(
     };
     let tuner: Mutex<Option<std::thread::JoinHandle<tune::Policy>>> = Mutex::new(None);
     let reserved_ssh_update = std::cell::Cell::new(false);
+    // The count an earlier copy taught, and the speed it reached with it. Over
+    // a network the speed changes for reasons that say nothing about the count.
+    let remembered = std::cell::Cell::new(None);
     let spawn_workers = |initial: usize,
                          refine_start: Option<usize>,
                          profile: tune::TransportProfile| {
@@ -4382,6 +4385,16 @@ fn run_transfer(
                 tune::Policy::new(n0, tune::MIN, maximum_workers)
             }
             .with_transport(profile);
+            let policy = match remembered.get() {
+                Some((workers, rate)) if profile == tune::TransportProfile::Local => policy
+                    .remembering(
+                        workers,
+                        rate,
+                        tune::Policy::new(profile.default_start(), tune::MIN, maximum_workers)
+                            .with_transport(profile),
+                    ),
+                _ => policy,
+            };
             *tuner.lock().unwrap() = std::thread::Builder::new()
                 .spawn(move || tune::run(policy, gate, sched, progress, |id| spawn_worker(id)))
                 .inspect_err(|error| {
@@ -5698,6 +5711,7 @@ fn run_transfer(
                 .flatten();
             if let Some(hint) = &hint {
                 learned_start.set(true);
+                remembered.set(Some((hint.workers, hint.rate)));
                 args.transfer.connections = hint.workers.min(maximum_workers);
             }
             gate.set_active(args.transfer.connections);

@@ -164,13 +164,19 @@ pub(super) fn run(
         spawn(id);
     }
     if automatic {
-        let policy = if hint.is_some_and(|h| h.refine && initial == target) {
+        let refine = (hint.as_ref()).is_some_and(|h| h.refine && initial == target);
+        let mut policy = if refine {
             Policy::refine(initial, MIN, limit)
         } else {
             Policy::new(initial, MIN, limit)
-        };
+        }
+        .with_transport(profile);
+        if let Some(hint) = &hint {
+            let fresh = Policy::new(default, MIN, limit).with_transport(profile);
+            policy = policy.remembering(hint.workers, hint.rate, fresh);
+        }
         run_with_interval(
-            policy.with_transport(profile),
+            policy,
             gate.clone(),
             copy.clone(),
             copy.clone(),
