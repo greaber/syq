@@ -9,6 +9,7 @@ use crate::proto::{ContentDigest, Entry, Kind, PathBytes, RegisteredPath};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc::sync_channel, Arc, Condvar, Mutex};
 
 /// A registered tree to read, and what to read of it.
@@ -35,9 +36,8 @@ pub(crate) fn row_size((entry, digest): &Row) -> usize {
 /// Batches the walk may be ahead of the one whose digests are due, so that a
 /// long file does not keep the files after it waiting.
 const AHEAD: usize = 8;
-/// Hashing threads. Reading waits on storage more than on the processor, so
-/// a small machine still uses several.
-const THREADS: std::ops::RangeInclusive<usize> = 8..=16;
+/// The most hashing threads, on a machine with as many processors.
+const THREADS: usize = 16;
 /// Files below this size share a job, up to this many.
 const SMALL: u64 = 64 << 10;
 const SMALL_FILES: usize = 32;
@@ -80,24 +80,14 @@ pub(crate) fn read(
         return Ok(());
     };
 
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .clamp(*THREADS.start(), *THREADS.end());
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
     let queue = Queue::default();
     let hash = || {
         while let Some((batch, files)) = queue.next() {
-            let digests = files.into_iter().map(|index| {
-                let entry = &batch.entries[index];
-                let digest = tree
-                    .source
-                    .join(&entry.path)
-                    .and_then(|path| {
-                        ops.scanned_file_hash(&path, entry.size, algorithm, &mut |_, _| Ok(()))
-                    })
-                    .with_context(|| format!("hash {}", super::display(&entry.path)));
-                (index, digest)
+            batch.record(files, |entry| {
+                let path = tree.source.join(&entry.path)?;
+                ops.scanned_file_hash(&path, entry.size, algorithm, &mut |_, _| Ok(()))
             });
-            batch.record(digests.collect());
         }
     };
     std::thread::scope(|scope| {
@@ -113,10 +103,15 @@ pub(crate) fn read(
                     let batch = Arc::new(Batch::new(select(entries)?));
                     for job in batch.jobs() {
                         if queue.submit(&batch, job, threads) {
-                            std::thread::Builder::new()
+                            let started = std::thread::Builder::new()
                                 .name("syq-compare-hash".into())
-                                .spawn_scoped(scope, hash)
-                                .context("start hashing thread")?;
+                                .spawn_scoped(scope, hash);
+                            // Fewer threads still hash everything.
+                            if let Err(error) = started {
+                                if queue.lost_thread() == 0 {
+                                    return Err(error).context("start hashing thread");
+                                }
+                            }
                         }
                     }
                     send.send(batch).map_err(|_| anyhow!("comparison ended"))
@@ -183,7 +178,19 @@ impl Batch {
         jobs
     }
 
-    fn record(&self, digests: Vec<(usize, Result<ContentDigest>)>) {
+    /// Hash the entries at `files` and keep their digests.
+    fn record(&self, files: Vec<usize>, hash: impl Fn(&Entry) -> Result<ContentDigest>) {
+        let digests: Vec<_> = files
+            .into_iter()
+            .map(|index| {
+                let entry = &self.entries[index];
+                // The reader waits for every digest, so a panic is one too.
+                let digest = catch_unwind(AssertUnwindSafe(|| hash(entry)))
+                    .unwrap_or_else(|_| Err(anyhow!("hashing thread panicked")))
+                    .with_context(|| format!("hash {}", super::display(&entry.path)));
+                (index, digest)
+            })
+            .collect();
         let mut held = self.digests.lock().unwrap();
         held.missing -= digests.len();
         for (index, digest) in digests {
@@ -250,6 +257,13 @@ impl Queue {
         drop(state);
         self.ready.notify_one();
         false
+    }
+
+    /// Count out a thread that did not start. Returns how many are left.
+    fn lost_thread(&self) -> usize {
+        let mut state = self.state.lock().unwrap();
+        state.threads -= 1;
+        state.threads
     }
 
     /// The next job, or `None` once the queue is closed.
@@ -355,7 +369,7 @@ mod tests {
             fs::write(root.path().join(name), name).unwrap();
         }
         for name in ["b.key", "c.key"] {
-            let private = fs::Permissions::from_mode(0);
+            let private = fs::Permissions::from_mode(0o000);
             fs::set_permissions(root.path().join(name), private).unwrap();
         }
         // The earliest file in path order is the one an error names.
@@ -392,6 +406,25 @@ mod tests {
         let kept = named("data");
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].1, Some(HashAlgorithm::Blake3.hash(b"contents")));
+    }
+
+    #[test]
+    fn a_panic_while_hashing_reaches_the_reader_as_an_error() {
+        let root = crate::test_support::tempdir().unwrap();
+        fs::write(root.path().join("a"), b"a").unwrap();
+        fs::write(root.path().join("b"), b"b").unwrap();
+        let entries = rows(root.path(), |_| ()).unwrap();
+        let batch = Arc::new(Batch::new(entries.into_iter().map(|(e, _)| e).collect()));
+        let jobs = batch.jobs();
+        assert_eq!(jobs, [[1, 2]]);
+        for job in jobs {
+            batch.record(job, |entry| match entry.path.as_slice() {
+                b"a" => Ok([0; 32]),
+                _ => panic!("test panic"),
+            });
+        }
+        let error = format!("{:#}", batch.rows().unwrap_err());
+        assert_eq!(error, "hash b: hashing thread panicked");
     }
 
     /// A reader that stops, as when its connection ends, stops the walk and

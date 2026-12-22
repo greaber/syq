@@ -16,12 +16,44 @@ fn run(t: &Tmp, args: &[&str], code: i32) -> Output {
     output
 }
 
+/// Run syq where a process may open at most 256 files.
+fn run_with_few_descriptors(t: &Tmp, arguments: &[&str]) {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command.args(arguments).current_dir(&t.0);
+    // syq raises a low soft limit to the hard one, so lower both.
+    // getrlimit and setrlimit are async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_max = limit.rlim_max.min(256);
+            limit.rlim_cur = limit.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.run().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A comparison that hashes nothing starts no hashing workers, so it needs
 /// no descriptors for them: it runs where a shell or a container permits
 /// 256 open files, whatever the number of processors.
 #[test]
 fn comparisons_without_hashing_run_under_a_low_descriptor_limit() {
-    use std::os::unix::process::CommandExt;
     let t = Tmp::new();
     for dir in ["one", "two"] {
         write(&t.path(&format!("{dir}/a/f")), b"file");
@@ -31,35 +63,22 @@ fn comparisons_without_hashing_run_under_a_low_descriptor_limit() {
         &["diff", "one", "two"][..],
         &["diff", "--compare", "size", "one", "two"],
     ] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-        command.args(arguments).current_dir(&t.0);
-        // syq raises a low soft limit to the hard one, so lower both.
-        // getrlimit and setrlimit are async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                let mut limit = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                limit.rlim_max = limit.rlim_max.min(256);
-                limit.rlim_cur = limit.rlim_max;
-                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let output = command.run().unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{arguments:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        run_with_few_descriptors(&t, arguments);
     }
+}
+
+/// Hashing opens the files it reads and nothing for its threads.
+#[test]
+fn comparisons_of_contents_run_under_a_low_descriptor_limit() {
+    let t = Tmp::new();
+    for tree in ["one", "two"] {
+        for index in 0..400 {
+            write(&t.path(&format!("{tree}/d{}/f{index}", index % 9)), b"file");
+        }
+    }
+    run_with_few_descriptors(&t, &["diff", "--compare", "hash", "one", "two"]);
+    run_with_few_descriptors(&t, &["manifest", "create", "inventory", "one"]);
+    run_with_few_descriptors(&t, &["manifest", "verify", "inventory", "two"]);
 }
 
 #[test]
