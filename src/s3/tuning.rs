@@ -1414,7 +1414,6 @@ impl Budget {
             if place.accepted {
                 state.answered(false, &place, now);
             }
-            state.overdue.finished(permit.bytes);
             let bytes = (!permit.unused).then_some(permit.bytes);
             state.finished(now, place.since, bytes);
         } else {

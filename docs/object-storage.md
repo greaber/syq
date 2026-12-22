@@ -122,10 +122,10 @@ store or read doesn't stop the others by itself, however many parts it has.
 
 On a crowded network, a few connections can get stuck at a small part of the
 others' speed. If the copy would end up waiting for one, syq sends its request
-again on another connection. A download goes on where it was. An upload sends
-the part again from its start, or a small file as a whole, so a copy can send
-up to an eighth more data. This isn't counted as a retry. It doesn't happen
-with `--s3-retries 0`, a bandwidth limit or a fixed
+again on another connection. A download goes on from about where it was. An
+upload sends the part again from its start, or a small file as a whole, so a
+copy can send up to an eighth more data. This isn't counted as a retry. It
+doesn't happen with `--s3-retries 0`, a bandwidth limit or a fixed
 [request count](tuning.md#s3-copies).
 
 When a service refuses requests because there are too many (HTTP 429 or 503),

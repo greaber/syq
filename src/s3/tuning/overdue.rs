@@ -7,10 +7,10 @@
 //! that would outlast the rest of the copy by far goes again, on another
 //! connection and with one request fewer in flight.
 //!
-//! A download goes on from where it was. An upload has to start over, so what
-//! uploads send twice is kept to an eighth of what the copy has sent. One whose
-//! body the connection has taken is left alone, however long the answer takes:
-//! the service may have stored it.
+//! A download goes on from about where it was. An upload has to start over, so
+//! what uploads send twice is kept to an eighth of what the copy has sent. One
+//! whose body the connection has taken is left alone, however long the answer
+//! takes: the service may have stored it.
 use super::{Budget, ControlSamples, InLine, Permit, Status};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_runtime_api::box_error::BoxError;
@@ -51,6 +51,8 @@ const STEPS: f64 = (4 << 20) as f64;
 /// copy, and than the next attempt at it would.
 const OUTLASTS: f64 = 1.5;
 const FASTER: f64 = 1.3;
+/// How much longer a request's speed has to show each time it goes again.
+const LONGER: i32 = 4;
 /// What uploads may send twice, as a share of what has been sent.
 const TWICE: u64 = 8;
 /// Requests in flight below which those that go again do not lower the limit.
@@ -62,8 +64,7 @@ pub(super) struct Overdue {
     moving: Vec<Arc<Moving>>,
     /// Whether a task looks at them.
     watched: bool,
-    /// Bytes of finished requests, long or not, and those that uploads sent in
-    /// vain.
+    /// Bytes of finished requests, and those that uploads sent in vain.
     finished: u64,
     vain: u64,
     /// The speeds of the last long requests to finish.
@@ -193,9 +194,9 @@ impl Moving {
         if self.upload {
             span = span.max(STEPS / pace.usual);
         }
-        // It may be the request that is slow. Each time it goes again, that
-        // takes twice as long to show.
-        span *= f64::from(self.tries).exp2();
+        // If other connections are no faster, the path or the service is slow
+        // for it. Then going again only costs time.
+        span *= f64::from(LONGER).powi(self.tries as i32);
         let mark = Mark {
             took,
             bytes: moved.bytes,
@@ -230,9 +231,17 @@ impl Overdue {
             ..Self::default()
         };
     }
-    /// A request that moved `bytes` finished.
-    pub fn finished(&mut self, bytes: u64) {
-        self.finished += bytes;
+    /// `moving` has finished, at `speed`.
+    fn finish(&mut self, moving: &Arc<Moving>, speed: f64) {
+        self.remove(moving);
+        self.finished += moving.size;
+        if self.speeds.len() == 32 {
+            self.speeds.pop_front();
+        }
+        self.speeds.push_back(speed);
+    }
+    fn remove(&mut self, moving: &Arc<Moving>) {
+        self.moving.retain(|other| !Arc::ptr_eq(other, moving));
     }
     /// Have requests go again that hold the copy up, which has `left` bytes to
     /// move, all those of the requests in flight included. `full` if hardly any
@@ -303,17 +312,23 @@ impl Overdue {
             .collect();
         overdue.sort_by(|a, b| b.0.total_cmp(&a.0));
         // A few at a time, since the others gain from each.
-        for (left, moving) in overdue.into_iter().take(1 + flight / 8) {
-            self.send_again(&moving, left);
+        let mut few = 1 + flight / 8;
+        for (left, moving) in &overdue {
+            if few > 0 && self.send_again(moving, *left) {
+                few -= 1;
+            }
         }
     }
-    /// Have `moving` go again, unless its body has been taken meanwhile or
+    /// Have `moving` go again, unless it has moved everything meanwhile, or
     /// uploads have sent enough in vain.
     fn send_again(&mut self, moving: &Moving, left: f64) -> bool {
         let mut progress = moving.progress();
+        if moving.done + progress.bytes >= moving.size {
+            return false;
+        }
         if moving.upload {
             let vain = self.vain + progress.bytes;
-            if progress.bytes >= moving.size || vain > self.finished / TWICE {
+            if vain > self.finished / TWICE {
                 return false;
             }
             self.vain = vain;
@@ -402,13 +417,12 @@ impl Permit {
             moving,
         }))
     }
-    /// Upload `length` bytes with `send`, which gets the `body` for each attempt,
-    /// until the request is not overdue.
+    /// Upload `length` bytes with one call of `send`, or with more as long as
+    /// the request is overdue. Each has to `Report` on its body.
     pub async fn upload<O, E, F>(
         &self,
         length: u64,
-        body: impl Fn() -> ByteStream,
-        send: impl Fn(ByteStream) -> F,
+        send: impl Fn(Report) -> F,
     ) -> anyhow::Result<Result<O, E>>
     where
         F: Future<Output = anyhow::Result<Result<O, E>>>,
@@ -418,7 +432,7 @@ impl Permit {
             tokio::select! {
                 biased;
                 () = attempt.overdue() => {}
-                result = send(attempt.report(body())) => {
+                result = send(attempt.report()) => {
                     if matches!(result, Ok(Ok(_))) {
                         attempt.finished();
                     }
@@ -475,8 +489,7 @@ struct Followed {
 impl Drop for Followed {
     fn drop(&mut self) {
         let mut state = self.budget.state.lock().unwrap();
-        let moving = &mut state.overdue.moving;
-        moving.retain(|moving| !Arc::ptr_eq(moving, &self.moving));
+        state.overdue.remove(&self.moving);
     }
 }
 impl Attempt {
@@ -500,16 +513,8 @@ impl Attempt {
         moving.progress().resume();
         output
     }
-    /// Report each piece of an upload's `body` that the connection takes.
-    fn report(&self, body: ByteStream) -> ByteStream {
-        let Some(Followed { moving, .. }) = &self.0 else {
-            return body;
-        };
-        let moving = moving.clone();
-        ByteStream::new(body.into_inner().map_preserve_contents(move |body| {
-            let moving = moving.clone();
-            SdkBody::from_body_1_x(Reporting { body, moving })
-        }))
+    fn report(&self) -> Report {
+        Report(self.0.as_ref().map(|followed| followed.moving.clone()))
     }
     /// Wait for `piece`, the next one of a download, unless the request is to
     /// go again first.
@@ -534,25 +539,32 @@ impl Attempt {
         followed.is_some_and(|followed| followed.moving.progress().again)
     }
     /// The attempt succeeded.
-    pub fn finished(&self) {
+    pub fn finished(self) {
         let Some(Followed { budget, moving }) = &self.0 else {
             return;
         };
         let progress = moving.progress();
-        let Some(took) = progress.took(Instant::now()).filter(|took| *took > 0.0) else {
-            return;
-        };
+        let took = progress.took(Instant::now()).unwrap_or(0.0).max(1e-3);
         let speed = progress.bytes as f64 / took;
         drop(progress);
-        let speeds = &mut budget.state.lock().unwrap().overdue.speeds;
-        if speeds.len() == 32 {
-            speeds.pop_front();
-        }
-        speeds.push_back(speed);
+        budget.state.lock().unwrap().overdue.finish(moving, speed);
     }
 }
 
-/// The body of an upload that is followed.
+/// Reports what the connection takes of an upload's body.
+pub(in crate::s3) struct Report(Option<Arc<Moving>>);
+impl Report {
+    pub fn on(self, body: ByteStream) -> ByteStream {
+        let Some(moving) = self.0 else {
+            return body;
+        };
+        ByteStream::new(body.into_inner().map_preserve_contents(move |body| {
+            let moving = moving.clone();
+            SdkBody::from_body_1_x(Reporting { body, moving })
+        }))
+    }
+}
+
 struct Reporting {
     body: SdkBody,
     moving: Arc<Moving>,

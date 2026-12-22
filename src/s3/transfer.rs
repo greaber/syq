@@ -2165,41 +2165,37 @@ impl Engine {
                         let body = request_payload(payload.as_ref(), &source).await?;
                         content_md5(&body, 0, size).await
                     },
-                    |content_md5| {
+                    |content_md5: Option<String>| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
-                        let sending = &slot;
-                        async move {
-                            // A streamed PUT must still name the selected file on every attempt.
-                            let payload = request_payload(payload.as_ref(), source).await?;
-                            let send = |body| {
-                                let content_md5 = content_md5.clone();
-                                async move {
-                                    self.check_cancelled()?;
-                                    self.pace(size).await?;
-                                    let result = self
-                                        .client
-                                        .put_object()
-                                        .bucket(&self.options.bucket)
-                                        .key(&source.key)
-                                        .body(body)
-                                        .content_length(size as i64)
-                                        .set_checksum_sha256(
-                                            algorithm.header(Algorithm::Sha256, checksum),
-                                        )
-                                        .set_content_md5(content_md5)
-                                        .set_metadata(Some(metadata.encode()))
-                                        .set_if_none_match(must_be_new.then(|| "*".into()))
-                                        .customize()
-                                        .config_override(super::client::upload_config())
-                                        .disable_payload_signing()
-                                        .send()
-                                        .await;
-                                    Ok(result)
-                                }
-                            };
-                            let body = || upload_body(&payload, 0, size);
-                            sending.upload(size, body, send).await
-                        }
+                        slot.upload(size, move |report| {
+                            let content_md5 = content_md5.clone();
+                            async move {
+                                self.check_cancelled()?;
+                                // A streamed PUT must still name the selected file on every attempt.
+                                let payload = request_payload(payload.as_ref(), source).await?;
+                                let body = report.on(upload_body(&payload, 0, size));
+                                self.pace(size).await?;
+                                let result = self
+                                    .client
+                                    .put_object()
+                                    .bucket(&self.options.bucket)
+                                    .key(&source.key)
+                                    .body(body)
+                                    .content_length(size as i64)
+                                    .set_checksum_sha256(
+                                        algorithm.header(Algorithm::Sha256, checksum),
+                                    )
+                                    .set_content_md5(content_md5)
+                                    .set_metadata(Some(metadata.encode()))
+                                    .set_if_none_match(must_be_new.then(|| "*".into()))
+                                    .customize()
+                                    .config_override(super::client::upload_config())
+                                    .disable_payload_signing()
+                                    .send()
+                                    .await;
+                                Ok(result)
+                            }
+                        })
                     },
                 )
                 .await?
@@ -2318,10 +2314,12 @@ impl Engine {
                                 .send(
                                     content_md5(payload, offset, length),
                                     |content_md5: Option<String>| {
-                                        let send = move |body| {
+                                        sending.upload(length, move |report| {
                                             let content_md5 = content_md5.clone();
                                             async move {
                                                 self.check_cancelled()?;
+                                                let body = upload_body(payload, offset, length);
+                                                let body = report.on(body);
                                                 self.pace(length).await?;
                                                 let result = self
                                                     .client
@@ -2344,9 +2342,7 @@ impl Engine {
                                                     .await;
                                                 Ok(result)
                                             }
-                                        };
-                                        let body = move || upload_body(payload, offset, length);
-                                        sending.upload(length, body, send)
+                                        })
                                     },
                                 )
                                 .await?

@@ -36,6 +36,7 @@ pub(super) fn serve(
     target: &str,
     headers: &std::collections::HashMap<String, String>,
     gate: &(AtomicBool, AtomicBool),
+    source: Option<&Path>,
 ) {
     let xml = |socket: &mut TcpStream, body: &str| reply(socket, 200, &[], body.as_bytes(), false);
     if matches!(method, "HEAD" | "GET") && !headers.contains_key("range") {
@@ -54,7 +55,7 @@ pub(super) fn serve(
         ]
     };
     match method {
-        "HEAD" if fault == "held-up-upload" => reply(socket, 404, &[], b"", true),
+        "HEAD" if fault != "held-up-download" => reply(socket, 404, &[], b"", true),
         "HEAD" => reply(socket, 200, &object(PARTS * PART), b"", true),
         "GET" if target.contains("list-type=") => xml(
             socket,
@@ -86,6 +87,28 @@ pub(super) fn serve(
             socket,
             "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>",
         ),
+        "PUT" if fault == "held-up-moved" => {
+            let length: usize = headers["content-length"].parse().unwrap();
+            let mut body = vec![0; length];
+            if target.split('?').next().unwrap().ends_with("/nested/file") {
+                if gate.0.swap(true, Ordering::SeqCst) {
+                    gate.1.store(true, Ordering::SeqCst);
+                    return;
+                }
+                let nested = source.unwrap().parent().unwrap();
+                std::fs::rename(nested, nested.with_file_name("moved")).unwrap();
+                // So slowly that it would take 10 seconds.
+                for piece in body.chunks_mut(length / 200) {
+                    if socket.read_exact(piece).is_err() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            } else if socket.read_exact(&mut body).is_err() {
+                return;
+            }
+            reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false);
+        }
         "PUT" => {
             let part = target.split("partNumber=").nth(1).unwrap();
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
@@ -137,4 +160,41 @@ fn a_request_stuck_on_its_connection_goes_again() {
         assert!(started.elapsed() < HELD, "{:?}", started.elapsed());
         assert!(std::fs::read(&file).unwrap() == data(0, PARTS * PART));
     }
+}
+
+/// A file is found by its path again for each request that sends it, also if
+/// that is because the last one got stuck.
+#[test]
+fn a_file_that_moved_does_not_go_again() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let tree = temp.path().join("tree");
+    for directory in ["nested", "others"] {
+        std::fs::create_dir_all(tree.join(directory)).unwrap();
+    }
+    let sparse = |name: &str| {
+        let file = std::fs::File::create(tree.join(name)).unwrap();
+        file.set_len(12 << 20).unwrap();
+    };
+    sparse("nested/file");
+    for i in 0..10 {
+        sparse(&format!("others/{i}"));
+    }
+    let server = Server::with_source("held-up-moved", Some(&tree.join("nested/file")));
+    let output = server
+        .command_with_part_size(temp.path(), 1, false)
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-part-size=64M"])
+        .args([
+            "--srcs-in",
+            "tree",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "backup",
+        ])
+        .capture_output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(server.gate.0.load(Ordering::SeqCst), "it was not sent");
+    assert!(!server.gate.1.load(Ordering::SeqCst), "it was sent again");
 }

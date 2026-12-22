@@ -68,7 +68,7 @@ impl Fixture {
 async fn a_slow_request_goes_again_only_if_the_copy_would_wait_for_it() {
     for upload in [false, true] {
         let mut copy = Fixture::new(16, 200_000 * MIB);
-        copy.budget.state.lock().unwrap().overdue.finished(1 << 40);
+        copy.budget.state.lock().unwrap().overdue.finished = 1 << 40;
         for i in 0..16 {
             let speed = if i == 5 { 2 * MIB } else { 100 * MIB };
             copy.send(upload, 256 * MIB, speed).await;
@@ -195,18 +195,26 @@ async fn uploads_send_little_in_vain_and_never_a_whole_body() {
     copy.run(2.0).await;
     assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
     // The two have sent 4 MiB each. The copy has room for one of them.
-    copy.budget
-        .state
-        .lock()
-        .unwrap()
-        .overdue
-        .finished(8 * 5 * MIB);
+    copy.budget.state.lock().unwrap().overdue.finished = 8 * 5 * MIB;
     copy.run(0.5).await;
     assert_eq!(copy.overdue().len(), 1);
 
+    // One that has sent too much does not keep the next from going.
+    let mut copy = Fixture::new(6, 1000 * MIB);
+    for i in 0..6 {
+        let speed = if i < 2 { 0 } else { 20 * MIB };
+        copy.send(true, if i == 0 { 128 * MIB } else { 64 * MIB }, speed)
+            .await;
+    }
+    copy.requests[0].attempt.moved(10 << 20);
+    copy.requests[1].attempt.moved(1 << 20);
+    copy.budget.state.lock().unwrap().overdue.finished = 8 * 2 * MIB;
+    copy.run(2.0).await;
+    assert_eq!(copy.overdue(), [1]);
+
     // The connection has taken the whole body and still waits to send it.
     let mut copy = Fixture::new(16, 1000 * MIB);
-    copy.budget.state.lock().unwrap().overdue.finished(1 << 40);
+    copy.budget.state.lock().unwrap().overdue.finished = 1 << 40;
     for _ in 0..16 {
         copy.send(true, 64 * MIB, 20 * MIB).await;
     }
@@ -216,6 +224,24 @@ async fn uploads_send_little_in_vain_and_never_a_whole_body() {
     assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
 }
 
+/// Copies inside the service or comparisons move many bytes as well. They do
+/// not let uploads send more in vain.
+#[tokio::test(start_paused = true)]
+async fn only_what_is_followed_counts() {
+    let copy = Fixture::new(16, 1000 * MIB);
+    let finished = || copy.budget.state.lock().unwrap().overdue.finished;
+    let mut other = copy.budget.acquire().await;
+    other.completed(1 << 40);
+    drop(other);
+    assert_eq!(finished(), 0);
+    let permit = copy.budget.acquire().await;
+    drop(permit.attempt(true, 8 * MIB, 0));
+    assert_eq!(finished(), 0);
+    permit.attempt(true, 8 * MIB, 0).finished();
+    assert_eq!(finished(), 8 * MIB);
+    assert!(copy.budget.state.lock().unwrap().overdue.moving.is_empty());
+}
+
 /// Once a request is to go again, its connection cannot get the rest of the
 /// body, so the service never has two whole ones.
 #[tokio::test(start_paused = true)]
@@ -223,10 +249,10 @@ async fn an_overdue_upload_cannot_finish_after_all() {
     let copy = Fixture::new(1, 1000 * MIB);
     let permit = copy.budget.acquire().await;
     let attempt = permit.attempt(true, 8 * MIB, 0);
-    let mut body = attempt.report(vec![0; 8 << 20].into()).into_inner();
+    let mut body = attempt.report().on(vec![0; 8 << 20].into()).into_inner();
     {
         let mut state = copy.budget.state.lock().unwrap();
-        state.overdue.finished(1 << 40);
+        state.overdue.finished = 1 << 40;
         let moving = state.overdue.moving[0].clone();
         assert!(state.overdue.send_again(&moving, 1.0));
     }
@@ -238,7 +264,7 @@ async fn an_overdue_upload_cannot_finish_after_all() {
 
     // And one whose body is taken is not to go again.
     let attempt = permit.attempt(true, 8 * MIB, 0);
-    let mut body = attempt.report(vec![0; 8 << 20].into()).into_inner();
+    let mut body = attempt.report().on(vec![0; 8 << 20].into()).into_inner();
     let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
     while let Poll::Ready(Some(frame)) = http_body::Body::poll_frame(Pin::new(&mut body), &mut cx) {
         frame.unwrap();
@@ -269,6 +295,39 @@ async fn a_download_that_has_all_its_bytes_does_not_go_again() {
     attempt.moved(1 << 20);
     assert!(!attempt.is_overdue());
     assert_eq!(attempt.read(pending()).now_or_never(), None);
+    // Or just before that is decided.
+    let mut state = copy.budget.state.lock().unwrap();
+    let moving = state.overdue.moving[0].clone();
+    assert!(!state.overdue.send_again(&moving, 1.0));
+    drop(state);
+    assert!(!attempt.is_overdue());
+}
+
+/// The path slows down for the last request. Other connections are no faster,
+/// so it soon stays where it is.
+#[tokio::test(start_paused = true)]
+async fn a_request_on_a_slow_path_does_not_go_again_and_again() {
+    let mut copy = Fixture::new(16, 16 * 64 * MIB);
+    for _ in 0..16 {
+        copy.send(false, 64 * MIB, 32 * MIB).await;
+    }
+    copy.run(1.75).await;
+    copy.requests.truncate(1);
+    copy.left.store(64 * MIB, Relaxed);
+    let last = copy.requests.pop().unwrap();
+    let (mut attempt, mut done, mut again) = (last.attempt, 56 * MIB, 0);
+    while done < 64 * MIB {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        attempt.moved((MIB / 100) as usize);
+        done += MIB / 100;
+        if attempt.is_overdue() {
+            again += 1;
+            drop(attempt);
+            last.permit.go_again().await;
+            attempt = last.permit.attempt(false, 64 * MIB, done);
+        }
+    }
+    assert!((1..=3).contains(&again), "{again}");
 }
 
 #[tokio::test(start_paused = true)]
