@@ -24,10 +24,12 @@ use anyhow::{ensure, Context, Result};
 use std::{
     io::{Read, Write},
     os::unix::fs::MetadataExt,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc, Mutex,
     },
+    time::SystemTime,
 };
 
 /// How much older than the service's clock an object must be, in seconds, for
@@ -186,6 +188,7 @@ impl Record {
 }
 
 struct Place {
+    directory: PathBuf,
     root: Arc<Root>,
     name: String,
 }
@@ -204,6 +207,10 @@ impl Place {
             found.nlink() == 1 && found.uid() == unsafe { libc::geteuid() },
             "not a private file owned by this user"
         );
+        // A copy that learns nothing new does not write the file.
+        if age(&found) > KEEP_DAYS / 2 {
+            let _ = file.set_modified(SystemTime::now());
+        }
         let mut bytes = Vec::with_capacity(found.len() as usize + 1);
         file.read_to_end(&mut bytes)?;
         // A crash can leave a file cut short or filled with zeros.
@@ -221,8 +228,12 @@ impl Place {
         Ok(bytes)
     }
     fn write(&self, records: &[u8]) -> Result<()> {
-        let temporary =
-            RelativePath::new(format!("{}.{}.tmp", self.name, std::process::id()).as_bytes())?;
+        let temporary = RelativePath::new(format!("{}.tmp", self.name).as_bytes())?;
+        // Left by a copy that was killed, or another one's that is saving
+        // now: that one then fails to move its file into place.
+        if self.root.metadata_optional(&temporary)?.is_some() {
+            self.root.unlink(&temporary)?;
+        }
         let mut file = self.root.create_file(&temporary, 0o600)?;
         let written = (|| {
             let mut hash = blake3::Hasher::new();
@@ -239,6 +250,27 @@ impl Place {
         }
         written.map(|_| ())
     }
+    /// Remove the records of prefixes that no copy has used for long.
+    fn expire(&self) {
+        for entry in std::fs::read_dir(&self.directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let old = |found: std::fs::Metadata| found.is_file() && age(&found) > KEEP_DAYS;
+            if entry.metadata().is_ok_and(old) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+/// Days since a file was written.
+fn age(found: &std::fs::Metadata) -> u16 {
+    let written = found.modified().ok();
+    let age = written.and_then(|written| SystemTime::now().duration_since(written).ok());
+    age.map_or(0, |age| {
+        (age.as_secs() / 86_400).try_into().unwrap_or(u16::MAX)
+    })
 }
 
 /// The records of one prefix.
@@ -254,14 +286,18 @@ pub(super) struct Seen {
 impl Seen {
     /// What is remembered about the objects of `bucket` under `prefix`.
     pub fn open(endpoint: Option<&str>, bucket: &str, prefix: &str) -> Self {
-        let place = (|| {
-            let base = crate::user_dirs::cache_dir()?.join("syq/s3-seen");
-            let identity = format!("{}\n{bucket}\n{prefix}", endpoint.unwrap_or("AWS"));
+        let identity = format!("{}\n{bucket}\n{prefix}", endpoint.unwrap_or("AWS"));
+        let directory = crate::user_dirs::cache_dir().map(|base| base.join("syq/s3-seen"));
+        Self::open_at(directory, &identity)
+    }
+    fn open_at(directory: Option<PathBuf>, identity: &str) -> Self {
+        let place = directory.and_then(|directory| {
             Some(Place {
-                root: state::private_directory(&base).ok()?,
+                root: state::private_directory(&directory).ok()?,
                 name: blake3::hash(identity.as_bytes()).to_hex().to_string(),
+                directory,
             })
-        })();
+        });
         let old = place
             .as_ref()
             .and_then(|place| place.read().ok())
@@ -384,7 +420,9 @@ impl Seen {
         let Some(place) = self.place.as_ref().filter(|_| !learned.is_empty()) else {
             return;
         };
-        learned.sort_unstable_by_key(|record| record.key);
+        // The last of several about one key: a HEAD, then the upload.
+        learned.reverse();
+        learned.sort_by_key(|record| record.key);
         learned.dedup_by_key(|record| record.key);
         let today = today();
         let mut out = Vec::with_capacity(self.old.len() + learned.len() * RECORD);
@@ -407,6 +445,150 @@ impl Seen {
         for record in new {
             record.encode(&mut out);
         }
-        let _ = place.write(&out);
+        if place.write(&out).is_ok() {
+            place.expire();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::listing::engine::Entry;
+    use super::*;
+
+    const NOW: i64 = 1_790_000_000;
+
+    fn metadata(mtime: i64) -> Metadata {
+        Metadata {
+            kind: ObjectKind::Symlink,
+            mode: 0o640,
+            uid: 1,
+            gid: 2,
+            mtime,
+            nsec: 3,
+            hash: None,
+            hash_algorithm: crate::hashing::HashAlgorithm::Blake3,
+        }
+    }
+    fn object(key: &str, etag: &str, modified: i64) -> Object {
+        Object {
+            key: key.into(),
+            size: 4,
+            etag: format!("\"{etag}\""),
+            version: None,
+            metadata: Some(metadata(-5)),
+            checksums: Default::default(),
+            mtime: modified,
+        }
+    }
+    fn entry(key: &str, etag: &str, modified: i64) -> Entry {
+        Entry {
+            key: key.into(),
+            size: 4,
+            last_modified: Some((modified, 999_000_000)),
+            etag: Some(etag.into()),
+            storage_class: None,
+        }
+    }
+    fn open(directory: &std::path::Path) -> Seen {
+        Seen::open_at(Some(directory.join("seen")), "a prefix")
+    }
+
+    #[test]
+    fn records_survive_and_the_last_one_about_a_key_counts() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let seen = open(temp.path());
+        assert!(seen.is_empty());
+        seen.learn(&object("a", "1", NOW), NOW + SETTLED);
+        seen.learn(&object("b", "old", NOW), NOW + SETTLED);
+        seen.uploaded("b", 4, Some("new"), &metadata(8), NOW + 100);
+        seen.save();
+
+        let seen = open(temp.path());
+        assert!(seen.object("c", 4, false).is_none());
+        let a = seen.object("a", 4, true).unwrap();
+        assert_eq!((a.size, a.metadata), (4, Some(metadata(-5))));
+        // The time of an upload is known only roughly, and says nothing of
+        // metadata replaced since.
+        assert!(seen.object("b", 4, true).is_none());
+        assert!(!seen.listed(&entry("b", "old", NOW)));
+        assert!(seen.current("b", 4, false).is_none());
+        assert!(seen.listed(&entry("b", "new", NOW + 97)));
+        let b = seen.current("b", 4, false).unwrap();
+        assert_eq!(b.metadata, Some(metadata(8)));
+
+        // Another copy adds to them.
+        seen.learn(&object("c", "2", NOW), NOW);
+        seen.save();
+        let seen = open(temp.path());
+        assert_eq!(seen.len(), 3);
+        assert!(seen.object("a", 4, true).is_some());
+        // An object just written can be written again within the second.
+        assert!(seen.object("c", 4, true).is_none());
+        assert!(seen.object("c", 4, false).is_some());
+    }
+
+    #[test]
+    fn a_listing_must_show_the_same_etag_size_and_time() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let seen = open(temp.path());
+        seen.learn(&object("a", "1", NOW), NOW + SETTLED);
+        seen.uploaded("b", 4, Some("1"), &metadata(8), NOW);
+        seen.uploaded("no etag", 4, None, &metadata(8), NOW);
+        seen.uploaded("no date", 4, Some("1"), &metadata(8), i64::MIN);
+        seen.save();
+        let seen = open(temp.path());
+        assert_eq!(seen.len(), 2);
+        let larger = Entry {
+            size: 5,
+            ..entry("a", "1", NOW)
+        };
+        let timeless = Entry {
+            last_modified: None,
+            ..entry("a", "1", NOW)
+        };
+        for other in [
+            entry("a", "2", NOW),
+            entry("a", "1", NOW + 1),
+            entry("b", "1", NOW + 61),
+            entry("b", "1", NOW - 61),
+            larger,
+            timeless,
+        ] {
+            assert!(!seen.listed(&other), "{other:?}");
+        }
+        assert!(seen.current("a", 4, false).is_none());
+        assert!(seen.listed(&entry("a", "1", NOW)));
+        assert!(seen.current("a", 4, false).is_some());
+    }
+
+    #[test]
+    fn unused_records_and_files_expire() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let seen = open(temp.path());
+        for key in ["used", "unused"] {
+            seen.learn(&object(key, "1", NOW), NOW + SETTLED);
+        }
+        for record in seen.learned.lock().unwrap().iter_mut() {
+            record.day -= KEEP_DAYS + 1;
+        }
+        seen.save();
+        let days = |days: u64| SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        let other = |name: &str, age: u64| {
+            let path = temp.path().join("seen").join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(days(age)).unwrap();
+            path
+        };
+        let (old, recent) = (other("old", 91), other("recent", 80));
+
+        let seen = open(temp.path());
+        assert!(seen.listed(&entry("used", "1", NOW)));
+        seen.learn(&object("new", "1", NOW), NOW + SETTLED);
+        seen.save();
+        let seen = open(temp.path());
+        assert!(seen.object("used", 4, true).is_some());
+        assert!(seen.object("unused", 4, true).is_none());
+        assert!(!old.exists() && recent.exists());
     }
 }

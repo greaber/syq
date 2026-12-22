@@ -35,6 +35,8 @@ struct Store {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
     temp: tempfile::TempDir,
+    /// Whether syq takes the service to list in byte order, in debug builds.
+    divides: &'static str,
 }
 
 const START: i64 = 1_790_000_000;
@@ -250,6 +252,7 @@ impl Store {
             stop,
             worker: Some(worker),
             temp: test_support::tempdir().unwrap(),
+            divides: "0",
         }
     }
     fn path(&self, name: &str) -> std::path::PathBuf {
@@ -283,6 +286,7 @@ impl Store {
             .env("AWS_SHARED_CREDENTIALS_FILE", self.path("no-credentials"))
             .env("XDG_CACHE_HOME", self.path("cache"))
             .env(TREAT_HTTP_AS_HTTPS, "1")
+            .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
             .current_dir(self.temp.path())
             .capture_output()
             .unwrap();
@@ -378,13 +382,20 @@ fn replace_two(store: &Store) {
 
 #[test]
 fn a_rerun_of_an_upload_needs_only_the_listing() {
-    for count in [100, 2100] {
-        let store = uploaded(count);
+    for (count, divides) in [(100, "0"), (2100, "0"), (100, "1"), (2100, "1")] {
+        let mut store = uploaded(count);
+        store.divides = divides;
         for _ in 0..2 {
             let again = store.upload(&[]);
             only_lists(&again);
             assert!(asked(&again, "LIST") <= 4, "{again:?}");
         }
+        // Where the order of a listing is known, it also shows what is new.
+        std::fs::write(store.path("tree/00500x"), "new").unwrap();
+        let again = store.upload(&[]);
+        assert_eq!(asked(&again, "PUT"), 1, "{again:?}");
+        assert!(asked(&again, "HEAD") <= 1, "{again:?}");
+        assert!(divides == "0" || asked(&again, "HEAD") == 0, "{again:?}");
     }
 }
 
