@@ -1266,3 +1266,36 @@ fn a_hash_comparison_can_supply_the_changed_download() {
         assert_eq!(server.requests.load(Ordering::Relaxed), 2);
     }
 }
+
+#[test]
+fn a_compared_download_still_checks_the_mapping_digest_before_replacement() {
+    for correct in [false, true] {
+        let temp = test_support::tempdir().unwrap();
+        let server = Server::start("existing-policy-hash-sha256");
+        let local = temp.path().join("local");
+        file(&local, b"change", 10);
+        let expected = if correct { b"stored" } else { b"absent" };
+        let digest = format!("blake3:{}", blake3::hash(expected).to_hex());
+        let mapping = expected_mapping(temp.path(), "object", "local", &digest);
+        let output = server.cp(
+            temp.path(),
+            &[
+                "--mapping",
+                &mapping,
+                "--from",
+                "s3://bucket",
+                "--into",
+                ".",
+                "--if-exists=update",
+                "--compare=hash",
+            ],
+        );
+        assert_eq!(output.status.success(), correct, "{}", output_text(&output));
+        assert_eq!(
+            std::fs::read(local).unwrap(),
+            if correct { b"stored" } else { b"change" }
+        );
+        assert!(server.gate.0.load(Ordering::Relaxed));
+        assert_eq!(server.requests.load(Ordering::Relaxed), 2);
+    }
+}
