@@ -1975,6 +1975,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_directory_the_walk_takes_itself_is_no_longer_asked_for() {
+        let directory = crate::test_support::tempdir().unwrap();
+        for name in ["a", "b"] {
+            fs::create_dir(directory.path().join(name)).unwrap();
+        }
+        // The walk's patience lasts, so there is no thread to take them.
+        let mut reader = reader(reading(directory.path()), 2, Duration::MAX);
+        let start = reader.start_at("");
+        let found = below(reader.entries(&start));
+        found.iter().for_each(|directory| reader.hurry(directory));
+        assert_eq!(reader.ahead.lock().soon.len(), 2);
+        assert!(reader.entries(&found[0]).is_empty());
+        let mut state = reader.ahead.lock();
+        assert_eq!((state.soon.len(), state.wanted.len()), (1, 1));
+        let Some(Job::Read(next, false)) = state.next() else {
+            panic!("there is nothing to read");
+        };
+        assert!(Arc::ptr_eq(&next, &found[1]));
+    }
+
     /// A directory opens through the one it is in while that is among the last
     /// that were read, so that a deep one takes no walk through all its parents.
     #[test]

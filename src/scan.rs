@@ -1035,6 +1035,60 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
+    /// The lookups of listed directories hold a descriptor each. When there
+    /// are fewer than threads to look them up, the list is still scanned.
+    #[test]
+    fn listed_directories_are_scanned_with_few_descriptors() {
+        const CHILD_ENV: &str = "SYQ_TEST_LISTED_SCAN_LOW_FD_CHILD";
+        const TEST_NAME: &str = "scan::tests::listed_directories_are_scanned_with_few_descriptors";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .status_guarded()
+                .unwrap();
+            assert!(status.success(), "low descriptor subprocess failed");
+            return;
+        }
+        let temp = crate::test_support::tempdir().unwrap();
+        let listed: Vec<_> = (0..2000)
+            .map(|index| format!("in/{index:04}").into_bytes())
+            .collect();
+        for path in &listed {
+            let path = temp.path().join(std::str::from_utf8(path).unwrap());
+            fs::create_dir_all(path.join("below")).unwrap();
+        }
+        let root = Arc::new(Root::open(temp.path()).unwrap());
+        root.assume_network_file_system_for_test();
+        let mut limits = crate::fsops::nofile_limits().unwrap();
+        limits.rlim_cur = 128;
+        crate::fsops::set_nofile_limits(&limits).unwrap();
+        // The pool of lookups starts before its threads find nothing to open.
+        crate::fsops::parallel_map_from(1, &[(); 64], |_| std::thread::yield_now());
+        let mut others = Vec::new();
+        while let Ok(other) = File::open("/dev/null") {
+            others.push(other);
+        }
+        others.truncate(others.len() - 6);
+        let mut found = Vec::new();
+        let scanned = scan_descriptor_selected(
+            root,
+            b"",
+            &listed,
+            &mut |batch| {
+                found.extend(batch.into_iter().map(|entry| entry.path));
+                Ok(())
+            },
+            Batching::Normal,
+            None,
+            &mut |warning| panic!("{warning}"),
+        );
+        drop(others);
+        scanned.unwrap();
+        let expected = listed.iter().map(|path| [path, &b"/below"[..]].concat());
+        assert_eq!(found, expected.collect::<Vec<_>>());
+    }
+
     #[test]
     fn small_local_scan_bounds_batches_and_reports_the_same_files() {
         let temp = crate::test_support::tempdir().unwrap();
