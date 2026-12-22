@@ -1,0 +1,132 @@
+//! Runs copies against storage with programmable timing.
+//!
+//! `wind-tunnel guest PLAN RESULTS` is the first process of the virtual
+//! machine that `scripts/wind-tunnel.py` boots, where waiting takes no real
+//! time. `wind-tunnel native PLAN RESULTS` runs the same plan in real time,
+//! in a user and mount namespace of its own.
+
+mod fuse;
+mod model;
+mod run;
+mod tree;
+
+use serde_json::{json, Value};
+use std::ffi::CString;
+use std::io::{self, Write};
+use std::path::Path;
+
+fn mount_with(source: &str, target: &str, kind: &str, flags: u64, options: &str) -> io::Result<()> {
+    let [source, target, kind, options] =
+        [source, target, kind, options].map(|text| CString::new(text).unwrap());
+    // SAFETY: NUL-terminated strings that outlive the call.
+    let result = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            kind.as_ptr(),
+            flags,
+            options.as_ptr().cast(),
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn mount(source: &str, target: &str, kind: &str, options: &str) -> io::Result<()> {
+    mount_with(source, target, kind, 0, options)
+}
+
+/// Show `file` at `target` too.
+fn bind(file: &Path, target: &Path) -> io::Result<()> {
+    let [file, target] = [file, target].map(|path| path.display().to_string());
+    mount_with(&file, &target, "", libc::MS_BIND, "")
+}
+
+fn unmount(target: &Path) -> io::Result<()> {
+    let target = CString::new(target.as_os_str().as_encoded_bytes())?;
+    // SAFETY: a NUL-terminated path that outlives the call.
+    if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// What an init system would have done for a machine that runs a copy.
+fn prepare_machine(results: &str) -> io::Result<()> {
+    mount("proc", "/proc", "proc", "")?;
+    mount("sys", "/sys", "sysfs", "")?;
+    mount("tmp", "/tmp", "tmpfs", "size=90%,nr_inodes=4m")?;
+    std::fs::create_dir("/tmp/results")?;
+    mount("results", "/tmp/results", "hostfs", results)?;
+    std::fs::write("/proc/sys/fs/inotify/max_queued_events", "4194304")?;
+    // SAFETY: an interface request with a zeroed, NUL-terminated name, and
+    // limits passed by reference.
+    unsafe {
+        let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        let mut request: libc::ifreq = std::mem::zeroed();
+        request.ifr_name[0] = b'l' as libc::c_char;
+        request.ifr_name[1] = b'o' as libc::c_char;
+        request.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        if libc::ioctl(socket, libc::SIOCSIFFLAGS, &request) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        libc::close(socket);
+        // What systemd gives a login session.
+        let limit = libc::rlimit {
+            rlim_cur: 1024,
+            rlim_max: 524_288,
+        };
+        libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+    }
+    Ok(())
+}
+
+fn run_plan(plan: &Path, work: &Path, results: &Path) -> io::Result<()> {
+    let plan: Value = serde_json::from_slice(&std::fs::read(plan)?)?;
+    let mut out = std::fs::File::create(results.join("results.ndjson"))?;
+    for case in plan["runs"].as_array().into_iter().flatten() {
+        let result = run::measure(case, work, results)
+            .unwrap_or_else(|error| json!({"id": case["id"], "error": error.to_string()}));
+        writeln!(out, "{result}")?;
+    }
+    Ok(())
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    // The virtual machine's kernel appends an argument of its own.
+    let [role, plan, results, ..] = arguments.as_slice() else {
+        eprintln!("usage: wind-tunnel guest|native PLAN RESULTS");
+        std::process::exit(2);
+    };
+    let outcome = match role.as_str() {
+        "guest" => prepare_machine(results).and_then(|()| {
+            std::fs::create_dir("/tmp/work")?;
+            run_plan(
+                Path::new(plan),
+                Path::new("/tmp/work"),
+                Path::new("/tmp/results"),
+            )
+        }),
+        "native" => {
+            let work = Path::new(results).join("work");
+            std::fs::create_dir_all(&work)
+                .and_then(|()| mount("work", &work.display().to_string(), "tmpfs", ""))
+                .and_then(|()| run_plan(Path::new(plan), &work, Path::new(results)))
+        }
+        _ => Err(io::Error::other(format!("no role {role}"))),
+    };
+    if let Err(error) = &outcome {
+        eprintln!("wind-tunnel: {error}");
+    }
+    if role == "guest" {
+        // SAFETY: ends the virtual machine. Its files were in memory and its
+        // results are written through to the host.
+        unsafe { libc::reboot(libc::RB_POWER_OFF) };
+    }
+    std::process::exit(i32::from(outcome.is_err()));
+}
