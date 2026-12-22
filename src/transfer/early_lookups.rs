@@ -20,8 +20,8 @@ use super::*;
 use crate::conn::PendingReply;
 
 /// Consecutive short, file-only subtree walks. Their parents have already
-/// been planned by the list. Keep the original batch boundaries so that a
-/// repair in one can invalidate the answers for every later walk.
+/// been planned by the list. Keep the original batch boundaries and
+/// validate each slice of the reply as for other early lookups.
 #[derive(Default)]
 pub(super) struct SubtreeFiles {
     batches: Vec<Vec<Entry>>,
@@ -40,7 +40,10 @@ impl SubtreeFiles {
         dst_root: &[u8],
         pl: &Planner<'_>,
     ) -> bool {
-        if batch.is_empty() || self.paths.len() + batch.len() > STARTUP_BATCH_FILES {
+        if batch.is_empty()
+            || self.batches.len() >= Self::MAX_WALKS
+            || self.paths.len() + batch.len() > STARTUP_BATCH_FILES
+        {
             return false;
         }
         let mut bytes = self.bytes;

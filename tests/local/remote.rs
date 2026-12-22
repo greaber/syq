@@ -5041,6 +5041,7 @@ fn files_from_overlaps_do_not_split_unrelated_remote_lookups() {
             .args(["-rt", "--files-from", &t.s("list"), &t.s("src/")])
             .arg(format!("fake:{}", t.s("dst")))
             .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+            .env("SYQ_TEST_EARLY_LOOKUPS", t.path("early"))
             .run()
             .unwrap();
         assert_output_ok(&output);
@@ -5051,6 +5052,40 @@ fn files_from_overlaps_do_not_split_unrelated_remote_lookups() {
         // Each unrelated run has 16 leaves. Allow the scanner to flush
         // partial batches, but neither run should require 16 round trips.
         assert!(destination_lookup_count(&lookups) < 16, "{lookups}");
+        let early = fs::read_to_string(t.path("early")).unwrap();
+        assert!(early.lines().any(|line| line == "shared used"), "{early}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn files_from_overlap_observes_source_metadata_changed_by_an_earlier_repair() {
+    // The SSH receiver writes to src/shared. Its first destination is
+    // exactly the local sender's second source, with no hard links.
+    let t = Tmp::new();
+    let first = t.path("src/a/file");
+    let shared = t.path("src/shared/a/file");
+    let last = t.path("src/shared/shared/a/file");
+    for path in [&first, &shared, &last] {
+        write(path, b"file");
+        set_mtime(path, 1_600_000_000);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::create_dir_all(t.path("src/tree/child")).unwrap();
+    write(&t.path("list"), b"a\nshared/a\ntree\ntree/child\n");
+    let out = confinement_remote_command(&t, false)
+        .args(["-rpt", "--files-from", &t.s("list"), &t.s("src/")])
+        .arg(format!("fake:{}", t.s("src/shared")))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    for path in [&shared, &last] {
+        assert_eq!(
+            fs::metadata(path).unwrap().mode() & 0o777,
+            0o600,
+            "{path:?}"
+        );
     }
 }
 
@@ -5075,7 +5110,6 @@ fn files_from_overlap_refreshes_later_files_after_an_earlier_repair() {
         .args(["-rpt", "--files-from", &t.s("list"), &t.s("src/")])
         .arg(format!("fake:{}", t.s("dst")))
         .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
-        .env("SYQ_TEST_EARLY_LOOKUPS", t.path("early"))
         .env("SYQ_TEST_QUICK_META_READY_FILE", &held)
         .env("SYQ_TEST_QUICK_META_CONTINUE_FILE", &release)
         .stdout(Stdio::piped())
@@ -5092,60 +5126,71 @@ fn files_from_overlap_refreshes_later_files_after_an_earlier_repair() {
         0o600
     );
     let lookups = fs::read_to_string(t.path("lookups")).unwrap();
-    assert!(
-        lookups.lines().any(|line| line == "batch 0 2 false"),
-        "{lookups}"
-    );
-    let early = fs::read_to_string(t.path("early")).unwrap();
+    // Permission repairs must keep the walks separate even if the
+    // destination initially appears to match the second file.
     assert_eq!(
-        early
+        lookups
             .lines()
-            .filter(|s| s.starts_with("shared "))
-            .collect::<Vec<_>>(),
-        ["shared used", "shared repeated"]
+            .filter(|line| *line == "batch 0 1 false")
+            .count(),
+        2,
+        "{lookups}"
     );
 }
 
 #[cfg(debug_assertions)]
 #[test]
 fn files_from_overlap_applies_an_earlier_file_before_a_later_scan_error() {
-    let t = Tmp::new();
-    for side in ["src", "dst"] {
-        let path = t.path(&format!("{side}/first/file"));
-        write(&path, b"file");
-        set_mtime(&path, 1_600_000_000);
-        fs::set_permissions(
-            &path,
-            fs::Permissions::from_mode(if side == "src" { 0o600 } else { 0o644 }),
-        )
-        .unwrap();
+    for flags in ["-rt", "-rpt"] {
+        let t = Tmp::new();
+        for side in ["src", "dst"] {
+            let path = t.path(&format!("{side}/first/file"));
+            write(&t.path(&format!("{side}/next/file")), b"next");
+            write(&path, b"file");
+            set_mtime(&path, 1_600_000_000);
+            fs::set_permissions(
+                &path,
+                fs::Permissions::from_mode(if side == "src" { 0o600 } else { 0o644 }),
+            )
+            .unwrap();
+        }
+        for path in ["src/gone", "src/tree/child"] {
+            fs::create_dir_all(t.path(path)).unwrap();
+        }
+        write(&t.path("list"), b"first\nnext\ngone\ntree\ntree/child\n");
+        let held = t.path("scanning");
+        let release = t.path("continue");
+        let mut child = confinement_remote_command(&t, false)
+            .args([flags, "--files-from", &t.s("list"), &t.s("src/")])
+            .arg(format!("fake:{}", t.s("dst")))
+            .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &held)
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &release)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &held, "first selected walk");
+        fs::remove_dir(t.path("src/gone")).unwrap();
+        release_confinement_barrier(&release);
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(stderr_of(&out).contains("No such file"), "{out:?}");
+        if flags == "-rpt" {
+            assert_eq!(
+                fs::metadata(t.path("dst/first/file")).unwrap().mode() & 0o777,
+                0o600
+            );
+        } else {
+            // The two complete walks were pending when the next one failed.
+            let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+            assert!(
+                lookups.lines().any(|line| line == "batch 0 2 false"),
+                "{lookups}"
+            );
+        }
     }
-    for path in ["src/second", "src/tree/child"] {
-        fs::create_dir_all(t.path(path)).unwrap();
-    }
-    write(&t.path("list"), b"first\nsecond\ntree\ntree/child\n");
-    let held = t.path("scanning");
-    let release = t.path("continue");
-    let mut child = confinement_remote_command(&t, false)
-        .args(["-rpt", "--files-from", &t.s("list"), &t.s("src/")])
-        .arg(format!("fake:{}", t.s("dst")))
-        .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "")
-        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &held)
-        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &release)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &held, "first selected walk");
-    fs::remove_dir(t.path("src/second")).unwrap();
-    release_confinement_barrier(&release);
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success(), "{out:?}");
-    assert!(stderr_of(&out).contains("No such file"), "{out:?}");
-    assert_eq!(
-        fs::metadata(t.path("dst/first/file")).unwrap().mode() & 0o777,
-        0o600
-    );
 }
 
 #[cfg(debug_assertions)]

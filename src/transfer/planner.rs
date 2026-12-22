@@ -1384,8 +1384,15 @@ impl Planner<'_> {
                     // Keep the walk and the completion decision for each
                     // root. Only plain files from short walks can share
                     // their destination observations across roots.
+                    // The receiver may share a filesystem with the sender.
+                    // A matching file's metadata repair could then change a
+                    // later source before its walk. With only -t, a quick
+                    // match already implies matching times.
                     let mut files = (!disjoint
                         && self.can_share_lookups()
+                        && self.opts.matching_flags & !flags::TIMES == 0
+                        && !self.opts.size_only
+                        && self.opts.mapping_metadata.is_empty()
                         && !self.filters_scanned_entries()
                         && self.opts.source_removals.is_none()
                         && self.sched.scan_batches() == crate::scan::Batching::Normal)
