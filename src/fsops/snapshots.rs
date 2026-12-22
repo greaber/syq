@@ -145,6 +145,13 @@ pub(super) struct PendingLink {
     passed_over: u8,
 }
 
+impl PendingLink {
+    fn targets(&self, target: &RootedTarget) -> bool {
+        self.target.root.identity() == target.root.identity()
+            && self.target.relative == target.relative
+    }
+}
+
 /// What a same-name snapshot file offers.
 enum Candidate {
     /// It can be linked, as `RootMetadata` showed it.
@@ -164,11 +171,10 @@ impl FsOps {
         remove_partials: bool,
     ) -> Result<Response> {
         let target = self.destination_mutation_target(path)?;
-        let location = target.location();
         let index = self
             .snapshot_links
             .iter()
-            .position(|link| link.target.location() == location)
+            .position(|link| link.targets(&target))
             .context("no snapshot link prepared for this target")?;
         let pending = self.snapshot_links.swap_remove(index);
         // Whatever stops the link, the file is copied instead.
@@ -240,19 +246,13 @@ impl FsOps {
             // nothing to resume or clean up. An unknown scan proves nothing.
             if self.descriptor_session.partials.contains(&target) != Some(false)
                 || self.snapshot_links.len() >= FD_CACHE_MAX
-                || self
-                    .snapshot_links
-                    .iter()
-                    .any(|link| link.target.location() == target.location())
+                || self.snapshot_links.iter().any(|link| link.targets(&target))
             {
                 return Ok(Response::Snapshot(SnapshotReply::TryAlone));
             }
             // Charge the held files to this connection's existing descriptor
             // cache. No range reads or writes interleave with a group.
-            while self.fds.len() + self.snapshot_links.len() >= FD_CACHE_MAX {
-                let victim = self.fd_order.remove(0);
-                self.fds.remove(&victim);
-            }
+            self.make_cache_room();
         }
         let lookup = snapshot_path(snapshots, &target, &plan.lookup);
         // Notices for directories passed over, raised only if no later one

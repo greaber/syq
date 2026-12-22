@@ -59,7 +59,8 @@ impl Worker {
             .unwrap_or(crate::fsops::FD_CACHE_MAX)
             .saturating_sub(self.publications.len() + 1)
             .min(crate::fsops::FD_CACHE_MAX)
-            .min(self.fast_batch_files);
+            .min(self.fast_batch_files)
+            .min(self.opts.tuning.pipeline_depth.unwrap_or(usize::MAX));
         let budget = self
             .opts
             .tuning
@@ -171,11 +172,10 @@ impl Worker {
     }
 
     fn snapshot_error(&mut self, idx: usize, error: anyhow::Error) -> Result<()> {
-        if self.transport_dead() || crate::conn::is_deferred_request_error(&error) {
-            return Err(error);
-        }
+        // On a connection failure the caller still owns this probe.
+        self.file_error(idx, error)?;
         self.sched.ranges_ready(idx, vec![]);
-        self.file_error(idx, error)
+        Ok(())
     }
 
     pub(super) fn snapshot_linked(

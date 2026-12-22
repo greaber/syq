@@ -12322,3 +12322,52 @@ fn snapshot_pull_requeues_only_unfinished_probes_after_a_lost_reply() {
     }
     assert!(sched.finished());
 }
+
+#[test]
+fn snapshot_pull_error_in_one_check_cannot_authorize_its_link_or_stop_a_peer() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture();
+    {
+        let mut src = src.lock().unwrap();
+        src.auto_small_size = None;
+        src.replies
+            .push_back(Response::Err("cannot stat source".into()));
+        src.replies.push_back(Response::Stats(vec![Some(
+            pipeline_job(b"b", 512).data.entry.to_entry(),
+        )]));
+    }
+    worker.fast_batch_files = 2;
+    worker.process_item(sched.next()).unwrap();
+    let src = src.lock().unwrap();
+    let confirmed = match &src.requests[1] {
+        Request::StatMany { paths, .. } => &paths[0],
+        _ => panic!("expected second source check"),
+    };
+    let dst = dst.lock().unwrap();
+    assert_eq!(dst.requests.len(), 3);
+    assert!(
+        matches!(&dst.requests[2], Request::PublishSnapshot { path, .. }
+        if path.starts_with(confirmed))
+    );
+    assert_eq!(worker.progress.files_done.load(Relaxed), 1);
+    assert_eq!(worker.progress.errors.load(Relaxed), 1);
+}
+
+#[test]
+fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
+    let (_, _, _, worker) = snapshot_pull_fixture();
+    assert!(worker.snapshot_candidate(0));
+    for set in [
+        (|o: &mut Opts| o.checksum = true) as fn(&mut Opts),
+        |o| o.hash_or_copy = true,
+        |o| o.snapshots.dedupe = true,
+        |o| o.restricted_receiver = true,
+        |o| o.restricted_source = true,
+        |o| o.hardlinks = true,
+        |o| o.dst_remote = true,
+        |o| o.src_remote = false,
+    ] {
+        let (_, _, _, mut worker) = snapshot_pull_fixture();
+        set(Arc::get_mut(&mut worker.opts).unwrap());
+        assert!(!worker.snapshot_candidate(0));
+    }
+}

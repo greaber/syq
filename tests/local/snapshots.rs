@@ -283,9 +283,10 @@ fn snapshot_flags_reject_unsupported_endpoints() {
     }
 }
 
-fn ssh_pull(tree: &Tmp, snapshot: &str) -> Output {
+fn ssh_pull_command(tree: &Tmp, snapshot: &str) -> Command {
     let rsh = fake_rsh(tree);
-    Command::new(env!("CARGO_BIN_EXE_syq"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
         .current_dir(&tree.0)
         .args(["cp", "--no-tcp", snapshot, "--from", "host", "--srcs-in"])
         .arg(tree.path("src"))
@@ -296,9 +297,12 @@ fn ssh_pull(tree: &Tmp, snapshot: &str) -> Output {
         .env("FAKE_REMOTE_BIN", tree.path("remote-bin"))
         .env("FAKE_RSH_LOG", tree.path("rsh.log"))
         .env("XDG_CONFIG_HOME", tree.path("config"))
-        .env("XDG_CACHE_HOME", tree.path("cache"))
-        .run()
-        .unwrap()
+        .env("XDG_CACHE_HOME", tree.path("cache"));
+    command
+}
+
+fn ssh_pull(tree: &Tmp, snapshot: &str) -> Output {
+    ssh_pull_command(tree, snapshot).run().unwrap()
 }
 
 #[test]
@@ -568,27 +572,8 @@ fn snapshot_pull_rechecks_each_held_donor_source_and_destination() {
     write(&partial, b"junk");
     let ready = tree.path("ready");
     let go = tree.path("continue");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
-        .current_dir(&tree.0)
-        .args([
-            "cp",
-            "--no-tcp",
-            "--link-dest=old",
-            "--if-exists=keep",
-            "--performance-tuning=workers=1",
-            "--from",
-            "host",
-            "--srcs-in",
-        ])
-        .arg(tree.path("src"))
-        .args(["--into", "dst", "--rsh"])
-        .arg(fake_rsh(&tree))
-        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
-        .env("FAKE_REMOTE_HOME", tree.path("remote-home"))
-        .env("FAKE_REMOTE_BIN", tree.path("remote-bin"))
-        .env("FAKE_RSH_LOG", tree.path("rsh.log"))
-        .env("XDG_CONFIG_HOME", tree.path("config"))
-        .env("XDG_CACHE_HOME", tree.path("cache"))
+    let mut child = ssh_pull_command(&tree, "--link-dest=old")
+        .args(["--if-exists=keep", "--performance-tuning=workers=1"])
         .env("SYQ_TEST_SNAPSHOT_READY_FILE", &ready)
         .env("SYQ_TEST_SNAPSHOT_CONTINUE_FILE", &go)
         .stdout(Stdio::piped())

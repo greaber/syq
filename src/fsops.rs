@@ -2659,7 +2659,7 @@ impl FsOps {
     /// Close the oldest cached descriptor if the cache is full, before
     /// another is opened for it.
     fn make_cache_room(&mut self) {
-        if self.fds.len() >= FD_CACHE_MAX {
+        if self.fds.len() + self.snapshot_links.len() >= FD_CACHE_MAX {
             let victim = self.fd_order.remove(0);
             self.fds.remove(&victim);
         }
