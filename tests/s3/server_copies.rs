@@ -668,7 +668,8 @@ fn options_these_copies_cannot_honor_are_refused() {
     for (options, message) in [
         (&["--detach"][..], "--detach is not supported for copies between an SSH server and S3"),
         (&["--auth-from", "ssh"], "S3 authorization requires --auth-from @NAME"),
-        (&["--mapping", "manifest"], "--mapping and --stream-mapping-fd are not supported for copies between an SSH server and S3"),
+        (&["--mapping", "manifest"], "--mapping, --mapping-fd and --stream-mapping-fd cannot be used between an SSH server and S3"),
+        (&["--mapping-fd", "0"], "--mapping, --mapping-fd and --stream-mapping-fd cannot be used between an SSH server and S3"),
         (&["--coordinate-at", "dst"], "--coordinate-at is not supported for S3 copies"),
         (&["--peer-auth", "broker"], "--peer-auth is not supported for S3 copies"),
         (&["--no-tcp"], "--no-tcp is not supported for S3 copies"),

@@ -659,7 +659,16 @@ fn local_receiver_starts_from_the_running_build_after_its_file_is_replaced() {
     // The coordinator reads the whole manifest before it starts the receiver.
     // A debug receiver pauses after creating dst, so the test can inspect it.
     let mut child = Command::new(&program)
-        .args(["cp", "--mapping", "-", "-C", "src", "--into", "dst", "-q"])
+        .args([
+            "cp",
+            "--mapping-fd",
+            "0",
+            "-C",
+            "src",
+            "--into",
+            "dst",
+            "-q",
+        ])
         .current_dir(t.path(""))
         .env("SYQ_TEST_CREATED_DIRECTORY_SUFFIX", "dst")
         .env("SYQ_TEST_CREATED_DIRECTORY_READY_FILE", &ready)
@@ -756,7 +765,16 @@ fn copy_after_replacing_syq(t: &Tmp, replacement: &Path) -> (std::process::ExitS
     let errors = File::create(t.path("stderr")).unwrap();
     // The coordinator reads the whole manifest before it starts the receiver.
     let mut child = Command::new(&program)
-        .args(["cp", "--mapping", "-", "-C", "src", "--into", "dst", "-q"])
+        .args([
+            "cp",
+            "--mapping-fd",
+            "0",
+            "-C",
+            "src",
+            "--into",
+            "dst",
+            "-q",
+        ])
         .current_dir(t.path(""))
         .process_group(0)
         .stdin(Stdio::piped())

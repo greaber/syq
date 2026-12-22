@@ -107,15 +107,6 @@ pub fn run(arguments: &[OsString]) -> Result<i32> {
         )?;
     } else {
         for operand in operands {
-            if operand == "-" {
-                succeeded &= copy_one(
-                    &mut stdin.lock(),
-                    OsStr::new("standard input"),
-                    &mut output,
-                    &mut pace,
-                )?;
-                continue;
-            }
             match File::open(operand) {
                 Ok(mut file) => {
                     succeeded &= copy_one(&mut file, operand, &mut output, &mut pace)?;

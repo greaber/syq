@@ -319,8 +319,8 @@ fn acl_mapping_mode_controls_mask_and_rerun_comparison() {
         &t.path(""),
         &[
             "--copy-metadata=acls",
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -337,8 +337,8 @@ fn acl_mapping_mode_controls_mask_and_rerun_comparison() {
         &[
             "--dry-run",
             "--copy-metadata=acls",
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",

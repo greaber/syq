@@ -427,7 +427,7 @@ fn native_named_symlinks_are_refused_together_and_map_writes_nothing() {
     fs::remove_dir_all(t.path("out")).unwrap();
 
     // syq map checks every selector before writing any entry, so a pipeline
-    // into `syq cp --mapping -` never gets a partial mapping.
+    // into `syq cp --mapping-fd 0` never gets a partial mapping.
     for (selectors, expected) in [
         (vec!["a", "current"], "--src-non-dir current"),
         (vec!["a", "missing"], "missing"),

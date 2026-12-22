@@ -115,14 +115,14 @@ def main():
         directory = work / "success"
         write(directory / "src/Berlin/IMG.JPG", "img")
         write(directory / "src/Notes.TXT", "hello")
-        syq(directory, "cp", "--performance-tuning", "workers=1", "-C", "src", "--mapping", "-",
+        syq(directory, "cp", "--performance-tuning", "workers=1", "-C", "src", "--mapping-fd", "0",
             "--into", "dst", "--results", "raw.ndjson", "-q", stdin=MAPPING_MANIFEST)
         normalize(directory / "raw.ndjson", "success.ndjson")
 
         # partial: one mapping entry's source is missing; the rest settle. Exit 23.
         directory = work / "partial"
         write(directory / "src/present.txt", "ok")
-        syq(directory, "cp", "--performance-tuning", "workers=1", "-C", "src", "--mapping", "-",
+        syq(directory, "cp", "--performance-tuning", "workers=1", "-C", "src", "--mapping-fd", "0",
             "--into", "dst", "--results", "raw.ndjson", "-q", check=False, stdin=(
                 '{"src":{"encoding":"utf-8","value":"present.txt"},"dst":{"encoding":"utf-8",'
                 '"value":"present.txt"},"kind":"file"}\n'
@@ -141,7 +141,7 @@ def main():
         # explicit mtime request and mismatch keep a metadata_differs trace in the fixture.
         touch_tree(directory / "src", "2024-07-01T12:00:00Z")
         touch_tree(directory / "dst", "2024-01-01T00:00:00Z")
-        syq(directory, "cp", "--performance-tuning", "workers=1", "-C", "src", "--mapping", "-",
+        syq(directory, "cp", "--performance-tuning", "workers=1", "-C", "src", "--mapping-fd", "0",
             "--into", "dst", "--copy-metadata=mtime", "-n", "--results", "raw.ndjson", "-q",
             stdin=MAPPING_MANIFEST)
         normalize(directory / "raw.ndjson", "dry-run.ndjson")

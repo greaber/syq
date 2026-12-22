@@ -7,9 +7,11 @@ buckets. For examples, start with [Copy files](../copy-files.md).
 syq cp --srcs-in project --to server --into backup --dry-run -v
 ```
 
-Put the source options (`--from`, `-C` or `--root`, `--src-fd`, selectors,
-and `--mapping`) before `--to` and the placement option. For a name that
-starts with a dash, use `./-receipt` or `--src=-receipt`.
+Put source options such as `--from`, `-C`, `--root`, `--src-fd`, `--mapping`,
+`--mapping-fd`, and source selectors before `--to` and the placement option.
+For a name that starts with a dash, use `./-receipt` or `--src=-receipt`.
+Read a mapping from stdin with `--mapping-fd 0`. Both `--mapping -` and
+`--mapping=-` read a file named `-`.
 
 For [NDJSON results](../automation.md#writing-results), use `--results-fd 1` for stdout
 or `--results FILE` for a new file. `SYQ_CP_OPTIONS` adds arguments through
@@ -40,6 +42,7 @@ syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | `--where <EXPR>` | Copy only the non-directory entries that match a source expression; directories are not filtered |
 | `--ignore <PATTERN>` | Skip paths matching a gitignore-style pattern (repeatable) |
 | `--ignore-from <FILE>` | Read gitignore-style patterns from FILE (repeatable; applied in command-line order with --ignore) |
+| `--ignore-from-fd <FD>` | Read ignore patterns from an open local descriptor (0 for stdin or 3 and above). Repeat with distinct descriptors. Rules apply in command-line order with --ignore and --ignore-from. |
 | `[PATH]...` | Named source objects (shorthand for --src) |
 
 <a id="destination-placement"></a>
@@ -56,7 +59,8 @@ syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | `--as <PATH>` | Copy one named source to exactly PATH; a symlink at PATH is not followed |
 | `--as-new <PATH>` | Like --as, but PATH must not exist |
 | `--as-existing <PATH>` | Like --as, but PATH must already exist |
-| `--mapping <FILE>` | Copy the entries of a local NDJSON mapping file (`-` reads stdin) instead of selecting sources; src paths are relative to -C and dst paths to the --into directory. Cannot be combined with --ignore or --ignore-from |
+| `--mapping <FILE>` | Copy entries from a local NDJSON mapping file instead of selecting sources. src paths are relative to -C and dst paths to the --into directory. Cannot be combined with ignore rules. For stdin use --mapping-fd 0 |
+| `--mapping-fd <FD>` | Like --mapping, reading once from an open local descriptor at its current position (0 for stdin or 3 and above) |
 
 <a id="copy-policy-and-filtering"></a>
 

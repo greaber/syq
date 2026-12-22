@@ -408,8 +408,8 @@ fn native_cp_results_stream_success_and_partial() {
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -485,8 +485,8 @@ fn native_cp_results_stream_success_and_partial() {
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -988,8 +988,8 @@ fn native_cp_results_implicit_dir_failure_is_not_a_retry_entry() {
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -1235,7 +1235,7 @@ fn automation_live_streams_validate_against_schema() {
         let t = Tmp::new();
         write(&t.path("src/Berlin/IMG.JPG"), b"img");
         write(&t.path("src/Notes.TXT"), b"hello");
-        let mut args = vec!["-C", "src", "--mapping", "-", "--into", "dst"];
+        let mut args = vec!["-C", "src", "--mapping-fd", "0", "--into", "dst"];
         args.extend_from_slice(extra);
         let results = format!("r-{name}.ndjson");
         args.extend_from_slice(&["--results", &results, "-q"]);
@@ -1254,8 +1254,8 @@ fn automation_live_streams_validate_against_schema() {
             &[
                 "-C",
                 "src",
-                "--mapping",
-                "-",
+                "--mapping-fd",
+                "0",
                 "--into",
                 "dst",
                 "--results",
@@ -1512,8 +1512,8 @@ fn preview_skips_traces_for_an_owner_it_cannot_change() {
             &[
                 "-C",
                 "/usr",
-                "--mapping",
-                "-",
+                "--mapping-fd",
+                "0",
                 "--into",
                 "dst",
                 "--copy-metadata=ownership",

@@ -55,7 +55,7 @@ def hashing(root, source, temporary):
     for name, flags in [("encrypted", []), ("plain", ["--no-tcp-encryption"])]:
         print(f"hash policy: ordinary {name} TCP", flush=True)
         destination = root + "/hash-" + name
-        command = ["syq", "cp", "--if-exists=update", "--no-progress", "--performance-tuning", "workers=1", "-C", str(local.parent), "--mapping", "-", "--to", "destination", "--into", root,
+        command = ["syq", "cp", "--if-exists=update", "--no-progress", "--performance-tuning", "workers=1", "-C", str(local.parent), "--mapping-fd", "0", "--to", "destination", "--into", root,
                    "--compare", "xxh3-128", "--integrity-checking=transfer=blake3", "--performance-tuning", "copy-path=ranges"] + flags
         run(command, data=manifest([(local.name, "hash-" + name, "file")], {"algorithm": "sha256", "value": sha256}))
         results = str(Path(temporary) / ("hash-repeat-" + name + ".ndjson"))
@@ -88,7 +88,7 @@ def hashing(root, source, temporary):
     expected = {"algorithm": "md5", "value": hashlib.md5(b"mapped contents").hexdigest()}
     selected = [("file", "checked", "file")]
     command = ["syq", "cp", "--if-exists=update", "--no-progress", "--performance-tuning", "workers=1", "--from", "source", "-C", source,
-               "--mapping", "-", "--to", "destination", "--into", destination,
+               "--mapping-fd", "0", "--to", "destination", "--into", destination,
                "--compare", "xxh3-128", "--integrity-checking=transfer=blake3"]
     run(command, data=manifest(selected, expected))
     results = str(Path(temporary) / "hash-repeat-signed.ndjson")
@@ -125,16 +125,17 @@ def direct():
         path.write_bytes(contents)
         routes = [
             ("tcp", [], str(path)),
-            ("ssh", ["--no-tcp"], "-"),
-            ("fallback", ["--tcp-ports", f"{os.environ['SYQ_REAL_SSH_BLOCKED_TCP_PORT']}-{os.environ['SYQ_REAL_SSH_BLOCKED_TCP_PORT']}"], "-"),
-            ("relay", ["--coordinate-at", "local"], "-"),
-            ("destination-coordinator", ["--coordinate-at", "dst", "--peer-auth", "broker"], "-"),
+            ("ssh", ["--no-tcp"], None),
+            ("fallback", ["--tcp-ports", f"{os.environ['SYQ_REAL_SSH_BLOCKED_TCP_PORT']}-{os.environ['SYQ_REAL_SSH_BLOCKED_TCP_PORT']}"], None),
+            ("relay", ["--coordinate-at", "local"], None),
+            ("destination-coordinator", ["--coordinate-at", "dst", "--peer-auth", "broker"], None),
         ]
         for name, flags, operand in routes:
             print(f"mapping route: {name}", flush=True)
             destination = root + "/" + name
             results_path = Path(temporary) / f"results-{name}.ndjson"
-            result = run(prefix + ["--mapping", operand, "--to", "destination", "--into", destination, "--results", str(results_path)] + flags, data=contents if operand == "-" else None)
+            mapping_args = ["--mapping-fd", "0"] if operand is None else ["--mapping", operand]
+            result = run(prefix + mapping_args + ["--to", "destination", "--into", destination, "--results", str(results_path)] + flags, data=contents if operand is None else None)
             # Every route writes the same ordinary results on this machine.
             records = [json.loads(line) for line in results_path.read_text().splitlines()]
             assert records[0]["type"] == "run" and [r["seq"] for r in records] == list(range(len(records))), records
@@ -150,7 +151,7 @@ def direct():
         selected["metadata"] = {"mode": 0o640, "mtime": 123, "mtime_nsec": 456, "uid": owner[0], "gid": owner[1]}
         metadata_manifest = (json.dumps(selected) + "\n").encode()
         destination = root + "/metadata"
-        command = prefix + ["--mapping", "-", "--to", "destination", "--into", destination, "--no-tcp", "--if-exists=update"]
+        command = prefix + ["--mapping-fd", "0", "--to", "destination", "--into", destination, "--no-tcp", "--if-exists=update"]
         # The signed mapping authorizes the metadata it sets itself; the
         # copy options are not needed for it.
         run(command, data=metadata_manifest)
@@ -160,7 +161,7 @@ def direct():
         local_source = Path(temporary) / "metadata-source"
         local_source.mkdir()
         (local_source / "file").write_bytes(b'ordinary mapping')
-        run(["syq", "cp", "--if-exists=update", "--no-progress", "-C", str(local_source), "--mapping", "-", "--to", "destination", "--into", destination, "--no-tcp"], data=metadata_manifest)
+        run(["syq", "cp", "--if-exists=update", "--no-progress", "-C", str(local_source), "--mapping-fd", "0", "--to", "destination", "--into", destination, "--no-tcp"], data=metadata_manifest)
         ssh("destination", f"from pathlib import Path; p=Path({destination!r})/'file'; assert p.read_bytes()==b'ordinary mapping'; s=p.stat(); assert s.st_mode & 0o7777==0o640; assert s.st_mtime_ns==123000000456")
         if owner[0] != 0:
             selected["metadata"]["uid"] = 4294967294
@@ -168,28 +169,28 @@ def direct():
             run(command + ["--copy-metadata=permissions,ownership"], data=denied_manifest, expected=23)
             ssh("destination", f"from pathlib import Path; assert (Path({destination!r})/'file').read_bytes()==b'ordinary mapping'")
         destination = root + "/tcp"
-        matching_preview(prefix + ["--mapping", "-", "--to", "destination", "--into", destination, "--coordinate-at", "local"], data=contents, files=1)
+        matching_preview(prefix + ["--mapping-fd", "0", "--to", "destination", "--into", destination, "--coordinate-at", "local"], data=contents, files=1)
         # Selection uses source mtimes; --only-existing remains independently enforced.
         ssh("destination", f"from pathlib import Path; import os; p=Path({destination!r})/'nested'/'renamed'; p.write_bytes(b'newer destination'); os.utime(p,(1700000000,1700000000))")
         updating = manifest([("file", "nested/renamed", "file"), ("file", "nested/missing", "file")])
-        run(prefix + ["--mapping", "-", "--to", "destination", "--into", destination, "--if-exists=update-if-older", "--only-existing"], data=updating)
+        run(prefix + ["--mapping-fd", "0", "--to", "destination", "--into", destination, "--if-exists=update-if-older", "--only-existing"], data=updating)
         ssh("destination", f"from pathlib import Path; p=Path({destination!r}); assert (p/'nested'/'renamed').read_bytes()==b'newer destination'; assert not (p/'nested'/'missing').exists()")
-        run(prefix + ["--mapping", "-", "--to", "destination", "--into", destination, "--if-exists=update-if-older"], data=updating)
+        run(prefix + ["--mapping-fd", "0", "--to", "destination", "--into", destination, "--if-exists=update-if-older"], data=updating)
         ssh("destination", f"from pathlib import Path; p=Path({destination!r}); assert (p/'nested'/'renamed').read_bytes()==b'newer destination'; assert (p/'nested'/'missing').read_bytes()==b'mapped contents'")
         ssh("destination", f"import os; os.utime({destination + '/nested/renamed'!r},(1500000000,1500000000))")
-        run(prefix + ["--mapping", "-", "--to", "destination", "--into", destination, "--if-exists=update-if-older"], data=updating)
+        run(prefix + ["--mapping-fd", "0", "--to", "destination", "--into", destination, "--if-exists=update-if-older"], data=updating)
         ssh("destination", f"from pathlib import Path; assert Path({destination + '/nested/renamed'!r}).read_bytes()==b'mapped contents'")
         # PR #275's only-new policy also preserves existing directory metadata.
         only_new = root + "/only-new"
         ssh("destination", f"from pathlib import Path; import os; p=Path({only_new!r}); p.mkdir(); (p/'kept').write_bytes(b'keep destination'); (p/'directory').mkdir(); (p/'directory').chmod(0o555); os.utime(p/'directory',(1500000000,1500000000))")
         selected = manifest([("file", "kept", "file"), ("file", "fresh", "file"), ("directory", "directory", "dir")])
-        run(prefix + ["--mapping", "-", "--to", "destination", "--into", only_new, "--if-exists=keep"], data=selected)
+        run(prefix + ["--mapping-fd", "0", "--to", "destination", "--into", only_new, "--if-exists=keep"], data=selected)
         ssh("destination", f"from pathlib import Path; p=Path({only_new!r}); assert (p/'kept').read_bytes()==b'keep destination'; assert (p/'fresh').read_bytes()==b'mapped contents'; d=(p/'directory').stat(); assert d.st_mode & 0o777 == 0o555; assert d.st_mtime_ns==1500000000000000000; (p/'directory').chmod(0o755)")
         # Implicit parents reopen only as needed, then recover receiver modes.
         for extra in [[], ["--only-existing"], ["--copy-metadata=permissions"]]:
             readonly = root + "/readonly-" + str(len(extra)) + ("-p" if "--copy-metadata=permissions" in extra else "")
             ssh("destination", f"from pathlib import Path; p=Path({readonly!r}); (p/'parent').mkdir(parents=True); (p/'parent'/'item').write_bytes(b'old'); (p/'parent').chmod(0o2550)")
-            run(prefix + ["--mapping", "-", "--to", "destination", "--into", readonly, "--no-tcp", "--if-exists=update", "--widen-dirs=rsync"] + extra,
+            run(prefix + ["--mapping-fd", "0", "--to", "destination", "--into", readonly, "--no-tcp", "--if-exists=update", "--widen-dirs=rsync"] + extra,
                 data=manifest([("file", "parent/item", "file")]))
             ssh("destination", f"from pathlib import Path; p=Path({readonly!r})/'parent'; assert (p/'item').read_bytes()==b'mapped contents'; assert p.stat().st_mode & 0o7777 == 0o2550; p.chmod(0o755)")
         # The grant names how far the receiver may widen. An exact target
@@ -227,7 +228,7 @@ def direct():
                     preview_root = root + f"/readonly-preview-{mode:o}-{int(widen)}-{placement[2:]}"
                     ssh("destination", f"from pathlib import Path; p=Path({preview_root!r}); p.mkdir(); (p/'item').write_bytes(b'keep preview')")
                     if placement == "--into":
-                        sources = ["--mapping", "-"]
+                        sources = ["--mapping-fd", "0"]
                         destination = preview_root
                         data = manifest([("file", "item", "file")])
                     else:
@@ -252,7 +253,7 @@ def direct():
         # An untouched writable parent needs no chmod (ctime must stay intact).
         stable = root + "/writable-parent"
         before = ssh("destination", f"from pathlib import Path; p=Path({stable!r})/'parent'; p.mkdir(parents=True); (p/'item').write_bytes(b'mapped contents'); __import__('os').utime(p/'item',(1600000000,1600000000)); print(p.stat().st_ctime_ns)").stdout.strip()
-        run(prefix + ["--mapping", "-", "--to", "destination", "--into", stable, "--no-tcp"], data=manifest([("file", "parent/item", "file")]))
+        run(prefix + ["--mapping-fd", "0", "--to", "destination", "--into", stable, "--no-tcp"], data=manifest([("file", "parent/item", "file")]))
         after = ssh("destination", f"from pathlib import Path; print((Path({stable!r})/'parent').stat().st_ctime_ns)").stdout.strip()
         assert before == after, (before, after)
         # A file or symlink where an implicit parent goes is not replaced:
@@ -262,11 +263,11 @@ def direct():
         ssh("destination", f"from pathlib import Path; p=Path({blocked!r}); p.mkdir(); (p/'blocked-file').write_bytes(b'keep file'); (p/'protected').mkdir(); (p/'protected'/'sentinel').write_bytes(b'keep target'); (p/'blocked-link').symlink_to('protected')")
         blocked_entries = [("file", "blocked-file/deep/item", "file"), ("file", "blocked-link/item", "file"), ("directory", "blocked-file/directory", "dir")]
         selected = manifest(blocked_entries + [("file", "good/item", "file")])
-        preview = run(prefix + ["--mapping", "-", "--to", "destination", "--into", blocked, "--no-tcp", "--dry-run"], data=selected, expected=23)
+        preview = run(prefix + ["--mapping-fd", "0", "--to", "destination", "--into", blocked, "--no-tcp", "--dry-run"], data=selected, expected=23)
         assert preview.stderr.count(b"cannot replace non-directory") == 2, preview.stderr
         ssh("destination", f"from pathlib import Path; assert not (Path({blocked!r})/'good').exists()")
         results_path = Path(temporary) / "results-blocked.ndjson"
-        result = run(prefix + ["--mapping", "-", "--to", "destination", "--into", blocked, "--no-tcp", "--results", str(results_path)], data=selected, expected=23)
+        result = run(prefix + ["--mapping-fd", "0", "--to", "destination", "--into", blocked, "--no-tcp", "--results", str(results_path)], data=selected, expected=23)
         assert result.stderr.count(b"cannot replace non-directory") == 2, result.stderr
         records = [json.loads(line) for line in results_path.read_text().splitlines()]
         # Planner failures arrive as the coordinator's error records and make
@@ -283,7 +284,7 @@ def direct():
         assert len(large) > 1024 * 1024
         print("mapping route: large SSH manifest", flush=True)
         results_path = Path(temporary) / "results-large.ndjson"
-        result = run(prefix + ["--mapping", "-", "--to", "destination", "--into", root + "/large", "--no-tcp", "--copy-metadata=permissions", "--results", str(results_path)], data=large, expected=23)
+        result = run(prefix + ["--mapping-fd", "0", "--to", "destination", "--into", root + "/large", "--no-tcp", "--copy-metadata=permissions", "--results", str(results_path)], data=large, expected=23)
         # As an ordinary copy reports them: blocked once, and group once as
         # the implicit parent of the files before it and once as the
         # explicit directory after them.
@@ -295,7 +296,7 @@ def direct():
         # Once the fixture obstruction is removed, the late explicit entry
         # supplies directory metadata after all 10,000 mapped files are copied.
         results_path = Path(temporary) / "results-large-unblocked.ndjson"
-        result = run(prefix + ["--mapping", "-", "--to", "destination", "--into", root + "/large", "--no-tcp", "--copy-metadata=permissions", "--results", str(results_path)], data=large, expected=23)
+        result = run(prefix + ["--mapping-fd", "0", "--to", "destination", "--into", root + "/large", "--no-tcp", "--copy-metadata=permissions", "--results", str(results_path)], data=large, expected=23)
         assert result.stderr.count(b"cannot replace non-directory") == 1, result.stderr
         records = [json.loads(line) for line in results_path.read_text().splitlines()]
         assert records[-1]["status"] == "partial", records[-1]
@@ -306,7 +307,7 @@ def direct():
 def named():
     source = "/tmp/syq-real-ssh/return-source"
     contents = manifest([("message.txt", "nested/renamed", "file")])
-    prefix = ["syq", "cp", "--no-progress", "-C", source, "--mapping", "-", "--to", "@laptop", "--into", "mapped-return"]
+    prefix = ["syq", "cp", "--no-progress", "-C", source, "--mapping-fd", "0", "--to", "@laptop", "--into", "mapped-return"]
     run(prefix, data=contents)
     matching_preview(prefix, data=contents, files=1)
     run(prefix + ["--if-exists=update-if-older", "--only-existing"], data=contents)

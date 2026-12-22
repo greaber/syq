@@ -147,18 +147,19 @@ supplied `mtime` turns off the size-and-time comparison for that entry, so add
 
 ## Mapping restrictions
 
-Use `--mapping` in place of source selectors, with `--into`, `--into-new`, or
-`--into-existing`, and give `map` and `cp` the same source base. A mapping
-cannot be combined with `--as`, `--prune`, `--prune-before`, `--ignore`,
-`--ignore-from`, or `--detach`; to skip paths, leave them out of the mapping.
+Give `cp` a mapping with `--mapping FILE` or `--mapping-fd N` in place of source
+selectors. Use `--into`, `--into-new`, or `--into-existing`, and give `map`
+and `cp` the same source base. A mapping cannot be combined with `--as`,
+`--prune`, `--prune-before`, `--ignore`, `--ignore-from`, `--ignore-from-fd`,
+or `--detach`. To skip paths, leave them out of the mapping.
 Syq never follows symlinks within an entry's paths; `--follow` and its variants
 apply only to paths on the command line.
 
 Syq checks the whole mapping before copying anything, so a malformed line or two
 entries with the same destination refuse the run; the destination directory may
-already have been created. Read a mapping from a pipeline with `--mapping -`.
+already have been created. Read a mapping from a pipeline with `--mapping-fd 0`.
 A copy between buckets checks a mapping of more than 65,536 entries, or one
-from `--mapping -` of more than 64 MiB,
+read from a descriptor or pipe that exceeds 64 MiB,
 [as it copies](../object-storage.md#copy-a-mapping-between-buckets) instead.
 Entries with `kind: "special"` are copied only with `--copy-metadata=specials`.
 

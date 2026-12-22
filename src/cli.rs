@@ -3063,7 +3063,7 @@ fn parse_native_copy_with_env(
             bail!("stream mappings are not supported for copies between buckets with different prefixes");
         }
         if s3_server.is_some() && (copy.mapping.is_some() || copy.mapping_fd.is_some()) {
-            bail!("--mapping and --stream-mapping-fd are not supported for copies between an SSH server and S3; run syq on the server for those");
+            bail!("--mapping, --mapping-fd and --stream-mapping-fd cannot be used between an SSH server and S3. Run syq on the server to use a mapping");
         }
         if s3_from.is_some() {
             copy.selection.from = None;

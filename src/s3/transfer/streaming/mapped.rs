@@ -192,7 +192,7 @@ fn read_twice(
     Ok(())
 }
 
-/// Read a mapping that can be read once: standard input, or a pipe. Its
+/// Read a mapping once from an inherited descriptor or a pipe. Its
 /// entries wait until it ends, and are then checked whole, unless it holds
 /// more than [`WINDOW`] entries or [`HELD_BYTES`]: from there on they are
 /// handed over as they are read and checked.

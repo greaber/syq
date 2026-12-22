@@ -165,7 +165,7 @@ records = [{
     "schema": "syq.automation", "schema_version": 4, "seq": 0,
     "type": "run", "run_id": "fake-run", "started_at": 123,
     "syq_version": "9.8.7", "mode": "cp", "prune": prune,
-    "dry_run": dry_run, "mapping": "--mapping" in args,
+    "dry_run": dry_run, "mapping": any(a == "--mapping" or a.startswith("--mapping=") for a in args),
     "endpoints": [
         {"role": "source", "kind": "local"},
         {"role": "destination", "kind": "ssh", "host": "target", "user": "u"},
@@ -386,6 +386,12 @@ class NativeClientTests(unittest.TestCase):
                     argv = self.argv()
                     self.assertIn("--src=" + os.fsdecode(source), argv)
                     self.assertNotIn(os.fsdecode(source), argv)
+
+    def test_mapping_dash_uses_an_attached_path(self) -> None:
+        for path in ("-", b"-", Path("-")):
+            with self.subTest(path=path):
+                self.client.cp(mapping=path, into="target")
+                self.assertIn("--mapping=-", self.argv())
 
     def test_mapping_precedes_the_destination(self) -> None:
         self.client.cp(mapping="manifest", into="target")

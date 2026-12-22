@@ -152,6 +152,23 @@ class RetryMappingTests(unittest.TestCase):
         self.assertEqual(set(self.root.iterdir()), {self.manifest, self.results})
 
     @unittest.skipUnless(EXECUTABLE, "candidate binary required")
+    def test_retry_manifest_can_be_named_dash(self):
+        subprocess.run(
+            [sys.executable, SCRIPT, "--exit-code", "23", "big.ndjson", "r.ndjson", "-"],
+            cwd=self.root, capture_output=True, check=True, timeout=30,
+        )
+        self.assertEqual(json.loads((self.root / "-").read_bytes()), self.entry)
+        src = self.root / "src"
+        src.mkdir()
+        (src / "missing.txt").write_bytes(b"recovered")
+        copied = subprocess.run(
+            [EXECUTABLE, "cp", "--mapping", "-", "-C", "src", "--into", "backup"],
+            cwd=self.root, input=b"invalid stdin", capture_output=True, timeout=30,
+        )
+        self.assertEqual(copied.returncode, 0, copied.stderr)
+        self.assertEqual((self.root / "backup" / self.entry["dst"]["value"]).read_bytes(), b"recovered")
+
+    @unittest.skipUnless(EXECUTABLE, "candidate binary required")
     def test_documented_retry_and_preview_after_a_real_partial_copy(self):
         src = self.root / "src"
         src.mkdir()

@@ -26,6 +26,22 @@ pending-request, and permission commands print.
 
 <a id="the-channel"></a>
 
+## Files and open descriptors
+
+Use a filename with `--mapping`, `--ignore-from`, or `--results`. To use an
+already open stream, append `-fd` to the option and give its number. This
+preview reads a mapping from stdin and writes one result record per line
+to stdout.
+
+```sh
+syq map --srcs-in project | syq cp -n -C project --mapping-fd 0 --into backup --results-fd 1
+```
+
+Input descriptors can be 0 (stdin) or 3 and above. Syq reads from the current
+position on the machine where you start the command. Use a separate descriptor
+for each stream. A filename of `-` is literal in native syq commands.
+`syq rsync` follows rsync's conventions.
+
 ## Writing results
 
 Choose one output. HTTP downloads do not support result streams.

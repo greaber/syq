@@ -252,7 +252,7 @@ import json, pathlib, sys
 assert sys.argv[1] == '--return-handoff-v1', sys.argv
 guard = json.loads(sys.argv[2])
 assert guard['name'] == 'laptop' and 'secret' not in guard, guard
-assert sys.argv[3:] == ['cp', '--mapping', '-', '--to', '@laptop', '--results', 'results'], sys.argv
+assert sys.argv[3:] == ['cp', '--mapping-fd', '0', '--to', '@laptop', '--results', 'results'], sys.argv
 assert pathlib.Path('results').read_bytes() == b'untouched'
 sys.stdout.buffer.write(sys.stdin.buffer.read())
 sys.exit(23)
@@ -263,8 +263,8 @@ sys.exit(23)
     let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
         .args([
             "cp",
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--to",
             "@laptop",
             "--results",

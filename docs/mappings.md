@@ -12,7 +12,7 @@ For Python scripts, see "Rename while copying" in the
 set -o pipefail
 syq map --srcs-in src \
   | jq -c '.dst.value |= ascii_downcase' \
-  | syq cp --mapping - -C src --to nas --into /pub
+  | syq cp --mapping-fd 0 -C src --to nas --into /pub
 ```
 
 ```text
@@ -24,6 +24,11 @@ src/                       nas:/pub/
 If another entry also claims `notes.txt`, the copy is refused before files
 are transferred. Symlink target text is not rewritten: renaming its target
 can leave a link dangling on a case-sensitive destination.
+
+Use `--mapping-fd 0` for standard input. To read a file, use
+`--mapping FILE`. If you have a pipeline that uses `--mapping -`, change it to
+`--mapping-fd 0`. Both `--mapping -` and `--mapping=-` now read a file named
+`-`.
 
 ## Emitting a mapping
 
@@ -47,7 +52,7 @@ set -o pipefail
 syq map --srcs-in photos --include kind,mtime \
   | jq -c 'select(.kind == "file")
         | .dst.value = (.mtime | gmtime | strftime("%Y/%m")) + "/" + .dst.value' \
-  | syq cp --mapping - -C photos --to nas --into /archive
+  | syq cp --mapping-fd 0 -C photos --to nas --into /archive
 ```
 
 A July 2024 file `IMG_1234.JPG` lands at `/archive/2024/07/IMG_1234.JPG`.

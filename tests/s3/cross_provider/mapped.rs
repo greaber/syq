@@ -159,7 +159,7 @@ impl Ends {
     }
 
     /// A copy of what `mapping` names beneath `tree`.
-    fn copy(&self, mapping: &str, options: &[&str]) -> Command {
+    fn copy(&self, mapping: Option<&str>, options: &[&str]) -> Command {
         let to = match self.route {
             Route::Relay => "dst://backup",
             Route::Server => "src://backup",
@@ -167,7 +167,8 @@ impl Ends {
         let mut command = self.command();
         command
             .args(["cp", "--no-progress", "--from", "src://data", "-C", "tree"])
-            .args(["--mapping", mapping, "--to", to, "--into", "tree"])
+            .args(mapping.map_or(["--mapping-fd", "0"], |file| ["--mapping", file]))
+            .args(["--to", to, "--into", "tree"])
             .args(options);
         command
     }
@@ -178,9 +179,9 @@ impl Ends {
         let file = self.temp.join("mapping.ndjson");
         std::fs::write(&file, lines).unwrap();
         if stdin {
-            from_stdin(&mut self.copy("-", options), &file)
+            from_stdin(&mut self.copy(None, options), &file)
         } else {
-            self.copy("mapping.ndjson", options)
+            self.copy(Some("mapping.ndjson"), options)
                 .capture_output()
                 .unwrap()
         }
@@ -792,7 +793,7 @@ fn a_source_that_refuses_the_copy_stops_it_after_its_first_objects() {
         std::fs::write(temp.path().join("mapping.ndjson"), &mapping).unwrap();
         // The source's key is not the one it accepts.
         let refused = |mapping: &str| {
-            ends.copy(mapping, &[])
+            ends.copy(Some(mapping), &[])
                 .env(
                     "SYQ_S3_ACCESS_KEY_ID",
                     "src=another-key|dst=destination-key",
@@ -1000,7 +1001,7 @@ fn entries_in_any_order_never_take_an_existing_object_for_an_absent_one() {
                     // Pages of two keys: the destination listing takes
                     // several requests to pass the mapping's keys.
                     ends.holder().faults.lock().unwrap().page_size = Some(2);
-                    let mut command = ends.copy("mapping.ndjson", options);
+                    let mut command = ends.copy(Some("mapping.ndjson"), options);
                     if !documented {
                         command.env_remove(DOCUMENTED.0);
                     }
@@ -1107,7 +1108,7 @@ fn a_mapping_is_checked_before_anything_is_copied_as_far_as_it_can_be() {
                 let ends = Ends::new(route, temp.path(), FILES, &[]);
                 let mapping = many(30) + &bad;
                 std::fs::write(temp.path().join("mapping.ndjson"), &mapping).unwrap();
-                let mut command = ends.copy(if stdin { "-" } else { "mapping.ndjson" }, &[]);
+                let mut command = ends.copy((!stdin).then_some("mapping.ndjson"), &[]);
                 command.env(WINDOW, window);
                 let output = if stdin {
                     from_stdin(&mut command, &temp.path().join("mapping.ndjson"))
@@ -1136,7 +1137,7 @@ fn a_long_mapping_from_standard_input_is_checked_as_it_arrives() {
         let mapping = many(40) + "not an entry\n";
         std::fs::write(temp.path().join("mapping.ndjson"), &mapping).unwrap();
         let output = from_stdin(
-            ends.copy("-", &[]).env(WINDOW, "8"),
+            ends.copy(None, &[]).env(WINDOW, "8"),
             &temp.path().join("mapping.ndjson"),
         );
         let text = output_text(&output);
@@ -1157,7 +1158,7 @@ fn a_long_mapping_from_standard_input_is_checked_as_it_arrives() {
             let mapping = lines.join("\n") + "\n";
             std::fs::write(temp.path().join("mapping.ndjson"), &mapping).unwrap();
             let output = from_stdin(
-                ends.copy("-", &[]).env(WINDOW, "8"),
+                ends.copy(None, &[]).env(WINDOW, "8"),
                 &temp.path().join("mapping.ndjson"),
             );
             let text = output_text(&output);
@@ -1198,7 +1199,7 @@ fn a_file_with_something_beneath_it_is_refused() {
             let mapping = sizes() + &many(20) + &entry("z", dst, serde_json::json!({"size": 2}));
             std::fs::write(temp.path().join("mapping.ndjson"), mapping).unwrap();
             let output = ends
-                .copy("mapping.ndjson", &[])
+                .copy(Some("mapping.ndjson"), &[])
                 .env(WINDOW, "8")
                 .capture_output()
                 .unwrap();
@@ -1306,7 +1307,7 @@ fn the_mapping_is_read_no_further_ahead_than_the_copy_has_room_for() {
     ends.source.faults.lock().unwrap().hold_reads = Some(released.clone());
     let total = 40_000;
     let mut child = ends
-        .copy("-", &[])
+        .copy(None, &[])
         .env(WINDOW, "64")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -1492,7 +1493,7 @@ fn a_copy_that_cannot_plan_as_it_reads_lists_everything_first() {
         ] {
             let ends = Ends::new(route, temp.path(), FILES, &[]);
             std::fs::write(temp.path().join("mapping.ndjson"), sizes()).unwrap();
-            let mut command = ends.copy("mapping.ndjson", options);
+            let mut command = ends.copy(Some("mapping.ndjson"), options);
             if let Some((name, value)) = environment {
                 command.env(name, value);
             }

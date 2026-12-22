@@ -515,10 +515,7 @@ def _insert_mapping_option(
     argv: list[Argument], index: int, value: Argument
 ) -> None:
     arguments: list[Argument] = []
-    if value == "-" or value == b"-":
-        arguments.extend(("--mapping", value))
-    else:
-        _append_path_option(arguments, "--mapping", value)
+    _append_path_option(arguments, "--mapping", value)
     argv[index:index] = arguments
 
 

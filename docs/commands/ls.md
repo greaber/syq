@@ -49,6 +49,7 @@ syq ls [OPTIONS] [PATH]...
 | `-d, --depth <N>` | List N levels beneath each path instead of 1 |
 | `--ignore <PATTERN>` | Skip paths matching a gitignore-style pattern, with everything beneath them (repeatable) |
 | `--ignore-from <FILE>` | Read gitignore-style patterns from FILE (repeatable; applied in command-line order with --ignore) |
+| `--ignore-from-fd <FD>` | Read ignore patterns from an open local descriptor (0 for stdin or 3 and above). Repeat with distinct descriptors. Rules apply in command-line order with --ignore and --ignore-from. |
 | `--where <EXPR>` | List only entries, directories included, that match an expression |
 | `--sort <FIELD[:asc\|desc]>` | Sort matches by path, name, size, mtime or depth (default direction: asc) |
 | `--limit <N>` | Print at most N matches across all paths |
