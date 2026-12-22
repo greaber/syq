@@ -41,6 +41,9 @@ const SETTLED: i64 = 10;
 const UPLOADING: u64 = 60;
 /// Days after which a record that no copy used is dropped.
 const KEEP_DAYS: u16 = 90;
+/// Fewer objects than this are not worth a listing, which costs about as
+/// much as this many HEAD requests.
+pub(super) const FEW: usize = 12;
 const MAGIC: &[u8; 16] = b"syq s3 seen v1\n\0";
 const RECORD: usize = 64;
 
@@ -133,7 +136,7 @@ impl Record {
             size,
             etag: String::new(),
             version: None,
-            metadata: self.stored.then(|| Metadata {
+            metadata: self.stored.then_some(Metadata {
                 kind: self.kind,
                 mode: self.mode,
                 uid: self.uid,
@@ -147,17 +150,27 @@ impl Record {
             mtime: self.mtime,
         }
     }
-    fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.key);
-        out.extend_from_slice(&self.tag);
-        for n in [self.nsec, self.mode, self.uid, self.gid] {
-            out.extend_from_slice(&n.to_le_bytes());
+    fn encode(&self) -> [u8; RECORD] {
+        let mut out = [0; RECORD];
+        let mut rest = &mut out[..];
+        for field in [
+            &self.key[..],
+            &self.tag,
+            &self.nsec.to_le_bytes(),
+            &self.mode.to_le_bytes(),
+            &self.uid.to_le_bytes(),
+            &self.gid.to_le_bytes(),
+            &self.modified.to_le_bytes(),
+            &self.mtime.to_le_bytes(),
+            &self.day.to_le_bytes(),
+            &[
+                self.known as u8,
+                self.kind as u8 | u8::from(self.stored) << 7,
+            ],
+        ] {
+            rest.write_all(field).expect("the fields fill a record");
         }
-        out.extend_from_slice(&self.modified.to_le_bytes());
-        out.extend_from_slice(&self.mtime.to_le_bytes());
-        out.extend_from_slice(&self.day.to_le_bytes());
-        out.push(self.known as u8);
-        out.push(self.kind as u8 | u8::from(self.stored) << 7);
+        out
     }
     fn decode(bytes: &[u8]) -> Self {
         let number = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
@@ -227,20 +240,27 @@ impl Place {
         bytes.drain(..MAGIC.len());
         Ok(bytes)
     }
-    fn write(&self, records: &[u8]) -> Result<()> {
+    fn write(&self, records: impl Iterator<Item = Record>) -> Result<()> {
         let temporary = RelativePath::new(format!("{}.tmp", self.name).as_bytes())?;
         // Left by a copy that was killed, or another one's that is saving
         // now: that one then fails to move its file into place.
         if self.root.metadata_optional(&temporary)?.is_some() {
             self.root.unlink(&temporary)?;
         }
-        let mut file = self.root.create_file(&temporary, 0o600)?;
+        let file = self.root.create_file(&temporary, 0o600)?;
         let written = (|| {
             let mut hash = blake3::Hasher::new();
-            hash.update(MAGIC).update(records);
-            file.write_all(MAGIC)?;
-            file.write_all(records)?;
-            file.write_all(hash.finalize().as_bytes())?;
+            let mut out = std::io::BufWriter::with_capacity(1 << 16, &file);
+            hash.update(MAGIC);
+            out.write_all(MAGIC)?;
+            for record in records {
+                let record = record.encode();
+                hash.update(&record);
+                out.write_all(&record)?;
+            }
+            out.write_all(hash.finalize().as_bytes())?;
+            out.flush()?;
+            drop(out);
             let m = file.metadata()?;
             self.root
                 .rename_regular_if_same(&temporary, &self.path()?, (m.dev(), m.ino()))
@@ -417,7 +437,9 @@ impl Seen {
     /// Save what this copy learned. A failure costs only the next copy's time.
     pub fn save(&self) {
         let mut learned = std::mem::take(&mut *self.learned.lock().unwrap());
-        let Some(place) = self.place.as_ref().filter(|_| !learned.is_empty()) else {
+        // A copy this small asks about each object anyway.
+        let nothing = learned.is_empty() || (self.is_empty() && learned.len() < FEW);
+        let Some(place) = self.place.as_ref().filter(|_| !nothing) else {
             return;
         };
         // The last of several about one key: a HEAD, then the upload.
@@ -425,27 +447,33 @@ impl Seen {
         learned.sort_by_key(|record| record.key);
         learned.dedup_by_key(|record| record.key);
         let today = today();
-        let mut out = Vec::with_capacity(self.old.len() + learned.len() * RECORD);
-        let mut new = learned.iter().peekable();
-        for index in 0..self.len() {
-            let mut old = Record::decode(self.at(index));
-            while let Some(record) = new.next_if(|record| record.key < old.key) {
-                record.encode(&mut out);
+        let mut old = (0..self.len())
+            .map(|index| {
+                let record = Record::decode(self.at(index));
+                match self.used[index].load(Relaxed) {
+                    true => Record {
+                        day: today,
+                        ..record
+                    },
+                    false => record,
+                }
+            })
+            .filter(|record| record.day.saturating_add(KEEP_DAYS) >= today)
+            .peekable();
+        let mut new = learned.into_iter().peekable();
+        let merged = std::iter::from_fn(|| {
+            let next = new.peek().map(|record| record.key);
+            match old.peek() {
+                Some(record) if next.is_none_or(|next| record.key < next) => old.next(),
+                known => {
+                    if known.is_some_and(|record| Some(record.key) == next) {
+                        old.next();
+                    }
+                    new.next()
+                }
             }
-            if new.peek().is_some_and(|record| record.key == old.key) {
-                continue;
-            }
-            if self.used[index].load(Relaxed) {
-                old.day = today;
-            }
-            if old.day.saturating_add(KEEP_DAYS) >= today {
-                old.encode(&mut out);
-            }
-        }
-        for record in new {
-            record.encode(&mut out);
-        }
-        if place.write(&out).is_ok() {
+        });
+        if place.write(merged).is_ok() {
             place.expire();
         }
     }
@@ -490,6 +518,15 @@ mod tests {
             storage_class: None,
         }
     }
+    /// Among enough others to be worth keeping.
+    fn save(seen: &Seen) {
+        if seen.is_empty() {
+            for i in 0..FEW {
+                seen.learn(&object(&format!("other {i}"), "1", NOW), NOW + SETTLED);
+            }
+        }
+        seen.save();
+    }
     fn open(directory: &std::path::Path) -> Seen {
         Seen::open_at(Some(directory.join("seen")), "a prefix")
     }
@@ -502,7 +539,7 @@ mod tests {
         seen.learn(&object("a", "1", NOW), NOW + SETTLED);
         seen.learn(&object("b", "old", NOW), NOW + SETTLED);
         seen.uploaded("b", 4, Some("new"), &metadata(8), NOW + 100);
-        seen.save();
+        save(&seen);
 
         let seen = open(temp.path());
         assert!(seen.object("c", 4, false).is_none());
@@ -519,9 +556,9 @@ mod tests {
 
         // Another copy adds to them.
         seen.learn(&object("c", "2", NOW), NOW);
-        seen.save();
+        save(&seen);
         let seen = open(temp.path());
-        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.len(), FEW + 3);
         assert!(seen.object("a", 4, true).is_some());
         // An object just written can be written again within the second.
         assert!(seen.object("c", 4, true).is_none());
@@ -536,9 +573,9 @@ mod tests {
         seen.uploaded("b", 4, Some("1"), &metadata(8), NOW);
         seen.uploaded("no etag", 4, None, &metadata(8), NOW);
         seen.uploaded("no date", 4, Some("1"), &metadata(8), i64::MIN);
-        seen.save();
+        save(&seen);
         let seen = open(temp.path());
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), FEW + 2);
         let larger = Entry {
             size: 5,
             ..entry("a", "1", NOW)
@@ -572,7 +609,7 @@ mod tests {
         for record in seen.learned.lock().unwrap().iter_mut() {
             record.day -= KEEP_DAYS + 1;
         }
-        seen.save();
+        save(&seen);
         let days = |days: u64| SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
         let other = |name: &str, age: u64| {
             let path = temp.path().join("seen").join(name);
@@ -585,7 +622,7 @@ mod tests {
         let seen = open(temp.path());
         assert!(seen.listed(&entry("used", "1", NOW)));
         seen.learn(&object("new", "1", NOW), NOW + SETTLED);
-        seen.save();
+        save(&seen);
         let seen = open(temp.path());
         assert!(seen.object("used", 4, true).is_some());
         assert!(seen.object("unused", 4, true).is_none());

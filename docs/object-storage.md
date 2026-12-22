@@ -280,6 +280,16 @@ with one HEAD request for the bucket itself.
   change to succeed. Changing an existing object's metadata rewrites it. See
   [Copies between S3 buckets](#copies-between-s3-buckets). Special files are
   unsupported.
+- **Unchanged files:** After a copy, syq remembers the objects it copied or
+  checked, so the next copy between the same places on this machine finds
+  most unchanged files from the bucket listing alone. It checks an object
+  with its own request when the listing shows that it was replaced, when the
+  file changed, or when nothing is remembered, as on another machine. An
+  object someone else replaces after the copy has listed the bucket can go
+  unnoticed until the next copy. Copies with `--compare hash` or another
+  `--if-exists` policy don't use what syq remembers. The records take 64
+  bytes per object in `~/.cache/syq/s3-seen/`; you can delete them at any
+  time.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix.

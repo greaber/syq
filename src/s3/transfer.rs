@@ -675,7 +675,7 @@ impl Engine {
                 self.display().directory.store(true, Relaxed);
             }
             self.check_upload_placement(single_object).await?;
-            if self.remembers() {
+            if self.remembers() && plan.len() >= super::seen::FEW {
                 let prefixes = self.destination_prefixes()?;
                 let _ = self.seen.set(self.open_seen(&prefixes[0]));
             }

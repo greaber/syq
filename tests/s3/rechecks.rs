@@ -382,7 +382,7 @@ fn replace_two(store: &Store) {
 
 #[test]
 fn a_rerun_of_an_upload_needs_only_the_listing() {
-    for (count, divides) in [(100, "0"), (2100, "0"), (100, "1"), (2100, "1")] {
+    for (count, divides) in [(12, "0"), (100, "0"), (2100, "0"), (12, "1"), (2100, "1")] {
         let mut store = uploaded(count);
         store.divides = divides;
         for _ in 0..2 {
@@ -391,7 +391,7 @@ fn a_rerun_of_an_upload_needs_only_the_listing() {
             assert!(asked(&again, "LIST") <= 4, "{again:?}");
         }
         // Where the order of a listing is known, it also shows what is new.
-        std::fs::write(store.path("tree/00500x"), "new").unwrap();
+        std::fs::write(store.path("tree/00005x"), "new").unwrap();
         let again = store.upload(&[]);
         assert_eq!(asked(&again, "PUT"), 1, "{again:?}");
         assert!(asked(&again, "HEAD") <= 1, "{again:?}");

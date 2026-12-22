@@ -112,7 +112,7 @@ pub(super) enum Listed {
 
 /// About how many HEAD requests a LIST request costs: S3 bills LIST at about
 /// twelve times a HEAD.
-const LIST_COST: usize = 12;
+const LIST_COST: usize = super::super::seen::FEW;
 
 /// Planned keys a page must decide to be worth requesting. LIST is billed
 /// about [`LIST_COST`] times a HEAD, and a worker waiting for the page could
@@ -733,7 +733,7 @@ impl Discovery {
         let bucket = options.bucket.as_str();
         let divides = listing::lists_in_byte_order(options.endpoint.as_deref(), bucket);
         let matched = keys.matched.clone();
-        let worthwhile = matched.iter().filter(|matched| **matched).count() >= KEYS_PER_PAGE;
+        let worthwhile = matched.iter().filter(|matched| **matched).count() >= LIST_COST;
         let present_only = listing::lists_in_key_order(bucket) && !divides;
         if present_only && !(worthwhile && keys.len() > PAGE) {
             return Self::start_unordered(client, bucket, segments, keys, worthwhile, progress)
@@ -858,8 +858,7 @@ impl Discovery {
         if worthwhile {
             // The copy waits for this listing anyway, so it needs no shorter
             // request first.
-            walk.whole(&store, PAGES_BEFORE_COPY, BACKGROUND_KEYS)
-                .await?;
+            walk.whole(&store, PAGES_BEFORE_COPY, 2).await?;
             let (_, reach) = watch::channel(Reach {
                 decided: walk.decided,
                 finished: true,
