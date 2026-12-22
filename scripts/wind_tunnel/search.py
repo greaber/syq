@@ -13,6 +13,9 @@ from wind_tunnel import evaluate, judge, situations
 
 # What counts as a find: this many times as long, and this many seconds more.
 TIMES, SECONDS = 1.25, 0.5
+# The fixed counts to hold a build against when it changes no other. Each
+# candidate costs a copy with every one of them.
+FEW = (8, 32, 128)
 
 
 class Find(NamedTuple):
@@ -26,7 +29,12 @@ def key(dials):
 
 def shape(dials):
     """What kind of situation this is, whatever its numbers."""
-    return frozenset(dials) - {"files", "request_ms", "file_kb"}
+    kinds = {dial: value if dial in ("place", "slow") else None for dial, value in dials.items()
+             if dial not in ("files", "request_ms", "file_kb")}
+    if dials.get("change"):
+        by = dials["change"]["by"]
+        kinds["change"] = "pause" if by == 0 else "slower" if by < 1 else "faster"
+    return frozenset(kinds.items())
 
 
 class Hunt:
@@ -42,15 +50,15 @@ class Hunt:
         seconds is too small to matter or it was not the situation it says."""
         chosen = [situations.Situation(key(dials), "", dials) for dials in candidates]
         base, new = self.runs.base, self.runs.new
-        yardstick = [base] if new else judge.FEW
+        yardstick = [base] if new else FEW
         self.runs.add([(situation, arm, draws)
                        for situation in {situation.name: situation for situation in chosen}.values()
                        for arm in (new or base, *yardstick)], label)
         ratios = []
         for situation in chosen:
             tested = judge.seconds(self.runs.of(situation, new or base)[:draws])
-            against = [min(times) for times in zip(
-                *(judge.seconds(self.runs.of(situation, arm)[:draws]) for arm in yardstick))]
+            against = min((judge.seconds(self.runs.of(situation, arm)[:draws])
+                           for arm in yardstick), key=judge.typical)
             ratio = judge.typical([a / b for a, b in zip(tested, against)])
             more = judge.typical(tested) - judge.typical(against)
             strayed = any(evaluate.strayed(situation, self.runs.of(situation, build))
@@ -61,14 +69,12 @@ class Hunt:
     def worst(self, count, each=3):
         """The worst candidates so far, no more than `each` of one kind."""
         kinds, chosen = {}, []
-        for name, (ratio, dials) in sorted(self.seen.items(), key=lambda item: -item[1][0]):
+        for ratio, dials in sorted(self.seen.values(), key=lambda seen: -seen[0]):
             kind = shape(dials)
             if ratio and kinds.get(kind, 0) < each:
                 kinds[kind] = kinds.get(kind, 0) + 1
                 chosen.append(dials)
-            if len(chosen) == count:
-                break
-        return chosen
+        return chosen[:count]
 
     def explore(self, rounds, width):
         for number in range(rounds):
@@ -95,7 +101,12 @@ class Hunt:
             return None
         # Keep most of the effect, on a scale where it is a multiple.
         floor = max(TIMES, math.exp(0.6 * math.log(ratio)))
-        while options := situations.simpler(dials):
+        # Keeping a copy affordable can undo what made it simpler, so a
+        # candidate that has had its turn does not get another.
+        tried = {key(dials)}
+        while options := [(dial, option) for dial, option in situations.simpler(dials)
+                          if key(option) not in tried]:
+            tried |= {key(option) for _, option in options}
             ratios = yield [option for _, option in options]
             good = {}
             for (dial, option), found in zip(options, ratios):

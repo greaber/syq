@@ -79,19 +79,27 @@ def full(dials):
             raise ValueError(f"{s['place']} has no {' or '.join(idle)}")
         if s["place"] != "nfs" and s["slow"] == "both":
             raise ValueError(f"{s['place']} can be slow on one side only")
-    change = s["change"]
-    if change and change["by"] == 0 and not change.get("for_s"):
+    if s["change"] and s["change"]["by"] == 0 and not s["change"].get("for_s"):
         raise ValueError("a pause has to end")
-    if change and change.get("of") == "capacity" and not limited(s):
-        raise ValueError("nothing limits the capacity that would change")
+    if s["change"] and not does_something(s):
+        raise ValueError("the change would not change anything")
     if s["earlier"] and any(dial not in LIMITS or value for dial, value in lifted(s).items()):
         raise ValueError("earlier copies can differ only in lacking a limit")
     return s
 
 
-def limited(s):
-    """Whether requests share anything that can run out."""
-    return any(s.get(dial) for dial in LIMITS)
+def does_something(s):
+    """Whether the change makes any difference to requests."""
+    change = s["change"]
+    if change.get("of", "all") == "all" or change["by"] == 1:
+        return change["by"] != 1
+    return (any(s[dial] for dial in LIMITS if dial != "at_once")
+            or bool(s["at_once"]) and at_once(s, change["by"]) != s["at_once"])
+
+
+def at_once(s, by):
+    """Requests served at the same time, at `by` times the usual capacity."""
+    return max(1, round(s["at_once"] * by))
 
 
 def lifted(s):
@@ -122,16 +130,32 @@ def listed(parts):
     return " and ".join([", ".join(parts[:-1]), parts[-1]] if len(parts) > 1 else parts)
 
 
-def change_words(change):
+def limit_words(s, by=1):
+    """The limits that requests share, at `by` times their usual capacity."""
+    facts = []
+    if s["at_once"]:
+        facts.append(f"serves {number(at_once(s, by))} at once")
+    if s["requests_per_s"]:
+        facts.append(f"allows {number(s['requests_per_s'] * by)} a second")
+    if s["link_mb_s"]:
+        facts.append(f"sends {number(s['link_mb_s'] * by)} MB/s")
+    return facts
+
+
+def change_words(s):
     """`by` scales speed: 0 pauses, 0.2 is five times slower. `of` is `all`,
     or `capacity` for only what requests share. Without `for_s` it lasts."""
-    by, what = change["by"], "it" if change.get("of", "all") == "all" else "its capacity"
+    change, by = s["change"], s["change"]["by"]
     if by == 0:
         effect = "it stops responding"
-    elif what == "it":
+    elif change.get("of", "all") == "all":
         effect = f"it is {times(by)} {'slower' if by < 1 else 'faster'}"
     else:
-        effect = f"its capacity is {times(by)} {'lower' if by < 1 else 'higher'}"
+        effects = limit_words(s, by)
+        effects = [f"it {listed(effects)}"] if effects else []
+        if s["crowd"] and not s["requests_per_s"]:
+            effects.append(f"its best speed is {times(by)} {'lower' if by < 1 else 'higher'}")
+        effect = listed(effects)
     lasting = f" for {number(change['for_s'])} s" if change.get("for_s") else ""
     if not change["at_s"]:
         return f"at first {effect}{lasting}"
@@ -149,18 +173,8 @@ def words(dials):
     one, two = PLACES[s["place"]]
     place = {"source": f"from {one}", "destination": f"to {one}", "both": f"from {two}"}[s["slow"]]
     text = f"{'Copy' if s['new'] else 'Update'} {' and '.join(files)} {place}"
-    if s["place"] == "memory":
-        return f"{'Copy' if s['new'] else 'Update'} {' and '.join(files)} from memory to memory."
-    if s["place"] in FAR:
-        facts = [f"is {number(s['request_ms'])} ms away"]
-    else:
-        facts = [f"takes {number(s['request_ms'])} ms a request"]
-    if s["at_once"]:
-        facts.append(f"serves {number(s['at_once'])} at once")
-    if s["requests_per_s"]:
-        facts.append(f"allows {number(s['requests_per_s'])} a second")
-    if s["link_mb_s"]:
-        facts.append(f"sends {number(s['link_mb_s'])} MB/s")
+    away = "is {} ms away" if s["place"] in FAR else "takes {} ms a request"
+    facts = [away.format(number(s["request_ms"])), *limit_words(s)]
     if s["crowd"]:
         most, loss = number(s["crowd"][0]), f"{s['crowd'][1]:.0%}"
         if s["requests_per_s"]:
@@ -168,14 +182,19 @@ def words(dials):
         else:
             facts.append(f"is fastest with {most} at once, losing {loss} of its speed with every "
                          "doubling")
-    text += f". {'Each' if s['slow'] == 'both' else 'It'} {listed(facts)}"
+    if s["place"] == "memory":
+        text += " to memory"
+    elif s["slow"] == "both":
+        text += f". {'The server' if s['place'] in FAR else 'Each'} {listed(facts)}"
+    else:
+        text += f". It {listed(facts)}"
     more = []
     if s["stragglers"]:
         more.append(f"{s['stragglers']:.1%} of the files take 20 times as long")
     if s["jitter"] > 2 * CALM["jitter"]:
         more.append("request times vary widely")
     if s["change"]:
-        more.append(change_words(s["change"]))
+        more.append(change_words(s))
     if s["per_directory"] != CALM["per_directory"]:
         more.append(f"{number(s['per_directory'])} files are in each directory")
     machine = []
@@ -232,7 +251,7 @@ def volume(s, seed, disk):
         capacity = change.get("of", "all") == "capacity"
         during = {"at_s": change["at_s"], "speed": 1 if capacity else by, "shared_speed": by}
         if capacity and s["at_once"]:
-            during["channels"] = max(1, round(s["at_once"] * by))
+            during["channels"] = at_once(s, by)
         place["schedule"] = [during]
         if change.get("for_s"):
             place["schedule"].append({"at_s": change["at_s"] + change["for_s"]})
@@ -488,11 +507,13 @@ def repair(dials):
         s["files"] = int(tidy(max(1, room / each)))
     if s.get("at_once"):
         s["at_once"] = max(1, round(s["at_once"]))
-    if s.get("change") and s["change"].get("of") == "capacity" and not limited(s):
+    if s.get("change") and not any(s.get(dial) for dial in LIMITS):
         s["change"] = s["change"] | {"of": "all"}
     if s.get("change") and s["change"]["by"] == 0:
         # A pause has to end, and stops everything alike.
         s["change"] = {"at_s": s["change"]["at_s"], "by": 0, "for_s": s["change"].get("for_s", 1)}
+    if s.get("change") and not does_something(CALM | s):
+        del s["change"]
     for _ in range(10):
         # A little more than enough, so that rounding cannot undo it.
         long = 1.2 * rough_seconds(s) / MOST_SECONDS

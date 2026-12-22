@@ -150,7 +150,7 @@ fn write_files(path: &Path, files: &FileSet, version: u64) -> io::Result<()> {
 fn verify(path: &Path, files: &FileSet, version: u64) -> io::Result<(u64, u64)> {
     let (mut wrong, mut extra) = (0, 0);
     let (mut directories, mut names) = (HashSet::new(), HashSet::new());
-    let (mut expected, mut bytes) = (Vec::new(), Vec::new());
+    let (mut expected, mut bytes) = (vec![0; 1 << 20], vec![0; 1 << 20]);
     for index in 0..files.count() {
         let file = files.file(index, version);
         let name = Path::new(&file.directory).join(&file.name);
@@ -160,13 +160,21 @@ fn verify(path: &Path, files: &FileSet, version: u64) -> io::Result<(u64, u64)> 
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(path.join(&name))?;
             let metadata = copied.metadata()?;
-            expected.resize(file.size as usize, 0);
-            pattern(file.seed, 0, &mut expected);
-            bytes.resize(metadata.len() as usize, 0);
-            copied.read_exact(&mut bytes)?;
-            Ok(metadata.is_file()
-                && bytes == expected
-                && metadata.mtime() as u64 == file.modified.0)
+            let modified = (metadata.mtime() as u64, metadata.mtime_nsec() as u32);
+            if !metadata.is_file() || metadata.len() != file.size || modified != file.modified {
+                return Ok(false);
+            }
+            let mut at = 0;
+            while at < file.size {
+                let part = (file.size - at).min(bytes.len() as u64) as usize;
+                pattern(file.seed, at, &mut expected[..part]);
+                copied.read_exact(&mut bytes[..part])?;
+                if bytes[..part] != expected[..part] {
+                    return Ok(false);
+                }
+                at += part as u64;
+            }
+            Ok(true)
         };
         wrong += u64::from(!right().unwrap_or(false));
         directories.insert(PathBuf::from(file.directory));
@@ -219,28 +227,12 @@ struct Arrivals {
 
 impl Arrivals {
     fn watch(root: &Path, files: &FileSet) -> io::Result<Self> {
-        // SAFETY: a new descriptor, owned from here.
-        let inotify = unsafe {
-            let fd = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            OwnedFd::from_raw_fd(fd)
-        };
-        let names: HashMap<Vec<u8>, usize> = (0..files.count())
-            .map(|index| (files.file(index, 0).name.into_bytes(), index as usize))
-            .collect();
-        let times = Arc::new(Mutex::new((vec![None; names.len()], true)));
+        let mut watcher = Watcher::new(files)?;
+        let times = watcher.times.clone();
         let (stopped, running) = io::pipe()?;
-        let mut watcher = Watcher {
-            inotify,
-            directories: HashMap::new(),
-            names,
-            times: times.clone(),
-        };
         // The destination may not exist yet, so its parent is watched too.
-        watcher.add(root.parent().unwrap(), false);
-        watcher.add(root, true);
+        watcher.watch(root.parent().unwrap());
+        watcher.add(root, false);
         let thread = std::thread::spawn(move || while watcher.wait(&stopped) {});
         Ok(Self {
             times,
@@ -270,23 +262,52 @@ struct Watcher {
 }
 
 impl Watcher {
-    fn add(&mut self, directory: &Path, inside: bool) {
+    fn new(files: &FileSet) -> io::Result<Self> {
+        // SAFETY: a new descriptor, owned from here.
+        let inotify = unsafe {
+            let fd = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            OwnedFd::from_raw_fd(fd)
+        };
+        let names: HashMap<Vec<u8>, usize> = (0..files.count())
+            .map(|index| (files.file(index, 0).name.into_bytes(), index as usize))
+            .collect();
+        let times = Arc::new(Mutex::new((vec![None; names.len()], true)));
+        Ok(Self {
+            inotify,
+            directories: HashMap::new(),
+            names,
+            times,
+        })
+    }
+
+    fn watch(&mut self, directory: &Path) -> bool {
         let path = std::ffi::CString::new(directory.as_os_str().as_bytes()).unwrap();
         let mask = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_ONLYDIR;
         // SAFETY: a NUL-terminated path that outlives the call.
         let watch =
             unsafe { libc::inotify_add_watch(self.inotify.as_raw_fd(), path.as_ptr(), mask) };
-        if watch < 0 {
+        if watch >= 0 {
+            self.directories.insert(watch, directory.to_owned());
+        }
+        watch >= 0
+    }
+
+    /// Watch a directory and those in it. What a `new` one already holds
+    /// arrived just now, before there was a watch to say so.
+    fn add(&mut self, directory: &Path, new: bool) {
+        if !self.watch(directory) {
             return;
         }
-        self.directories.insert(watch, directory.to_owned());
-        if !inside {
-            return;
-        }
-        // Whatever was created before the watch raises no event.
         for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                self.add(&entry.path(), true);
+                self.add(&entry.path(), new);
+            } else if new {
+                if let Some(&index) = self.names.get(entry.file_name().as_bytes()) {
+                    self.times.lock().unwrap().0[index].get_or_insert_with(now);
+                }
             }
         }
     }
@@ -460,10 +481,10 @@ impl Trees {
         path.display().to_string()
     }
 
-    fn start(&self, at: u64) {
+    fn start(&mut self, at: u64) {
         self.source.start(at);
         self.destination.start(at);
-        if let Some(far) = &self.far {
+        if let Some(far) = &mut self.far {
             far.start_schedule(at);
         }
     }
@@ -520,7 +541,7 @@ fn program(case: &Value, work: &Path) -> Command {
 pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
     let files = file_set(&case["files"]);
     let version = case["version"].as_u64().unwrap_or(1);
-    let trees = Trees::new(case, &files, version, work)?;
+    let mut trees = Trees::new(case, &files, version, work)?;
     fs::create_dir_all(work.join("home"))?;
     show_memory(work, number(&case["memory_gb"], 64.0))?;
     fs::write(work.join("costs"), "")?;
@@ -539,14 +560,14 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
         .stdout(fs::File::create(work.join("stdout"))?)
         .stderr(fs::File::create(work.join("stderr"))?);
 
-    let destination = &trees.destination;
     // Storage this program serves can say itself what arrived and when.
-    let watched = match destination.mount {
-        None => Some(Arrivals::watch(&destination.path, &files)?),
+    let watched = match trees.destination.mount {
+        None => Some(Arrivals::watch(&trees.destination.path, &files)?),
         Some(_) => None,
     };
     let started = now();
     trees.start(started);
+    let destination = &trees.destination;
     let mut child = command.spawn()?;
     let ended = wait(
         &child,
@@ -573,6 +594,12 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
         fs::write(traces.join(trace), export.stdout)?;
     }
     let correct = ended && status.success() && wrong == 0 && extra == 0;
+    if correct && costs["coordinator"].is_null() {
+        return Err(io::Error::other(
+            "the program ignored the library that shows it the machine described; \
+             a static executable does",
+        ));
+    }
     let mut result = json!({
         "elapsed_s": elapsed as f64 / 1e9,
         "correct": correct,
@@ -598,4 +625,28 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
     drop(trees);
     fs::remove_dir_all(work.join("case"))?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_beat_the_watch_on_its_new_directory_has_arrived() {
+        let root = std::env::temp_dir().join(format!("wind-tunnel-test-{}", std::process::id()));
+        let files = FileSet::new(&[(2, 1)], 1, 1);
+        write_files(&root, &files, 0).unwrap();
+        let mut watcher = Watcher::new(&files).unwrap();
+        // This one was there before the copy, and has yet to be replaced.
+        watcher.add(&root.join("d0000"), false);
+        watcher.add(&root.join("d0001"), true);
+        let times = watcher.times.lock().unwrap().0.clone();
+        let right = verify(&root, &files, 0).unwrap();
+        let other = verify(&root, &files, 1).unwrap();
+        std::os::unix::fs::symlink("f0000000", root.join("d0000/extra")).unwrap();
+        let more = verify(&root, &files, 0).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(times[0].is_none() && times[1].is_some());
+        assert_eq!((right, other, more), ((0, 0), (2, 0), (0, 1)));
+    }
 }

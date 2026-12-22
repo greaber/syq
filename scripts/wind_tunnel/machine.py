@@ -68,6 +68,12 @@ def tools_directory():
     return Path(os.environ.get("SYQ_TOOLS_DIR") or Path(cache) / "syq/tools")
 
 
+def require(*programs):
+    missing = [program for program in programs if not shutil.which(program)]
+    if missing:
+        raise ToolError(f"this needs {', '.join(missing)}")
+
+
 def generators():
     """Directories holding flex and bison, which configuring a kernel needs."""
     if shutil.which("flex") and shutil.which("bison"):
@@ -88,6 +94,8 @@ def kernel():
     with Locked(tools_directory() / "wind-tunnel-kernel.lock"):
         if program.exists():
             return program
+        require("curl", "tar", "xz", "make", "gcc", "bc")
+        path = os.pathsep.join([*generators(), os.environ["PATH"]])
         say(f"Building the virtual machine's kernel, Linux {KERNEL} (once, about a minute)")
         with tempfile.TemporaryDirectory(dir=tools_directory()) as scratch:
             scratch = Path(scratch)
@@ -97,8 +105,7 @@ def kernel():
                 raise ToolError(f"{KERNEL_URL} does not have the expected SHA-256")
             output("tar", "-xJf", str(archive), "-C", str(scratch))
             source = scratch / f"linux-{KERNEL}"
-            environment = dict(os.environ, ARCH="um")
-            environment["PATH"] = os.pathsep.join([*generators(), environment["PATH"]])
+            environment = dict(os.environ, ARCH="um", PATH=path)
             log = installed.with_suffix(".log")
             with open(log, "w", encoding="utf-8") as messages:
                 for command in (["make", "x86_64_defconfig"],
@@ -128,10 +135,7 @@ def guest():
             built = target / "release" / name
             place = target / sha256_file(built)[:12] / name
             if not place.exists():
-                place.parent.mkdir(exist_ok=True)
-                partial = place.with_suffix(".partial")
-                shutil.copy2(built, partial)
-                partial.rename(place)
+                install(built, place)
             installed.append(place)
     return installed
 
@@ -144,26 +148,52 @@ def host_versions():
     return [*programs, *platform.libc_ver()]
 
 
-def revision_of(name):
-    """The commit a name stands for. `worktree` is this checkout as it is,
-    including uncommitted changes to tracked files."""
-    def git(*args):
-        return output("git", "-C", str(ROOT), *args).strip()
+def git(*args, **more):
+    return output("git", "-C", str(ROOT), *args, **more).strip()
+
+
+def commit_of(name):
+    """The commit a name stands for, or None for an executable's path.
+    `worktree` is this checkout as it is, including uncommitted changes to
+    tracked files."""
+    if os.sep in name and os.access(name, os.X_OK) and Path(name).is_file():
+        return None
     if name != "worktree":
-        return git("rev-parse", "--verify", "--quiet", f"{name}^{{commit}}")
+        try:
+            return git("rev-parse", "--verify", "--quiet", f"{name}^{{commit}}")
+        except ToolError:
+            raise ToolError(f"{name} is neither a Git revision nor an executable") from None
     untracked = git("ls-files", "--others", "--exclude-standard", "--", "src", "crates")
     if untracked:
         raise ToolError(f"add these new files to Git first, so the build has them:\n{untracked}")
-    # A commit of the tracked changes that no branch or stash list refers to.
-    return git("stash", "create") or git("rev-parse", "HEAD")
+    changes = git("stash", "create")
+    if not changes:
+        return git("rev-parse", "HEAD")
+    # A commit that no branch refers to, and the same one for as long as the
+    # files are, so that its build and results can be found again.
+    someone = {f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER")
+               for what, value in (("NAME", "wind tunnel"), ("EMAIL", "none"), ("DATE", "@0 +0000"))}
+    return git("commit-tree", f"{changes}^{{tree}}", "-p", "HEAD", "-m", "worktree",
+               env=os.environ | someone)
 
 
-def build(name, release=False):
-    """Build a revision, or take an existing executable's path. `release`
-    builds what users run."""
-    if os.sep in name and os.access(name, os.X_OK) and Path(name).is_file():
-        return Build(name, sha256_file(name)[:12], Path(name).resolve())
-    revision = revision_of(name)
+def install(source, program):
+    """Put a file in place whole, or not at all."""
+    program.parent.mkdir(parents=True, exist_ok=True)
+    partial = program.with_suffix(f".{os.getpid()}")
+    shutil.copy2(source, partial)
+    partial.rename(program)
+
+
+def build(name, revision, release=False):
+    """Build a revision, or keep a copy of an executable as it is now, since
+    it may be rebuilt while copies run. `release` builds what users run."""
+    if revision is None:
+        digest = sha256_file(name)
+        program = WORK / "builds" / digest
+        if not program.exists():
+            install(name, program)
+        return Build(name, digest[:12], program)
     kind = "release" if release else "quick"
     flags = {name: value for name, value in os.environ.items()
              if "RUSTFLAGS" in name or name.startswith("CARGO_PROFILE_")}
@@ -198,10 +228,7 @@ def compile_revision(revision, kind, flags, program):
     environment = os.environ | flags | {"CARGO_TARGET_DIR": str(target)}
     output("nice", "cargo", "build", "--release", "--locked", "--quiet", "--bin", "syq",
            cwd=tree, env=environment)
-    program.parent.mkdir(parents=True, exist_ok=True)
-    partial = program.with_suffix(".partial")
-    shutil.copy2(target / "release/syq", partial)
-    partial.rename(program)
+    install(target / "release/syq", program)
 
 
 class Copy(NamedTuple):
@@ -224,6 +251,7 @@ class Tunnel:
         # Leave most of a shared machine alone, though the virtual machines
         # only take time nothing else wants.
         self.jobs = jobs or max(2, os.cpu_count() // (8 if real else 3))
+        require("cargo", "unshare" if real else "chrt")
         self.program, self.preload = guest()
         self.kernel = None if real else kernel()
         parts = [self.program, self.preload, *([] if real else [self.kernel])]
@@ -231,17 +259,13 @@ class Tunnel:
         # guest, the host's programs it runs, and how traces are read.
         self.digest = [*(sha256_file(part) for part in parts), *host_versions(),
                        inspect.getsource(condense)]
-        self.digests = {}
         self.processes = set()
         self.lock = threading.Lock()
         self.stopping = False
 
     def _key(self, copy):
-        program = copy.build.program
-        with self.lock:
-            digest = self.digests.get(program) or sha256_file(program)
-            self.digests[program] = digest
-        identity = json.dumps([self.digest, digest, copy.cases], sort_keys=True)
+        # A build's file name is made from everything that went into it.
+        identity = json.dumps([self.digest, copy.build.program.name, copy.cases], sort_keys=True)
         return hashlib.sha256(identity.encode()).hexdigest()
 
     def _command(self, directory, copy):

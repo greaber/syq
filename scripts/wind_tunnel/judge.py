@@ -8,9 +8,6 @@ import bisect
 import math
 
 FIXED = (2, 4, 8, 16, 32, 64, 128, 256)
-# A few of them, spread out: where to start looking for the best, and what the
-# search makes do with.
-FEW = (8, 32, 128)
 # A difference has to pass both to count. Virtual time charges nothing for
 # computing, so a real copy can differ by a tenth of a second or two.
 RELATIVE, SECONDS = 0.05, 0.25
@@ -42,26 +39,10 @@ def seconds(results):
     return [result["elapsed_s"] for result in results]
 
 
-def untried(runs, changing=False):
-    """The fixed counts still to run before the best one is known. Storage
-    that stays the same gets faster with more workers until it is full, and
-    then no faster, so the best is beside whatever comes close to it. When
-    storage changes during the copy any count may happen to suit it."""
-    tried = {count for count in FIXED if count in runs}
-    if changing or not tried:
-        return [count for count in (FIXED if changing else FEW) if count not in tried]
-    times = {count: seconds(runs[count])[0] for count in tried}
-    close = [FIXED.index(count) for count, time in times.items()
-             if time <= 1.1 * min(times.values())]
-    beside = {FIXED[index] for place in close for index in (place - 1, place + 1)
-              if 0 <= index < len(FIXED)}
-    return sorted(beside - tried)
-
-
 def best_fixed(runs):
     """The fewest workers within 3% of the shortest time, in the first draw,
     which every count has."""
-    times = {count: seconds(runs[count])[0] for count in FIXED if count in runs}
+    times = {count: seconds(runs[count])[0] for count in FIXED}
     least = min(times.values())
     return min(count for count, time in times.items() if time <= least * 1.03)
 
@@ -86,14 +67,14 @@ def compare(base, new):
     elif (True, True) in ends:
         # Equal times would say nothing here but that both hit the limit.
         verdict = "unfinished"
-    elif (True, False) in ends:
-        verdict = "better"
     elif ratio > 1 + RELATIVE and moved > SECONDS and slower >= most:
         verdict = "worse"
-    elif ratio < 1 / (1 + RELATIVE) and moved > SECONDS and faster >= most:
-        verdict = "better"
     elif any(b - a > SECONDS and b / a > 1.25 for a, b in zip(before, after)):
+        # Whatever the others gained, one draw lost a lot.
         verdict = "mixed"
+    elif (True, False) in ends or (ratio < 1 / (1 + RELATIVE) and moved > SECONDS
+                                   and faster >= most):
+        verdict = "better"
     else:
         verdict = "same"
     return {"verdict": verdict, "ratio": ratio, "worst": max(ratios), "ratios": ratios}
@@ -113,30 +94,36 @@ def arrived_by(result, at):
     return (after - 1 + (at - left) / (right - left)) / 100
 
 
-def speeds(fixed, periods):
-    """The share of the files each fixed count moves per second, in each
-    period between changes of the storage."""
+def standings_of(fixed, best, periods):
+    """How fast each fixed count moved files, as a share of the best one's
+    speed, in each period between changes of the storage."""
+    overall = {count: fixed[best]["elapsed_s"] / result["elapsed_s"]
+               for count, result in fixed.items()}
+    if len(periods) == 1:
+        return [overall]
     table = []
     for start, end in periods:
-        row = {}
+        speeds = {}
         for count, result in fixed.items():
-            elapsed = result["elapsed_s"]
-            row[count] = 1 / elapsed
-            finish = min(end, elapsed)
-            if len(periods) > 1 and finish - start > 0.2:
+            finish = min(end, result["elapsed_s"])
+            if result["arrived_s"] and finish - start > 0.2:
                 moved = arrived_by(result, finish) - arrived_by(result, start)
-                row[count] = max(moved / (finish - start), 1e-6)
-        table.append(row)
+                speeds[count] = max(moved / (finish - start), 1e-6)
+        # Without a speed to compare, a count keeps the standing it had.
+        before = table[-1] if table else overall
+        table.append({count: speeds[count] / speeds[best]
+                      if count in speeds and best in speeds else before[count] for count in fixed})
     return table
 
 
 def speed_of(row, workers):
-    """Between the counts that were run, read off the line that joins them."""
+    """Between the counts that were run, read off the line that joins them.
+    Fewer than the fewest are slower in proportion."""
     counts = sorted(row)
-    workers = min(max(workers, counts[0]), counts[-1])
+    if workers <= counts[0]:
+        return row[counts[0]] * workers / counts[0]
+    workers = min(workers, counts[-1])
     right = bisect.bisect_left(counts, workers)
-    if counts[right] == workers:
-        return row[workers]
     low, high = counts[right - 1], counts[right]
     share = math.log(workers / low) / math.log(high / low)
     return math.exp((1 - share) * math.log(row[low]) + share * math.log(row[high]))
@@ -165,30 +152,27 @@ def losses(automatic, fixed, best, dials):
     if not trace or not trace["workers"]:
         return lost | {"rest": behind}
     periods = periods_of(dials)
-    table = speeds(fixed, periods)
+    table = standings_of(fixed, best, periods)
     steps = [(max(0.0, at), workers) for at, workers in trace["workers"]]
     steps[0] = (0.0, steps[0][1])
-    pieces = []
+    last_climb = max((at for (_, low), (at, high) in zip(steps, steps[1:]) if high > low),
+                     default=0.0)
+    good = 0
     for index, (start, workers) in enumerate(steps):
         finish = steps[index + 1][0] if index + 1 < len(steps) else end
         for (opened, closed), row in zip(periods, table):
             left, right = max(start, opened), min(finish, closed)
-            if right > left:
-                share = min(1.0, speed_of(row, workers) / row[best])
-                pieces.append((left, right, workers, share))
-    arrived = next((left for left, _, _, share in pieces if share >= GOOD), None)
-    climbs = [at for (_, low), (at, high) in zip(steps, steps[1:]) if high > low]
-    last_climb = max(climbs, default=0.0)
-    for left, right, workers, share in pieces:
-        if share >= GOOD:
-            continue
-        if workers > best:
-            cause = "crowded"
-        elif arrived is not None:
-            cause = "climbing" if left < arrived else "dropped"
-        else:
-            cause = "climbing" if left < last_climb else "stuck"
-        lost[cause] += (right - left) * (1 - share)
+            if right <= left:
+                continue
+            share = min(1.0, speed_of(row, workers))
+            if share >= GOOD:
+                good = workers
+            elif workers > best:
+                lost["crowded"] += (right - left) * (1 - share)
+            elif workers < good:
+                lost["dropped"] += (right - left) * (1 - share)
+            else:
+                lost["climbing" if left < last_climb else "stuck"] += (right - left) * (1 - share)
     lost["rest"] = behind - sum(lost.values())
     return lost
 
@@ -196,21 +180,21 @@ def losses(automatic, fixed, best, dials):
 def judge(situation, runs, base, new=None):
     """Everything the report says about one situation. `runs` maps a fixed
     count or a build's name to one result per draw. Fixed counts other than
-    the best may have fewer draws, and then stand for the rest of them."""
+    the best may have only the first, which then stands for the rest."""
     best = best_fixed(runs)
     draws = len(runs[base])
     fixed = {count: [runs[count][draw % len(runs[count])] for draw in range(draws)]
-             for count in FIXED if count in runs}
+             for count in FIXED}
     reference = seconds(fixed[best])
     out = {"name": situation.name, "title": situation.title, "dials": situation.dials,
            "best": best, "best_s": typical(reference),
-           "best_arrived_s": fixed[best][0]["arrived_s"],
+           "best_arrived_s": [result["arrived_s"] for result in fixed[best]],
            "fixed_s": {count: typical(seconds(results)) for count, results in fixed.items()},
            "builds": {}}
     for build in filter(None, (base, new)):
         results = runs[build]
         ratios = [time / least for time, least in zip(seconds(results), reference)]
-        causes = [losses(result, {count: draws[draw] for count, draws in fixed.items()}, best,
+        causes = [losses(result, {count: found[draw] for count, found in fixed.items()}, best,
                          situation.dials) for draw, result in enumerate(results)]
         out["builds"][build] = {
             "s": typical(seconds(results)), "behind": typical(ratios), "worst": max(ratios),
@@ -229,6 +213,11 @@ def judge(situation, runs, base, new=None):
         }
     if new:
         out["change"] = compare(runs[base], runs[new])
+        ratios = out["change"]["ratios"]
+    # The draw to show: the worst when only some went wrong, or a typical one.
+    order = sorted(range(draws), key=lambda draw: ratios[draw])
+    some = new and (out["change"]["verdict"] == "mixed" or any(map(stopped, runs[new])))
+    out["shown"] = order[-1 if some else draws // 2]
     return out
 
 

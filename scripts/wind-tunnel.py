@@ -18,32 +18,35 @@ import os
 from pathlib import Path
 import platform
 import random
+import signal
 import sys
 
-from tooling import ToolError, output, report_errors
+from tooling import ToolError, report_errors
 from wind_tunnel import evaluate, judge, machine, report, situations
 from wind_tunnel.search import Hunt
 
 
-def builds(options, release=False):
-    """The build to judge and, if it has one, the build it changes."""
-    new = machine.build(options.build, release)
-    base = options.base
-    if base is None:
-        if new.program.parent != machine.WORK / "builds":
-            return new, None
-        base = output("git", "-C", str(machine.ROOT), "merge-base", "origin/master",
-                      machine.revision_of(options.build)).strip()
-    base = machine.build(base, release)
+def subjects(options):
+    """What to judge and first, if there is such a thing, what it changes.
+    Each is a name with the commit it stands for now, whatever moves later."""
+    commit, base = machine.commit_of(options.build), options.base
+    if base is None and commit:
+        base = machine.git("merge-base", "origin/master", commit)
+    return [(name, machine.commit_of(name)) for name in [base] if name] + [(options.build, commit)]
+
+
+def builds(chosen, release=False):
+    """The build to judge and None, or the build it changes and itself."""
+    made = [machine.build(name, commit, release) for name, commit in chosen]
     # A revision that is already on master changes nothing to compare with.
-    return (new, None) if base.program == new.program else (base, new)
+    return made if made[0].program != made[-1].program else (made[-1], None)
 
 
-def choose(names):
+def choose(names, real=False):
     """Known situations by name, or ones written out as the search does."""
     known = {situation.name: situation for situation in situations.KNOWN}
     chosen = []
-    for name in names:
+    for name in dict.fromkeys(names):
         if name.startswith("{"):
             try:
                 dials = ast.literal_eval(name)
@@ -54,13 +57,16 @@ def choose(names):
             chosen.append(known[name])
         else:
             raise ToolError(f"no situation named {name}; see `scripts/wind-tunnel.py list`")
-    return chosen or situations.KNOWN
+        if not situations.possible(chosen[-1], real):
+            raise ToolError(f"{name} needs a second machine, which only virtual time has" if real
+                            else f"{name} is all computing, which only `real` can time")
+    return chosen or [situation for situation in situations.KNOWN
+                      if situations.possible(situation, real)]
 
 
 def compare(options):
-    chosen = [situation for situation in choose(options.only)
-              if situations.possible(situation, real=False)]
-    base, new = builds(options)
+    chosen = choose(options.only)
+    base, new = builds(subjects(options))
     judged = evaluate.compare(machine.Tunnel(options.jobs), chosen, options.draws, base, new)
     names = [build.name for build in (base, new) if build]
     about = f"{base.name}, {base.revision}."
@@ -81,28 +87,31 @@ def compare(options):
 
 
 def real(options):
-    chosen = [situation for situation in choose(options.only)
-              if situations.possible(situation, real=True)]
+    chosen, judged = choose(options.only, real=True), subjects(options)
     both = [situation for situation in chosen if situations.possible(situation, real=False)]
-    virtual = evaluate.Runs(machine.Tunnel(options.jobs), *builds(options))
-    virtual.add([(situation, build, options.draws) for situation in both
-                 for build in (virtual.base, virtual.new) if build], "automatic copies")
-    virtual.sweep(both, options.draws)
-    best = {situation.name: judge.best_fixed(virtual.results[situation.name])
-            for situation in both}
-    actual = evaluate.Runs(machine.Tunnel(options.jobs and max(1, options.jobs // 4), real=True),
-                           *builds(options, release=True))
-    automatic = [build for build in (actual.base, actual.new) if build]
-    actual.add([(situation, build, options.draws) for situation in chosen for build in automatic]
-               + [(situation, best[situation.name], options.draws) for situation in both],
-               "copies in real time")
-    print(report.reality(chosen, virtual.results, actual.results,
-                         [build.name for build in automatic], best,
+    virtual, best = {}, {}
+    if both:
+        runs = evaluate.Runs(machine.Tunnel(options.jobs), *builds(judged))
+        runs.add([(situation, build, options.draws) for situation in both
+                  for build in (runs.base, runs.new) if build], "automatic copies")
+        runs.sweep(both, options.draws)
+        virtual = runs.results
+        best = {name: judge.best_fixed(found) for name, found in virtual.items()}
+    runs = evaluate.Runs(machine.Tunnel(options.jobs and max(1, options.jobs // 4), real=True),
+                         *builds(judged, release=True))
+    automatic = [build for build in (runs.base, runs.new) if build]
+    runs.add([(situation, build, options.draws) for situation in chosen for build in automatic]
+             + [(situation, best[situation.name], options.draws) for situation in both],
+             "copies in real time")
+    print(report.reality(chosen, virtual, runs.results, [build.name for build in automatic], best,
                          (machine.KERNEL, os.uname().release)))
+    if not options.only:
+        left = [situation.title for situation in situations.KNOWN if situation not in chosen]
+        print(f"\nLeft out, for want of a second machine: {', '.join(left)}")
 
 
 def search(options):
-    base, new = builds(options)
+    base, new = builds(subjects(options))
     runs = evaluate.Runs(machine.Tunnel(options.jobs), base, new)
     hunt = Hunt(runs, random.Random(options.seed))
     hunt.explore(options.rounds, options.width)
@@ -115,6 +124,12 @@ def describe(_):
         print(f"{situation.name}: {situation.title}\n  {situations.words(situation.dials)}")
 
 
+def positive(text):
+    if int(text) < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return int(text)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -124,22 +139,25 @@ def main():
         command.set_defaults(action=action)
         command.add_argument("build", nargs="?", default="worktree")
         command.add_argument("--base", help="compare with this build instead")
-        command.add_argument("--jobs", type=int, help="copies to run at the same time")
+        command.add_argument("--jobs", type=positive, help="copies to run at the same time")
         if name != "search":
             command.add_argument("--only", nargs="+", default=[], metavar="SITUATION",
                                  help="names from `list`, or dials as `search` prints them")
-            command.add_argument("--draws", type=int, default=3 if name == "compare" else 2)
+            command.add_argument("--draws", type=positive, default=3 if name == "compare" else 2)
         if name == "compare":
             command.add_argument("--html", metavar="FILE", help="also write a page of charts")
         if name == "search":
-            command.add_argument("--rounds", type=int, default=5)
-            command.add_argument("--width", type=int, default=60, help="situations in each round")
-            command.add_argument("--finds", type=int, default=5)
+            command.add_argument("--rounds", type=positive, default=5)
+            command.add_argument("--width", type=positive, default=60,
+                                 help="situations in each round")
+            command.add_argument("--finds", type=positive, default=5)
             command.add_argument("--seed", type=int, default=1)
     commands.add_parser("list").set_defaults(action=describe)
     options = parser.parse_args()
     if options.action != describe and (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         raise ToolError("copies run on x86-64 Linux only")
+    # Being asked to stop has to stop the machines too.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     options.action(options)
 
 

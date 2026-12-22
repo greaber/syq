@@ -184,7 +184,7 @@ impl FileSet {
             name: format!("f{index:07}"),
             size: self.sizes[index as usize],
             seed: mix(self.seed ^ mix(index ^ (version << 40))),
-            modified: (1_700_000_000 + version * 1000, 0),
+            modified: (1_700_000_000 + version * 1000, 123_456_789),
         }
     }
 }

@@ -1,14 +1,27 @@
 #!/usr/bin/env python3
 """Checks how the wind tunnel judges, searches and describes, without running copies."""
+import importlib.util
 import json
 import math
+import os
+from pathlib import Path
 import random
+import tempfile
 import unittest
+from unittest import mock
 
-import support  # noqa: F401  (finds the tooling)
-from tooling import ToolError
+import support
+from tooling import ToolError, output
 from wind_tunnel import evaluate, judge, machine, report, situations
 from wind_tunnel.search import Hunt
+
+
+def command_line():
+    path = support.SCRIPTS / "wind-tunnel.py"
+    spec = importlib.util.spec_from_file_location("wind_tunnel_command_line", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def result(elapsed, workers=None, curve=None):
@@ -55,26 +68,6 @@ class Judging(unittest.TestCase):
         self.assertEqual(judge.best_fixed({count: [result(time)]
                                            for count, time in STEADY.items()}), 32)
 
-    def test_sweep_closes_in_on_the_best_count_without_running_all(self):
-        for best in judge.FIXED:
-            curve = {count: 10 * 2 ** abs(math.log2(count / best)) for count in judge.FIXED}
-            runs = {}
-            while wanted := judge.untried(runs):
-                runs |= {count: [result(curve[count])] for count in wanted}
-            self.assertEqual(judge.best_fixed(runs), best)
-            self.assertLess(len(runs), len(judge.FIXED))
-
-    def test_sweep_looks_beside_every_count_that_comes_close(self):
-        # 32 is fastest of the first three, but the best is beside 128.
-        curve = {8: 30, 16: 20, 32: 10, 64: 10, 128: 10.5, 256: 7}
-        runs = {count: [result(curve[count])] for count in judge.FEW}
-        self.assertEqual(judge.untried(runs), [16, 64, 256])
-
-    def test_sweep_tries_every_count_when_the_storage_changes(self):
-        runs = {count: [result(10)] for count in judge.FEW}
-        self.assertEqual(sorted(judge.untried(runs, changing=True) + list(runs)),
-                         list(judge.FIXED))
-
     def test_time_lost_is_put_down_to_its_cause(self):
         causes = {
             "climbing": [(0, 4), (5, 32)],
@@ -96,6 +89,34 @@ class Judging(unittest.TestCase):
                                                   (8, 16, 32, 64)}, 16, {})
         self.assertAlmostEqual(lost["crowded"], 30)
 
+    def test_a_count_is_dropped_only_if_it_went_down(self):
+        # 8 workers are enough until the storage opens up at 2 s, when 32 can
+        # move the second half in half a second and 8 still take 2 s.
+        opens = {"change": {"at_s": 2, "by": 4, "of": "capacity"}}
+        slow = [percent / 25 for percent in range(101)]
+        fast = [percent / 25 if percent <= 50 else 2 + (percent - 50) / 100
+                for percent in range(101)]
+        fixed = {8: result(4, curve=slow), 32: result(2.5, curve=fast)}
+        for workers, cause in (([[0, 8]], "stuck"),
+                               ([[0, 8], [4, 9]], "climbing"),
+                               ([[0, 32], [2, 8]], "dropped")):
+            lost = judge.losses(result(4, workers, slow), fixed, 32, opens)
+            self.assertAlmostEqual(lost[cause], 1.5, places=6, msg=cause)
+            self.assertAlmostEqual(sum(lost.values()), 1.5, places=6)
+
+    def test_fewer_workers_than_were_tried_are_slower_in_proportion(self):
+        self.assertAlmostEqual(judge.speed_of({2: 0.5, 4: 1}, 1), 0.25)
+        self.assertAlmostEqual(judge.speed_of({2: 0.5, 8: 1}, 4), math.sqrt(0.5))
+        self.assertAlmostEqual(judge.speed_of({2: 0.5, 4: 1}, 9), 1)
+
+    def test_a_count_that_was_done_before_a_change_keeps_its_standing(self):
+        fixed = {8: result(8), 32: result(2)}
+        periods = judge.periods_of({"change": {"at_s": 4, "by": 0.1}})
+        self.assertEqual(judge.standings_of(fixed, 32, periods), [{8: 0.25, 32: 1}] * 2)
+        # Nor is a copy whose arrivals are unknown taken for a standstill.
+        fixed[8]["arrived_s"] = None
+        self.assertEqual(judge.standings_of(fixed, 32, periods), [{8: 0.25, 32: 1}] * 2)
+
     def test_speeds_are_compared_within_a_period_of_the_storage(self):
         # Stopped from 1 s to 2 s. Nobody loses time to a pause that no worker
         # count could have used.
@@ -116,6 +137,7 @@ class Judging(unittest.TestCase):
         self.assertEqual(verdict([0.1, 0.1, 0.1], [0.2, 0.2, 0.2]), "same")
         # One bad draw of three is worth a look, and is not hidden by a mean.
         self.assertEqual(verdict([10, 10, 10], [9, 9, 14]), "mixed")
+        self.assertEqual(verdict([10, 10, 10], [1, 1, 50]), "mixed")
 
     def test_copies_that_never_end_are_never_called_no_difference(self):
         done = result(10)
@@ -144,7 +166,9 @@ class Judging(unittest.TestCase):
         judged = [judge.judge(situation, runs, "build", "other")]
         self.assertEqual(judged[0]["change"]["verdict"], "better")
         self.assertAlmostEqual(judged[0]["builds"]["build"]["behind"], 4)
-        json.dumps(judged)
+        page = report.page(judged, ["build", "other"], "About.")
+        data = json.loads(page.split('id="data">')[1].split("</script>")[0])
+        self.assertEqual(data["situations"][0]["words"], situations.words(situation.dials))
         text = report.changes(judged, "build", "other") + report.standings(judged, ["build"])
         self.assertIn("Faster in 1", text)
         self.assertIn("4.0× as fast", text)
@@ -152,6 +176,27 @@ class Judging(unittest.TestCase):
         self.assertIn("First file later in 1", report.changes([judge.judge(
             situation, runs | {"late": [result(3, curve=[2.0] * 100 + [3.0])]}, "other", "late")],
             "other", "late"))
+
+    def test_the_draw_shown_is_the_one_the_verdict_is_about(self):
+        situation = situations.Situation("one", "One", {"files": 10})
+        runs = {count: [result(5)] for count in judge.FIXED} | {"base": [result(10)] * 3}
+        for after, shown in (([9, 14, 9.5], 1), ([20, 22, 21], 2), ([5, 7, 6], 2)):
+            runs["new"] = [result(time) for time in after]
+            self.assertEqual(judge.judge(situation, runs, "base", "new")["shown"], shown)
+        self.assertEqual(judge.judge(situation, runs, "new")["shown"], 2)
+
+    def test_real_times_are_set_beside_virtual_ones_where_there_are_any(self):
+        chosen = [situations.Situation(name, name.title(), {"files": 10})
+                  for name in ("steady", "memory")]
+        costs = {"coordinator": {"cpu_s": 2, "peak_kb": 2048},
+                 "receiver": {"cpu_s": 1, "peak_kb": 1024}}
+        real = {name: {"build": [result(11) | {"costs": costs}],
+                       8: [result(9) | {"costs": costs}]} for name in ("steady", "memory")}
+        virtual = {"steady": {"build": [result(10)], 8: [result(9)]}}
+        text = report.reality(chosen, virtual, real, ["build"], {"steady": 8}, ("6.18.70", "6.18.2"))
+        self.assertIn("1.10 times as long as virtual ones", text)
+        self.assertIn("2.0+1.0 s, 2+1 MB", text)
+        self.assertNotIn("differently", text)
 
 
 class Situations(unittest.TestCase):
@@ -173,6 +218,8 @@ class Situations(unittest.TestCase):
                       {"place": "memory", "link_mb_s": 10},
                       {"change": {"at_s": 1, "by": 0}},
                       {"change": {"at_s": 1, "by": 0.5, "of": "capacity"}},
+                      {"change": {"at_s": 1, "by": 1}},
+                      {"at_once": 1, "change": {"at_s": 1, "by": 0.42, "of": "capacity"}},
                       {"earlier": {"copies": 1, "files": 5}},
                       {"earlier": {"copies": 1, "crowd": [8, 0.5]}}):
             with self.assertRaises(ValueError, msg=dials):
@@ -184,6 +231,7 @@ class Situations(unittest.TestCase):
             dials = situations.nudge(situations.draw(rng), rng)
             self.assertLessEqual(situations.rough_seconds(dials), situations.MOST_SECONDS * 1.01)
             self.assertEqual(situations.repair(dials), dials)
+            self.assertTrue(situations.words(dials).endswith("."))
             for _, option in situations.simpler(dials):
                 self.assertNotEqual(option, dials)
 
@@ -203,7 +251,17 @@ class Situations(unittest.TestCase):
                 ({"files": 1500, "request_ms": 20, "at_once": 8,
                   "change": {"at_s": 4, "by": 0.25, "of": "capacity"}},
                  "Update 1,500 files of 4 KB from a network mount. It takes 20 ms a request and "
-                 "serves 8 at once. After 4 s its capacity is 4 times lower."),
+                 "serves 8 at once. After 4 s it serves 2 at once."),
+                ({"files": 1500, "crowd": [8, 0.5], "link_mb_s": 40,
+                  "change": {"at_s": 0, "by": 0.5, "for_s": 3, "of": "capacity"}},
+                 "Update 1,500 files of 4 KB from a network mount. It takes 10 ms a request, sends "
+                 "40 MB/s and is fastest with 8 at once, losing 50% of its speed with every "
+                 "doubling. At first it sends 20 MB/s and its best speed is 2 times lower for 3 s."),
+                ({"files": 100, "place": "nfs", "slow": "both", "link_mb_s": 100},
+                 "Update 100 files of 4 KB from one NFS directory to another. The server is 10 ms "
+                 "away and sends 100 MB/s."),
+                ({"files": 100, "place": "memory", "cpus": 2},
+                 "Update 100 files of 4 KB from memory to memory. The machine has 2 CPUs."),
                 ({"files": 100, "crowd": [16, 0.5], "place": "disk", "slow": "destination",
                   "new": True, "change": {"at_s": 0, "by": 0, "for_s": 2}},
                  "Copy 100 files of 4 KB to a local disk. It takes 10 ms a request and is fastest "
@@ -247,7 +305,8 @@ class FakeRuns(evaluate.Runs):
         for situation, build, draws in wanted:
             runs = self.of(situation, build)
             took = self.rule(situations.full(situation.dials), evaluate.name_of(build))
-            runs += [result(took) for _ in range(draws - len(runs))]
+            took = took if isinstance(took, list) else [took] * draws
+            runs += [result(time) for time in took[len(runs):draws]]
 
 
 class Evaluating(unittest.TestCase):
@@ -281,9 +340,8 @@ class Evaluating(unittest.TestCase):
         runs = FakeRuns(lambda dials, count: 10 * 2 ** abs(math.log2(count / 16)))
         situation = situations.Situation("one", "One", {"files": 10})
         runs.sweep([situation], 3)
-        draws = {count: len(found) for count, found in runs.results["one"].items()}
-        self.assertEqual(draws.pop(16), 3)
-        self.assertEqual(set(draws.values()), {1})
+        self.assertEqual({count: len(found) for count, found in runs.results["one"].items()},
+                         {count: 3 if count == 16 else 1 for count in judge.FIXED})
 
     def test_a_copy_that_fell_back_from_tcp_is_not_passed_off_as_one_over_tcp(self):
         class Tunnel:
@@ -325,10 +383,90 @@ class Searching(unittest.TestCase):
         self.assertEqual([set(find.dials) for find in finds], [{"files", "request_ms", "change"}])
         self.assertAlmostEqual(finds[0].ratio, 2)
 
+    def test_simplifying_ends_when_a_copy_kept_affordable_gets_no_simpler(self):
+        # Each of these went back and forth between two numbers of files.
+        def rule(dials, build):
+            hit = (dials["slow"] == "both" and dials["request_ms"] > 50
+                   or dials["slow"] == "destination" and dials["requests_per_s"])
+            return 20 if build == "new" and hit else 10
+        for dials in ({"files": 1700, "request_ms": 74, "slow": "both"},
+                      {"files": 1300, "request_ms": 10, "slow": "destination",
+                       "requests_per_s": 270}):
+            hunt = Hunt(FakeRuns(rule), random.Random(3))
+            hunt.seen["one"] = (2.0, dials)
+            self.assertEqual(len(hunt.finds(1)), 1)
+
+    def test_a_build_alone_is_held_against_one_count_for_all_draws(self):
+        # Another count is best in every draw, but none is over all of them.
+        times = {8: [8, 16, 16], 32: [16, 8, 16], 128: [16, 16, 8]}
+        runs = FakeRuns(lambda dials, arm: times.get(arm, [12, 12, 12]))
+        runs.new = None
+        self.assertEqual(Hunt(runs, None).measure([{"files": 10}], draws=3), [0])
+
+    def test_finds_of_different_kinds_are_kept_apart(self):
+        kinds = [{"place": "nfs"}, {"place": "ssh"}, {"slow": "both"}, {"slow": "destination"},
+                 *({"change": {"at_s": 1, "by": by, "for_s": 1}} for by in (0, 0.5, 2))]
+        hunt = Hunt(None, None)
+        hunt.seen = {number: (2.0, {"files": number} | kind)
+                     for number, kind in enumerate(kinds * 2)}
+        self.assertEqual(len(hunt.worst(100, each=1)), len(kinds))
+        self.assertEqual(hunt.worst(0), [])
+
     def test_reports_nothing_when_builds_do_not_differ(self):
         hunt = Hunt(FakeRuns(lambda dials, build: 10), random.Random(3))
         hunt.explore(rounds=2, width=20)
         self.assertEqual(hunt.finds(3), [])
+
+
+class Builds(unittest.TestCase):
+    def test_an_executable_is_kept_as_it_was(self):
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory, "syq")
+            program.write_text("one", encoding="utf-8")
+            program.chmod(0o755)
+            with mock.patch.object(machine, "WORK", Path(directory, "work")):
+                self.assertIsNone(machine.commit_of(str(program)))
+                build = machine.build(str(program), None)
+                program.write_text("two", encoding="utf-8")
+                self.assertEqual(build.program.read_text(encoding="utf-8"), "one")
+                self.assertNotEqual(machine.build(str(program), None).program, build.program)
+
+    def test_unchanged_edits_stand_for_one_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return output("git", "-C", directory, "-c", "user.name=a", "-c", "user.email=b",
+                              *args).strip()
+            git("init", "-q")
+            file = Path(directory, "file")
+            file.write_text("one", encoding="utf-8")
+            git("add", "file")
+            git("commit", "-q", "-m", "first")
+            with mock.patch.object(machine, "ROOT", Path(directory)):
+                self.assertEqual(machine.commit_of("worktree"), git("rev-parse", "HEAD"))
+                file.write_text("two", encoding="utf-8")
+                commit = machine.commit_of("worktree")
+                self.assertEqual(git("show", f"{commit}:file"), "two")
+                git("stash", "create")
+                os.utime(file, (1, 1))
+                self.assertEqual(machine.commit_of("worktree"), commit)
+                with self.assertRaisesRegex(ToolError, "neither a Git revision"):
+                    machine.commit_of("no-such-branch")
+
+
+class CommandLine(unittest.TestCase):
+    def test_situations_that_cannot_be_run_are_refused_by_name(self):
+        choose = command_line().choose
+        self.assertEqual([one.name for one in choose(["far", "again", "far"])], ["far", "again"])
+        self.assertEqual(choose(["{'files': 5}"])[0].dials, {"files": 5})
+        for names, real, complaint in ((["fast-small"], False, "only `real`"),
+                                       (["nfs-far"], True, "second machine"),
+                                       (["nowhere"], False, "no situation named"),
+                                       (["{'flies': 3}"], False, "no such dial"),
+                                       (["{'files'"], False, "cannot run")):
+            with self.assertRaisesRegex(ToolError, complaint):
+                choose(names, real)
+        names = {one.name for real in (False, True) for one in choose([], real)}
+        self.assertEqual(names, {one.name for one in situations.KNOWN})
 
 
 class Traces(unittest.TestCase):

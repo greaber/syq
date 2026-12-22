@@ -7,6 +7,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// This machine's address on the link, and the far one's.
 pub const HERE: &str = "10.99.0.1";
@@ -50,6 +53,8 @@ const PACKET: f64 = 9000.0;
 pub struct Far {
     servers: Vec<Child>,
     link: Value,
+    /// The thread that changes the link, which ends when this end closes.
+    schedule: Option<(Sender<()>, JoinHandle<()>)>,
 }
 
 impl Far {
@@ -67,6 +72,7 @@ impl Far {
         let mut far = Self {
             servers: Vec::new(),
             link: link.clone(),
+            schedule: None,
         };
         shell(&format!(
             "ip netns add far
@@ -120,7 +126,7 @@ impl Far {
               exec sleep infinity"
         ))?;
         // A new server first waits for clients of an earlier one to return.
-        std::thread::sleep(std::time::Duration::from_secs(20));
+        std::thread::sleep(Duration::from_secs(20));
         Ok(())
     }
 
@@ -174,31 +180,44 @@ impl Far {
              cp {place}/config /root/.ssh/config"
         ))?;
         self.start(&format!("exec /usr/sbin/sshd -D -e -f {place}/sshd_config"))?;
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(1));
         // Learn the server's key before anything is measured.
         shell("ssh far true")
     }
 
     /// Follow the link's schedule from `started`, on a thread of its own.
-    pub fn start_schedule(&self, started: u64) {
+    pub fn start_schedule(&mut self, started: u64) {
         let link = self.link.clone();
-        std::thread::spawn(move || {
+        let (end, ended) = channel();
+        let thread = std::thread::spawn(move || {
             for change in link["schedule"].as_array().into_iter().flatten() {
                 let at = started + (change["at_s"].as_f64().unwrap_or(0.0) * 1e9) as u64;
-                let wait = at.saturating_sub(crate::fuse::now());
-                std::thread::sleep(std::time::Duration::from_nanos(wait));
+                let wait = Duration::from_nanos(at.saturating_sub(crate::fuse::now()));
+                if ended.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+                    return;
+                }
                 let rules = emulation(&link, change);
-                let _ = shell(&format!(
+                if let Err(error) = shell(&format!(
                     "tc qdisc change dev near0 root {rules}
                      tc -n far qdisc change dev far0 root {rules}"
-                ));
+                )) {
+                    // A copy over a link that is not the one described must
+                    // not pass for a result.
+                    eprintln!("wind-tunnel: the link did not change: {error}");
+                    std::process::exit(1);
+                }
             }
         });
+        self.schedule = Some((end, thread));
     }
 }
 
 impl Drop for Far {
     fn drop(&mut self) {
+        if let Some((end, thread)) = self.schedule.take() {
+            drop(end);
+            let _ = thread.join();
+        }
         for server in &mut self.servers {
             let _ = server.kill();
             let _ = server.wait();

@@ -40,16 +40,11 @@ class Runs:
         """The results so far, one for each draw."""
         return self.results.setdefault(situation.name, {}).setdefault(name_of(arm), [])
 
-    def sweep(self, chosen, draws=1):
-        """Find each situation's best fixed count in one draw, then run that
-        count in all of them to compare like with like."""
-        while True:
-            wanted = [(situation, count, 1) for situation in chosen
-                      for count in judge.untried(self.results.get(situation.name, {}),
-                                                 "change" in situation.dials)]
-            if not wanted:
-                break
-            self.add(wanted, "copies with fixed counts")
+    def sweep(self, chosen, draws):
+        """Run every fixed count once, and each situation's best one in all
+        draws, to compare like with like."""
+        self.add([(situation, count, 1) for situation in chosen for count in judge.FIXED],
+                 "copies with fixed counts")
         self.add([(situation, judge.best_fixed(self.results[situation.name]), draws)
                   for situation in chosen], "copies with the best fixed counts")
 

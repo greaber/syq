@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from wind_tunnel import judge, situations
+from wind_tunnel import judge, search, situations
 
 HEADINGS = {"worse": "Slower", "mixed": "Slower in some draws",
             "unfinished": "Stopped at the time limit both before and after",
@@ -117,7 +117,7 @@ def page(judged, builds, about):
     else:
         title = (f"Within a quarter of the best fixed count in {found[0]['within'][0.25]} "
                  f"of {len(judged)} situations")
-    data = {"headline": title, "about": about, "builds": builds,
+    data = {"headline": title, "about": about, "builds": builds, "limit": situations.LIMIT_S,
             "situations": [entry | {"words": situations.words(entry["dials"])}
                            for entry in judged],
             "causes": [(text, *(one["lost"][cause] for one in found))
@@ -132,7 +132,7 @@ def finds(found, new):
         return "Nothing found."
     lines = []
     for number, find in enumerate(found, 1):
-        few = situations.listed([str(count) for count in judge.FEW])
+        few = situations.listed([str(count) for count in search.FEW])
         against = "before the change" if new else f"with the best of {few} workers"
         lines.append(f"{number}. {times(find.ratio)} as long as {against}\n"
                      f"   {situations.words(find.dials)}\n   {find.dials}")
@@ -168,10 +168,10 @@ def reality(chosen, virtual, real, builds, best, kernels):
     if ratios:
         text += (f"Real copies took {ratios[len(ratios) // 2]:.2f} times as long as virtual ones "
                  f"in the middle, from {ratios[0]:.2f} to {ratios[-1]:.2f}.\n")
-        if len({kernel.split(".")[0] for kernel in kernels}) > 1:
-            text += (f"The virtual machine runs Linux {kernels[0]} and this one {kernels[1]}. "
-                     "Older versions ask a FUSE\nmount for a file's attributes again after "
-                     "writing it, so copies to a slow place take longer there.\n")
+        if len({tuple(kernel.split(".")[:2]) for kernel in kernels}) > 1:
+            text += (f"The virtual machine runs Linux {kernels[0]} and this one {kernels[1]}. They "
+                     "can treat a slow destination\ndifferently: 6.18 asks a FUSE mount for a "
+                     "file's attributes again after writing it, and 7.2 does not.\n")
         text += "\n"
     return (text + "What real copies cost: CPU seconds and peak memory, coordinator + receiver\n"
             + table(costs))

@@ -118,14 +118,28 @@ struct Volume {
     started: u64,
     clock: u64,
     pending: HashMap<u64, Request>,
-    /// Lookups so far, to tell those of missing names apart.
-    unknown: u64,
+    /// Requests so far that may be about a new name, to tell them apart.
+    named: u64,
     load: Load,
 }
 
 type Reply = Result<Vec<u8>, i32>;
 
 impl Volume {
+    fn new(device: OwnedFd, tree: Tree, disk: Option<u64>) -> Self {
+        Self {
+            device,
+            tree,
+            disk,
+            model: None,
+            started: 0,
+            clock: 0,
+            pending: HashMap::new(),
+            named: 0,
+            load: Load::default(),
+        }
+    }
+
     fn attributes(&self, id: u64) -> Result<Vec<u8>, i32> {
         let node = self.tree.nodes.get(&id).ok_or(libc::ENOENT)?;
         let size = match &node.body {
@@ -187,14 +201,14 @@ impl Volume {
     /// once: no remote storage would be asked it.
     fn classify(&mut self, request: &Request) -> Option<(Kind, u64, u64, u64)> {
         let node = request.node;
+        // The file that a name in this directory stands for. A program may
+        // make up new names at random, so times must not depend on them.
+        let mut file = |name: &[u8]| {
+            self.named += 1;
+            self.child(node, name).unwrap_or(mix(self.named))
+        };
         Some(match request.opcode {
-            op::LOOKUP => {
-                // A name that is not there may be one a program made up at
-                // random, so its time must not depend on it.
-                self.unknown += 1;
-                let known = self.child(node, request.name(0));
-                (Kind::Look, known.unwrap_or(mix(self.unknown)), 0, 0)
-            }
+            op::LOOKUP => (Kind::Look, file(request.name(0)), 0, 0),
             op::GETATTR | op::READLINK => (Kind::Look, node, 1, 0),
             op::READDIR | op::READDIRPLUS => {
                 let from = request.u64(8);
@@ -219,17 +233,20 @@ impl Volume {
                 request.u64(8),
                 u64::from(request.u32(16)),
             ),
-            op::SETATTR
-            | op::SYMLINK
-            | op::MKDIR
-            | op::UNLINK
-            | op::RMDIR
-            | op::RENAME
-            | op::RENAME2
-            | op::LINK
-            | op::CREATE
-            | op::FSYNC
-            | op::FSYNCDIR => (Kind::Change, node, u64::from(request.opcode), 0),
+            op::SETATTR | op::FSYNC | op::FSYNCDIR => {
+                (Kind::Change, node, request.opcode.into(), 0)
+            }
+            op::CREATE | op::MKDIR | op::SYMLINK | op::LINK => {
+                (Kind::Change, file(b""), request.opcode.into(), 0)
+            }
+            op::UNLINK | op::RMDIR | op::RENAME | op::RENAME2 => {
+                let name = request.name(match request.opcode {
+                    op::RENAME => 8,
+                    op::RENAME2 => 16,
+                    _ => 0,
+                });
+                (Kind::Change, file(name), request.opcode.into(), 0)
+            }
             _ => return None,
         })
     }
@@ -616,17 +633,7 @@ impl Mounted {
                 options.as_ptr().cast(),
             )
         })?;
-        let volume = Arc::new(Mutex::new(Volume {
-            device,
-            tree,
-            disk,
-            model: None,
-            started: 0,
-            clock: 0,
-            pending: HashMap::new(),
-            unknown: 0,
-            load: Load::default(),
-        }));
+        let volume = Arc::new(Mutex::new(Volume::new(device, tree, disk)));
         let wake = Arc::new(wake);
         let server = {
             let (volume, wake) = (volume.clone(), wake.clone());
@@ -737,5 +744,38 @@ fn serve(volume: &Mutex<Volume>, wake: &OwnedFd) {
             }
             volume.accept(&buffer[..count as usize]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_in_one_directory_are_about_different_files() {
+        let mut tree = Tree::new();
+        tree.fill(&FileSet::new(&[(2, 1)], 64, 1), 0);
+        let device = std::fs::File::open("/dev/null").unwrap().into();
+        let mut volume = Volume::new(device, tree, None);
+        let mut file = |opcode, body: &[u8]| {
+            let body = body.to_vec();
+            let request = Request {
+                opcode,
+                node: 2,
+                body,
+            };
+            volume.classify(&request).unwrap().1
+        };
+        // Or a slow file would slow down everything created beside it.
+        let new = file(op::CREATE, &[0; 24]);
+        assert_ne!(new, file(op::CREATE, &[0; 24]));
+        assert_ne!(new, 2);
+        let known = file(op::LOOKUP, b"f0000001\0");
+        assert_ne!(known, file(op::LOOKUP, b"f0000000\0"));
+        assert_eq!(known, file(op::UNLINK, b"f0000001\0"));
+        assert_eq!(
+            known,
+            file(op::RENAME, b"\x02\0\0\0\0\0\0\0f0000001\0new\0")
+        );
     }
 }

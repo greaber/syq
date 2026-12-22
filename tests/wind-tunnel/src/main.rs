@@ -151,6 +151,12 @@ fn main() {
         eprintln!("usage: wind-tunnel guest|native PLAN RESULTS");
         std::process::exit(2);
     };
+    // As the guest it mounts over the root and turns the machine off, so it
+    // must be the first process of a machine of its own.
+    if role == "guest" && std::process::id() != 1 {
+        eprintln!("wind-tunnel: only a virtual machine's first process can be its guest");
+        std::process::exit(2);
+    }
     let outcome = match role.as_str() {
         "guest" => prepare_machine(results).and_then(|()| {
             std::fs::create_dir("/tmp/work")?;
