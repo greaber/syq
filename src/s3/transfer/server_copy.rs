@@ -242,13 +242,13 @@ impl Engine {
         key: &str,
         checksums: bool,
     ) -> Result<Option<(Object, HeadObjectOutput)>> {
-        let _slot = self.tuning.requests.acquire().await;
-        client::copy_head_output(
+        let slot = self.tuning.requests.acquire().await;
+        slot.run(client::copy_head_output(
             &self.client,
             bucket,
             key,
             checksums.then_some(&self.checksum_unsupported),
-        )
+        ))
         .await?
         .map(|output| Ok((client::from_head(key, &output)?, output)))
         .transpose()
@@ -263,7 +263,6 @@ impl Engine {
         key: &str,
         checksums: bool,
     ) -> Result<Option<(Object, HeadObjectOutput)>> {
-        let _slot = self.source_requests().acquire().await;
         let bucket = self
             .options
             .route
@@ -274,15 +273,17 @@ impl Engine {
         } else {
             client::HeadPurpose::Comparison
         };
-        let output = client::version_head_output(
+        let slot = self.source_requests().acquire().await;
+        let head = client::version_head_output(
             self.source_client(),
             bucket,
             key,
             self.options.source_version.as_deref(),
             checksums.then_some(self.source_checksum_unsupported()),
             purpose,
-        )
-        .await?;
+        );
+        let output = slot.run(head).await?;
+        drop(slot);
         output
             .map(|mut output| {
                 // MinIO omits the header for the literal null version; later
@@ -773,7 +774,7 @@ impl Engine {
                     size: source.size,
                 });
             }
-            let _slot = self.tuning.requests.acquire().await;
+            let slot = self.tuning.requests.acquire().await;
             let update = Prepared::prepare_selected(
                 &self.client,
                 &self.options,
@@ -785,9 +786,9 @@ impl Engine {
                 },
                 self.part_size(source.size),
                 self.copy_request_limit(source.size),
-            )
-            .await?;
-            drop(_slot);
+            );
+            let update = slot.run(update).await?;
+            drop(slot);
             if let Err(error) = self.authorize_requests(update.requests()).await {
                 self.abort_prepared_copy(&update).await;
                 return Err(error);
@@ -849,15 +850,15 @@ impl Engine {
             } else {
                 None
             };
-            let _slot = self.tuning.requests.acquire().await;
+            let slot = self.tuning.requests.acquire().await;
             self.check_cancelled()?;
-            copy.start_multipart(
+            slot.run(copy.start_multipart(
                 &self.client,
                 &self.options.bucket,
                 self.part_size(source.size),
                 headers,
                 self.source_tagging(&source, &desired_head, selected_tags.as_deref()),
-            )
+            ))
             .await?;
         }
         if self.authorization.is_some() {
@@ -1007,17 +1008,17 @@ impl Engine {
                 tags,
                 size,
             } => {
-                let _slot = self.tuning.requests.acquire().await;
+                let slot = self.tuning.requests.acquire().await;
                 self.check_cancelled()?;
-                self.client
+                let update = self
+                    .client
                     .put_object_tagging()
                     .bucket(&self.options.bucket)
                     .key(&key)
                     .set_version_id(version)
                     .tagging(Tagging::builder().set_tag_set(Some(tags)).build()?)
-                    .send()
-                    .await
-                    .context("update destination tags")?;
+                    .send();
+                slot.run(update).await.context("update destination tags")?;
                 self.progress.bytes_unchanged.fetch_add(size, Relaxed);
                 return Ok(Outcome::Metadata(Some(0)));
             }
@@ -1083,8 +1084,9 @@ impl Engine {
 
     async fn abort_prepared_copy(&self, work: &Prepared) {
         if work.is_multipart() {
-            let _slot = self.tuning.requests.acquire().await;
-            work.abort(&self.client, &self.options.bucket).await;
+            let slot = self.tuning.requests.acquire().await;
+            slot.run(work.abort(&self.client, &self.options.bucket))
+                .await;
         }
     }
 
@@ -1105,14 +1107,16 @@ impl Engine {
         } else {
             (self.source_client(), self.source_requests())
         };
-        let _slot = requests.acquire().await;
+        let slot = requests.acquire().await;
         self.check_cancelled()?;
-        let mut tags = client
+        let read = client
             .get_object_tagging()
             .bucket(bucket)
             .key(key)
             .set_version_id(head.version_id().map(str::to_owned))
-            .send()
+            .send();
+        let mut tags = slot
+            .run(read)
             .await
             .context("read explicitly selected S3 tags")?
             .tag_set;

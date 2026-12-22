@@ -65,7 +65,7 @@ impl Source {
             progress.println(&format!("source: {note}"));
         }
         Ok(Self {
-            tuning: crate::s3::tuning::Tuning::new(&options, args, control, outage.clone()),
+            tuning: crate::s3::tuning::Tuning::new(&options, args, control),
             options,
             client,
             outage,
@@ -398,10 +398,15 @@ impl Engine {
         }
     }
 
-    /// Wait `delay`, or less once the copy is cancelled, so that a cancelled
-    /// copy still aborts its multipart uploads within the grace that
-    /// cancellation leaves them.
-    pub(super) async fn wait_unless_cancelled(&self, delay: std::time::Duration) {
+    /// Wait `delay` before sending `slot`'s request again, or for its turn if
+    /// the service refused it. Wait no longer once the copy is cancelled, so
+    /// that a cancelled copy still aborts its multipart uploads within the
+    /// grace that cancellation leaves them.
+    pub(super) async fn back_off(
+        &self,
+        slot: &crate::s3::tuning::Permit,
+        delay: std::time::Duration,
+    ) {
         let notified = self.cancel_wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -409,7 +414,7 @@ impl Engine {
             return;
         }
         tokio::select! {
-            () = tokio::time::sleep(delay) => {}
+            () = slot.back_off(delay) => {}
             () = notified => {}
         }
     }
@@ -451,10 +456,10 @@ impl Engine {
         let expected_range =
             (!whole).then(|| format!("bytes {}-{}/{}", offset, offset + length - 1, relay.size));
         let mut attempt = 0;
+        let mut slot = source.tuning.requests.acquire().await;
         loop {
-            let mut slot = source.tuning.requests.acquire().await;
             self.check_cancelled()?;
-            let sent = source
+            let send = source
                 .client
                 .get_object()
                 .bucket(bucket)
@@ -463,9 +468,8 @@ impl Engine {
                 .set_range(range.clone())
                 .customize()
                 .config_override(client::without_sdk_retries())
-                .send()
-                .await;
-            let failure = match sent {
+                .send();
+            let failure = match slot.run(send).await {
                 Ok(mut output) => {
                     client::check_version(relay.version.as_deref(), output.version_id())?;
                     if etag.is_some_and(|expected| output.e_tag() != Some(expected)) {
@@ -509,7 +513,7 @@ impl Engine {
                 Err(error) => {
                     let transient = retryable(&error);
                     if attempt < self.source_retries() && transient {
-                        self.wait_unless_cancelled(crate::s3::retry::error_delay(attempt, &error))
+                        self.back_off(&slot, crate::s3::retry::error_delay(attempt, &error))
                             .await;
                         attempt += 1;
                         continue;
@@ -542,7 +546,7 @@ impl Engine {
                     transient: true,
                 });
             }
-            self.wait_unless_cancelled(crate::s3::retry::delay(attempt, false))
+            self.back_off(&slot, crate::s3::retry::delay(attempt, false))
                 .await;
             attempt += 1;
         }
@@ -623,7 +627,7 @@ impl Engine {
         let headers = Arc::new(self.relay_headers(&head, relay.tags.as_deref()));
         let mut slot = self.tuning.requests.acquire().await;
         let md5_body = body.clone();
-        self.upload_request(&relay.key, None, algorithm, checksum.as_deref())
+        self.upload_request(&relay.key, None, algorithm, checksum.as_deref(), &slot)
             .send(async move { Ok(content_md5(&md5_body)) }, |content_md5| {
                 let (body, headers, relay) = (body.clone(), headers.clone(), &relay);
                 let checksum = checksum.as_deref();
@@ -791,9 +795,10 @@ impl Engine {
         let headers = self.relay_headers(&head, relay.tags.as_deref());
         let attributes = attributes_hash(&headers);
         let upload_id = {
-            let _slot = self.tuning.requests.acquire().await;
+            let slot = self.tuning.requests.acquire().await;
             self.check_cancelled()?;
-            self.client
+            let create = self
+                .client
                 .create_multipart_upload()
                 .bucket(&self.options.bucket)
                 .key(&relay.key)
@@ -808,7 +813,8 @@ impl Engine {
                         request.headers_mut().insert(name.clone(), value.clone());
                     }
                 })
-                .send()
+                .send();
+            slot.run(create)
                 .await
                 .map_err(|error| client::request_error("S3 CreateMultipartUpload", error))
                 .context("start multipart upload")?
@@ -994,18 +1000,17 @@ impl Engine {
         let mut parts = HashMap::new();
         let mut marker: Option<String> = None;
         loop {
-            let _slot = self.tuning.requests.acquire().await;
+            let slot = self.tuning.requests.acquire().await;
             self.check_cancelled()?;
-            let result = self
+            let list = self
                 .client
                 .list_parts()
                 .bucket(&self.options.bucket)
                 .key(key)
                 .upload_id(upload_id)
                 .set_part_number_marker(marker.clone())
-                .send()
-                .await;
-            let output = match result {
+                .send();
+            let output = match slot.run(list).await {
                 Ok(output) => output,
                 Err(error)
                     if error
@@ -1216,7 +1221,7 @@ impl Engine {
         }
         self.check_cancelled()?;
         completed.sort_by_key(|part| part.part_number());
-        let _slot = self.tuning.requests.acquire().await;
+        let slot = self.tuning.requests.acquire().await;
         let complete = self
             .client
             .complete_multipart_upload()
@@ -1239,7 +1244,7 @@ impl Engine {
         cancelled.as_mut().enable();
         self.check_cancelled()?;
         tokio::select! {
-            result = complete => result.map(drop).map_err(|error| Stopped {
+            result = slot.run(complete) => result.map(drop).map_err(|error| Stopped {
                 transient: retryable(&error),
                 error: client::request_error("S3 CompleteMultipartUpload", error)
                     .context("complete multipart upload"),
@@ -1271,7 +1276,13 @@ impl Engine {
         let mut slot = self.tuning.requests.acquire().await;
         let md5_bytes = bytes.clone();
         let output = self
-            .upload_request(&relay.key, Some(number), algorithm, checksum.as_deref())
+            .upload_request(
+                &relay.key,
+                Some(number),
+                algorithm,
+                checksum.as_deref(),
+                &slot,
+            )
             .send(async move { Ok(content_md5(&md5_bytes)) }, |content_md5| {
                 let body = bytes.clone();
                 let checksum = checksum.as_deref();
@@ -1345,16 +1356,15 @@ impl Engine {
     /// billed in the destination bucket. Returns whether the destination
     /// holds them no longer.
     async fn abort_relay(&self, key: &str, upload_id: &str) -> bool {
-        let _slot = self.tuning.requests.acquire().await;
-        let Err(error) = self
+        let slot = self.tuning.requests.acquire().await;
+        let abort = self
             .client
             .abort_multipart_upload()
             .bucket(&self.options.bucket)
             .key(key)
             .upload_id(upload_id)
-            .send()
-            .await
-        else {
+            .send();
+        let Err(error) = slot.run(abort).await else {
             return true;
         };
         if error
