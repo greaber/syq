@@ -6337,6 +6337,47 @@ fn local_capacity_error_survives_connection_loss_during_drain() {
     assert!(worker.process_item(sched.next()).is_err());
     assert!(sched.is_aborted());
     assert_eq!(worker.progress.errors.load(Relaxed), 1);
+    let completed = (LOCAL_GROUP_FILES - 1) as u64;
+    assert_eq!(worker.progress.files_done.load(Relaxed), completed);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), completed * 128);
+}
+
+#[test]
+fn a_stalled_local_batch_and_the_next_range_share_the_write_allowance() {
+    let (sched, range, _) = pipeline_ranges(&[(0, 512)]);
+    let src = Arc::new(Mutex::new(PipelineState {
+        synchronous: true,
+        auto_small_size: Some(256),
+        latency: Some(std::time::Duration::from_millis(200)),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        auto_small_size: Some(256),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.dst_remote = false;
+    worker.bwlimit = Some(Arc::new(BandwidthLimit::new(4096)));
+    let jobs = [b"a", b"b"].map(|name| pipeline_snapshot(pipeline_job(name, 256)));
+    let mut group = Some(0..2);
+    worker
+        .transfer_small_batches(&jobs, |_| group.take(), &mut [None, None])
+        .unwrap();
+    for endpoint in [&src, &dst] {
+        let mut state = endpoint.lock().unwrap();
+        state.auto_small_size = None;
+        state.latency = None;
+        state.auto_ranges = true;
+    }
+    // The source stalled long enough to read another 512 bytes at once.
+    // The first write used the entire burst, so the second waits 125 ms.
+    worker.transfer_range(&range, &mut 0).unwrap();
+    let state = dst.lock().unwrap();
+    assert!(matches!(state.requests[0], Request::PutSmallBatch(_)));
+    assert!(matches!(state.requests[1], Request::WriteRange { .. }));
+    assert!(state.sent_at[1] - state.sent_at[0] >= std::time::Duration::from_millis(100));
 }
 
 #[test]

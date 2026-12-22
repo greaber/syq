@@ -88,7 +88,7 @@ const BURST: Duration = Duration::from_millis(125);
 pub struct BandwidthLimit {
     bytes_per_sec: u64,
     next: Mutex<Option<Instant>>,
-    batch_writes: Mutex<Option<Instant>>,
+    local_writes: Mutex<Option<Instant>>,
     #[cfg(test)]
     pub(crate) reservations: std::sync::atomic::AtomicUsize,
 }
@@ -99,7 +99,7 @@ impl BandwidthLimit {
         Self {
             bytes_per_sec,
             next: Mutex::new(None),
-            batch_writes: Mutex::new(None),
+            local_writes: Mutex::new(None),
             #[cfg(test)]
             reservations: Default::default(),
         }
@@ -132,11 +132,11 @@ impl BandwidthLimit {
     }
 
     /// A slow local read can hold a whole burst while the shared allowance
-    /// refills. Bound batch submissions across workers too, without charging
-    /// the copy twice. Only a single file can exceed one burst at low rates;
-    /// its excess was already waited out before reading.
-    pub(crate) fn reserve_batch_write(&self, now: Instant, bytes: u64) -> Instant {
-        self.reserve_on(&self.batch_writes, now, bytes.min(self.burst_bytes()))
+    /// refills. Bound submissions across local workers too, without charging
+    /// the copy twice. At low rates even a minimum-size request can exceed
+    /// one burst. Its excess was already waited out before reading.
+    pub(crate) fn reserve_local_write(&self, now: Instant, bytes: u64) -> Instant {
+        self.reserve_on(&self.local_writes, now, bytes.min(self.burst_bytes()))
     }
 
     fn reserve_on(&self, clock: &Mutex<Option<Instant>>, now: Instant, bytes: u64) -> Instant {
@@ -223,16 +223,16 @@ mod tests {
             assert!(limit.reserve(start, 64) <= start);
         }
         for _ in 0..2 {
-            assert!(limit.reserve_batch_write(ready, 64) <= ready);
+            assert!(limit.reserve_local_write(ready, 64) <= ready);
         }
         // Another burst can be read now, but leaves at the shared rate.
         assert_eq!(limit.reserve(ready, 128), ready);
-        assert_eq!(limit.reserve_batch_write(ready, 128), ready + BURST);
+        assert_eq!(limit.reserve_local_write(ready, 128), ready + BURST);
         // A 512-byte singleton pays the extra 375 ms only once.
         let later = ready + Duration::from_secs(1);
         let at = limit.reserve(later, 512);
         assert_eq!(at, later + Duration::from_millis(375));
-        assert_eq!(limit.reserve_batch_write(at, 512), at);
+        assert_eq!(limit.reserve_local_write(at, 512), at);
     }
 
     #[test]

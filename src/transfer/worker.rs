@@ -702,7 +702,7 @@ impl Worker {
                     // their probes end, so the copy never looks finished
                     // while they wait for another connection.
                     let requeue = fast_result.is_err() && self.transport_dead();
-                    if requeue {
+                    if requeue && !(self.opts.same_host && self.sched.is_aborted()) {
                         for &i in &fast {
                             self.sched.requeue(i);
                         }
@@ -1181,7 +1181,7 @@ impl Worker {
                     // Reserve the entire read together. Per-file waits could
                     // interleave across workers and release several groups at once.
                     if self.bwlimit.is_some() {
-                        self.limit(jobs[group.clone()].iter().map(|job| job.entry.size).sum());
+                        self.limit_read(jobs[group.clone()].iter().map(|job| job.entry.size).sum());
                         if self.opts.same_host {
                             // Time queued behind other workers on the rate
                             // limiter says nothing about storage latency.
@@ -1304,7 +1304,7 @@ impl Worker {
                     if self.opts.same_host {
                         if self.bwlimit.is_some() {
                             let bytes = puts.iter().map(|put| put.data.len() as u64).sum();
-                            self.pace(bytes, BandwidthLimit::reserve_batch_write);
+                            self.limit_local_write(bytes);
                         }
                         if self.sched.is_aborted() {
                             break;
@@ -1508,21 +1508,15 @@ impl Worker {
             .fold((0, 0), |(bytes, files), (job, _)| {
                 (bytes + job.entry.size, files + 1)
             });
-        if let Err(error) = result {
+        // A lost connection normally retries the batch. After a local
+        // capacity abort there is no retry: keep all confirmed results,
+        // including both the failure and the successful publications.
+        if result.is_err()
+            && !(self.opts.same_host && self.sched.is_aborted() && self.transport_dead())
+        {
             self.progress.bytes_done.fetch_sub(credited, Relaxed);
             self.progress.undo_tuning_files(credited_files);
-            // A lost connection while draining cannot retry an aborted
-            // copy. Keep the receiver's reason for stopping it.
-            if self.opts.same_host && self.sched.is_aborted() {
-                for (&idx, result) in batch.iter().zip(&results) {
-                    if let Some(Err(e)) = result {
-                        if capacity_os_kind(os_kind_of(e)) {
-                            self.record_file_failure(idx, e);
-                        }
-                    }
-                }
-            }
-            return Err(error);
+            return result;
         }
         for ((idx, j), res) in batch.iter().zip(jobs.iter()).zip(results) {
             let Some(res) = res else {
@@ -1589,7 +1583,7 @@ impl Worker {
             self.opts.settled_source_job(j, j.dst_entry.as_deref());
             self.report_completion(j, false);
         }
-        Ok(())
+        result
     }
 
     /// Update the next attempt while the caller still owns the file.
@@ -3583,7 +3577,7 @@ impl Worker {
                     };
                     flight.pending += 1;
                     let started = std::time::Instant::now();
-                    self.limit(n);
+                    self.limit_read(n);
                     self.src.send(Request::ReadRange {
                         path: job.src(),
                         source: self.source_reference(job),
@@ -3619,6 +3613,11 @@ impl Worker {
                     Response::Block { off, hash, data } => {
                         validate_range_reply(expected_off, expected_len, off, data.len())?;
                         let n = data.len() as u64;
+                        self.limit_local_write(n);
+                        if self.opts.same_host && self.bwlimit.is_some() && self.sched.is_aborted()
+                        {
+                            break;
+                        }
                         if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
                             path: job.dst(),
                             inplace: job.inplace,
@@ -3639,6 +3638,11 @@ impl Worker {
                         extents,
                     } => {
                         validate_sparse_reply(expected_off, expected_len, off, len, &extents)?;
+                        self.limit_local_write(u64::from(len));
+                        if self.opts.same_host && self.bwlimit.is_some() && self.sched.is_aborted()
+                        {
+                            break;
+                        }
                         self.dst.send(Request::WriteSparseRange {
                             path: job.dst(),
                             inplace: job.inplace,
@@ -3968,7 +3972,20 @@ impl Worker {
     /// Pace `bytes` under `--bwlimit`, as `BandwidthLimit::wait` does, but
     /// stop waiting once the copy has failed.
     pub(super) fn limit(&self, bytes: u64) {
+        self.limit_read(bytes);
+        self.limit_local_write(bytes);
+    }
+
+    // Ranges and small batches reserve before reading. Other paths already
+    // pace at submission, so they check both clocks together in limit().
+    fn limit_read(&self, bytes: u64) {
         self.pace(bytes, BandwidthLimit::reserve);
+    }
+
+    fn limit_local_write(&self, bytes: u64) {
+        if self.opts.same_host {
+            self.pace(bytes, BandwidthLimit::reserve_local_write);
+        }
     }
 
     fn pace(
