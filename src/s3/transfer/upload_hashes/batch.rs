@@ -142,8 +142,11 @@ pub(super) fn mode(
 ) -> Option<Mode> {
     // Delegated uploads keep their authorization checksum path. Additional
     // comparison algorithms can also require a separate concurrent pass.
-    if part_size != 16 << 20
-        || size / part_size < 16
+    // Automatic parts are at most 16 MiB, and smaller where that divides a
+    // short upload better. Each worker reads them in whole scratch buffers.
+    if size < 256 << 20
+        || !part_size.is_multiple_of(1 << 20)
+        || !crate::s3::tuning::automatic_upload_part(part_size, size)
         || request != Algorithm::None
         || whole != HashAlgorithm::Blake3
         || comparison.is_some_and(|algorithm| algorithm != ComparisonAlgorithm::Hash(whole))
@@ -654,15 +657,18 @@ mod tests {
     }
 
     #[test]
-    fn read_optimizations_require_large_files_with_standard_parts() {
+    fn read_optimizations_require_large_files_with_automatic_parts() {
         use Algorithm::{Md5, None as Plain};
         use HashAlgorithm::Blake3;
         for checksum in [Plain, Md5] {
             let select = |size, part| mode(size, part, Plain, checksum, Blake3, None);
-            assert!(select(256 << 20, 16 << 20).is_some());
-            assert_eq!(select((256 << 20) - 1, 16 << 20), None);
-            assert_eq!(select(512 << 20, 8 << 20), None);
+            for part in [5, 9, 16] {
+                assert!(select(256 << 20, part << 20).is_some(), "{part}");
+                assert_eq!(select((256 << 20) - 1, part << 20), None);
+            }
+            assert_eq!(select(512 << 20, 4 << 20), None);
             assert_eq!(select(512 << 20, 32 << 20), None);
+            assert_eq!(select(512 << 20, (8 << 20) + 1024), None);
         }
     }
 
