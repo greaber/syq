@@ -4310,11 +4310,11 @@ fn shared_ssh_updates_need_few_paths_and_work_for_each_starter() {
         acls: true,
         ..plain
     };
-    for (micros, adjacent) in [
+    for (micros, nearby) in [
         (None, false),
-        (Some(4_999), true),
-        (Some(5_000), false),
-        (Some(29_999), false),
+        (Some(0), true),
+        (Some(1_999), true),
+        (Some(2_000), false),
         (Some(30_000), false),
     ] {
         let channels = SshChannels::default();
@@ -4324,9 +4324,7 @@ fn shared_ssh_updates_need_few_paths_and_work_for_each_starter() {
                 .set(std::time::Duration::from_micros(micros))
                 .unwrap();
         }
-        let nearby = micros.is_some_and(|micros| micros < 30_000);
         assert_eq!(channels.nearby(), nearby);
-        assert_eq!(channels.adjacent(), adjacent);
         assert!(channels.can_share_update(STREAMING_START_FILES - 1, 1, plain));
         assert!(!channels.can_share_update(STREAMING_START_FILES, 0, plain));
         assert!(channels.can_share_update(8, STARTUP_BATCH_FILES, plain));
@@ -4343,7 +4341,7 @@ fn shared_ssh_updates_need_few_paths_and_work_for_each_starter() {
             assert_eq!(start(true, true), shared);
             // A fixed count gives way only to the number of files.
             assert_eq!(start(true, false), limit);
-            assert_eq!(start(false, true), if adjacent { 1 } else { limit });
+            assert_eq!(start(false, true), if nearby { 1 } else { limit });
             assert_eq!(start(false, false), limit);
         }
         // Attributes can outweigh small files on a delayed link.

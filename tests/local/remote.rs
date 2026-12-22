@@ -2032,10 +2032,11 @@ fn updates_leave_no_ssh_login_unauthenticated() {
         ("60", SMALL, automatic, false, "--checksum", false),
         ("60", SMALL, fixed, false, "", false),
         ("1", LARGE, automatic, false, "", false),
-        ("60", LARGE, automatic, true, "--delete", false),
+        ("1", LARGE, automatic, true, "--delete", false),
         // These still log workers in separately.
         ("1", HUGE, automatic, false, "", true),
-        ("60", HUGE, automatic, true, "--delete", true),
+        ("2", LARGE, automatic, false, "", true),
+        ("60", LARGE, automatic, true, "--delete", true),
         ("1", LARGE, fixed, false, "", true),
     ];
     for case in cases {
