@@ -1696,6 +1696,8 @@ mod tests {
                 ..reading(directory.path())
             };
             let mut reader = reader(reading.clone(), 0, Duration::MAX);
+            // Slow lookups are divided only when threads can help.
+            reader.ahead.pace.store(1 << 40, Relaxed);
             let start = reader.start_at("d");
             let file = reading.open(&start).unwrap();
             let names = names.iter().map(|name| name.clone().into_bytes());
@@ -1794,6 +1796,35 @@ mod tests {
             };
             assert!(failed(&other(b"beyond")).contains("No such file"));
             assert!(failed(&other(b"c")).contains("changed identity"));
+        }
+    }
+
+    #[test]
+    fn network_storage_gets_many_threads_unless_memory_is_short() {
+        let mut limits = crate::fsops::nofile_limits().unwrap();
+        limits.rlim_cur = limits.rlim_max.min(PLENTY);
+        assert!(limits.rlim_cur > 5000, "the descriptor limit is low");
+        crate::fsops::set_nofile_limits(&limits).unwrap();
+        let directory = crate::test_support::tempdir().unwrap();
+        for index in 0..100 {
+            fs::create_dir(directory.path().join(format!("d{index}"))).unwrap();
+        }
+        for (batches, most) in [
+            (Batching::Normal, NETWORK_THREADS),
+            (Batching::Remote, LOCAL_THREADS),
+            (Batching::Compact, LOCAL_THREADS),
+            (Batching::Minimal, 0),
+        ] {
+            let reading = reading(directory.path());
+            reading.root.assume_network_file_system_for_test();
+            let mut reader = Reader::for_scan(reading, batches);
+            reader.patience = Duration::ZERO;
+            reader.ahead.job_pace.store(1 << 40, Relaxed);
+            let start = reader.start_at("");
+            for directory in below(reader.entries(&start)) {
+                assert!(reader.entries(&directory).is_empty());
+            }
+            assert_eq!(reader.ahead.lock().most_threads, most);
         }
     }
 
