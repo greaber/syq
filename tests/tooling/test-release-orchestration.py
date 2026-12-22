@@ -271,7 +271,7 @@ class PathScopeTests(Scratch):
                              ("scripts/check-perf-budgets.py", "benchmark workflows"),
                              ("tests/tooling/test-perf-budgets.py", "benchmark workflows"),
                              ("tests/tooling/test-run-focused-check.py", "focused workflows"),
-                             ("tests/tooling/test-branch-status.py", "branch workflows"),
+                             ("tests/tooling/test-dispatched-checks-status.py", "branch workflows"),
                              ("scripts/setup.sh", "setup workflows"),
                              ("tests/tooling/test-setup.sh", "setup workflows"),
                              ("tests/tooling/test-rust-test-timeouts.py", "setup workflows"),

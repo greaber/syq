@@ -83,11 +83,12 @@ class DispatchedChecksStatusTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def dispatch(self, run_id, created, jobs, branch="task", status="completed"):
+    def dispatch(self, run_id, created, jobs, branch="task", status="completed",
+                 workflow="ci.yml"):
         conclusions = [conclusion for conclusion in jobs.values() if conclusion]
         conclusion = ("" if status != "completed" else "cancelled" if "cancelled" in conclusions
                       else "failure" if "failure" in conclusions else "success")
-        self.runs.setdefault("ci.yml", []).append({
+        self.runs.setdefault(workflow, []).append({
             "databaseId": run_id, "attempt": 1, "headBranch": branch, "headSha": "b" * 40,
             "createdAt": created, "status": status, "conclusion": conclusion,
             "url": f"https://example.invalid/runs/{run_id}"})
@@ -102,7 +103,6 @@ class DispatchedChecksStatusTests(unittest.TestCase):
         (self.data / "merged.json").write_text(json.dumps(self.merged))
         (self.data / "posted.jsonl").unlink(missing_ok=True)
         env = {**os.environ, "PATH": self.path, "SYQ_TEST_DATA": str(self.data),
-               "XDG_CACHE_HOME": str(self.data / "cache"),
                "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_EVENT_PATH": ""}
         if event is not None:
             (self.data / "event.json").write_text(json.dumps(event))
@@ -129,6 +129,17 @@ class DispatchedChecksStatusTests(unittest.TestCase):
         self.assertEqual(posted["state"], "success")
         self.assertEqual(posted["description"], "No failed dispatched checks; 1 run in progress")
         self.assertNotIn("target_url", posted)
+
+    def test_a_cancelled_rerun_or_another_check_does_not_clear_a_failure(self):
+        name = "check (linux, github, script aaa)"
+        self.dispatch(15, "2026-02-01T00:00:00Z", {name: "failure"}, workflow="focused-check.yml")
+        self.dispatch(16, "2026-02-02T00:00:00Z", {name: "cancelled"}, workflow="focused-check.yml")
+        self.dispatch(17, "2026-02-03T00:00:00Z", {"check (linux, github, script bbb)": "success"},
+                      workflow="focused-check.yml")
+        self.dispatch(18, "2026-02-04T00:00:00Z", {name: "success"}, workflow="macos.yml")
+        [posted] = self.post("7")
+        self.assertEqual(posted["description"], f"1 failed: focused-check.yml {name}")
+        self.assertEqual(posted["target_url"], f"https://example.invalid/runs/15/{name}")
 
     def test_label_overrides_a_failure(self):
         self.dispatch(21, "2026-02-01T00:00:00Z", {"s3": "failure"})
