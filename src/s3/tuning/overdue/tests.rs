@@ -102,6 +102,23 @@ async fn evenly_slow_requests_stay() {
     assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
 }
 
+/// The last requests are slower than the copy was. That is no sign of a slow
+/// path, even if files that will be skipped still count as left.
+#[tokio::test(start_paused = true)]
+async fn the_last_slow_requests_go_again() {
+    let mut copy = Fixture::new(16, 1 << 40);
+    for i in 0..16 {
+        let speed = if i < 3 { MIB / 2 } else { 20 * MIB };
+        copy.send(false, 64 * MIB, speed).await;
+    }
+    copy.run(2.0).await;
+    assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
+    copy.requests.truncate(3);
+    copy.left.store(1000 * MIB, Relaxed);
+    copy.run(6.0).await;
+    assert_eq!(copy.overdue(), [0, 1, 2]);
+}
+
 /// Neither a request that the service has not answered yet, nor one that has
 /// only just come up to speed, shows how fast its connection is.
 #[tokio::test(start_paused = true)]

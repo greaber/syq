@@ -235,8 +235,9 @@ impl Overdue {
         self.finished += bytes;
     }
     /// Have requests go again that hold the copy up, which has `left` bytes to
-    /// move, all those of the requests in flight included.
-    fn look(&mut self, now: Instant, round: f64, left: u64) {
+    /// move, all those of the requests in flight included. `full` if hardly any
+    /// slot is free.
+    fn look(&mut self, now: Instant, round: f64, left: u64, full: bool) {
         let began = *self.began.get_or_insert(now);
         let now = now.saturating_duration_since(began).as_secs_f64();
         let flight = self.moving.len();
@@ -248,9 +249,9 @@ impl Overdue {
         let least = LEAST.max(LEAST_ROUNDS * round);
         let span = (self.end / 8.0).clamp(least, least.max(MOST));
         // The last few requests do not fill the path, least of all those that
-        // are overdue.
+        // are overdue. What is left may include files that will be skipped.
         self.busiest = self.busiest.max(flight);
-        let busy = left > sent || 2 * flight >= self.busiest;
+        let busy = full && left > sent || 2 * flight >= self.busiest;
         let mark = Mark {
             took: now,
             bytes: total,
@@ -362,9 +363,9 @@ impl Budget {
         // While the service refuses requests, how many it takes sets the pace.
         if state.pressure.is_none() {
             let left = (job.left)();
-            state
-                .overdue
-                .look(Instant::now(), round.as_secs_f64(), left);
+            let full = state.active + state.limit / 8 >= state.limit;
+            let round = round.as_secs_f64();
+            state.overdue.look(Instant::now(), round, left, full);
         }
         Some(round.clamp(OFTEN, SELDOM))
     }
