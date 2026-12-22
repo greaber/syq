@@ -4673,11 +4673,12 @@ fn run_transfer(
         round_trip = round_trip.max(control.take_timed_round_trip());
     }
     #[cfg(debug_assertions)]
-    let round_trip = std::env::var("SYQ_TEST_SSH_SETUP_MS")
-        .ok()
-        .and_then(|ms| ms.parse().ok())
-        .map(std::time::Duration::from_millis)
-        .or(round_trip);
+    let round_trip = round_trip.map(|time| {
+        std::env::var("SYQ_TEST_SSH_SETUP_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .map_or(time, std::time::Duration::from_millis)
+    });
     if let Some(time) = round_trip {
         sched.worker_setups().set_round_trip(time);
         if autotune && opts.src_remote != opts.dst_remote {

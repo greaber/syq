@@ -3336,13 +3336,18 @@ fn fragmented_metadata_replies_preserve_counts_and_errors() {
 
 #[test]
 fn transfer_setup_returns_the_control_round_trip_once() {
-    for reply in [Response::Configured(Default::default()), Response::Ok] {
+    let policy = crate::hashing::HashPolicy::default();
+    for (configure, reply) in [
+        (
+            Request::ConfigureTransferHashing(policy),
+            Response::Configured(Default::default()),
+        ),
+        (Request::ConfigureTransferHashing(policy), Response::Ok),
+        // A copy with a fixed worker count sends this one.
+        (Request::ConfigureHashing(policy), Response::Ok),
+    ] {
         let mut conn = connection_replaying(&[reply, Response::Ok]);
-        conn.send_expecting_ok(
-            Request::ConfigureTransferHashing(crate::hashing::HashPolicy::default()),
-            "configure",
-        )
-        .unwrap();
+        conn.send_expecting_ok(configure, "configure").unwrap();
         assert!(matches!(
             conn.call(Request::Shutdown).unwrap(),
             Response::Ok
@@ -4151,7 +4156,7 @@ fn closing_a_copys_setups_ends_a_login_left_behind() {
     // Even one that takes longer to start than the wait for it is not
     // forgotten, and gets as much time as any other from then on.
     let starting = std::thread::spawn(move || {
-        std::thread::sleep(patience + std::time::Duration::from_millis(200));
+        std::thread::sleep(patience + std::time::Duration::from_millis(1500));
         login.started(pid, false);
         login
     });

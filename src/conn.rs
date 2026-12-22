@@ -170,8 +170,8 @@ pub trait Conn: Send {
         ok(self.call(req)?, what)?;
         Ok(Some(sent.elapsed()))
     }
-    /// The round trip of the last timed request (including automatic
-    /// transfer setup), from sending it to when the reply began to arrive.
+    /// The round trip of the last timed request (including a control's
+    /// hashing setup), from sending it to when the reply began to arrive.
     fn take_timed_round_trip(&mut self) -> Option<std::time::Duration> {
         None
     }

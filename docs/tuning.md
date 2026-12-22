@@ -140,8 +140,8 @@ history off, set `SYQ_TUNING_CACHE` to an empty value.
 When data travels over SSH, several workers can share a login during one
 copy. Those of a small update usually do, in either direction, and fewer
 start when only a few files need copying. On a low-latency connection,
-automatic tuning opens separate logins for a larger update only as the
-copy grows. The workers still compare and transfer files in parallel. If
+automatic tuning also uses one login for an update of up to about 30 MiB.
+The workers still compare and transfer files in parallel. If
 the server limits channels per login, OpenSSH may report refused sessions
 and open separate logins. This can make the copy slightly slower. Over a
 connection that persistence keeps open, each worker logs in separately.
