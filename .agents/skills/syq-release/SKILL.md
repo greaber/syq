@@ -192,4 +192,5 @@ evidence rather than adding job durations together.
 
 Finish with the version, exact commit, release URL, verified destinations,
 checks, remaining failures, and branch and worktree state. Keep interrupted
-release state in `current-plans/` so the same operation can resume.
+release state in the canonical checkout's `current-plans/` so the same operation
+can resume.
