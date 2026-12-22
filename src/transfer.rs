@@ -5616,6 +5616,20 @@ fn run_transfer(
     let history_context = std::cell::RefCell::new(None);
     let learned_start = std::cell::Cell::new(false);
     let pending_tcp_setups = std::cell::RefCell::new(pending_tcp_setups);
+    let sampled = std::cell::OnceCell::new();
+    let local_estimate = || {
+        *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
+    };
+    // Preflight and hard links keep indices across the whole plan. A receiver
+    // that reports failures can also retain file claims.
+    let automatic = automatic_scan && !progress.receiver_lists_failures() && !network_destination;
+    let limits_jobs = automatic
+        && local_planning_filesystems(source_filesystem.as_ref(), destination_filesystem.as_ref());
+    if limits_jobs && !opts.same_host {
+        // The scan reads its limit as it starts, whatever the route.
+        let (estimate, local_room) = local_estimate();
+        sched.limit_jobs(estimate.job_limit(false, local_room));
+    }
     let connections = std::cell::Cell::new(args.transfer.connections);
     let finish_transport_setup = || -> Result<_> {
         let _setup = progress.clock.setup.begin();
@@ -5723,8 +5737,7 @@ fn run_transfer(
                     }
                 }
             }
-            let (estimate, local_room) =
-                local_capacity.unwrap_or_else(crate::resources::Capacity::local);
+            let (estimate, local_room) = local_estimate();
             let resources = endpoints.combine(estimate);
             // Keep the delayed SSH scheduler fixtures independent of the
             // test runner's transient memory and task headroom.
@@ -5737,27 +5750,15 @@ fn run_transfer(
             let mut workers = resources.workers();
             if !opts.block_explicit && opts.tuning == Default::default() {
                 let _ = opts.capacity.set(resources);
-                // Preflight and hard links keep indices across the whole plan.
-                // A receiver that reports failures can also retain file claims.
-                let automatic =
-                    automatic_scan && !progress.receiver_lists_failures() && !network_destination;
-                if automatic
-                    && local_planning_filesystems(
-                        source_filesystem.as_ref(),
-                        destination_filesystem.as_ref(),
-                    )
-                {
-                    let n = if !opts.same_host {
-                        estimate.job_limit(false, local_room)
-                    } else {
+                if limits_jobs && opts.same_host {
+                    sched.limit_jobs(
                         resources.job_limit(
                             destination_filesystem
                                 .as_ref()
                                 .is_some_and(|fs| fs.kind == "tmpfs"),
                             local_room,
-                        )
-                    };
-                    sched.limit_jobs(n);
+                        ),
+                    );
                 }
                 if automatic
                     && opts.same_host
@@ -5924,16 +5925,21 @@ fn run_transfer(
         may_copy_on_control && std::env::var_os("SYQ_TEST_DISABLE_SMALL_COPY").is_none();
     // Nor does it need to know the route for data. An address that does not
     // answer, as behind a firewall that admits only SSH, would hold it up for
-    // much longer than the whole copy takes. While planning may still turn out
-    // small it goes on without the route, unless that is known by now.
+    // much longer than the whole copy takes. Planning goes on without the
+    // route, unless that is known by now, for as long as the plan would go
+    // over the control connection on any route.
     let route_unanswered = || {
         pending_tcp_setups
             .borrow()
             .iter()
             .any(|(_, pending)| !pending.is_settled())
     };
-    let small_before_route =
-        may_copy_on_control && routes_pending && !defer_destination_mutations && route_unanswered();
+    let small_before_route = may_copy_on_control
+            && routes_pending
+            && !defer_destination_mutations
+            // -vv reports the route.
+            && args.verbose < 2
+            && route_unanswered();
     #[cfg(debug_assertions)]
     let small_before_route =
         small_before_route && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
@@ -5944,7 +5950,14 @@ fn run_transfer(
     }
     let uses_tcp = || transport_setup.get().is_some_and(|(tcp, _)| tcp);
     let refined_start = || transport_setup.get().and_then(|(_, refine)| refine);
-    let mut planning = Some(progress.clock.planning.begin());
+    let planning = std::cell::RefCell::new(Some(progress.clock.planning.begin()));
+    // Settle the route while planning waits.
+    let settle_route = || -> Result<()> {
+        drop(planning.take());
+        transport_setup.set(Some(finish_transport_setup()?));
+        *planning.borrow_mut() = Some(progress.clock.planning.begin());
+        Ok(())
+    };
     // While planning can still turn out that small, workers wait for it a
     // little: connecting takes longer than the rest of most small plans.
     if may_copy_on_control {
@@ -6079,15 +6092,23 @@ fn run_transfer(
     // created (`Planner::create_directories`).
     let streaming_during_creation = std::cell::Cell::new(false);
     let start_streaming = |anticipated: Option<directory_stream::Anticipated>| {
-        // A plan that has outgrown the control connection needs the route.
+        let route_needed = || {
+            let planned = progress
+                .bytes_total
+                .load(Relaxed)
+                .saturating_add(anticipated.as_ref().map_or(0, |more| more.bytes));
+            planned > control_copy_bytes(opts.src_remote, true) || sched.outgrew_control()
+        };
         if small_before_route
             && transport_setup.get().is_none()
             && !sched.is_aborted()
-            && sched.outgrew_control()
+            && route_needed()
         {
-            match finish_transport_setup() {
-                Ok(setup) => {
-                    transport_setup.set(Some(setup));
+            match settle_route() {
+                Ok(()) => {
+                    if uses_tcp() {
+                        sched.open_early_connections();
+                    }
                     start_early_workers();
                 }
                 Err(error) => {
@@ -6490,22 +6511,21 @@ fn run_transfer(
     #[cfg(debug_assertions)]
     crate::fsops::record_test_event("SYQ_TEST_SETUP_EVENTS", format_args!("scan_complete"))?;
     if let Some(error) = route_error.take() {
-        return Err(error);
+        scan_err.get_or_insert(error);
     }
-    let fits_control = scan_err.is_none() && !st.collision && {
+    // One that failed sends nothing.
+    let needs_no_route = scan_err.is_some() || st.collision || {
         let jobs = sched.jobs.lock().unwrap();
         suits_control_copy(
             &jobs,
             streaming_batch_limit,
-            control_copy_bytes(opts.src_remote, false),
+            control_copy_bytes(opts.src_remote, true),
         ) && st.can_lend_small_copy_control()
     };
     if transport_setup.get().is_none()
-        && !(small_before_route && fits_control && route_unanswered())
+        && !(small_before_route && needs_no_route && route_unanswered())
     {
-        drop(planning.take());
-        transport_setup.set(Some(finish_transport_setup()?));
-        planning = Some(progress.clock.planning.begin());
+        settle_route()?;
     }
     let (all_remote_endpoints_use_tcp, refine_start) = (uses_tcp(), refined_start());
     let slow_first_copy = connections.get().min(SLOW_FIRST_COPY_WORKERS);
@@ -6894,7 +6914,7 @@ fn run_transfer(
         sched.scan_done();
     }
 
-    drop(planning);
+    drop(planning.take());
     // Join workers; the tuner may add more while we do, until it exits.
     let mut tuner = tuner.lock().unwrap().take();
     let mut tuned = None;
@@ -7170,6 +7190,7 @@ fn run_transfer(
         let on_control = opts.ssh_channels.worker_control(0).is_some();
         let connections = match &tuned {
             _ if on_control => COPIED_ON_CONTROL.to_owned(),
+            None if transport_setup.get().is_none() => "none (no files to send)".to_owned(),
             Some(p) => format!(
                 "auto: settled at {} (path {}, peak {})",
                 p.settled(),
@@ -7187,6 +7208,8 @@ fn run_transfer(
         });
         let tcp_stats = if on_control {
             NO_DATA_CONNECTION.to_owned()
+        } else if transport_setup.get().is_none() {
+            "\n  tcp statistics: unavailable (no data was sent)".to_owned()
         } else {
             format_tcp_stats(&transport_stats.lock().unwrap(), has_ssh_data)
         };

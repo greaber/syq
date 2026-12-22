@@ -2845,41 +2845,41 @@ fn a_small_plan_needs_no_tcp_workers() {
 #[test]
 fn a_small_copy_does_not_wait_for_a_data_route() {
     for pull in [false, true] {
-        for (size, waits) in [(0, false), (1000, false), (300 << 10, true)] {
+        // The larger ones would use TCP if it can be reached.
+        for (size, waits) in [(0, false), (16 << 10, false), (17 << 10, true)] {
             let t = Tmp::new();
-            let rsh = fake_rsh(&t);
+            let ssh = fake_ssh(&t);
             let context = format!("pull={pull} size={size}");
             for i in 0..2 {
                 write(&t.path(&format!("src/d{i}/file")), &prng(size, i));
             }
+            fs::create_dir(t.path("tmp")).unwrap();
+            let copy = |remote: &str| {
+                let (src, dst) = if pull { (remote, "") } else { ("", remote) };
+                let mut command = compat_command();
+                command
+                    .arg("-e")
+                    .arg(&ssh)
+                    .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+                    .args(["-a", "--stats", "--no-progress"])
+                    .arg(format!("{src}{}/", t.s("src")))
+                    .arg(format!("{dst}{}/", t.s("dst")))
+                    .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+                    .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+                    .env("FAKE_RSH_LOG", t.path("rsh.log"))
+                    .env("XDG_CONFIG_HOME", t.path("config"))
+                    .env("XDG_CACHE_HOME", t.path("cache"))
+                    .env("SYQ_TUNING_CACHE", "")
+                    .env("TMPDIR", t.path("tmp"));
+                command
+            };
             if size == 0 {
                 // Nothing to copy.
-                let copied = compat_command()
-                    .args(["-a", "--no-progress", &t.s("src/"), &t.s("dst/")])
-                    .env("XDG_CONFIG_HOME", t.path("config"))
-                    .run()
-                    .unwrap();
-                assert_output_ok(&copied);
+                assert_output_ok(&copy("127.0.0.1:").arg("--syq-no-tcp").run().unwrap());
             }
-            let (src, dst) = if pull {
-                ("127.0.0.1:", "")
-            } else {
-                ("", "127.0.0.1:")
-            };
             let (ready, proceed) = (t.path("probing"), t.path("answer"));
-            let mut child = compat_command()
-                .arg("-e")
-                .arg(&rsh)
-                .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+            let mut child = copy("127.0.0.1:")
                 .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
-                .args(["-a", "--no-progress"])
-                .arg(format!("{src}{}/", t.s("src")))
-                .arg(format!("{dst}{}/", t.s("dst")))
-                .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-                .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-                .env("FAKE_RSH_LOG", t.path("rsh.log"))
-                .env("XDG_CONFIG_HOME", t.path("config"))
-                .env("XDG_CACHE_HOME", t.path("cache"))
                 .env("SYQ_TEST_ROUTE_PROBE_READY_FILE", &ready)
                 .env("SYQ_TEST_ROUTE_PROBE_CONTINUE_FILE", &proceed)
                 .stdout(Stdio::piped())
@@ -2894,7 +2894,9 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
             }
             let out = wait_for_child_output(child, std::time::Duration::from_secs(5));
             assert_output_ok(&out);
-            assert_eq!(stderr_of(&out), "", "{context}");
+            // No notice of a route it did not need.
+            let stderr = stderr_of(&out);
+            assert!(!stderr.contains("syq: "), "{context}: {stderr}");
             for i in 0..2 {
                 assert_eq!(
                     read(&t.path(&format!("dst/d{i}/file"))),
@@ -2902,8 +2904,98 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
                     "{context}"
                 );
             }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(
+                stdout.contains("tcp retransmissions (loss signal):"),
+                waits,
+                "{context}: {stdout}"
+            );
+            if waits && !pull {
+                // A new tree over TCP starts them all, as if never delayed.
+                assert!(stdout.contains("settled at 16 "), "{context}: {stdout}");
+            }
+            assert_eq!(listing(&t.path("tmp")), [""; 0], "{context}");
         }
     }
+}
+
+/// A copy that would have used TCP says once that it could not.
+#[test]
+fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
+    for (size, reported) in [(100, 0), (40 << 10, 1)] {
+        let t = Tmp::new();
+        let rsh = fake_rsh(&t);
+        write(&t.path("src/file"), &prng(size, 5));
+        let out = compat_command()
+            .arg("-e")
+            .arg(&rsh)
+            .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+            .args(["-a", "--no-progress"])
+            .arg(format!("{}/", t.s("src")))
+            .arg(format!("setup.invalid:{}/", t.s("dst")))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("FAKE_SSH_CONNECTION", "192.0.2.1 40000 192.0.2.1 22")
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(read(&t.path("dst/file")), prng(size, 5));
+        // Where the test runs, the address may be refused before planning
+        // ends. Only the larger copy has to report it.
+        let reports = stderr_of(&out)
+            .matches("sending file data over SSH instead")
+            .count();
+        assert!(
+            reports == reported || (reported == 0 && reports <= 1),
+            "{size}: {out:?}"
+        );
+    }
+}
+
+/// `ssh -G` runs `Match exec` commands, which can get stuck.
+#[test]
+fn a_copy_without_a_data_route_leaves_no_lookup_behind() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let script = fs::read_to_string(&ssh).unwrap();
+    let lookup = format!(
+        "#!/bin/sh\nfor argument; do\n    [ \"$argument\" = -G ] && {{ echo $$ > '{}'; exec sleep 60; }}\ndone\n",
+        t.s("lookup")
+    );
+    executable(&ssh, script.replacen("#!/bin/sh\n", &lookup, 1).as_bytes());
+    write(&t.path("src/file"), b"contents");
+    fs::create_dir(t.path("tmp")).unwrap();
+    let child = compat_command()
+        .arg("-e")
+        .arg(&ssh)
+        .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+        .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+        .args(["-a", "--no-progress"])
+        .arg(format!("{}/", t.s("src")))
+        .arg(format!("127.0.0.1:{}/", t.s("dst")))
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("TMPDIR", t.path("tmp"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    // Less than the lookup's own limit.
+    let out = wait_for_child_output(child, std::time::Duration::from_secs(4));
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path("dst/file")), b"contents");
+    if let Ok(pid) = fs::read_to_string(t.path("lookup")) {
+        let pid: libc::pid_t = pid.trim().parse().unwrap();
+        // SAFETY: signal 0 only asks whether the process exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "lookup {pid} is left");
+    }
+    assert_eq!(listing(&t.path("tmp")), [""; 0]);
 }
 
 /// Planning can start workers for a network filesystem before it is over.
