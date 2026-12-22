@@ -37,7 +37,9 @@ impl Directory {
 
     fn add(&mut self, contents: Contents, skipped: &mut u64) -> Result<()> {
         match contents {
-            Contents::Listed { entries, ignored } => {
+            Contents::Listed {
+                entries, ignored, ..
+            } => {
                 *skipped += ignored;
                 self.ready.reserve(entries.iter().map(Vec::len).sum());
                 for found in entries.into_iter().flatten() {
@@ -80,9 +82,11 @@ pub(crate) fn walk(
         root: source.root,
         base: source.relative,
         ignore: build_ignore(patterns)?.map(Arc::new),
+        report_ignored: false,
         link_targets: true,
         depth: None,
         place,
+        hold: None,
     });
     let mut skipped = 0;
     let mut stack = vec![Directory::open(&mut reader, b"", &meta, &mut skipped)?];

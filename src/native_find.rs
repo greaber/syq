@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use crate::fsops::{PinnedSource, SourceSelector};
 use crate::proto::{Entry, Kind, OperatorSymlinkPolicy, PathBytes, SourceRootBase};
 use crate::rooted::{RelativePath, Root, RootMetadata};
-use crate::scan::ahead::{Contents, Reader, Reading, Wide};
+use crate::scan::ahead::{nested, Contents, Reader, Reading, Wide};
 
 /// A field `--include` adds to `--json` output.
 #[derive(
@@ -491,13 +491,6 @@ struct Pending {
     depth: u32,
 }
 
-/// The walk's order: a directory's contents follow it, and siblings are in
-/// byte order. No name contains a NUL.
-fn place(path: &[u8]) -> Vec<u8> {
-    let separated = |byte: &u8| if *byte == b'/' { 0 } else { *byte };
-    path.iter().map(separated).collect()
-}
-
 /// List every root on this machine. Output stops at the first error, except
 /// that an entry that cannot be read is reported to `out` and skipped;
 /// returns how many were.
@@ -635,9 +628,11 @@ impl<W: Sink> Walk<'_, W> {
             root: selection.root.clone(),
             base: selection.relative.clone(),
             ignore: self.ignore.clone(),
+            report_ignored: false,
             link_targets: self.read_link_targets,
             depth: self.depth,
-            place,
+            place: nested,
+            hold: None,
         };
         // A walk that may stop early reads only what it comes to.
         let limited = self.matches.streaming_limit().is_some();
