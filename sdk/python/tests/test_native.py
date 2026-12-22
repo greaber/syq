@@ -387,11 +387,12 @@ class NativeClientTests(unittest.TestCase):
                     self.assertIn("--src=" + os.fsdecode(source), argv)
                     self.assertNotIn(os.fsdecode(source), argv)
 
-    def test_mapping_dash_uses_an_attached_path(self) -> None:
+    def test_mapping_dash_names_a_file_across_cli_versions(self) -> None:
         for path in ("-", b"-", Path("-")):
             with self.subTest(path=path):
                 self.client.cp(mapping=path, into="target")
-                self.assertIn("--mapping=-", self.argv())
+                argv = self.argv()
+                self.assertEqual(argv[argv.index("--mapping") + 1], "./-")
 
     def test_mapping_precedes_the_destination(self) -> None:
         self.client.cp(mapping="manifest", into="target")

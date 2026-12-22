@@ -28,7 +28,12 @@ can leave a link dangling on a case-sensitive destination.
 Use `--mapping-fd 0` for standard input. To read a file, use
 `--mapping FILE`. If you have a pipeline that uses `--mapping -`, change it to
 `--mapping-fd 0`. Both `--mapping -` and `--mapping=-` now read a file named
-`-`.
+`-`. The spelling `--mapping ./-` names that file even on older versions.
+
+For a copy between two SSH servers, syq sends the mapping to the server
+running the copy with `--mapping-fd 0`, even when you supply a file. If you
+use `--syq-path` or `--no-bootstrap`, make sure that server runs the same
+build of syq. An older build can reject the option.
 
 ## Emitting a mapping
 
