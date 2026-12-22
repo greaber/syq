@@ -7475,14 +7475,20 @@ fn short_destination_batches_run_in_parallel_only_on_a_network_filesystem() {
 #[test]
 fn the_metadata_pool_starts_only_for_what_takes_a_while() {
     let start = POOL_START;
+    let starts = |spent, done, left| starts_pool(Duration::ZERO, spent, done, left);
     // The first ones show that the rest take as long as starting it.
-    assert!(starts_pool(start / 100, 10, 1000));
-    assert!(!starts_pool(start / 100, 10, 999));
-    assert!(!starts_pool(start / 100, 7, 4096));
-    // One that takes a while is enough.
-    assert!(starts_pool(start / 4, 1, 4));
-    assert!(!starts_pool(start / 4, 1, 3));
-    assert!(!starts_pool(start, 1, 1));
+    assert!(starts(start / 100, 10, 1000));
+    assert!(!starts(start / 100, 10, 999));
+    assert!(!starts(start / 100, 7, 4096));
+    // One that takes a while is enough, but not a wait before it.
+    assert!(starts(start / 4, 1, 4));
+    assert!(!starts(start / 4, 1, 3));
+    assert!(!starts(start, 1, 1));
+    assert!(!starts(start, 0, 4096));
+    // Many short batches come to as much as a long one.
+    assert!(starts_pool(start / 2, start / 100, 10, 500));
+    assert!(!starts_pool(start / 2, start / 100, 10, 499));
+    assert!(starts_pool(start, start / 1000, 10, 22));
     // The calling thread does the first ones, each once and in order, and
     // leaves the rest.
     let items: Vec<usize> = (0..100).collect();

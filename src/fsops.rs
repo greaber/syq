@@ -29,6 +29,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -3680,12 +3681,17 @@ static METADATA_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 /// thousand names that the system knows, which small copies do not need.
 const POOL_START: Duration = Duration::from_millis(2);
 
+/// Nanoseconds that this process has spent on whole batches of lookups before
+/// the pool started.
+static LOOKED_UP_ALONE: AtomicU64 = AtomicU64::new(0);
+
 /// Whether `left` more lookups on local storage are worth starting the pool
-/// for, going by the time `spent` on those `done`.
-fn starts_pool(spent: Duration, done: usize, left: usize) -> bool {
+/// for, going by the time `spent` on those `done`. When batches `before` this
+/// one took as long as starting it, there are likely more to come.
+fn starts_pool(before: Duration, spent: Duration, done: usize, left: usize) -> bool {
     // A few tell how long one takes, unless they take a while themselves.
-    let known = done >= 8 || spent >= POOL_START / 4;
-    known && left > 1 && spent * left as u32 >= POOL_START * done as u32
+    let known = done >= 8 || done > 0 && spent >= POOL_START / 4;
+    known && left > 1 && before + spent * left as u32 / done as u32 >= POOL_START
 }
 
 fn metadata_pool() -> Option<&'static rayon::ThreadPool> {
@@ -3964,13 +3970,15 @@ fn parallel_map_init_in<T: Sync, R: Send, S>(
     let mut rest = items;
     let lookups = parallelism == Parallelism::PoolForLookups;
     if lookups && minimum >= PAR_MIN && METADATA_POOL.get().is_none() {
+        let before = Duration::from_nanos(LOOKED_UP_ALONE.load(Relaxed));
         let (mut state, started) = (init(), Instant::now());
         (results, rest) = map_until(
-            |done, left| starts_pool(started.elapsed(), done, left),
+            |done, left| starts_pool(before, started.elapsed(), done, left),
             items,
             |item| f(&mut state, item),
         );
         if rest.is_empty() {
+            LOOKED_UP_ALONE.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
             return results;
         }
     }
