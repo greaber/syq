@@ -417,8 +417,6 @@ impl Planned<'_> {
         file: &File,
         write: impl Fn(&[u8], u64) -> io::Result<()>,
     ) -> io::Result<u64> {
-        #[cfg(target_os = "macos")]
-        let initial_len = file.metadata()?.len();
         let mut written = 0;
         for request in &self.requests {
             match request {
@@ -427,16 +425,9 @@ impl Planned<'_> {
                     written += range.len() as u64;
                 }
                 Request::Punch(range) => {
-                    // APFS needs EOF to cover this hole. Extend only after
-                    // earlier writes succeeded, without cutting off another
-                    // range that has already extended the file.
-                    #[cfg(target_os = "macos")]
-                    {
-                        let end = self.offset + range.end as u64;
-                        if end > initial_len {
-                            file.write_all_at(&[0], end - 1)?;
-                        }
-                    }
+                    // APFS also accepts a hole across or beyond EOF. Punch
+                    // it to clear old bytes and delayed zero allocations.
+                    // The caller establishes the final length after writes.
                     punch(file, self.offset + range.start as u64, range.len() as u64)?
                 }
             }
@@ -622,6 +613,23 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
         assert_eq!(std::fs::read(path).unwrap(), b"old contents");
+    }
+
+    #[test]
+    fn a_planned_hole_clears_old_bytes_without_extending_the_file() {
+        let directory = crate::test_support::tempdir().unwrap();
+        let path = directory.path().join("file");
+        let file = File::create(&path).unwrap();
+        let block = block_size(&file).unwrap() as usize;
+        let mut data = vec![0; 3 * block];
+        data[..block].fill(1);
+        for old_len in [0, block + 17] {
+            std::fs::write(&path, vec![2; old_len]).unwrap();
+            write_at(&file, &data, 0, true).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), data[..old_len.max(block)]);
+            set_len(&file, data.len() as u64).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+        }
     }
 
     #[test]
