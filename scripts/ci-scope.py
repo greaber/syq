@@ -324,6 +324,9 @@ def classify(paths, preparation_only):
             mapping_docs = True
         elif matches(path, "tests/rsync-compat/*", "scripts/rsync-compat.py"):
             conformance = True
+        elif matches(path, "tests/wind-tunnel/*"):
+            # Its Rust is a workspace of its own, which the product never builds.
+            path_tooling = True
         elif matches(path, "tests/fixtures/*"):
             # The same protocol fixtures are consumed by Rust and Python tests.
             native = python_sdk = True
@@ -381,6 +384,8 @@ def classify(paths, preparation_only):
                      "scripts/benchmark-concurrency.py", "tests/tooling/test-benchmark-concurrency.py",
                      "scripts/test-netem-chaos.py", "tests/tooling/test-netem-chaos.py",
                      "scripts/check-perf-budgets.py", "tests/tooling/test-perf-budgets.py",
+                     "scripts/wind-tunnel.py", "scripts/wind_tunnel/*", "tests/wind-tunnel/*",
+                     "tests/tooling/test-wind-tunnel*.py",
                      "scripts/s3-order-probe.py", "tests/tooling/test-s3-order-probe.py"):
             path_tooling_checks.append("benchmark")
         elif matches(path, "scripts/run-focused-check.py", "tests/tooling/test-run-focused-check.py"):

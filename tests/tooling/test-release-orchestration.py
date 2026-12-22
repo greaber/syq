@@ -270,6 +270,8 @@ class PathScopeTests(Scratch):
                              ("tests/tooling/test-netem-chaos.py", "benchmark workflows"),
                              ("scripts/check-perf-budgets.py", "benchmark workflows"),
                              ("tests/tooling/test-perf-budgets.py", "benchmark workflows"),
+                             ("scripts/wind_tunnel/judge.py", "benchmark workflows"),
+                             ("tests/wind-tunnel/src/model.rs", "benchmark"),
                              ("tests/tooling/test-run-focused-check.py", "focused workflows"),
                              ("tests/tooling/test-dispatched-checks-status.py", "branch workflows"),
                              ("scripts/setup.sh", "setup workflows"),
