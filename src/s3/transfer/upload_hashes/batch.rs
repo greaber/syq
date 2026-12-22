@@ -31,15 +31,19 @@ enum Layout {
 }
 
 impl Layout {
-    fn jobs(self, full: usize, total: usize) -> Vec<std::ops::Range<usize>> {
+    fn jobs(self, full: usize, total: usize, md5: bool) -> Vec<std::ops::Range<usize>> {
         let mut jobs = Vec::new();
         let batched = match self {
-            // Only equal, full lanes use the library's fast MD5 kernel.
-            // Run leftover parts individually so a slow partial group
-            // cannot hold up the whole pass.
             Self::FixedWidth(width) => {
-                let end = full / width * width;
+                let mut end = full / width * width;
                 jobs.extend((0..end).step_by(width).map(|i| i..i + width));
+                // The sixteen-lane MD5 engine also has a fast eight-lane
+                // kernel. Leave any smaller remainder and short part to
+                // individual workers instead of running a partial group.
+                if md5 && width == 16 && full - end >= 8 {
+                    jobs.push(end..end + 8);
+                    end += 8;
+                }
                 end
             }
             Self::Balanced { groups } => {
@@ -482,7 +486,7 @@ where
 {
     let Plan { md5, layout, reads } = plan;
     let count = size.div_ceil(part_size) as usize;
-    let jobs = layout.jobs((size / part_size) as usize, count);
+    let jobs = layout.jobs((size / part_size) as usize, count, md5.is_some());
     let groups = jobs
         .into_par_iter()
         .map(|indices| -> Result<_> {
@@ -870,6 +874,27 @@ mod tests {
     }
 
     #[test]
+    fn wide_md5_jobs_take_a_final_group_of_eight_full_parts() {
+        let wide = Layout::FixedWidth(16);
+        for full in 32..48 {
+            for total in full..=full + 1 {
+                for md5 in [false, true] {
+                    let jobs = wide.jobs(full, total, md5);
+                    assert_eq!(&jobs[..2], &[0..16, 16..32]);
+                    let rest = if md5 && full >= 40 {
+                        assert_eq!(jobs[2], 32..40);
+                        &jobs[3..]
+                    } else {
+                        &jobs[2..]
+                    };
+                    assert!(rest.iter().all(|job| job.len() == 1));
+                    assert!(jobs.into_iter().flatten().eq(0..total));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn one_read_and_one_end_check_per_part_with_short_lanes_and_groups() {
         let engine = Md5Many::new();
         let chunk = crate::s3::file_body::scratch().len();
@@ -883,7 +908,14 @@ mod tests {
         );
         if engine.lanes() > 8 {
             check_parts(engine, 8, Reads::Cached, chunk / 8, unused);
-            check_parts(engine, 16, Reads::OnDemand(None), chunk / 16, unused);
+            // Only the final eight-part group in the 31-full-part case
+            // samples storage I/O when no spare readers are available.
+            let probes = std::sync::atomic::AtomicUsize::new(0);
+            check_parts(engine, 16, Reads::OnDemand(None), chunk / 16, || {
+                probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            });
+            assert_eq!(probes.into_inner(), 1);
         }
     }
 
@@ -933,7 +965,7 @@ mod tests {
         for workers in 1..=8 {
             for full in 4 * workers..=128 {
                 let groups = stream_groups(full, workers, 31).unwrap();
-                let jobs = Layout::Balanced { groups }.jobs(full, full + 1);
+                let jobs = Layout::Balanced { groups }.jobs(full, full + 1, false);
                 assert!(groups.is_multiple_of(workers));
                 let width = full.div_ceil(groups);
                 assert!(width <= 8 && width * workers <= 32);
@@ -1098,6 +1130,12 @@ mod tests {
         let data: Vec<u8> = (0..(2 * group + part)).map(|i| (i % 251) as u8).collect();
         for size in [group + 1, group + part + 65_591, 2 * group - 1, 2 * group] {
             let bytes = &data[..size];
+            let wide_end = size / group * group;
+            let batched_end = if width == 16 {
+                size / (8 * part) * (8 * part)
+            } else {
+                wide_end
+            };
             let checked = Mutex::new(Vec::new());
             let plan = Plan {
                 md5: Some(engine),
@@ -1110,8 +1148,10 @@ mod tests {
                 Ok(move |buffer: &mut [u8], offset: u64| {
                     assert_eq!(offset, next);
                     // Each leftover part fits in one unsplit scratch buffer.
-                    if offset >= (size / group * group) as u64 {
+                    if offset >= batched_end as u64 {
                         assert_eq!(offset + buffer.len() as u64, end);
+                    } else if offset >= wide_end as u64 {
+                        assert_eq!(buffer.len(), 128 * 1024);
                     } else if offset.is_multiple_of(part as u64) {
                         assert_eq!(buffer.len(), part.min(initial));
                     } else {
