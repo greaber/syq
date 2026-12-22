@@ -367,3 +367,51 @@ fn a_collapsed_trial_checks_for_contention_before_retrying_growth() {
     copy.policy.tick = PROBE_EVERY;
     assert!(copy.policy.observe(100.0) < 4);
 }
+
+#[test]
+fn an_interrupted_first_trial_retries_once_only_after_the_read_rate_returns() {
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.activate();
+    assert_eq!(copy.window(0, 0), Some("local_read_retreat"));
+    assert_eq!(copy.policy.n, 4);
+    copy.gate.set_active(4);
+    copy.policy.activated();
+    assert_eq!(copy.poll(), None);
+    assert_eq!(copy.window(5, 5), None);
+    assert_eq!(copy.window(7, 7), None);
+    assert_eq!(copy.window(8, 8), Some("local_reads_recovered"));
+    copy.connect();
+    copy.activate();
+    assert_eq!(copy.window(0, 0), Some("local_read_retreat"));
+    copy.gate.set_active(4);
+    copy.policy.activated();
+    copy.poll();
+    assert_eq!(copy.window(10, 10), None);
+    assert!(!copy.growth.preparing());
+}
+
+#[test]
+fn only_an_interrupted_trial_can_reopen_after_rollback() {
+    for interrupted in [true, false] {
+        let mut copy = Copy::new();
+        copy.propose();
+        copy.activate();
+        // Both trials give the same weak scores. Only one goes an
+        // entire poll with no read completions.
+        if interrupted {
+            copy.at += Duration::from_millis(250);
+            assert_eq!(copy.poll(), None);
+            copy.at -= Duration::from_millis(250);
+        }
+        assert_eq!(copy.window(4, 4), None);
+        assert_eq!(copy.window(5, 5), Some("local_read_retreat"));
+        copy.gate.set_active(4);
+        copy.policy.activated();
+        copy.poll();
+        assert_eq!(
+            copy.window(10, 10),
+            interrupted.then_some("local_reads_recovered")
+        );
+    }
+}

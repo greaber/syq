@@ -63,6 +63,15 @@ impl LocalBatches {
         self.slow_since.get().copied()
     }
 
+    fn reads(&self, n: usize) -> usize {
+        self.workers
+            .iter()
+            .take(n)
+            .filter_map(OnceLock::get)
+            .map(|w| w.reads.load(Relaxed))
+            .sum()
+    }
+
     fn snapshot(&self, n: usize, now: Instant) -> Option<Snapshot> {
         let mut files = Vec::with_capacity(n);
         let mut outstanding = 0;
@@ -129,6 +138,7 @@ impl Snapshot {
     }
 }
 
+const COLLAPSE: f64 = 0.70;
 const TRIAL: Duration = Duration::from_millis(750);
 const CONFIRM: Duration = Duration::from_secs(1);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -144,9 +154,11 @@ enum Phase {
     },
     Trial {
         base: f64,
+        last_progress: (Instant, usize),
+        interrupted: bool,
     },
     Watch {
-        rate: f64,
+        threshold: f64,
     },
     Finished,
 }
@@ -191,7 +203,7 @@ impl Window {
         {
             return Decision::Grow;
         }
-        if gain < 0.70 || (self.outstanding > 2 * n && self.added_writes < 0.40 * base) {
+        if gain < COLLAPSE || (self.outstanding > 2 * n && self.added_writes < 0.40 * base) {
             return Decision::Retreat;
         }
         let Some(first) = first else {
@@ -294,6 +306,21 @@ impl Growth {
             }
             return None;
         };
+        // The source can stop and resume within a single scoring window.
+        // Look for a whole poll without progress across *all* readers.
+        if let Phase::Trial {
+            last_progress,
+            interrupted,
+            ..
+        } = &mut self.phase
+        {
+            let reads = batches.reads(n);
+            if reads != last_progress.1 {
+                *last_progress = (now, reads);
+            } else if now.duration_since(last_progress.0) >= super::tuning_poll(super::SAMPLE) {
+                *interrupted = true;
+            }
+        }
         let elapsed = now.duration_since(start.at);
         let confirming = self.first_gain.is_some() || matches!(self.phase, Phase::RetryStart);
         let minimum = if watching || confirming {
@@ -313,8 +340,8 @@ impl Growth {
             return (trial && policy.set_candidate(n / 2)).then_some("local_read_retreat");
         };
         let window = snapshot.since(start);
-        if let Phase::Watch { rate } = self.phase {
-            if window.rate <= rate * 1.20 || !window.independent(n) {
+        if let Phase::Watch { threshold } = self.phase {
+            if window.rate <= threshold || !window.independent(n) {
                 self.start = Some(snapshot);
                 return None;
             }
@@ -329,7 +356,7 @@ impl Growth {
             && ample
             && (queue.queued_files + queue.unread_batch_files) as f64 >= 8.0 * window.rate;
         let decision = match self.phase {
-            Phase::Trial { base } => window.judge(n, base, self.first_gain, ample),
+            Phase::Trial { base, .. } => window.judge(n, base, self.first_gain, ample),
             _ if window.independent(n) => Decision::Grow,
             // The whole first group can be awaiting acknowledgment. Give
             // it one fresh window before giving up on read-based growth.
@@ -385,7 +412,7 @@ impl Growth {
                 })
             }
             Decision::Confirm => {
-                if let Phase::Trial { base } = self.phase {
+                if let Phase::Trial { base, .. } = self.phase {
                     self.first_gain = Some(rate / base);
                 } else {
                     self.phase = Phase::RetryStart;
@@ -394,10 +421,25 @@ impl Growth {
                 None
             }
             Decision::Retreat => {
-                // A failed increase should not be the first probe we
-                // repeat after the hold. Let the usual backoff favor a
-                // reduction if the starting count was already too high.
+                // Always roll back a loss. If all readers paused during
+                // the first trial, allow one retry when the original count
+                // is clear of the collapse threshold. Short windows can
+                // straddle a burst even at a constant underlying rate.
+                let recovery = match self.phase {
+                    Phase::Trial {
+                        base,
+                        interrupted: true,
+                        ..
+                    } if !self.resumed && self.confirmed.is_none() && snapshot.outstanding <= n => {
+                        Some(COLLAPSE * base)
+                    }
+                    _ => None,
+                };
                 let reason = self.retreat(policy);
+                if let Some(threshold) = recovery {
+                    self.phase = Phase::Watch { threshold };
+                }
+                // Otherwise let ordinary backoff favor fewer workers.
                 let up = Direction::Up.index();
                 policy.fails[up] += 1;
                 policy.due[up] = policy.tick + policy.retry_after(Direction::Up);
@@ -409,7 +451,9 @@ impl Growth {
                 self.confirmed = Some(n);
                 self.hold(policy);
                 if !self.resumed {
-                    self.phase = Phase::Watch { rate };
+                    self.phase = Phase::Watch {
+                        threshold: 1.20 * rate,
+                    };
                     self.start = Some(snapshot);
                 }
                 Some("local_read_hold")
@@ -458,8 +502,12 @@ impl Growth {
         // worker published other groups during the scan. Use the actual
         // receipt markers for every early trial.
         policy.filter_initial_receipts = true;
+        self.phase = Phase::Trial {
+            base,
+            last_progress: (now, snapshot.files.iter().map(|(r, _)| r).sum()),
+            interrupted: false,
+        };
         self.start = Some(snapshot);
-        self.phase = Phase::Trial { base };
         policy.set_candidate(target)
     }
 
