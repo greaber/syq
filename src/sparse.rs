@@ -286,7 +286,7 @@ pub(crate) struct RangeWriter<'a> {
     #[cfg(target_os = "macos")]
     old_len: Option<u64>,
     #[cfg(target_os = "macos")]
-    growth: Option<(&'a Growth, std::ops::Range<u64>)>,
+    growth: Option<(&'a Growth, u64)>,
 }
 
 impl RangeWriter<'_> {
@@ -318,8 +318,8 @@ impl RangeWriter<'_> {
         {
             let pending = self.take_pending();
             // Always attempt cleanup, preserving any original write error.
-            if let Some((growth, request)) = &self.growth {
-                return result.and(growth.after_write(self.file, request, pending));
+            if let Some((growth, generation)) = self.growth {
+                return result.and(growth.after_write(self.file, generation, pending));
             }
             if let Some(range) = pending {
                 return result.and(punch(self.file, range.start, range.end - range.start));

@@ -2,26 +2,37 @@
 //! allocate that hole on APFS. Remember only cleared, whole blocks until
 //! the file grows past them. The file's final length is still set elsewhere.
 use super::{block_size, punch, RangeWriter};
-use std::{fs::File, io, ops::Range, sync::Mutex};
+use std::{
+    fs::File,
+    io,
+    ops::Range,
+    sync::{Condvar, Mutex},
+};
 
 #[derive(Debug, Default)]
-pub(crate) struct Growth(Mutex<Ranges>);
+pub(crate) struct Growth {
+    ranges: Mutex<Ranges>,
+    finished: Condvar,
+}
 
 #[derive(Debug, Default)]
 struct Ranges {
     /// Ordered, disjoint and coalesced, including across requests.
     holes: Vec<Range<u64>>,
-    /// Concurrent requests. Overlapping retries invalidate both claims.
-    active: Vec<(Range<u64>, bool)>,
+    /// Only a retransmission can overlap an active write.
+    active: Vec<Range<u64>>,
+    #[cfg(test)]
+    on_overlap: Option<std::sync::mpsc::Sender<()>>,
+    /// A size change retires pending cleanup from the earlier declaration.
+    generation: u64,
 }
 
 impl Growth {
     pub(crate) fn reset(&self) {
-        let mut ranges = self.0.lock().unwrap();
+        let mut ranges = self.ranges.lock().unwrap();
         ranges.holes.clear();
-        for (_, valid) in &mut ranges.active {
-            *valid = false;
-        }
+        ranges.generation = ranges.generation.wrapping_add(1);
+        self.finished.notify_all();
     }
 
     pub(crate) fn write<'a, T>(
@@ -30,16 +41,31 @@ impl Growth {
         range: Range<u64>,
         apply: impl FnOnce(&mut RangeWriter<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
-        self.0.lock().unwrap().begin(writer.file, &range)?;
-        writer.growth = Some((self, range.clone()));
-        // Never hold the lock over a data write. The lock only orders
-        // registration with cleanup, so a retry can't race a stale punch.
+        // A retry can arrive on another connection before the first
+        // request has finished. Order only intersecting writes, including
+        // their cleanup. Neither waiting nor writing holds the mutex.
+        let mut ranges = self.ranges.lock().unwrap();
+        let generation = ranges.generation;
+        while ranges.overlaps(&range) {
+            #[cfg(test)]
+            if let Some(waiting) = ranges.on_overlap.take() {
+                waiting.send(()).unwrap();
+            }
+            ranges = self.finished.wait(ranges).unwrap();
+            if generation != ranges.generation {
+                return Err(io::Error::other("file size changed while waiting to write"));
+            }
+        }
+        ranges.begin(writer.file, &range)?;
+        drop(ranges);
+        writer.growth = Some((self, generation));
         let result = apply(writer);
         writer.growth = None;
-        let mut ranges = self.0.lock().unwrap();
-        let index = ranges.active.iter().position(|(r, _)| *r == range).unwrap();
-        let (_, valid) = ranges.active.swap_remove(index);
-        if valid {
+        let mut ranges = self.ranges.lock().unwrap();
+        let index = ranges.active.iter().position(|r| *r == range).unwrap();
+        ranges.active.swap_remove(index);
+        self.finished.notify_all();
+        if ranges.generation == generation {
             if let Some(hole) = writer.take_pending() {
                 ranges.remember(hole);
             }
@@ -52,21 +78,17 @@ impl Growth {
         Ok(value)
     }
 
-    /// A retry can invalidate a hole even within a single request. Check
-    /// under the same lock that withdraws earlier holes before a retry.
+    /// A change in the declared size can invalidate a hole even within
+    /// a single request. Check under the same lock that retires holes.
     pub(super) fn after_write(
         &self,
         file: &File,
-        request: &Range<u64>,
+        generation: u64,
         pending: Option<Range<u64>>,
     ) -> io::Result<()> {
-        let mut ranges = self.0.lock().unwrap();
+        let mut ranges = self.ranges.lock().unwrap();
         if let Some(hole) = pending {
-            if ranges
-                .active
-                .iter()
-                .any(|(r, valid)| r == request && *valid)
-            {
+            if ranges.generation == generation {
                 punch(file, hole.start, hole.end - hole.start)?;
             }
         }
@@ -77,6 +99,12 @@ impl Growth {
 }
 
 impl Ranges {
+    fn overlaps(&self, range: &Range<u64>) -> bool {
+        self.active
+            .iter()
+            .any(|r| r.start < range.end && range.start < r.end)
+    }
+
     fn begin(&mut self, file: &File, range: &Range<u64>) -> io::Result<()> {
         // A retry can write data where a previous request left zeros.
         // Forget every whole block it might touch, including its edges.
@@ -91,14 +119,7 @@ impl Ranges {
                 [left, right].into_iter().filter(|r| !r.is_empty()),
             );
         }
-        let mut valid = true;
-        for (r, other) in &mut self.active {
-            if r.start < range.end && range.start < r.end {
-                *other = false;
-                valid = false;
-            }
-        }
-        self.active.push((range.clone(), valid));
+        self.active.push(range.clone());
         Ok(())
     }
 
@@ -183,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_after_the_tail_write_invalidates_the_local_punch() {
+    fn a_size_change_after_the_tail_write_invalidates_the_local_punch() {
         let dir = crate::test_support::tempdir().unwrap();
         let path = dir.path().join("file");
         let file = File::create(&path).unwrap();
@@ -193,9 +214,8 @@ mod tests {
             .write(&mut HoleWrite::Punch.writer(&file), 0..end + 4, |writer| {
                 writer.gap(0, end)?;
                 file.write_all_at(b"tail", end)?;
-                growth.write(&mut HoleWrite::Punch.writer(&file), 0..4, |retry| {
-                    retry.write_data(b"data", 0)
-                })?;
+                growth.reset();
+                file.write_all_at(b"data", 0)?;
                 writer.finish_write(Ok(()))
             })
             .unwrap();
@@ -223,7 +243,7 @@ mod tests {
                     writer.write_data(b"more", end)?;
                     file.sync_all()?;
                     assert!(file.metadata()?.blocks() * 512 < end / 4);
-                    assert!(growth.0.lock().unwrap().holes.is_empty());
+                    assert!(growth.ranges.lock().unwrap().holes.is_empty());
                     writer.write_data(b"tail", end + 4)
                 },
             )
@@ -231,33 +251,39 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_or_redeclared_writes_cannot_replay_an_old_hole() {
+    fn a_retransmission_waits_for_the_original_hole_and_can_replace_it() {
         let dir = crate::test_support::tempdir().unwrap();
         let path = dir.path().join("file");
         let file = File::create(&path).unwrap();
         let growth = Growth::default();
         let end = 64 << 10;
-        for reset in [false, true] {
-            file.set_len(0).unwrap();
+        let (waiting, blocked) = std::sync::mpsc::channel();
+        growth.ranges.lock().unwrap().on_overlap = Some(waiting);
+        std::thread::scope(|scope| {
             growth
                 .write(&mut HoleWrite::Punch.writer(&file), 0..end, |writer| {
                     writer.gap(0, end)?;
-                    if reset {
-                        growth.reset();
-                        file.write_all_at(b"data", 0)
-                    } else {
-                        growth.write(&mut HoleWrite::Punch.writer(&file), 0..4, |_| {
-                            file.write_all_at(b"data", 0)
-                        })
-                    }
+                    scope.spawn(|| {
+                        growth
+                            .write(&mut HoleWrite::Punch.writer(&file), 0..4, |retry| {
+                                retry.write_data(b"data", 0)
+                            })
+                            .unwrap();
+                    });
+                    blocked.recv().unwrap();
+                    Ok(())
                 })
                 .unwrap();
-            growth
-                .write(&mut HoleWrite::Punch.writer(&file), end..end + 4, |_| {
-                    file.write_all_at(b"tail", end)
-                })
-                .unwrap();
-            assert_eq!(&std::fs::read(&path).unwrap()[..4], b"data");
-        }
+        });
+        growth
+            .write(
+                &mut HoleWrite::Punch.writer(&file),
+                end..end + 4,
+                |writer| writer.write_data(b"tail", end),
+            )
+            .unwrap();
+        file.sync_all().unwrap();
+        assert!(file.metadata().unwrap().blocks() * 512 < end / 4);
+        assert_eq!(&std::fs::read(&path).unwrap()[..4], b"data");
     }
 }

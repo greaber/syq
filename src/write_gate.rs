@@ -106,10 +106,7 @@ impl FileWrites {
         self.growth.get_or_init(Default::default);
     }
 
-    pub(crate) fn redeclare(&self, sparse: bool) {
-        if sparse {
-            self.growing();
-        }
+    pub(crate) fn redeclare(&self) {
         if let Some(growth) = self.growth.get() {
             growth.reset();
         }

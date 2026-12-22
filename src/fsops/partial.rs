@@ -969,8 +969,15 @@ impl FsOps {
                         })?;
                     }
                     #[cfg(target_os = "macos")]
-                    if !held.created && size != held.declared {
-                        held.in_use.redeclare(self.sparse);
+                    if !held.created {
+                        // A failed Finalize can have returned this file to
+                        // the registry with a fresh use token.
+                        if self.sparse && held.file.metadata()?.len() < size {
+                            held.in_use.growing();
+                        }
+                        if size != held.declared {
+                            held.in_use.redeclare();
+                        }
                     }
                     stages::declare(stages::of(self.stage_scope, &target, copy_id, true), size);
                     (held.file, held.in_use)
