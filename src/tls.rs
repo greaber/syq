@@ -1,7 +1,7 @@
-//! HTTPS trust for release downloads. The AWS SDK uses the same system
-//! certificate loader for S3.
+//! HTTPS trust for release downloads and S3, as the system has it.
 
-use rustls::crypto::aws_lc_rs::default_provider;
+use rustls::{crypto::aws_lc_rs::default_provider, ClientConfig, RootCertStore};
+use rustls_native_certs::CertificateResult;
 use std::sync::{Arc, LazyLock};
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
@@ -10,10 +10,12 @@ struct Trust {
     empty_store: Option<String>,
 }
 
-// Load roots for the first release download, then reuse them for the lifetime
-// of this process.
+// Load roots for the first client, then reuse them for the lifetime of this
+// process.
+static ROOTS: LazyLock<CertificateResult> = LazyLock::new(rustls_native_certs::load_native_certs);
+
 static TRUST: LazyLock<Trust> = LazyLock::new(|| {
-    let loaded = rustls_native_certs::load_native_certs();
+    let loaded = &*ROOTS;
     let empty_store = loaded.certs.is_empty().then(|| {
         let mut message = "no trusted CA certificates were loaded".to_owned();
         if let Some(error) = loaded.errors.first() {
@@ -37,6 +39,17 @@ static TRUST: LazyLock<Trust> = LazyLock::new(|| {
         empty_store,
     }
 });
+
+/// The configuration of a client that trusts the system's certificates.
+pub(crate) fn client_config() -> ClientConfig {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(ROOTS.certs.iter().cloned());
+    ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("the provider supports the default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
 
 pub(crate) fn config_builder() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder().tls_config(TRUST.config.clone())

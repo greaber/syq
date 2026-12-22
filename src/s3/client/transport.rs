@@ -1,0 +1,195 @@
+//! The HTTP client for S3, with a connection for each request in flight.
+//!
+//! The SDK's own client takes HTTP/2 wherever a service offers it, and then
+//! sends all requests over one connection. They share its congestion window,
+//! all wait for a packet that one of them lost, and are held back together by
+//! what either end allows to be under way on a connection. How many requests
+//! are in flight then hardly matters, although syq tunes the speed of a copy
+//! by it. So this client asks for HTTP/1.1, which every S3 service speaks.
+//!
+//! It bounds how long a connection takes. `cancel::client` wraps it, and
+//! bounds how long a response does.
+use super::{super::dns::CoalescingDns, CONNECT_TIMEOUT};
+use aws_smithy_runtime_api::{
+    box_error::BoxError,
+    client::{
+        connection::{CaptureSmithyConnection, ConnectionMetadata},
+        connector_metadata::ConnectorMetadata,
+        dns::{ResolveDns, ResolveDnsError},
+        http::{
+            HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
+            SharedHttpClient, SharedHttpConnector,
+        },
+        orchestrator::{HttpRequest, HttpResponse},
+        result::ConnectorError,
+        runtime_components::RuntimeComponents,
+    },
+};
+use aws_smithy_types::{body::SdkBody, retry::ErrorKind};
+use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
+use hyper_util::{
+    client::legacy::{
+        self,
+        connect::{
+            capture_connection, dns::Name, CaptureConnection, HttpConnector as TcpConnector,
+        },
+    },
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+};
+use std::{
+    error::Error,
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::net::TcpStream;
+use tower_service::Service;
+
+pub(in crate::s3) fn http_client() -> SharedHttpClient {
+    with_trust(crate::tls::client_config())
+}
+
+fn with_trust(mut config: rustls::ClientConfig) -> SharedHttpClient {
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mut tcp = TcpConnector::new_with_resolver(Names(CoalescingDns::default()));
+    tcp.set_nodelay(true);
+    // The TLS connector handles both kinds of addresses.
+    tcp.enforce_http(false);
+    let client = legacy::Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .build(Connect(HttpsConnector::from((tcp, config))));
+    SharedHttpClient::new(Transport(client))
+}
+
+#[derive(Clone, Debug)]
+struct Transport(legacy::Client<Connect, SdkBody>);
+impl HttpClient for Transport {
+    fn http_connector(
+        &self,
+        _: &HttpConnectorSettings,
+        _: &RuntimeComponents,
+    ) -> SharedHttpConnector {
+        SharedHttpConnector::new(self.clone())
+    }
+    fn connector_metadata(&self) -> Option<ConnectorMetadata> {
+        Some(ConnectorMetadata::new("hyper", Some("1.x".into())))
+    }
+}
+impl HttpConnector for Transport {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let mut request = match request.try_into_http1x() {
+            Ok(request) => request,
+            Err(error) => {
+                return HttpConnectorFuture::ready(Err(ConnectorError::user(error.into())))
+            }
+        };
+        let connection = capture_connection(&mut request);
+        if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
+            capture.set_connection_retriever(move || metadata(&connection));
+        }
+        let response = self.0.request(request);
+        HttpConnectorFuture::new(async move {
+            let response = response.await.map_err(classify)?;
+            HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
+                .map_err(|error| ConnectorError::other(error.into(), None))
+        })
+    }
+}
+
+/// What the SDK needs to give up a connection after an error that may be its
+/// fault.
+fn metadata(connection: &CaptureConnection) -> Option<ConnectionMetadata> {
+    let connection = connection.clone();
+    connection.connection_metadata().as_ref()?;
+    let poison = move || {
+        if let Some(connection) = connection.connection_metadata().as_ref() {
+            connection.poison();
+        }
+    };
+    let metadata = ConnectionMetadata::builder().proxied(false);
+    Some(metadata.poison_fn(poison).build())
+}
+
+/// How the SDK is to see an error of the connection: which of them pass, and
+/// may be tried again, depends on it.
+fn classify(error: legacy::Error) -> ConnectorError {
+    fn source<E: Error + 'static>(error: &legacy::Error) -> Option<&E> {
+        let mut next: Option<&(dyn Error + 'static)> = Some(error);
+        while let Some(error) = next {
+            if let Some(found) = error.downcast_ref() {
+                return Some(found);
+            }
+            next = error.source();
+        }
+        None
+    }
+    if source::<ConnectTimedOut>(&error).is_some() {
+        return ConnectorError::timeout(error.into());
+    }
+    let io = source::<std::io::Error>(&error).is_some();
+    match source::<hyper::Error>(&error) {
+        _ if source::<ResolveDnsError>(&error).is_some() => ConnectorError::io(error.into()),
+        Some(hyper) if hyper.is_timeout() => ConnectorError::timeout(error.into()),
+        Some(hyper) if hyper.is_user() => ConnectorError::user(error.into()),
+        Some(hyper) if hyper.is_closed() || hyper.is_canceled() || io => {
+            ConnectorError::io(error.into())
+        }
+        // The service closed the connection before it answered.
+        Some(hyper) if hyper.is_incomplete_message() => {
+            ConnectorError::other(error.into(), Some(ErrorKind::TransientError))
+        }
+        None if io || error.is_connect() => ConnectorError::io(error.into()),
+        _ => ConnectorError::other(error.into(), None),
+    }
+}
+
+#[derive(Debug)]
+struct ConnectTimedOut;
+impl std::fmt::Display for ConnectTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no connection within {CONNECT_TIMEOUT:?}")
+    }
+}
+impl Error for ConnectTimedOut {}
+
+/// Connects within `CONNECT_TIMEOUT`, TLS included.
+#[derive(Clone, Debug)]
+struct Connect(HttpsConnector<TcpConnector<Names>>);
+type Connecting<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
+impl Service<http::Uri> for Connect {
+    type Response = MaybeHttpsStream<TokioIo<TcpStream>>;
+    type Error = BoxError;
+    type Future = Connecting<Self::Response, Self::Error>;
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        let connected = tokio::time::timeout(CONNECT_TIMEOUT, self.0.call(uri));
+        Box::pin(async move { connected.await.map_err(|_| ConnectTimedOut)? })
+    }
+}
+
+/// Looks up the names of services.
+#[derive(Clone, Debug)]
+struct Names(CoalescingDns);
+impl Service<Name> for Names {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = BoxError;
+    type Future = Connecting<Self::Response, Self::Error>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, name: Name) -> Self::Future {
+        let dns = self.0.clone();
+        Box::pin(async move {
+            let found = dns.resolve_dns(name.as_str()).await?;
+            // The connector sets the port.
+            let addresses = found.into_iter().map(|ip| SocketAddr::new(ip, 0));
+            Ok(addresses.collect::<Vec<_>>().into_iter())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

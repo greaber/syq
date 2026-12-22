@@ -1,4 +1,5 @@
 mod region;
+mod transport;
 
 use super::{Header, Options};
 use anyhow::{bail, Context, Result};
@@ -24,6 +25,7 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::config_bag::ConfigBag;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
+pub(super) use transport::http_client;
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -730,13 +732,8 @@ async fn connect_with(
     outage: Option<std::sync::Arc<super::outage::Outage>>,
     fixed_region: bool,
 ) -> Result<Connection> {
-    let transport = aws_smithy_http_client::Builder::new()
-        .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
-            aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
-        ))
-        .build_with_resolver(super::dns::CoalescingDns::default());
     let sleep = aws_sdk_s3::config::SharedAsyncSleep::new(super::cancel::Sleep(uploads.clone()));
-    let transport = super::cancel::client(transport, uploads);
+    let transport = super::cancel::client(http_client(), uploads);
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
         None => transport,
