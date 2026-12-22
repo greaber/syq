@@ -1088,11 +1088,20 @@ async fn fresh_refusals_leave_room_for_work_while_old_retries_drain() {
     outage.throttled_attempt(Some(new[1].generation()));
     new.truncate(2);
     assert_eq!(*limits.borrow_and_update(), 16);
-    let running = [budget.acquire().await, budget.acquire().await];
+    let mut running = [budget.acquire().await, budget.acquire().await];
     assert!(futures_util::poll!(Box::pin(budget.acquire())).is_pending());
     drop(late);
     assert_eq!(*limits.borrow_and_update(), 15);
-    drop(old);
+    // More than four waves finish overall, but only two requests at a
+    // time at each changing limit. The drain should still complete.
+    while let Some(retry) = old.pop() {
+        for permit in &mut running {
+            permit.completed(4096);
+        }
+        drop(running);
+        running = [budget.acquire().await, budget.acquire().await];
+        drop(retry);
+    }
     assert_eq!(*limits.borrow_and_update(), 4);
     drop(new);
     drop(running);
