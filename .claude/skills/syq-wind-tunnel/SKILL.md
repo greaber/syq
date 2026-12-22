@@ -56,7 +56,8 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
    and peak memory. It cannot run NFS, SSH or TCP situations. Those need a
    real second machine.
 5. Add a find worth keeping to `KNOWN` in `scripts/wind_tunnel/situations.py`,
-   or in `simulator.py` if it is one of the simulator's.
+   or in `simulator.py` if it is one of the simulator's. Leave out the
+   simulator's `holdout` suite, which is for independent checks.
 
 ## How sure a verdict is
 
@@ -71,9 +72,9 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
   it, not that it is noise.
 - The simulator sees only the tuner. It cannot judge a change outside
   `crates/syq-tune`, nor one that gives the tuner something new to go by until
-  its model provides that too. `search` says so when it sees no difference at
-  all, and tries some of the simulator's situations with the real program
-  instead.
+  its model provides that too. When it sees no difference at all, or a build
+  comes with another version of the model than this checkout, `search` says so
+  and tries some of the simulator's situations with the real program instead.
 - The simulator has no directories. The kernel creates and renames files in one
   directory one after another, so at a slow destination their layout can matter
   more than the number of workers. The wind tunnel's own situations have that.

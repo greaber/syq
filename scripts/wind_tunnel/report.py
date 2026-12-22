@@ -27,12 +27,12 @@ def lasted(summary):
     return text if summary["stopped"] == draws else f"{text} in {summary['stopped']} of {draws}"
 
 
-def in_words(entry, base, new):
-    """The verdict on one situation. How many times as long a stopped copy
-    would have taken is not known."""
-    change, draws = entry["change"], len(entry["change"]["ratios"])
+def in_words(change, before=0, after=0):
+    """A verdict from the judge. `before` and `after` say how many copies had
+    to be stopped. How many times as long one of those would have taken is not
+    known."""
+    draws = len(change["ratios"])
     often = f", slower in {change['lost']} of {draws} draws" if 0 < change["lost"] < draws else ""
-    before, after = (entry["builds"][build]["stopped"] for build in (base, new))
     if change["verdict"] == "same":
         return "no real difference"
     if change["verdict"] == "unfinished":
@@ -48,10 +48,15 @@ def in_words(entry, base, new):
     return f"{times(change['ratio'])} as long{often}"
 
 
+def verdict_on(entry, builds):
+    """In words, for one situation that the judge has seen."""
+    return in_words(entry["change"], *(entry["builds"][build]["stopped"] for build in builds))
+
+
 def effect(before, after):
     """What a change did, in words, from the results before and after it."""
-    return in_words({"change": judge.compare(before, after), "builds": {
-        "before": judge.summary(before), "after": judge.summary(after)}}, "before", "after")
+    return in_words(judge.compare(before, after),
+                    *(judge.summary(results)["stopped"] for results in (before, after)))
 
 
 def table(rows):
@@ -74,7 +79,7 @@ def changes(judged, base, new):
             parts.append(f"{heading} in {len(chosen)}\n  {names}")
             continue
         rows = [(entry["title"], lasted(entry["builds"][base]), "→", lasted(entry["builds"][new]),
-                 in_words(entry, base, new)) for entry in chosen]
+                 verdict_on(entry, (base, new))) for entry in chosen]
         parts.append(f"{heading} in {len(chosen)}\n{table(rows)}")
     late = []
     for entry in judged:
@@ -144,7 +149,7 @@ def page(judged, builds, about):
         for build in builds:
             entry["builds"][build]["took"] = lasted(entry["builds"][build])
     data = {"headline": title, "about": about, "builds": builds, "limit": situations.LIMIT_S,
-            "situations": [entry | {"verdict": in_words(entry, *builds) if "change" in entry
+            "situations": [entry | {"verdict": verdict_on(entry, builds) if "change" in entry
                                     else ""} for entry in judged],
             "causes": [(text, *(one["lost"][cause] for one in found))
                        for cause, text in judge.CAUSES.items()]}
@@ -153,15 +158,10 @@ def page(judged, builds, about):
 
 
 def scouted(tried, simulated, chosen, changes, runs):
-    """What the simulator made of its situations, and real copies of the ones
-    it was worried about. `simulated` has its ratios, or None if the wind
-    tunnel had to try the situations itself."""
-    count = len(tried)
-    slower, faster = (sum(verdict(ratio) for ratio in tried.values())
-                      for verdict in (lambda ratio: ratio > judge.LOST,
-                                      lambda ratio: ratio < 1 / judge.LOST))
-    text = (f"{'The simulator' if simulated else 'The wind tunnel'} tried {number(count)} of the "
-            f"simulator's situations. Over 10% slower: {slower}. Over 10% faster: {faster}.")
+    """What the simulator made of its situations, or the wind tunnel if it had
+    to try them itself, and real copies of the worst of them."""
+    text = (f"{'The simulator' if simulated else 'The wind tunnel'} tried {number(len(tried))} of "
+            f"the simulator's situations. {headline([{'change': one} for one in tried.values()])}.")
     if not chosen:
         return text + " None needs a closer look."
     rows = []
@@ -169,7 +169,7 @@ def scouted(tried, simulated, chosen, changes, runs):
         before, after = (runs.of(situation, build) for build in (runs.base, runs.new))
         row = (situation.name, lasted(judge.summary(before)), "→", lasted(judge.summary(after)),
                effect(before, after))
-        rows.append(row + ((f"simulator {times(simulated[situation.name])}",) if simulated else ()))
+        rows.append(row + ((f"simulator: {in_words(tried[situation.name])}",) if simulated else ()))
     text += "\nReal copies of the worst of each kind:\n" + table(rows)
     lost = [situation for situation, change in zip(chosen, changes)
             if change["verdict"] in ("worse", "mixed")]

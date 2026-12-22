@@ -56,6 +56,11 @@ def steady_copy(workers):
     return result(at, [list(step) for step in workers], curve[:101])
 
 
+def losses(automatic, fixed, best, moments):
+    standings = judge.standings_of(fixed, best, judge.periods_of(moments))
+    return judge.losses(automatic, fixed[best]["elapsed_s"], best, standings, moments)
+
+
 class Judging(unittest.TestCase):
     def runs(self, automatic):
         return {count: [result(time)] for count, time in STEADY.items()} | {"build": [automatic]}
@@ -65,7 +70,7 @@ class Judging(unittest.TestCase):
         best = judge.best_fixed(runs)
         self.assertEqual(best, 32)
         fixed = {count: runs[count][0] for count in judge.FIXED}
-        return judge.losses(runs["build"][0], fixed, best, [])
+        return losses(runs["build"][0], fixed, best, [])
 
     def test_best_count_is_the_fewest_workers_that_are_as_fast(self):
         self.assertEqual(judge.best_fixed({count: [result(time)]
@@ -78,7 +83,7 @@ class Judging(unittest.TestCase):
 
     def test_time_before_any_worker_started_is_not_blamed_on_their_number(self):
         fixed = {2: result(20), 8: result(10)}
-        lost = judge.losses(result(10, [[9, 2], [9.5, 8]]), fixed, 8, [])
+        lost = losses(result(10, [[9, 2], [9.5, 8]]), fixed, 8, [])
         self.assertAlmostEqual(lost["climbing"], 0.25)
         self.assertAlmostEqual(lost["rest"], -0.25)
 
@@ -99,7 +104,7 @@ class Judging(unittest.TestCase):
         self.assertAlmostEqual(self.lost((0, 256))["crowded"], 0)
         crowded = {8: [result(20)], 16: [result(10)], 32: [result(20)], 64: [result(40)],
                    "build": [result(40, [[0, 64]])]}
-        lost = judge.losses(crowded["build"][0], {count: crowded[count][0] for count in
+        lost = losses(crowded["build"][0], {count: crowded[count][0] for count in
                                                   (8, 16, 32, 64)}, 16, [])
         self.assertAlmostEqual(lost["crowded"], 30)
 
@@ -113,7 +118,7 @@ class Judging(unittest.TestCase):
         for workers, cause in (([[0, 8]], "stuck"),
                                ([[0, 8], [4, 9]], "climbing"),
                                ([[0, 32], [2, 8]], "dropped")):
-            lost = judge.losses(result(4, workers, slow), fixed, 32, [2])
+            lost = losses(result(4, workers, slow), fixed, 32, [2])
             self.assertAlmostEqual(lost[cause], 1.5, places=6, msg=cause)
             self.assertAlmostEqual(sum(lost.values()), 1.5, places=6)
 
@@ -135,7 +140,22 @@ class Judging(unittest.TestCase):
         # count could have used.
         paused = [percent / 50 if percent <= 50 else 1 + percent / 50 for percent in range(101)]
         fixed = {8: result(3, curve=paused), 16: result(3, curve=paused)}
-        lost = judge.losses(result(3, [[0, 8]], paused), fixed, 8, [1, 2])
+        lost = losses(result(3, [[0, 8]], paused), fixed, 8, [1, 2])
+        self.assertAlmostEqual(sum(map(abs, lost.values())), 0, places=6)
+
+    def test_a_pause_that_moves_between_draws_is_not_blamed_on_workers(self):
+        def paused(at):
+            return [percent / 50 if percent / 50 <= at else 1 + percent / 50
+                    for percent in range(101)]
+        situation = situations.Situation("one", "One", {
+            "files": 10, "change": {"at_s": 1, "by": 0, "for_s": 1}})
+        starts = [situation.moments(draw)[0] for draw in range(1, 10)]
+        self.assertGreater(max(starts) - min(starts), 0.5)
+        # Only the best count has a copy for every draw.
+        runs = {8: [result(3, curve=paused(at)) for at in starts],
+                16: [result(3, curve=paused(1))],
+                "build": [result(3, [[0, 16]], paused(at)) for at in starts]}
+        lost = judge.judge(situation, runs, "build")["builds"]["build"]["lost"]
         self.assertAlmostEqual(sum(map(abs, lost.values())), 0, places=6)
 
     def test_a_difference_must_matter_to_a_person_and_hold_over_draws(self):
@@ -150,6 +170,11 @@ class Judging(unittest.TestCase):
         # One bad draw of three is worth a look, and is not hidden by a mean.
         self.assertEqual(verdict([10, 10, 10], [9, 9, 14]), "mixed")
         self.assertEqual(verdict([10, 10, 10], [1, 1, 50]), "mixed")
+        # Neither most draws nor any by a quarter, and still a loss.
+        self.assertEqual(verdict([10] * 9, [12] * 5 + [10] * 4), "mixed")
+        self.assertEqual(verdict([10] * 9, [10.9] * 5 + [10.2] * 4), "mixed")
+        self.assertEqual(verdict([10] * 9, [8] * 8 + [12]), "better")
+        self.assertEqual(verdict([10] * 9, [10.9] + [10] * 8), "same")
 
     def test_the_best_count_is_looked_for_between_powers_of_two(self):
         # Storage that serves 92 at once and slows down with every one more.
@@ -165,15 +190,11 @@ class Judging(unittest.TestCase):
         self.assertEqual(judge.between({2: [STOPPED]}), [])
 
     def test_the_report_says_how_often_a_change_loses(self):
-        situation = situations.Situation("one", "One", {"files": 10})
-        runs = {count: [result(5)] for count in judge.FIXED} | {"base": [result(10)] * 9}
         for after, said in (([9] * 7 + [15, 11.5], "1.50× as long at worst, slower in 2 of 9 draws"),
                             ([20] * 8 + [10], "1.85× as long, slower in 8 of 9 draws"),
                             ([20] * 9, "2.0× as long"),
                             ([5] * 8 + [12], "1.81× as fast, slower in 1 of 9 draws")):
-            runs["new"] = [result(time) for time in after]
-            self.assertEqual(report.in_words(judge.judge(situation, runs, "base", "new"),
-                                             "base", "new"), said)
+            self.assertEqual(report.effect([result(10)] * 9, [result(time) for time in after]), said)
 
     def test_copies_that_never_end_are_never_called_no_difference(self):
         done = result(10)
@@ -204,7 +225,7 @@ class Judging(unittest.TestCase):
         runs |= {"one": [STOPPED, result(9)], "two": [result(4), STOPPED]}
         judged = [judge.judge(situation, runs, "one", "two")]
         self.assertIn("Slower in 1", report.changes(judged, "one", "two"))
-        self.assertEqual(report.in_words(judged[0], "one", "two"), "stopped at the time limit")
+        self.assertEqual(report.verdict_on(judged[0], ["one", "two"]), "stopped at the time limit")
 
     def test_judging_and_reporting_cover_a_whole_comparison(self):
         situation = situations.Situation("steady", "Steady", {"files": 1000})
@@ -225,7 +246,7 @@ class Judging(unittest.TestCase):
 
     def test_the_draw_shown_is_the_one_the_verdict_is_about(self):
         situation = situations.Situation("one", "One", {"files": 10})
-        runs = {count: [result(5)] for count in judge.FIXED} | {"base": [result(10)] * 3}
+        runs = {count: [result(5)] * 3 for count in judge.FIXED} | {"base": [result(10)] * 3}
         for after, shown in (([9, 14, 9.5], 1), ([20, 22, 21], 2), ([5, 7, 6], 2)):
             runs["new"] = [result(time) for time in after]
             self.assertEqual(judge.judge(situation, runs, "base", "new")["shown"], shown)
@@ -303,14 +324,23 @@ class Situations(unittest.TestCase):
                 situations.full(dials)
 
     def test_drawn_situations_stay_affordable_and_repairing_settles(self):
-        rng = random.Random(7)
+        rng, repeated = random.Random(7), 0
         for _ in range(400):
             dials = situations.nudge(situations.draw(rng), rng)
-            self.assertLessEqual(situations.rough_seconds(dials), situations.MOST_SECONDS * 1.01)
+            steps = [dials]
+            if dials.get("earlier"):
+                repeated += 1
+                steps.append(dials | situations.before(dials))
+            for step in map(situations.full, steps):
+                self.assertLessEqual(situations.rough_seconds(step), situations.MOST_SECONDS * 1.01)
+                self.assertLess(step["files"] * step["file_kb"] / 1024
+                                + step["large_files"] * situations.LARGE_MB,
+                                1.1 * situations.MOST_MB)
             self.assertEqual(situations.repair(dials), dials)
             self.assertTrue(situations.words(dials).endswith("."))
             for _, option in situations.simpler(dials):
                 self.assertNotEqual(option, dials)
+        self.assertGreater(repeated, 10)
 
     def test_places_are_judged_only_where_they_can_be(self):
         def place(name):
@@ -601,8 +631,11 @@ class Simulator(unittest.TestCase):
     def test_its_sentences_say_what_is_run(self):
         self.assertEqual(simulator.find("reopened").sentence(),
                          "Update 8,192 files of 4 KB. Reading one takes 125 ms, give or take 10%, "
-                         "with 32 at once and 50% more for as many again that wait. After 4.5 s it "
-                         "reads 128 at once.")
+                         "with 32 at once. After 4.5 s it reads 128 at once. When as many again "
+                         "wait, each takes 50% longer.")
+        # Also when nothing has to wait until a change.
+        self.assertIn(". After 1.4 s it reads 12 at once. When as many again wait, each takes 25% "
+                      "longer.", simulator.find("loss").sentence())
         self.assertEqual(simulator.find("both-slow").sentence(),
                          "Update 8,192 files of 4 KB. Reading one takes 85 ms, give or take 15%. "
                          "Writing one takes 120 ms, give or take 15%, with 32 at once.")
@@ -630,19 +663,20 @@ class Simulator(unittest.TestCase):
             self.assertEqual(rules["stalls"], [[5_552_590 + by, 7_030_210 + by]])
             self.assertEqual(rules["change"][1], 191)
 
-    def test_the_scout_ranks_what_got_slower(self):
-        kept = {"base": {"random-1": {"1": 10, "2": 10}, "random-2": {"1": 10, "2": 10},
-                         "random-3": {"1": 0.1, "2": 0.1}},
-                "new": {"random-1": {"1": 12, "2": 12}, "random-2": {"1": 30, "2": 20},
-                        "random-3": {"1": 0.3, "2": 0.3}}}
+    def test_the_scout_judges_every_case(self):
+        kept = {"base": {f"random-{number}": {"1": 10, "2": 10, "3": 10} for number in range(1, 5)},
+                "new": {"random-1": {"1": 12, "2": 12, "3": 12}, "random-2": {"1": 5, "2": 5, "3": 5},
+                        # Faster in most rounds, and much slower in one.
+                        "random-3": {"3": 15, "1": 8, "2": 8},
+                        "random-4": {"1": 10.2, "2": 10.2, "3": 10.2}}}
         base, new, program = (machine.Build(name, name[:9], Path(name), commit)
                               for name, commit in (("base", "b"), ("new", "n"), ("file", None)))
         with mock.patch.object(simulator, "simulate", lambda build, *_: kept[build.name]), \
                 mock.patch.object(machine, "git", return_value=""):
-            times = simulator.scout((base, new), 3)
-            # A fifth of a second is not worth a look, however many times more.
-            self.assertEqual(simulator.suspects(times), ["sim:random-2", "sim:random-1"])
-            self.assertAlmostEqual(simulator.ratios(times)["sim:random-1"], 1.2)
+            tried = simulator.scout((base, new), 3)
+            self.assertEqual([change["verdict"] for change in tried.values()],
+                             ["worse", "better", "mixed", "same"])
+            self.assertEqual(tried["sim:random-3"]["ratios"], [0.8, 0.8, 1.5])
             with self.assertRaisesRegex(ToolError, "no difference at all"):
                 simulator.scout((base, base), 3)
             with self.assertRaisesRegex(ToolError, "file is a program"):
@@ -670,7 +704,7 @@ class Simulator(unittest.TestCase):
 
             def commit(name, **files):
                 for file, text in files.items():
-                    path = Path(directory, {"cases": simulator.CASES, "model": simulator.MODEL[-1],
+                    path = Path(directory, {"cases": simulator.MODEL[1], "rules": simulator.MODEL[-1],
                                             "tuner": "crates/syq-tune/src/lib.rs"}[file])
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(text, encoding="utf-8")
@@ -678,18 +712,17 @@ class Simulator(unittest.TestCase):
                 git("commit", "-qm", name)
                 return machine.Build(name, "", Path(name), machine.git("rev-parse", "HEAD"))
             git("init", "-q")
-            before = commit("before", cases="1", model="1", tuner="1")
+            before = commit("before", cases="1", rules="1", tuner="1")
             tuned = commit("tuned", tuner="2")
-            self.assertEqual(simulator.scout((before, tuned), 1), {"random-1": [(6, 5)]})
-            remodelled = commit("remodelled", model="2")
-            with self.assertRaisesRegex(ToolError, "not the same in both builds"):
-                simulator.scout((tuned, remodelled), 1)
-            other = commit("other", cases="2")
-            with self.assertRaisesRegex(ToolError, "not the same in both builds"):
-                simulator.scout((remodelled, other), 1)
-            # These two have the same cases, but this checkout has others by now.
-            with self.assertRaisesRegex(ToolError, "not the ones that this checkout has"):
-                simulator.scout((before, tuned), 1)
+            self.assertEqual(list(simulator.scout((before, tuned), 1)), ["sim:random-1"])
+            for file in ("rules", "cases"):
+                changed = commit("changed", **{file: "2"})
+                # The guest and the names follow this checkout, so two builds
+                # that agree with each other are not enough.
+                for builds in ((tuned, changed), (before, tuned)):
+                    with self.assertRaisesRegex(ToolError, "not this checkout's"):
+                        simulator.scout(builds, 1)
+                commit("back", **{file: "1"})
 
     def test_real_copies_check_what_the_scout_found(self):
         def rule(dials, _build):
@@ -704,12 +737,16 @@ class Simulator(unittest.TestCase):
         chosen = [simulator.find("random-5015"), simulator.find("random-42")]
         changes = evaluate.changes(runs, chosen, 3)
         self.assertEqual(len(runs.of(chosen[0], runs.new)), 9)
-        text = report.scouted({"a": 2, "b": 0.5, "c": 1}, {"sim:random-5015": 1.7,
-                                                           "sim:random-42": 1.3},
-                              chosen, changes, runs)
-        self.assertIn("Over 10% slower: 1. Over 10% faster: 1.", text)
-        self.assertRegex(text, r"sim:random-5015 +10\.0 s +→ +20\.0 s +2\.0× as long +simulator 1\.70×")
-        self.assertRegex(text, r"sim:random-42 +10\.0 s +→ +10\.0 s +no real difference")
+        tried = {name: judge.compare([result(10)] * 3, [result(time) for time in after])
+                 for name, after in (("sim:random-5015", [17] * 3), ("sim:random-42", [10, 10, 13]),
+                                     ("sim:random-43", [5] * 3))}
+        text = report.scouted(tried, True, chosen, changes, runs)
+        self.assertIn("The simulator tried 3 of the simulator's situations. Faster in 1 situations, "
+                      "slower in 1, slower in some draws of 1, no real difference in 0.", text)
+        self.assertRegex(text, r"sim:random-5015 +10\.0 s +→ +20\.0 s +2\.0× as long +"
+                               r"simulator: 1\.70× as long")
+        self.assertRegex(text, r"sim:random-42 +10\.0 s +→ +10\.0 s +no real difference +"
+                               r"simulator: 1\.30× as long at worst, slower in 1 of 3 draws")
         # Only the one that is really slower is described.
         self.assertEqual(text.count("Update "), 1)
 

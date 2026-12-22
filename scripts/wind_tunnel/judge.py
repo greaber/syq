@@ -82,13 +82,15 @@ def compare(base, new):
     slower = sum(r > 1 + RELATIVE / 2 for r in ratios)
     faster = sum(r < 1 - RELATIVE / 2 for r in ratios)
     most = len(ratios) * 2 / 3
+    lost = sum(b / a > LOST and b - a > SECONDS for a, b in zip(before, after))
+    slowed = ratio > 1 + RELATIVE and moved > SECONDS
     ends = {(stopped(a), stopped(b)) for a, b in zip(base, new)}
     if (False, True) in ends:
         verdict = "worse"
     elif (True, True) in ends:
         # Equal times would say nothing here but that both hit the limit.
         verdict = "unfinished"
-    elif ratio > 1 + RELATIVE and moved > SECONDS and slower >= most:
+    elif slowed and slower >= most:
         verdict = "worse"
     elif any(b - a > SECONDS and b / a > 1.25 for a, b in zip(before, after)):
         # Whatever the others gained, one draw lost a lot.
@@ -96,9 +98,11 @@ def compare(base, new):
     elif (True, False) in ends or (ratio < 1 / (1 + RELATIVE) and moved > SECONDS
                                    and faster >= most):
         verdict = "better"
+    elif slowed or lost:
+        # However the draws even out, a loss in some of them is not nothing.
+        verdict = "mixed"
     else:
         verdict = "same"
-    lost = sum(b / a > LOST and b - a > SECONDS for a, b in zip(before, after))
     return {"verdict": verdict, "ratio": ratio, "worst": max(ratios), "ratios": ratios,
             "lost": lost}
 
@@ -158,8 +162,8 @@ def periods_of(moments):
     return list(zip(edges, edges[1:] + [math.inf]))
 
 
-def losses(automatic, fixed, best, moments):
-    """Seconds an automatic copy took beyond the best fixed count, by cause.
+def losses(automatic, least, best, standings, moments):
+    """Seconds an automatic copy took beyond `least`, by cause.
 
     This is an estimate. Each moment with a worker count that moved files more
     slowly than the best one when it was fixed loses the difference. What that
@@ -167,18 +171,16 @@ def losses(automatic, fixed, best, moments):
     work at the end, is `rest`. It can be negative."""
     lost = dict.fromkeys(CAUSES, 0.0)
     trace, end = automatic.get("trace"), automatic["elapsed_s"]
-    extra = end - fixed[best]["elapsed_s"]
+    extra = end - least
     if not trace or not trace["workers"]:
         return lost | {"rest": extra}
-    periods = periods_of(moments)
-    table = standings_of(fixed, best, periods)
     steps = trace["workers"]
     last_climb = max((at for (_, low), (at, high) in zip(steps, steps[1:]) if high > low),
                      default=0.0)
     good = 0
     for index, (start, workers) in enumerate(steps):
         finish = steps[index + 1][0] if index + 1 < len(steps) else end
-        for (opened, closed), row in zip(periods, table):
+        for (opened, closed), row in zip(periods_of(moments), standings):
             left, right = max(start, opened), min(finish, closed)
             if right <= left:
                 continue
@@ -204,22 +206,23 @@ def summary(results):
 def judge(situation, runs, base, new=None):
     """Everything the report says about one situation. `runs` maps a fixed
     count or a build's name to one result per draw. Fixed counts other than
-    the best may have only the first, which then stands for the rest."""
+    the best have only the first. What each count is worth comes from there,
+    where all of them met the same storage at the same moments."""
     best = best_fixed(runs)
     draws = len(runs[base])
-    fixed = {count: [runs[count][draw % len(runs[count])] for draw in range(draws)]
-             for count in counts_of(runs)}
-    reference = seconds(fixed[best])
+    first = {count: runs[count][0] for count in counts_of(runs)}
+    standings = standings_of(first, best, periods_of(situation.moments(1)))
+    reference = seconds(runs[best])
     out = {"name": situation.name, "title": situation.title, "words": situation.sentence(),
            "best": best, "best_s": typical(reference),
-           "best_arrived_s": [result["arrived_s"] for result in fixed[best]],
-           "fixed_s": {count: typical(seconds(results)) for count, results in fixed.items()},
+           "best_arrived_s": [result["arrived_s"] for result in runs[best]],
+           "fixed_s": {count: result["elapsed_s"] for count, result in first.items()},
            "builds": {}}
     for build in filter(None, (base, new)):
         results = runs[build]
         ratios = [time / least for time, least in zip(seconds(results), reference)]
-        causes = [losses(result, {count: found[draw] for count, found in fixed.items()}, best,
-                         situation.moments(draw + 1)) for draw, result in enumerate(results)]
+        causes = [losses(result, reference[draw], best, standings, situation.moments(draw + 1))
+                  for draw, result in enumerate(results)]
         out["builds"][build] = summary(results) | {
             "behind": typical(ratios),
             "first_s": statistics.median(result["arrived_s"][0] for result in results)

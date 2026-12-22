@@ -209,7 +209,7 @@ function details() {
     const table = element("table");
     table.append(element("tr", {}, element("th", {}, "Fixed workers"),
       ...Object.keys(row.fixed_s).map(count => element("th", {}, count))),
-      element("tr", {}, element("td", {}, "Time"), ...Object.values(row.fixed_s).map(time => element("td", {}, secs(time)))));
+      element("tr", {}, element("td", {}, draws > 1 ? "Time, draw 1" : "Time"), ...Object.values(row.fixed_s).map(time => element("td", {}, secs(time)))));
     card.append(table);
     document.getElementById("details").append(card);
   }

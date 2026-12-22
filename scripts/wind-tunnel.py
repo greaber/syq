@@ -85,7 +85,8 @@ def compare(options):
     about += (f" {len(judged)} situations, run as real copies in virtual time: {options.draws} "
               f"of each kind, or {options.draws * situations.TIMINGS} where the storage changes "
               "midway, at slightly different times. The best fixed count is out of "
-              f"{situations.listed([str(count) for count in judge.FIXED])}, and four in between.")
+              f"{situations.listed([str(count) for count in judge.FIXED])}, and up to four in "
+              "between.")
     print(about + "\n")
     if new:
         print(report.changes(judged, *names) + "\n")
@@ -114,6 +115,8 @@ def real(options):
     # compute would slow each other down, so they run alone.
     alone = [situation for situation in chosen if situation not in both]
     for group, jobs in ((both, options.jobs and max(1, options.jobs // 4)), (alone, 1)):
+        if not group:
+            continue
         runs.tunnel = machine.Tunnel(jobs, real=True)
         runs.add([(situation, arm, evaluate.draws_of(situation, options.draws))
                   for situation in group for arm in [*automatic, best.get(situation.name)] if arm],
@@ -129,18 +132,16 @@ def scout(runs, options):
     """Have the simulator look at many of its situations, or, if it cannot
     judge these builds, the wind tunnel at a few of them. Then give the worst
     a closer look with real copies."""
-    simulated = None
+    simulated = True
     try:
-        times = simulator.scout((runs.base, runs.new), options.scout)
-        tried = simulated = simulator.ratios(times)
-        worst = simulator.suspects(times)
+        tried = simulator.scout((runs.base, runs.new), options.scout)
     except ToolError as error:
         print(f"The simulator cannot scout this change: {error}\n")
+        simulated = False
         some = [simulator.find(f"random-{number}") for number in range(1, options.width + 1)]
-        changes = dict(zip([situation.name for situation in some], evaluate.changes(runs, some, 1)))
-        tried = {name: change["ratio"] for name, change in changes.items()}
-        worst = sorted((name for name, change in changes.items()
-                        if change["verdict"] in ("worse", "mixed")), key=lambda name: -tried[name])
+        tried = dict(zip([situation.name for situation in some], evaluate.changes(runs, some, 1)))
+    worst = sorted((name for name in tried if tried[name]["verdict"] in ("worse", "mixed")),
+                   key=lambda name: -tried[name]["worst"])
     chosen = simulator.different(simulator.find(name.removeprefix(simulator.PREFIX))
                                  for name in worst)[:2 * options.finds]
     print(report.scouted(tried, simulated, chosen, evaluate.changes(runs, chosen, 3), runs) + "\n",

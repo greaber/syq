@@ -22,10 +22,10 @@ from wind_tunnel import judge, machine, situations
 from wind_tunnel.situations import listed, number, size_words
 
 PREFIX = "sim:"
-# What the simulator consists of, besides the tuner it runs.
-CASES = "scripts/tuner_cases.py"
-MODEL = ("scripts/evaluate-tuner.py", CASES, "crates/syq-tune/src/sim/batches.rs",
-         "crates/syq-tune/src/sim/batches/driver.rs")
+# What the simulator consists of, besides the tuner it runs. The guest repeats
+# the rules in these files as they are in this checkout.
+MODEL = ("scripts/evaluate-tuner.py", "scripts/tuner_cases.py",
+         *(f"crates/syq-tune/src/sim/{part}.rs" for part in ("batches", "batches/driver", "rng")))
 # What a case can only tell a model of syq.
 MODEL_ONLY = {"ssh", "scan_us", "scan_gap_us", "setup_us"}
 # What the simulator charges every case for syq's own work. The real program
@@ -34,8 +34,9 @@ MODEL_ONLY = {"ssh", "scan_us", "scan_gap_us", "setup_us"}
 OWN = tuner_cases.simulated({})
 SMALL, SETUP = 500, 250_000
 # Cases that belong with the known situations: remembered counts that no longer
-# fit, a slow destination, and capacity that opens up or stops late.
-KNOWN = ("stale-high", "stale-low", "backpressure", "random-4375", "random-4617", "random-5015")
+# fit, a slow destination, and capacity that opens up or stops late. None is
+# from the suite that `tuner_cases` holds out for independent checks.
+KNOWN = ("stale-high", "stale-low", "both-slow", "random-4375", "random-4617", "random-5015")
 
 
 class Simulated(NamedTuple):
@@ -148,12 +149,8 @@ def words(spec):
     def ms(name):
         return f"{number(costs[name] / 1000)} ms"
     if "read_us" in costs:
-        reading = f"Reading one takes {ms('read_us')}{vary}"
-        if "read_slots" in costs:
-            reading += f", with {costs['read_slots']} at once"
-            if "contention_pct" in costs:
-                reading += f" and {costs['contention_pct']}% more for as many again that wait"
-        text.append(reading)
+        text.append(f"Reading one takes {ms('read_us')}{vary}"
+                    + (f", with {costs['read_slots']} at once" if "read_slots" in costs else ""))
     if "straggler_every" in costs:
         text.append(f"1 in {costs['straggler_every']} takes {ms('straggler_us')} longer")
     if "read_bps" in costs:
@@ -161,6 +158,8 @@ def words(spec):
     if costs.get("change"):
         text.append(f"After {number(costs['change'][0] / 1e6)} s it reads "
                     f"{costs['change'][1]} at once")
+    if "contention_pct" in costs and ("read_slots" in costs or costs.get("change")):
+        text.append(f"When as many again wait, each takes {costs['contention_pct']}% longer")
     if costs.get("stalls"):
         stalls = [f"for {number((until - at) / 1e6)} s after {number(at / 1e6)} s"
                   for at, until in costs["stalls"]]
@@ -196,22 +195,20 @@ def known():
 
 
 def scout(builds, count, first=1, rounds=3):
-    """Simulate random cases for two builds. Pairs of the base's and the new
-    build's times by case, one for each round. Raises ToolError when that would
-    say nothing about the change."""
+    """What the new build changes in random cases, by name, as `judge.compare`
+    has it. Raises ToolError when that would say nothing."""
     for build in builds:
         if build.commit is None:
             raise ToolError(f"it is part of syq's sources, and {build.name} is a program")
-    commits = [build.commit for build in builds]
-    if machine.git("diff", "--name-only", *commits, "--", *MODEL):
-        raise ToolError("it is itself not the same in both builds")
-    if machine.git("diff", "--name-only", commits[0], "--", CASES):
-        raise ToolError("its cases are not the ones that this checkout has under the same names")
+        if machine.git("diff", "--name-only", build.commit, "--", *MODEL):
+            raise ToolError(f"the one that comes with {build.name} is not this checkout's")
     base, new = (simulate(build, count, first, rounds) for build in builds)
     if base == new:
         raise ToolError("it sees no difference at all between these builds")
-    return {name: [(before, new[name][seed]) for seed, before in base[name].items()]
-            for name in base}
+
+    def results(times):
+        return [{"elapsed_s": times[seed]} for seed in sorted(times)]
+    return {PREFIX + name: judge.compare(results(base[name]), results(new[name])) for name in base}
 
 
 def simulate(build, count, first, rounds):
@@ -221,12 +218,9 @@ def simulate(build, count, first, rounds):
         return json.loads(kept.read_text(encoding="utf-8"))
     with machine.checkout(build.commit, "quick") as tree, \
             tempfile.TemporaryDirectory(dir=machine.WORK) as scratch:
-        script = tree / "scripts/evaluate-tuner.py"
-        if not script.exists():
-            raise ToolError(f"{build.name} does not have it yet")
         machine.say(f"Simulating {count} situations with {build.name}")
         process = subprocess.Popen(
-            ["nice", sys.executable, str(script), "simulate", str(Path(scratch) / "out"),
+            ["nice", sys.executable, str(tree / MODEL[0]), "simulate", str(Path(scratch) / "out"),
              "--suite", "random", "--samples", str(count), "--seed", str(first),
              "--rounds", str(rounds), "--workers", "32"],
             env=os.environ | {"CARGO_TARGET_DIR": str(machine.WORK / "cargo-simulator")},
@@ -247,22 +241,6 @@ def simulate(build, count, first, rounds):
                     times[row["case"]][str(row["seed"])] = row["metrics"]["elapsed_us"] / 1e6
     machine.keep(times, kept)
     return times
-
-
-def ratios(times):
-    """The typical ratio of each case, by its name here."""
-    return {PREFIX + name: judge.typical([new / base for base, new in pairs])
-            for name, pairs in times.items()}
-
-
-def suspects(times):
-    """The cases that got noticeably slower, worst first."""
-    found = ratios(times)
-    more = {PREFIX + name: judge.typical([new for _, new in pairs])
-            - judge.typical([base for base, _ in pairs]) for name, pairs in times.items()}
-    return sorted((name for name, ratio in found.items()
-                   if ratio > 1 + judge.RELATIVE and more[name] > judge.SECONDS),
-                  key=lambda name: -found[name])
 
 
 def different(cases):

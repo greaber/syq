@@ -627,6 +627,12 @@ def repair(dials):
                                  ("link_mb_s", long)):
                 if s.get(dial):
                     s[dial] = tidy(s[dial] * faster)
+    if s.get("earlier"):
+        # So do the copies before it have to be, which differ in what is said.
+        then = repair({dial: value for dial, value in (s | before(s)).items() if dial != "earlier"})
+        now, then = CALM | s, CALM | then
+        s["earlier"] = {"copies": s["earlier"]["copies"]} | {
+            dial: then[dial] for dial in EARLIER if then[dial] != now[dial]}
     return s
 
 
