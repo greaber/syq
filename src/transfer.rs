@@ -4972,11 +4972,11 @@ fn run_transfer(
     // A missing single-file target may still have a resumable sidecar. Bound
     // its initial SSH workers speculatively, then restore concurrency if the
     // worker discovers a basis with potentially disjoint changed ranges.
-    let mut fresh_destination = dst_root_entry.is_none()
-        || (dst_entry_is_dir
-            && initial_destination_filesystem
-                .as_ref()
-                .is_some_and(|info| info.empty == Some(true)));
+    let destination_empty = initial_destination_filesystem
+        .as_ref()
+        .and_then(|info| info.empty);
+    let mut fresh_destination =
+        dst_root_entry.is_none() || (dst_entry_is_dir && destination_empty == Some(true));
     let destination_filesystem = initial_destination_filesystem
         .as_ref()
         .and_then(|info| info.filesystem.clone());
@@ -5547,6 +5547,14 @@ fn run_transfer(
             let (estimate, local_room) =
                 local_capacity.unwrap_or_else(crate::resources::Capacity::local);
             let resources = endpoints.combine(estimate);
+            // Keep the delayed SSH scheduler fixtures independent of the
+            // test runner's transient memory and task headroom.
+            #[cfg(debug_assertions)]
+            let resources = if std::env::var_os("SYQ_TEST_FULL_SSH_CAPACITY").is_some() {
+                crate::resources::Capacity::default()
+            } else {
+                resources
+            };
             let mut workers = resources.workers();
             if !opts.block_explicit && opts.tuning == Default::default() {
                 let _ = opts.capacity.set(resources);
@@ -6506,6 +6514,8 @@ fn run_transfer(
                             && (!opts.hardlinks || job.entry.nlink <= 1)
                         {
                             let may_resume_upload = may_lend_control
+                                && dst_entry_is_dir
+                                && destination_empty == Some(false)
                                 && !destination_results
                                 && !destination_path_prepared
                                 && opts.source_removals.is_none()

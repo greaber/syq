@@ -2365,27 +2365,49 @@ fn short_ssh_updates_start_at_most_one_worker_per_file_on_delayed_links() {
     ] {
         let t = Tmp::new();
         let ssh = fake_ssh(&t);
-        let contents = prng(4096, 9583);
+        let contents = prng(64 << 10, 9583);
         for i in 0..files {
             write(&t.path(&format!("src/file-{i}")), &contents);
         }
-        write(&t.path("dst/file-0"), b"replace");
+        write(&t.path("dst/file-0"), &vec![0; contents.len()]);
+        set_mtime(&t.path("dst/file-0"), 1);
         let (src, dst) = if pull { ("fake:", "") } else { ("", "fake:") };
         let history = t.path("history.sqlite");
-        let out = delayed_upload_command(&t, &ssh)
+        // Hold one comparison until even the last worker has connected.
+        // Otherwise an unused login can be cancelled before it is logged.
+        let release = t.path("release");
+        let mut child = delayed_upload_command(&t, &ssh)
             .arg(format!("{src}{}/", t.s("src")))
             .arg(format!("{dst}{}/", t.s("dst")))
             .env("SYQ_TEST_SSH_SETUP_MS", ms)
+            .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
+            .env("SYQ_TEST_SMALL_HASHED_READY_FILE", t.path("hashed"))
+            .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &release)
             .env("SYQ_TUNING_CACHE", t.path("tuning.json"))
             .env("SYQ_TUNING_HISTORY", &history)
-            .run()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
             .unwrap();
+        wait_for(
+            "the short update workers",
+            std::time::Duration::from_secs(30),
+            || {
+                child.try_wait().unwrap().is_some()
+                    || fs::read_to_string(t.path("events")).is_ok_and(|s| {
+                        (0..workers).all(|id| s.contains(&format!("connected {id} 0")))
+                    })
+            },
+        );
+        release_confinement_barrier(&release);
+        let out = child.wait_with_output().unwrap();
         assert_output_ok(&out);
-        // A short transfer can cancel surplus logins before they connect.
-        assert_eq!(started_workers(&history).0, workers, "{out:?}");
+        assert!(t.path("hashed").exists());
+        assert_eq!(started_workers(&history).0, workers as i64, "{out:?}");
+        let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+        assert_eq!(log.contains("ControlPath=none"), workers != files, "{log}");
         if workers == files {
-            let log = fs::read_to_string(t.path("ssh.log")).unwrap();
-            assert!(!log.contains("ControlPath=none"), "{log}");
+            assert_eq!(log.matches("ControlMaster=no -S").count(), workers, "{log}");
         }
         for i in 0..files {
             assert_eq!(read(&t.path(&format!("dst/file-{i}"))), contents);
@@ -2408,6 +2430,7 @@ fn delayed_ssh_resume_in_an_existing_directory_preserves_both_ranges() {
     let out = delayed_upload_command(&t, &ssh)
         .arg(t.path("src/file"))
         .arg(format!("fake:{}/", t.s("dst")))
+        .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
         .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", t.path("waiting"))
         .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", t.path("dst/file"))
         .run()
