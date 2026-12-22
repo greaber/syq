@@ -885,7 +885,7 @@ impl Engine {
             .await;
             match result {
                 Ok(()) => {
-                    following.finished();
+                    following.succeeded();
                     self.tuning.reads.completed(
                         attempt_length,
                         waited,

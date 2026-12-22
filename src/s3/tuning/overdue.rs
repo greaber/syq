@@ -8,9 +8,9 @@
 //! connection and with one request fewer in flight.
 //!
 //! A download goes on from about where it was. An upload has to start over, so
-//! what uploads send twice is kept to an eighth of what the copy has sent. One
-//! whose body the connection has taken is left alone, however long the answer
-//! takes: the service may have stored it.
+//! it only does if it was slow all along, and what uploads send twice is kept to
+//! an eighth of what the copy has sent. One whose body the connection has taken
+//! is left alone, however long the answer takes: the service may have stored it.
 use super::{Budget, ControlSamples, InLine, Permit, Status};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_runtime_api::box_error::BoxError;
@@ -50,9 +50,9 @@ const STEPS: f64 = (4 << 20) as f64;
 /// A request goes again if it would take this much longer than the rest of the
 /// copy, and than the next attempt at it would.
 const OUTLASTS: f64 = 1.5;
-const FASTER: f64 = 1.3;
+const FASTER: f64 = 1.5;
 /// How much longer a request's speed has to show each time it goes again.
-const LONGER: i32 = 4;
+const LONGER: i32 = 2;
 /// What uploads may send twice, as a share of what has been sent.
 const TWICE: u64 = 8;
 /// Requests in flight below which those that go again do not lower the limit.
@@ -64,11 +64,11 @@ pub(super) struct Overdue {
     moving: Vec<Arc<Moving>>,
     /// Whether a task looks at them.
     watched: bool,
-    /// Bytes of finished requests, and those that uploads sent in vain.
-    finished: u64,
-    vain: u64,
-    /// The speeds of the last long requests to finish.
+    /// The bytes of those that have finished, and the speeds of the last.
+    done: u64,
     speeds: VecDeque<f64>,
+    /// The bytes that uploads sent in vain.
+    vain: u64,
     /// What all requests together had moved of late, by the seconds since
     /// `began`.
     began: Option<Instant>,
@@ -216,7 +216,12 @@ impl Moving {
             pace.rate
         };
         let end = pace.left / rate;
-        let speed = (moved.bytes - then.bytes) as f64 / (took - then.took);
+        let mut speed = (moved.bytes - then.bytes) as f64 / (took - then.took);
+        if self.upload {
+            // One that was fast before waits for the path, more likely than for
+            // its connection, and has much to lose.
+            speed = speed.max(moved.bytes as f64 / took);
+        }
         let left = rest as f64 / speed.max(1.0);
         (left > OUTLASTS * end + RAMP * pace.round && left > FASTER * next + 0.05).then_some(left)
     }
@@ -234,7 +239,7 @@ impl Overdue {
     /// `moving` has finished, at `speed`.
     fn finish(&mut self, moving: &Arc<Moving>, speed: f64) {
         self.remove(moving);
-        self.finished += moving.size;
+        self.done += moving.size;
         if self.speeds.len() == 32 {
             self.speeds.pop_front();
         }
@@ -250,9 +255,9 @@ impl Overdue {
         let began = *self.began.get_or_insert(now);
         let now = now.saturating_duration_since(began).as_secs_f64();
         let flight = self.moving.len();
-        let (mut sent, mut total) = (0, self.finished);
+        let (mut flying, mut total) = (0, self.done);
         for moving in &self.moving {
-            sent += moving.size;
+            flying += moving.size;
             total += moving.done + moving.progress().bytes;
         }
         let least = LEAST.max(LEAST_ROUNDS * round);
@@ -260,7 +265,7 @@ impl Overdue {
         // The last few requests do not fill the path, least of all those that
         // are overdue. What is left may include files that will be skipped.
         self.busiest = self.busiest.max(flight);
-        let busy = full && left > sent || 2 * flight >= self.busiest;
+        let busy = full && left > flying || 2 * flight >= self.busiest;
         let mark = Mark {
             took: now,
             bytes: total,
@@ -281,14 +286,14 @@ impl Overdue {
             // Nothing is known yet. Follow each request all the same.
             self.share = f64::INFINITY;
         }
-        let usual = if self.speeds.len() < 4 {
-            self.share
-        } else {
-            let mut speeds: Vec<f64> = self.speeds.iter().copied().collect();
-            speeds.sort_unstable_by(f64::total_cmp);
-            speeds[speeds.len() / 2]
+        let mut speeds: Vec<f64> = self.speeds.iter().copied().collect();
+        speeds.sort_unstable_by(f64::total_cmp);
+        let usual = match speeds.get(speeds.len() / 2) {
+            // Those that finished before a slowdown were faster than any is now.
+            Some(median) if speeds.len() >= 4 => median.min(self.share),
+            _ => self.share,
         };
-        let left = left.saturating_sub(total - self.finished) as f64;
+        let left = left.saturating_sub(total - self.done) as f64;
         self.end = if self.rate > 0.0 {
             left / self.rate
         } else {
@@ -328,7 +333,7 @@ impl Overdue {
         }
         if moving.upload {
             let vain = self.vain + progress.bytes;
-            if vain > self.finished / TWICE {
+            if vain > self.done / TWICE {
                 return false;
             }
             self.vain = vain;
@@ -433,10 +438,13 @@ impl Permit {
                 biased;
                 () = attempt.overdue() => {}
                 result = send(attempt.report()) => {
-                    if matches!(result, Ok(Ok(_))) {
-                        attempt.finished();
+                    // If it is overdue, its body has just ended in an error.
+                    if !attempt.is_overdue() {
+                        if matches!(result, Ok(Ok(_))) {
+                            attempt.succeeded();
+                        }
+                        return result;
                     }
-                    return result;
                 }
             }
             drop(attempt);
@@ -538,8 +546,7 @@ impl Attempt {
         let followed = self.0.as_ref();
         followed.is_some_and(|followed| followed.moving.progress().again)
     }
-    /// The attempt succeeded.
-    pub fn finished(self) {
+    pub fn succeeded(self) {
         let Some(Followed { budget, moving }) = &self.0 else {
             return;
         };
