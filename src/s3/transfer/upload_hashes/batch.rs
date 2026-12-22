@@ -63,9 +63,7 @@ pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_
     // fstatfs itself can cost a server round trip on a network mount.
     let id = syq_rooted::btrfs::fdinfo_mount_id(file)?;
     let mounts = BufReader::new(File::open("/proc/self/mountinfo").ok()?);
-    if !local_mount(mounts, id) {
-        return None;
-    }
+    let mount = local_mount(mounts, id)?;
     let probe = can_probe();
     if probe && cached(file, size) {
         return Some(Plan::cached(engine));
@@ -73,7 +71,7 @@ pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_
     // A guest can see a network volume as a PCIe device. Decline this
     // optimization when CPUID reports a hypervisor. As with the queue
     // attributes below, this is a performance hint, not a guarantee.
-    if std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0 {
+    if mount == LocalMount::CacheOnly || std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0 {
         return None;
     }
     let dev = file.metadata().ok()?.dev();
@@ -98,8 +96,15 @@ fn nonrotational(disk: &Path) -> bool {
 }
 
 fn pcie_nvme(disk: &Path) -> bool {
-    std::fs::read_link(disk.join("device/subsystem")).is_ok_and(|path| path.ends_with("nvme"))
-        && std::fs::read(disk.join("device/transport")).is_ok_and(|value| value == b"pcie\n")
+    let controller = disk.join("device");
+    // Read ordinary attributes without introducing readlink on filtered
+    // uploads. Even bare-metal hosts can expose EBS as a PCIe namespace.
+    controller.join("subsysnqn").is_file()
+        && std::fs::read(controller.join("transport")).is_ok_and(|value| value == b"pcie\n")
+        && std::fs::read(controller.join("model")).is_ok_and(|value| {
+            let model = value.trim_ascii();
+            !model.is_empty() && model != b"Amazon Elastic Block Store"
+        })
 }
 
 // Network block devices can report a nonrotational queue too. Accept only
@@ -142,20 +147,39 @@ fn unfiltered(status: &[u8]) -> bool {
         .any(|line| line == b"Seccomp:\t0")
 }
 
-fn local_mount(mounts: impl BufRead, id: u64) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum LocalMount {
+    Block,
+    CacheOnly,
+}
+
+fn local_mount(mounts: impl BufRead, id: u64) -> Option<LocalMount> {
     let want = id.to_string();
     for line in mounts.split(b'\n') {
-        let Ok(line) = line else { return false };
+        let line = line.ok()?;
         let mut fields = line.split(|b| *b == b' ');
         if fields.next() == Some(want.as_bytes()) {
-            return fields.any(|f| f == b"-")
-                && matches!(
-                    fields.next(),
-                    Some(b"ext2" | b"ext3" | b"ext4" | b"xfs" | b"tmpfs")
-                );
+            fields.find(|f| *f == b"-")?;
+            return match fields.next()? {
+                b"ext2" | b"ext3" | b"ext4" => Some(LocalMount::Block),
+                b"tmpfs" => Some(LocalMount::CacheOnly),
+                b"xfs" => {
+                    // Realtime files may live on a different device.
+                    let options = fields.nth(1)?;
+                    if options
+                        .split(|b| *b == b',')
+                        .any(|o| o.starts_with(b"rtdev="))
+                    {
+                        Some(LocalMount::CacheOnly)
+                    } else {
+                        Some(LocalMount::Block)
+                    }
+                }
+                _ => None,
+            };
         }
     }
-    false
+    None
 }
 
 fn cached(file: &File, size: u64) -> bool {
@@ -366,9 +390,19 @@ mod tests {
         let mounts =
             &b"12 1 0:1 / / rw - nfs4 host:/ rw\n13 1 8:3 / /src rw shared:3 - xfs /dev/disk rw\n"
                 [..];
-        assert!(!local_mount(mounts, 12));
-        assert!(local_mount(mounts, 13));
-        assert!(!local_mount(mounts, 14));
+        assert_eq!(local_mount(mounts, 12), None);
+        assert_eq!(local_mount(mounts, 13), Some(LocalMount::Block));
+        assert_eq!(local_mount(mounts, 14), None);
+    }
+
+    #[test]
+    fn xfs_with_separate_realtime_storage_only_batches_cached_files() {
+        let mounts = &b"5 1 8:3 / / rw - xfs /dev/disk rw,rtdev=/dev/other,attr2\n\
+                        6 1 8:4 / /rtdev=foo rw - xfs /dev/disk rw,attr2\n\
+                        7 1 0:7 / /ram rw - tmpfs tmpfs rw\n"[..];
+        assert_eq!(local_mount(mounts, 5), Some(LocalMount::CacheOnly));
+        assert_eq!(local_mount(mounts, 6), Some(LocalMount::Block));
+        assert_eq!(local_mount(mounts, 7), Some(LocalMount::CacheOnly));
     }
 
     #[test]
@@ -383,7 +417,9 @@ mod tests {
         let device = tmp.path().join("device");
         std::os::unix::fs::symlink(&partition, &device).unwrap();
         fs::create_dir(disk.join("device")).unwrap();
-        std::os::unix::fs::symlink("../../class/nvme", disk.join("device/subsystem")).unwrap();
+        fs::write(disk.join("device/subsysnqn"), "test").unwrap();
+        let model = disk.join("device/model");
+        fs::write(&model, "test disk\n").unwrap();
         let transport = disk.join("device/transport");
         fs::write(&transport, b"pcie\n").unwrap();
         assert!(!allows_scattered_reads(&disk));
@@ -397,6 +433,11 @@ mod tests {
             assert!(!allows_scattered_reads(&device));
         }
         fs::write(&transport, "pcie\n").unwrap();
+        for value in ["", "Amazon Elastic Block Store       \n"] {
+            fs::write(&model, value).unwrap();
+            assert!(!allows_scattered_reads(&device));
+        }
+        fs::write(&model, "test disk\n").unwrap();
         for value in ["1\n", "", "00\n", "?\n"] {
             fs::write(queue.join("rotational"), value).unwrap();
             assert!(!allows_scattered_reads(&disk));
@@ -426,7 +467,8 @@ mod tests {
         for name in ["nvme0n1", "nvme1n1"] {
             let drive = make(name);
             fs::create_dir(drive.join("device")).unwrap();
-            symlink("../../class/nvme", drive.join("device/subsystem")).unwrap();
+            fs::write(drive.join("device/subsysnqn"), "test").unwrap();
+            fs::write(drive.join("device/model"), "test disk\n").unwrap();
             fs::write(drive.join("device/transport"), b"pcie\n").unwrap();
             let part = drive.join("p1");
             fs::create_dir(&part).unwrap();
