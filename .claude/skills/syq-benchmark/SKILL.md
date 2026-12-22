@@ -27,12 +27,13 @@ unfinished work and all measurement requirements across handoffs.
 
 ## Measurements
 
-Time copies only on a quiet machine, with one thread benchmarking on it at a
-time. Pinning CPUs does not isolate memory, disks or caches. Check the load
-before and during a run, and record it with the results. On a busy machine,
-use counts, functional tests or virtual-time simulations instead, and confirm
-on quiet hardware any timing that a merge depends on. Renting hardware needs
-the user's spending approval.
+Run timed benchmarks only on quiet hosts, including any remote peer you
+control, and only one benchmark job per host at a time. Pinning CPUs does not
+isolate memory, caches, disks or network. Check for competing CPU and I/O load
+before and after each run, and during long ones, and record it with the
+results. On a busy host, use counts, functional tests or virtual-time
+simulations instead, and confirm on quiet hosts any timing or CPU result that
+a merge depends on. Renting hardware needs the user's spending approval.
 
 Choose benchmark duration to suit the behavior being measured; there is no
 fixed minimum. Short tests can measure startup or small operations, but do not
