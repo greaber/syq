@@ -358,10 +358,10 @@ struct PreparedMultipart {
 /// what is sent meanwhile.
 const PART_CHECKS: usize = 16;
 
-/// Whether storage is slow that takes this long for a chunk, or for what a
-/// failed request waited for. A request brings nothing while it waits, and
-/// services close such connections, some of them after 20 seconds. So a part
-/// from slow storage is read before its request is opened.
+/// Whether a read, or a whole attempt to send a part, took so long that the
+/// storage may be slow. A request brings nothing while it waits for storage,
+/// and services close silent connections, some of them after 20 seconds. So a
+/// part from slow storage is read before its request is opened.
 fn slow(took: Duration) -> bool {
     // Tests have no slow storage.
     #[cfg(debug_assertions)]
@@ -2411,7 +2411,8 @@ impl Engine {
                             .send(
                                 content_md5(payload, offset, length, self.go_on(Some(failed))),
                                 |content_md5| async move {
-                                    self.check_cancelled()?;
+                                    // Another part may have failed since the last attempt.
+                                    self.go_on(Some(failed))()?;
                                     if read_first.load(Relaxed) {
                                         self.read_part_ahead(payload, (offset, length), failed)
                                             .await?;
@@ -5704,9 +5705,11 @@ mod tests {
         let error = "another part of this S3 upload failed";
         assert_eq!(waiting.await.unwrap_err().to_string(), error);
         assert_eq!(wait().await.unwrap_err().to_string(), error);
-        // That comes before work that is done as well.
-        let done = engine.unless_failed(&failed, std::future::ready(())).await;
-        assert_eq!(done.unwrap_err().to_string(), error);
+        // That always comes before work that is done as well.
+        for _ in 0..20 {
+            let done = engine.unless_failed(&failed, std::future::ready(())).await;
+            assert_eq!(done.unwrap_err().to_string(), error);
+        }
     }
 
     /// Its storage may be slow, so a file is not opened for an upload that has
