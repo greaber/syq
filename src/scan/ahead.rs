@@ -456,6 +456,8 @@ struct State {
     wanted: BTreeSet<ByPlace>,
     /// Those of them that the walk takes next, whatever else is held.
     soon: VecDeque<Arc<Directory>>,
+    /// Those of which the walk says later when to read what is in them.
+    waiting: Vec<Arc<Directory>>,
     /// Shares of the names in directories already opened.
     shares: VecDeque<(Arc<Open>, Range<usize>)>,
     /// Directories the walk has not taken, `None` while they are read.
@@ -601,6 +603,7 @@ impl Reader {
                 extent,
                 wanted: BTreeSet::new(),
                 soon: VecDeque::new(),
+                waiting: Vec::new(),
                 shares: VecDeque::new(),
                 read: BTreeMap::new(),
                 held: 0,
@@ -653,12 +656,15 @@ impl Reader {
 
     /// Say what a scan takes next, since it takes the parts of a large
     /// directory in an order of its own. Threads read `soon` before all else
-    /// and whatever is held, and `later` if there is room.
-    pub fn expect(&self, soon: Vec<Arc<Directory>>, later: Vec<Arc<Directory>>) {
+    /// and whatever is held, and `later` if there is room. If what is in these
+    /// `waits`, the scan names that as well when it comes to it.
+    pub fn expect(&self, soon: Vec<Arc<Directory>>, later: Vec<Arc<Directory>>, waits: bool) {
         let mut state = self.ahead.lock();
         if state.most_threads == 0 {
             return;
         }
+        let waiting = soon.iter().chain(&later).filter(|_| waits);
+        state.waiting = waiting.cloned().collect();
         let unread = |state: &State, directory: &Directory| {
             let place = directory.place.as_slice();
             !state.read.contains_key(place)
@@ -1078,7 +1084,9 @@ impl Ahead {
             Done::Contents(directory, contents, below) => {
                 arrived = state.awaits(&directory);
                 state.keep(&directory, contents);
-                state.want(below.directories);
+                if !state.waiting.iter().any(|w| w.place == directory.place) {
+                    state.want(below.directories);
+                }
                 _closing = below.parent.and_then(|parent| state.keep_open(parent));
             }
             Done::Open(open, shares) => {
@@ -1631,7 +1639,11 @@ mod tests {
             Batching::Remote,
             Batching::Normal,
         ] {
-            let mut reader = Reader::for_scan(reading(directory.path()), batches, PART);
+            let part = match batches {
+                Batching::Minimal => super::super::SMALL_BATCH,
+                _ => PART,
+            };
+            let mut reader = Reader::for_scan(reading(directory.path()), batches, part);
             let mut wide = Wide {
                 directory: reader.start_at(""),
                 listing: None,
@@ -1776,20 +1788,24 @@ mod tests {
         let start = reader.start_at("");
         let directories = below(reader.entries(&start));
         assert_eq!(directories.len(), count);
+        // For what takes no time, it would not wake a thread.
+        let wakes = || reader.ahead.job_pace.store(1 << 40, Relaxed);
+        wakes();
+        reader.expect(Vec::new(), Vec::new(), false);
         let mut state = once_idle(&reader);
         // They stop at the most, or found it reached while the start was
         // there as well.
         let most = HELD + 16 * threads;
-        assert!(state.held <= most && state.held + count >= HELD);
+        assert!(state.held <= most && state.held + count + 1 >= HELD);
         assert!(!state.wanted.is_empty());
         let before = state.read.len();
         // The walk can still ask for what it takes next when there is no room.
         let asked = state.wanted.first().unwrap().0.clone();
         let held = std::mem::replace(&mut state.extent.held, 0);
         drop(state);
-        // For what takes no time, it would not wake a thread.
-        reader.ahead.job_pace.store(1 << 40, Relaxed);
-        reader.expect(vec![directories[0].clone(), asked.clone()], Vec::new());
+        wakes();
+        let soon = vec![directories[0].clone(), asked.clone()];
+        reader.expect(soon, Vec::new(), false);
         let mut state = once_idle(&reader);
         assert!(state.read.contains_key(asked.place.as_slice()) && state.soon.is_empty());
         assert_eq!(state.read.len(), before + 1);
@@ -2064,6 +2080,76 @@ mod tests {
         }
     }
 
+    /// A scan of large directories that waits each time it has sent `part`
+    /// entries, until they are taken.
+    struct HeldScan {
+        ahead: Arc<Ahead>,
+        part: usize,
+        rx: std::sync::mpsc::Receiver<super::super::ScanChunk>,
+        taken: usize,
+    }
+
+    impl HeldScan {
+        fn start(root: &Path, part: usize, held: usize) -> Self {
+            let reading = reading(root);
+            let seen = RelativePath::new(b"").and_then(|path| reading.root.metadata(&path));
+            let mut reader = Reader::for_scan(reading, Batching::Normal, part);
+            reader.patience = Duration::ZERO;
+            reader.ahead.job_pace.store(1 << 40, Relaxed);
+            reader.ahead.lock().extent.held = held;
+            let ahead = reader.ahead.clone();
+            let scan = super::super::Scan {
+                reader,
+                batches: Batching::Normal,
+                together: 8,
+                starts: vec![(Vec::new(), seen.unwrap())],
+            };
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            std::thread::spawn(move || {
+                // It stops when the test does.
+                let mut events = super::super::Events {
+                    tx,
+                    chunk: Vec::new(),
+                    size: part,
+                };
+                let _ = scan.walk(&mut events, &mut 0);
+            });
+            Self {
+                ahead,
+                part,
+                rx,
+                taken: 0,
+            }
+        }
+
+        /// Once so many `parts` have been taken in all and the scan waits
+        /// again, threads come to have read directories so that `enough`.
+        fn once_read(&mut self, parts: usize, enough: impl Fn(&[String]) -> bool) {
+            while self.taken < parts {
+                assert_eq!(self.rx.recv().unwrap().len(), self.part);
+                self.taken += 1;
+            }
+            let started = Instant::now();
+            loop {
+                let mut state = self.ahead.lock();
+                let read = state.read.iter().filter(|(_, contents)| contents.is_some());
+                let path = |place: &ByPlace| self.ahead.reading.path(&place.0);
+                let read = read.map(|(place, _)| String::from_utf8(path(place)).unwrap());
+                let read: Vec<_> = read.collect();
+                // For what takes no time, the scan may not wake a thread.
+                let room = state.room();
+                let called = state.call(room);
+                drop(state);
+                self.ahead.notify(called);
+                if enough(&read) {
+                    return;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20), "{read:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     /// Threads read what a scan says it takes next, and what is in a large
     /// directory only then.
     #[test]
@@ -2076,63 +2162,44 @@ mod tests {
                 fs::create_dir_all(directory.path().join(path)).unwrap();
             }
         }
-        let reading = reading(directory.path());
-        let seen = reading.root.metadata(&RelativePath::new(b"").unwrap());
-        let mut reader = Reader::for_scan(reading, Batching::Normal, part);
-        reader.patience = Duration::ZERO;
-        reader.ahead.job_pace.store(1 << 40, Relaxed);
-        let ahead = reader.ahead.clone();
-        let scan = super::super::Scan {
-            reader,
-            batches: Batching::Normal,
-            together: 8,
-            starts: vec![(Vec::new(), seen.unwrap())],
-        };
-        // The scan waits until each hundred of its entries has been taken.
-        let (tx, rx) = std::sync::mpsc::sync_channel(0);
-        let walk = std::thread::spawn(move || {
-            let mut events = super::super::Events {
-                tx,
-                chunk: Vec::new(),
-                size: part,
-            };
-            assert!(scan.walk(&mut events, &mut 0).is_ok());
-        });
-        let mut taken = 0;
-        let mut once_read = |chunks: usize, enough: &dyn Fn(Vec<String>) -> bool| {
-            while taken < chunks {
-                assert_eq!(rx.recv().unwrap().len(), part);
-                taken += 1;
-            }
-            let started = Instant::now();
-            loop {
-                let state = ahead.lock();
-                let read = state.read.iter().filter(|(_, contents)| contents.is_some());
-                let read = read.map(|(ByPlace(directory), _)| ahead.reading.path(directory));
-                let read: Vec<_> = read.map(|path| String::from_utf8(path).unwrap()).collect();
-                drop(state);
-                if enough(read.clone()) {
-                    break;
-                }
-                assert!(started.elapsed() < Duration::from_secs(20), "{read:?}");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
+        let mut scan = HeldScan::start(directory.path(), part, HELD);
         // The scan sends the first part of "a".
-        once_read(0, &|read| read == ["b"]);
+        scan.once_read(0, |read| read == ["b"]);
         // It sends the second, and takes that of "b" and six directories next.
-        let mut next = Vec::new();
-        for index in 0..6 {
-            next.extend([format!("a/{index:03}"), format!("a/{index:03}/in")]);
-        }
-        next.push("b".into());
-        once_read(2, &|read| read == next);
+        // What is in those comes after all parts.
+        let next = ["a/000", "a/001", "a/002", "a/003", "a/004", "a/005", "b"];
+        scan.once_read(2, |read| read == next);
         // It is done with the names and takes one directory after another.
         // They read those of the second parts, which come before the others.
-        let first = |path: &String| path.contains("/0") && !path.ends_with("/in");
-        once_read(4, &|read| read.len() > part && !read.iter().any(first));
-        drop(rx);
-        walk.join().unwrap_err();
+        let first = |path: &String| path.contains("/0");
+        scan.once_read(4, |read| read.len() > part && !read.iter().any(first));
+    }
+
+    /// A scan that goes from one part of a large directory to the one before
+    /// first enters what is in the last directories of the part. It comes to
+    /// what is in those it took along with a part after all parts.
+    #[test]
+    fn what_is_in_a_part_comes_before_the_part_before() {
+        let directory = crate::test_support::tempdir().unwrap();
+        let part = 100;
+        let create = |path: String| fs::create_dir_all(directory.path().join(path)).unwrap();
+        (0..part + 3).for_each(|index| create(format!("{index:03}")));
+        for index in 0..60 {
+            create(format!("000/{index:02}/in"));
+            create(format!("102/{index:02}/in"));
+        }
+        let mut scan = HeldScan::start(directory.path(), part, part / 2);
+        let many = |read: &[String], parent: &str| {
+            let read = read.iter().filter(|path| path.starts_with(parent));
+            read.count() > 16
+        };
+        // The scan sends the names in "102", the last one. Threads read what
+        // is in it, and not the rest of the first part.
+        scan.once_read(1, |read| {
+            many(read, "102/") && !read.contains(&"012".into())
+        });
+        // It is done with that and has come to what is in "000".
+        scan.once_read(2, |read| many(read, "000/"));
     }
 
     /// A scan takes the last part of a large directory first once it is done
@@ -2176,6 +2243,7 @@ mod tests {
             reader.expect(
                 vec![last.clone(), first.clone(), found[6].clone()],
                 vec![other.clone(), found[6].clone()],
+                false,
             );
             let mut state = reader.ahead.lock();
             assert!(!state.wanted.contains(found[6].place.as_slice()));
@@ -2202,7 +2270,7 @@ mod tests {
         let mut reader = reader(reading(directory.path()), 2, Duration::MAX);
         let start = reader.start_at("");
         let found = below(reader.entries(&start));
-        reader.expect(found.clone(), Vec::new());
+        reader.expect(found.clone(), Vec::new(), false);
         assert_eq!(reader.ahead.lock().soon.len(), 2);
         assert!(reader.entries(&found[0]).is_empty());
         let mut state = reader.ahead.lock();

@@ -383,13 +383,14 @@ impl Scan {
                 }
             }
             // Until the rest of a large directory is done, more of what is in
-            // it comes first.
+            // it comes first. Threads go by name, so they would also read what
+            // an earlier part holds before what is in the last of these.
+            let rest_first = soon.len() < next.len();
+            let one_part = soon.windows(2).all(|pair| pair[0].precedes(&pair[1]));
             let unknown = |work: &Work| matches!(work, Work::Directory(_, false));
-            if soon.len() == next.len() && pending.iter().rev().take(NEAR).any(unknown) {
+            if !rest_first && one_part && pending.iter().rev().take(NEAR).any(unknown) {
                 let mut last = &soon[soon.len() - 1];
                 for work in pending.iter_mut().rev().take(FAR) {
-                    // Threads would read what an earlier part of a large
-                    // directory holds before the rest of this one.
                     let (directory, known) = match work {
                         Work::Directory(next, known) if last.precedes(next) => (&*next, known),
                         _ => break,
@@ -400,13 +401,12 @@ impl Scan {
                     last = directory;
                 }
             }
-            if self.batches == Batching::Normal {
-                reader.expect(soon, later);
-            } else {
+            if self.batches != Batching::Normal {
                 // Hold no more than there is room for.
                 soon.append(&mut later);
-                reader.expect(Vec::new(), soon);
+                std::mem::swap(&mut soon, &mut later);
             }
+            reader.expect(soon, later, rest_first);
             let (mut below, mut rest) = (Vec::new(), Vec::new());
             for work in next {
                 let (directory, mut contents, mut wide) = match work {
@@ -430,7 +430,7 @@ impl Scan {
                     }) => {
                         *ignored_count += ignored;
                         // Those in a part wait for their turn (`expect`).
-                        let known = wide.is_none();
+                        let known = wide.is_none() && !rest_first;
                         events.push_listed(entries, left_out, |directory| {
                             below.push(Work::Directory(directory, known));
                         })?;
