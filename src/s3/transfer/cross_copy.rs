@@ -1222,6 +1222,7 @@ impl Engine {
         self.check_cancelled()?;
         completed.sort_by_key(|part| part.part_number());
         let slot = self.tuning.requests.acquire().await;
+        self.check_cancelled()?;
         let complete = self
             .client
             .complete_multipart_upload()
@@ -1237,20 +1238,11 @@ impl Engine {
             .customize()
             .config_override(client::long_response_timeouts())
             .send();
-        // The SDK's retry waits outlast cancellation by the abort grace;
-        // stop at cancellation itself, so that the abort still fits in it.
-        let cancelled = self.cancel_wake.notified();
-        tokio::pin!(cancelled);
-        cancelled.as_mut().enable();
-        self.check_cancelled()?;
-        tokio::select! {
-            result = slot.run(complete) => result.map(drop).map_err(|error| Stopped {
-                transient: retryable(&error),
-                error: client::request_error("S3 CompleteMultipartUpload", error)
-                    .context("complete multipart upload"),
-            }),
-            () = cancelled => Err(anyhow::anyhow!("S3 copy cancelled").into()),
-        }
+        slot.run(complete).await.map(drop).map_err(|error| Stopped {
+            transient: retryable(&error),
+            error: client::request_error("S3 CompleteMultipartUpload", error)
+                .context("complete multipart upload"),
+        })
     }
 
     /// Write one part, then give up its room in memory.
@@ -1357,13 +1349,8 @@ impl Engine {
     /// holds them no longer.
     async fn abort_relay(&self, key: &str, upload_id: &str) -> bool {
         let slot = self.tuning.requests.acquire().await;
-        let abort = self
-            .client
-            .abort_multipart_upload()
-            .bucket(&self.options.bucket)
-            .key(key)
-            .upload_id(upload_id)
-            .send();
+        let abort =
+            crate::s3::cancel::abort_upload(&self.client, &self.options.bucket, key, upload_id);
         let Err(error) = slot.run(abort).await else {
             return true;
         };

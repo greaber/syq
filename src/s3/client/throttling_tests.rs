@@ -89,6 +89,15 @@ impl Drop for Late {
 
 /// A client for `service`, whose requests give their slots up when refused.
 pub(in crate::s3) fn client(service: impl HttpConnector + Clone + 'static) -> Client {
+    cancellable(service, Arc::default())
+}
+
+/// The same for requests that `cancellation` stops.
+pub(in crate::s3) fn cancellable(
+    service: impl HttpConnector + Clone + 'static,
+    cancellation: Arc<Cancellation>,
+) -> Client {
+    let transport = http_client_fn(move |_, _| SharedHttpConnector::new(service.clone()));
     Client::from_conf(
         aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
@@ -99,14 +108,11 @@ pub(in crate::s3) fn client(service: impl HttpConnector + Clone + 'static) -> Cl
             .retry_config(RetryConfig::standard().with_max_attempts(11))
             .retry_partition(crate::s3::retry::partition())
             .retry_classifier(Throttling)
-            .sleep_impl(aws_sdk_s3::config::SharedAsyncSleep::new(Sleep(Arc::<
-                Cancellation,
-            >::default(
-            ))))
+            .sleep_impl(aws_sdk_s3::config::SharedAsyncSleep::new(Sleep(
+                cancellation.clone(),
+            )))
             .interceptor(ObserveOutage(Arc::default()))
-            .http_client(http_client_fn(move |_, _| {
-                SharedHttpConnector::new(service.clone())
-            }))
+            .http_client(crate::s3::cancel::client(transport, cancellation))
             .build(),
     )
 }
