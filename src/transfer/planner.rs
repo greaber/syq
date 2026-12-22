@@ -1426,6 +1426,7 @@ impl Planner<'_> {
                         if current.subtrees.is_empty() {
                             continue;
                         }
+                        self.set_scan_batches(src);
                         let selected_paths: Vec<PathBytes> =
                             current.subtrees.iter().map(|rel| rel.to_vec()).collect();
                         let progress = self.progress;
@@ -5208,6 +5209,19 @@ impl Planner<'_> {
     ) -> bool {
         error.is_some_and(crate::fsops::is_condition_not_met_wire)
             && self.policy_condition(path, condition)
+    }
+
+    /// Have the next scan of `src` hand on what there is memory for.
+    pub(super) fn set_scan_batches(&self, src: &mut dyn Conn) {
+        use crate::scan::Batching;
+        // Existing remote trees still need large batches and overlapping
+        // lookups even when we retire completed jobs between batches.
+        let batches = match self.sched.scan_batches() {
+            Batching::Normal => return,
+            _ if self.batch_lookups_configured() => Batching::Remote,
+            local => local,
+        };
+        src.set_scan_batches(batches);
     }
 
     /// Whether this copy looks each batch's destinations up in one request

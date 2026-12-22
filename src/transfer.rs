@@ -7936,17 +7936,7 @@ fn scan_into_planner(
     let progress = pl.progress;
     let quiet = pl.opts.quiet;
     let warned = std::cell::Cell::new(false);
-    use crate::scan::Batching;
-    // Existing remote trees still need large batches and overlapping
-    // lookups even when we retire completed jobs between batches.
-    let batches = match pl.sched.scan_batches() {
-        Batching::Normal => Batching::Normal,
-        _ if pl.batch_lookups_configured() => Batching::Remote,
-        local => local,
-    };
-    if batches != Batching::Normal {
-        src.set_scan_batches(batches);
-    }
+    pl.set_scan_batches(src);
     let ahead = ahead && pl.looks_up_early();
     // The planner, callback, number of shown batches and any error from
     // draining earlier work. The warning callback itself cannot return it.

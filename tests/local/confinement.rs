@@ -1644,6 +1644,7 @@ fn destination_prune_scan_refuses_descendant_symlink_swap() {
         let t = Tmp::new();
         fs::create_dir_all(t.path("src/victim")).unwrap();
         write(&t.path("dst/victim/extra"), b"extra");
+        write(&t.path("dst/unrelated"), b"unrelated");
         write(&t.path("outside/sentinel"), b"outside");
         let ready = t.path("scan-ready");
         let continuation = t.path("continue");
@@ -1681,13 +1682,18 @@ fn destination_prune_scan_refuses_descendant_symlink_swap() {
         release_confinement_barrier(&continuation);
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(23), "{}", stderr_of(&output));
-        assert!(
-            stderr_of(&output).contains(&format!("delete {}", t.s("dst/victim/extra"))),
-            "{}",
-            stderr_of(&output)
-        );
+        // The scan does not enter what took the directory's place, and an
+        // incomplete scan deletes nothing.
+        for reported in ["scan: victim: ", "skipping deletions"] {
+            assert!(
+                stderr_of(&output).contains(reported),
+                "{}",
+                stderr_of(&output)
+            );
+        }
         assert_eq!(read(&t.path("outside/sentinel")), b"outside");
         assert_eq!(read(&t.path("displaced-victim/extra")), b"extra");
+        assert_eq!(read(&t.path("dst/unrelated")), b"unrelated");
         assert!(fs::symlink_metadata(t.path("dst/victim"))
             .unwrap()
             .file_type()
