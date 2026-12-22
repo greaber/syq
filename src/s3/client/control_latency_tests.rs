@@ -223,3 +223,47 @@ async fn latency_leaves_out_the_wait_for_a_signature() {
     assert!(sample >= STORAGE && sample < SIGNING / 2, "{sample:?}");
     authorizer.join().unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn measure_connection_setup_only_if_observed_before_the_response() {
+    use aws_smithy_runtime_api::client::connection::{CaptureSmithyConnection, ConnectionMetadata};
+    #[derive(Debug)]
+    struct Delayed(bool);
+    impl HttpConnector for Delayed {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let expose = self.0;
+            HttpConnectorFuture::new(async move {
+                tokio::time::advance(Duration::from_millis(32)).await;
+                let capture = request.extension::<CaptureSmithyConnection>().unwrap();
+                capture.set_connection_retriever(|| {
+                    Some(
+                        ConnectionMetadata::builder()
+                            .proxied(false)
+                            .poison_fn(|| {})
+                            .build(),
+                    )
+                });
+                if expose {
+                    tokio::task::yield_now().await;
+                    tokio::time::advance(Duration::from_millis(16)).await;
+                }
+                Ok(HttpResponse::new(200.try_into().unwrap(), SdkBody::empty()))
+            })
+        }
+    }
+
+    for (measure, expose) in [(true, true), (true, false), (false, true)] {
+        let mut request = HttpRequest::empty();
+        if measure {
+            request.add_extension(MeasureSetup);
+        }
+        request.add_extension(CaptureSmithyConnection::new());
+        let response = observe_setup(request, &SharedHttpConnector::new(Delayed(expose)))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.extension::<SetupTime>().map(|t| t.0),
+            (measure && expose).then_some(Duration::from_millis(32))
+        );
+    }
+}

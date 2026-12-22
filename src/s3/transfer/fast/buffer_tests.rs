@@ -1032,3 +1032,61 @@ fn a_refusal_lowers_the_copy_request_limit_as_it_arrives() {
     fixed.outage.throttled();
     assert_eq!(fixed.tuning.request_limit(), 6);
 }
+
+#[test]
+fn opening_connections_for_short_and_long_batches() {
+    let pick =
+        |count, wait, cpus| connection_start(count, Duration::from_millis(wait), cpus, 2048, 4096);
+    // Fewer than two rounds, and a long wait where every connection can help.
+    assert_eq!(pick(1535, 96, 4), None);
+    assert_eq!(pick(10_000, 256, 4), None);
+    // Share out the last files. Avoid a growth step that opens a connection
+    // for just one request at the end of a copy.
+    assert_eq!(pick(1537, 96, 4), Some((769, 769, true)));
+    assert_eq!(pick(2048, 1, 1), Some((256, 256, true)));
+    // A longer batch can profit from growth. Keep the existing ceiling.
+    assert_eq!(pick(2304, 1, 1), Some((256, 4096, true)));
+}
+
+#[test]
+fn only_automatic_small_uploads_use_the_observed_setup_time() {
+    crate::raise_nofile();
+    let plan = |count: usize, flags: &[&str], size, delete| {
+        let (mut engine, _temp) = route_engine("upload", flags);
+        Arc::get_mut(&mut engine.args).unwrap().delete = delete;
+        let control = Arc::<tuning::ControlSamples>::default();
+        control.observe_first(Duration::from_millis(32));
+        control.observe_setup(Duration::from_millis(32), Duration::from_millis(30));
+        engine.tuning = tuning::Tuning::with_memory(
+            &engine.options,
+            &engine.args,
+            control,
+            Arc::default(),
+            || u64::MAX,
+        );
+        engine
+            .object_workers(std::iter::repeat_n(size, count))
+            .unwrap();
+        (
+            engine.tuning.request_limit(),
+            engine.tuning.request_capacity(),
+        )
+    };
+    assert_eq!(plan(768, &[], 4096, false), (256, 256));
+    let regular = plan(767, &[], 4096, false);
+    assert!(regular.0 > 256);
+    assert_eq!(plan(768, &[], 4096, true), regular);
+    assert_eq!(
+        plan(768, &["--performance-tuning=s3-objects=12"], 4096, false),
+        regular
+    );
+    assert_eq!(
+        plan(768, &["--performance-tuning=s3-requests=23"], 4096, false),
+        (23, 23)
+    );
+    assert_eq!(
+        plan(768, &["--resource-limits=s3-requests=23"], 4096, false),
+        (23, 23)
+    );
+    assert_eq!(plan(768, &[], 1 << 20, false), (32, 256));
+}

@@ -1055,3 +1055,26 @@ async fn budgets_sharing_a_ceiling_stay_within_it_together() {
     drop(fourth);
     assert_eq!(shared.available_permits(), 3);
 }
+
+#[test]
+fn estimating_the_wait_on_a_reused_connection_needs_a_matching_first_sample() {
+    let ms = Duration::from_millis;
+    for (first, setup, expected) in [
+        (60, 19, None),
+        (60, 20, Some(40)),
+        (60, 60, None),
+        (60, 61, None),
+    ] {
+        let tuning = new_tuning(false, true);
+        tuning.control.observe_first(ms(first));
+        assert_eq!(tuning.connected_response(), None);
+        tuning.control.observe_setup(ms(first), ms(setup));
+        assert_eq!(tuning.connected_response(), expected.map(ms));
+        tuning.observe_control(ms(20));
+        assert_eq!(tuning.connected_response(), None);
+    }
+    let tuning = new_tuning(false, true);
+    tuning.control.observe_first(ms(25));
+    tuning.control.observe_setup(ms(90), ms(60));
+    assert_eq!(tuning.connected_response(), None);
+}

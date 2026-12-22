@@ -14,7 +14,7 @@ const FAR_SMALL_REQUESTS: usize = 256;
 
 /// Opening a connection per file can cost more CPU and round trips
 /// than sending the next file on a connection just opened. Start with
-/// roughly one connection per millisecond of the cold response per CPU.
+/// enough to keep the client busy through a connected request.
 /// Give each connection at least two files. For short batches distribute
 /// the last files among the other rounds, without growing into a new
 /// set of connections just as the copy finishes.
@@ -418,8 +418,8 @@ impl Engine {
     ) -> (usize, bool) {
         if tiny && self.tuning.far() {
             // Small objects' requests mostly wait for the round trip. Small
-            // files to upload start with all their memory and descriptors
-            // allow, which is as many as their requests can use.
+            // uploads can start as wide as memory and descriptors allow.
+            // A costly connection setup can narrow that start above.
             if small_upload {
                 let near_far = self
                     .tuning
