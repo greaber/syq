@@ -596,8 +596,8 @@ fn credentials_come_through_a_proxy() {
     let s = Server::start("compare-prefix-src");
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", proxy.local_addr().unwrap());
-    // Only a proxy can be reached there, and the SDK takes keys from there.
-    let service = "http://169.254.170.2/keys";
+    // Nothing listens there.
+    let service = "http://127.0.0.1:9/keys";
     thread::spawn(move || {
         for socket in proxy.incoming() {
             let (mut socket, mut raw) = (socket.unwrap(), Vec::new());
@@ -624,6 +624,9 @@ fn credentials_come_through_a_proxy() {
             "AWS_SHARED_CREDENTIALS_FILE",
             dir.path().join("no-credentials"),
         )
+        .env_remove("SYQ_S3_ACCESS_KEY_ID")
+        .env_remove("SYQ_S3_SECRET_ACCESS_KEY")
+        .env_remove("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
         .env("AWS_CONTAINER_CREDENTIALS_FULL_URI", service)
         .env("HTTP_PROXY", address)
         .env_remove("http_proxy")

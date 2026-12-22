@@ -686,9 +686,12 @@ async fn isolated_config(options: &Options) -> Result<aws_types::SdkConfig> {
         (Some(credentials), _) => Some(credentials.provider()),
         (None, Some(profile)) => {
             check_isolated_profile(&options.prefix, profile).await?;
+            let provider = aws_config::provider_config::ProviderConfig::default()
+                .with_http_client(sdk_http_client());
             Some(
                 aws_credential_types::provider::SharedCredentialsProvider::new(
                     aws_config::profile::ProfileFileCredentialsProvider::builder()
+                        .configure(&provider)
                         .profile_name(profile)
                         .build(),
                 ),
