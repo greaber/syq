@@ -21,11 +21,10 @@
 //!   unless the service has asked for fewer requests in this batch.
 //! - When the service asks for fewer requests (HTTP 429 or 503), the limit
 //!   halves as the response arrives, whether or not a window is open or the
-//!   request is then retried. Requests admitted before that halving ran into
-//!   what it answered, and their retries keep their permits, so further
-//!   refusals while any of them is in flight do not halve it again: a burst
-//!   halves the limit once, not once per refusal. Only a halving has this
-//!   effect; a refusal after any other change halves at once.
+//!   request is then retried. Retries keep their permits. A burst normally
+//!   cuts once while the original requests drain. If enough refusals arrive
+//!   to fill the reduced limit before it can admit new work, and refusals
+//!   continue alongside new work, back off further to leave room for retries.
 //!
 //! A window starts only once nearly all requests admitted before the last
 //! change have finished, so a change is never judged by the requests that
@@ -527,10 +526,12 @@ struct State {
     changed: Instant,
     /// Requests in flight admitted before the last change.
     old: usize,
-    /// Requests in flight admitted before the service last asked for fewer
-    /// requests, whose refusals that halving answered.
+    /// Requests still in flight that were admitted before the last cut
+    /// for throttling, including ones backing off before retrying.
     refused: usize,
-    /// The generation that halving started, and when.
+    /// Refusals while the original requests alone exceed the reduced limit.
+    burst: usize,
+    /// The generation that cut started, and when.
     cut: (u64, Instant),
     /// `None` when the user fixed the count.
     control: Option<Control>,
@@ -598,19 +599,35 @@ impl State {
     fn throttled(&mut self, now: Instant) -> Option<(usize, usize)> {
         let limit = self.limit;
         let control = self.control.as_mut()?;
-        // Requests admitted before the last halving ran into what it
-        // answered, and so do their retries, which keep their permits; but
-        // a few that stay in flight long after it, which may have hung, do
-        // not hold back the next.
+        // A single burst can keep all the original permits through backoff.
+        // Count responses, including retries, only while new work cannot
+        // enter. A measured change makes this evidence stale.
+        let mut available = limit;
         if self.refused > 0 && now < self.cut.1 + UNCOVERED_WAIT {
-            return None;
+            if self.generation != self.cut.0 {
+                return None;
+            }
+            if self.refused > limit {
+                self.burst = (self.burst + 1).min(limit);
+                return None;
+            }
+            if self.burst < limit || self.active == self.refused {
+                return None;
+            }
+            // A full limit's worth of refusals followed by another with
+            // new work in flight: waiting for every retry can keep feeding
+            // new requests into a saturated service. Try the slots left
+            // over by the old requests, at most one extra halving since
+            // some of those requests may be slow rather than backing off.
+            available = (limit - self.refused).max(limit.div_ceil(4));
         }
-        let after = control.policy.throttled(limit);
+        let after = control.policy.throttled(limit).min(available);
         super::diagnostics::request_throttled(limit, after);
         // What the window measured was the service refusing requests; at one
         // request the limit stays, and the next window starts afresh.
         self.changed(after, now);
         self.refused = self.active;
+        self.burst = usize::from(self.active > after);
         self.cut = (self.generation, now);
         (after != limit).then_some((limit, after))
     }
@@ -674,6 +691,7 @@ impl Budget {
                 changed: now,
                 old: 0,
                 refused: 0,
+                burst: 0,
                 cut: (0, now),
                 control,
             }),

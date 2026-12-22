@@ -222,6 +222,74 @@ async fn a_burst_of_refusals_halves_once_until_the_requests_before_it_drain() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn renewed_refusals_leave_room_for_retries_after_a_large_burst() {
+    let (budget, outage) = new_budget(None, Some(32));
+    budget.configure(256, 4096, false);
+    let mut limits = budget.subscribe();
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut old: Vec<_> = (0..32).map(|_| poll_permit(&budget, &mut cx)).collect();
+    for _ in 0..24 {
+        outage.throttled();
+    }
+    assert_eq!(*limits.borrow_and_update(), 16);
+    // The limit now has room, but only old requests are still in flight.
+    old.truncate(12);
+    outage.throttled();
+    assert_eq!(budget.limit(), 16);
+
+    // Twelve permits are still held through backoff. The four remaining
+    // slots start turning over, and the service is still refusing requests.
+    let new: Vec<_> = (0..4).map(|_| poll_permit(&budget, &mut cx)).collect();
+    outage.throttled();
+    assert_eq!(*limits.borrow_and_update(), 4);
+    assert_eq!(budget.capacity(), 32);
+    let mut waiting = Box::pin(budget.acquire());
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    drop(old);
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    drop(waiting);
+    drop(new);
+    let held: Vec<_> = (0..4).map(|_| poll_permit(&budget, &mut cx)).collect();
+    assert!(Box::pin(budget.acquire())
+        .as_mut()
+        .poll(&mut cx)
+        .is_pending());
+    drop(held);
+}
+
+#[tokio::test(start_paused = true)]
+async fn early_backoff_needs_a_full_burst_at_the_same_limit() {
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    for (burst, remaining, measured, expected) in [
+        (15, 15, false, 16),
+        (16, 15, false, 4),
+        (16, 10, false, 6),
+        (16, 5, false, 8),
+        (16, 15, true, 12),
+    ] {
+        let (budget, outage) = new_budget(None, None);
+        let mut old: Vec<_> = (0..32).map(|_| poll_permit(&budget, &mut cx)).collect();
+        for _ in 0..burst {
+            outage.throttled();
+        }
+        old.truncate(remaining);
+        let new = poll_permit(&budget, &mut cx);
+        if measured {
+            budget.set_limit(12);
+        }
+        // Even a single available slot does not justify cutting by more
+        // than a factor of four. Later refusals cannot fill a short burst.
+        for _ in 0..8 {
+            outage.throttled();
+            assert_eq!(budget.limit(), expected);
+        }
+        drop((old, new));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn simultaneous_refusals_of_a_few_requests_halve_once() {
     let (budget, outage) = new_budget(None, None);
     budget.configure(256, 4096, false);
