@@ -53,6 +53,16 @@ changes to `crates/syq-tune`. Use the wind tunnel for what it does not model
 changes outside that crate, for revisions without the evaluator, and to find
 out whether what the simulator found is so.
 
+## Changing the wind tunnel itself
+
+The unit tests run no copies. After changing the guest or how it is started,
+also make one copy to and from each kind of place. A copy that is not right in
+every byte and time stops the run:
+
+```sh
+scripts/wind-tunnel.py compare --draws 1 --only far-to again nfs-far nfs-far-to ssh-up ssh-down tcp-up
+```
+
 ## What it cannot tell you
 
 - **Anything that depends on CPU.** Computing takes no virtual time, so there

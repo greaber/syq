@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -156,15 +156,13 @@ fn verify(path: &Path, files: &FileSet, version: u64) -> io::Result<(u64, u64)> 
         let file = files.file(index, version);
         let name = Path::new(&file.directory).join(&file.name);
         let mut right = || -> io::Result<bool> {
-            let mut copied = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path.join(&name))?;
-            let metadata = copied.metadata()?;
+            // Look before opening: that would follow a link and wait for a pipe.
+            let metadata = fs::symlink_metadata(path.join(&name))?;
             let modified = (metadata.mtime() as u64, metadata.mtime_nsec() as u32);
             if !metadata.is_file() || metadata.len() != file.size || modified != file.modified {
                 return Ok(false);
             }
+            let mut copied = fs::File::open(path.join(&name))?;
             let mut at = 0;
             while at < file.size {
                 let part = (file.size - at).min(bytes.len() as u64) as usize;
@@ -650,9 +648,16 @@ mod tests {
         let link = root.join("link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
         let elsewhere = verify(&link, &files, 0).unwrap().0;
+        // Opening a pipe would wait for someone to write to it.
+        let pipe = root.join("d0001/f0000001");
+        fs::remove_file(&pipe).unwrap();
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let piped = verify(&root, &files, 0).unwrap().0;
         fs::remove_dir_all(&root).unwrap();
         assert!(times[0].is_none() && times[1].is_some());
         assert_eq!((right, other, more), ((0, 0), (2, 0), (0, 1)));
-        assert_eq!(elsewhere, 2);
+        assert_eq!((elsewhere, piped), (2, 1));
     }
 }
