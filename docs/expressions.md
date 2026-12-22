@@ -56,6 +56,10 @@ metadata, not its contents. To skip a whole subtree without reading it, use
 [ignore rules](copy-files.md#ignoring-paths) instead; an expression can't
 re-include an ignored path.
 
+When `--prune-before` removes entries from a filesystem directory, `--copy-if`
+uses the directory's `dst.mtime` from before those removals. This also applies
+when you're copying other metadata, such as permissions.
+
 With `--prune`, a source entry an expression excludes still protects its
 destination counterpart, and destination entries with no source are still
 pruned. An error during evaluation, such as division by zero or a failed
