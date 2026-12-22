@@ -150,9 +150,9 @@ pub(super) fn automatic_download_part(part: u64) -> bool {
 
 /// The part size, from `least` to `most`, that divides `bytes` evenly among
 /// `slots` requests in at most `rounds` rounds, or `most` if they need more.
-/// S3 limits the rate of each connection, so parts that leave requests
-/// unused, or a few more parts than they can take at once, cost as much time
-/// as a whole round of parts.
+/// Where a service limits the rate of each connection, parts that leave
+/// requests unused, or a few more parts than they can take at once, cost as
+/// much time as a whole round of parts.
 fn even_part(bytes: u64, slots: usize, rounds: u64, least: u64, most: u64) -> u64 {
     let slots = slots.max(1) as u64;
     let needed = bytes.div_ceil(slots * most).max(1);

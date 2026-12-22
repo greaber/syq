@@ -18,6 +18,7 @@ Cutting a release, creating/pushing a release tag, approving a publication deplo
 ## Working on syq
 
 - Check designs against [`PRINCIPLES.md`](PRINCIPLES.md) first and raise conflicts before implementing (only the user decides its contents; propose changes in a PR and raise them in chat).
+- **S3 is not AWS.** S3 support is for S3-compatible storage from any provider, and AWS is only one of them. The code uses the AWS SDK and `AWS_*` variables because S3 tools share them, not because AWS is the target. Never treat AWS's limits, speeds, prices or infrastructure as the basis for designs, defaults, tests, benchmarks or explanations. Rely on what copies measure, and name a provider only for behavior specific to it.
 - `README.md` (brief front door) and `docs/` (`docs/copy-files.md` carries detail) are the user-facing contract describing current `master` only—no plans, roadmaps, or internal notes; state limitations as facts. Keep CLI behavior, help text, docs, and integration tests in sync, following `.claude/skills/syq-docs-writing/SKILL.md`.
 - Minimize new CLI flags/options; explain any new user-facing API or option in plain English before merge.
 - Reconsider costly or incidental requirements early, and present technical reasons and alternatives before changing them.
