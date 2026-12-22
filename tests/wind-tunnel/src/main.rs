@@ -5,6 +5,7 @@
 //! time. `wind-tunnel native PLAN RESULTS` runs the same plan in real time,
 //! in a user and mount namespace of its own.
 
+mod far;
 mod fuse;
 mod model;
 mod run;
@@ -60,6 +61,8 @@ fn prepare_machine(results: &str) -> io::Result<()> {
     mount("proc", "/proc", "proc", "")?;
     mount("sys", "/sys", "sysfs", "")?;
     mount("tmp", "/tmp", "tmpfs", "size=90%,nr_inodes=4m")?;
+    mount("run", "/run", "tmpfs", "")?;
+    mount("root", "/root", "tmpfs", "mode=700")?;
     std::fs::create_dir("/tmp/results")?;
     mount("results", "/tmp/results", "hostfs", results)?;
     std::fs::write("/proc/sys/fs/inotify/max_queued_events", "4194304")?;

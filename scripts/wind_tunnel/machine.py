@@ -112,12 +112,24 @@ def kernel():
 
 
 def guest():
-    """The guest program and the library it preloads, from this checkout."""
+    """The guest program and the library it preloads, from this checkout. A
+    changed guest is installed beside the one that running copies use."""
     target = WORK / "guest"
-    output("cargo", "build", "--release", "--locked", "--quiet",
-           "--manifest-path", str(GUEST / "Cargo.toml"),
-           env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
-    return target / "release/wind-tunnel", target / "release/libwind_tunnel_preload.so"
+    with Locked(WORK / "guest.lock"):
+        output("cargo", "build", "--release", "--locked", "--quiet",
+               "--manifest-path", str(GUEST / "Cargo.toml"),
+               env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
+        installed = []
+        for name in ("wind-tunnel", "libwind_tunnel_preload.so"):
+            built = target / "release" / name
+            place = target / sha256_file(built)[:12] / name
+            if not place.exists():
+                place.parent.mkdir(exist_ok=True)
+                partial = place.with_suffix(".partial")
+                shutil.copy2(built, partial)
+                partial.rename(place)
+            installed.append(place)
+    return installed
 
 
 def revision_of(name):

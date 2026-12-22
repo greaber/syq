@@ -1,5 +1,6 @@
 //! One measured copy: prepare the trees, run the program, check the result.
 
+use crate::far::Far;
 use crate::fuse::{now, Load, Mounted};
 use crate::model::{Change, Spec, KINDS};
 use crate::tree::{pattern, FileSet, Tree};
@@ -61,10 +62,12 @@ fn spec(volume: &Value, seed: u64) -> Spec {
     }
 }
 
-/// Where a copy reads or writes: a served mount, or plain memory.
+/// Where a copy reads or writes: storage this program serves, the far
+/// machine, or plain memory.
 struct Place {
     path: PathBuf,
     mount: Option<(Mounted, Spec)>,
+    nfs: bool,
 }
 
 impl Place {
@@ -76,11 +79,15 @@ impl Place {
         files: &FileSet,
         version: Option<u64>,
     ) -> io::Result<Self> {
-        if volume.is_null() {
+        if volume.is_null() || volume["far"].is_string() {
             if let Some(version) = version {
                 write_files(&path, files, version)?;
             }
-            return Ok(Self { path, mount: None });
+            return Ok(Self {
+                path,
+                mount: None,
+                nfs: volume["far"] == "nfs",
+            });
         }
         let mut tree = Tree::new();
         if let Some(version) = version {
@@ -91,6 +98,7 @@ impl Place {
         Ok(Self {
             path,
             mount: Some((mount, spec(volume, seed))),
+            nfs: false,
         })
     }
 
@@ -426,6 +434,25 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
         &files,
         update.then(|| version - 1),
     )?;
+    let far = match &case["link"] {
+        Value::Null => None,
+        link => {
+            // NFS serves the directory above, so that a copy can create its
+            // destination there.
+            let export = [&source, &destination]
+                .into_iter()
+                .find(|place| place.nfs)
+                .map(|place| place.path.parent().unwrap());
+            let ssh = [&case["source"], &case["destination"]]
+                .iter()
+                .any(|place| place["far"] == "ssh");
+            let far = Far::new(link, export, ssh, work)?;
+            if export.is_some() {
+                far.mount_nfs(&work.join("nfs"))?;
+            }
+            Some(far)
+        }
+    };
     let home = work.join("home");
     fs::create_dir_all(&home)?;
     let history = work.join(format!(
@@ -437,12 +464,17 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
             let _ = fs::remove_file(format!("{}{end}", history.display()));
         }
     }
+    let program = case["program"].as_str().unwrap_or_default();
+    let seen = |place: &Place| match (place.nfs, place.path.file_name()) {
+        (true, Some(name)) => work.join("nfs").join(name),
+        _ => place.path.clone(),
+    };
     let place_name = |argument: &str| {
         argument
-            .replace("{source}", &source.path.display().to_string())
-            .replace("{destination}", &destination.path.display().to_string())
+            .replace("{source}", &seen(&source).display().to_string())
+            .replace("{destination}", &seen(&destination).display().to_string())
+            .replace("{program}", program)
     };
-    let program = case["program"].as_str().unwrap_or_default();
     let environment = |command: &mut Command| {
         command
             .env_clear()
@@ -483,6 +515,9 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
     let started = now();
     source.start(started);
     destination.start(started);
+    if let Some(far) = &far {
+        far.start_schedule(started);
+    }
     let mut child = command.spawn()?;
     let limit = Duration::from_secs_f64(number(&case["limit_s"], 600.0));
     let ended = wait(&child, limit)?;
@@ -534,7 +569,10 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
     if !correct || case["keep_output"] == true {
         result["output"] = json!({"stdout": text("stdout"), "stderr": text("stderr")});
     }
-    drop((source, destination));
+    if far.is_some() {
+        let _ = crate::unmount(&work.join("nfs"));
+    }
+    drop((far, source, destination));
     fs::remove_dir_all(&place)?;
     Ok(result)
 }

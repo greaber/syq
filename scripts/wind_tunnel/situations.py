@@ -8,9 +8,11 @@ import math
 from typing import NamedTuple
 
 LARGE_MB = 64
-# Requests and bytes one copy may cost the host in real work.
-MOST_FILES = 12_000
-MOST_MB = 600
+# What one copy may cost the host in real work: files and bytes to handle, and
+# virtual seconds during which syq's idle threads keep waking up.
+MOST_REQUESTS = 30_000
+MOST_MB = 300
+MOST_SECONDS = 60
 
 CALM = {
     "files": 2000,
@@ -178,7 +180,8 @@ def cases(dials, seed, workers):
             "source": volume(step, 2 * seed, 1) if step["slow"] != "destination" else None,
             "destination": volume(step, 2 * seed + 1, 2) if step["slow"] != "source" else None,
             "cpus": step["cpus"], "memory_gb": step["memory_gb"], "history": "kept",
-            "limit_s": 7200,
+            # Long enough for two workers where 32 take a minute.
+            "limit_s": 3000,
         })
     return out
 
@@ -255,7 +258,7 @@ def tidy(value, digits=2):
 
 
 # The range of each dial that takes a number, for the search.
-RANGES = {"files": (200, MOST_FILES), "file_kb": (1, 2048), "request_ms": (0.3, 300),
+RANGES = {"files": (200, 10_000), "file_kb": (1, 2048), "request_ms": (0.3, 300),
           "jitter": (0.05, 0.8), "stragglers": (0.002, 0.03), "at_once": (1, 256),
           "requests_per_s": (30, 10_000), "link_mb_s": (2, 2000)}
 
@@ -322,17 +325,46 @@ def nudge(dials, rng):
     return repair(changed)
 
 
+def requests_per_file(dials):
+    """Opening, reading and checking a file. Creating one takes more."""
+    return {"source": 3, "destination": 10, "both": 13}[dials.get("slow", "source")]
+
+
+def rough_seconds(dials, workers=32):
+    """About how long a copy takes with a middling number of workers."""
+    s = full(dials)
+    megabytes = s["files"] * s["file_kb"] / 1024 + s["large_files"] * LARGE_MB
+    requests = s["files"] * requests_per_file(s) + megabytes
+    each = s["request_ms"] / 1000
+    rate = s["requests_per_s"] or (s["crowd"][0] / each if s["crowd"] else math.inf)
+    return max(requests * each / min(workers, s["at_once"] or workers), requests / rate,
+               megabytes / (s["link_mb_s"] or math.inf))
+
+
 def repair(dials):
     """Drop dials that say nothing and keep the copy affordable."""
     s = {dial: value for dial, value in dials.items()
          if value != CALM[dial] or dial in ("files", "request_ms")}
-    s["files"] = int(s.get("files", CALM["files"]))
+    s["files"] = min(int(s.get("files", CALM["files"])), MOST_REQUESTS // requests_per_file(s))
     each = s.get("file_kb", CALM["file_kb"]) / 1024
     room = MOST_MB - LARGE_MB * s.get("large_files", 0)
     if s["files"] * each > room:
         s["files"] = int(tidy(max(1, room / each)))
     if s.get("at_once"):
         s["at_once"] = max(1, round(s["at_once"]))
+    for _ in range(10):
+        # A little more than enough, so that rounding cannot undo it.
+        long = 1.2 * rough_seconds(s) / MOST_SECONDS
+        if long <= 1.2:
+            break
+        if s["files"] > 400:
+            s["files"] = max(400, int(tidy(s["files"] / long)))
+        else:
+            # Too few files say little about tuning; make the place faster.
+            for dial, faster in (("request_ms", 1 / long), ("requests_per_s", long),
+                                 ("link_mb_s", long)):
+                if s.get(dial):
+                    s[dial] = tidy(s[dial] * faster)
     limited = any(s.get(dial) for dial in ("at_once", "requests_per_s", "link_mb_s", "crowd"))
     if s.get("change") and not limited and s["change"].get("of") == "capacity":
         s["change"] = s["change"] | {"of": "all"}
