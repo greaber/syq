@@ -2355,6 +2355,102 @@ fn small_delayed_ssh_updates_share_the_login_but_keep_their_workers() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn short_ssh_updates_start_at_most_one_worker_per_file_on_delayed_links() {
+    for (pull, files, ms, workers) in [
+        (false, 2, "30", 2),
+        (true, 2, "60", 2),
+        (false, 7, "60", 7),
+        (true, 7, "30", 7),
+        (false, 7, "29", 8),
+    ] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        let contents = prng(64 << 10, 9583);
+        for i in 0..files {
+            write(&t.path(&format!("src/file-{i}")), &contents);
+        }
+        write(&t.path("dst/file-0"), &vec![0; contents.len()]);
+        set_mtime(&t.path("dst/file-0"), 1);
+        let (src, dst) = if pull { ("fake:", "") } else { ("", "fake:") };
+        let history = t.path("history.sqlite");
+        // Hold one comparison until even the last worker has connected.
+        // Otherwise an unused login can be cancelled before it is logged.
+        let release = t.path("release");
+        let mut child = delayed_upload_command(&t, &ssh)
+            .arg(format!("{src}{}/", t.s("src")))
+            .arg(format!("{dst}{}/", t.s("dst")))
+            .env("SYQ_TEST_SSH_SETUP_MS", ms)
+            .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
+            .env("SYQ_TEST_SMALL_HASHED_READY_FILE", t.path("hashed"))
+            .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &release)
+            .env("SYQ_TUNING_CACHE", t.path("tuning.json"))
+            .env("SYQ_TUNING_HISTORY", &history)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for(
+            "the short update workers",
+            std::time::Duration::from_secs(30),
+            || {
+                child.try_wait().unwrap().is_some()
+                    || fs::read_to_string(t.path("events")).is_ok_and(|s| {
+                        (0..workers).all(|id| s.contains(&format!("connected {id} 0")))
+                    })
+            },
+        );
+        release_confinement_barrier(&release);
+        let out = child.wait_with_output().unwrap();
+        assert_output_ok(&out);
+        assert!(t.path("hashed").exists());
+        assert_eq!(started_workers(&history).0, workers as i64, "{out:?}");
+        let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+        assert_eq!(log.contains("ControlPath=none"), workers != files, "{log}");
+        if workers == files {
+            assert_eq!(log.matches("ControlMaster=no -S").count(), workers, "{log}");
+        }
+        for i in 0..files {
+            assert_eq!(read(&t.path(&format!("dst/file-{i}"))), contents);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn delayed_ssh_resume_in_an_existing_directory_preserves_both_ranges() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(64 << 20, 6798);
+    write(&t.path("src/file"), &contents);
+    let partial = t.path("dst/.file.syq-tmp.abcdefghijklmnop");
+    write(&partial, &contents[..16 << 20]);
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o600)).unwrap();
+    // Keep worker zero out until publication. Its peer must get two
+    // separate ranges even though nobody is awake to steal the second.
+    let out = delayed_upload_command(&t, &ssh)
+        .arg(t.path("src/file"))
+        .arg(format!("fake:{}/", t.s("dst")))
+        .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
+        .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", t.path("waiting"))
+        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", t.path("dst/file"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    let events = fs::read_to_string(t.path("events")).unwrap();
+    assert_eq!(events.matches("compare-range ").count(), 2, "{events}");
+    assert!(
+        events.contains("compare-range 1 0 16777216 16777216"),
+        "{events}"
+    );
+    assert!(events.contains("compare-range 1 0 33554432 0"), "{events}");
+    let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+    assert!(!log.contains("ControlPath=none"), "{log}");
+    assert!(read(&t.path("dst/file")) == contents);
+    assert_earlier_partial_removed_where_possible(&partial);
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn shared_ssh_upload_compares_a_discovered_partial_with_a_worker_window() {
     let t = Tmp::new();
     let ssh = fake_ssh(&t);

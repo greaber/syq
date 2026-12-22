@@ -3451,7 +3451,7 @@ fn single_ssh_updates_only_reserve_work_for_downloads_that_can_share_it() {
         opts.src_remote = download;
         opts.dst_remote = !download;
         assert_eq!(
-            opts.ssh_update_workers(&sched, limit, size),
+            opts.ssh_update_workers(&sched, limit, size, false),
             (initial, split_patch || reserved)
         );
         assert_eq!(opts.ssh_channels.split_download.load(Relaxed), split_patch);
@@ -3471,6 +3471,54 @@ fn single_ssh_updates_only_reserve_work_for_downloads_that_can_share_it() {
 }
 
 #[test]
+fn missing_ssh_upload_reserves_only_the_split_at_risk_during_look_ahead() {
+    const MIB: u64 = 1 << 20;
+    for (size, ms, missing, limit, initial, reserved) in [
+        (64 * MIB - 4096, 90, true, 8, 1, false),
+        (64 * MIB, 69, true, 8, 8, false),
+        (64 * MIB, 70, true, 8, 2, true),
+        (64 * MIB + 4096, 90, true, 8, 2, true),
+        (64 * MIB, 90, false, 8, 8, false),
+        (64 * MIB, 90, true, 1, 1, false),
+        (72 * MIB - 4096, 130, true, 8, 2, true),
+        (72 * MIB, 130, true, 8, 8, false),
+        (72 * MIB + 4096, 130, true, 8, 8, false),
+        (96 * MIB, 130, true, 8, 8, false),
+    ] {
+        let sched = Arc::new(Sched::new(4 * MIB, 32 * MIB));
+        sched.push_file(pipeline_job(b"file", size));
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.src_remote = false;
+        opts.dst_remote = true;
+        opts.capacity.set(Default::default()).unwrap();
+        opts.ssh_channels
+            .setup
+            .set(std::time::Duration::from_millis(ms))
+            .unwrap();
+        assert_eq!(
+            opts.ssh_update_workers(&sched, limit, size, missing),
+            (initial, reserved),
+            "{size}, {ms} ms"
+        );
+        assert!(!opts.ssh_channels.split_new_upload.load(Relaxed));
+        assert!(matches!(sched.next(), Item::File(0)));
+        let first = sched.ranges_ready(0, vec![(0, size)]).unwrap();
+        let end = first.lock().unwrap().end;
+        assert_eq!(end < size, reserved);
+        if reserved {
+            assert!(end >= sched.min_split && size - end >= sched.min_split);
+            let Item::Range(other) = sched.next() else {
+                panic!("expected a second comparison range")
+            };
+            let other = other.lock().unwrap();
+            assert_eq!((other.pos, other.end), (end, size));
+        }
+    }
+}
+
+#[test]
 fn single_ssh_update_defers_the_spare_until_a_partial_exposes_ranges() {
     let block = 4 << 20;
     let sched = Arc::new(Sched::new(block, 8 * block));
@@ -3480,7 +3528,10 @@ fn single_ssh_update_defers_the_spare_until_a_partial_exposes_ranges() {
     let opts = Arc::get_mut(&mut worker.opts).unwrap();
     opts.src_remote = false;
     opts.dst_remote = true;
-    assert_eq!(opts.ssh_update_workers(&sched, 8, 3 * block), (1, false));
+    assert_eq!(
+        opts.ssh_update_workers(&sched, 8, 3 * block, false),
+        (1, false)
+    );
     assert!(!sched.needs_worker_capacity());
     assert!(matches!(sched.next(), Item::File(0)));
     assert!(!sched.needs_worker_capacity());
@@ -4252,7 +4303,10 @@ fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
         assert!(!channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES + 1, plain));
         assert!(!channels.can_share_update(8, STREAMING_START_FILES, 1, 0, plain));
         assert!(!channels.can_share_update(8, 8, (512 << 10) + 1, 0, plain));
-        assert!(!channels.can_share_update(8, 7, 1, 0, plain));
+        assert!(!channels.can_share_update(8, 1, 1, 0, plain));
+        assert_eq!(channels.can_share_update(8, 2, 1, 0, plain), share);
+        assert_eq!(channels.can_share_update(8, 7, 1, 0, plain), share);
+        assert!(!channels.can_share_update(16, 8, 1, 0, plain));
         assert!(!channels.can_share_update(2, 8, 1, 0, plain));
         assert!(!channels.can_share_update(8, 8, 1, 0, xattrs));
         assert!(!channels.can_share_update(8, 8, 1, 0, acls));
