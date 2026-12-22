@@ -1248,8 +1248,7 @@ fn small_file_groups_end_where_their_failures_could_overfill_a_reply() {
 
 #[test]
 fn comparison_scan_and_file_hash_share_a_connection() {
-    let mut wire = Vec::new();
-    let mut writer = FrameWriter::new(&mut wire, false);
+    let mut writer = FrameWriter::new(Vec::new(), false);
     writer
         .write_msg(&Request::Scan {
             root: b"tree".to_vec(),
@@ -1266,6 +1265,7 @@ fn comparison_scan_and_file_hash_share_a_connection() {
         })
         .unwrap();
 
+    let wire = writer.into_inner().unwrap();
     let mut reader = FrameReader::new(wire.as_slice());
     assert!(matches!(
         reader.read_msg::<Request>().unwrap(),
