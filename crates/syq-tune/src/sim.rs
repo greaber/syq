@@ -24,6 +24,10 @@
 
 use super::*;
 
+// For wall-clock policy decisions driven by file reads and batch receipts,
+// including setup, scan starvation and the remaining-work gate.
+mod batches;
+
 const SAMPLE_SECS: f64 = SAMPLE.as_secs_f64();
 const LIMIT: usize = 64;
 

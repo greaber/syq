@@ -1,0 +1,135 @@
+use super::driver::run;
+use super::*;
+
+fn spec(files: usize) -> Spec {
+    Spec {
+        files,
+        sizes: vec![4096],
+        setup_us: 5_000,
+        read_us: 60_000,
+        write_us: 100,
+        ..Spec::default()
+    }
+}
+
+#[test]
+fn first_output_is_before_receipt_and_setup_costs_time() {
+    let s = spec(16);
+    let result = run(&s, 1, 1, 32, None);
+    assert_eq!(result.first_us, s.setup_us + 16 * s.read_us + s.write_us);
+    assert_eq!(result.elapsed_us, result.first_us + 15 * s.write_us);
+    assert_eq!(result.peak_unacknowledged, 16);
+    assert_eq!(result.active_worker_us, result.elapsed_us);
+}
+
+#[test]
+fn streaming_replacement_starts_with_fewer_workers() {
+    let below = run(&spec(511), 1, 0, 256, None);
+    let at = run(&spec(512), 1, 0, 256, None);
+    assert_eq!(below.path, [(0, 32)]);
+    assert_eq!(at.path[0], (0, 4));
+    assert_eq!(at.path[1].1, 32);
+    assert!(at.elapsed_us > below.elapsed_us);
+}
+
+#[test]
+fn shared_capacity_does_not_scale_like_independent_delays() {
+    let mut s = spec(256);
+    s.write_us = 0;
+    let elapsed = |s: &Spec, n| run(s, 4, n, 32, None).elapsed_us - s.setup_us;
+    let serial = elapsed(&s, 1);
+    assert_eq!(serial, 256 * s.read_us);
+    assert_eq!(elapsed(&s, 16), serial / 16);
+    s.read_slots = 1;
+    assert_eq!(elapsed(&s, 16), serial);
+    s.contention_pct = 100;
+    assert!(elapsed(&s, 16) > serial * 19 / 10);
+    s.contention_pct = 0;
+    s.read_us = 0;
+    s.read_bps = 1 << 20;
+    s.sizes = vec![1024, 4096, 32768, 65536];
+    let served_us = s
+        .sizes
+        .iter()
+        .map(|b| (b * 1_000_000).div_ceil(s.read_bps))
+        .sum::<u64>()
+        * 64;
+    assert_eq!(elapsed(&s, 1), served_us);
+    assert_eq!(elapsed(&s, 16), served_us);
+}
+
+#[test]
+fn slow_writer_queues_published_work_and_limits_read_ahead() {
+    let mut s = spec(4096);
+    s.read_us = 100;
+    s.write_us = 20_000;
+    s.write_slots = 1;
+    let result = run(&s, 87, 4, 32, None);
+    assert_eq!(result.peak_write_queue, 3);
+    assert_eq!(result.peak_read_queue, 0);
+    assert!(result.peak_unacknowledged <= 4 * 4 * 64);
+    assert!(result.elapsed_us >= s.files as u64 * s.write_us);
+}
+
+#[test]
+fn setup_can_outlast_the_last_file_and_scans_wake_the_driver() {
+    let mut s = spec(8);
+    s.setup_gap_us = 2_000_000;
+    let result = run(&s, 2, 8, 8, None);
+    assert_eq!(result.elapsed_us, 7 * s.setup_gap_us + s.setup_us);
+    assert!(result.last_us < s.setup_gap_us);
+    let mut s = spec(1024);
+    s.read_us = 100;
+    s.scan_us = 100;
+    s.scan_gap_us = 1_600_000;
+    let result = run(&s, 3, 0, 16, None);
+    assert_eq!(result.path, [(s.scan_time(512), 4), (s.scan_time(1024), 8)]);
+    assert!(result.first_us < s.scan_gap_us);
+    assert!(result.last_us > s.scan_time(1024));
+}
+
+#[test]
+fn seeded_stragglers_stalls_and_capacity_change_replay_exactly() {
+    let mut s = spec(4096);
+    s.straggler_every = 31;
+    s.straggler_us = 250_000;
+    s.stalls = vec![(900_000, 1_500_000), (2_100_000, 2_600_000)];
+    s.change = Some((3_000_000, 8));
+    s.jitter_pct = 20;
+    let result = run(&s, 82, 0, 64, None);
+    assert_eq!(result, run(&s, 82, 0, 64, None));
+    assert_ne!(result, run(&s, 83, 0, 64, None));
+    assert!(result.peak_read_queue > 0);
+    assert_eq!(result.resume_us.len(), 3);
+    assert!(result.resume_us.iter().all(Option::is_some));
+    // A one-file-at-a-time reader serves no work during either interruption.
+    s.jitter_pct = 0;
+    s.straggler_every = 0;
+    s.write_us = 0;
+    let result = run(&s, 82, 1, 64, None);
+    s.stalls.clear();
+    assert_eq!(
+        result.elapsed_us - run(&s, 82, 1, 64, None).elapsed_us,
+        1_100_000
+    );
+}
+
+#[test]
+fn history_crosses_copies_only_with_the_same_database() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let db = tmp.path().join("history.sqlite");
+    let mut s = spec(16384);
+    s.read_us = 150_000;
+    s.jitter_pct = 15;
+    let first = run(&s, 1, 0, 256, Some(&db));
+    let repeat = run(&s, 1, 0, 256, Some(&db));
+    let cold = run(&s, 1, 0, 256, None);
+    assert_eq!(first, cold);
+    let learned = repeat.learned.expect("expected a measurement to be reused");
+    assert_eq!(repeat.path[0].1, learned);
+    assert!(learned > first.path[0].1);
+    s.read_slots = 12;
+    let stale = run(&s, 1, 0, 256, Some(&db));
+    assert!(stale.learned.is_some());
+    assert!(stale.peak_read_queue > 0);
+}
