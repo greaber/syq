@@ -1804,6 +1804,65 @@ fn json_stdout_is_exclusive_with_other_result_and_payload_writers() {
 }
 
 #[test]
+fn closed_results_reader_warns_once_and_leaves_the_copy_running() {
+    use std::io::{BufRead, BufReader};
+    let t = Tmp::new();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args([
+            "cp",
+            "-q",
+            "--src-fd",
+            "0",
+            "--as",
+            "dst",
+            "--results-fd",
+            "1",
+        ])
+        .current_dir(t.path(""))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    // Wait until the stream is open. Holding the payload back prevents
+    // the copy from finishing before the results reader goes away.
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&first).unwrap()["type"],
+        "run"
+    );
+    child.stdin.take().unwrap().write_all(b"payload").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("dst")), b"payload");
+    let stderr = stderr_of(&output);
+    assert_eq!(
+        stderr.matches("--results stream failed").count(),
+        1,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn rejected_json_shorthand_points_to_the_results_stream() {
+    for command in ["cp", "rm", "clean-partials"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([command, "--json"])
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = stderr_of(&out);
+        assert!(
+            stderr.contains("--results-fd 1") && stderr.contains("--results FILE"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn remote_json_stdout_keeps_human_output_separate() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);

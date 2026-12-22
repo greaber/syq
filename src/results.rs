@@ -1111,10 +1111,8 @@ impl ResultsWriter {
 
     fn mark_dead(&self, error: &std::io::Error) {
         if !self.dead.swap(true, Relaxed) {
-            if crate::output::results_on_stdout() {
-                crate::output::command_stdout_failed(error);
-                return;
-            }
+            // A disconnected results reader loses the terminal record.
+            // Warn once for every sink, including a pipe on stdout.
             crate::output::diagnostic!(
                 "syq: warning: --results stream failed ({error}); further records are lost"
             );

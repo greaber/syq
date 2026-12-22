@@ -2146,10 +2146,8 @@ struct CleanPartialsCommand {
 
 fn parse_clean_partials(argv: &[OsString]) -> Result<Args> {
     reject_detached_dash_native_values(argv)?;
-    let mut full = vec![OsString::from("syq clean-partials")];
-    full.extend_from_slice(argv);
-    let matches = crate::help::filesystem(CleanPartialsCommand::command())
-        .try_get_matches_from(full)
+    let mut command = crate::help::filesystem(CleanPartialsCommand::command());
+    let matches = diagnostics::parse(&mut command, argv)
         .unwrap_or_else(|error| crate::output::exit_with(error));
     let parsed = CleanPartialsCommand::from_arg_matches(&matches)?;
     let endpoint = parse_native_endpoint(parsed.on.as_deref())?;

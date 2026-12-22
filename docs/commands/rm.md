@@ -9,8 +9,9 @@ syq rm --src-dir old-output --dry-run -v
 ```
 
 In scripts, `SYQ_RM_OPTIONS` adds arguments (see
-[environment variables](../environment.md)), and
-For [removal records](../automation.md#removal-records), use `--results FILE` for a new file or `--results-fd 1` for stdout.
+[environment variables](../environment.md)).
+For [removal records](../automation.md#removal-records), use `--results FILE`
+for a new file or `--results-fd 1` for stdout.
 
 <!-- CLI: rm -->
 ```text
