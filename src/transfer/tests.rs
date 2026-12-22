@@ -2821,6 +2821,33 @@ fn small_batch_tuning_counts_empty_files_but_not_failed_publications() {
 }
 
 #[test]
+fn a_small_source_read_failure_cannot_report_a_destination_policy_skip() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    let mut job = pipeline_job(b"file", 512);
+    job.policy_condition = true;
+    sched.push_file(job);
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(0)));
+    assert_eq!(sched.begin_fast_batch(1, 1), 1);
+    let src = Arc::new(Mutex::new(PipelineState::default()));
+    let dst = Arc::new(Mutex::new(PipelineState::default()));
+    src.lock()
+        .unwrap()
+        .replies
+        .push_back(Response::SmallBlocks(vec![Err(WireError {
+            message: "source read failed".into(),
+            io_kind: Some(WireIoKind::PermissionDenied),
+            raw_os_error: None,
+            condition_not_met: true,
+        })]));
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    worker.fast_batch(&mut vec![0]).unwrap();
+    assert_eq!(worker.progress.errors.load(Relaxed), 1);
+    assert_eq!(worker.progress.kept_existing.load(Relaxed), 0);
+    assert!(dst.lock().unwrap().requests.is_empty());
+}
+
+#[test]
 fn later_batch_read_error_keeps_publications_and_requeues_unwritten_files() {
     let sched = Arc::new(Sched::new(512, 8192));
     let jobs: Vec<_> = (0..8)

@@ -4457,6 +4457,21 @@ fn s3_prune_reports_delete_failure_and_rejects_outside_listing() {
             serde_json::from_str(records.lines().last().unwrap()).unwrap();
         assert_eq!(result["deletions_planned"], planned);
         assert_eq!(result["deletions_completed"], 0);
+        if fault == "prune-denied" {
+            let records: Vec<serde_json::Value> = records
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let error = records.iter().find(|r| r["type"] == "error").unwrap();
+            let failed = records.iter().find(|r| r["action"] == "delete").unwrap();
+            for record in [error, failed] {
+                assert_eq!(record["class"], "io");
+                assert_eq!(record["os_kind"], "permission_denied");
+            }
+            assert_eq!(failed["disposition"], "failed");
+            assert_eq!(failed["retryable"], "no");
+            assert_eq!(failed["dst"]["value"], "mirror/extra");
+        }
     }
 }
 
@@ -4544,6 +4559,18 @@ fn s3_prune_limit_refuses_without_sending_delete() {
     assert_eq!(result["deletions_planned"], 1);
     assert_eq!(result["deletions_blocked"], 1);
     assert_eq!(result["deletions_completed"], 0);
+    let blocked = records
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|r| r["action"] == "delete")
+        .unwrap();
+    assert_eq!(blocked["disposition"], "blocked");
+    assert_eq!(blocked["class"], "safety_limit");
+    assert_eq!(blocked["retryable"], "no");
+    assert!(blocked["message"]
+        .as_str()
+        .unwrap()
+        .contains("--max-delete 0"));
 }
 
 #[test]

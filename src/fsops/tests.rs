@@ -7881,7 +7881,7 @@ fn source_content_rejects_a_replaced_exact_leaf() {
         len: 8,
     }]));
     assert!(
-        matches!(response, Response::SmallBlocks(blocks) if matches!(&blocks[..], [Err(error)] if error.contains("registered source leaf changed identity")))
+        matches!(response, Response::SmallBlocks(blocks) if matches!(&blocks[..], [Err(error)] if error.message.contains("registered source leaf changed identity")))
     );
 }
 
@@ -8027,7 +8027,7 @@ fn confined_source_content_requires_exact_registered_references() {
         len: 8,
     }]));
     assert!(
-        matches!(response, Response::SmallBlocks(blocks) if matches!(&blocks[..], [Err(error)] if error.contains("omitted")))
+        matches!(response, Response::SmallBlocks(blocks) if matches!(&blocks[..], [Err(error)] if error.message.contains("omitted")))
     );
 
     let response = worker.handle(&Request::HashBlocks {
@@ -8071,7 +8071,7 @@ fn destination_worker_rejects_source_only_content_requests() {
             len,
         }]));
         assert!(
-            matches!(response, Response::SmallBlocks(blocks) if matches!(&blocks[..], [Err(error)] if error.contains("destination worker")))
+            matches!(response, Response::SmallBlocks(blocks) if matches!(&blocks[..], [Err(error)] if error.message.contains("destination worker")))
         );
     }
 }

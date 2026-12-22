@@ -1817,7 +1817,7 @@ pub enum SnapshotReply {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ScanWarning {
     pub path: Option<PathBytes>,
-    pub error: String,
+    pub error: WireError,
     pub message: String,
 }
 
@@ -2142,7 +2142,7 @@ pub enum WireResponse<Data> {
         #[serde(with = "serde_bytes")]
         data: Data,
     },
-    SmallBlocks(Vec<std::result::Result<SmallBlock, String>>),
+    SmallBlocks(Vec<std::result::Result<SmallBlock, WireError>>),
     FileHash {
         size: u64,
         hash: ContentDigest,
@@ -2720,7 +2720,7 @@ impl SizeHint for Response {
                                 + block.source.as_ref().map_or(1, Entry::size_hint)
                                 + 40
                         }
-                        Err(error) => error.len() + 8,
+                        Err(error) => error.message.len() + 16,
                     })
                     .sum::<usize>()
                     + 16

@@ -216,10 +216,14 @@ impl Planner<'_> {
                     false,
                 )
             {
-                self.progress.error(&format!(
-                    "syq: hardlinked source paths {} and {} request conflicting destination metadata",
-                    display(rel), display(&leaf.dst_rel)
-                ));
+                self.progress.error_classified(
+                    &format!(
+                        "syq: hardlinked source paths {} and {} request conflicting destination metadata",
+                        display(rel), display(&leaf.dst_rel)
+                    ),
+                    Some("conflict"),
+                    None,
+                );
                 self.collision = true;
                 return;
             }
@@ -900,7 +904,7 @@ impl Planner<'_> {
                 for follower in group.followers {
                     self.hardlink_failure(
                         &follower,
-                        "hardlink representative did not complete successfully".into(),
+                        anyhow::anyhow!("hardlink representative did not complete successfully"),
                         crate::results::ReceiverListing::Unlisted,
                     );
                 }
@@ -1031,7 +1035,7 @@ impl Planner<'_> {
         if !same {
             self.hardlink_failure(
                 follower,
-                self.opts.file_difference_message(&follower.dst).into(),
+                CopyProblem::Conflict(self.opts.file_difference_message(&follower.dst)).into(),
                 crate::results::ReceiverListing::Unlisted,
             );
         }
@@ -1079,7 +1083,7 @@ impl Planner<'_> {
             {
                 self.hardlink_failure(
                     follower,
-                    "source hardlink group changed during the copy".into(),
+                    anyhow::anyhow!("source hardlink group changed during the copy"),
                     crate::results::ReceiverListing::Unlisted,
                 );
                 continue;
@@ -1141,7 +1145,11 @@ impl Planner<'_> {
                     ));
                 }
             } else if let Some(error) = error {
-                self.hardlink_failure(follower, error, crate::results::ReceiverListing::Listed);
+                self.hardlink_failure(
+                    follower,
+                    endpoint_error(error),
+                    crate::results::ReceiverListing::Listed,
+                );
             } else if follower.destination == group.published {
                 self.progress.linked_matches.fetch_add(1, Relaxed);
                 self.progress.files_unchanged.fetch_add(1, Relaxed);
@@ -1228,17 +1236,18 @@ impl Planner<'_> {
     fn hardlink_failure(
         &self,
         follower: &Follower,
-        error: WireError,
+        error: anyhow::Error,
         listing: crate::results::ReceiverListing,
     ) {
+        let failure = CopyFailure::of(&error, self.opts.failure_hint_at(&follower.dst));
         self.progress.entry_error_classified(
             &format!(
                 "syq: hardlink {}: {}",
                 display(&follower.rel),
-                self.opts.wire_error_message_at(&error, &follower.dst)
+                failure.message
             ),
-            None,
-            None,
+            Some(failure.class),
+            failure.os_kind,
             Some((&follower.rel, listing)),
         );
         if !self.opts.dry_run {
@@ -1248,10 +1257,10 @@ impl Planner<'_> {
                     src: self.mapping_source_rel(&follower.rel).as_deref(),
                     kind: Some(DeclaredKind::File),
                 },
-                "unknown",
-                "io",
-                wire_os_kind(&error),
-                error.as_str(),
+                failure.retryable,
+                failure.class,
+                failure.os_kind,
+                &failure.message,
                 listing,
             );
         }

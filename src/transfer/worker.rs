@@ -1280,7 +1280,7 @@ impl Worker {
                     let block = match blocks.next() {
                         Some(Ok(block)) if block.data.len() as u64 == job.entry.size => Ok(block),
                         Some(Ok(_)) => Err(anyhow::anyhow!("block size mismatch on read")),
-                        Some(Err(error)) => Err(anyhow::anyhow!("read: {error}")),
+                        Some(Err(error)) => Err(endpoint_error(error).context("read")),
                         None => Err(anyhow::anyhow!("missing block in read small batch")),
                     };
                     let SmallBlock { data, hash, source } = match block {
@@ -1530,14 +1530,15 @@ impl Worker {
                 continue;
             };
             if let Err(e) = res {
-                if self.kept_by_policy(j, &e) {
+                // Only a destination reply can establish a policy skip.
+                // A failed source read never reached the destination.
+                let destination = ChangeFailed::is(&e);
+                if destination && self.kept_by_policy(j, &e) {
                     self.skip_kept(*idx, j);
                     continue;
                 }
-                let failure = FileFailure::of(&e, self.opts.failure_hint_at(&j.dst()));
-                // The receiver lists a publication it refused or failed; a
-                // file that could not be read never reached it.
-                let listing = if ChangeFailed::is(&e) {
+                let failure = CopyFailure::of(&e, self.opts.failure_hint_at(&j.dst()));
+                let listing = if destination {
                     crate::results::ReceiverListing::Listed
                 } else {
                     crate::results::ReceiverListing::Unlisted
@@ -1627,7 +1628,7 @@ impl Worker {
             ));
             self.emit_file_result_failed(
                 j,
-                &FileFailure {
+                &CopyFailure {
                     class: "io",
                     retryable: "yes",
                     os_kind: None,
@@ -1666,7 +1667,7 @@ impl Worker {
     pub(super) fn record_file_failure(&self, idx: usize, error: &anyhow::Error) {
         if self.sched.fail_file(idx) {
             let job = self.job(idx);
-            let failure = FileFailure::of(error, self.opts.failure_hint_at(&job.dst()));
+            let failure = CopyFailure::of(error, self.opts.failure_hint_at(&job.dst()));
             let listing = self.receiver_listing(idx, error);
             self.progress.entry_error_classified(
                 &format!("syq: {}: {}", job.rel(), failure.message),
@@ -1752,7 +1753,7 @@ impl Worker {
     pub(super) fn emit_file_result_failed(
         &self,
         job: &WorkerJob,
-        failure: &FileFailure,
+        failure: &CopyFailure,
         listing: crate::results::ReceiverListing,
     ) {
         // Verification reports differences and inspection failures as errors,
@@ -1938,14 +1939,15 @@ impl Worker {
             if self.opts.protects_existing_contents() && job.dst_entry.is_some() {
                 anyhow::ensure!(
                     self.opts.if_exists != Some(crate::cli::IfExists::Error),
-                    "destination already exists: {} (--if-exists=error)",
-                    self.opts.display_target(&job.dst())
+                    CopyProblem::Conflict(format!(
+                        "destination already exists: {} (--if-exists=error)",
+                        self.opts.display_target(&job.dst())
+                    ))
                 );
                 let diff = self.diff_final_and_hold(&job)?;
                 anyhow::ensure!(
                     diff.ranges.is_empty() && diff.held_len == Some(size),
-                    "{}",
-                    self.opts.file_difference_message(&job.dst())
+                    CopyProblem::Conflict(self.opts.file_difference_message(&job.dst()))
                 );
                 // A content-identical file the receiver will not keep is
                 // replaced below, as a changed file is.
@@ -4443,8 +4445,7 @@ impl Worker {
         let matched = contents_match && !job.replace;
         anyhow::ensure!(
             contents_match || !self.opts.protects_existing_contents() || job.dst_entry.is_none(),
-            "{}",
-            self.opts.file_difference_message(&job.dst())
+            CopyProblem::Conflict(self.opts.file_difference_message(&job.dst()))
         );
         if self.opts.hardlinks && job.entry.nlink > 1 {
             self.opts.hardlink_completions.lock().unwrap().insert(

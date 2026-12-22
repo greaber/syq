@@ -1338,7 +1338,7 @@ pub(crate) fn named_symlink_sources_error(links: &[&[u8]], sources: usize) -> an
             "; for a glob, --srcs-in DIR copies the directory's contents and keeps links as links",
         );
     }
-    anyhow::anyhow!(message)
+    CopyProblem::Usage(message).into()
 }
 
 /// A literal shell word only when it can pass through a terminal unchanged.
@@ -1365,28 +1365,31 @@ pub(crate) fn validate_native_source_type(
     selection: SourceSelection,
     kind: Kind,
 ) -> Result<()> {
-    match selection {
-        _ if refuses_named_symlink(selection, kind) => Err(named_symlink_sources_error(&[path], 1)),
-        SourceSelection::Contents | SourceSelection::Directory if kind == Kind::Symlink => bail!(
+    let message = match selection {
+        _ if refuses_named_symlink(selection, kind) => {
+            return Err(named_symlink_sources_error(&[path], 1))
+        }
+        SourceSelection::Contents | SourceSelection::Directory if kind == Kind::Symlink => format!(
             "selector {} is a symlink; pass --follow-src (or --follow) to resolve source symlinks",
             display(path)
         ),
         SourceSelection::Contents if kind != Kind::Dir => {
-            bail!("contents selector {} is not a directory", display(path))
+            format!("contents selector {} is not a directory", display(path))
         }
         SourceSelection::Directory if kind != Kind::Dir => {
-            bail!("--src-dir selector {} is not a directory", display(path))
+            format!("--src-dir selector {} is not a directory", display(path))
         }
         SourceSelection::File if kind == Kind::Dir => {
-            bail!("--src-non-dir selector {} is a directory", display(path))
+            format!("--src-non-dir selector {} is a directory", display(path))
         }
         SourceSelection::Rsync
         | SourceSelection::Named
         | SourceSelection::NamedNoFollow
         | SourceSelection::File
         | SourceSelection::Directory
-        | SourceSelection::Contents => Ok(()),
-    }
+        | SourceSelection::Contents => return Ok(()),
+    };
+    Err(CopyProblem::Usage(message).into())
 }
 
 /// The mode a file at `rel` is published with: a mapping's explicit mode, or
@@ -1671,7 +1674,7 @@ const CAPPED_SMALL_COPY_SECONDS: u64 = 1;
 fn small_blocks(
     response: Response,
     count: usize,
-) -> Result<Vec<std::result::Result<SmallBlock, String>>> {
+) -> Result<Vec<std::result::Result<SmallBlock, WireError>>> {
     match ok(response, "read small batch")? {
         Response::SmallBlocks(blocks) if blocks.len() == count => Ok(blocks),
         other => bail!("unexpected response {other:?}"),
@@ -2157,14 +2160,14 @@ fn attempt_small_copy(
         progress.files_total.fetch_add(1, Relaxed);
         progress.bytes_total.fetch_add(entry.size, Relaxed);
         let failure = result.error.map(|error| {
-            FileFailure::of(
+            CopyFailure::of(
                 &endpoint_error(error).context("put"),
                 // It writes only into the directory the copy goes into.
                 opts.hint_for(WidenDirs::All)
                     .filter(|_| !args.only_new_native_entries()),
             )
         });
-        if let Some(FileFailure {
+        if let Some(CopyFailure {
             class,
             retryable,
             os_kind,
@@ -2807,9 +2810,9 @@ fn record_failure(
         return;
     };
     if let Some(error) = error {
-        let os_kind = os_kind_of(error);
+        let (class, os_kind) = copy_error_details(error);
         progress.errors.fetch_add(1, Relaxed);
-        results.emit_error_classified(&format!("syq: {error:#}"), os_kind.map(|_| "io"), os_kind);
+        results.emit_error_classified(&format!("syq: {error:#}"), class, os_kind);
     }
     // Mutations that settled (and streamed their records) before the run
     // died must not vanish from the aggregates. Deletion counts are what the
@@ -2834,6 +2837,35 @@ pub(crate) fn uses_remote_coordinator(args: &Args, sources: &[Location], dst: &L
         && !args.route.relay
         && (args.native.interface == Interface::Rsync
             || args.route.coordinate_at != CoordinateAt::Local)
+}
+
+/// A choice that cannot work for the selected paths. Keep the reason typed
+/// through planning and worker errors, independently of the displayed paths.
+#[derive(Debug)]
+enum CopyProblem {
+    Conflict(String),
+    Usage(String),
+}
+
+impl std::fmt::Display for CopyProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(message) | Self::Usage(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CopyProblem {}
+
+fn copy_error_details(error: &anyhow::Error) -> (Option<&'static str>, Option<&'static str>) {
+    let os_kind = os_kind_of(error);
+    let class = match error.downcast_ref::<CopyProblem>() {
+        Some(CopyProblem::Conflict(_)) => Some("conflict"),
+        Some(CopyProblem::Usage(_)) => Some("usage"),
+        None if crate::fsops::is_condition_not_met(error) => Some("conflict"),
+        None => os_kind.map(|_| "io"),
+    };
+    (class, os_kind)
 }
 
 fn os_kind_of(error: &anyhow::Error) -> Option<&'static str> {
@@ -2930,20 +2962,18 @@ fn permission_error_message(
     }
 }
 
-/// How one file's failure is reported: its error class, whether copying it
-/// again may help, its OS error kind, and its message.
-struct FileFailure {
-    class: &'static str,
-    retryable: &'static str,
-    os_kind: Option<&'static str>,
-    message: String,
+/// What a copy reports about a failed operation, including a deletion.
+pub(crate) struct CopyFailure {
+    pub(crate) class: &'static str,
+    pub(crate) retryable: &'static str,
+    pub(crate) os_kind: Option<&'static str>,
+    pub(crate) message: String,
 }
 
-impl FileFailure {
-    /// A failure to copy a file, with `hint` when it is one the hint is for.
-    /// Data corrupted in transit is retryable, and says so; whether copying
-    /// again helps after another error is unknown.
-    fn of(error: &anyhow::Error, hint: Option<&str>) -> Self {
+impl CopyFailure {
+    /// Data corrupted in transit is retryable. A policy conflict needs a
+    /// change before retrying. Other I/O errors may or may not persist.
+    pub(crate) fn of(error: &anyhow::Error, hint: Option<&str>) -> Self {
         if crate::fsops::corrupted_in_transit(error) {
             return Self {
                 class: "integrity",
@@ -2952,10 +2982,15 @@ impl FileFailure {
                 message: crate::fsops::CorruptedInTransit.to_string(),
             };
         }
+        let (class, os_kind) = copy_error_details(error);
         Self {
-            class: "io",
-            retryable: "unknown",
-            os_kind: os_kind_of(error),
+            class: class.unwrap_or("io"),
+            retryable: if matches!(class, Some("conflict" | "usage")) {
+                "no"
+            } else {
+                "unknown"
+            },
+            os_kind,
             message: copy_error_message(error, hint),
         }
     }
@@ -3260,10 +3295,10 @@ fn run_transfer(
             if !s.copies_contents() {
                 let base = s.basename();
                 if !base.is_empty() && !seen.insert(base.clone()) {
-                    bail!(
+                    bail!(CopyProblem::Conflict(format!(
                         "two sources named {:?} map to the same destination; rename one or copy them separately",
                         display(&base)
-                    );
+                    )));
                 }
             }
         }
@@ -4566,10 +4601,10 @@ fn run_transfer(
                 dst, &dst_root, &args,
             )))
         }
-        Existence::Existing if !dst_existed => bail!(
+        Existence::Existing if !dst_existed => bail!(CopyProblem::Conflict(format!(
             "target {} does not exist, but the selected placement requires an existing path",
             display_plan_target(dst, &dst_root, &args)
-        ),
+        ))),
         Existence::New | Existence::Existing => {}
     }
     let dst_is_dir = match args.native.placement {
@@ -4584,10 +4619,10 @@ fn run_transfer(
                     .as_ref()
                     .is_some_and(|entry| entry.kind == Kind::Symlink)
             {
-                bail!(
+                bail!(CopyProblem::Conflict(format!(
                     "--into destination {} is a symlink, and this receiver does not follow destination symlinks; name the directory the link points to",
                     display_plan_target(dst, &dst_root, &args)
-                );
+                )));
             }
             if args.native.interface != Interface::Rsync
                 && !args.follows_native_destination_paths()
@@ -4595,16 +4630,16 @@ fn run_transfer(
                     .as_ref()
                     .is_some_and(|entry| entry.kind == Kind::Symlink)
             {
-                bail!(
+                bail!(CopyProblem::Conflict(format!(
                     "--into destination {} is a symlink; pass --follow-dst (or --follow) to resolve destination symlinks",
                     display_plan_target(dst, &dst_root, &args)
-                );
+                )));
             }
             if dst_existed && !dst_entry_is_dir {
-                bail!(
+                bail!(CopyProblem::Conflict(format!(
                     "--into target {} exists but is not a directory",
                     display_plan_target(dst, &dst_root, &args)
-                );
+                )));
             }
             true
         }
@@ -4788,12 +4823,15 @@ fn run_transfer(
                 ok(dst_ctl.call(Request::ReceiverUser)?, "receiving account")?,
                 Response::ReceiverUser(uid) if uid != 0 && uid == entry.uid
             ) {
-                bail!(
-                    "search destination directory {}: Permission denied (os error 13); \
-                     an owned destination directory lacks the required owner permissions; {}",
-                    display_plan_target(dst, &dst_root, &args),
-                    opts.entering_hint().unwrap_or_default()
-                );
+                bail!(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "search destination directory {}: Permission denied (os error 13); \
+                         an owned destination directory lacks the required owner permissions; {}",
+                        display_plan_target(dst, &dst_root, &args),
+                        opts.entering_hint().unwrap_or_default()
+                    )
+                ));
             }
         }
     }
@@ -5119,18 +5157,18 @@ fn run_transfer(
                         }
                     }
                     DirectoryRelation::Ancestor if !checks_prune => {}
-                    DirectoryRelation::Ancestor => bail!(
+                    DirectoryRelation::Ancestor => bail!(CopyProblem::Conflict(format!(
                         "cannot prune destination {:?}: it contains source {:?}",
                         display(&dst.path), display(&source.path)
-                    ),
-                    DirectoryRelation::Same => bail!(
+                    ))),
+                    DirectoryRelation::Same => bail!(CopyProblem::Conflict(format!(
                         "source and destination are the same directory {:?}",
                         display(&source.path)
-                    ),
-                    DirectoryRelation::Descendant => bail!(
+                    ))),
+                    DirectoryRelation::Descendant => bail!(CopyProblem::Conflict(format!(
                         "destination {:?} maps inside source {:?} — that would copy the directory into itself",
                         display(&dst.path), display(&source.path)
-                    ),
+                    ))),
                 }
             }
         }
@@ -6254,10 +6292,10 @@ fn run_transfer(
     let collision = st.collision;
     progress.scan_done.store(true, Relaxed);
     if let Some(e) = &scan_err {
-        let os_kind = os_kind_of(e);
+        let (class, os_kind) = copy_error_details(e);
         progress.error_classified(
             &format!("syq: {}", copy_error_message(e, opts.failure_hint())),
-            os_kind.map(|_| "io"),
+            class,
             os_kind,
         );
         sched.abort();
@@ -6972,9 +7010,10 @@ fn hold_after_target_precondition_for_test(_args: &Args) -> Result<()> {
 /// A destination that must be new but already exists. `target` is shown as
 /// `display_plan_target` shows it.
 fn new_target_exists(target: &str) -> anyhow::Error {
-    anyhow::anyhow!(
+    CopyProblem::Conflict(format!(
         "target {target} already exists, but the selected placement requires a new path"
-    )
+    ))
+    .into()
 }
 
 /// Creating a destination root under `condition` failed with `error`. One
@@ -7638,16 +7677,15 @@ fn scan_into_planner(
             *error = Some(e);
             return;
         }
-        let w = w.to_string();
         // "skipping …" is a notice (nothing the copy owes is missing);
         // anything else from the scanner means an entry was lost.
-        if w.starts_with("skipping ") {
+        if w.message.starts_with("skipping ") {
             if !quiet {
                 progress.eprintln(&format!("syq: {w}"));
             }
         } else {
             warned.set(true);
-            progress.error(&format!("syq: {w}"));
+            progress.error_classified(&format!("syq: {w}"), Some("io"), wire_os_kind(&w.error));
         }
     };
     let mut sink = |entries: Vec<Entry>| {

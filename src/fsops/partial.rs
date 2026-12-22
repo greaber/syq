@@ -2614,7 +2614,7 @@ impl FsOps {
         &mut self,
         reads: &[R],
         mut convert: impl FnMut(&Self, &R, Vec<u8>, ContentDigest) -> T,
-    ) -> Result<Vec<std::result::Result<T, String>>> {
+    ) -> Result<Vec<std::result::Result<T, WireError>>> {
         let total: u64 = reads.iter().map(|read| u64::from(read.len())).sum();
         if total > MAX_READ_BYTES {
             bail!("small-file batch requests {total} bytes, exceeding the {MAX_READ_BYTES}-byte protocol limit");
@@ -2631,7 +2631,7 @@ impl FsOps {
                 };
                 result
                     .map(|(data, hash)| convert(self, read, data, hash))
-                    .map_err(|error| errstr(&error))
+                    .map_err(|error| wire_error(&error))
             })
             .collect();
         self.recheck_small_sources(reads, &mut blocks)?;
@@ -2640,10 +2640,10 @@ impl FsOps {
 
     /// Attach to each source read without error its metadata, rechecked
     /// after every file of the batch was read.
-    fn recheck_small_sources<R: SmallSourceRead, T: SmallSourceResult>(
+    fn recheck_small_sources<R: SmallSourceRead, T: SmallSourceResult, E: std::fmt::Debug>(
         &mut self,
         reads: &[R],
-        blocks: &mut [std::result::Result<T, String>],
+        blocks: &mut [std::result::Result<T, E>],
     ) -> Result<()> {
         #[cfg(debug_assertions)]
         test_race_barrier(

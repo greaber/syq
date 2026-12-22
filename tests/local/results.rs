@@ -710,6 +710,137 @@ fn native_cp_results_fatal_failure_emits_terminal_record() {
     assert_eq!(stderr.matches("absent").count(), 1, "{stderr}");
 }
 
+/// Run a copy with one counted failure. Only failed live operations also
+/// have an operation_result, and they must agree with the counted error.
+fn copy_failure_records(
+    t: &Tmp,
+    args: &[&str],
+    code: i32,
+) -> (serde_json::Value, Option<serde_json::Value>) {
+    let mut command = args.to_vec();
+    command.extend(["--results", "results.ndjson", "-q"]);
+    let out = syq_cp_in(&t.0, &command, None);
+    assert_eq!(out.status.code(), Some(code), "{command:?}: {out:?}");
+    let records: Vec<serde_json::Value> = fs::read_to_string(t.path("results.ndjson"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let last = records.last().unwrap();
+    assert_eq!(last["type"], "result");
+    assert_eq!(last["exit_code"], code);
+    assert_eq!(last["errors"], 1, "{records:?}");
+    let mut errors = records.iter().filter(|v| v["type"] == "error");
+    let error = errors.next().unwrap();
+    assert!(errors.next().is_none(), "{records:?}");
+    let operation = records
+        .iter()
+        .find(|v| v["type"] == "operation_result" && v["disposition"] == "failed");
+    if let Some(operation) = operation {
+        assert_eq!(operation["class"], error["class"], "{records:?}");
+        assert_eq!(operation["os_kind"], error["os_kind"], "{records:?}");
+        assert!(!operation["message"].as_str().unwrap().is_empty());
+    }
+    (error.clone(), operation.cloned())
+}
+
+#[test]
+fn native_cp_results_classify_placement_and_selector_failures() {
+    for (args, class) in [
+        (&["src/file", "--into", "target"][..], "conflict"),
+        (&["src/file", "--as", "dir"], "conflict"),
+        (&["src/file", "--as-new", "target"], "conflict"),
+        (&["src/file", "--into-existing", "missing"], "conflict"),
+        (&["src/file", "other/file", "--into", "dir"], "conflict"),
+        (&["src", "--as", "src/sub"], "conflict"),
+        (&["--srcs-in", "src/file", "--into", "dir"], "usage"),
+        (&["--src-non-dir", "src", "--into", "dir"], "usage"),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"new");
+        write(&t.path("other/file"), b"other");
+        write(&t.path("target"), b"original");
+        fs::create_dir(t.path("dir")).unwrap();
+        let (error, operation) = copy_failure_records(&t, args, 1);
+        assert_eq!(error["class"], class, "{args:?}: {error}");
+        assert!(operation.is_none());
+        assert_eq!(read(&t.path("target")), b"original");
+    }
+}
+
+#[test]
+fn native_cp_results_classify_existing_file_conflicts_before_and_after_hashing() {
+    for policy in ["error", "error-if-different"] {
+        for preview in [false, true] {
+            let t = Tmp::new();
+            write(&t.path("src/file"), b"new");
+            write(&t.path("dst/file"), b"old");
+            let mut args = vec![
+                "src/file",
+                "--into",
+                "dst",
+                "--compare",
+                "hash",
+                "--if-exists",
+                policy,
+            ];
+            if preview {
+                args.push("-n");
+            }
+            let (error, operation) = copy_failure_records(&t, &args, 23);
+            assert_eq!(error["class"], "conflict", "{args:?}: {error}");
+            assert!(error.get("os_kind").is_none());
+            if preview {
+                assert!(operation.is_none());
+            } else {
+                let operation = operation.unwrap();
+                assert_eq!(operation["dst"]["value"], "file");
+                assert_eq!(operation["retryable"], "no");
+            }
+            assert_eq!(read(&t.path("dst/file")), b"old");
+        }
+    }
+}
+
+#[test]
+fn native_cp_results_keep_permission_errors_from_reads_scans_and_prune() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for (blocked, mode, action) in [
+        ("src/file", 0o000, Some("transfer_file")),
+        ("src/sub", 0o000, None),
+        ("dst/sub", 0o000, None),
+        ("dst", 0o555, Some("delete")),
+    ] {
+        let t = Tmp::new();
+        fs::create_dir(t.path("src")).unwrap();
+        write(&t.path("dst/extra"), b"keep");
+        if blocked == "src/file" {
+            write(&t.path(blocked), b"payload");
+        } else if blocked.ends_with("/sub") {
+            fs::create_dir(t.path(blocked)).unwrap();
+        }
+        fs::set_permissions(t.path(blocked), fs::Permissions::from_mode(mode)).unwrap();
+        let (error, operation) =
+            copy_failure_records(&t, &["--srcs-in", "src", "--into", "dst", "--prune"], 23);
+        assert_eq!(error["class"], "io", "{blocked}: {error}");
+        assert_eq!(error["os_kind"], "permission_denied", "{blocked}: {error}");
+        if let Some(action) = action {
+            let operation = operation.unwrap();
+            assert_eq!(operation["action"], action);
+            assert_eq!(
+                operation["dst"]["value"],
+                if action == "delete" { "extra" } else { "file" }
+            );
+            assert_eq!(operation["retryable"], "unknown");
+        } else {
+            assert!(operation.is_none());
+        }
+        assert_eq!(read(&t.path("dst/extra")), b"keep");
+    }
+}
+
 #[test]
 fn native_cp_prune_results_cover_deletions() {
     let t = Tmp::new();
@@ -800,6 +931,11 @@ fn native_cp_prune_results_cover_deletions() {
         .expect("blocked record");
     assert_eq!(blocked["action"], "delete");
     assert_eq!(blocked["class"], "safety_limit");
+    assert_eq!(blocked["retryable"], "no");
+    assert!(blocked["message"]
+        .as_str()
+        .unwrap()
+        .contains("--max-delete 0"));
     let last = lines.last().unwrap();
     assert_eq!(last["status"], "refused");
     assert_eq!(last["exit_code"], 25);
@@ -1602,6 +1738,35 @@ fn remote_results(t: &Tmp) -> Vec<serde_json::Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+#[test]
+fn remote_source_read_and_scan_errors_keep_their_os_kind() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"unreadable");
+    fs::create_dir(t.path("src/dir")).unwrap();
+    for path in ["src/file", "src/dir"] {
+        fs::set_permissions(t.path(path), fs::Permissions::from_mode(0)).unwrap();
+    }
+    let out = remote_results_copy(&t, &fake_rsh(&t), &[]);
+    assert_eq!(out.status.code(), Some(23), "{}", stderr_of(&out));
+    let records = remote_results(&t);
+    let errors: Vec<_> = records.iter().filter(|r| r["type"] == "error").collect();
+    assert_eq!(errors.len(), 2, "{records:?}");
+    for error in errors {
+        assert_eq!(error["class"], "io");
+        assert_eq!(error["os_kind"], "permission_denied");
+    }
+    let failed = records
+        .iter()
+        .find(|r| r["action"] == "transfer_file")
+        .unwrap();
+    assert_eq!(failed["dst"]["value"], "file");
+    assert_eq!(failed["os_kind"], "permission_denied");
+    assert_eq!(records.last().unwrap()["errors"], 2);
 }
 
 #[test]

@@ -994,11 +994,11 @@ impl Planner<'_> {
         let dst_is_dir = destination.is_container;
         validate_native_source_type(src_root, selection, root.kind)?;
         if destination.exact && destination.entry_is_dir && root.kind != Kind::Dir {
-            bail!(
+            bail!(CopyProblem::Conflict(format!(
                 "destination {} is an existing directory; cannot replace it with non-directory source {}",
                 self.shown_dst_root,
                 display(src_root)
-            );
+            )));
         }
         if self.opts.dry_run
             && root.kind == Kind::Dir
@@ -1009,11 +1009,11 @@ impl Planner<'_> {
             && !destination.exact
             && !self.opts.existing
         {
-            bail!(
+            bail!(CopyProblem::Conflict(format!(
                 "destination {} is not a directory; cannot place directory {} inside it",
                 self.shown_dst_root,
                 display(src_root)
-            );
+            )));
         }
         if root.kind != Kind::Dir && !dst_is_dir {
             sub.clear();
@@ -1440,7 +1440,11 @@ impl Planner<'_> {
                                 look_ahead.then_some(&mut upcoming as crate::scan::Upcoming<'_>),
                                 &mut |w| {
                                     warned.set(true);
-                                    progress.error(&format!("syq: {w}"));
+                                    progress.error_classified(
+                                        &format!("syq: {w}"),
+                                        Some("io"),
+                                        wire_os_kind(&w.error),
+                                    );
                                 },
                             )
                         };
@@ -2101,6 +2105,12 @@ impl Planner<'_> {
         })
     }
 
+    fn report_collision(&mut self, message: &str) {
+        self.progress
+            .error_classified(message, Some("conflict"), None);
+        self.collision = true;
+    }
+
     pub(super) fn map_batch(
         &mut self,
         batch: Vec<Entry>,
@@ -2122,7 +2132,8 @@ impl Planner<'_> {
                 && !self.implicit_dirs.contains(&join(dst_root, &dst_rel))
             {
                 let message = "expected digest requires a regular file";
-                self.progress.error(message);
+                self.progress
+                    .error_classified(message, Some("conflict"), None);
                 let source = self.mapping_source_rel(&dst_rel);
                 self.emit_entry_failed(
                     FailedEntry {
@@ -2158,15 +2169,10 @@ impl Planner<'_> {
                 ClaimResult::Existing => (false, false),
                 ClaimResult::Contested => (true, false),
                 ClaimResult::Conflict => {
-                    self.progress.error_classified(
-                        &format!(
-                            "syq: {rel}: two sources map to the same destination {} with conflicting types — refusing to clobber it",
-                            display(&dst)
-                        ),
-                        Some("conflict"),
-                        None,
-                    );
-                    self.collision = true;
+                    self.report_collision(&format!(
+                        "syq: {rel}: two sources map to the same destination {} with conflicting types — refusing to clobber it",
+                        display(&dst)
+                    ));
                     continue;
                 }
             };
@@ -2326,11 +2332,10 @@ impl Planner<'_> {
                 distinct.sort_unstable();
                 distinct.dedup();
                 if !distinct.is_empty() {
-                    self.progress.error(&format!(
+                    self.report_collision(&format!(
                         "syq: {rel}: {total} sources map to the same destination {} — refusing to clobber it",
                         display(&dst)
                     ));
-                    self.collision = true;
                 }
             }
         }
@@ -3014,11 +3019,10 @@ impl Planner<'_> {
             (TargetCondition::MatchesFingerprint { .. }, None) => false,
         };
         if !target_condition_holds {
-            self.progress.error(&format!(
+            self.report_collision(&format!(
                 "syq: target {} changed after the placement precondition was checked",
                 display(&p.dst)
             ));
-            self.collision = true;
             return Ok(());
         }
         if (opts.existing || opts.ignore_existing) && self.under_missing_dir(&p.dst, dst_root) {
@@ -3117,11 +3121,10 @@ impl Planner<'_> {
             return;
         }
         if contested {
-            self.progress.error(&format!(
+            self.report_collision(&format!(
                 "syq: {rel}: two sources map to the same destination {} — refusing to clobber it",
                 display(&dst_path)
             ));
-            self.collision = true;
             return;
         }
         if opts.max_size.is_some_and(|m| e.size > m)
@@ -5528,7 +5531,8 @@ impl Planner<'_> {
     }
 
     fn report_existing_conflict(&self, rel: &[u8], message: &str) {
-        self.progress.error(&format!("syq: {message}"));
+        self.progress
+            .error_classified(&format!("syq: {message}"), Some("conflict"), None);
         if !self.opts.dry_run {
             self.emit_entry_failed(
                 FailedEntry {
@@ -5735,16 +5739,16 @@ impl Planner<'_> {
                     None => String::new(),
                 };
                 // A preview names the directory it could not inspect.
-                match directory.filter(|_| self.opts.dry_run) {
-                    Some(directory) => self.progress.error(&format!(
+                let message = match directory.filter(|_| self.opts.dry_run) {
+                    Some(directory) => format!(
                         "syq: {}: not inspected: {}{hint}",
                         self.opts.display_target(&directory),
                         warning.error
-                    )),
-                    None => self
-                        .progress
-                        .error(&format!("syq: delete: {warning}{hint}")),
-                }
+                    ),
+                    None => format!("syq: delete: {warning}{hint}"),
+                };
+                self.progress
+                    .error_classified(&message, Some("io"), wire_os_kind(&warning.error));
             }
             if self.delete_walk_failed {
                 return Ok(());
@@ -6013,15 +6017,14 @@ impl Planner<'_> {
         if let Some(max) = opts.max_delete {
             if planned > max {
                 let count = count_label(planned, "deletion", "deletions");
-                self.progress.eprintln(&if opts.max_delete_from_approver {
+                let message = if opts.max_delete_from_approver {
                     format!(
                         "syq: {count} planned, more than the {max} the approving machine allows; deleting nothing (its --max-delete and --max-entries both limit pruning; raise them there with `syq persist receive on`)"
                     )
                 } else {
-                    format!(
-                        "syq: {count} planned, more than --max-delete {max}; deleting nothing"
-                    )
-                });
+                    format!("syq: {count} planned, more than --max-delete {max}; deleting nothing")
+                };
+                self.progress.eprintln(&message);
                 let blocked = leaves.iter().chain(dirs.values().flatten());
                 if opts.dry_run {
                     let results = self.progress.results_writer();
@@ -6051,10 +6054,10 @@ impl Planner<'_> {
                             disposition: "blocked",
                             bytes: None,
                             attempts: None,
-                            retryable: None,
+                            retryable: Some("no"),
                             class: Some("safety_limit"),
                             os_kind: None,
-                            message: None,
+                            message: Some(&message),
                         });
                     }
                 }
@@ -6106,34 +6109,31 @@ impl Planner<'_> {
                     .collect();
                 let errs = me.apply(ops)?;
                 for ((p, kind), err) in chunk.iter().zip(errs) {
-                    let failed = err.is_some();
-                    match err {
-                        None => {
-                            n += 1;
-                            if remove_directories {
-                                me.directory_restorations.remove(p);
-                            }
-                            me.progress.deletions_completed.fetch_add(1, Relaxed);
-                            me.print_deletion(p, remove_directories, false);
-                        }
-                        Some(e) => me.progress.entry_error_classified(
-                            &format!(
-                                "syq: delete {}: {}",
-                                opts.display_target(p),
-                                opts.wire_error_message_at(&e, p)
-                            ),
+                    let os_kind = err.as_ref().and_then(wire_os_kind);
+                    let message = err.as_ref().map(|e| opts.wire_error_message_at(e, p));
+                    if let Some(message) = &message {
+                        me.progress.entry_error_classified(
+                            &format!("syq: delete {}: {message}", opts.display_target(p)),
                             Some("io"),
-                            None,
+                            os_kind,
                             Some((
                                 destination_entry(p, &me.dst_root),
                                 crate::results::ReceiverListing::Listed,
                             )),
-                        ),
+                        );
+                    } else {
+                        n += 1;
+                        if remove_directories {
+                            me.directory_restorations.remove(p);
+                        }
+                        me.progress.deletions_completed.fetch_add(1, Relaxed);
+                        me.print_deletion(p, remove_directories, false);
                     }
                     if let Some(results) = me.progress.results_writer() {
                         let Some(dst_rel) = strip_dst_root(p, &me.dst_root) else {
                             continue;
                         };
+                        let failed = err.is_some();
                         results.emit_operation_listed(
                             &crate::results::OperationRecord {
                                 action: "delete",
@@ -6145,8 +6145,8 @@ impl Planner<'_> {
                                 attempts: None,
                                 retryable: failed.then_some("unknown"),
                                 class: failed.then_some("io"),
-                                os_kind: None,
-                                message: None,
+                                os_kind,
+                                message: message.as_deref(),
                             },
                             None,
                             // The receiver lists its failures itself.
