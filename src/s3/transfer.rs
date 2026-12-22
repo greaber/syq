@@ -209,9 +209,6 @@ pub(super) struct Engine {
     empty_destination: OnceLock<String>,
     /// And the planned keys the destination listing has reached.
     discovery: OnceLock<Discovery>,
-    /// Once the first LIST has given the planner its latency sample, tell
-    /// the optional listing how many upload checks can start together.
-    first_checks: OnceLock<tokio::sync::watch::Sender<usize>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     copy_tagging_unsupported: std::sync::atomic::AtomicBool,
@@ -509,7 +506,6 @@ impl Engine {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
-            first_checks: OnceLock::new(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
             content_md5: content_md5.into(),
@@ -614,10 +610,6 @@ impl Engine {
             let workers = self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
                 self.known(i, &plan[i].key)
             })?;
-            if let Some(start) = self.first_checks.get() {
-                // Each task looks up its key before it takes a request permit.
-                start.send_replace(workers.limit());
-            }
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress.bytes_total.store(
                 plan.iter()
@@ -647,7 +639,7 @@ impl Engine {
                         let label = source.label.clone();
                         let kind = source.kind();
                         let expected = source.expected_hash.clone();
-                        match engine.prepare_upload(source, listed.await).await {
+                        match engine.prepare_upload(source, listed.await, None).await {
                             Ok(work) => prepared
                                 .lock()
                                 .await
@@ -708,7 +700,8 @@ impl Engine {
                 }
                 let mut position = 0..;
                 parallel(plan, workers, |source| {
-                    let listed = self.listed(position.next().unwrap(), &source.key);
+                    let index = position.next().unwrap();
+                    let listed = self.listed(index, &source.key);
                     let engine = self.clone();
                     async move {
                         let key = source.key.clone();
@@ -719,7 +712,7 @@ impl Engine {
                         let listed = listed.await;
                         engine.check_cancelled()?;
                         let expected = source.expected_hash.as_ref().cloned();
-                        let result = engine.upload(source, listed).await;
+                        let result = engine.upload(source, listed, index).await;
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
@@ -1425,7 +1418,16 @@ impl Engine {
         segments: Vec<discovery::Segment>,
         keys: discovery::Keys,
     ) -> Result<()> {
-        let discovery = Discovery::start(self, segments, keys).await?;
+        let discovery = Discovery::start(
+            self.client.clone(),
+            &self.options,
+            &self.args,
+            segments,
+            keys,
+            self.cancelled.clone(),
+            self.progress.clone(),
+        )
+        .await?;
         let _ = self.discovery.set(discovery);
         Ok(())
     }
@@ -1628,14 +1630,17 @@ impl Engine {
         &self,
         key: &str,
         ask_checksums: bool,
+        unresolved: Option<usize>,
     ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
-        let head = || {
+        let head = || async {
+            let _permit = self.tuning.requests.acquire().await;
             client::head_output(
                 &self.client,
                 &self.options.bucket,
                 key,
                 ask_checksums.then_some(&self.checksum_unsupported),
             )
+            .await
         };
         // On an upload-only role, let the first comparison discover whether it
         // can read checksums before a batch of uploads all try the same probe.
@@ -1648,6 +1653,13 @@ impl Engine {
                 .await;
             if let Some(result) = first {
                 return result;
+            }
+            // The background listing may have completed while this
+            // file waited for the probe. Rely on it just as at admission,
+            // without waiting for a page or counting a skipped HEAD as a
+            // completed request.
+            if unresolved.is_some_and(|index| self.known(index, key) == Some(Listed::Absent)) {
+                return Ok(None);
             }
         }
         head().await
@@ -1673,6 +1685,7 @@ impl Engine {
         self: &Arc<Self>,
         source: Source,
         listed: Listed,
+        position: Option<usize>,
     ) -> Result<UploadPreparation> {
         if (self.args.ignore_existing && matches!(listed, Listed::Present(_)))
             || (self.args.existing && listed == Listed::Absent)
@@ -1697,8 +1710,10 @@ impl Engine {
                     Listed::Absent => false,
                     Listed::Present(listed_size) => listed_size == source.meta.len,
                 };
-            let _permit = self.tuning.requests.acquire().await;
-            self.upload_head(&source.key, ask_checksums).await?
+            let unresolved = position
+                .filter(|_| listed == Listed::Unknown && discovery::trusts_absence(&self.args));
+            self.upload_head(&source.key, ask_checksums, unresolved)
+                .await?
         };
         let existing = head
             .as_ref()
@@ -1991,8 +2006,13 @@ impl Engine {
         Ok(UploadPreparation::Ready(Box::new(prepared)))
     }
 
-    async fn upload(self: &Arc<Self>, source: Source, listed: Listed) -> Result<Outcome> {
-        let prepared = self.prepare_upload(source, listed).await?;
+    async fn upload(
+        self: &Arc<Self>,
+        source: Source,
+        listed: Listed,
+        index: usize,
+    ) -> Result<Outcome> {
+        let prepared = self.prepare_upload(source, listed, Some(index)).await?;
         self.execute_upload(prepared).await
     }
 
@@ -5043,7 +5063,6 @@ mod tests {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
-            first_checks: OnceLock::new(),
             authorization: None,
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),

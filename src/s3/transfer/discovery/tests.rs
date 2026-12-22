@@ -1357,6 +1357,64 @@ async fn in_another_order_no_key_waits_for_the_listing() {
     assert_eq!(discovery.known(1), Some(Listed::Absent));
 }
 
+#[tokio::test]
+async fn a_checksum_waiter_can_use_absence_established_during_the_probe() {
+    let engine = super::super::tests::engine(&[
+        "cp",
+        "/src/a",
+        "/src/b",
+        "/src/c",
+        "--to",
+        "s3://fixture",
+        "--into",
+        "dst",
+        "--performance-tuning",
+        "s3-requests=1",
+    ]);
+    let (_sender, reach) = watch::channel(Reach {
+        decided: 0,
+        finished: false,
+    });
+    let decisions = Arc::new(Decisions::new(3));
+    let discovery = Discovery {
+        listed: vec![(0..3, 0)],
+        decisions: decisions.clone(),
+        reach: vec![reach],
+        waits: false,
+        tasks: Vec::new(),
+    };
+    assert!(engine.discovery.set(discovery).is_ok());
+    // Hold the only request permit. Any actual HEAD must still wait for it.
+    assert_eq!(engine.tuning.request_limit(), 1);
+    let _permit = engine.tuning.requests.acquire().await;
+    let (release, probe) = tokio::sync::oneshot::channel::<()>();
+    let first = engine
+        .first_upload_checksum_head
+        .get_or_init(|| async { probe.await.unwrap() });
+    tokio::pin!(first);
+    assert!(futures_util::poll!(&mut first).is_pending());
+
+    assert_eq!(engine.listed(1, "dst/b").await, Listed::Unknown);
+    let absent = engine.upload_head("dst/b", true, Some(1));
+    let present = engine.upload_head("dst/a", true, Some(0));
+    let undecided = engine.upload_head("dst/c", true, Some(2));
+    tokio::pin!(absent, present, undecided);
+    assert!(futures_util::poll!(&mut absent).is_pending());
+    assert!(futures_util::poll!(&mut present).is_pending());
+    assert!(futures_util::poll!(&mut undecided).is_pending());
+
+    decisions.store(0, 7);
+    decisions.store(1, ABSENT);
+    release.send(()).unwrap();
+    first.await;
+    assert!(matches!(
+        futures_util::poll!(&mut absent),
+        std::task::Poll::Ready(Ok(None))
+    ));
+    assert!(futures_util::poll!(&mut present).is_pending());
+    assert!(futures_util::poll!(&mut undecided).is_pending());
+}
+
 #[test]
 fn a_listing_of_at_most_one_object_settles_every_key() {
     let plan = ["d/a".to_owned(), "d/b".to_owned()];
