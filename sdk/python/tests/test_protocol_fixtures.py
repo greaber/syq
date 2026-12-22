@@ -13,6 +13,25 @@ FIXTURES = Path(__file__).resolve().parents[3] / "tests/fixtures/automation"
 
 @unittest.skipUnless(FIXTURES.is_dir(), "repository automation fixtures unavailable")
 class AutomationFixtureTests(unittest.TestCase):
+    def test_conditional_ownership_is_visible_on_preview_traces(self) -> None:
+        run = json.loads((FIXTURES / "refused.ndjson").read_bytes().splitlines()[0])
+        run.update(dry_run=True, prune=False)
+        run.pop("prune_before", None)
+        run.pop("max_delete", None)
+        trace = {
+            "schema": "syq.automation", "schema_version": 4, "seq": 1,
+            "type": "trace", "action": "create_symlink", "kind": "symlink",
+            "dst": {"encoding": "utf-8", "value": ""}, "reason": "metadata_differs",
+        }
+        decoder = AutomationDecoder(dry_run=True, prune=False)
+        decoder.feed(json.dumps(run).encode())
+        event = decoder.feed(json.dumps(trace | {"ownership_conditional": True}).encode())
+        self.assertIsInstance(event, syq.TraceEvent)
+        self.assertIs(event.ownership_conditional, True)
+        self.assertIsNone(decoder.feed(json.dumps(trace | {"seq": 2}).encode()).ownership_conditional)
+        with self.assertRaises(syq.SyqProtocolError):
+            decoder.feed(json.dumps(trace | {"seq": 3, "ownership_conditional": 1}).encode())
+
     def test_prune_preview_distinguishes_blocked_paths_from_changes(self) -> None:
         run, *_, result = [
             json.loads(line) for line in (FIXTURES / "refused.ndjson").read_bytes().splitlines()

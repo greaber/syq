@@ -120,7 +120,7 @@ A copy that finishes transferring always emits a final progress record.
 
 ### `trace`
 
-In a dry run, one record for each change a live run would make: action,
+In a dry run, one record for each planned change, with its action,
 destination, source for mapping entries, kind and bytes where applicable, and a
 `reason`: `destination_missing`, `type_differs`, `content_differs`,
 `metadata_differs`, or `destination_only`.
@@ -132,8 +132,14 @@ would change in place, but has them when syq would
 [replace the file](commands/cp.md#how-syq-changes-existing-files-and-directories)
 to change its metadata; that file counts as transferred.
 
-A `create_symlink` trace with `metadata_differs` can mean an access-time
-repair in place. That repair counts toward `metadata_updates` and leaves
+In filesystem and S3 previews, `ownership_conditional: true` means the receiver
+has to try an ownership change to find out whether it can apply it. For
+example, a `create_symlink` trace with `metadata_differs` can describe a
+link that syq will replace only if it can set the requested group. The
+preview lists the path without counting that possible replacement.
+
+A separate access-time repair on a matching link can use the same action
+and reason. An in-place repair counts toward `metadata_updates` and leaves
 `symlinks_created` unchanged.
 
 A directory copied to an exact path with `--as` uses an empty destination

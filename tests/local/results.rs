@@ -1626,6 +1626,17 @@ fn quiet_json_counts_directory_repairs_once() {
         let result = records.last().unwrap();
         assert_eq!(result["metadata_updates"], expected, "{result}");
         assert_eq!(result["directories_created"], 0);
+        if flag == "-nq" {
+            let traces = records
+                .iter()
+                .filter(|r| r["type"] == "trace")
+                .collect::<Vec<_>>();
+            assert_eq!(traces.len(), 1, "{records:?}");
+            assert_eq!(traces[0]["action"], "create_directory");
+            assert_eq!(traces[0]["dst"]["value"], "");
+            assert_eq!(traces[0]["reason"], "metadata_differs");
+            assert!(traces[0].get("ownership_conditional").is_none());
+        }
         assert_eq!(
             fs::metadata(t.path("dst")).unwrap().permissions().mode() & 0o777,
             if flag == "-q" { 0o755 } else { 0o700 }

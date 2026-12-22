@@ -207,9 +207,6 @@ pub(super) struct Engine {
     /// What new downloaded files' directories let them have.
     file_permissions: std::sync::Mutex<local::CreationPermissions>,
     outage: Arc<super::outage::Outage>,
-    /// Destinations a preview found unchanged that the copy would replace
-    /// to change their metadata (`replace_from_local`), for their reason.
-    metadata_replacements: std::sync::Mutex<std::collections::HashSet<String>>,
     /// For a copy between two prefixes, the source service, with its own
     /// client, request limit and outage stop.
     source: Option<cross_copy::Source>,
@@ -498,7 +495,6 @@ impl Engine {
             first_upload_checksum_head: Default::default(),
             content_md5: content_md5.into(),
             file_permissions: Default::default(),
-            metadata_replacements: Default::default(),
             copy_tagging_unsupported: Default::default(),
             outage,
             source,
@@ -1015,7 +1011,34 @@ impl Engine {
         let record = result.as_ref().map(|&outcome| {
             self.display()
                 .settled(&self.args, &self.progress, src, dst, kind, outcome);
-            outcome.record_bytes()
+            let bytes = outcome.record_bytes();
+            // Trace the decision itself. Repairs on a matched download
+            // have no live operation record, but are still part of the plan.
+            if self.args.dry_run {
+                if let Some(writer) = self.progress.results_writer() {
+                    let reason = match outcome {
+                        Outcome::Copied(_) => "content_differs",
+                        Outcome::Metadata(_)
+                        | Outcome::BestEffortOwnership(_)
+                        | Outcome::ReplaceLocally(_)
+                        | Outcome::ReplaceByDownload(_) => "metadata_differs",
+                        Outcome::Matched(_)
+                        | Outcome::Skipped(_)
+                        | Outcome::ExistingDirectory
+                        | Outcome::PendingDirectoryMetadata => return bytes,
+                    };
+                    writer.emit_trace(&crate::results::TraceRecord {
+                        action,
+                        src: Some(src),
+                        dst: dst.as_bytes(),
+                        kind: kind.as_str(),
+                        bytes,
+                        reason,
+                        ownership_conditional: matches!(outcome, Outcome::BestEffortOwnership(_)),
+                    });
+                }
+            }
+            bytes
         });
         match &record {
             Ok(Some(bytes)) => {
@@ -1028,22 +1051,8 @@ impl Engine {
                         self.progress.symlinks_created.fetch_add(1, Relaxed);
                     }
                 }
-                if let Some(writer) = self.progress.results_writer() {
-                    if self.args.dry_run {
-                        let reason = if self.metadata_replacements.lock().unwrap().contains(dst) {
-                            "metadata_differs"
-                        } else {
-                            "content_differs"
-                        };
-                        writer.emit_trace(&crate::results::TraceRecord {
-                            action,
-                            src: Some(src),
-                            dst: dst.as_bytes(),
-                            kind: kind.as_str(),
-                            bytes: Some(*bytes),
-                            reason,
-                        });
-                    } else {
+                if !self.args.dry_run {
+                    if let Some(writer) = self.progress.results_writer() {
                         writer.emit_operation_mapped(
                             &crate::results::OperationRecord {
                                 action,
@@ -3360,10 +3369,6 @@ impl Engine {
         let replace_for_metadata = unchanged && kept.is_none();
         if replace_for_metadata {
             if self.args.dry_run {
-                self.metadata_replacements
-                    .lock()
-                    .unwrap()
-                    .insert(job.path.clone());
                 self.progress.add_bytes(object.size);
                 return Ok(Outcome::ReplaceLocally(object.size));
             }
@@ -3388,18 +3393,6 @@ impl Engine {
             }
         }
         if let Some(change) = kept {
-            if self.args.dry_run && change != local::MetadataChange::None {
-                if let Some(writer) = self.progress.results_writer() {
-                    writer.emit_trace(&crate::results::TraceRecord {
-                        action: "transfer_file",
-                        src: Some(job.key.as_bytes()),
-                        dst: job.path.as_bytes(),
-                        kind: "file",
-                        bytes: None,
-                        reason: "metadata_differs",
-                    });
-                }
-            }
             self.progress
                 .bytes_unchanged
                 .fetch_add(object.size, Relaxed);
@@ -4911,7 +4904,6 @@ mod tests {
             first_upload_checksum_head: Default::default(),
             content_md5: Default::default(),
             file_permissions: Default::default(),
-            metadata_replacements: Default::default(),
             copy_tagging_unsupported: Default::default(),
             outage,
             source: None,

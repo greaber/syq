@@ -429,6 +429,7 @@ fn a_symlink_or_fifo_whose_metadata_differs_is_created_again() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkChange {
     Keep,
+    Conditional,
     Publish,
     AccessTime,
 }
@@ -471,15 +472,21 @@ fn copy_link(t: &Tmp, source: &Path, remote: bool, args: &[&str], expected: Link
         .filter(|r| r["action"] == "create_symlink")
         .collect();
     let trace_atime = preview && expected == LinkChange::AccessTime;
+    let conditional = preview && expected == LinkChange::Conditional;
     assert_eq!(
         changes.len(),
-        usize::from(created || trace_atime),
+        usize::from(created || trace_atime || conditional),
         "{text}\n{records:?}"
     );
-    if trace_atime {
+    if trace_atime || conditional {
         assert_eq!(changes[0]["reason"], "metadata_differs");
+        assert_eq!(changes[0]["dst"]["value"], "");
+        assert_eq!(changes[0]["ownership_conditional"] == true, conditional);
     }
     let result = records.last().unwrap();
+    if conditional {
+        assert_eq!(result["metadata_updates"], 0);
+    }
     assert_eq!(result["type"], "result");
     assert_eq!(result["symlinks_created"], u64::from(created), "{text}");
     assert_eq!(
@@ -524,7 +531,12 @@ fn matching_symlink_is_kept_when_ownership_cannot_be_restored() {
         );
         let before = link.symlink_metadata().unwrap();
         for flag in ["-nv", "-v", "-v"] {
-            let text = copy_link(&t, source, remote, &[flag], LinkChange::Keep);
+            let expected = if flag == "-nv" && (remote || before.gid() != src.gid()) {
+                LinkChange::Conditional
+            } else {
+                LinkChange::Keep
+            };
+            let text = copy_link(&t, source, remote, &[flag], expected);
             assert!(!text.contains("replace symlink"), "{text}");
             if flag == "-v" {
                 assert!(text.contains("owner kept on 1 entry"), "{text}");
@@ -590,8 +602,10 @@ fn a_matching_symlink_is_replaced_once_for_an_available_group() {
     lchown(&source, None, Some(group)).unwrap();
     lchown(&link, None, Some(unsafe { libc::getegid() })).unwrap();
     let before = link.symlink_metadata().unwrap();
-    let preview = copy_link(&t, &source, true, &["-nv"], LinkChange::Keep);
-    assert!(preview.contains("subject to permissions"), "{preview}");
+    for remote in [false, true] {
+        let preview = copy_link(&t, &source, remote, &["-nv"], LinkChange::Conditional);
+        assert!(preview.contains("subject to permissions"), "{preview}");
+    }
     assert_eq!(link.symlink_metadata().unwrap().ino(), before.ino());
     copy_link(&t, &source, true, &["-v"], LinkChange::Publish);
     let repaired = link.symlink_metadata().unwrap();

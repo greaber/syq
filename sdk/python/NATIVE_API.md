@@ -724,8 +724,11 @@ eta_ms: int | None
 
 ### TraceEvent
 
-One change a dry run would make, and the `reason` for it. `dst` is relative
+One planned change in a dry run, and the `reason` for it. `dst` is relative
 to the destination directory, and `src` is the mapping source when available.
+A filesystem or S3 preview sets `ownership_conditional` to `True` when the receiver
+must try an ownership change to know whether it will succeed. For a matching
+symlink that can mean a possible replacement. The field is `None` if omitted.
 
 `protocol.type = "trace"`:
 
@@ -736,6 +739,7 @@ src: PathValue | None
 kind: EntryKind
 bytes: int | None
 reason: TraceReason
+ownership_conditional: bool | None
 ```
 
 ### BlockedDeletion

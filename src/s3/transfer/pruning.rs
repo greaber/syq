@@ -582,6 +582,7 @@ impl Engine {
                 writer.emit_blocked_deletion(path, candidate.kind);
             } else if disposition == "succeeded" {
                 writer.emit_trace(&crate::results::TraceRecord {
+                    ownership_conditional: false,
                     action: "delete",
                     src: None,
                     dst: path,

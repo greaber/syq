@@ -4517,6 +4517,7 @@ impl Worker {
         };
         if let Some(results) = self.progress.results_writer() {
             results.emit_trace(&crate::results::TraceRecord {
+                ownership_conditional: metadata.is_some_and(|report| report.unconfirmed),
                 action: "transfer_file",
                 dst: job.rel_bytes(),
                 src: job.src_rel(),

@@ -195,6 +195,8 @@ pub struct TraceRecord<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
     pub reason: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ownership_conditional: bool,
 }
 
 #[derive(Serialize)]

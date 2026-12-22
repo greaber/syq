@@ -3207,13 +3207,7 @@ impl Planner<'_> {
                     if opts.dry_run {
                         let report = changes.preview(opts);
                         report.count(self.progress);
-                        self.emit_trace(
-                            "transfer_file",
-                            &dst_rel,
-                            "file",
-                            None,
-                            "metadata_differs",
-                        );
+                        self.emit_metadata_trace("transfer_file", &dst_rel, "file", report);
                         if opts.itemize {
                             self.progress.println(&opts.itemized(
                                 Update::Attributes,
@@ -3457,8 +3451,8 @@ impl Planner<'_> {
             }
             .preview(self.opts);
             report.count(self.progress);
-            if atime_differs {
-                self.emit_trace("create_symlink", rel, "symlink", None, "metadata_differs");
+            if atime_differs || report.unconfirmed {
+                self.emit_metadata_trace("create_symlink", rel, "symlink", report);
             }
             if self.opts.itemize {
                 self.progress.println(&self.opts.itemized(
@@ -4713,16 +4707,14 @@ impl Planner<'_> {
                     self.dry_run_changes
                         .metadata_directories
                         .insert(p.clone(), changes);
-                    if let Some(dst_rel) = strip_dst_root(p, dst_root) {
-                        self.emit_trace_with_src(
-                            "create_directory",
-                            dst_rel,
-                            "dir",
-                            None,
-                            "metadata_differs",
-                            !self.implicit_dirs.contains(p),
-                        );
-                    }
+                    // Only selected directories reach this point. For an
+                    // exact destination the root is itself an entry.
+                    self.emit_metadata_trace(
+                        "create_directory",
+                        destination_entry(p, dst_root),
+                        "dir",
+                        changes.preview(opts),
+                    );
                     if opts.itemize {
                         self.progress.println(&opts.itemized(
                             Update::Attributes,
@@ -4959,13 +4951,11 @@ impl Planner<'_> {
         let conditions: Vec<TargetCondition> = ops.iter().map(op_condition).collect();
         let paths: Vec<PathBytes> = ops.iter().map(|op| apply_path(op).to_vec()).collect();
         let results = self.apply_results(ops)?;
-        let errs: Vec<_> = results.iter().map(|r| r.as_ref().err().cloned()).collect();
-        let capacity_error = first_capacity_error(errs.iter().flatten());
-        let kept = self.kept_by_policy(&paths, &conditions, &errs);
+        let capacity_error = first_capacity_error(results.iter().filter_map(|r| r.as_ref().err()));
         // One op per item: the creation, which carries its metadata.
         for (i, queued) in op_names.iter().enumerate() {
-            let error = errs.get(i).cloned().flatten();
-            if kept[i] {
+            let error = results[i].as_ref().err();
+            if self.kept_by_policy(&paths[i], conditions[i], error) {
                 self.progress.kept_existing.fetch_add(1, Relaxed);
                 self.progress.files_excluded.fetch_add(1, Relaxed);
                 if !opts.quiet {
@@ -4990,8 +4980,8 @@ impl Planner<'_> {
                 }
                 continue;
             }
-            let os_kind = error.as_ref().and_then(wire_os_kind);
-            if let Some(e) = &error {
+            let os_kind = error.and_then(wire_os_kind);
+            if let Some(e) = error {
                 let path = join(&self.dst_root, &queued.dst_rel);
                 self.progress.entry_error_classified(
                     &format!("syq: {}", self.opts.wire_error_message_at(e, &path)),
@@ -5034,7 +5024,7 @@ impl Planner<'_> {
                         retryable: error.is_some().then_some("unknown"),
                         class: error.is_some().then_some("io"),
                         os_kind,
-                        message: error.as_ref().map(WireError::as_str),
+                        message: error.map(WireError::as_str),
                     },
                     None,
                     // The receiver lists its failures itself.
@@ -5048,27 +5038,16 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Which failed operations only show a destination their existing-file
-    /// policy keeps: the receiver found, before changing anything, that the
-    /// destination did not meet a condition the policy set
-    /// (`policy_condition`): under `--if-exists=keep` a name something else
-    /// took, under `--only-existing` an object that went or changed since
-    /// the scan.
+    /// Did the receiver refuse a change because another writer took a
+    /// name under `--if-exists=keep` or changed it under `--only-existing`?
     pub(super) fn kept_by_policy(
         &self,
-        paths: &[PathBytes],
-        conditions: &[TargetCondition],
-        errors: &[Option<WireError>],
-    ) -> Vec<bool> {
-        (0..paths.len())
-            .map(|i| {
-                errors.get(i).is_some_and(|error| {
-                    error
-                        .as_ref()
-                        .is_some_and(crate::fsops::is_condition_not_met_wire)
-                }) && self.policy_condition(&paths[i], conditions[i])
-            })
-            .collect()
+        path: &[u8],
+        condition: TargetCondition,
+        error: Option<&WireError>,
+    ) -> bool {
+        error.is_some_and(crate::fsops::is_condition_not_met_wire)
+            && self.policy_condition(path, condition)
     }
 
     /// Whether this copy looks each batch's destinations up in one request
@@ -5367,6 +5346,27 @@ impl Planner<'_> {
                 kind,
                 bytes,
                 reason,
+                ownership_conditional: false,
+            });
+        }
+    }
+
+    pub(super) fn emit_metadata_trace(
+        &self,
+        action: &'static str,
+        dst: &[u8],
+        kind: &'static str,
+        report: MetadataReport,
+    ) {
+        if let Some(results) = self.progress.results_writer() {
+            results.emit_trace(&crate::results::TraceRecord {
+                action,
+                dst,
+                src: self.mapping_source_rel(dst).as_deref(),
+                kind,
+                bytes: None,
+                reason: "metadata_differs",
+                ownership_conditional: report.unconfirmed,
             });
         }
     }
@@ -6858,7 +6858,7 @@ impl Planner<'_> {
     /// asked once, of the directory `dst` is in. A preview asks without
     /// letting the receiver create anything anyone could see.
     fn new_file_owner(&mut self, dst: &[u8]) -> Option<crate::proto::NewFileOwner> {
-        if self.opts.dry_run && self.opts.restricted_receiver && dst == self.dst_root {
+        if self.opts.restricted_receiver && dst == self.dst_root {
             // The grant for an exact file excludes observations of its parent.
             return None;
         }
@@ -7673,8 +7673,6 @@ pub(super) struct QueuedLeafOp {
     atime_differs: bool,
 }
 
-/// The container-relative spelling of a full destination path; None for the
-/// container itself.
 /// A destination path relative to the destination, the destination itself
 /// being the empty path.
 fn destination_entry<'p>(path: &'p [u8], dst_root: &[u8]) -> &'p [u8] {
@@ -7684,6 +7682,7 @@ fn destination_entry<'p>(path: &'p [u8], dst_root: &[u8]) -> &'p [u8] {
     strip_dst_root(path, dst_root).unwrap_or(path)
 }
 
+/// The container-relative spelling, excluding the container itself.
 pub(super) fn strip_dst_root<'p>(path: &'p [u8], dst_root: &[u8]) -> Option<&'p [u8]> {
     if path == dst_root {
         return None;

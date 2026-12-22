@@ -406,6 +406,9 @@
         },
         "reason": {
           "$ref": "#/$defs/reason"
+        },
+        "ownership_conditional": {
+          "type": "boolean"
         }
       },
       "required": [

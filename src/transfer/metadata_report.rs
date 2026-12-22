@@ -8,7 +8,7 @@ pub(super) struct MetadataReport {
     updated: bool,
     owner_kept: bool,
     group_kept: bool,
-    unconfirmed: bool,
+    pub(super) unconfirmed: bool,
 }
 
 /// Differences from the destination scan. Inode metadata is compared

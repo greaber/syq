@@ -374,6 +374,7 @@ class TraceEvent:
     kind: EntryKind
     bytes: int | None
     reason: TraceReason
+    ownership_conditional: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

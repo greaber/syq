@@ -520,6 +520,7 @@ class AutomationDecoder:
                 kind=_enum(record, "kind", EntryKind),
                 bytes=_optional_integer(record, "bytes"),
                 reason=_enum(record, "reason", TraceReason),
+                ownership_conditional=_optional_boolean(record, "ownership_conditional"),
             )
         if record_type == "blocked_deletion":
             if not (self.run.prune and self.run.dry_run):

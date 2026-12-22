@@ -292,13 +292,7 @@ impl Planner<'_> {
                             self.opts,
                         ));
                     }
-                    self.emit_trace(
-                        "transfer_file",
-                        &leaf.dst_rel,
-                        "file",
-                        None,
-                        "metadata_differs",
-                    );
+                    self.emit_metadata_trace("transfer_file", &leaf.dst_rel, "file", report);
                 }
             } else {
                 self.preview_changed_file(
@@ -1126,17 +1120,8 @@ impl Planner<'_> {
         links: &[(&ReadyGroup, &Follower)],
     ) -> Result<()> {
         let errors = self.applied(response, links.len())?;
-        let paths: Vec<PathBytes> = links
-            .iter()
-            .map(|(_, follower)| follower.dst.clone())
-            .collect();
-        let conditions: Vec<TargetCondition> = links
-            .iter()
-            .map(|(_, follower)| follower.condition)
-            .collect();
-        let kept = self.kept_by_policy(&paths, &conditions, &errors);
-        for ((&(group, follower), error), kept) in links.iter().zip(errors).zip(kept) {
-            if kept {
+        for (&(group, follower), error) in links.iter().zip(errors) {
+            if self.kept_by_policy(&follower.dst, follower.condition, error.as_ref()) {
                 self.progress.files_excluded.fetch_add(1, Relaxed);
                 if !self.opts.quiet {
                     self.progress.eprintln(&format!(
