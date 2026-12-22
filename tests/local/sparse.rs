@@ -107,7 +107,9 @@ fn sparse_small_batches_local_copies_and_ranges_preserve_contents_and_hardlinks(
 fn growing_in_place_ranges_preserve_data_and_end_in_a_hole() {
     let t = Tmp::new();
     let mut data = sparse_data();
-    data.resize(12 << 20, 0);
+    // Leave room for filesystems that allocate a whole record for each
+    // nonzero block, including ZFS with a 256 KiB record size.
+    data.resize(24 << 20, 0);
     // Alternate ranges that end in a hole with ranges full of data.
     // Punching at EOF on ZFS can truncate a concurrent worker's write.
     for pair in data[..3 << 20].chunks_exact_mut(512 << 10) {

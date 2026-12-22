@@ -460,6 +460,12 @@ fn block_size(file: &File) -> io::Result<u64> {
 /// the final length separately, including for a trailing hole.
 #[cfg(target_os = "linux")]
 fn punch_limit(file: &File) -> io::Result<u64> {
+    // XFS speculatively allocates blocks beyond EOF on growth. A punch
+    // there frees those unwritten extents without changing the length.
+    let (_, traits) = crate::fsops::opened_file_system(file)?;
+    if traits.file_system_type == syq_rooted::fs_caps::XFS_SUPER_MAGIC {
+        return Ok(u64::MAX);
+    }
     // On OpenZFS a punch starting exactly at EOF can turn into a
     // zero-length free (truncate), cutting off a concurrent range.
     // There are no old bytes at or beyond EOF to clear.
@@ -657,15 +663,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn planned_and_transmitted_holes_at_eof_make_no_punch_request() {
+    fn planned_and_transmitted_holes_at_eof_only_punch_xfs_preallocation() {
         let dir = crate::test_support::tempdir().unwrap();
         let path = dir.path().join("file");
         std::fs::write(&path, [1; 4096]).unwrap();
         // A read-only descriptor makes any actual punch or write fail.
+        // Only XFS needs to punch speculative allocations beyond EOF.
         let file = File::open(&path).unwrap();
+        let xfs = crate::fsops::file_system_of(&file).unwrap().magic()
+            == syq_rooted::fs_caps::XFS_SUPER_MAGIC;
         for offset in [4096, 8192] {
-            write_at(&file, &[0; 4096], offset, true).unwrap();
-            write_hole_at(&file, offset, 4096, HoleWrite::Punch).unwrap();
+            assert_eq!(write_at(&file, &[0; 4096], offset, true).is_err(), xfs);
+            assert_eq!(
+                write_hole_at(&file, offset, 4096, HoleWrite::Punch).is_err(),
+                xfs
+            );
         }
         assert_eq!(std::fs::read(path).unwrap(), [1; 4096]);
     }
