@@ -3687,11 +3687,17 @@ static LOOKED_UP_ALONE: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `left` more lookups on local storage are worth starting the pool
 /// for, going by the time `spent` on those `done`. When batches `before` this
-/// one took as long as starting it, there are likely more to come.
+/// one took as long as starting it, there are likely more to come, but one
+/// that takes no time is sooner done here even so.
 fn starts_pool(before: Duration, spent: Duration, done: usize, left: usize) -> bool {
     // A few tell how long one takes, unless they take a while themselves.
     let known = done >= 8 || done > 0 && spent >= POOL_START / 4;
-    known && left > 1 && before + spent * left as u32 / done as u32 >= POOL_START
+    if !known || left <= 1 {
+        return false;
+    }
+    let rest = spent * left as u32 / done as u32;
+    // The first ones may have been cached, or on faster storage than the rest.
+    spent >= POOL_START || rest >= POOL_START / 4 && before + rest >= POOL_START
 }
 
 fn metadata_pool() -> Option<&'static rayon::ThreadPool> {
