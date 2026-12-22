@@ -2178,7 +2178,7 @@ impl Engine {
                                     },
                                 )
                                 .await?
-                                .map_err(|e| e.into_service_error())
+                                .map_err(|e| client::request_error("S3 UploadPart", e))
                                 .context("upload part; rerun the command to resume")?;
                             let etag = output.e_tag().context("S3 part omitted ETag")?;
                             if !algorithm.is_sha256() {
@@ -2247,7 +2247,7 @@ impl Engine {
                     .config_override(super::client::long_response_timeouts())
                     .send()
                     .await
-                    .map_err(|e| e.into_service_error())
+                    .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
                     .context("complete multipart upload; rerun the command to recover")?;
                 Ok(())
             }
@@ -2330,7 +2330,7 @@ impl Engine {
                             .raw_response()
                             .is_some_and(|r| r.status().as_u16() == 404) => {}
                     Err(error) => {
-                        return Err(error.into_service_error())
+                        return Err(client::request_error("S3 AbortMultipartUpload", error))
                             .context("abort obsolete multipart upload")
                     }
                 }
@@ -2382,7 +2382,10 @@ impl Engine {
                         state.clear()?;
                         break;
                     }
-                    Err(e) => return Err(e.into_service_error()).context("list uploaded parts"),
+                    Err(e) => {
+                        return Err(client::request_error("S3 ListParts", e))
+                            .context("list uploaded parts")
+                    }
                 }
             }
         }
@@ -2402,7 +2405,7 @@ impl Engine {
                 )
                 .send()
                 .await
-                .map_err(|e| e.into_service_error())
+                .map_err(|e| client::request_error("S3 CreateMultipartUpload", e))
                 .context("create multipart upload")?;
             let record = UploadState {
                 schema: algorithm.schema(),
@@ -2421,7 +2424,7 @@ impl Engine {
                     .upload_id(&record.upload_id)
                     .send()
                     .await
-                    .map_err(|e| e.into_service_error())
+                    .map_err(|e| client::request_error("S3 AbortMultipartUpload", e))
                     .context("recovery record could not be saved and aborting the upload failed")?;
                 return Err(error);
             }
@@ -3131,7 +3134,7 @@ impl Engine {
             if let Some(known) = job.source_object.as_deref() {
                 anyhow::ensure!(
                     object.etag == known.etag && object.size == known.size,
-                    "S3 response length, range, or ETag differs"
+                    Permanent("S3 response length, range, or ETag differs".into())
                 );
             }
             object
@@ -3145,7 +3148,12 @@ impl Engine {
             self.source_head(&job.key, ask_checksums)
                 .await?
                 .map(|(object, _)| object)
-                .context("S3 source disappeared after listing")?
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "S3 source disappeared after listing",
+                    )
+                })?
         };
         job.kind = object.kind();
         if self.args.selection.expressions.active() {
@@ -4510,26 +4518,34 @@ pub(super) fn failure_details(
         if code == Some("NoSuchKey") || (code.is_none() && status == Some(404)) {
             return Some(("io", "unknown", Some("not_found")));
         }
-        if matches!(status, Some(409 | 412)) {
+        if status == Some(412) || code == Some("PreconditionFailed") {
             return Some(("conflict", "no", None));
+        }
+        if status == Some(409) || code == Some("ConditionalRequestConflict") {
+            return Some(("conflict", "unknown", None));
         }
         if matches!(code, Some("InvalidToken" | "ExpiredToken")) {
             return Some(("io", "no", Some("permission_denied")));
         }
-        let details = client::failure_classification(code, status);
-        if details.1 == "unknown" && fast::permanent(error) {
-            return Some(("transport", "no", None));
-        }
-        return Some(details);
+        return Some(client::failure_classification(code, status));
     }
-    if error.is::<client::BodyStalled>() {
+    // A disconnected response body may carry an underlying io::Error.
+    // Classify it before looking for local filesystem errors.
+    if error.is::<client::BodyStalled>()
+        || error.is::<aws_smithy_types::byte_stream::error::Error>()
+    {
         return Some(("transport", "yes", None));
     }
     if error.is::<Disappeared>() {
         return Some(("io", "unknown", Some("not_found")));
     }
-    if fast::permanent(error) {
+    if error.is::<client::Archived>() {
         return Some(("transport", "no", None));
+    }
+    // A changed ETag or range prevents continuing this download. A fresh
+    // run can inspect the object again.
+    if error.is::<Permanent>() {
+        return Some(("transport", "unknown", None));
     }
     let (class, os_kind) = crate::transfer::copy_error_details(error);
     class.map(|class| {

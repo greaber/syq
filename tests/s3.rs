@@ -2197,6 +2197,8 @@ fn serve(
     if method == "GET" {
         if let Some((status, body)) = match fault {
             "single-get-denied" => Some((403, &b""[..])),
+            "single-get-timeout" => Some((408, &b""[..])),
+            "single-get-conflict" => Some((409, &b""[..])),
             "single-get-throttle-always" => Some((429, &b""[..])),
             "single-get-transient-always" => Some((503, &b""[..])),
             "single-get-timeout-code-always" => Some((
@@ -2404,7 +2406,7 @@ fn serve(
         "Content-Range".into(),
         format!("bytes {start}-{end}/{size}"),
     ));
-    if fault == "etag" {
+    if fault == "etag" || (fault == "later-etag" && start > 0) {
         fields[0].1 = "\"different\"".into();
     }
     let mut body = data[start..=end].to_vec();
@@ -4735,6 +4737,8 @@ fn s3_head_failure_reports_http_status_without_a_response_body() {
 fn s3_mapping_get_failures_have_matching_retry_details() {
     for (fault, class, os, retry, count) in [
         ("single-get-throttle-once", "transport", None, "yes", 1),
+        ("single-get-timeout", "transport", None, "yes", 2),
+        ("single-get-conflict", "conflict", None, "unknown", 2),
         (
             "single-get-denied",
             "io",
@@ -4784,6 +4788,48 @@ fn s3_mapping_get_failures_have_matching_retry_details() {
         assert_eq!(failure["os_kind"].as_str(), os);
         assert_eq!(failure["retryable"], retry);
         assert_eq!(failure["src"], failure["dst"]);
+    }
+}
+
+#[test]
+fn interrupted_and_changed_s3_downloads_allow_a_fresh_attempt() {
+    for (fault, retry) in [
+        ("single-truncated", "yes"),
+        ("etag", "unknown"),
+        ("later-etag", "unknown"),
+    ] {
+        let server = Server::start(fault);
+        let temp = crate::test_support::tempdir().unwrap();
+        let output = server
+            .command_with_retries(temp.path(), 0)
+            .args([
+                "--s3-endpoint",
+                &server.address,
+                "--from",
+                "s3://bucket",
+                "data",
+                "--as",
+                "download",
+                "--results",
+                "results.jsonl",
+            ])
+            .capture_output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(23),
+            "{fault}: {}",
+            output_text(&output)
+        );
+        let records = parsed_results(temp.path());
+        let failed = records
+            .iter()
+            .find(|r| r["disposition"] == "failed")
+            .unwrap();
+        assert_eq!(failed["class"], "transport", "{fault}: {records:?}");
+        assert_eq!(failed["retryable"], retry, "{fault}: {records:?}");
+        assert_eq!(failed["os_kind"], serde_json::Value::Null);
+        assert!(!temp.path().join("download").exists());
     }
 }
 

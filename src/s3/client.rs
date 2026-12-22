@@ -403,7 +403,7 @@ pub(super) fn failure_classification(
         ) => ("transport", "yes", None),
         _ => match status {
             Some(403) => ("io", "no", Some("permission_denied")),
-            Some(429 | 500 | 502 | 503 | 504) => ("transport", "yes", None),
+            Some(status) if super::outage::transient_status(status) => ("transport", "yes", None),
             _ => ("transport", "unknown", None),
         },
     }
@@ -462,6 +462,23 @@ pub(super) fn failure<E>(
     }
 }
 
+/// Keep the HTTP response status even when the provider sent no error body.
+/// Converting an SDK failure to its service error alone loses that status.
+pub(super) fn request_error<E>(
+    operation: &str,
+    error: aws_sdk_s3::error::SdkError<E>,
+) -> anyhow::Error
+where
+    E: aws_smithy_runtime_api::client::result::CreateUnhandledError
+        + std::error::Error
+        + Send
+        + Sync
+        + 'static,
+{
+    let detail = failure(operation, &error);
+    anyhow::Error::new(error.into_service_error()).context(detail)
+}
+
 /// Every listing reports failures the same way. A named source is looked up
 /// with a HEAD and a listing at once, and either one may be the first to fail.
 pub(super) fn listing_failure(
@@ -470,8 +487,7 @@ pub(super) fn listing_failure(
         aws_smithy_runtime_api::client::orchestrator::HttpResponse,
     >,
 ) -> anyhow::Error {
-    let message = failure("S3 listing", &error);
-    anyhow::Error::new(error.into_service_error()).context(message)
+    request_error("S3 listing", error)
 }
 
 /// Whether to ask S3 for the bucket's region before copying. A custom
@@ -1081,8 +1097,7 @@ pub(super) async fn version_head_output(
             } else {
                 "S3 HEAD"
             };
-            let detail = failure(operation, &e);
-            Err(anyhow::Error::new(e.into_service_error()).context(detail))
+            Err(request_error(operation, e))
         }
     }
 }
@@ -1225,15 +1240,13 @@ pub(super) fn get_error(
     if archived(&error) {
         return Archived.into();
     }
-    let detail = failure("S3 GET", &error);
-    anyhow::Error::new(error.into_service_error()).context(detail)
+    request_error("S3 GET", error)
 }
 
 pub(super) fn put_error(
     error: aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::put_object::PutObjectError>,
 ) -> anyhow::Error {
-    let detail = failure("S3 PUT", &error);
-    anyhow::Error::new(error.into_service_error()).context(detail)
+    request_error("S3 PUT", error)
 }
 
 pub(super) fn from_head(

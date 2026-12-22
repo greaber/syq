@@ -73,6 +73,17 @@ pub(super) fn serve_upload(
     }
     let mut body = vec![0; length];
     socket.read_exact(&mut body).unwrap();
+    match (fault, method) {
+        ("recovery-upload-denied-start", "POST") if target.contains("uploads") => {
+            return reply(socket, 403, &[], b"", false);
+        }
+        ("recovery-upload-denied-part", "PUT") => return reply(socket, 403, &[], b"", false),
+        ("recovery-upload-conflict", "POST") if target.contains("uploadId=") => {
+            assert_eq!(headers["if-none-match"], "*");
+            return reply(socket, 412, &[], b"", false);
+        }
+        _ => {}
+    }
     match method {
         "HEAD" => reply(socket, 404, &[], b"", true),
         "GET" => {
@@ -304,6 +315,57 @@ fn multipart_upload_accepts_read_only_source_and_unavailable_cache() {
                 0
             );
         }
+    }
+}
+
+#[test]
+fn multipart_refusals_keep_the_status_even_without_a_body() {
+    for (fault, class, os) in [
+        (
+            "recovery-upload-denied-start",
+            "io",
+            Some("permission_denied"),
+        ),
+        (
+            "recovery-upload-denied-part",
+            "io",
+            Some("permission_denied"),
+        ),
+        ("recovery-upload-conflict", "conflict", None),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        std::fs::write(temp.path().join("source"), vec![b'x'; SIZE]).unwrap();
+        let output = server.cp(
+            temp.path(),
+            &[
+                "source",
+                "--to",
+                "s3://bucket",
+                "--as",
+                "object",
+                "--if-exists=error",
+                "--results",
+                "results.jsonl",
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(23),
+            "{fault}: {}",
+            output_text(&output)
+        );
+        let records = parsed_results(temp.path());
+        let error = records.iter().find(|r| r["type"] == "error").unwrap();
+        let failed = records
+            .iter()
+            .find(|r| r["disposition"] == "failed")
+            .unwrap();
+        assert_eq!(failed["class"], class, "{fault}: {records:?}");
+        assert_eq!(failed["os_kind"].as_str(), os);
+        assert_eq!(failed["retryable"], "no");
+        assert_eq!(error["class"], failed["class"]);
+        assert_eq!(error["os_kind"], failed["os_kind"]);
     }
 }
 

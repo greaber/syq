@@ -232,7 +232,7 @@ impl Prepared {
             })
             .send()
             .await
-            .map_err(|e| e.into_service_error())
+            .map_err(|e| client::request_error("S3 CreateMultipartUpload", e))
             .context("prepare multipart server-side copy")?;
         self.multipart = Some(Multipart {
             id: created
@@ -419,8 +419,7 @@ impl Prepared {
                 .config_override(super::client::long_response_timeouts())
                 .send()
                 .await
-                .map_err(|e| e.into_service_error())
-                .context("S3 server-side copy failed")?;
+                .map_err(|e| client::request_error("S3 server-side copy", e))?;
             Ok(())
         }
         .await;
@@ -466,7 +465,7 @@ where
     if super::client::archived(&error) {
         return super::client::Archived.into();
     }
-    anyhow::Error::new(error.into_service_error()).context("S3 server-side copy failed")
+    client::request_error("S3 server-side copy", error)
 }
 
 #[cfg(test)]
